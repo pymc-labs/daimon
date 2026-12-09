@@ -1091,3 +1091,22 @@ def test_staging_deploys_wait_out_a_quiet_window() -> None:
     assert jobs["docker-publish-candidate"].get("needs") is None, (
         "the candidate image is not delayed"
     )
+
+
+def test_both_model_jobs_always_run_and_check_only_what_the_change_touches() -> None:
+    """A path filter would leave a required check waiting on a change it skips. Both jobs run
+    on every pull request and main push; each asks `plan.py formal` first and runs TLC only
+    when its output says so, so a job with nothing to check reports success."""
+    workflow = _workflow("formal-models.yml")
+    keys: dict[object, Any] = yaml.safe_load((_WORKFLOWS / "formal-models.yml").read_text())
+    triggers = keys[True]  # YAML 1.1 reads the bare key `on` as True.
+    assert triggers["push"] == {"branches": ["main"]}
+    assert triggers["pull_request"] is None and "workflow_dispatch" in triggers
+    for job, key in (("tlc", "models"), ("tlc-data-copy", "data_copy")):
+        steps = workflow["jobs"][job]["steps"]
+        assert "if" not in workflow["jobs"][job]
+        scope = next(i for i, step in enumerate(steps) if step.get("id") == "scope")
+        assert "python3 scripts/ci/plan.py formal --base" in steps[scope]["run"]
+        assert all("actions/checkout" in step.get("uses", "") for step in steps[:scope])
+        for step in steps[scope + 1 :]:
+            assert f"steps.scope.outputs.{key} == 'true'" in step.get("if", ""), step

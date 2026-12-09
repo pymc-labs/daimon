@@ -355,3 +355,71 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
     *notice, script, mode, flag, passed = result.stdout.splitlines()
     assert [script, mode, flag, passed] == ["scripts/ci/plan.py", "deploy", "--base", base]
     assert bool(notice) is not bool(base)
+
+
+#: Files the data copy's model README maps to an action that are not in the repo yet, and
+#: which code will put them there. Remove an entry when its file lands.
+NOT_YET_IN_REPO = {
+    "packages/data/daimon/data/connectors/discord**": "the Discord source's runner",
+    "packages/data/daimon/data/sources.py": "the sources commands and their status",
+    "packages/adapters/discord/daimon/adapters/discord/data_changes.py": "the chat process's marks",
+}
+
+
+def test_every_action_the_data_copy_models_map_names_its_code() -> None:
+    """Each row of formal/data_copy/README.md's "Action to code" names a file, and each named
+    file exists (a glob matches one) unless listed as not built yet; a listed one that exists
+    must leave the list. `plan formal` reads the same table, so the job's trigger cannot
+    drift from it."""
+    rows = plan.data_copy_code()
+    assert len(rows) > 20
+    assert [action for action, paths in rows.items() if not paths] == []
+    named = {p for paths in rows.values() for p in paths}
+    assert set(NOT_YET_IN_REPO) <= named
+    files = [f.relative_to(_ROOT).as_posix() for f in _ROOT.glob("packages/**/*.py")]
+    found = {p for p in named if any(plan.matches(p, f) for f in files)}
+    assert sorted(named - found - set(NOT_YET_IN_REPO)) == []
+    assert sorted(found & set(NOT_YET_IN_REPO)) == []
+
+
+def _formal(paths: list[str] | None) -> tuple[str, str]:
+    got = plan.plan_formal(paths)
+    return got["models"], got["data_copy"]
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        (None, ("true", "true")),
+        ([], ("false", "false")),
+        (["docs/quickstart.md", "packages/core/daimon/core/turn/run.py"], ("false", "false")),
+        (["formal/discord_install/Install.tla"], ("true", "false")),
+        (["formal/data_copy/CopyDebt.tla"], ("false", "true")),
+        (["formal/expected.tsv"], ("true", "true")),
+        ([".github/workflows/formal-models.yml"], ("true", "true")),
+        (["packages/data/daimon/data/copy/store.py"], ("false", "true")),
+        (["packages/data/daimon/data/store/read.py"], ("false", "true")),
+        (["packages/core/alembic/versions/0301_copy_work.py"], ("false", "true")),
+        (["packages/data/daimon/data/connectors/discord/run.py"], ("false", "true")),
+        (["packages/adapters/discord/daimon/adapters/discord/audience_sync.py"], ("false", "true")),
+        (["packages/core/alembic/versions/0258_discord_audience_changes.py"], ("false", "true")),
+        (["packages/data/daimon/data/store/write.py"], ("false", "false")),
+        (["packages/data/daimon/data/connectors/chat.py"], ("false", "false")),
+    ],
+)
+def test_plan_formal_runs_a_model_job_only_for_what_it_checks(
+    paths: list[str] | None, expected: tuple[str, str]
+) -> None:
+    assert _formal(paths) == expected
+
+
+def test_every_file_the_data_copy_models_map_runs_their_job() -> None:
+    for paths in plan.data_copy_code().values():
+        for path in paths:
+            example = path.replace("**", "/run.py").replace("*", "0300")
+            assert _formal([example])[1] == "true", path
+
+
+def test_the_formal_data_paths_come_from_the_readme_table() -> None:
+    readme = "## Action to code\n\n| Model action | Code |\n| --- | --- |\n| `A` | `f` (`packages/x/y.py`) |\n| `B` | none |\n\n## Next\n| `C` | `packages/z.py` |\n"
+    assert plan.data_copy_code(readme) == {"`A`": ("packages/x/y.py",), "`B`": ()}

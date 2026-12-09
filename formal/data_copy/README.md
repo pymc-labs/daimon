@@ -23,7 +23,9 @@ FORMAL_CHECK_FILTER=data_copy TLA2TOOLS_JAR=~/.cache/daimon/tla/tla2tools.jar ba
 FORMAL_CHECK_FILTER=data_copy/RoomWalkCommitted TLA2TOOLS_JAR=... bash formal/check.sh
 ```
 
-A change to the code in the table below re-runs them (the workflow's `paths`).
+A change to a file the table below names re-checks them: `scripts/ci/plan.py formal` reads
+this table, and the workflow's data copy job runs its models only then (it reports success
+otherwise). Name the file of any code you map to an action here.
 
 ## What can go wrong for a person
 
@@ -48,31 +50,34 @@ A change to the code in the table below re-runs them (the workflow's `paths`).
 
 | Model action | Code |
 | --- | --- |
-| `Take`, `Expire` | `Store.take` (`packages/data/daimon/data/copy/store.py`), the lease's times on the database clock |
-| `Commit`, `ListCommit` (fence first) | `Store.commit_day`, `Store.listed`: `Store.fence` first in every write |
-| `NextVal` | `Store.next_seq` before each page |
-| `Observe` | the Discord runner's inventory lists `last_message_id`; the last day's commit writes it (`DayWrite.head`) |
-| `Respond` -2 / -3 | 10003 then `Store.delete_room`; a refusal keeps the mark (`Store.refused_mark`) and holds |
-| `ListRespond` -3, `listHeld` | a refused parent or a page that cannot advance; that parent's row in `data.parent_listings` owes its listing |
-| `ThreadNewDay`, `FoundT` | a known thread whose `last_message_id` moved is queued again |
-| `Deadline`, `Crash` | `Deadline.at_boundary`, `ContinueAt` (`packages/data/daimon/data/copy/deadline.py`); a test's kill at a `PausePoint` |
-| `MarkFlush.Change`, `StartFlush`, `FlushFails` | the chat process's `DataChanges.observe` and `flush` |
-| `MarkFlush.Collapse` | the overflow to `room_delete` / `room_edit` |
-| `RoomWalk.Plan` (walk start, end), `Commit` | `Store.walk_restart`, `Store.next_stored_day`, `Store.commit_day` with `walk`, `Store.walk_end`: `walk_seq`, `walked_through`, `DELETE ... seq < walk_seq` |
-| `ReadFence.MainPublish`, `HandleInPlace` | `AudienceSync._publish` (counted read before the mark), `close_rooms(count=)` |
-| `StartCounting`, `Withdraw`, `StopCounting`, `DirWrite` | `StoreDirectory` |
-| `ReadBuild`, `ReadCheck`, `ReadRelease` | `build_audience`; `open_for` and `open_read`; the content query |
-| `CopyDebt.StartRun` (rows), `Tick` | `Store.parent_rows` (a row per parent in the inventory), `Store.start_daily` (`due` on every row) |
-| `CopyDebt.Plan` list, `Respond`, `Commit` found / stuck / refused | the Discord runner's listing: `Store.db_now` just before the first request; found threads written page by page (`Store.add_pending`), then the parent's row (`Store.listed`; threads before the mark, as `CopyLease`'s `MarkFirst` requires); `Store.hold_parent` |
-| `CopyDebt.Plan` check | the Discord runner: `GET /channels/{id}` for an owed parent missing from the inventory |
-| `CopyDebt.Commit` refused re-check day | `Store.commit_day` with `refused` and `rewalk`: the day's mark in the transaction that moves the rewalk |
-| `CopyDebt.UpToDate`, `Owes`, `rcDue` | `debts` (`packages/data/daimon/data/copy/state.py`), the one read of what is owed, by `Store.owed`, the status command and `publish`; a rewalk under way (`rewalk_room` set), or due and not started (`rewalk_due_at` passed), is owed |
-| `CopyDebt.StartRun` with `ScheduleOnlyPublished` FALSE | `data.due_sources` (`packages/core/alembic/versions/0257_copy_work.py`): started and published sources |
-| `CopyDebt.ChatEvent`, `MarkStart`, `MarkCommit` | the chat process's `write_marks` (`daimon.core.directory.marks`): it holds the work rows FOR KEY SHARE in the statement that finds the sources, inserts the marks and commits, with a lock wait of at most 2 s |
-| `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish` (`packages/data/daimon/data/copy/rows.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row |
-| `MarkFlush.Publish`, `DropUnpublished` | the same `publish`; marks are written for started and published sources alike |
-| `ReadFence.Publish`, `ReadCheck` (`pub`) | `publish`; `data.ctx_acls()` hides an unpublished source inside the read's own transaction |
-| `CopyDebt` `Margin` | `LISTING_MARGIN`: a listing from the mark asks from the mark less the margin |
+| `Take`, `Expire` | `Store.take` (`packages/data/daimon/data/copy/store.py`): the lease's times on the database clock, read when the statement runs |
+| `Commit`, `ListCommit` (fence first) | `Store.commit_day`, `Store.listed` (`packages/data/daimon/data/copy/store.py`): `Store.fence` first in every write |
+| `NextVal` | `Store.next_seq` (`packages/data/daimon/data/copy/store.py`) before each page |
+| `Observe` | the Discord runner's inventory lists `last_message_id` (`packages/data/daimon/data/connectors/discord**`); the last day's commit writes it (`DayWrite.head`, `packages/data/daimon/data/copy/state.py`) |
+| `Respond` -2 / -3 | 10003 then `Store.delete_room`; a refusal keeps the mark (`Store.refused_mark`) and holds (`packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/rows.py`) |
+| `ListRespond` -3, `listHeld` | a refused parent or a page that cannot advance (`packages/data/daimon/data/connectors/discord**`); that parent's row in `data.parent_listings` owes its listing (`Store.hold_parent`, `packages/data/daimon/data/copy/store.py`) |
+| `ThreadNewDay`, `FoundT` | a known thread whose `last_message_id` moved is queued again (`packages/data/daimon/data/connectors/discord**`) |
+| `Deadline`, `Crash` | `Deadline.at_boundary`, `ContinueAt` (`packages/data/daimon/data/copy/deadline.py`); a test's kill at a `PausePoint` (`packages/data/daimon/data/copy/worker.py`) |
+| `MarkFlush.Change`, `StartFlush`, `FlushFails` | the chat process's `DataChanges.observe` and `flush` (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
+| `MarkFlush.Collapse` | the overflow to `room_delete` / `room_edit` (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
+| `RoomWalk.Plan` (walk start, end), `Commit` | `Store.walk_restart`, `Store.next_stored_day`, `Store.commit_day` with `walk`, `Store.walk_end` (`packages/data/daimon/data/copy/store.py`): `walk_seq`, `walked_through`, `DELETE ... seq < walk_seq` |
+| `ReadFence.MainPublish`, `HandleInPlace` | `AudienceSync._publish` (`packages/adapters/discord/daimon/adapters/discord/audience_sync.py`), counted read before the mark; `close_rooms(count=)` and `count_change` (`packages/core/daimon/core/stores/audience_facts.py`) on main's counter `discord_audience_state.changes` (`packages/core/alembic/versions/*_discord_audience_changes.py`) |
+| `StartCounting`, `Withdraw`, `StopCounting`, `DirWrite` | the directory hook (`DirectoryHook`, `MainPublication`) and `StoreDirectory`, which implements it (`packages/adapters/discord/daimon/adapters/discord/audience_directory.py`) |
+| `ReadBuild`, `ReadCheck`, `ReadRelease` | `build_audience` (`packages/core/daimon/core/directory/audience.py`); `open_for` and `open_read`, the content query (`packages/data/daimon/data/store/read.py`) |
+| `CopyDebt.StartRun` (rows), `Tick` | `Store.parent_rows` (a row per parent in the inventory, `packages/data/daimon/data/copy/store.py`); `Tick` is the clock passing `rewalk_due_at`, which `debts` reads (`packages/data/daimon/data/copy/state.py`) |
+| `CopyDebt.Plan` StartDaily | `Store.start_daily` (`packages/data/daimon/data/copy/store.py`): `due` on every row and the re-check under way, in one fenced write |
+| `CopyDebt.Plan` list, `Respond`, `Commit` found / stuck / refused | the Discord runner's listing (`packages/data/daimon/data/connectors/discord**`): `Store.db_now` just before the first request; found threads written page by page (`Store.add_pending`), then the parent's row (`Store.listed`; threads before the mark, as `CopyLease`'s `MarkFirst` requires); `Store.hold_parent` (`packages/data/daimon/data/copy/store.py`) |
+| `CopyDebt.Plan` check | the Discord runner: `GET /channels/{id}` for an owed parent missing from the inventory (`packages/data/daimon/data/connectors/discord**`) |
+| `CopyDebt.Commit` refused re-check day | `Store.commit_day` with `refused` and `rewalk` (`packages/data/daimon/data/copy/store.py`): the day's mark in the transaction that moves the rewalk, and nothing else |
+| `CopyDebt.RespondRoom`, `CommitRoom`, the first copy's end | the runner's scan in order (`packages/data/daimon/data/connectors/discord**`); `Store.refused_mark` before anything moves; `Store.end_first_copy` and `scanned_to_head` (`packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/state.py`): the first copy ends only once every listed room is scanned to its head |
+| `CopyDebt.UpToDate`, `Owes`, `rcDue`, `RowsOwe` | `debts` (`packages/data/daimon/data/copy/state.py`), the one read of what is owed, by `Store.owed`, the status command (`packages/data/daimon/data/sources.py`) and `publish`; a rewalk under way (`rewalk_room` set), or due and not started (`rewalk_due_at` passed), is owed |
+| `CopyDebt.StartRun` with `ScheduleOnlyPublished` FALSE | `data.due_sources` (`packages/core/alembic/versions/*_copy_work.py`): started and published sources |
+| `CopyDebt.ChatEvent`, `MarkStart`, `MarkCommit` | the chat process's `write_marks` (`packages/core/daimon/core/directory/marks.py`): it holds the work rows FOR KEY SHARE in the statement that finds the sources, inserts the marks and commits, with a lock wait of at most 2 s |
+| `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish` (`packages/data/daimon/data/copy/rows.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row (`packages/data/daimon/data/copy/store.py`) |
+| `CopyDebt.PubBegin`, `ClockAtStart` | `debts` (`packages/data/daimon/data/copy/state.py`) compares the re-check's due time with `clock_timestamp()`, read once `publish` holds the work row, not the transaction's start |
+| `MarkFlush.Publish`, `DropUnpublished` | the same `publish` (`packages/data/daimon/data/copy/rows.py`); marks are written for started and published sources alike |
+| `ReadFence.Publish`, `ReadCheck` (`pub`) | `publish` (`packages/data/daimon/data/copy/rows.py`); `data.ctx_acls()` (`packages/core/alembic/versions/*_data_store.py`) hides an unpublished source inside the read's own transaction |
+| `CopyDebt` `Margin` | `LISTING_MARGIN` (`packages/data/daimon/data/copy/state.py`): a listing from the mark asks from the mark less the margin |
 
 ## Constants and scaling
 

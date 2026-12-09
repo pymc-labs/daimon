@@ -3,30 +3,20 @@ name: Formal models
 # Model-checks every TLA+ config in formal/expected.tsv with TLC and compares
 # the verdict and the distinct-state count (formal/README.md): a deliberately
 # unsafe config must still find its counterexample, a safe config must stay
-# clean, and no config may explore 0 states. Runs on relevant PR changes and
-# again at the exact main SHA after a relevant merge. The models do not read the
-# code, so changes under formal/ re-run them, and so does a change to the data
-# copy's code that formal/data_copy/README.md maps to its actions;
-# formal/README.md lists which code each model describes. The data copy's
+# clean, and no config may explore 0 states. Runs on every pull request and
+# main push, so neither job's check ever waits; each job asks
+# `scripts/ci/plan.py formal` whether the change touches what it checks and
+# reports success at once when it does not. The models do not read the code:
+# `tlc` checks the models under formal/ but the data copy's, on a change to
+# them; `tlc-data-copy` checks the data copy's, on a change to them or to any
+# file formal/data_copy/README.md maps to a model action. The data copy's
 # models are the largest (up to about six minutes for one config on a fast
 # host), so they run in their own job with a longer limit per config.
 on:
   push:
     branches:
       - main
-    paths:
-      - "formal/**"
-      - ".github/workflows/formal-models.yml"
-      - "packages/data/daimon/data/copy/**"
-      - "packages/core/daimon/core/directory/marks.py"
-      - "packages/core/alembic/versions/*_copy_work.py"
   pull_request:
-    paths:
-      - "formal/**"
-      - ".github/workflows/formal-models.yml"
-      - "packages/data/daimon/data/copy/**"
-      - "packages/core/daimon/core/directory/marks.py"
-      - "packages/core/alembic/versions/*_copy_work.py"
   workflow_dispatch:
 
 permissions:
@@ -42,16 +32,33 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          fetch-depth: 2
+      # On a pull request HEAD is the merge into its base, so HEAD^1 is the base; a
+      # push compares with the commit before it, fetched when the checkout lacks it.
+      # No base (a manual run, a new branch) checks everything.
+      - name: Which models this change touches
+        id: scope
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          if [ -n "$BASE" ] && [ "$BASE" != "HEAD^1" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE" || true
+          fi
+          python3 scripts/ci/plan.py formal --base "$BASE"
+      - if: steps.scope.outputs.models == 'true'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
       - name: Fetch TLC (tla2tools v1.7.4 = TLC 2.19, pinned by sha256)
+        if: steps.scope.outputs.models == 'true'
         run: |
           curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" \
             https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
       - name: Model-check every config against formal/expected.tsv
+        if: steps.scope.outputs.models == 'true'
         env:
           TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
           FORMAL_CHECK_SKIP: data_copy/
@@ -59,7 +66,7 @@ jobs:
           set -o pipefail
           formal/check.sh | tee "$RUNNER_TEMP/formal-check.txt"
       - name: Summary
-        if: always()
+        if: always() && steps.scope.outputs.models == 'true'
         run: |
           { echo '### Formal models'; echo '```'; cat "$RUNNER_TEMP/formal-check.txt" 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -68,16 +75,33 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          fetch-depth: 2
+      # On a pull request HEAD is the merge into its base, so HEAD^1 is the base; a
+      # push compares with the commit before it, fetched when the checkout lacks it.
+      # No base (a manual run, a new branch) checks everything.
+      - name: Which models this change touches
+        id: scope
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          if [ -n "$BASE" ] && [ "$BASE" != "HEAD^1" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE" || true
+          fi
+          python3 scripts/ci/plan.py formal --base "$BASE"
+      - if: steps.scope.outputs.data_copy == 'true'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
       - name: Fetch TLC (tla2tools v1.7.4 = TLC 2.19, pinned by sha256)
+        if: steps.scope.outputs.data_copy == 'true'
         run: |
           curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" \
             https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
           echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
       - name: Model-check the data copy's configs against formal/expected.tsv
+        if: steps.scope.outputs.data_copy == 'true'
         env:
           TLA2TOOLS_JAR: ${{ runner.temp }}/tla2tools.jar
           FORMAL_CHECK_FILTER: data_copy/
@@ -86,6 +110,6 @@ jobs:
           set -o pipefail
           formal/check.sh | tee "$RUNNER_TEMP/formal-check.txt"
       - name: Summary
-        if: always()
+        if: always() && steps.scope.outputs.data_copy == 'true'
         run: |
           { echo '### Formal models: the data copy'; echo '```'; cat "$RUNNER_TEMP/formal-check.txt" 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
