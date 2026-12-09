@@ -4,13 +4,15 @@ install sets it up: the login is not the database's owner, and its right to crea
 there is the group's.
 
 After every step of that walk, every function the data store's migrations and the migrate step
-make has the owner and the callers ``DECLARED`` gives it, read from the catalog."""
+make has the owner and the callers ``DECLARED`` gives it, read from the catalog, and at the
+walk's top the settings too."""
 
 from __future__ import annotations
 
 import re
 import secrets
 from pathlib import Path
+from typing import NamedTuple
 
 from alembic.script import ScriptDirectory
 from daimon.testing.data_template import DataTemplate, MigrateAction, migrate, own_template
@@ -31,48 +33,64 @@ BY_MEANING = "data.search_vectors(text, integer)"
 
 #: The owner the migrations give a function they do not hand to a group.
 LOGIN = "migration login"
+#: The settings every function in scope runs with: a search path nobody can put a table on.
+PINNED = ("search_path=pg_catalog, pg_temp",)
+#: The two searches also run without JIT: the planner overestimates the chunks joined to their
+#: records through the reading policies, so a few thousand days price a search past
+#: `jit_above_cost` and every call would pay to compile it.
+UNCOMPILED = (*PINNED, "jit=off")
+
+
+class Declared(NamedTuple):
+    """A function's owner (``LOGIN`` or a group, without the role prefix), whether it runs with
+    its owner's rights, the groups that may run it besides its owner, and its settings."""
+
+    owner: str
+    definer: bool
+    callers: tuple[str, ...]
+    settings: tuple[str, ...] = PINNED
+
+
 #: Each function of the store's migrations and the migrate step, by schema, name and argument
-#: types: its owner (``LOGIN`` or a group, without the role prefix), whether it runs with its
-#: owner's rights, and the groups that may run it besides its owner. PUBLIC is never one, and a
-#: function missing here fails the walk.
+#: types. PUBLIC is never a caller, and a function missing here fails the walk.
 #:
 #: Trigger functions are not listed: PL/pgSQL refuses to run one outside a trigger, so nobody
 #: can call one whatever its rights (`_IN_SCOPE` keeps any other language's).
-DECLARED: dict[str, tuple[str, bool, tuple[str, ...]]] = {
-    "data.ctx_row()": ("daimon_data_definer", True, ()),
-    "data.ctx_workspace()": ("daimon_data_definer", True, ("daimon_data_read",)),
-    "data.ctx_acls()": ("daimon_data_definer", True, ("daimon_data_read",)),
-    "data.coverage()": ("daimon_data_definer", True, ("daimon_data_read",)),
-    "data.search_text(text, integer)": (LOGIN, False, ("daimon_data_read",)),
-    "data.search_vectors(text, integer)": (LOGIN, False, ("daimon_data_read",)),
-    "data.due_sources(timestamp with time zone)": (
+DECLARED: dict[str, Declared] = {
+    "data.ctx_row()": Declared("daimon_data_definer", True, ()),
+    "data.ctx_workspace()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
+    "data.ctx_acls()": Declared(
         "daimon_data_definer",
         True,
-        ("daimon_data_write",),
+        ("daimon_data_read",),
+        (*PINNED, "plan_cache_mode=force_custom_plan"),
+    ),
+    "data.coverage()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
+    "data.search_text(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
+    "data.search_vectors(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
+    "data.due_sources(timestamp with time zone)": Declared(
+        "daimon_data_definer", True, ("daimon_data_write",)
     ),
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
-    "timestamp with time zone)": (LOGIN, True, ("daimon_data_write",)),
+    "timestamp with time zone)": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_cool(text, text, double precision, timestamp with time zone)": (
-        LOGIN,
-        True,
-        ("daimon_data_write",),
+        Declared(LOGIN, True, ("daimon_data_write",))
     ),
-    "public.discord_budget_refused(text, integer, timestamp with time zone)": (
-        LOGIN,
-        True,
-        ("daimon_data_write",),
+    "public.discord_budget_refused(text, integer, timestamp with time zone)": Declared(
+        LOGIN, True, ("daimon_data_write",)
     ),
 }
 
 #: Every function in ``data``, and every one in ``public`` that was not there below the store's
-#: migration (``:before``, its oids then), with its owner, whether it is SECURITY DEFINER, and
-#: who besides its owner may run it (PUBLIC by that name).
+#: migration (``:before``, its oids then), with its owner, whether it is SECURITY DEFINER, who
+#: besides its owner may run it (PUBLIC by that name), and its settings.
 _IN_SCOPE = """SELECT format('%s.%s(%s)', n.nspname, p.proname, oidvectortypes(p.proargtypes)),
   pg_get_userbyid(p.proowner), p.prosecdef,
   coalesce((SELECT array_agg(CASE WHEN a.grantee = 0 THEN 'PUBLIC'
                                   ELSE pg_get_userbyid(a.grantee) END ORDER BY 1)
      FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
-    WHERE a.privilege_type = 'EXECUTE' AND a.grantee <> p.proowner), '{}')
+    WHERE a.privilege_type = 'EXECUTE' AND a.grantee <> p.proowner), '{}'),
+  coalesce(p.proconfig, '{}')
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE (n.nspname = 'data' OR (n.nspname = 'public' AND p.oid <> ALL(CAST(:before AS oid[]))))
    AND NOT (p.prorettype = 'trigger'::regtype
@@ -96,16 +114,16 @@ async def _public_functions(su: AsyncConnection) -> list[int]:
 
 async def _functions(
     su: AsyncConnection, t: DataTemplate, before: list[int]
-) -> dict[str, tuple[str, bool, tuple[str, ...]]]:
-    """``DECLARED``'s shape for each function in scope, its roles named as there."""
+) -> dict[str, Declared]:
+    """Each function in scope as ``DECLARED`` gives it, its roles named as there."""
 
     def role(name: str) -> str:
         return LOGIN if name == t.migrate_role else name.removeprefix(t.prefix)
 
     found = await su.execute(text(_IN_SCOPE), {"before": before})
     return {
-        sig: (role(owner), definer, tuple(role(g) for g in grantees))
-        for sig, owner, definer, grantees in found.tuples()
+        sig: Declared(role(owner), definer, tuple(role(g) for g in grantees), tuple(settings))
+        for sig, owner, definer, grantees, settings in found.tuples()
     }
 
 
@@ -132,8 +150,8 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
 ) -> None:
     """A template's database is handed to a group the migration login inherits, migrated down
     past the store's migration, up one migration at a time, and down again, then handed back.
-    After every step, each function in scope is as ``DECLARED``, and at the top every declared
-    one exists. Where pgvector is installed, the upgrade's migrate step adds the search by
+    After every step, each function in scope has the owner and callers ``DECLARED`` gives it;
+    at the top, every declared one exists with its settings. Where pgvector is installed, the upgrade's migrate step adds the search by
     meaning. The template and its roles are the test's own: a downgrade past the store's
     migration takes back the grants its upgrade lent the migration login, server-wide."""
     async with own_template(data_template) as t:
@@ -191,11 +209,14 @@ async def _walk(t: DataTemplate) -> None:
                 for action, revision in steps:
                     await migrate(t, name, action, revision)
                     found = await _functions(su, t, before)
-                    assert found == {s: DECLARED.get(s, "undeclared") for s in found}, (
-                        f"{action} {revision}"
-                    )
+                    rights = {s: f[:3] for s, f in found.items()}
+                    assert rights == {
+                        s: DECLARED[s][:3] if s in DECLARED else "undeclared" for s in found
+                    }, f"{action} {revision}"
                     if revision == t.revision:
-                        assert set(found) | (set() if offered else {BY_MEANING}) == set(DECLARED)
+                        assert found == {
+                            s: d for s, d in DECLARED.items() if offered or s != BY_MEANING
+                        }
                         assert await _state(su) == (revision, True, True, True, offered)
                 assert await _state(su) == (down, False, False, False, False)
             finally:

@@ -404,18 +404,18 @@ _VIEW = """SELECT pg_get_userbyid(c.relowner), array_to_string(c.reloptions, ','
 async def test_the_search_objects_keep_the_rules_of_their_siblings(
     data_template: DataTemplate, world: World, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
-    """Both search functions run with their caller's rights on a fixed search path, and only
-    the read role may run them. The view of the embeddings belongs to the view owner, is a
-    security barrier and only the read role reads it. The read role reaches what a plain read
-    does and the two searches: never the table or its embedding column. The table still
-    refuses TRUNCATE, and the writer still writes only its workspace's chunks."""
+    """Both search functions run with their caller's rights on a fixed search path without
+    JIT, and only the read role may run them. The view of the embeddings belongs to the view
+    owner, is a security barrier and only the read role reads it. The read role reaches what a
+    plain read does and the two searches: never the table or its embedding column. The table
+    still refuses TRUNCATE, and the writer still writes only its workspace's chunks."""
     vectors = await has_vectors(app)
     reader = data_template.group("daimon_data_read")
     async with owner.connect() as conn:
         functions = (await conn.execute(text(_FUNCTIONS))).all()
         reaches = set((await conn.execute(text(_READER_REACHES), {"r": reader})).scalars())
         view = (await conn.execute(text(_VIEW), {"r": reader})).one_or_none()
-    rule = (False, "s", "search_path=pg_catalog, pg_temp", f"{reader}=EXECUTE")
+    rule = (False, "s", "search_path=pg_catalog, pg_temp;jit=off", f"{reader}=EXECUTE")
     want = {"data.search_text(text,integer)": rule}
     if vectors:
         want["data.search_vectors(text,integer)"] = rule

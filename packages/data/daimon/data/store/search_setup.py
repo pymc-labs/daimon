@@ -70,10 +70,17 @@ def _function(schema: str) -> str:
 """
 
 
+#: The search by meaning's comment in the catalog: why it runs with ``jit = off``, as
+#: ``data.search_text`` does (migration ``search_jit_off``).
+_WHY_NO_JIT = (
+    "jit = off: the planner overestimates the chunks joined to their records through the "
+    "reading policies, so a few thousand days price this search past jit_above_cost and every "
+    "call would pay to compile it."
+)
 _CREATE_FUNCTION = (
     "CREATE FUNCTION data.search_vectors(q text, lim integer) "
     "RETURNS TABLE (record_id uuid, title text, chunk_text text, score real) "
-    "LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $search$"
+    "LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp SET jit = off AS $search$"
     "{body}$search$"
 )
 #: Each grant on an object, but its owner's, as `role=PRIVILEGE`, in order.
@@ -216,7 +223,7 @@ def _expected_function(schema: str) -> _FunctionState:
         volatility="s",
         language="sql",
         result="TABLE(record_id uuid, title text, chunk_text text, score real)",
-        config=("search_path=pg_catalog, pg_temp",),
+        config=("search_path=pg_catalog, pg_temp", "jit=off"),
         grants=(f"{reader_role()}=EXECUTE",),
         source=_function(schema),
     )
@@ -343,6 +350,7 @@ def _make_function(conn: Connection, schema: str, found: _FunctionState | None) 
     for statement in (
         f"DROP FUNCTION IF EXISTS {VECTOR_SEARCH}",
         _CREATE_FUNCTION.format(body=_function(schema)),
+        f"COMMENT ON FUNCTION {VECTOR_SEARCH} IS '{_WHY_NO_JIT}'",
         f"REVOKE ALL ON FUNCTION {VECTOR_SEARCH} FROM PUBLIC",
         f"GRANT EXECUTE ON FUNCTION {VECTOR_SEARCH} TO {reader_role()}",
     ):
