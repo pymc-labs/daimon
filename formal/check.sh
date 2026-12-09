@@ -6,7 +6,8 @@
 #
 # Usage: formal/check.sh
 # Set FORMAL_CHECK_FILTER to part of a registry directory or dir/config (for
-# example, github_connect_cancel) to run only the matching configs.
+# example, github_connect_cancel) to run only the matching configs, and
+# FORMAL_CHECK_SKIP to leave out the matching ones.
 # Needs java (17+) and TLA2TOOLS_JAR (default: formal/tla2tools.jar), the
 # tla2tools v1.7.4 release pinned in formal/README.md.
 #
@@ -176,6 +177,7 @@ select_rows() {
   while IFS=$'\t' read -r dir spec cfg expect expect_states flags _note; do
     [[ -z "${dir}" || "${dir}" == \#* ]] && continue
     [[ -n "${FORMAL_CHECK_FILTER:-}" && "$dir/$cfg" != *"$FORMAL_CHECK_FILTER"* ]] && continue
+    [[ -n "${FORMAL_CHECK_SKIP:-}" && "$dir/$cfg" == *"$FORMAL_CHECK_SKIP"* ]] && continue
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$dir" "$spec" "$cfg" "$expect" "$expect_states" "$flags"
   done < expected.tsv | sort -t $'\t' -k5,5nr -s
 }

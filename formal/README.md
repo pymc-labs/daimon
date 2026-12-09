@@ -73,7 +73,8 @@ formal/check.sh    # several minutes, depending on host
 
 `check.sh` guards every TLC run: it kills TLC when a config's metadir grows
 past `TLC_MAX_META_MB` (default 2048) or the run takes longer than
-`TLC_TIMEOUT_S` (default 480 s, under the CI job limit). Each config's metadir
+`TLC_TIMEOUT_S` (default 480 s, under the CI job limit; the data copy's job
+allows 1,500 s). Each config's metadir
 is deleted when its run ends. Both variables must be positive whole numbers,
 and anything else, such as `2G`, is refused. A killed run fails its row with
 the reason (`DISK GUARD …` or `TIMEOUT …`). The guard needs GNU coreutils
@@ -90,8 +91,9 @@ has been found", so a verdict-only check would pass it as clean. TLC runs with
 one worker, so the counts are deterministic; when you change a model on
 purpose, copy the new count from the `check.sh` output into `expected.tsv`. The
 [`formal-models`](../.github/workflows/formal-models.yml) workflow runs it on
-pull requests that touch `formal/`; it does not read the code, so it will not
-re-run when the code a model describes changes. When you change that code, update the matching model action; when you close a gap,
+pull requests that touch `formal/` or the data copy's code. It does not read
+other code, so it does not re-run when the code another model describes changes.
+When you change that code, update the matching model action; when you close a gap,
 add a safe configuration expected `clean` and keep the unsafe one expected
 `violates:…`. Add every new configuration, with its state count, to
 `expected.tsv`.
