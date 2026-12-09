@@ -443,15 +443,17 @@ data_copy	MarkFlush	MarkFlushPendingOnlyLimit	violates:BoundedMemory	93	-	the li
 data_copy	MarkFlush	MarkFlushExitDropsInFlight	violates:CleanExitLosesNothing	549	-	shutdown exits once nothing waits, dropping the batch in flight
 data_copy	MarkFlush	MarkFlushDropUnpublished	violates:ShownDeleteKept	481	-	marks dropped while the source is unreadable, then publish
 data_copy	MarkFlush	MarkFlushWindow	violates:HiddenFromEvent	5	-	witness: hiding starts at the mark's commit
-data_copy	ReadFence	ReadFenceBoundary	violates:NoReadAfterDiscord	4906	-	witness: Discord's event to main's commit stays open
-data_copy	ReadFence	ReadFenceFirstRead	violates:FirstReadWaitsForMain	1795	-	witness: the first read after publish uses the directory already live
-data_copy	ReadFence	ReadFenceFromPublish	clean	119914	-	the alternative: counting starts at publication (the first read waits for main)
-data_copy	ReadFence	ReadFence	clean	348448	-	check then release; counting on and off; the directory generation; publication in the read's own check
-data_copy	ReadFence	ReadFenceMainToday	violates:NoReadAfterMainHandled	4016	-	main today: a close in place writes nothing
-data_copy	ReadFence	ReadFenceNone	violates:NoReadAfterMainHandled	4726	-	the slice's directory check alone
-data_copy	ReadFence	ReadFencePublishFirst	violates:NoReadAfterMainHandled	4548	-	a publication from a main read made before counting
-data_copy	ReadFence	ReadFenceRelease	violates:NoReleaseAfterMainHandled	10026	-	witness: a read checked before main's commit releases after it
-data_copy	ReadFence	ReadFenceStopFirst	violates:NoReadAfterMainHandled	22759	-	counting stops before the directory is withdrawn
+data_copy	ReadFence	ReadFenceBoundary	violates:NoReadAfterDiscord	89086	-	witness: Discord's event to main's commit stays open
+data_copy	ReadFence	ReadFenceFirstRead	violates:FirstReadWaitsForMain	5355	-	witness: the first read after publish uses the directory already live
+data_copy	ReadFence	ReadFenceFromPublish	clean	1630520	-	the alternative: counting starts at publication (the first read waits for main)
+data_copy	ReadFence	ReadFence	clean	4840102	-	open, rows, then release under main's helper; counting on and off; a lapse; publication in the read's own check
+data_copy	ReadFence	ReadFenceMainToday	violates:NoReadAfterMainHandled	15255	-	main before the counter: a close in place writes nothing
+data_copy	ReadFence	ReadFenceNone	violates:NoReadAfterMainHandled	17781	-	the slice's directory check alone
+data_copy	ReadFence	ReadFenceNoRelease	violates:NoReleaseAfterLapse	88825	-	a direct entry with main bound and no check after the rows
+data_copy	ReadFence	ReadFencePublishFirst	violates:NoReadAfterMainHandled	12517	-	a publication from a main read made before counting
+data_copy	ReadFence	ReadFenceRelease	violates:NoReleaseAfterMainHandled	190571	-	witness: main's commit between the release's statement and its return
+data_copy	ReadFence	ReadFenceSampleFirst	violates:NoReleaseAfterLapse	381669	-	the release's time taken before its statement
+data_copy	ReadFence	ReadFenceStopCounting	violates:NoReadAfterMainHandled	40010	-	counting stops when Demo chat is turned off
 data_copy	RoomWalk	RoomWalkAnySeq	violates:DeleteHidden	47508	-	the walk's end clears a newer mark
 data_copy	RoomWalk	RoomWalk	clean	168452	-	whole-room marks: out-of-order days, continuations, a second mark
 data_copy	RoomWalk	RoomWalkCommitted	violates:DeleteHidden	12796	-	a walk covering days up to the scan position only

@@ -17,8 +17,10 @@ Six models of the copy of a Discord server into the data store:
   A whole-room delete also hides the room's threads, so its walk's end leaves it while a
   thread holds a stored day and asks Discord for the room (`Store.walk_end`); that is carried
   by tests in `packages/data/tests/test_room_readiness.py` and `test_discord_copy.py`.
-- `ReadFence.tla`: a read after main withdraws or closes a server's facts, Demo chat turned
-  on and off (when main counts), and the source's publication in the read's own check.
+- `ReadFence.tla`: a read after main withdraws or closes a server's facts, or lets them lapse,
+  Demo chat turned on and off (when main counts), and the source's publication in the read's
+  own check. The read opens, reads its rows, then checks once more before release; the
+  clock is read after each check's statement.
 - `CopyDebt.tla`: what a source owes after a refusal, and when it may say "up to date": the
   archived listing per parent room (two parents, one dropped and back, one first seen late), a
   refused re-check day, a listing that cannot page forward, a restart. Copy first, publish
@@ -89,9 +91,9 @@ otherwise). Name the file of any code you map to an action here.
 | `MarkFlush.Collapse` (`CountInFlight`) | `DataChanges._bound` and `Keys.collapse`: past `limit` day keys, waiting and being written, the waiting ones go to `room_delete` / `room_edit` (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
 | `MarkFlush.Close`, `Exit` | `DataChanges.close`, after the gateway has closed: no more keys, the write in flight first, then what waits, until nothing is held or `close_s` (past it, a `Crash`) (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
 | `RoomWalk.Plan` (walk start, end), `Commit` | `Store.walk_restart`, `Store.next_stored_day`, `Store.commit_day` with `walk`, `Store.walk_end` (`packages/data/daimon/data/copy/store.py`): `walk_seq`, `walked_through`, `DELETE ... seq < walk_seq` |
-| `ReadFence.MainPublish`, `HandleInPlace` | `AudienceSync._publish` (`packages/adapters/discord/daimon/adapters/discord/audience_sync.py`), counted read before the mark; `close_rooms(count=)` and `count_change` (`packages/core/daimon/core/stores/audience_facts.py`) on main's counter `discord_audience_state.changes` (`packages/core/alembic/versions/*_discord_audience_changes.py`) |
-| `StartCounting`, `Withdraw`, `StopCounting`, `DirWrite` | the directory hook (`DirectoryHook`, `MainPublication`) and `StoreDirectory`, which implements it (`packages/adapters/discord/daimon/adapters/discord/audience_directory.py`) |
-| `ReadBuild`, `ReadCheck`, `ReadRelease` | `build_audience` (`packages/core/daimon/core/directory/audience.py`); `open_for` and `open_read`, the content query (`packages/data/daimon/data/store/read.py`) |
+| `ReadFence.MainPublish`, `HandleInPlace`, `Renew` | `AudienceSync._publish` (`packages/adapters/discord/daimon/adapters/discord/audience_sync.py`), counted read before the mark; `close_rooms(count=)` and `count_change` (`packages/core/daimon/core/stores/audience_facts.py`) on main's counter `discord_audience_state.changes` (`packages/core/alembic/versions/*_discord_audience_changes.py`) |
+| `StartCounting`, `TurnOff`, `DirWrite` | the directory hook (`DirectoryHook`, `MainPublication`, `packages/adapters/discord/daimon/adapters/discord/audience_directory.py`) and `StoreDirectory`, which implements it (`packages/adapters/discord/daimon/adapters/discord/directory_store.py`): counting, once started, goes on; the switch is read in the write's transaction (`publish_discord_directory`, `packages/core/daimon/core/directory/discord.py`) |
+| `ReadBuild`, `ReadOpen`, `ReadRows`, `ReleaseFetch`, `ReadRelease` | `build_audience` (`packages/core/daimon/core/directory/audience.py`); `read_for`: `main_set`, the rows, `check_release` (`packages/data/daimon/data/store/read.py`); every statement under `data.ctx_row()` (`packages/core/alembic/versions/*_directory_fence.py`) |
 | `CopyDebt.StartRun` (rows), `Tick` | `Store.parent_rows` (a row per parent in the inventory, `packages/data/daimon/data/copy/store.py`); `Tick` is the clock passing `rewalk_due_at`, which `debts` reads (`packages/data/daimon/data/copy/publication.py`) |
 | `CopyDebt.Plan` StartDaily | `Store.start_daily` (`packages/data/daimon/data/copy/store.py`): `due` on every row and the re-check under way, in one fenced write |
 | `CopyDebt.Plan` list, `Respond`, `Commit` found / stuck / refused | `DiscordRun._list_parent` (`packages/data/daimon/data/connectors/discord**`): `Store.db_now` just before the first request; found threads written page by page (`Store.add_pending`), then the parent's row (`Store.listed`; threads before the mark, as `CopyLease`'s `MarkFirst` requires); `Store.hold_parent` (`packages/data/daimon/data/copy/store.py`) |
@@ -109,7 +111,7 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish(complete=True)` (`packages/data/daimon/data/copy/publication.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row (`packages/data/daimon/data/copy/store.py`) |
 | `CopyDebt.PubBegin`, `ClockAtStart` | `debts` (`packages/data/daimon/data/copy/publication.py`) compares the re-check's due time with `clock_timestamp()`, read once `publish` holds the work row, not the transaction's start |
 | `MarkFlush.Publish`, `DropUnpublished` | `publish(complete=True)` (`packages/data/daimon/data/copy/publication.py`), published only when no mark is owed; ordinary `publish` is `ReadReady.Publish`. Marks are written for started and published sources alike |
-| `ReadFence.Publish`, `ReadCheck` (`pub`) | `publish` (`packages/data/daimon/data/copy/publication.py`); `data.ctx_acls()` (`packages/core/alembic/versions/*_data_store.py`) hides an unpublished source inside the read's own transaction |
+| `ReadFence.Publish`, `ReadOpen` (`pub`) | `publish` (`packages/data/daimon/data/copy/publication.py`); `data.ctx_acls()` (`packages/core/alembic/versions/*_data_store.py`) hides an unpublished source inside the read's own transaction |
 | `ReadReady.Read` (both readers), `Complete`, `Shown` | the `records` and `chunks` policies, `data.open_rooms`, `data.room_state`, `data.parent_state` and `data.coverage()` (`packages/core/alembic/versions/*_room_readiness.py`); `read_demo` asks `coverage` before and after the content (`packages/data/daimon/data/read_tool.py`); the tool puts the notice after the records (`packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py`) |
 | `ReadReady.Publish` | `publish` (`packages/data/daimon/data/copy/publication.py`): the work row FOR UPDATE, then `published` only from `started`; no read of `debts` unless `complete` |
 | `ReadReady.ForumRefuse`, `ForumFail`, `ForumOk` | `Store.hold_parent` with `no_access`, kept by every other failure, and `Store.listed`, which alone clears it (`packages/data/daimon/data/copy/store.py`), from `DiscordRun._list_parent` and `_check_parent` (`packages/data/daimon/data/connectors/discord**`) |
@@ -142,6 +144,7 @@ otherwise). Name the file of any code you map to an action here.
 | `CleanExitLosesNothing` (MarkFlush) | a delete the process observed is not lost at a clean exit, only at a crash or past the shutdown deadline |
 | `DeleteHidden` (RoomWalk) | a stored day older than a marked delete is hidden by its own or the room's delete mark |
 | `NoReadAfterMainHandled` | a read whose check runs after main's commit is not authorised |
+| `NoReleaseAfterLapse` (ReadFence) | no read releases rows when a statement of it found main's facts lapsed |
 | `PublishedAtBoundary` (CopyDebt) | when the publication commits, the first copy is complete (each of its rooms stored as Discord holds it through the head the run that ended it listed, or ended by Discord's no-access answer to that room, not the bot's loss of the server, with its stored days hidden), some room was read if the server has a channel, no thread ended by the server's loss is taken as the thread's own, the source is not stopped, nothing committed before it is owed, no re-check was owed at its check's instant, and every change whose mark write had started is read or marked |
 | `ShownDeleteKept` (MarkFlush) | while the source is readable, an observed delete is hidden by a mark or still in memory |
 | `HeadProven` (CopyDebt) | every day of a `scanned` room up to the head it recorded is stored |
@@ -183,15 +186,17 @@ otherwise). Name the file of any code you map to an action here.
 | `RoomWalkAnySeq` | violates `DeleteHidden` | 47,508 | the walk's end clears a newer mark |
 | `RoomWalkNoReset` | violates `DeleteHidden` | 66,646 | a restarted walk resumes where it got to |
 | `RoomWalkInMemory` | violates (liveness) | 1,066 | the walk's position in the run's memory |
-| `ReadFence` | clean | 348,448 | the design: check, release, counting on and off, publication |
-| `ReadFenceFromPublish` | clean | 119,914 | the alternative: counting starts at publication; `FirstReadWaitsForMain` holds |
-| `ReadFenceFirstRead` | violates `FirstReadWaitsForMain` | 1,795 | witness: the design's first read after publish uses the directory already live |
-| `ReadFenceNone` | violates `NoReadAfterMainHandled` | 4,726 | the slice's directory check alone |
-| `ReadFenceMainToday` | violates `NoReadAfterMainHandled` | 4,016 | main today: a close in place writes nothing |
-| `ReadFencePublishFirst` | violates `NoReadAfterMainHandled` | 4,548 | publishing from a main read made before counting |
-| `ReadFenceStopFirst` | violates `NoReadAfterMainHandled` | 22,759 | counting stopped before the withdrawal |
-| `ReadFenceRelease` | violates `NoReleaseAfterMainHandled` | 10,026 | witness: a read checked before main's commit finishes after it |
-| `ReadFenceBoundary` | violates `NoReadAfterDiscord` | 4,906 | witness: Discord's event to main's commit |
+| `ReadFence` | clean | 4,840,102 | the design: open, rows and release, a lapse, counting on and off, publication |
+| `ReadFenceFromPublish` | clean | 1,630,520 | the alternative: counting starts at publication; `FirstReadWaitsForMain` holds |
+| `ReadFenceFirstRead` | violates `FirstReadWaitsForMain` | 5,355 | witness: the design's first read after publish uses the directory already live |
+| `ReadFenceNone` | violates `NoReadAfterMainHandled` | 17,781 | the slice's directory check alone |
+| `ReadFenceMainToday` | violates `NoReadAfterMainHandled` | 15,255 | main before the counter: a close in place writes nothing |
+| `ReadFencePublishFirst` | violates `NoReadAfterMainHandled` | 12,517 | publishing from a main read made before counting |
+| `ReadFenceStopCounting` | violates `NoReadAfterMainHandled` | 40,010 | counting stops when Demo chat is turned off |
+| `ReadFenceNoRelease` | violates `NoReleaseAfterLapse` | 88,825 | a direct entry with main bound: no check after the rows |
+| `ReadFenceSampleFirst` | violates `NoReleaseAfterLapse` | 381,669 | the release's time taken before its statement |
+| `ReadFenceRelease` | violates `NoReleaseAfterMainHandled` | 190,571 | witness: main's commit between the release's statement and its return |
+| `ReadFenceBoundary` | violates `NoReadAfterDiscord` | 89,086 | witness: Discord's event to main's commit |
 | `CopyDebt` | clean | 7,100,793 | the design: 2 parents, 1 event, 3 moves, a refusal, a stuck listing, a crash, a tick, Discord's clock 2 behind, margin 2, publish at any point |
 | `CopyDebtDelete` | clean | 9,250,501 | the same with a deleted parent, 2 moves, 2 refusals and no stuck listing |
 | `CopyDebtPublish` | clean | 929,557 | publish against 2 of the chat process's marks, a move, a refusal, a crash, a tick at any moment, and the first copy's room |
@@ -283,6 +288,11 @@ Each counterexample, and the change it forced:
   directory's own generation (the slice's `open_read` already checks it; the model lacked it).
   With it, a fence on the directory's recorded mark is equivalent to the fence on the
   audience's, so an earlier `ReadFenceOnDirectory` is dropped.
+- With strict refusal the directory has no withdrawal of its own, and counting never stops
+  once started: StopCounting shows why (off, a change closed in place moves no mark, on
+  again, and the read passes on the directory's old set). NoRelease and SampleFirst show
+  the release's two parts: a read that lapses after its open, and a release that judges
+  freshness on a time taken before its statement.
 - GoneRefused: a 403 when confirming a deleted thread clears its mark. Forced: 403 keeps it.
 - ListRefused: a refused first listing moves the mark; the thread is never found. Forced: the
   mark moves only after a complete listing.
