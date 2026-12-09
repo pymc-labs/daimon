@@ -11,8 +11,9 @@ every call:
   line's connection to it (`families_on`).
 
 Anywhere else a family's tools leave `tools/list` and the catalogue `search_tools` ranks, and
-a call by name, direct or through `call_tool`, is answered as for a tool the server does not
-have. Nothing is cached: the next listing or call shows a change.
+a call by name, direct or through `call_tool`, is refused in plain words (`NOT_ON`), the line
+the tool itself gives where its family is off. Nothing is cached: the next listing or call
+shows a change.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from typing import Final
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import turned_off_here
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.core.extend import Loaded
 from daimon.core.features.tool_gate import ADDON_FEATURE
 from daimon.core.ids import TenantId
@@ -75,7 +77,7 @@ class FamilyGateMiddleware(Middleware):
         if family is not None:
             origin = (context.message.arguments or {}).get("origin_context_id")
             if family not in await self._offered(context.fastmcp_context, origin):
-                raise ToolError(f"Unknown tool: {name!r}")
+                raise ToolError(NOT_ON)
         return await call_next(context)
 
     async def on_list_tools(

@@ -10,6 +10,7 @@ needs one, is passed in as the catalogue the server finds (``found``).
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack
@@ -258,7 +259,7 @@ async def test_a_family_dropped_from_the_file_leaves_the_same_chat_session(
 ) -> None:
     """In one chat session, alice finds the notes tool by tool search and uses it. A revision
     then drops notes from the file: the same session no longer finds it, and a call, through
-    the search's own call or by name, is refused as an unknown tool."""
+    the search's own call or by name, is refused with the plain not-on line."""
     w = await turned_on(workspace, "alice")
     rt = w.runtime()
     proxied = {"name": TOOL, "arguments": {"query": ""}}
@@ -270,9 +271,9 @@ async def test_a_family_dropped_from_the_file_leaves_the_same_chat_session(
         assert "draft plan" in tool_text(await client.call_tool("call_tool", proxied))
         await w.apply(families=[])
         assert TOOL not in tool_text(await client.call_tool("search_tools", {"query": "notes"}))
-        with pytest.raises(ToolError, match=f"Unknown tool: '{TOOL}'"):
+        with pytest.raises(ToolError, match=re.escape(NOT_ON)):
             await client.call_tool("call_tool", proxied)
-        with pytest.raises(ToolError, match=f"Unknown tool: '{TOOL}'"):
+        with pytest.raises(ToolError, match=re.escape(NOT_ON)):
             await client.call_tool(TOOL, {"query": ""})
 
 
@@ -291,8 +292,9 @@ NOT_OFFERED: Mapping[str, Mapping[str, Any]] = {
 async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: str) -> None:
     """The family is listed and runs where the file names it, its connection is bound to it,
     Demo chat is on and the turn is not native. Anywhere else it is not listed, and a call by
-    its name is refused as an unknown tool before any adapter is built. The tool itself, called
-    past the gate where the file or the binding leaves the family off, says it isn't on here."""
+    its name is refused with the plain not-on line before any adapter is built. The tool
+    itself, called past the gate where the file or the binding leaves the family off, says the
+    same."""
     missing = NOT_OFFERED.get(case, {})
     await workspace.apply(families=missing.get("families", [LINE]))
     bound = missing.get("bound", "notes")
@@ -314,7 +316,7 @@ async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: s
             assert len(built.bindings) == 1
             return
         assert TOOL not in listed
-        with pytest.raises(ToolError, match=f"Unknown tool: '{TOOL}'"):
+        with pytest.raises(ToolError, match=re.escape(NOT_ON)):
             await client.call_tool(TOOL, {"query": ""})
         if "families" in missing or "bound" in missing:
             [decl] = found.families
