@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING
 
 from daimon.core.audience import PUBLIC, AccessExpr, scope
 from daimon.core.ids import HolderKey, RecordId, SourceId, TenantId
-from daimon.core.ma_identity import discord_workspace
 from daimon.data.store import (
     CHAT_WINDOW,
     Publication,
@@ -125,14 +124,13 @@ def reads(expr: AccessExpr, held: Set[HolderKey]) -> bool:
     return all(any(h in have for h in clause) for clause in expr.clauses)
 
 
-async def add_workspace(owner: AsyncEngine, guild: str | None = None) -> TenantId:
-    """A workspace, as main records one, written by main's own login: the Discord server
-    ``guild``'s own, or a new one."""
-    tenant_id = discord_workspace(guild) if guild else TenantId(uuid.uuid4())
+async def add_workspace(owner: AsyncEngine) -> TenantId:
+    """A workspace, as main records one, written by main's own login."""
+    tenant_id = TenantId(uuid.uuid4())
     async with owner.begin() as conn:
         await conn.execute(
             text("INSERT INTO tenants (id, platform, external_id) VALUES (:i, 'discord', :e)"),
-            {"i": tenant_id, "e": guild or str(tenant_id)},
+            {"i": tenant_id, "e": str(tenant_id)},
         )
     return tenant_id
 

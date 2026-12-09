@@ -10,10 +10,12 @@ page gives it.
 from __future__ import annotations
 
 import asyncio
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from types import ModuleType
 from typing import NoReturn
 
 import click
@@ -23,8 +25,9 @@ import pytest_asyncio
 import typer
 from daimon.adapters.cli.commands import sources as sources_cli
 from daimon.adapters.discord.data_changes import store_writer
+from daimon.core import ma_identity
 from daimon.core.config import DiscordSettings
-from daimon.core.ids import SourceId, discord_room
+from daimon.core.ids import SourceId, TenantId, discord_room
 from daimon.core.ma_identity import discord_workspace
 from daimon.data.copy import Debts, Mark, ParentListing, SourceWork, Store, Worker
 from daimon.data.marks import MarkIn
@@ -601,15 +604,32 @@ async def test_the_token_is_never_in_a_log_or_a_row(
             assert SECRET not in str(got), table
 
 
+def _move_server(monkeypatch: pytest.MonkeyPatch, workspace: TenantId) -> None:
+    """`discord_workspace` places the stand-in's server in `workspace`, wherever a module
+    took the function. A module that works the workspace out another way, or calls the
+    function and drops its answer, still finds the server's usual one."""
+    usual = ma_identity.discord_workspace
+
+    def moved(guild_id: int | str) -> TenantId:
+        return workspace if str(guild_id) == GUILD else usual(guild_id)
+
+    for module in list(sys.modules.values()):
+        if isinstance(module, ModuleType) and vars(module).get("discord_workspace") is usual:
+            monkeypatch.setattr(module, "discord_workspace", moved)
+
+
 async def test_the_sources_command_prints_status_and_publish(
     data_db: DataDb, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """`daimon sources status` and `publish` through the command line's own path: the
-    deployment's settings and main's database for the workspace, the server's own by
-    `--guild`, or by `--tenant` beside it or alone. The chat process's writer marks the source
-    those commands act on. The store's login check at open is core's, tested there; here the
-    store is the test's login."""
-    async with discord_env(data_db, publication=None, servers_own=True) as bare:
+    """`daimon sources` through the command line's own path: the deployment's settings and
+    main's database for the workspace, the server's own by `--guild`, or by `--tenant` beside
+    it or alone. The chat process's writer marks the source those commands act on. The
+    server's workspace is moved to another one, as `discord_workspace` would place a server
+    living in a chosen workspace: every command and the writer follow it, so each takes the
+    workspace that function gives. The store's login check at open is core's, tested there;
+    here the store is the test's login."""
+    async with discord_env(data_db, publication=None) as bare:
+        _move_server(monkeypatch, bare.tenant)
         main = bare.owner.url.render_as_string(hide_password=False)
         store = bare.app.url.render_as_string(hide_password=False)
         settings = SETTINGS.model_validate(
@@ -619,10 +639,24 @@ async def test_the_sources_command_prints_status_and_publish(
         async def opened(_settings: object, _main: object) -> AsyncEngine:
             return create_async_engine(store)
 
+        acted_in: list[TenantId] = []
+
+        async def start(_s: object, place: Place, _store: object, _ex: object) -> list[str]:
+            acted_in.append(place.tenant)  # the rest of `start` asks Discord: tested above
+            return []
+
+        async def act(_store: AsyncEngine, workspace: TenantId) -> list[str]:
+            acted_in.append(workspace)
+            return []
+
         monkeypatch.setattr(sources_cli, "load_settings", lambda: settings)
         monkeypatch.setattr(sources_cli, "open_data_store", opened)
+        monkeypatch.setattr(sources_cli, "start", start)
         tenant = str(bare.tenant)
         await sources_cli.run_status(None, GUILD, as_json=False)
+        await sources_cli.run_start(None, GUILD, [])
+        await sources_cli.run_lifecycle(None, GUILD, act)
+        assert acted_in == [bare.tenant, bare.tenant]
         await bare.add_source()
         await sources_cli.run_publish(tenant, GUILD, complete=True)
         await sources_cli.run_status(tenant, None, as_json=True)
