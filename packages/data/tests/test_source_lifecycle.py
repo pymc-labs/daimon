@@ -438,7 +438,8 @@ _HELD = text(
 #: `RESET` so that a table dropped from it fails, and the columns of each it keeps, beside each
 #: row's key and workspace: which room a position is of and when each row was made, what a
 #: parent's last listing was refused and when it is due, a mark's change and walk, every found
-#: thread, and the schedule, the order of the kinds, the lease and the server's answers.
+#: thread, and the schedule, the order of the kinds, the lease and the server's answers, and
+#: when its last run ended (its place among the sources, not how far its copy got).
 _KEPT: Final = {
     "copy_positions": {"channel_id", "born"},
     "parent_listings": {"name", "due", "held_reason", "held_since", "access", "born"},
@@ -452,6 +453,7 @@ _KEPT: Final = {
         "lease_epoch",
         "lease_holder",
         "lease_until",
+        "run_ended_at",
         "server_cannot_read",
         "server_channels",
         "all_excluded",

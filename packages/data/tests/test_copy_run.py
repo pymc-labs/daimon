@@ -30,6 +30,7 @@ from daimon.data.copy import (
     Store,
 )
 from daimon.testing.copy_env import Clock, CopyEnv, Hold, Killed, make_copy_env
+from daimon.testing.copy_runner import WorldRun
 from daimon.testing.copy_world import Provider, Room
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -1053,6 +1054,35 @@ async def test_the_loop_naps_while_discord_makes_it_wait_and_a_fresh_mark_waits_
     await asyncio.wait_for(worker.loop(stop), 30)
     assert await env.lease_epoch() == taken + 2, "one run held by the wait, one after it"
     assert (await env.stored())[(room.key, D1)] == ["edited"] and await marks(env) == []
+
+
+async def test_a_server_with_a_fresh_mark_every_run_cannot_keep_another_waiting(
+    env: CopyEnv,
+) -> None:
+    """Of the sources with work due, the one whose last run ended longest ago goes first: a
+    server whose every run ends done with a fresh mark already waiting does not keep another
+    server's first copy, which continued earlier, from its turn within two runs."""
+    other = await make_copy_env(env.app, env.owner)
+    room = general(env.world, D1)
+    general(other.world, D1)
+    await env.settle()
+    await other.sql(
+        "UPDATE data.source_work SET continue_at = :c WHERE source_id = :s",
+        c=env.clock.now() - timedelta(minutes=1),
+    )
+    worlds = {env.source: env.world, other.source: other.world}
+    worker = env.worker()
+    worker.runners = {"discord": lambda deps: WorldRun(deps, worlds[deps.lease.source])}
+    every = worker.store.due
+
+    async def due() -> tuple[tuple[TenantId, SourceId], ...]:  # other tests' sources wait
+        return tuple(d for d in await every() if d[1] in worlds)
+
+    worker.store.due = due  # pyright: ignore[reportAttributeAccessIssue]
+    for _ in range(2):
+        await env.mark("edit", room.channel_id, D1)
+        assert await worker.once() == "done"
+    assert await other.lease_epoch() == 1, "the other server's turn came"
 
 
 # --- the slow sweep of older days ---------------------------------------------------------

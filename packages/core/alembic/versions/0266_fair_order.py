@@ -30,7 +30,10 @@ still write it; nothing here reads it.
 
 `data.due_sources` keeps its signature: a source with a continuation is woken by a fresh mark
 unless the wait is Discord's or the budget's; a refused mark is work once its wait is over; a
-pass for new messages under way is work, and so is the sweep once its `sweep_due_at` comes.
+pass for new messages under way is work, and so is the sweep once its `sweep_due_at` comes. Of
+the sources it returns, the one whose last run ended longest ago (`run_ended_at`, written when
+a run gives its lease back; never run: first) comes first, so a source that always has work
+cannot keep another waiting.
 
 It is a contract change: it replaces two functions the previous release runs. Every column
 is nullable or has a default, and the previous release reads none of them. The order's
@@ -70,7 +73,8 @@ _COLUMNS = (
     "ADD COLUMN sweep_room text, ADD COLUMN sweep_day date, ADD COLUMN sweep_upto date, "
     "ADD COLUMN sweep_due_at timestamptz, ADD COLUMN sweep_born bigint, "
     "ADD COLUMN sweep_tick smallint NOT NULL DEFAULT 0, "
-    "ADD COLUMN continue_wait boolean NOT NULL DEFAULT false",
+    "ADD COLUMN continue_wait boolean NOT NULL DEFAULT false, "
+    "ADD COLUMN run_ended_at timestamptz",
     "ALTER TABLE data.copy_positions ADD COLUMN listed_head text, ADD COLUMN new_pass bigint, "
     "ADD COLUMN born bigint NOT NULL DEFAULT nextval('data.change_seq')",
     "ALTER TABLE data.parent_listings ADD COLUMN list_before timestamptz, "
@@ -94,7 +98,7 @@ _DROPS = (
     "DROP COLUMN copy_item, DROP COLUMN copy_born, DROP COLUMN new_room, DROP COLUMN new_pass, "
     "DROP COLUMN rewalk_born, DROP COLUMN sweep_room, DROP COLUMN sweep_day, "
     "DROP COLUMN sweep_upto, DROP COLUMN sweep_due_at, DROP COLUMN sweep_born, "
-    "DROP COLUMN sweep_tick, DROP COLUMN continue_wait",
+    "DROP COLUMN sweep_tick, DROP COLUMN continue_wait, DROP COLUMN run_ended_at",
 )
 
 _STILL_COPYING = """CREATE FUNCTION data.still_copying(_s uuid) RETURNS boolean
@@ -141,7 +145,7 @@ _DUE = f"""CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
                      AND {_MARK_DUE} AND {_MARK})
           OR EXISTS (SELECT 1 FROM data.pending_threads p WHERE p.source_id = w.source_id
                      AND {_READABLE.format(t="p", col="thread_id")}))
-   ORDER BY w.continue_at NULLS FIRST, w.source_id
+   ORDER BY w.run_ended_at NULLS FIRST, w.source_id
 $$"""
 
 #: `room_readiness`'s answers, with the source-wide part asked of `data.still_copying`: a room

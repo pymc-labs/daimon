@@ -1,11 +1,11 @@
 """The copy worker: take a source with work due and a free lease, run it until its deadline,
 give it back.
 
-`once` lists the due sources (`Store.due`, ids across workspaces) and runs the first one it
-can lease. `loop` repeats it and sleeps `idle` seconds when nothing is due, or when a run
-committed no unit's outcome (`Store.progress`), so a source a fresh mark keeps due is not
-retried as fast as it answers. One run at a time
-per worker; any number of workers, each with its own name. A source's provider (`kind`) picks
+`once` lists the due sources (`Store.due`, ids across workspaces, the one whose last run ended
+longest ago first) and runs the first one it can lease. `loop` repeats it and sleeps `idle`
+seconds when nothing is due, or when a run committed no unit's outcome (`Store.progress`), so
+a source a fresh mark keeps due is not retried as fast as it answers. One run at a time per
+worker; any number of workers, each with its own name. A source's provider (`kind`) picks
 its runner from `RUNNERS`; the runner does the work in the order of work every runner keeps
 and writes only through the `Store`, each write fenced.
 

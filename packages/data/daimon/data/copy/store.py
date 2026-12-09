@@ -113,7 +113,8 @@ _NEXT_SEQ = "SELECT nextval('data.change_seq') AS n"
 _HOLD = f"SELECT {DEMO_CHAT_ROWS} AS features FROM data.source_work WHERE source_id = :s FOR UPDATE"
 _RELEASE = (
     "UPDATE data.source_work SET lease_holder = NULL, lease_until = NULL, continue_at = :c, "
-    "continue_wait = :w WHERE source_id = :s AND lease_epoch = :e"
+    "continue_wait = :w, run_ended_at = clock_timestamp() "
+    "WHERE source_id = :s AND lease_epoch = :e"
 )
 #: Postgres's code for a transaction it aborted to break a deadlock.
 _DEADLOCK: Final = "40P01"
@@ -610,7 +611,8 @@ class Store:
         return got.at
 
     async def due(self) -> tuple[tuple[TenantId, SourceId], ...]:
-        """Every source with work due and a free lease, across workspaces: ids only."""
+        """Every source with work due and a free lease, across workspaces, the one whose last
+        run ended longest ago first: ids only."""
         async with self.engine.begin() as conn:
             rows = await all_rows(conn, _Due, _DUE, {"n": None if self.now is None else self.now()})
         return tuple((r.tenant_id, r.source_id) for r in rows)
@@ -690,7 +692,9 @@ class Store:
         self, lease: Lease, *, continue_at: datetime | None = None, wait: bool = False
     ) -> None:
         """Give the lease back, and when to continue; `wait`: that time is Discord's or the
-        budget's, which a fresh mark does not cut short (`data.due_sources`). Bounded like any
+        budget's, which a fresh mark does not cut short (`data.due_sources`). The run's end is
+        stamped with the database's clock: the source waits behind those whose last run ended
+        earlier (`run_ended_at`). Bounded like any
         statement: when it cannot run, the lease lapses at its own time and the next take
         continues."""
         args = {"c": continue_at, "w": wait, "s": lease.source, "e": lease.epoch}
