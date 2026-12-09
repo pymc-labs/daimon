@@ -35,8 +35,9 @@ it stops before changing anything, with one line per source, for example::
     --guild 9000...`.
 
 After it, no stored day fails the test and none can be written. A trigger does not run on rows
-loaded with triggers off, as a restore with `--disable-triggers` or `session_replication_role =
-replica` loads them. After such a restore, find those days as a superuser with
+written with triggers off: loaded by a restore with `--disable-triggers`, or loaded or updated
+(a record, or a source's strategy) under `session_replication_role = replica`. After such a
+write, find those days as a superuser with
 `SELECT r.id FROM data.records r JOIN data.sources s ON s.id = r.source_id WHERE s.readiness =
 'rooms' AND NOT data.day_placed(r.payload)` and delete them.
 
@@ -84,14 +85,16 @@ _DAY_PLACED = f"""CREATE FUNCTION data.day_placed(payload jsonb) RETURNS boolean
 #: The SQLSTATE of a refused day; the store's write path reads it as `not_placed`.
 NOT_PLACED = "DAY01"
 
-#: Only a record that fails the test reaches the function, which refuses it when its source is
-#: read room by room: a copied day that names its place costs the condition alone.
+#: Only a record that fails the test reaches the function, which lets it through only when its
+#: source is visibly `atomic`: a source read room by room, or one this transaction cannot see yet
+#: (made by another that has not committed), is refused. A copied day that names its place costs
+#: the condition alone.
 _REFUSE_UNPLACED = (
     f"""CREATE FUNCTION data.refuse_unplaced_day() RETURNS trigger LANGUAGE plpgsql
   SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-  IF EXISTS (SELECT FROM data.sources s
-              WHERE s.id = NEW.source_id AND s.readiness = 'rooms') THEN
+  IF NOT EXISTS (SELECT FROM data.sources s
+                  WHERE s.id = NEW.source_id AND s.readiness = 'atomic') THEN
     RAISE EXCEPTION USING ERRCODE = '{NOT_PLACED}', MESSAGE = format('record %s: a source read '
       'room by room stores a day only with its room, that room''s channel and a day written '
       'YYYY-MM-DD', NEW.id);
