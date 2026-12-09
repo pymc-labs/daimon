@@ -274,7 +274,7 @@ def test_rows_are_written_only_through_the_feature_service() -> None:
 #: Every caller of `resolve_narrow`, which resolves a feature from a workspace's own rows
 #: (the data store's view of them), and why it may.
 _NARROW_READERS = {
-    "data/copy/store.py": "the copy's take, fence, draw and publish read Demo chat in their own "
+    "data/copy/rows.py": "the copy's take, fence, draw and publish read Demo chat in their own "
     "statement, through the store's view",
 }
 

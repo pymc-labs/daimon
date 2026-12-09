@@ -20,9 +20,23 @@ NO_ADAPTER = "The data package imports no adapter"
 LAYERS = "The data package sits above core"
 PROTECTED = "Only the data store imports its inner modules"
 INNER = ("read", "write", "policy")
+#: The core modules the copy may import though they reach a provider SDK for main's own use:
+#: the provider contract's `ignore_imports`, each edge from the copy only.
+COPY_REACHES = (
+    "config",
+    "data_store",
+    "db",
+    "features.narrow",
+    "features.registry",
+    "features.snapshot",
+    "limits.discord_budget",
+    "logging_setup",
+)
 #: A tree shaped like the real one: the store and its inner modules, core, an adapter, mux
-#: and the provider SDKs, with no import between them.
+#: and the provider SDKs. The copy imports the core modules above, and each imports an SDK.
 TREE = {
+    "daimon/data/copy/store.py": "".join(f"import daimon.core.{m}\n" for m in COPY_REACHES),
+    **{f"daimon/core/{m.replace('.', '/')}.py": "import anthropic\n" for m in COPY_REACHES},
     "daimon/data/store/__init__.py": "from daimon.data.store import read, write\n",
     **{f"daimon/data/store/{name}.py": "import daimon.core.ids\n" for name in INNER},
     "daimon/data/engine.py": "import daimon.data.store\n",
@@ -72,6 +86,8 @@ def test_the_contracts_cover_the_data_package_every_provider_sdk_and_the_adapter
     [
         (NO_SDK, "daimon/data/store/write.py", "import anthropic\n"),
         (NO_SDK, "daimon/data/engine.py", "import mux.drivers.anthropic\n"),
+        (NO_SDK, "daimon/data/copy/worker.py", "import anthropic\n"),
+        (NO_SDK, "daimon/data/engine.py", "import daimon.core.config\n"),
         (NO_ADAPTER, "daimon/data/store/read.py", "import daimon.adapters.mcp.server\n"),
         (LAYERS, "daimon/core/ids.py", "import daimon.data.store\n"),
         (PROTECTED, "daimon/data/engine.py", "from daimon.data.store import write\n"),

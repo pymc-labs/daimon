@@ -6,6 +6,7 @@ at a time until each run's deadline. Each provider's runner registers in `RUNNER
 """
 
 from daimon.data.copy.deadline import RUN_BUDGET, ContinueAt, ContinueWhy, Deadline
+from daimon.data.copy.rows import day_id, delete_room_rows, demo_chat_on, publish
 from daimon.data.copy.state import (
     LEASE,
     LISTING_MARGIN,
@@ -28,12 +29,14 @@ from daimon.data.copy.state import (
     SourceWork,
     UnitKind,
     Work,
+    WorkColumn,
     WorkUpdate,
+    WorkValue,
     WrongDay,
     debts,
     rewalk_next,
 )
-from daimon.data.copy.store import Store, day_id, delete_room_rows, demo_chat_on, publish
+from daimon.data.copy.store import Store
 from daimon.data.copy.worker import (
     RUNNERS,
     NoStore,
@@ -84,7 +87,9 @@ __all__ = [
     "Store",
     "UnitKind",
     "Work",
+    "WorkColumn",
     "WorkUpdate",
+    "WorkValue",
     "Worker",
     "WrongDay",
     "day_id",

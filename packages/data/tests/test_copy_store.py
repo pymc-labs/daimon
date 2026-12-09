@@ -261,7 +261,7 @@ def _sql_constants(tree: ast.Module) -> dict[str, str]:
 def _store_methods() -> dict[str, ast.AsyncFunctionDef]:
     tree = ast.parse((COPY / "store.py").read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Store")
-    return {f.name: f for f in cls.body if isinstance(f, ast.AsyncFunctionDef | ast.FunctionDef)}  # pyright: ignore[reportReturnType]
+    return {f.name: f for f in cls.body if isinstance(f, ast.AsyncFunctionDef)}
 
 
 def _opens(fn: ast.AST) -> list[str]:
@@ -289,9 +289,11 @@ def test_every_write_of_a_run_is_fenced() -> None:
     assert set(unfenced) <= set(UNFENCED) | {"clock", "db_now", "next_seq", "debts"}, unfenced
     fenced = methods["_fenced"]
     calls = [
-        n for n in ast.walk(fenced) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        n.func.attr
+        for n in ast.walk(fenced)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
     ]
-    assert [c.func.attr for c in calls][:2] == ["begin", "fence"]  # pyright: ignore[reportAttributeAccessIssue]
+    assert calls[:2] == ["begin", "fence"]
     for name in ("worker.py", "deadline.py", "state.py"):
         source = (COPY / name).read_text()
         assert "engine.begin" not in source and "engine.connect" not in source, name
@@ -302,6 +304,7 @@ def test_every_debt_writer_holds_the_work_row() -> None:
     row, a due time) runs in a fenced Store method, or in a helper that only fenced methods
     call; `publish` locks the work row before it reads what is owed."""
     tree = ast.parse((COPY / "store.py").read_text())
+    rows = ast.parse((COPY / "rows.py").read_text())
     sql = _sql_constants(tree)
     debt = ("data.day_marks", "data.pending_threads", "data.parent_listings", "data.source_work")
     writers = {
@@ -324,7 +327,7 @@ def test_every_debt_writer_holds_the_work_row() -> None:
         ]
         assert callers and all("_fenced" in _opens(methods[c]) for c in callers), (helper, callers)
     room = next(
-        n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "delete_room_rows"
+        n for n in rows.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "delete_room_rows"
     )
     assert "the caller's transaction" in (ast.get_docstring(room) or "")
     assert [
@@ -333,7 +336,7 @@ def test_every_debt_writer_holds_the_work_row() -> None:
         if any(isinstance(n, ast.Name) and n.id == "delete_room_rows" for n in ast.walk(methods[c]))
     ] == ["delete_room"]
     publish = next(
-        n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "publish"
+        n for n in rows.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "publish"
     )
     order = [
         n.id

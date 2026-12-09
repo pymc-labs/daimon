@@ -15,13 +15,13 @@ any source exists draws the same way.
 The fence's UPDATE also holds the source's work row until the write commits, which is how a
 run's write of a debt is coordinated with `publish` (`CopyDebt.tla`, `PublishedAtBoundary`).
 
-Every physical delete of a stored day goes through `_delete_days`; a room's whole removal
-through `delete_room_rows`.
+Every physical delete of a stored day goes through `rows.delete_days`; a room's whole removal
+through `rows.delete_room_rows`.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -31,12 +31,8 @@ from daimon.core.audience import scope
 from daimon.core.config import Settings
 from daimon.core.data_store import all_rows, first_row
 from daimon.core.directory import NO_DAY, ROOM_KINDS, MarkKind
-from daimon.core.features.narrow import NarrowFeatureRow, resolve_narrow
-from daimon.core.features.registry import FEATURES
-from daimon.core.features.snapshot import FeaturePlace
-from daimon.core.ids import BotId, RecordId, RoomKey, SourceId, TenantId
+from daimon.core.ids import BotId, RoomKey, SourceId, TenantId
 from daimon.core.limits.discord_budget import (
-    DEMO_CHAT,
     TAKE_SQL,
     Draw,
     DrawClass,
@@ -44,6 +40,15 @@ from daimon.core.limits.discord_budget import (
     take_params,
 )
 from daimon.data.copy.deadline import Deadline
+from daimon.data.copy.rows import (
+    DEMO_CHAT_ROWS,
+    day_id,
+    delete_days,
+    delete_days_after,
+    delete_room_rows,
+    demo_chat_on,
+    publish,
+)
 from daimon.data.copy.state import (
     LEASE,
     REWALK_START,
@@ -60,101 +65,80 @@ from daimon.data.copy.state import (
     ProviderKind,
     SourceWork,
     Work,
+    WorkColumn,
     WorkUpdate,
     WrongDay,
     debts,
 )
-from daimon.data.engine.flush import record_id
 from daimon.data.store import (
-    delete_records,
     replace_record,
     stored_record,
     write_record,
 )
-from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-log = structlog.get_logger(__name__)
+log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 
-#: Demo chat's workspace row, as the store's view of main's features shows it: read in the
-#: statement that takes the lease, fences a write or draws a token.
-_DEMO_CHAT_ROWS = (
-    "(SELECT coalesce(json_agg(json_build_object('key', f.key, 'value', f.value, "
-    "'locked', f.locked)), '[]'::json)::text FROM data.ws_feature_values f "
-    f"WHERE f.key = '{DEMO_CHAT}' AND f.tier = 'workspace')"
-)
 _TAKE = (
     "UPDATE data.source_work SET lease_epoch = lease_epoch + 1, lease_holder = :h, "
     "lease_until = now() + make_interval(secs => :f) WHERE source_id = :s "
-    f"AND (lease_until IS NULL OR lease_until < now()) RETURNING lease_epoch, {_DEMO_CHAT_ROWS}"
+    "AND (lease_until IS NULL OR lease_until < now()) "
+    f"RETURNING lease_epoch, {DEMO_CHAT_ROWS} AS features"
 )
 _FENCE = (
     "UPDATE data.source_work SET lease_until = now() + make_interval(secs => :f) "
-    f"WHERE source_id = :s AND lease_epoch = :e RETURNING {_DEMO_CHAT_ROWS}"
+    f"WHERE source_id = :s AND lease_epoch = :e RETURNING {DEMO_CHAT_ROWS} AS features"
 )
-_DRAW = f"SELECT b.wait, b.why, {_DEMO_CHAT_ROWS} FROM ({TAKE_SQL}) AS b"
+_DRAW = f"SELECT b.wait, b.why, {DEMO_CHAT_ROWS} AS features FROM ({TAKE_SQL}) AS b"
+_DUE = "SELECT tenant_id, source_id FROM data.due_sources(CAST(:n AS timestamptz))"
+_NOW = "SELECT clock_timestamp() AS at"
+_NEXT_SEQ = "SELECT nextval('data.change_seq') AS n"
+_HOLD = f"SELECT {DEMO_CHAT_ROWS} AS features FROM data.source_work WHERE source_id = :s FOR UPDATE"
 _RELEASE = (
     "UPDATE data.source_work SET lease_holder = NULL, lease_until = NULL, continue_at = :c "
     "WHERE source_id = :s AND lease_epoch = :e"
 )
-#: The work row held for the publication, with Demo chat read in the same statement.
-_HOLD_FOR_PUBLISH = (
-    f"SELECT {_DEMO_CHAT_ROWS} FROM data.source_work WHERE source_id = :s FOR UPDATE"
-)
-_LOCK_WORK = text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR UPDATE")
-_PUBLISH = (
-    "UPDATE data.sources SET publication = 'published' WHERE id = :s "
-    "AND publication IN ('started', 'shadow')"
-)
 
 
-class _DemoChatRow(BaseModel):
+class _Row(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    key: str
-    value: str
-    locked: bool
 
-
-_DEMO_CHAT_JSON: TypeAdapter[list[_DemoChatRow]] = TypeAdapter(list[_DemoChatRow])
-
-
-def demo_chat_on(settings: Settings, tenant: TenantId, rows_json: str) -> bool:
-    """Demo chat in the workspace, from its row as `_DEMO_CHAT_ROWS` reads it and the
-    deployment's settings, by main's own rule (`resolve_narrow`)."""
-    rows = [
-        NarrowFeatureRow(r.key, r.value, r.locked) for r in _DEMO_CHAT_JSON.validate_json(rows_json)
-    ]
-    place = FeaturePlace(tenant, "discord")
-    return resolve_narrow(FEATURES[DEMO_CHAT], settings, place, rows).on
-
-
-def day_id(source: SourceId, room: RoomKey, day: date) -> RecordId:
-    """The record id of a room's day: a re-read of the day finds it again. A day's record
-    carries `room`, `day` (ISO) and `channel` in its payload: the store finds a room's stored
-    days by them."""
-    return record_id(source, f"{room}@{day.isoformat()}")
-
-
-class _Epoch(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
+class _Taken(_Row):
     lease_epoch: int
     features: str
+
+
+class _Fenced(_Row):
+    features: str
+
+
+class _Drawn(_Row):
+    wait: float
+    why: str
+    features: str
+
+
+class _Due(_Row):
+    tenant_id: TenantId
+    source_id: SourceId
+
+
+class _At(_Row):
+    at: datetime
+
+
+class _Seq(_Row):
+    n: int
 
 
 class _WorkRow(SourceWork):
     kind: ProviderKind
     connection: str
     excluded: list[str]
-
-
-class _Day(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    id: RecordId
 
 
 class _MinDay(BaseModel):
@@ -189,10 +173,6 @@ _POSITIONS = (
 _LISTINGS = (
     "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since "
     "FROM data.parent_listings WHERE source_id = :s ORDER BY parent_id"
-)
-_DAYS_AFTER = (
-    "SELECT id FROM data.records WHERE source_id = :s AND payload->>'room' = :k "
-    "AND payload->>'day' > :d"
 )
 _NEXT_STORED_DAY = (
     "SELECT min(CAST(payload->>'day' AS date)) AS day FROM data.records "
@@ -260,85 +240,14 @@ _ADD_PENDING = (
     "head = excluded.head, archived_at = excluded.archived_at, name = excluded.name"
 )
 #: The schedule's columns `finish` may set, each by its own name.
-_FINISH: Mapping[str, str] = {
-    name: f"{name} = :{name}"
-    for name in (
-        "first_copy",
-        "new_due_at",
-        "rewalk_due_at",
-        "rewalk_since",
-        "rewalk_room",
-        "rewalk_day",
-    )
+_FINISH: Mapping[WorkColumn, str] = {
+    "first_copy": "first_copy = :first_copy",
+    "new_due_at": "new_due_at = :new_due_at",
+    "rewalk_due_at": "rewalk_due_at = :rewalk_due_at",
+    "rewalk_since": "rewalk_since = :rewalk_since",
+    "rewalk_room": "rewalk_room = :rewalk_room",
+    "rewalk_day": "rewalk_day = :rewalk_day",
 }
-_ROOM_DAYS = (
-    "SELECT id FROM data.records WHERE source_id = :s "
-    "AND (payload->>'channel' = :c OR starts_with(payload->>'room', :u))"
-)
-_ROOM_POSITIONS = (
-    "DELETE FROM data.copy_positions WHERE source_id = :s "
-    "AND (channel_id = :c OR starts_with(room_key, :u)) RETURNING channel_id"
-)
-_ROOM_PENDING = (
-    "DELETE FROM data.pending_threads WHERE source_id = :s AND (thread_id = :c OR parent_id = :c)"
-)
-_ROOM_MARKS = (
-    "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = ANY(:c) "
-    "AND (CAST(:q AS bigint) IS NULL OR seq < CAST(:q AS bigint))"
-)
-_ROOM_LISTING = "DELETE FROM data.parent_listings WHERE source_id = :s AND parent_id = :c"
-
-
-class _Channel(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    channel_id: str
-
-
-async def _delete_days(conn: AsyncConnection, tenant: TenantId, ids: Sequence[RecordId]) -> int:
-    """The one physical delete of stored days: every path that removes a day comes here."""
-    if not ids:
-        return 0
-    return await delete_records(conn, tenant, ids)
-
-
-async def delete_room_rows(
-    conn: AsyncConnection,
-    tenant: TenantId,
-    source: SourceId,
-    channel_id: str,
-    room: RoomKey,
-    *,
-    seq: int | None = None,
-) -> int:
-    """A room gone, in the caller's transaction, which must hold the source's work row (a
-    fenced write, or one that raises the lease's number): its days and its threads' days, its
-    and its threads' positions, its pending threads, its and its threads' marks (only those
-    older than `seq` when given) and its listing row. Returns the days deleted."""
-    args = {"s": source, "c": channel_id, "u": f"{room}/"}
-    days = await all_rows(conn, _Day, _ROOM_DAYS, args)
-    deleted = await _delete_days(conn, tenant, [d.id for d in days])
-    threads = await all_rows(conn, _Channel, _ROOM_POSITIONS, args)
-    await conn.execute(text(_ROOM_PENDING), args)
-    channels = sorted({channel_id, *(t.channel_id for t in threads)})
-    await conn.execute(text(_ROOM_MARKS), {"s": source, "c": channels, "q": seq})
-    await conn.execute(text(_ROOM_LISTING), args)
-    return deleted
-
-
-async def publish(conn: AsyncConnection, source: SourceId, *, now: datetime | None) -> Debts | None:
-    """The publication boundary, in the caller's read committed transaction, its workspace
-    named: the work row FOR UPDATE first, so every writer of a debt that holds it (a run's
-    fenced write, the chat process's marks FOR KEY SHARE) has committed and is read below, or
-    waits for this commit. Then the first copy must be complete and nothing owed, a daily
-    re-check due by `now` and not started counted. Publishes and returns None, or writes
-    nothing and returns what is owed (`CopyDebt.tla`: PubCheck, PubCommit)."""
-    await conn.execute(_LOCK_WORK, {"s": source})
-    owed = await debts(conn, source, now=now)
-    if owed.first_copy is not False or not owed.none():
-        return owed
-    await conn.execute(text(_PUBLISH), {"s": source})
-    return None
 
 
 @dataclass
@@ -355,7 +264,7 @@ class Store:
     deadline: Deadline | None = None
 
     @asynccontextmanager
-    async def _begin(self, tenant: TenantId) -> AsyncIterator[AsyncConnection]:
+    async def _begin(self, tenant: TenantId) -> AsyncGenerator[AsyncConnection]:
         """A transaction in the source's workspace, bounded to what the run has left."""
         async with self.engine.begin() as conn:
             await scope(conn, tenant)
@@ -365,7 +274,7 @@ class Store:
             yield conn
 
     @asynccontextmanager
-    async def _fenced(self, lease: Lease) -> AsyncIterator[AsyncConnection]:
+    async def _fenced(self, lease: Lease) -> AsyncGenerator[AsyncConnection]:
         """A write's transaction: the fence first, then the write."""
         async with self.engine.begin() as conn:
             await self.fence(conn, lease)
@@ -384,18 +293,16 @@ class Store:
         """The database's clock read now, not the transaction's start: a listing's start, read
         just before its first request and kept to the write that completes it."""
         async with self.engine.connect() as conn:
-            got = (await conn.execute(text("SELECT clock_timestamp()"))).scalar_one()
-        assert isinstance(got, datetime)
-        return got
+            got = await first_row(conn, _At, _NOW, {})
+        if got is None:
+            raise RuntimeError("the database gave no time")
+        return got.at
 
     async def due(self) -> tuple[tuple[TenantId, SourceId], ...]:
         """Every source with work due and a free lease, across workspaces: ids only."""
         async with self.engine.begin() as conn:
-            rows = await conn.execute(
-                text("SELECT tenant_id, source_id FROM data.due_sources(CAST(:n AS timestamptz))"),
-                {"n": None if self.now is None else self.now()},
-            )
-            return tuple((TenantId(t), SourceId(s)) for t, s in rows.tuples().all())
+            rows = await all_rows(conn, _Due, _DUE, {"n": None if self.now is None else self.now()})
+        return tuple((r.tenant_id, r.source_id) for r in rows)
 
     async def take(self, tenant: TenantId, source: SourceId, holder: str) -> Lease | None:
         """Take the source's lease, only while it is free and Demo chat is on in its
@@ -403,15 +310,14 @@ class Store:
         args = {"h": holder, "f": self.lease_for.total_seconds(), "s": source}
         try:
             async with self._begin(tenant) as conn:
-                row = (await conn.execute(text(_TAKE), args)).tuples().first()
+                row = await first_row(conn, _Taken, _TAKE, args)
                 if row is None:
                     return None
-                epoch, rows_json = row
-                if not self._on(tenant, str(rows_json)):
+                if not self._on(tenant, row.features):
                     raise FeatureOff(f"Demo chat is off in workspace {tenant}")
         except FeatureOff:
             return None
-        return Lease(tenant, source, int(epoch), holder)
+        return Lease(tenant, source, row.lease_epoch, holder)
 
     async def fence(self, conn: AsyncConnection, lease: Lease) -> None:
         """The first statement of every write: the lease's number must still be this run's and
@@ -422,10 +328,10 @@ class Store:
             ms = self.deadline.statement_ms()
             await conn.execute(text(f"SET LOCAL statement_timeout = {ms}"))
         args = {"f": self.lease_for.total_seconds(), "s": lease.source, "e": lease.epoch}
-        rows_json = (await conn.execute(text(_FENCE), args)).scalar()
-        if rows_json is None:
+        row = await first_row(conn, _Fenced, _FENCE, args)
+        if row is None:
             raise LeaseLost(f"source {lease.source}: lease {lease.epoch} is no longer current")
-        if not self._on(lease.tenant, str(rows_json)):
+        if not self._on(lease.tenant, row.features):
             raise FeatureOff(f"Demo chat is off in workspace {lease.tenant}")
 
     async def draw(
@@ -434,11 +340,12 @@ class Store:
         """One request's token from the bot's budget, with Demo chat read in the same
         statement: off raises `FeatureOff` and the token goes back."""
         async with self._begin(tenant) as conn:
-            row = (await conn.execute(text(_DRAW), take_params(bot, draw, route=route))).one()
-            wait, why, rows_json = row
-            if not self._on(tenant, str(rows_json)):
+            row = await first_row(conn, _Drawn, _DRAW, take_params(bot, draw, route=route))
+            if row is None:
+                raise RuntimeError("the budget's take gave no row")
+            if not self._on(tenant, row.features):
                 raise FeatureOff(f"Demo chat is off in workspace {tenant}")
-            return parse_draw(float(wait), str(why))
+            return parse_draw(row.wait, row.why)
 
     async def renew(self, lease: Lease) -> None:
         """Keep the lease through a long unit: a fenced write of nothing."""
@@ -448,8 +355,11 @@ class Store:
     async def next_seq(self) -> int:
         """A change number, taken before a read's first page."""
         async with self.engine.connect() as conn:
-            got = (await conn.execute(text("SELECT nextval('data.change_seq')"))).scalar_one()
-        return int(got)
+            got = await first_row(conn, _Seq, _NEXT_SEQ, {})
+            await conn.commit()
+        if got is None:
+            raise RuntimeError("the change sequence gave no number")
+        return got.n
 
     async def release(self, lease: Lease, *, continue_at: datetime | None = None) -> None:
         """Give the lease back, and when to continue. Bounded like any statement: when it
@@ -475,10 +385,10 @@ class Store:
         row: None published (or already); else nothing written and what is owed. Off raises
         `FeatureOff`."""
         async with self._begin(tenant) as conn:
-            rows_json = (await conn.execute(text(_HOLD_FOR_PUBLISH), {"s": source})).scalar()
-            if rows_json is None:
+            row = await first_row(conn, _Fenced, _HOLD, {"s": source})
+            if row is None:
                 return await self.debts(conn, source)
-            if not self._on(tenant, str(rows_json)):
+            if not self._on(tenant, row.features):
                 raise FeatureOff(f"Demo chat is off in workspace {tenant}")
             return await publish(conn, source, now=None if self.now is None else self.now())
 
@@ -526,13 +436,11 @@ class Store:
                         day_id(source, write.room, lo + timedelta(days=i))
                         for i in range((hi - lo).days)
                     ]
-                    await _delete_days(conn, tenant, gone)
+                    await delete_days(conn, tenant, gone)
                 args = {"s": source, "c": write.channel_id, "d": write.day, "q": write.read_seq}
                 await conn.execute(text(_CONSUME_READ), args)
             if write.last and not write.position_only:
-                args = {"s": source, "k": write.room, "d": write.day.isoformat()}
-                after = await all_rows(conn, _Day, _DAYS_AFTER, args)
-                await _delete_days(conn, tenant, [d.id for d in after])
+                await delete_days_after(conn, tenant, source, write.room, write.day)
             await self._move(conn, lease, write)
 
     async def _put_day(self, conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
@@ -540,7 +448,7 @@ class Store:
         rid = day_id(lease.source, write.room, write.day)
         record = write.record
         if record is None:
-            await _delete_days(conn, lease.tenant, [rid])
+            await delete_days(conn, lease.tenant, [rid])
             return
         names = (
             record.payload.get("room"),
@@ -639,11 +547,11 @@ class Store:
         fields = update.fields()
         if not fields:
             return
-        sets = ", ".join(_FINISH[name] for name in fields)
+        sets = ", ".join(_FINISH[name] for name, _ in fields)
         async with self._fenced(lease) as conn:
             await conn.execute(
                 text(f"UPDATE data.source_work SET {sets} WHERE source_id = :s"),
-                {**fields, "s": lease.source},
+                {**dict(fields), "s": lease.source},
             )
 
     async def parent_rows(self, lease: Lease, parents: Mapping[str, str]) -> None:

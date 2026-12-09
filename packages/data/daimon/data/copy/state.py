@@ -245,6 +245,11 @@ class Keep(Enum):
 
 KEEP: Final = Keep.KEEP
 
+type WorkColumn = Literal[
+    "first_copy", "new_due_at", "rewalk_due_at", "rewalk_since", "rewalk_room", "rewalk_day"
+]
+type WorkValue = bool | datetime | date | str | None
+
 
 @dataclass(frozen=True, slots=True)
 class WorkUpdate:
@@ -257,17 +262,17 @@ class WorkUpdate:
     rewalk_room: RoomKey | None | Keep = KEEP
     rewalk_day: date | None | Keep = KEEP
 
-    def fields(self) -> dict[str, object]:
+    def fields(self) -> tuple[tuple[WorkColumn, WorkValue], ...]:
         """The fields set, by column name."""
-        given: dict[str, object] = {
-            "first_copy": self.first_copy,
-            "new_due_at": self.new_due_at,
-            "rewalk_due_at": self.rewalk_due_at,
-            "rewalk_since": self.rewalk_since,
-            "rewalk_room": self.rewalk_room,
-            "rewalk_day": self.rewalk_day,
-        }
-        return {k: v for k, v in given.items() if v is not KEEP}
+        given: tuple[tuple[WorkColumn, WorkValue | Keep], ...] = (
+            ("first_copy", self.first_copy),
+            ("new_due_at", self.new_due_at),
+            ("rewalk_due_at", self.rewalk_due_at),
+            ("rewalk_since", self.rewalk_since),
+            ("rewalk_room", self.rewalk_room),
+            ("rewalk_day", self.rewalk_day),
+        )
+        return tuple((k, v) for k, v in given if not isinstance(v, Keep))
 
 
 def rewalk_next(work: Work) -> tuple[RoomKey, date] | None:

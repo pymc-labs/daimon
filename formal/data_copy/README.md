@@ -67,7 +67,7 @@ A change to the code in the table below re-runs them (the workflow's `paths`).
 | `CopyDebt.UpToDate`, `Owes`, `rcDue` | `debts` (`packages/data/daimon/data/copy/state.py`), the one read of what is owed, by `Store.owed`, the status command and `publish`; a rewalk under way (`rewalk_room` set), or due and not started (`rewalk_due_at` passed), is owed |
 | `CopyDebt.StartRun` with `ScheduleOnlyPublished` FALSE | `data.due_sources` (`packages/core/alembic/versions/0257_copy_work.py`): started and published sources |
 | `CopyDebt.ChatEvent`, `MarkStart`, `MarkCommit` | the chat process's `write_marks` (`daimon.core.directory.marks`): it holds the work rows FOR KEY SHARE in the statement that finds the sources, inserts the marks and commits, with a lock wait of at most 2 s |
-| `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish` (`packages/data/daimon/data/copy/store.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row |
+| `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish` (`packages/data/daimon/data/copy/rows.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row |
 | `MarkFlush.Publish`, `DropUnpublished` | the same `publish`; marks are written for started and published sources alike |
 | `ReadFence.Publish`, `ReadCheck` (`pub`) | `publish`; `data.ctx_acls()` hides an unpublished source inside the read's own transaction |
 | `CopyDebt` `Margin` | `LISTING_MARGIN`: a listing from the mark asks from the mark less the margin |

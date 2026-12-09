@@ -55,7 +55,7 @@ from daimon.data.copy.store import Store
 from pydantic import SecretStr
 from sqlalchemy.exc import DBAPIError
 
-log = structlog.get_logger(__name__)
+log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 
 type PausePoint = Literal["inventory", "request", "response", "commit", "committed", "listing_done"]
 """A boundary the models name, where a test may hold a run or kill it."""
@@ -114,7 +114,8 @@ class NoStore(DaimonError, RuntimeError):
 
 
 def _statement_timeout(err: DBAPIError) -> bool:
-    return getattr(err.orig, "sqlstate", None) == _STATEMENT_TIMEOUT
+    state: object = vars(err.orig).get("sqlstate") if err.orig is not None else None
+    return state == _STATEMENT_TIMEOUT
 
 
 @dataclass

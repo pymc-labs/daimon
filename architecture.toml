@@ -252,7 +252,7 @@ start_at = [
     { change = "What a record holds and how it is written", files = ["packages/data/daimon/data/store/write.py"] },
     { change = "What a reader may see: the read context, the views and their row rules", files = ["packages/data/daimon/data/store/read.py", "packages/core/alembic/versions/0253_data_store.py"] },
     { change = "How a read applies an audience and main's per-room rule (`open_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
-    { change = "A copy's schedule, lease, positions, marks and what it owes", files = ["packages/data/daimon/data/copy/state.py", "packages/data/daimon/data/copy/store.py", "packages/core/alembic/versions/0257_copy_work.py", "formal/data_copy/README.md"] },
+    { change = "A copy's schedule, lease, positions, marks and what it owes", files = ["packages/data/daimon/data/copy/state.py", "packages/data/daimon/data/copy/store.py", "packages/data/daimon/data/copy/rows.py", "packages/core/alembic/versions/0257_copy_work.py", "formal/data_copy/README.md"] },
     { change = "The copy worker, its run's deadline and its loop", files = ["packages/data/daimon/data/copy/worker.py", "packages/data/daimon/data/copy/deadline.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
     { change = "How the chat connector turns a room's messages into day windows", files = ["packages/data/daimon/data/connectors/chat.py"] },
