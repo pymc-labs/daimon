@@ -1,40 +1,23 @@
 """data_store: schema `data` with the store's narrowest tables, row policies and roles.
 
-One record kind (a chat day window) is stored with its chunks under row rules that follow
-the reader: a reader sees a record only when its access expression is in the read context
-the reading transaction wrote. Creates the five NOLOGIN group roles where they are absent,
-accepting an existing one only when it is safe, and hands the views and the context
-functions to their own owners. It grants and revokes only on what it creates: no grant on
-any table of main's and no default privilege. A login and its memberships are the
-operator's step (`daimon.data.store.check_data_login`).
+`upgrade` runs these stages in order:
 
-Row security binds rows only, not the tables' owner's TRUNCATE or DDL, so a trigger refuses
-a TRUNCATE on every store table, also when a cascade reaches one; DDL stays the migration's.
-A workspace's content epoch only goes up, so a read worked out before a change of who may
-read never matches it again.
+1. `_roles`: the five NOLOGIN group roles (`GROUPS`), made where absent; an existing one is
+   accepted only when it is safe (`ensure_group_role`).
+2. `_create_schema_objects`: the schema, its tables, triggers, context functions and views,
+   with row security forced on every table. Main's tables that its per-room read rules use
+   (`MAIN_READS`) are read only through views in `data` (`MAIN_VIEWS`).
+3. `_policies`: the row rules. A writer touches only the workspace its transaction names; a
+   reader sees a record only when its access expression is in its transaction's read context.
+4. `_grants`: grants on what this migration makes only, never on main's tables, and no
+   default privilege.
+5. `_lend`: the view-owner and definer groups lent to the migration login, each grant it
+   makes recorded in `data.install_lent` for the downgrade (`lend_role`).
+6. `_owners`: the context functions and views handed to their owners.
 
-The store's login reads the five tables of main's that main's per-room read rules use
-(`MAIN_READS`) only through views in `data` (`MAIN_VIEWS`). Each is a security barrier
-filtered to the workspace the transaction names (`daimon.tenant_id`, set by
-`daimon.core.audience.workspace_setting.scope`) and owned by the migration login; with no
-workspace named it shows no row. The views stop a query that forgot its filter. They are
-not a wall against a process that holds the store's login, which can name any workspace.
-Each view names its own columns and has a name of its own (`ws_`), because a view pinned to
-the whole table would make every later change to one of main's five tables need a migration
-recreating the view, and a view named like main's table could be picked up unqualified.
-
-A migration login that is not a superuser needs CREATEROLE to create the groups, and is
-lent the view-owner and definer groups (SET, not INHERIT) to hand them objects. The upgrade
-lends only by making a new grant, records that grant's catalog identity in
-`data.install_lent`, and the downgrade revokes exactly those grants while they exist; any
-other grant stays, and so do the groups, as roles are server-wide. A grant of a group the
-login made itself before is used when it has SET and refused when it has not, never
-changed. A group that exists already and was made by another role can be lent only by a
-login that holds it WITH ADMIN OPTION; the upgrade refuses otherwise, naming the statement
-to run.
-
-The role names carry an optional prefix, `alembic -x role_prefix=<p>_ upgrade head`, so
-tests can own a set of roles in a shared server. A deployment passes none.
+A login and its memberships are the operator's step (`daimon.data.store.check_data_login`).
+Role names take an optional prefix, `alembic -x role_prefix=<p>_ upgrade head`, so tests can
+own a set of roles in a shared server; a deployment passes none.
 
 downgrade: destructive
 schema: expand
@@ -411,7 +394,12 @@ _VIEWS: tuple[str, ...] = (
 )
 
 # Main's tables the store's login reads, each through a view filtered to the transaction's
-# workspace that shows the columns `MAIN_VIEW_COLUMNS` names, in that order.
+# workspace that shows the columns `MAIN_VIEW_COLUMNS` names, in that order; with no workspace
+# named it shows no row (`daimon.tenant_id`, set by `daimon.core.audience.scope`). The views
+# stop a query that forgot its filter; they are not a wall against a process that holds the
+# store's login, which can name any workspace. Each names its own columns, so a later change to
+# one of main's tables needs no migration recreating the view, and has a name of its own
+# (`ws_`), so it is never picked up in place of main's table by an unqualified name.
 _MAIN_VIEWS: tuple[str, ...] = (
     """CREATE VIEW data.ws_tenants WITH (security_barrier) AS
   SELECT id, platform, external_id FROM public.tenants
@@ -610,7 +598,7 @@ def _lend(p: str) -> None:
             bind.execute(sa.text(_RECORD), {"grant": made, "role": name})
 
 
-def _tables(p: str) -> None:
+def _create_schema_objects(p: str) -> None:
     write, read = f"{p}daimon_data_write", f"{p}daimon_data_read"
     view_owner, definer = f"{p}daimon_data_view_owner", f"{p}daimon_data_definer"
     op.execute("CREATE SCHEMA data")
@@ -702,7 +690,7 @@ def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     p = _prefix()
     _roles(p)
-    _tables(p)
+    _create_schema_objects(p)
     _policies(p)
     _grants(p)
     _lend(p)
