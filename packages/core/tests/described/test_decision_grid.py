@@ -249,10 +249,10 @@ class Context:
 
 DENIES: tuple[Deny, ...] = ("none", "own", "older")
 CONTEXTS: tuple[Context, ...] = tuple(
-    Context(*values[:8], denied, *values[8:])
-    for values in itertools.product((True, False), repeat=10)
+    Context(a, b, c, d, e, f, g, h, denied, i, j)
+    for a, b, c, d, e, f, g, h, i, j in itertools.product((True, False), repeat=10)
     for denied in DENIES
-    if not (values[0] and values[1])
+    if not (a and b)
 )
 """Every context but an attended run of the headless runner, which never happens. The
 operator's deny (`DAIMON_TOOL_SAFETY__DENIED`) names nothing, the called tool, or an older

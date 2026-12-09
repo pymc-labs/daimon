@@ -53,7 +53,8 @@ def _contracts() -> dict[str, Contract]:
         names = (n for value in named if isinstance(value, tuple) for n in value)
         if any(name.startswith(PACKAGE) for name in names):
             layers = options.get("layers", ())
-            key = "decision" if "daimon.core.tool_safety" in layers else raw["type"]
+            decision = isinstance(layers, tuple) and "daimon.core.tool_safety" in layers
+            key = "decision" if decision else raw["type"]
             assert key not in found, f"a second {key} contract for {PACKAGE}"
             found[key] = Contract(raw["name"], raw["type"], options)
     return found

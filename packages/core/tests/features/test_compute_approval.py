@@ -222,7 +222,6 @@ def _verdict(
         tool_use_id="tu", server_name=DAIMON_SERVER_NAME, tool_name=tool,
         input={CONFIRMED_DAIMON_TOOLS[tool] or "": "x"},
     )  # fmt: skip
-    extra = {} if owner is None else {"owner_tools": owner}
     return decide_tool_call(
         policy,
         call,
@@ -230,7 +229,7 @@ def _verdict(
         trusted_servers=_DAIMON,
         confirmed_tools=protected_tools(policy),
         agent_rule=rule,
-        **extra,
+        owner_tools=frozenset() if owner is None else owner,
     )
 
 
