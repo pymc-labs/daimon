@@ -2,9 +2,9 @@
 
 The clients that copy a Discord server (the copy worker and `daimon sources start`) take
 from it before every request, so together they use a small, fixed share of the bot's limit
-and stop by themselves long before Discord refuses the address. Chat does not draw on it: the
-Discord process only reports the refused answers it meets (`refused`) and the cooldowns a
-global 429 sets (`cool`), and never waits. Main's REST reader and the MCP read tools keep their
+and stop by themselves long before Discord refuses the address. They alone write to it: the
+cooldowns their own 429 answers set (`cool`) and the refused answers they meet (`refused`).
+Chat neither draws on it nor writes to it; main's REST reader and the MCP read tools keep their
 own limits.
 
 A budget is keyed by the bot's Discord user id (`BotId`), never by its token; the database
@@ -21,24 +21,17 @@ Python, the tests' oracle for the take.
 
 from __future__ import annotations
 
-import math
 import re
-import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import Final, Literal
 
-from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
-from daimon.core.features.registry import FEATURES
-from daimon.core.features.snapshot import FeaturePlace, deployment_on, may_turn_on, resolve_one
 from daimon.core.ids import BotId
-from daimon.core.stores.domain import FeatureValueRow
-from daimon.core.stores.feature_values import any_workspace_unset_on, workspace_rows_on
 from sqlalchemy import Float, Text, literal_column, select, text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 type DrawClass = Literal["sync", "backfill"]
 """Which bucket a request takes from: `backfill` for first-copy days older than the rewalk
@@ -67,8 +60,6 @@ SHARES: Final[Mapping[DrawClass, Share]] = MappingProxyType(
 #: background work stops at this many in `REFUSAL_WINDOW`.
 REFUSAL_LIMIT: Final = 100
 REFUSAL_WINDOW: Final = timedelta(minutes=10)
-#: The answers that count toward `REFUSAL_LIMIT`.
-REFUSED: Final = frozenset({401, 403, 429})
 #: How long a take waits when the refusals reach their limit.
 REFUSAL_WAIT: Final = 60.0
 #: A bot's Discord user id; the migration's CHECK holds the same pattern.
@@ -126,13 +117,7 @@ _TAKE = select(
     literal_column("wait", Float(asdecimal=False)), literal_column("why", Text)
 ).select_from(text(_TAKE_CALL))
 _COOL = text("SELECT public.discord_budget_cool(:bot, :scope, :seconds, CAST(:now AS timestamptz))")
-# `ago` dates the answers before `now` (the database's clock when it is left out): a reporter
-# that met them earlier gives their age on its own steady clock, never its wall clock.
-_REFUSED = text(
-    "SELECT public.discord_budget_refused(:bot, :status, "
-    "coalesce(CAST(:now AS timestamptz), pg_catalog.clock_timestamp()) "
-    "- CAST(:ago AS double precision) * interval '1 second', :count)"
-)
+_REFUSED = text("SELECT public.discord_budget_refused(:bot, :status, CAST(:now AS timestamptz))")
 
 type TakeParams = dict[str, str | float | int | datetime | None]
 
@@ -206,15 +191,10 @@ async def refused(
     *,
     status: int,
     now: datetime | None = None,
-    count: int = 1,
-    ago: float = 0.0,
 ) -> None:
-    """Count `count` refused answers (401, 403 or 429) in one statement however many, in the
-    minute `ago` seconds before `now` (the database's clock when it is left out); any other
-    status counts nothing. `ago` below zero or not finite is taken as zero, so a count is
-    never dated after `now`."""
-    ago = ago if math.isfinite(ago) and ago > 0 else 0.0
-    params = {"bot": bot_id(bot), "status": status, "now": now, "count": count, "ago": ago}
+    """Count one answer toward `REFUSAL_LIMIT` if Discord refused it (401, 403 or 429); any
+    other status counts nothing."""
+    params = {"bot": bot_id(bot), "status": status, "now": now}
     _ = await conn.execute(_REFUSED, params)
 
 
@@ -259,27 +239,3 @@ def take_model(bucket: Bucket | None, share: Share, now: datetime) -> tuple[Buck
         return Bucket(tokens - 1, refilled_at), 0.0
     ahead = max(0.0, (bucket.refilled_at - now).total_seconds())
     return Bucket(tokens, refilled_at), (1 - tokens) / share.rate + ahead
-
-
-DEMO_CHAT: Final = "demo_workspace"
-
-
-async def any_workspace_on(session: AsyncSession, settings: Settings) -> bool:
-    """Whether Demo chat is on in some Discord workspace, read now in the caller's
-    transaction, with no cache: main's resolver for the deployment and, unless that locks it
-    off, each workspace's own row. A workspace with no row of its own takes the deployment's
-    value. Archived workspaces do not count."""
-    if not may_turn_on(settings, DEMO_CHAT, "discord"):
-        return False
-    if deployment_on(settings, DEMO_CHAT, "discord") and await any_workspace_unset_on(
-        session, key=DEMO_CHAT, platform="discord"
-    ):
-        return True
-    by_workspace: dict[uuid.UUID, list[FeatureValueRow]] = {}
-    for row in await workspace_rows_on(session, key=DEMO_CHAT, platform="discord"):
-        by_workspace.setdefault(row.tenant_id, []).append(row)
-    spec = FEATURES[DEMO_CHAT]
-    return any(
-        resolve_one(spec, settings, FeaturePlace(rows[0].tenant_id, "discord"), rows).on
-        for rows in by_workspace.values()
-    )

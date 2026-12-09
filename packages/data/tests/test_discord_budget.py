@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import heapq
-import math
 import random
 import secrets
 from collections import Counter
@@ -33,8 +32,6 @@ from daimon.core.limits.discord_budget import (
     take,
     take_model,
 )
-from daimon.testing.data_template import superuser
-from daimon.testing.data_world import DataDb
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -223,52 +220,12 @@ async def test_a_hundred_refusals_in_the_window_stop_every_take_until_they_age_o
             assert await take(conn, bot, draw, now=later) == GRANTED
         # A minute counts while any part of it is in the window, the one Python names.
         minute = T0 + timedelta(minutes=30)
-        await refused(conn, edge, status=403, now=minute + timedelta(seconds=59), count=100)
+        for _ in range(REFUSAL_LIMIT):
+            await refused(conn, edge, status=403, now=minute + timedelta(seconds=59))
         gone = minute + timedelta(minutes=1) + REFUSAL_WINDOW
         just_in = gone - timedelta(microseconds=1)
         assert await take(conn, edge, "sync", now=just_in) == Wait(REFUSAL_WAIT, "refusals")
         assert await take(conn, edge, "sync", now=gone) == GRANTED
-
-
-async def test_a_count_of_refusals_is_one_call_however_large(data_db: DataDb) -> None:
-    """5,000 refused answers of one minute and status are one call of the function, one
-    upsert, so a large batch costs a write the same each time it is tried."""
-    bot = _bot()
-    async with superuser(data_db.template.server, data_db.name) as su:
-        _ = await su.execute(text("SET track_functions = 'pl'"))
-        _ = await su.execute(text("BEGIN"))
-        await refused(su, bot, status=403, now=T0, count=5000)
-        calls = await su.scalar(
-            text(
-                "SELECT calls FROM pg_stat_xact_user_functions "
-                "WHERE funcname = 'discord_budget_refused'"
-            )
-        )
-        counted = await su.scalar(
-            text("SELECT count FROM public.discord_rate_refusals WHERE bot_id = :b"), {"b": bot}
-        )
-        _ = await su.execute(text("COMMIT"))
-    assert calls == 1 and counted == 5000
-
-
-async def test_an_age_below_zero_or_not_finite_dates_a_count_at_now(
-    app: AsyncEngine, owner: AsyncEngine
-) -> None:
-    """A count `ago` seconds before `now` falls in that earlier minute; an age below zero,
-    endless or not a number is zero, so a count is never dated after `now`."""
-    at = T0 + timedelta(seconds=58)
-    cases = {60.0: T0 - timedelta(minutes=1), -5.0: T0, math.nan: T0, math.inf: T0, -math.inf: T0}
-    bots = {ago: _bot() for ago in cases}
-    async with app.begin() as conn:
-        for ago, bot in bots.items():
-            await refused(conn, bot, status=403, now=at, ago=ago)
-    async with owner.begin() as conn:
-        rows = await conn.execute(
-            text("SELECT bot_id, minute FROM public.discord_rate_refusals WHERE bot_id = ANY(:b)"),
-            {"b": list(bots.values())},
-        )
-        minutes = dict(rows.tuples().all())
-    assert {ago: minutes[bot] for ago, bot in bots.items()} == cases
 
 
 async def test_a_budget_is_keyed_by_a_bot_id_never_by_a_token(

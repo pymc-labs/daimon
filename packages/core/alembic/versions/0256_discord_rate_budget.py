@@ -43,7 +43,7 @@ FUNCTIONS = (
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
     "timestamptz)",
     "public.discord_budget_cool(text, text, double precision, timestamptz)",
-    "public.discord_budget_refused(text, integer, timestamptz, integer)",
+    "public.discord_budget_refused(text, integer, timestamptz)",
 )
 
 _TABLES = (
@@ -156,12 +156,10 @@ BEGIN
   ON CONFLICT (bot_id, scope) DO UPDATE SET until = greatest(c.until, excluded.until);
 END $$"""
 
-# `_count` refused answers in the minute `_now` falls in, added in one upsert however many; the
-# bot's minutes wholly outside the window are deleted. Any other status, or a count below one,
-# counts nothing.
+# One refused answer in the minute `_now` falls in; the bot's minutes wholly outside the window
+# are deleted. Any other status counts nothing.
 _REFUSED = """CREATE FUNCTION public.discord_budget_refused(
-  _bot text, _status integer, _now timestamptz DEFAULT pg_catalog.clock_timestamp(),
-  _count integer DEFAULT 1)
+  _bot text, _status integer, _now timestamptz DEFAULT pg_catalog.clock_timestamp())
   RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER
   SET search_path = pg_catalog, pg_temp AS $$
 DECLARE n timestamptz := coalesce(_now, pg_catalog.clock_timestamp());
@@ -170,12 +168,12 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = 'check_violation',
       MESSAGE = 'A Discord rate budget is keyed by the bot''s user id, and this is not one.';
   END IF;
-  IF _status IS NULL OR _status NOT IN (401, 403, 429) OR _count IS NULL OR _count < 1 THEN
+  IF _status IS NULL OR _status NOT IN (401, 403, 429) THEN
     RETURN;
   END IF;
   INSERT INTO public.discord_rate_refusals AS r (bot_id, minute, count)
-    VALUES (_bot, date_bin(interval '1 minute', n, timestamptz '2000-01-01 00:00:00+00'), _count)
-  ON CONFLICT (bot_id, minute) DO UPDATE SET count = r.count + excluded.count;
+    VALUES (_bot, date_bin(interval '1 minute', n, timestamptz '2000-01-01 00:00:00+00'), 1)
+  ON CONFLICT (bot_id, minute) DO UPDATE SET count = r.count + 1;
   DELETE FROM public.discord_rate_refusals r
    WHERE r.bot_id = _bot AND r.minute + interval '1 minute' <= n - interval '10 minutes';
 END $$"""

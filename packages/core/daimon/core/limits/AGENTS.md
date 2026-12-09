@@ -2,7 +2,7 @@
 
 # daimon.core.limits
 
-Rate budgets shared by every process that calls one provider for one key: the Discord bot's budget for the clients that copy a server.
+Rate budgets in Postgres for the background clients that call one provider for one key: the Discord bot's budget for the clients that copy a server.
 
 | | |
 | --- | --- |
@@ -15,12 +15,12 @@ Rate budgets shared by every process that calls one provider for one key: the Di
 ## Where to start a change
 
 - A draw class's share, the refusal limit or what a take answers: `packages/core/daimon/core/limits/discord_budget.py`, `packages/core/alembic/versions/0256_discord_rate_budget.py`
-- What chat reports of the refused answers it meets: `packages/adapters/discord/daimon/adapters/discord/budget_trace.py`
 
 ## Rules
 
 - Knows no adapter; keyed by ids, never secrets.
 - The work happens in the database's functions, on its clock; `take_model` is the take's arithmetic in Python, for the tests.
+- Chat neither draws on a budget nor writes to it: the Discord adapter imports no module of this area.
 - Follow the [rules for new code](../../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../../architecture.toml).
 

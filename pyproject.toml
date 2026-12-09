@@ -196,11 +196,13 @@ type = "protected"
 protected_modules = ["daimon.core.directory.audience", "daimon.core.directory.publish", "daimon.core.directory.read"]
 allowed_importers = ["daimon.core.directory"]
 
-# The rate budgets read the feature resolver, which never imports them.
+# Chat neither draws on the background clients' rate budgets nor writes to them, so the
+# Discord process runs no statement of theirs and opens no connection for them.
 [[tool.importlinter.contracts]]
-name = "The rate budgets sit above the features"
-type = "layers"
-layers = ["daimon.core.limits", "daimon.core.features"]
+name = "Chat does not touch the rate budgets"
+type = "forbidden"
+source_modules = ["daimon.adapters.discord"]
+forbidden_modules = ["daimon.core.limits"]
 
 # A provider is reached through mux, never from the data package.
 [[tool.importlinter.contracts]]
@@ -208,9 +210,8 @@ name = "The data package imports no provider SDK"
 type = "forbidden"
 source_modules = ["daimon.data"]
 forbidden_modules = ["anthropic", "openai", "google", "mux.drivers"]
-# The copy's worker reads the deployment's settings, main's rule for a feature and the bot's
-# rate budget. Those core modules reach provider SDK types for main's own use; the copy calls
-# no provider. Only these edges are let through: the rest of the package is checked whole.
+# The copy's worker reads the deployment's settings and main's rule for a feature. Those core
+# modules reach provider SDK types for main's own use; the copy calls no provider. Only these edges are let through: the rest of the package is checked whole.
 ignore_imports = [
     "daimon.data.copy.* -> daimon.core.config",
     "daimon.data.copy.* -> daimon.core.data_store",
@@ -218,7 +219,6 @@ ignore_imports = [
     "daimon.data.copy.* -> daimon.core.features.narrow",
     "daimon.data.copy.* -> daimon.core.features.registry",
     "daimon.data.copy.* -> daimon.core.features.snapshot",
-    "daimon.data.copy.* -> daimon.core.limits.discord_budget",
     "daimon.data.copy.* -> daimon.core.logging_setup",
 ]
 

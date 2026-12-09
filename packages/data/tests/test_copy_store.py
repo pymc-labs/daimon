@@ -23,11 +23,12 @@ from daimon.core.config import Settings
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_one
 from daimon.core.ids import RecordId, SourceId, TenantId, discord_room
-from daimon.core.limits.discord_budget import DEMO_CHAT, Granted
-from daimon.core.stores.feature_values import workspace_rows_on
+from daimon.core.limits.discord_budget import Granted
+from daimon.core.stores.feature_values import list_feature_values
 from daimon.data.copy import DayWrite, Debts, FeatureOff, NoStore, Store, Worker, publish, serve
 from daimon.data.copy import rows as copy_rows
 from daimon.data.copy import store as copy_store
+from daimon.data.copy.rows import DEMO_CHAT
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
 from daimon.testing.data_template import superuser
@@ -389,8 +390,9 @@ async def test_demo_chat_read_narrow_equals_mains_resolver_at_every_tier(
                 {"t": env.tenant, "k": DEMO_CHAT, "v": workspace[0], "l": workspace[1]},
             )
     async with async_sessionmaker(env.owner)() as session:
-        rows = await workspace_rows_on(session, key=DEMO_CHAT, platform="discord")
-    main_rows = [r for r in rows if r.tenant_id == env.tenant]
+        main_rows = await list_feature_values(
+            session, tenant_id=env.tenant, keys=[DEMO_CHAT], tier="workspace"
+        )
     mains = resolve_one(
         FEATURES[DEMO_CHAT], settings, FeaturePlace(env.tenant, "discord"), main_rows
     )

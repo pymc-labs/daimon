@@ -14,7 +14,6 @@ from collections.abc import Collection, Sequence
 from typing import Any, cast
 
 from daimon.core._models import FeatureValue, Tenant
-from daimon.core.ids import ChatPlatform
 from daimon.core.stores.domain import FeatureSurface, FeatureTarget, FeatureValueRow
 from pydantic import JsonValue
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, text, update
@@ -247,45 +246,6 @@ async def list_feature_values(
         stmt = stmt.where(FeatureValue.agent_id == agent_id)
     rows = (await session.scalars(stmt.order_by(FeatureValue.id))).all()
     return [FeatureValueRow.model_validate(row) for row in rows]
-
-
-def _live_on(platform: ChatPlatform) -> ColumnElement[bool]:
-    return and_(Tenant.platform == platform, Tenant.archived_at.is_(None))
-
-
-async def workspace_rows_on(
-    session: AsyncSession, *, key: str, platform: ChatPlatform
-) -> list[FeatureValueRow]:
-    """`key`'s workspace-tier rows in every workspace on `platform` that is not archived."""
-    stmt = (
-        select(FeatureValue)
-        .join(Tenant, Tenant.id == FeatureValue.tenant_id)
-        .where(FeatureValue.key == key, FeatureValue.tier == "workspace", _live_on(platform))
-    )
-    rows = (await session.scalars(stmt)).all()
-    return [FeatureValueRow.model_validate(row) for row in rows]
-
-
-async def any_workspace_unset_on(
-    session: AsyncSession, *, key: str, platform: ChatPlatform
-) -> bool:
-    """Whether a workspace on `platform` that is not archived has no workspace-tier row of
-    `key`, so the deployment's value holds there."""
-    unset = (
-        select(Tenant.id)
-        .where(
-            _live_on(platform),
-            ~select(FeatureValue.id)
-            .where(
-                FeatureValue.tenant_id == Tenant.id,
-                FeatureValue.key == key,
-                FeatureValue.tier == "workspace",
-            )
-            .exists(),
-        )
-        .exists()
-    )
-    return bool(await session.scalar(select(unset)))
 
 
 async def list_agent_rows_with_value(

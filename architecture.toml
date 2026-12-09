@@ -136,15 +136,15 @@ purpose = "One fire of an unattended turn, for a routine or a workflow step: whe
 
 [area."daimon.core.limits"]
 path = "packages/core/daimon/core/limits"
-purpose = "Rate budgets shared by every process that calls one provider for one key: the Discord bot's budget for the clients that copy a server."
+purpose = "Rate budgets in Postgres for the background clients that call one provider for one key: the Discord bot's budget for the clients that copy a server."
 api = "daimon.core.limits.discord_budget"
 rules = [
     "Knows no adapter; keyed by ids, never secrets.",
     "The work happens in the database's functions, on its clock; `take_model` is the take's arithmetic in Python, for the tests.",
+    "Chat neither draws on a budget nor writes to it: the Discord adapter imports no module of this area.",
 ]
 start_at = [
     { change = "A draw class's share, the refusal limit or what a take answers", files = ["packages/core/daimon/core/limits/discord_budget.py", "packages/core/alembic/versions/0256_discord_rate_budget.py"] },
-    { change = "What chat reports of the refused answers it meets", files = ["packages/adapters/discord/daimon/adapters/discord/budget_trace.py"] },
 ]
 
 [area."daimon.core.data_store"]
@@ -273,9 +273,6 @@ rules = [
 path = "packages/adapters/discord/daimon/adapters/discord"
 purpose = "Discord I/O, rendering, permissions and slash commands."
 rules = ["Imports no other adapter."]
-start_at = [
-    { change = "What chat reports to the background clients' rate budget", files = ["packages/adapters/discord/daimon/adapters/discord/budget_trace.py"] },
-]
 
 [area."daimon.adapters.mcp"]
 path = "packages/adapters/mcp/daimon/adapters/mcp"

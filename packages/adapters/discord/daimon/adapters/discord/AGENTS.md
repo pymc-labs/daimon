@@ -12,10 +12,6 @@ Discord I/O, rendering, permissions and slash commands.
 | Layer | none |
 | Glossary terms | none |
 
-## Where to start a change
-
-- What chat reports to the background clients' rate budget: `packages/adapters/discord/daimon/adapters/discord/budget_trace.py`
-
 ## Rules
 
 - Imports no other adapter.

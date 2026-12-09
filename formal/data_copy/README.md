@@ -317,7 +317,7 @@ and a run of that config alone passes.
 
 - Partial days: a day larger than a run is read in the first unit under a lease renewed each
   page and a total bound on its waits; the model's unit is a whole day.
-- Two sources, the budget's waits and 429s, chat's refusal observation.
+- Two sources, and the budget's waits and 429s.
 - Main's own fold, compute and lock steps (`HandleInPlace` is one atomic write).
 - The bounded retry of a refused read, and the audience's freshness clock.
 - The walk with two live runs (CopyLease's fence covers every write; RoomWalk has one run).

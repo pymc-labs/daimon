@@ -26,7 +26,6 @@ from daimon.adapters.discord.attachments import prepare_attachments, video_attac
 from daimon.adapters.discord.audience_rest import reader_from_settings
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
-from daimon.adapters.discord.budget_trace import BudgetTrace, budget_trace, trace_options
 from daimon.adapters.discord.button_message import ButtonMessage
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin, member_role_ids
@@ -164,7 +163,6 @@ from daimon.core.fire.subject import RoutineFacts
 from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.github_request_expiry import run_request_expiry_poller
-from daimon.core.ids import BotId
 from daimon.core.lead_intake_notices import run_lead_notice_poller
 from daimon.core.ma import ORPHAN_INTERRUPT_TIMEOUT_S, interrupt_orphaned_session
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -340,9 +338,6 @@ _DRAIN_CARD_EDITS_S: float = 5.0
 #: Budget-limit DMs still sending at drain end. Grace 60 s + 10 + 5 + 5 stays
 #: under the worker's 90 s stop grace, so close() runs before Docker kills.
 _DRAIN_NOTICES_S: float = 10.0
-#: How long `close` waits for the budget trace's writer to end and its connection to close: its
-#: write bound and a margin.
-_BUDGET_WRITER_STOP_S: float = 3.0
 
 # Bounded concurrency for the on_ready re-seed sweep. Each tenant reconcile
 # issues roughly two dozen Skills API calls (a read per seeded skill, plus an
@@ -783,14 +778,6 @@ _requester_role = requester_role
 class DaimonBot(commands.Bot):
     """Discord bot process. Slash commands + turn pipeline."""
 
-    _budget_trace: BudgetTrace | None
-    """Chat's report of refused answers to the background clients' budget."""
-    _budget_writer: asyncio.Task[None] | None = None
-    """The trace's writer: started when the bot connects, ended at `close`."""
-    _budget_writer_cancelled: asyncio.Task[None] | None = None
-    """The writer `close` has cancelled, so a second `close` waits instead of cancelling it
-    again in the middle of its rollback."""
-
     def __init__(
         self,
         *,
@@ -799,12 +786,8 @@ class DaimonBot(commands.Bot):
         http_client: HTTPClient | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self._budget_trace = budget_trace(runtime.settings, self._bot_id)
-        trace = trace_options(self._budget_trace)
         # Member lists load in the background (MemberSync), so ready is never held for them.
-        super().__init__(  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
-            command_prefix=[], intents=intents, chunk_guilds_at_startup=False, **trace
-        )
+        super().__init__(command_prefix=[], intents=intents, chunk_guilds_at_startup=False)  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
         # Explicit in-process ingress only; normal gateway/HTTP and time remain
         # untouched when neither dependency is supplied.
         if http_client is not None:
@@ -961,40 +944,6 @@ class DaimonBot(commands.Bot):
         # deployed bot (started from setup_hook, once login has completed)
         # and never in a test that drives setup_hook directly.
         self.wake_poller_enabled: bool = False
-
-    def _bot_id(self) -> BotId | None:
-        """The bot's user id, once logged in: the key of its rate budget."""
-        return None if self.user is None else BotId(str(self.user.id))
-
-    async def connect(self, *, reconnect: bool = True) -> None:
-        """The gateway connection, exactly as discord.py runs it; the budget trace's writer is
-        started first, as a task of its own, and nothing it does reaches the connection."""
-        self._start_budget_writer()
-        await super().connect(reconnect=reconnect)
-
-    def _start_budget_writer(self) -> None:
-        trace = self._budget_trace
-        if trace is None or (self._budget_writer is not None and not self._budget_writer.done()):
-            return
-        # Not in `_bg_tasks`: it never ends by itself, and tests drain that set. `close` ends it.
-        self._budget_writer = asyncio.create_task(trace.run(), name="discord.budget_trace")
-        self._budget_writer.add_done_callback(_log_bg_task_exception)
-
-    async def close(self) -> None:
-        """End the budget trace's writer, its batch unwritten, and close its own database
-        connection, then close the gateway connection."""
-        trace, writer = self._budget_trace, self._budget_writer
-        if trace is not None:
-            loop = asyncio.get_running_loop()
-            stop = loop.time() + _BUDGET_WRITER_STOP_S
-            if writer is not None:
-                if self._budget_writer_cancelled is not writer:
-                    self._budget_writer_cancelled = writer
-                    _ = writer.cancel()
-                # Bounded, and its own error never reaches the close.
-                _ = await asyncio.wait({writer}, timeout=_BUDGET_WRITER_STOP_S)
-            await trace.aclose(max(0.0, stop - loop.time()))
-        await super().close()
 
     def _spawn[T](self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
         """Fire-and-forget a background task, tracked so it isn't GC'd."""

@@ -29,7 +29,6 @@ COPY_REACHES = (
     "features.narrow",
     "features.registry",
     "features.snapshot",
-    "limits.discord_budget",
     "logging_setup",
 )
 #: A tree shaped like the real one: the store and its inner modules, core, an adapter, mux

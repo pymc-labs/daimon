@@ -19,7 +19,6 @@ from daimon.core.features.narrow import NarrowFeatureRow, resolve_narrow
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.ids import RecordId, RoomKey, SourceId, TenantId
-from daimon.core.limits.discord_budget import DEMO_CHAT
 from daimon.data.copy.state import Debts, debts
 from daimon.data.engine.flush import record_id
 from daimon.data.store import delete_records
@@ -28,6 +27,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 __all__ = [
+    "DEMO_CHAT",
     "DEMO_CHAT_ROWS",
     "day_id",
     "delete_days",
@@ -37,6 +37,8 @@ __all__ = [
     "publish",
 ]
 
+#: Demo chat's feature key.
+DEMO_CHAT: Final = "demo_workspace"
 #: Demo chat's workspace row, as the store's view of main's features shows it: read in the
 #: statement that takes the lease, fences a write or draws a token.
 DEMO_CHAT_ROWS: Final = (

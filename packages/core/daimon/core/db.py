@@ -47,31 +47,6 @@ def build_engine(
             "Session fences require pool_size + max_overflow >= 4 "
             "to reserve independent preparation and mutation capacity"
         )
-    return _engine(
-        url, echo=echo, pool_size=pool_size, max_overflow=max_overflow, pool_timeout=pool_timeout
-    )
-
-
-def build_writer_engine(url: str, *, timeout: float) -> AsyncEngine:
-    """Build an `AsyncEngine` of one connection and no overflow, for one background writer
-    that must never take a connection from, or wait on, the process's main pool.
-
-    It holds no session fence, so `build_engine`'s capacity floor does not apply. `timeout`
-    bounds both opening the connection and waiting for it. The caller owns lifecycle, as
-    with `build_engine`.
-    """
-    return _engine(url, pool_size=1, max_overflow=0, pool_timeout=timeout, connect_timeout=timeout)
-
-
-def _engine(
-    url: str,
-    *,
-    echo: bool = False,
-    pool_size: int,
-    max_overflow: int,
-    pool_timeout: float,
-    connect_timeout: float | None = None,
-) -> AsyncEngine:
     # hide_parameters keeps bound values (agent keys, tokens) out of the
     # SQL text that database errors carry into logs and error reports.
     return create_async_engine(
@@ -83,7 +58,6 @@ def _engine(
         pool_size=pool_size,
         max_overflow=max_overflow,
         pool_timeout=pool_timeout,
-        connect_args={} if connect_timeout is None else {"timeout": connect_timeout},
     )
 
 
