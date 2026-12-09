@@ -198,7 +198,7 @@ async def audience_of(world: World, login: str, place: RoomKey) -> AudienceConte
 
 
 async def titles(world: World, audience: AudienceContext) -> set[str]:
-    return {r.title for r in await read_demo_records(world.engine, audience, now=NOW)}
+    return {r.title for r in await world.read(audience)}
 
 
 async def test_a_change_committed_before_the_read_holds_on_an_audience_built_before_it(
@@ -322,12 +322,10 @@ async def test_access_removed_during_a_slow_outside_call_holds_for_that_call(
     main = await published(world)
     await grant(main)
     bob = await audience_of(world, "bob", DM["bob"])
-    found = await read_demo_records(world.engine, bob, query="hello", now=NOW)
+    found = await world.read(bob, query="hello")
     assert title in {r.title for r in found}, "found before the change"
     held = _HeldEmbedder()
-    search = asyncio.create_task(
-        read_demo_records(world.engine, bob, query="hello", embedder=held, now=NOW)
-    )
+    search = asyncio.create_task(world.read(bob, query="hello", embedder=held))
     await held.started.wait()
     await remove(main)
     held.go.set()
@@ -501,7 +499,7 @@ async def test_the_audience_and_the_read_cost_the_same_for_2_listed_readers_as_f
             audience = await build_audience(world.engine, world.tenant_id, where, now=NOW)
             built = len(ran)
             assert audience is not None and len(audience.room_readers or ()) == size, room
-            await read_demo_records(world.engine, audience, now=NOW)
+            await world.read(audience)
         facts = sum("data.ws_file_head" in statement for statement in ran[built:])
         counts.append((built, len(ran) - built, facts))
     assert counts[0] == counts[1] and counts[0][2] == 1, counts
@@ -562,7 +560,7 @@ async def test_the_stored_read_and_the_live_predicate_agree_for_every_person_pla
                     continue
                 async with store.begin() as conn:
                     expected = await _decided(conn, audience, every)
-                shown = await read_demo_records(store, audience, now=NOW)
+                shown = await read_demo_records(store, audience, receipt=world.call())
                 assert {r.title for r in shown} == expected, (login, place)
                 checked.append((login, place))
     finally:
