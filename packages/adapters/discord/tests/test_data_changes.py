@@ -1,8 +1,9 @@
 """The chat process's mark writer (`data_changes`): which events mark, the keys it holds, and
 how each server's writer flushes, fails, overflows and shuts down, and the entrypoint's exit
 on ownership loss. The store is a fake `Write` with no pool, and the writer's waits are
-injected; the close deadline is a real 0.01 s and a failing test's guard 5 s. The writer's
-SQL, its locks and a real pool are `packages/data/tests/test_marks.py`."""
+injected; the close deadlines and the wait after a broken wait are real milliseconds, and a
+failing test's guard 5 s. The writer's SQL, its locks and a real pool are
+`packages/data/tests/test_marks.py`."""
 
 from __future__ import annotations
 
@@ -55,17 +56,25 @@ def snowflake(day: date, n: int = 0) -> str:
 
 
 class Store:
-    """A fake store: per server, writes that fail, and a gate a write waits at."""
+    """A fake store: per server, writes that fail, a gate a write waits at, and a gate a
+    cancelled write's rollback waits at."""
 
     def __init__(self) -> None:
         self.written: dict[int, list[MarkIn]] = {}
         self.wrote: dict[int, asyncio.Event] = {}
         self.fails: dict[int, int] = {}
         self.gates: dict[int, asyncio.Event] = {}
+        self.rollbacks: dict[int, asyncio.Event] = {}
 
     async def __call__(self, guild: int, marks: Sequence[MarkIn]) -> int:
         if guild in self.gates:
-            await self.gates[guild].wait()
+            try:
+                await self.gates[guild].wait()
+            except asyncio.CancelledError:
+                while guild in self.rollbacks and not self.rollbacks[guild].is_set():
+                    with contextlib.suppress(asyncio.CancelledError):  # as a shielded rollback
+                        await self.rollbacks[guild].wait()
+                raise
         if self.fails.get(guild, 0):
             self.fails[guild] -= 1
             raise OSError("the store did not answer")
@@ -423,25 +432,33 @@ async def test_a_failing_server_holds_no_other_and_backs_off_alone() -> None:
 
 async def test_a_failure_streak_of_any_length_keeps_retrying_at_the_cap() -> None:
     """Past 1,024 failures `wait_s * 2**failures` is not a float: the wait stays at the cap.
-    An error outside the write itself (here the wait) is logged and the writer goes on."""
+    An error outside the write itself (here the wait, broken three times in a row without
+    yielding) is logged and the writer goes on, after a real wait that lets the rest of the
+    process run: a heartbeat queued at the first break runs before the second. The broken
+    waits take 2 + 4 + 8 ms."""
     store = Store()
     store.fails[GUILD] = 1_100
-    naps, raised = Naps(), list[float]()
+    naps, raised, beats = Naps(), list[float](), list[int]()
 
     async def sleep(seconds: float) -> None:
-        if not raised:
+        if len(raised) < 3:
+            if not raised:
+                asyncio.get_running_loop().call_soon(lambda: beats.append(len(raised)))
             raised.append(seconds)
             raise RuntimeError("a wait that broke")
         await naps(seconds)
 
-    changes = DataChanges(store, config=MarksConfig(wait_s=0.5, backoff_cap_s=5.0), sleep=sleep)
+    config = MarksConfig(wait_s=0.001, backoff_cap_s=5.0, lock_wait_ms=1)
+    changes = DataChanges(store, config=config, sleep=sleep)
     with capture_logs() as logs:
         changes.observe("MESSAGE_DELETE", GUILD, delete("10", D1))
         assert await store.until_written(GUILD) == [MarkIn("10", "delete", D1)]
         await changes.close()
+    assert beats == [1], "the heartbeat ran between the first two breaks"
     waits = naps.by_task[f"discord.marks.{GUILD}"]
     assert max(waits) == 5.0 and len(waits) > 1_100
-    assert [e["event"] for e in logs if e["log_level"] == "error"] == ["discord.marks.run_failed"]
+    errors = [e["event"] for e in logs if e["log_level"] == "error"]
+    assert errors == ["discord.marks.run_failed"] * 3
 
 
 # --- shutdown ------------------------------------------------------------------------------
@@ -471,21 +488,37 @@ async def test_close_writes_the_batch_in_flight_then_what_waits_and_takes_nothin
 
 
 async def test_close_reports_what_it_could_not_write_by_its_deadline() -> None:
-    """A store that never answers: at `close_s` the batch in flight is counted as not
-    written and logged, and its writer has stopped (not only been asked to) when `close`
-    returns."""
+    """A store that never answers. One server's write was in flight when `close` began; the
+    other's waited, and `close` started it. At `close_s` both writes are cancelled and get
+    `write_timeout_s` to roll back: the first has stopped when `close` returns; the second's
+    rollback hangs, so it is logged as still running and `close` does not wait for it. Both
+    batches are counted as not written."""
     store = Store()
-    store.gates[GUILD] = asyncio.Event()  # never set
-    changes = DataChanges(store, config=MarksConfig(close_s=0.01), sleep=Naps())
+    for guild in (GUILD, OTHER):
+        store.gates[guild] = asyncio.Event()  # never set
+    store.rollbacks[OTHER] = asyncio.Event()
+    config = MarksConfig(close_s=0.01, write_timeout_s=0.05, lock_wait_ms=1)
+    changes = DataChanges(store, config=config, sleep=Naps())
     changes.observe("MESSAGE_DELETE", GUILD, delete("10", D1))
-    await turns()
-    with capture_logs() as logs:
-        assert await changes.close() == 1
-    assert [(e["event"], e["keys"]) for e in logs] == [("discord.marks.unflushed", 1)]
-    writers = [t for t in asyncio.all_tasks() if t.get_name().startswith("discord.marks.")]
-    assert all(t.done() for t in writers)
-    assert changes.held() == 1
-    assert GUILD not in store.written
+    await turns()  # in flight, at the gate
+    changes.observe("MESSAGE_DELETE", OTHER, {**delete("90", D1), "guild_id": str(OTHER)})
+    try:
+        with capture_logs() as logs:
+            closing = asyncio.create_task(changes.close())
+            done, _ = await asyncio.wait([closing], timeout=5)  # only a failing test waits
+            assert closing in done, "close is bounded by its two deadlines"
+        assert closing.result() == 2
+        assert [(e["event"], e.get("writers"), e.get("keys")) for e in logs] == [
+            ("discord.marks.writers_still_running", 1, None),
+            ("discord.marks.unflushed", None, 2),
+        ]
+        live = {t.get_name() for t in asyncio.all_tasks()}  # unfinished tasks only
+        assert f"discord.marks.{GUILD}" not in live
+        assert changes.held() == 2
+        assert store.written == {}
+    finally:
+        store.rollbacks[OTHER].set()
+        await turns()
 
 
 @pytest.mark.parametrize("main_ends", ["cancels", "awaits"])

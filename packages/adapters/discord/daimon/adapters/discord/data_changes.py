@@ -14,7 +14,8 @@ failed. A server's writer waits `wait_s` after its first key, then writes everyt
 in one transaction (`daimon.data.marks.write_marks`). A failed write is merged back with the
 newer keys and tried again after a wait that doubles per failure in a row up to
 `backoff_cap_s`, and is `wait_s` again after a success. An error outside the write is logged
-(`discord.marks.run_failed`), counted as a failure, and the writer goes on. A write that
+(`discord.marks.run_failed`), counted as a failure, and the writer goes on after that same
+backoff, timed by the event loop itself in case the error was the writer's wait. A write that
 failed after its commit is written again, which only gives its marks a newer number.
 
 Memory: per server, at most `limit` day keys, waiting and being written together; past it the
@@ -343,6 +344,9 @@ class DataChanges:
                 log.exception(
                     "discord.marks.run_failed", guild_id=str(guild_id), error_type=error_type
                 )
+                # The injected wait may be what broke, and it may break before it yields: the
+                # loop's own clock keeps a broken writer from holding chat's event loop.
+                await asyncio.sleep(self._delay(server))
 
     async def _attempt(self, guild_id: int, server: _Server) -> bool:
         """Write what waits, once. A failure merges it back; a cancel leaves it `writing`."""
@@ -393,15 +397,20 @@ class DataChanges:
         for server in self._servers.values():
             if server.task is not None and server.writing is None:
                 server.task.cancel()  # waiting to write: nothing was taken from it
-        try:
-            async with asyncio.timeout(self._config.close_s):
-                await asyncio.gather(*(self._last(g, s) for g, s in self._servers.items()))
-        except TimeoutError:
-            tasks = [s.task for s in self._servers.values() if s.task and not s.task.done()]
-            for task in tasks:
-                task.cancel()  # past the deadline: its batch stays counted below
-            if tasks:  # a cancelled write rolls back: it gets one write's time to finish
-                _, running = await asyncio.wait(tasks, timeout=self._config.write_timeout_s)
+        drains = {
+            asyncio.create_task(self._last(g, s), name=f"discord.marks.close.{g}")
+            for g, s in self._servers.items()
+        }
+        if drains:
+            _, late = await asyncio.wait(drains, timeout=self._config.close_s)
+            if late:  # past the deadline: each batch still held is counted below
+                writers = late | {
+                    s.task for s in self._servers.values() if s.task and not s.task.done()
+                }
+                for task in writers:
+                    task.cancel()
+                # A cancelled write rolls back; together they get one write's time for it.
+                _, running = await asyncio.wait(writers, timeout=self._config.write_timeout_s)
                 if running:
                     log.warning("discord.marks.writers_still_running", writers=len(running))
         held = self.held()
