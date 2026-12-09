@@ -988,7 +988,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         binds="session_mutable",
         doc=(
             "Before an agent publishes a notebook, or a file in one, the person who asked "
-            "approves it on a card. Off keeps today's approvals. Not for self-hosted agents."
+            "approves it on a card."
         ),
         # The harness cannot ask on the server's card, so On would only refuse there.
         backend_tiers={_SELFHOSTED: ()},
@@ -1618,7 +1618,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "long_jobs_max_usd",
         "Long job dollar cap",
-        "The most one long job may spend. The smallest setting wins.",
+        "The most one long job may spend.",
         {"20": "$20", "10": "$10", "5": "$5", "2": "$2", "1": "$1"},
         default="5",
         tiers=("deployment", "workspace", "agent"),
@@ -1630,7 +1630,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "long_jobs_max_deadline",
         "Long job time limit",
-        "The longest one long job may run. The smallest setting wins.",
+        "The longest one long job may run.",
         {"70": "70 minutes", "60": "60 minutes", "30": "30 minutes", "15": "15 minutes"},
         tiers=("deployment", "workspace", "agent"),
         legacy_env=("DAIMON_LONG_JOBS__MAX_DEADLINE_MINUTES",),
@@ -1644,7 +1644,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "How long Daimon keeps a conversation after its last message, in channel "
         "threads, private chats and web threads. An older conversation starts over at "
         "its next message. 1 year by default; 0 for the whole server keeps conversations "
-        "until deleted. The smallest setting wins.",
+        "until deleted.",
         {"365": "1 year", "180": "180 days", "90": "90 days", "30": "30 days"},
         tiers=("deployment", "workspace"),
         authority=_SERVER_ADMIN,
@@ -1654,8 +1654,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "callback_watch_lifetime",
         "Callback watch lifetime",
-        "How long a callback watch lasts, new or moved in, before it must be renewed. "
-        "The smallest setting wins.",
+        "How long a callback watch lasts, new or moved in, before it must be renewed.",
         {"0": "Permanent", "90": "90 days", "30": "30 days", "7": "7 days"},
         default="30",
         tiers=("deployment", "workspace"),
@@ -1669,8 +1668,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "Answer time limit",
         (
             "How long an answer to a person may take before it is stopped: 45 minutes, or "
-            "shorter. The smallest setting wins. Routines and watches use the unattended run "
-            "limit."
+            "shorter. Routines and watches use the unattended run limit."
         ),
         _TIME_LIMITS,
         default="45",
@@ -1684,8 +1682,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "Unattended run time limit",
         (
             "How long a run nobody watches may take before it is stopped: a routine, a watch "
-            "wake-up, an agent-to-agent chat or a command-line run. 45 minutes, or shorter. The "
-            "smallest setting wins. Chats use the answer time limit."
+            "wake-up, an agent-to-agent chat or a command-line run. 45 minutes, or shorter. "
+            "Chats use the answer time limit."
         ),
         _TIME_LIMITS,
         default="45",
@@ -1706,7 +1704,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "outbound_threads",
         "New threads per reply",
         "How many new threads or forum posts, outside its channel or tagging others, one "
-        "reply may open without approval. The smallest setting wins.",
+        "reply may open without approval.",
         {"2": "2 threads", "1": "1 thread", "0": "None"},
         tiers=TIERS,
         depends_on=("reach_budget",),
@@ -1717,7 +1715,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "outbound_places",
         "Places per reply",
         "How many channels, threads and direct-message recipients outside its conversation "
-        "one reply may post into without approval. The smallest setting wins.",
+        "one reply may post into without approval.",
         {"2": "2 places", "1": "1 place", "0": "None"},
         tiers=TIERS,
         depends_on=("reach_budget",),
@@ -1727,7 +1725,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "outbound_people",
         "People tagged per reply",
-        "How many different people one reply may tag without approval. The smallest setting wins.",
+        "How many different people one reply may tag without approval.",
         {"5": "5 people", "3": "3 people", "1": "1 person", "0": "None"},
         tiers=TIERS,
         depends_on=("reach_budget",),
@@ -1737,8 +1735,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "outbound_length",
         "Post length elsewhere",
-        "The longest post, in characters, a reply may send outside its conversation. "
-        "The smallest setting wins.",
+        "The longest post, in characters, a reply may send outside its conversation.",
         {
             "1500": "1500 characters",
             "1000": "1000 characters",
@@ -1765,8 +1762,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "Daily spend per model",
         (
             "The most the team may spend on one OpenAI or Gemini model a day, at list price. "
-            "The smallest setting wins, and the provider cap whoever runs Daimon sets still "
-            "applies."
+            "The provider cap whoever runs Daimon sets also applies."
         ),
         {"20": "$20", "10": "$10", "5": "$5", "2": "$2", "1": "$1"},
         tiers=("deployment", "workspace", "agent"),
@@ -1906,7 +1902,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         binds="turn",
         doc=(
             "How many earlier chat messages a new conversation reads, up to 100 from the "
-            "thread and from the channel around it. The smallest setting wins."
+            "thread and from the channel around it."
         ),
         platforms=frozenset({"discord", "slack", "teams"}),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
@@ -1929,7 +1925,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         platform_defaults={"teams": "100"},
         tiers=("deployment", "workspace", "agent"),
         binds="turn",
-        doc=("Earlier direct messages each reply carries; more costs more. The smallest wins."),
+        doc="Earlier direct messages each reply carries; more costs more.",
         platforms=_DM_MEMORY_PLATFORMS,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="direct-messages.md#settings-for-direct-messages",
