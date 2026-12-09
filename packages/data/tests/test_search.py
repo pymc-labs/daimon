@@ -14,11 +14,12 @@ import os
 import re
 import sys
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import HolderKey, RecordId, RoomKey, TenantId
@@ -64,8 +65,16 @@ type Held = frozenset[HolderKey]
 
 
 async def has_vectors(app: AsyncEngine) -> bool:
+    """Whether the database searches by meaning: always where the server offers pgvector, as
+    the template installs it there, so a search by meaning that went missing fails a test
+    instead of skipping it."""
     async with app.connect() as conn:
-        return await has_vector_search(conn)
+        offered = await conn.execute(
+            text("SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'vector')")
+        )
+        found = await has_vector_search(conn)
+    assert found == offered.scalar(), "the template adds the search by meaning with pgvector"
+    return found
 
 
 async def text_hits(
@@ -279,7 +288,7 @@ async def test_the_vector_arm_agrees_with_a_plain_scan(world: World, app: AsyncE
     """For each reader: every day they may read, each shown by its chunk nearest the probe (the
     earlier on a tie), nearest first, scored 1 - cosine distance; and the limit's cut."""
     if not await has_vectors(app):
-        pytest.skip("this database has no search by meaning (pgvector is not installed)")
+        pytest.skip("this server does not offer pgvector")
     stored = await planned(world)
     assert await embed_all(world) == sum(len(c) for _, c in PLAN)
     probe = made_up_vector("a probe unlike any chunk")
@@ -587,6 +596,28 @@ async def arm(engine: AsyncEngine) -> Arm:
     return (row[0], row[1], row[2], row[3], row[4])
 
 
+@pytest_asyncio.fixture
+async def view_owner_lent(data_template: DataTemplate, owner: AsyncEngine) -> AsyncIterator[None]:
+    """The migration login holds the view owner as the store's migration lends it (SET,
+    without INHERIT), which the migrate step needs to hand its view over. Memberships are the
+    server's, shared by every copy of the template: a test of the store's downgrade in this
+    run may have taken the lend back. Lent here for the test where it is missing, and taken
+    back after."""
+    me, role = data_template.migrate_role, data_template.group("daimon_data_view_owner")
+    async with owner.begin() as conn:
+        found = await conn.execute(
+            text("SELECT pg_has_role(current_user, CAST(:r AS name), 'SET')"), {"r": role}
+        )
+        held = bool(found.scalar())
+        if not held:
+            await conn.execute(text(f"GRANT {role} TO {me} WITH INHERIT FALSE, SET TRUE"))
+    yield
+    if not held:
+        async with owner.begin() as conn:
+            await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))
+
+
+@pytest.mark.usefixtures("view_owner_lent")
 async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
     data_template: DataTemplate, data_db: DataDb, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
@@ -594,23 +625,44 @@ async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
     search's migration, nothing of either arm is left; up again, as a deploy's migrate step
     runs it, the step adds the search by meaning after the upgrade. Run again, it changes
     nothing: the same column, view and function. Neither adding the column nor running again
-    rewrites the table."""
+    rewrites the table. A migration login that no longer holds the view owner is refused,
+    naming the grant, before the view is touched; with that grant the step makes it."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
+    t, name = data_template, data_db.name
     table_file = (await arm(owner))[4]
-    await migrate(data_template, data_db.name, "downgrade", "0255_turn_origin_started_by")
-    assert (await arm(owner))[:4] == (None, None, None, False)
-    async with app.connect() as conn:
-        assert not await has_vector_search(conn)
-    await alembic(data_template, data_db.name, "upgrade", "head")
-    added = await arm(owner)
-    assert str(added[0]).startswith(f"vector({WIDTH}) #") and added[1] and added[2] and added[3]
-    assert added[4] == table_file, "adding the column did not rewrite the table"
-    async with owner.begin() as conn:
+    try:
+        await migrate(t, name, "downgrade", "0255_turn_origin_started_by")
+        assert (await arm(owner))[:4] == (None, None, None, False)
+        async with app.connect() as conn:
+            assert not await has_vector_search(conn)
+        await alembic(t, name, "upgrade", "head")
+        added = await arm(owner)
+        assert str(added[0]).startswith(f"vector({WIDTH}) #")
+        assert added[1] and added[2] and added[3]
+        assert added[4] == table_file, "adding the column did not rewrite the table"
+        async with owner.begin() as conn:
+            assert await conn.run_sync(install_optional) is True
+        assert await arm(owner) == added, "a second run changes nothing"
+        async with app.connect() as conn:
+            assert await has_vector_search(conn)
+    finally:
+        await migrate(t, name, "upgrade", "head")
+
+    me, role = t.migrate_role, t.group("daimon_data_view_owner")
+    async with owner.connect() as conn:
+        undone = await conn.begin()  # the server's lend is shared: all of this is rolled back
+        await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))
+        await conn.execute(text("DROP VIEW data.chunk_vectors_v"))
+        with pytest.raises(SearchSetupError, match="Nothing was changed") as refused:
+            await conn.run_sync(install_optional)
+        assert refused.value.code == "view_owner"
+        grant = f"GRANT {role} TO {me} WITH INHERIT FALSE, SET TRUE"
+        assert grant in str(refused.value)
+        await conn.execute(text(grant))
         assert await conn.run_sync(install_optional) is True
-    assert await arm(owner) == added, "a second run changes nothing"
-    async with app.connect() as conn:
-        assert await has_vector_search(conn)
+        await undone.rollback()
+    assert await arm(owner) == added
 
 
 async def put_back(t: DataTemplate, name: str) -> None:
@@ -627,6 +679,7 @@ async def put_back(t: DataTemplate, name: str) -> None:
     await migrate(t, name, "upgrade", "head")
 
 
+@pytest.mark.usefixtures("view_owner_lent")
 async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
     data_template: DataTemplate, data_db: DataDb, world: World, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
@@ -684,6 +737,7 @@ async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
         await put_back(t, name)
 
 
+@pytest.mark.usefixtures("view_owner_lent")
 async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothing(
     data_template: DataTemplate,
     data_db: DataDb,

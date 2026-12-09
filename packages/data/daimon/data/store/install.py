@@ -283,7 +283,7 @@ LOCK_WAIT = timedelta(seconds=5)
 #: One step at a time: a second migrate run waits for the first, within ``LOCK_WAIT``.
 _STEP_LOCK = "SELECT pg_advisory_xact_lock(hashtext('daimon.data.search_by_meaning'))"
 
-type SetupProblem = Literal["lock_timeout", "unexpected_column", "schema_usage"]
+type SetupProblem = Literal["lock_timeout", "unexpected_column", "schema_usage", "view_owner"]
 
 
 class SearchSetupError(DaimonError, RuntimeError):
@@ -479,10 +479,28 @@ def _uses(conn: Connection, role: str, schema: str) -> bool:
 def _make_view(conn: Connection, found: str | None) -> list[str]:
     """The view of the chunks' embeddings belongs to the role whose row policy guards
     ``data.chunks`` (the store's migration lends it), so it shows a reader exactly the rows
-    ``data.chunks_v`` shows. Remade when it is anything else: the schema's owner may drop it."""
+    ``data.chunks_v`` shows. Remade when it is anything else: the schema's owner may drop it.
+    A migration login that no longer holds that role, as the store's migration lent it, is
+    refused with the grant to run before the view is touched."""
     if found == _expected_view():
         return []
     owner, reader = view_owner_role(), reader_role()
+    me = _row(conn, _Name, "SELECT CAST(current_user AS text) AS name", {})
+    lent = _row(
+        conn,
+        _Held,
+        "SELECT pg_has_role(current_user, CAST(:r AS name), 'SET') AS held",
+        {"r": owner},
+    )
+    if me is None or lent is None or not lent.held:
+        login = me.name if me else "the migration login"
+        raise SearchSetupError(
+            "view_owner",
+            f"The migration login {login} may not hand the search by meaning's view to "
+            f"{owner}, whose row rules it reads through, so the search by meaning was not "
+            f"added. Nothing was changed. As a superuser or an admin of {owner}, run "
+            f"GRANT {owner} TO {login} WITH INHERIT FALSE, SET TRUE; then migrate again.",
+        )
     for statement in (
         f"DROP VIEW IF EXISTS {VECTORS_VIEW}",
         f"CREATE VIEW {VECTORS_VIEW} WITH (security_barrier) AS "
