@@ -11,10 +11,10 @@ import sys
 
 import httpx
 import pytest
-from daimon.testing.discord_copy import END, make_discord_env
+from daimon.testing.data_world import DataDb
+from daimon.testing.discord_copy import END, discord_env
 from daimon.testing.discord_standin.app import ControlOut
 from daimon.testing.discord_standin.launcher import STANDIN_TOKEN, NotForStandIn, ToStandIn
-from sqlalchemy.ext.asyncio import AsyncEngine
 
 SECRET = "configured-bot-token-for-this-test"
 
@@ -45,46 +45,46 @@ async def _until_up(base: str, server: asyncio.subprocess.Process) -> None:
 
 
 async def test_the_stand_in_launcher_sends_only_its_made_up_credential(
-    app: AsyncEngine, owner: AsyncEngine
+    data_db: DataDb,
 ) -> None:
     """The launcher, as its own process with a deployment token in its environment, copies
     the stand-in (its own process too) sending only its made-up credential. Its transport
     refuses, before sending, another credential or a host but Discord's."""
-    env = await make_discord_env(app, owner)
-    port = _free_port()
-    base = f"http://127.0.0.1:{port}"
-    args = ["--end", END.isoformat(), "--days", "3", "--per-day", "4"]
-    server = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "daimon.testing.discord_standin", str(port), *args
-    )
-    try:
-        await _until_up(base, server)
-        store_url = app.url.render_as_string(hide_password=False)
-        launcher = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "daimon.testing.discord_standin.launcher",
-            store_url,
-            base,
-            "--once",
-            env={**os.environ, "DAIMON_DISCORD__BOT_TOKEN": SECRET},
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+    async with discord_env(data_db) as env:
+        port = _free_port()
+        base = f"http://127.0.0.1:{port}"
+        args = ["--end", END.isoformat(), "--days", "3", "--per-day", "4"]
+        server = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "daimon.testing.discord_standin", str(port), *args
         )
-        out, _ = await asyncio.wait_for(launcher.communicate(), timeout=120)
-        assert launcher.returncode == 0, out.decode()
-        seen = await _control(base)
-    finally:
-        server.terminate()
-        _ = await server.wait()
-    assert seen.credentials == [f"Bot {STANDIN_TOKEN}"]
-    assert SECRET not in out.decode()
-    assert await env.stored() == env.server.expected()
-    to = ToStandIn(base)
-    async with httpx.AsyncClient(transport=to) as client:
-        for url, credential in (
-            ("https://discord.com/api/v10/users/@me", SECRET),
-            ("https://example.org/api/v10/users/@me", STANDIN_TOKEN),
-        ):
-            with pytest.raises(NotForStandIn):
-                _ = await client.get(url, headers={"Authorization": f"Bot {credential}"})
+        try:
+            await _until_up(base, server)
+            store_url = env.app.url.render_as_string(hide_password=False)
+            launcher = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "daimon.testing.discord_standin.launcher",
+                store_url,
+                base,
+                "--once",
+                env={**os.environ, "DAIMON_DISCORD__BOT_TOKEN": SECRET},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            out, _ = await asyncio.wait_for(launcher.communicate(), timeout=120)
+            assert launcher.returncode == 0, out.decode()
+            seen = await _control(base)
+        finally:
+            server.terminate()
+            _ = await server.wait()
+        assert seen.credentials == [f"Bot {STANDIN_TOKEN}"]
+        assert SECRET not in out.decode()
+        assert await env.stored() == env.server.expected()
+        to = ToStandIn(base)
+        async with httpx.AsyncClient(transport=to) as client:
+            for url, credential in (
+                ("https://discord.com/api/v10/users/@me", SECRET),
+                ("https://example.org/api/v10/users/@me", STANDIN_TOKEN),
+            ):
+                with pytest.raises(NotForStandIn):
+                    _ = await client.get(url, headers={"Authorization": f"Bot {credential}"})

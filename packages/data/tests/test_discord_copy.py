@@ -10,7 +10,7 @@ the database's is. After each, the store equals what a reader of the stand-in se
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -22,17 +22,18 @@ from daimon.data.copy import NEW_EVERY
 from daimon.data.sources import commands
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS, TOKEN, Killed
-from daimon.testing.discord_copy import END, At, DiscordEnv, make_discord_env
+from daimon.testing.data_world import DataDb
+from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
 from daimon.testing.discord_standin import GUILD, OLD_THREAD, Extra, WorldServer, day_of_id
-from sqlalchemy.ext.asyncio import AsyncEngine
 
 ROOM = "201"  # #team: a text channel the bot reads
 GENERAL = "202"  # #general: it holds the archived thread
 
 
 @pytest_asyncio.fixture
-async def env(app: AsyncEngine, owner: AsyncEngine) -> DiscordEnv:
-    return await make_discord_env(app, owner)
+async def env(data_db: DataDb) -> AsyncIterator[DiscordEnv]:
+    async with discord_env(data_db) as env:
+        yield env
 
 
 def a_message(server: WorldServer, cid: str, nth_day: int = 0) -> tuple[str, date]:

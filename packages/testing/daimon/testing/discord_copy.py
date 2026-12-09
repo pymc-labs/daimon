@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
@@ -34,13 +35,13 @@ from daimon.data.copy import (
     debts,
     no_pause,
 )
-from daimon.data.store import stored_records
+from daimon.data.store import stored_records, use_role_prefix
 from daimon.testing.copy_env import SETTINGS, TOKEN, Clock, Killed
-from daimon.testing.data_world import add_workspace
+from daimon.testing.data_world import DataDb, add_workspace
 from daimon.testing.discord_standin import BOT, GUILD, WorldServer, make_app
 from pydantic import SecretStr
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 #: The stand-in's last day of messages; the schedule's clock starts an hour after it.
 END = datetime(2026, 12, 1, tzinfo=UTC)
@@ -52,6 +53,8 @@ _COOLED = (
     "UPDATE public.discord_rate_cooldowns SET until = until - make_interval(secs => :s) "
     "WHERE bot_id = :b"
 )
+#: Connections each login keeps: a worker, the tests' own reads and a second worker at once.
+_POOL = 4
 _BUDGET_TABLES = ("discord_rate_buckets", "discord_rate_cooldowns", "discord_rate_refusals")
 #: Taken out and put back, never updated in place: a row moved back may meet one not yet moved.
 _REFUSALS = (
@@ -284,21 +287,31 @@ class DiscordEnv:
         return await self.store().take(self.tenant, self.lease_source(), name)
 
 
-async def make_discord_env(
-    app: AsyncEngine,
-    owner: AsyncEngine,
-    *,
-    publication: str | None = "started",
-    days: int = 3,
-    per_day: int = 4,
-) -> DiscordEnv:
-    """A new workspace over a new stand-in; with `publication`, its source too. The stand-in's
-    bot starts with a fresh budget: the tests of a module share one database, one at a time."""
-    async with owner.begin() as conn:
-        for table in _BUDGET_TABLES:
-            await conn.execute(text(f"DELETE FROM public.{table} WHERE bot_id = :b"), {"b": BOT})
-    env = DiscordEnv(app, owner, await add_workspace(owner), WorldServer(days, per_day, END))
-    await env.feature("on")
-    if publication is not None:
-        await env.add_source(publication=publication)
-    return env
+@asynccontextmanager
+async def discord_env(
+    data_db: DataDb, *, publication: str | None = "started", days: int = 3, per_day: int = 4
+) -> AsyncIterator[DiscordEnv]:
+    """A new workspace over a new stand-in; with `publication`, its source too. Its logins
+    keep their connections, as a server's pool does, rather than open one per statement. The
+    stand-in's bot starts with a fresh budget: the tests of a module share one database, one
+    at a time."""
+    use_role_prefix(data_db.template.prefix)
+    t = data_db.template
+    app, owner = (
+        create_async_engine(t.url(role, data_db.name), pool_size=_POOL, max_overflow=0)
+        for role in (t.app_role, t.migrate_role)
+    )
+    try:
+        async with owner.begin() as conn:
+            for table in _BUDGET_TABLES:
+                await conn.execute(
+                    text(f"DELETE FROM public.{table} WHERE bot_id = :b"), {"b": BOT}
+                )
+        env = DiscordEnv(app, owner, await add_workspace(owner), WorldServer(days, per_day, END))
+        await env.feature("on")
+        if publication is not None:
+            await env.add_source(publication=publication)
+        yield env
+    finally:
+        await app.dispose()
+        await owner.dispose()

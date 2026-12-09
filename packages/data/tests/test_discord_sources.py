@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 
@@ -33,7 +34,8 @@ from daimon.data.sources import (
 )
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS
-from daimon.testing.discord_copy import At, DiscordEnv, make_discord_env
+from daimon.testing.data_world import DataDb
+from daimon.testing.discord_copy import At, DiscordEnv, discord_env
 from daimon.testing.discord_standin import BOT, GUILD, day_of_id
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -58,14 +60,16 @@ CATCHING_UP = [
 
 
 @pytest_asyncio.fixture
-async def env(app: AsyncEngine, owner: AsyncEngine) -> DiscordEnv:
-    return await make_discord_env(app, owner)
+async def env(data_db: DataDb) -> AsyncIterator[DiscordEnv]:
+    async with discord_env(data_db) as env:
+        yield env
 
 
 @pytest_asyncio.fixture
-async def bare(app: AsyncEngine, owner: AsyncEngine) -> DiscordEnv:
+async def bare(data_db: DataDb) -> AsyncIterator[DiscordEnv]:
     """A workspace with Demo chat on and no source yet."""
-    return await make_discord_env(app, owner, publication=None)
+    async with discord_env(data_db, publication=None) as env:
+        yield env
 
 
 def place(env: DiscordEnv) -> Place:
@@ -225,31 +229,31 @@ async def test_publish_is_refused_while_a_listing_or_the_daily_recheck_is_owed(
 
 
 async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(
-    app: AsyncEngine, owner: AsyncEngine
+    data_db: DataDb,
 ) -> None:
     """CopyDebt DropUnpublished: the first copy of a started source stores a day older than
     the daily re-check's window. A message on it is deleted and the chat process marks it.
     `publish` is refused while the mark is owed, and `status` counts the day it hides; the
     copy reads it again, and only then is it published, without the deleted words."""
-    env = await make_discord_env(app, owner, days=10, per_day=2)
-    await env.until_done()
-    assert await say_status(env) == READY
-    first = min(env.server.messages[ROOM], key=lambda m: int(m.id))
-    day = day_of_id(first.id)
-    assert day < (env.clock.now() - timedelta(days=7)).date(), "outside the re-check"
-    env.server.delete_message(ROOM, first.id)
-    await env.mark(ROOM, "delete", day)
-    assert await say_publish(env) == CATCHING_UP and await publication(env) == "started"
-    assert await say_status(env) == [
-        f"Server {GUILD}: copying, not yet readable. Catching up with recent changes.",
-        "  1 day is hidden until read again.",
-    ]
-    env.clock.advance(timedelta(minutes=16))
-    await env.until_done()
-    assert await env.marks() == []
-    assert await say_publish(env) == PUBLISHED and await publication(env) == "published"
-    assert await env.stored() == env.server.expected()
-    assert first.content not in "".join((await env.stored()).values())
+    async with discord_env(data_db, days=10, per_day=2) as env:
+        await env.until_done()
+        assert await say_status(env) == READY
+        first = min(env.server.messages[ROOM], key=lambda m: int(m.id))
+        day = day_of_id(first.id)
+        assert day < (env.clock.now() - timedelta(days=7)).date(), "outside the re-check"
+        env.server.delete_message(ROOM, first.id)
+        await env.mark(ROOM, "delete", day)
+        assert await say_publish(env) == CATCHING_UP and await publication(env) == "started"
+        assert await say_status(env) == [
+            f"Server {GUILD}: copying, not yet readable. Catching up with recent changes.",
+            "  1 day is hidden until read again.",
+        ]
+        env.clock.advance(timedelta(minutes=16))
+        await env.until_done()
+        assert await env.marks() == []
+        assert await say_publish(env) == PUBLISHED and await publication(env) == "published"
+        assert await env.stored() == env.server.expected()
+        assert first.content not in "".join((await env.stored()).values())
 
 
 # --- what status says, worked out from what is owed --------------------------------------
