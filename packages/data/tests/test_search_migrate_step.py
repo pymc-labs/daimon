@@ -166,8 +166,12 @@ async def _vector_arm_after_the_upgrade(
         await conn.execute(text(grant))
     with capture_logs() as logs:
         await migrate(t, name, "upgrade", "head")
-    made = [e.get("made") for e in logs if str(e["event"]).startswith("search_by_meaning")]
-    assert made == [["column", "view", "function"]]
+    made = [
+        (e["event"], sorted(e.get("made", ())))
+        for e in logs
+        if str(e["event"]).startswith("search_by_meaning")
+    ]
+    assert made == [("search_by_meaning_ready", ["column", "function", "view"])], made
     added = await arm(owner)
     assert str(added[0]).startswith(f"vector({WIDTH}) #")
     assert added[1] and added[2] and added[3]
