@@ -181,7 +181,7 @@ async def test_the_context_is_good_for_one_transaction_only(world: World) -> Non
 async def test_a_pooled_connection_serves_one_workspace_after_another(
     world: World, data_db: DataDb
 ) -> None:
-    engine = data_db.engine(pooled=True)
+    engine = data_db.engine(connections=1)
     try:
         other = World(engine, world.owner, await world.other_workspace(), SourceId(uuid.uuid4()))
         other = World(engine, world.owner, other.tenant_id, await other.add_source())

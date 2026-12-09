@@ -426,7 +426,7 @@ async def test_main_limiting_a_room_binds_the_next_read_on_the_stores_connection
     starts, or after the tool settles who asks and before its read, the limit binds that
     call: alice, asking from her DM, reads team's day before it and not after."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     team = WORLD.team.rsplit(":", 1)[1]
     limited = TenantAccessPolicy(channel_rules={team: ChannelRule(readers="inside")})
@@ -478,7 +478,7 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     DM, is shown the day whose words match first, then the rest she may read by meaning; bob,
     in general, never gets alice's DM or team's day, whatever he looks for."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws, _ = await _stored_world(main, store, owner)
@@ -636,7 +636,7 @@ async def test_through_the_tool_a_public_thread_reads_as_its_room(store_db: Data
     and readers of the same question in its parent, and the tool reads the same days: general's
     in general's thread and nowhere else, and the reconciled thread's once it is reconciled."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     shown: dict[tuple[str, str], list[str]] = {}
     try:
@@ -676,7 +676,7 @@ async def test_an_origin_recorded_public_reads_as_its_room_and_one_recorded_priv
     field was recorded) it is its own place, which the directory does not hold, as Discord's
     holds no thread: ``caller_of`` gives nothing and the tool reads nothing."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     answers: dict[tuple[str, bool], str] = {}
     try:

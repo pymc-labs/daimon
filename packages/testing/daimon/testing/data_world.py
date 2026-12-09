@@ -23,7 +23,7 @@ from daimon.data.store import (
 )
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
-from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 if TYPE_CHECKING:
     from daimon.testing.data_template import DataTemplate
@@ -36,15 +36,14 @@ class DataDb:
     template: DataTemplate
     name: str
 
-    def engine(self, role: str | None = None, *, pooled: bool = False) -> AsyncEngine:
-        """An engine as ``role`` (the app's test login by default). ``pooled`` keeps one
-        connection and hands it out again, as a server's pool does."""
+    def engine(self, role: str | None = None, *, connections: int = 5) -> AsyncEngine:
+        """An engine as ``role`` (the app's test login by default) that keeps up to
+        ``connections`` connections and hands them out again, as a server's pool does; with 1,
+        every use shares one session."""
         url = self.template.url(role or self.template.app_role, self.name)
-        if pooled:
-            return create_async_engine(
-                url, poolclass=AsyncAdaptedQueuePool, pool_size=1, max_overflow=0
-            )
-        return create_async_engine(url, poolclass=NullPool)
+        return create_async_engine(
+            url, poolclass=AsyncAdaptedQueuePool, pool_size=connections, max_overflow=0
+        )
 
 
 @dataclass(frozen=True, slots=True)

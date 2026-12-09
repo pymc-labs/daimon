@@ -372,7 +372,7 @@ def public_threads() -> list[tuple[RoomKey, AskedFrom]]:
 async def pooled(data_db: DataDb) -> AsyncIterator[AsyncEngine]:
     """The app's test login on one pooled connection, as the server's: the tests that ask in
     every room as every member stay quick."""
-    engine = data_db.engine(pooled=True)
+    engine = data_db.engine(connections=1)
     try:
         yield engine
     finally:

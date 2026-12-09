@@ -230,8 +230,8 @@ async def test_a_second_load_after_a_change_is_the_stores_read_of_it(data_db: Da
     """Main's second load in a transaction, after a change to the stored row or to the
     workspace its roles are checked against, gives what the store reads once that change
     commits: neither is answered from what the first load read."""
-    owner = data_db.engine(data_db.template.migrate_role, pooled=True)
-    store = data_db.engine(pooled=True)
+    owner = data_db.engine(data_db.template.migrate_role, connections=1)
+    store = data_db.engine(connections=1)
     differ: list[tuple[Cell, str, Outcome, Outcome]] = []
     try:
         for stored, mode, change in itertools.product(
@@ -266,8 +266,8 @@ def test_the_grid_holds_a_cell_of_each_kind_of_answer() -> None:
 @pytest_asyncio.fixture(scope="module")
 async def logins(data_db: DataDb) -> AsyncIterator[tuple[AsyncEngine, AsyncEngine]]:
     """Main's own login and the store's, shared by every cell of the grid."""
-    owner = data_db.engine(data_db.template.migrate_role, pooled=True)
-    store = data_db.engine(pooled=True)
+    owner = data_db.engine(data_db.template.migrate_role, connections=1)
+    store = data_db.engine(connections=1)
     try:
         yield owner, store
     finally:
