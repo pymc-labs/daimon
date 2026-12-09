@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Final
 
 from daimon.core.ids import RoomKey, discord_room
+from daimon.data.marks import DISCORD_EPOCH_MS
 from daimon.testing.world import WORLD
 
 VIEW: Final = 1 << 10
@@ -21,7 +22,6 @@ BOT: Final = "900000000000000999"
 OWNER_BOT: Final = "900000000000000998"
 FINANCE_ROLE: Final = "906"
 _BOT_ROLE: Final = "990"
-DISCORD_EPOCH_MS: Final = 1_420_070_400_000
 #: Where an attachment's file is: the copy never keeps it.
 CDN: Final = "https://cdn.discordapp.com/attachments"
 #: The archived thread in #general and the private thread in #team.

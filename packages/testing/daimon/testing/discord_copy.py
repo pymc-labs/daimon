@@ -35,6 +35,7 @@ from daimon.data.copy import (
     debts,
     no_pause,
 )
+from daimon.data.marks import MarkIn, write_marks
 from daimon.data.store import stored_records, use_role_prefix
 from daimon.testing.copy_env import SETTINGS, TOKEN, Clock, Killed
 from daimon.testing.data_world import DataDb, add_workspace
@@ -62,11 +63,6 @@ _REFUSALS = (
     "RETURNING bot_id, minute - make_interval(secs => :s) AS minute, count) "
     "INSERT INTO public.discord_rate_refusals (bot_id, minute, count) "
     "SELECT bot_id, minute, sum(count) FROM moved GROUP BY bot_id, minute"
-)
-_MARK = (
-    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
-    "VALUES (:s, :t, :c, :d, :k) ON CONFLICT (source_id, channel_id, kind, day) "
-    "DO UPDATE SET seq = nextval('data.change_seq')"
 )
 _LISTING = (
     "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since "
@@ -250,16 +246,12 @@ class DiscordEnv:
         self.source = source
         return source
 
-    async def mark(self, channel: str, kind: MarkKind, day: date = NO_DAY) -> None:
-        """A change Discord announced, written as the chat process writes it."""
-        async with self.app.begin() as conn:
-            await scope(conn, self.tenant)
-            await conn.execute(
-                text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR KEY SHARE"),
-                {"s": self.source},
-            )
-            args = {"s": self.source, "t": self.tenant, "c": channel, "d": day, "k": kind}
-            await conn.execute(text(_MARK), args)
+    async def mark(self, channel: str, kind: MarkKind, day: date = NO_DAY) -> int:
+        """A change Discord announced, written by the chat process's own writer: on every
+        source of the workspace that copies the server. The rows written."""
+        return await write_marks(
+            self.app, self.tenant, GUILD, [MarkIn(channel, kind, day)], SETTINGS
+        )
 
     async def debts(self) -> Debts:
         async with self.app.begin() as conn:

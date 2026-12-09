@@ -18,6 +18,7 @@ from daimon.core.config import Settings
 from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.ids import RoomKey, SourceId, TenantId
 from daimon.data.copy import Debts, PausePoint, RunEnd, Store, Worker, debts
+from daimon.data.marks import MarkIn, write_marks
 from daimon.data.store import stored_records
 from daimon.testing.copy_runner import runner_for
 from daimon.testing.copy_world import GUILD, Provider
@@ -157,19 +158,12 @@ class CopyEnv:
                     {"t": self.tenant, "v": value},
                 )
 
-    async def mark(self, kind: MarkKind, channel: str, day: date = NO_DAY) -> None:
-        """A change Discord announced, written as the chat process writes it: the work row
-        held FOR KEY SHARE in the statement that finds the source, then the mark (a repeat
-        takes a new number)."""
-        async with self.app.begin() as conn:
-            await scope(conn, self.tenant)
-            await conn.execute(
-                text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR KEY SHARE"),
-                {"s": self.source},
-            )
-            await conn.execute(
-                text(_MARK), {"s": self.source, "t": self.tenant, "c": channel, "d": day, "k": kind}
-            )
+    async def mark(self, kind: MarkKind, channel: str, day: date = NO_DAY) -> int:
+        """A change Discord announced, written by the chat process's own writer: on every
+        source of the workspace that copies the server. The rows written."""
+        return await write_marks(
+            self.app, self.tenant, GUILD, [MarkIn(channel, kind, day)], SETTINGS
+        )
 
     async def stored(self) -> dict[tuple[RoomKey, date], list[str]]:
         """Every day the store holds for the source, by room and day."""
@@ -191,13 +185,6 @@ class CopyEnv:
         got = await self.value("SELECT lease_epoch FROM data.source_work WHERE source_id = :s")
         assert isinstance(got, int)
         return got
-
-
-_MARK = (
-    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
-    "VALUES (:s, :t, :c, :d, :k) ON CONFLICT (source_id, channel_id, kind, day) "
-    "DO UPDATE SET seq = nextval('data.change_seq')"
-)
 
 
 async def add_copy_source(

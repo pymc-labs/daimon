@@ -6,12 +6,12 @@ sends them; a permission set is an integer Discord sends as a string.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime
+from datetime import datetime
 
+# The marks' day rule is the copy's: one rule, kept where the chat process can import it.
+from daimon.data.marks import DISCORD_EPOCH_MS as DISCORD_EPOCH_MS
+from daimon.data.marks import day_of as day_of
 from pydantic import BaseModel, ConfigDict, Field
-
-#: Discord's epoch, in milliseconds since 1970: a snowflake's top bits count from it.
-DISCORD_EPOCH_MS = 1_420_070_400_000
 
 
 class Wire(BaseModel):
@@ -116,9 +116,3 @@ class ErrorBody(Wire):
 def snowflake_at(at: datetime) -> int:
     """The smallest snowflake of `at`: a page `after` it starts at that instant."""
     return max(0, (int(at.timestamp() * 1000) - DISCORD_EPOCH_MS) << 22)
-
-
-def day_of(snowflake: int | str) -> date:
-    """The UTC day a snowflake was made on."""
-    ms = (int(snowflake) >> 22) + DISCORD_EPOCH_MS
-    return datetime.fromtimestamp(ms / 1000, UTC).date()

@@ -15,11 +15,13 @@ import time
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import pytest_asyncio
 from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.config import Settings
+from daimon.core.directory import MarkKind
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_one
 from daimon.core.ids import RecordId, SourceId, TenantId, discord_room
@@ -36,11 +38,13 @@ from daimon.data.copy import (
     publish,
     serve,
 )
-from daimon.data.copy.demo_chat import DEMO_CHAT
 from daimon.data.copy.publication import KNOWN_KINDS
+from daimon.data.demo_chat import DEMO_CHAT
+from daimon.data.marks import MarkIn, hold_work, write_marks
 from daimon.data.runners import RUNNERS
 from daimon.data.store import CHAT_WINDOW, RecordIn
-from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
+from daimon.testing.copy_env import SETTINGS, TOKEN, CopyEnv, make_copy_env
+from daimon.testing.copy_world import GUILD
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb
 from daimon.testing.migrations import load_migration
@@ -93,9 +97,11 @@ async def test_a_mark_of_a_kind_this_copy_does_not_know_is_owed_not_an_error(
 ) -> None:
     """A later version may write a kind of mark this copy does not settle: a run and `debts`
     read past it, it stays owed with its kind named, it does not make the source due, and
-    `publish` refuses. The kinds this copy settles are the migration's."""
+    `publish` refuses. The kinds this copy settles are the migration's, and the chat process
+    writes only those."""
     kinds = load_migration("copy_work").MARK_KINDS
     assert {k.strip(" '") for k in kinds.strip("()").split(",")} == KNOWN_KINDS
+    assert set(get_args(MarkKind.__value__)) == KNOWN_KINDS
     await copied(env)
     check = "ALTER TABLE data.day_marks {} CONSTRAINT day_marks_kind_check"
     async with env.owner.begin() as conn:
@@ -139,17 +145,8 @@ async def test_publish_waits_for_a_mark_in_flight_before_it_touches_the_source(
     async with env.app.connect() as marker:
         await marker.begin()
         await scope(marker, env.tenant)
-        await marker.execute(
-            text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR KEY SHARE"),
-            {"s": env.source},
-        )
-        await marker.execute(
-            text(
-                "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
-                "VALUES (:s, :t, '1', :d, 'delete')"
-            ),
-            {"s": env.source, "t": env.tenant, "d": TODAY},
-        )
+        assert await hold_work(marker, GUILD) == [env.source]
+        await marker.execute(text(_INSERT_MARK), {"s": env.source, "t": env.tenant, "d": TODAY})
         publishing = asyncio.create_task(
             env.store().publish(env.tenant, env.source, complete=complete)
         )
@@ -385,9 +382,11 @@ async def _positions(env: CopyEnv) -> list[tuple[object, ...]]:
 async def test_a_mark_waits_for_a_publication_in_flight_and_no_longer_than_its_bound(
     env: CopyEnv,
 ) -> None:
-    """A publication holds the work row FOR UPDATE: a mark waits for it at most its lock wait,
-    then fails (its flush keeps the batch); once the publication commits, the mark goes."""
+    """A publication holds the work row FOR UPDATE: the writer waits for it at most its lock
+    wait, then fails with nothing written (its caller keeps the batch: a delay, not a loss);
+    once the publication commits, the mark goes."""
     await copied(env)
+    mark = [MarkIn("1", "delete", TODAY)]
     async with env.app.connect() as publisher:
         await publisher.begin()
         await scope(publisher, env.tenant)
@@ -397,16 +396,10 @@ async def test_a_mark_waits_for_a_publication_in_flight_and_no_longer_than_its_b
         )
         start = time.perf_counter()
         with pytest.raises(DBAPIError, match="lock"):
-            async with env.app.begin() as marker:
-                await scope(marker, env.tenant)
-                await marker.execute(text(WAIT))
-                await marker.execute(
-                    text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR KEY SHARE"),
-                    {"s": env.source},
-                )
+            await write_marks(env.app, env.tenant, GUILD, mark, SETTINGS, lock_wait_ms=200)
         assert time.perf_counter() - start < 1.0
-    await env.mark("delete", "1", TODAY)
-    assert len((await env.debts()).marks) == 1
+        assert (await env.debts()).marks == ()
+    assert await write_marks(env.app, env.tenant, GUILD, mark, SETTINGS) == 1
 
 
 async def test_a_room_the_bot_cannot_read_hides_its_days_and_owes_nothing(env: CopyEnv) -> None:
@@ -621,8 +614,8 @@ def test_every_write_of_a_run_is_fenced() -> None:
 #: Every caller of `resolve_narrow`, which resolves a feature from a workspace's own rows (the
 #: store's view of them), and why it may. Main resolves from its own tables.
 NARROW_READERS = {
-    "packages/data/daimon/data/copy/demo_chat.py": "the copy's take, fence, draw and publish read "
-    "Demo chat in their own statement, through the store's view",
+    "packages/data/daimon/data/demo_chat.py": "the copy's take, fence, draw and publish, and the "
+    "chat process's mark writer, read Demo chat in their own statement, through the store's view",
 }
 
 

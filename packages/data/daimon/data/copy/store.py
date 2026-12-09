@@ -51,7 +51,6 @@ from daimon.core.limits.discord_budget import (
 )
 from daimon.data.copy.days import delete_room_rows, mark_refused, write_day
 from daimon.data.copy.deadline import Deadline
-from daimon.data.copy.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 from daimon.data.copy.publication import PENDING, debts, publish, read_marks
 from daimon.data.copy.state import (
     LEASE,
@@ -75,6 +74,7 @@ from daimon.data.copy.state import (
     WorkColumn,
     WorkUpdate,
 )
+from daimon.data.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError

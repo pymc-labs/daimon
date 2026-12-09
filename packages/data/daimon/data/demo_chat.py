@@ -1,5 +1,7 @@
-"""Demo chat's switch as the copy reads it: in the statement that takes a lease, fences a
-write or draws a token, from the store's view of main's feature rows, by main's own rule.
+"""Demo chat's switch as the copy and the chat process's mark writer read it: in the statement
+that takes a lease, fences a write, draws a token or writes a mark, from the store's view of
+main's feature rows, by main's own rule. Outside `daimon.data.copy`, whose package loads the
+rate budgets, so the chat process can import it through `daimon.data.marks`.
 """
 
 from __future__ import annotations

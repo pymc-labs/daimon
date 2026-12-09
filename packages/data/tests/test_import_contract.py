@@ -22,19 +22,14 @@ PROTECTED = "Only the data store imports its inner modules"
 INNER = ("read", "write", "policy", "search", "search_setup", "embeddings")
 #: The core modules the copy may import though they reach a provider SDK for main's own use:
 #: the provider contract's `ignore_imports`, each edge from the copy only.
-COPY_REACHES = (
-    "config",
-    "data_store.open",
-    "db",
-    "features.narrow",
-    "features.registry",
-    "features.snapshot",
-    "logging_setup",
-)
-#: The same for the Discord connector (Discord's fixed address) and the source commands (the
-#: settings).
+COPY_REACHES = ("config", "data_store.open", "db", "logging_setup")
+#: The same for Demo chat's rule (the settings and main's feature rule), the mark writer, the
+#: Discord connector (Discord's fixed address) and the source commands (the settings).
+DEMO_CHAT_REACHES = ("config", "features.narrow", "features.registry", "features.snapshot")
+MARKS_REACHES = ("config",)
 DISCORD_REACHES = ("platform_groups",)
 SOURCES_REACHES = ("config",)
+REACHES = {*COPY_REACHES, *DEMO_CHAT_REACHES, *MARKS_REACHES, *DISCORD_REACHES, *SOURCES_REACHES}
 
 
 def _imports(reaches: tuple[str, ...]) -> str:
@@ -46,12 +41,11 @@ def _imports(reaches: tuple[str, ...]) -> str:
 #: modules above, and each imports an SDK.
 TREE = {
     "daimon/data/copy/store.py": _imports(COPY_REACHES),
+    "daimon/data/demo_chat.py": _imports(DEMO_CHAT_REACHES),
+    "daimon/data/marks.py": _imports(MARKS_REACHES),
     "daimon/data/connectors/discord/client.py": _imports(DISCORD_REACHES),
     "daimon/data/sources/plan.py": _imports(SOURCES_REACHES),
-    **{
-        f"daimon/core/{m.replace('.', '/')}.py": "import anthropic\n"
-        for m in {*COPY_REACHES, *DISCORD_REACHES, *SOURCES_REACHES}
-    },
+    **{f"daimon/core/{m.replace('.', '/')}.py": "import anthropic\n" for m in REACHES},
     "daimon/data/store/__init__.py": "from daimon.data.store import read, write\n",
     **{f"daimon/data/store/{name}.py": "import daimon.core.ids\n" for name in INNER},
     "daimon/data/engine.py": "import daimon.data.store\n",

@@ -213,19 +213,22 @@ name = "The data package imports no provider SDK"
 type = "forbidden"
 source_modules = ["daimon.data"]
 forbidden_modules = ["anthropic", "openai", "google", "mux.drivers"]
-# The copy's worker reads the deployment's settings and main's rule for a feature; the Discord
-# connector reads Discord's fixed address; the source commands read
-# the settings. Those core modules reach provider SDK types for main's own use;
-# the copy calls no provider. Only these edges are let through: the rest is checked whole.
+# The copy's worker and the mark writer read the deployment's settings and main's rule for
+# Demo chat (`daimon.data.demo_chat`); the Discord connector reads Discord's fixed address;
+# the source commands read the settings. Those core modules reach provider SDK types for
+# main's own use; the copy calls no provider. Only these edges are let through: the rest is
+# checked whole.
 ignore_imports = [
     "daimon.data.connectors.discord.* -> daimon.core.platform_groups",
     "daimon.data.sources.* -> daimon.core.config",
     "daimon.data.copy.* -> daimon.core.config",
     "daimon.data.copy.* -> daimon.core.data_store.open",
     "daimon.data.copy.* -> daimon.core.db",
-    "daimon.data.copy.* -> daimon.core.features.narrow",
-    "daimon.data.copy.* -> daimon.core.features.registry",
-    "daimon.data.copy.* -> daimon.core.features.snapshot",
+    "daimon.data.demo_chat -> daimon.core.config",
+    "daimon.data.demo_chat -> daimon.core.features.narrow",
+    "daimon.data.demo_chat -> daimon.core.features.registry",
+    "daimon.data.demo_chat -> daimon.core.features.snapshot",
+    "daimon.data.marks -> daimon.core.config",
     "daimon.data.copy.* -> daimon.core.logging_setup",
 ]
 

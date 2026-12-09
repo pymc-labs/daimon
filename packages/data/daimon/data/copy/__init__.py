@@ -9,7 +9,6 @@ due sources one at a time until each run's deadline, each by its provider's runn
 
 from daimon.data.copy.days import day_id, delete_room_rows
 from daimon.data.copy.deadline import RUN_BUDGET, ContinueAt, ContinueWhy, Deadline
-from daimon.data.copy.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 from daimon.data.copy.order import (
     Listed,
     RunView,
@@ -66,6 +65,7 @@ from daimon.data.copy.worker import (
     run_until_stopped,
     serve,
 )
+from daimon.data.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 
 __all__ = [
     "DEMO_CHAT_ROWS",
