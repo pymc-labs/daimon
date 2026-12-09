@@ -12,22 +12,26 @@ written as the database's clock less its age, so the refusal window sits where t
 clock puts it however far chat's clock is off.
 
 One writer (`run`) writes what is recorded `wait` seconds after the first record, however busy
-chat is, in one transaction on main's login bounded by `write_timeout`. Its owner runs it and
-cancels it: the bot, for as long as it is connected.
+chat is, in one transaction on main's login: taking a connection from chat's pool waits at most
+`write_timeout`, and the transaction has `write_timeout` more, its statements ended by the
+database before that. Its owner runs it as a task of its own and cancels it (the bot: from when
+it connects to `close`); nothing raises out of it but that cancel.
 
 - The gate (`any_workspace_on`) is read in that transaction, with no cache, so at most once an
   interval: with Demo chat off in every Discord workspace the batch is dropped and nothing is
   written.
 - Each minute and status is one statement whatever its count, so a batch costs the same when
   it is tried again.
-- A write that fails or times out logs `discord.budget_trace.write_failed`, keeps its batch and
-  merges it with newer records for the next interval. A count wholly outside the refusal window
+- A write that fails or times out, or any other failure in the writer, logs
+  `discord.budget_trace.write_failed` once, keeps its batch and merges it with newer records
+  for the next interval. A count wholly outside the refusal window
   and a cooldown already over are dropped there; at most `MAX_HELD` counts are held.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import time
@@ -48,7 +52,7 @@ from daimon.core.limits.discord_budget import (
     refused,
 )
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 log = structlog.get_logger(__name__)
 
@@ -65,7 +69,7 @@ MAX_HELD: Final = (math.ceil(_HELD_FOR / 60) + 1) * len(REFUSED)
 _BODY_LIMIT: Final = 4096
 #: The part of a write's time left that one of its statements may take before the database ends
 #: it, so the database, not the trace's timeout, ends a statement held up by a lock.
-_STATEMENT_SHARE: Final = 0.75
+_STATEMENT_SHARE: Final = 0.5
 _STATEMENT_TIMEOUT: Final = text("SELECT pg_catalog.set_config('statement_timeout', :ms, true)")
 #: The trace's name for a 429 whose headers did not say global, on its request's context.
 _READ_BODY: Final = "daimon_budget_read_body"
@@ -238,8 +242,10 @@ class BudgetTrace:
     async def run(self) -> None:
         """The writer, until its owner cancels it. Each write starts `wait` after the first
         record, or after the write before started, however busy chat is; one slower than
-        `wait` is followed at once."""
+        `wait` is followed at once. A cancel ends it even when a failing rollback has
+        swallowed the cancel inside a write."""
         loop = asyncio.get_running_loop()
+        writer = asyncio.current_task()
         while True:
             _ = await self._due.wait()
             start = loop.time() + self._wait
@@ -248,10 +254,21 @@ class BudgetTrace:
                 await asyncio.sleep(max(0.0, start - loop.time()))
                 start = loop.time() + self._wait
                 await self.flush()
+                if writer is not None and writer.cancelling():
+                    raise asyncio.CancelledError
             self._idle.set()
 
     async def flush(self) -> None:
-        """Write what is recorded now. A failed write keeps its batch for the next interval."""
+        """Write what is recorded now. A failed write keeps its batch for the next interval.
+        Nothing raises out of it but cancellation, and it logs at most once."""
+        try:
+            await self._flush()
+        except Exception as err:  # a loop step: never fails chat; the batch is kept if it can be
+            self.failures += 1
+            with contextlib.suppress(Exception):
+                log.warning("discord.budget_trace.write_failed", err_type=type(err).__name__)
+
+    async def _flush(self) -> None:
         now = self._clock()
         self._prune(now)
         tallies, cool_until = self._tallies, self._cool_until
@@ -260,18 +277,15 @@ class BudgetTrace:
             cool_until = None
         if not tallies and cool_until is None:
             return
-        bot = self._bot()
         try:
+            bot = self._bot()
             if bot is None:  # not logged in yet: keep the batch
                 written = None
             else:
-                deadline = asyncio.get_running_loop().time() + self._write_timeout
-                async with asyncio.timeout_at(deadline):
-                    written = await self._write(bot, tallies, cool_until, deadline)
-        except Exception as err:  # a loop step: never fails chat; keep the batch, try again
-            self.failures += 1
-            log.warning("discord.budget_trace.write_failed", err_type=type(err).__name__)
-            written = None
+                written = await self._write(bot, tallies, cool_until)
+        except Exception:
+            self._keep(tallies, cool_until)
+            raise
         if written is None:
             self._keep(tallies, cool_until)
         elif written:
@@ -291,37 +305,51 @@ class BudgetTrace:
             self._kick()
 
     async def _write(
-        self, bot: BotId, tallies: dict[Minute, _Tally], cool_until: float | None, deadline: float
+        self, bot: BotId, tallies: dict[Minute, _Tally], cool_until: float | None
     ) -> bool:
         """One transaction: the gate, then one statement for each minute and status and one for
         the cooldown, each dated on the database's clock. False: Demo chat is off in every
         Discord workspace, and nothing was written.
 
-        Past the gate, the database ends a write that runs past most of what is left before
-        `deadline` (a lock held elsewhere), so the transaction rolls back and its connection
-        goes back to the pool whole; the caller's timeout is the backstop. A connection
-        cancelled from here would be closed, and the next write's new one costs the loop chat
-        runs on."""
+        Taking a connection from chat's pool waits at most `write_timeout`: a pool chat has
+        filled costs this round, never chat's turn for longer. The transaction then has
+        `write_timeout` of its own. The database ends any statement that runs past most of what
+        is left (a lock held elsewhere), the gate's included: the bound is the transaction's
+        first statement, and is set again before the writes. The transaction rolls back and its
+        connection goes back to the pool whole; the trace's own timeout is the backstop. A
+        connection cancelled from here would be closed, and the next write's new one costs the
+        loop chat runs on."""
+        loop = asyncio.get_running_loop()
         async with self._sessionmaker() as session, session.begin():
-            if not await any_workspace_on(session, self._settings):
-                return False
-            left = deadline - asyncio.get_running_loop().time()
-            ms = max(1, int(left * 1000 * _STATEMENT_SHARE))
-            _ = await session.execute(_STATEMENT_TIMEOUT, {"ms": str(ms)})
-            conn = await session.connection()
-            for (_, status), tally in sorted(tallies.items()):
-                ago = self._clock() - tally.last
-                await refused(conn, bot, status=status, count=tally.count, ago=ago)
-            if cool_until is not None:
-                left = cool_until - self._clock()
-                if left > 0:
-                    await cool(conn, bot, scope="global", seconds=left)
+            async with asyncio.timeout(self._write_timeout):
+                conn = await session.connection()
+            deadline = loop.time() + self._write_timeout
+            async with asyncio.timeout_at(deadline):
+                await _bound(conn, deadline)
+                if not await any_workspace_on(session, self._settings):
+                    return False
+                await _bound(conn, deadline)
+                for (_, status), tally in sorted(tallies.items()):
+                    ago = self._clock() - tally.last
+                    await refused(conn, bot, status=status, count=tally.count, ago=ago)
+                if cool_until is not None:
+                    left = cool_until - self._clock()
+                    if left > 0:
+                        await cool(conn, bot, scope="global", seconds=left)
         return True
 
     async def settle(self) -> None:
         """Tests only: wait, while `run` runs, until nothing recorded is left to write or to
         try again."""
         _ = await self._idle.wait()
+
+
+async def _bound(conn: AsyncConnection, deadline: float) -> None:
+    """End each later statement of the transaction past most of what is left before
+    `deadline`."""
+    left = deadline - asyncio.get_running_loop().time()
+    ms = max(1, int(left * 1000 * _STATEMENT_SHARE))
+    _ = await conn.execute(_STATEMENT_TIMEOUT, {"ms": str(ms)})
 
 
 class TraceOptions(TypedDict, total=False):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import math
 import random
 import secrets
 from collections import Counter
@@ -248,6 +249,26 @@ async def test_a_count_of_refusals_is_one_call_however_large(data_db: DataDb) ->
         )
         _ = await su.execute(text("COMMIT"))
     assert calls == 1 and counted == 5000
+
+
+async def test_an_age_below_zero_or_not_finite_dates_a_count_at_now(
+    app: AsyncEngine, owner: AsyncEngine
+) -> None:
+    """A count `ago` seconds before `now` falls in that earlier minute; an age below zero,
+    endless or not a number is zero, so a count is never dated after `now`."""
+    at = T0 + timedelta(seconds=58)
+    cases = {60.0: T0 - timedelta(minutes=1), -5.0: T0, math.nan: T0, math.inf: T0, -math.inf: T0}
+    bots = {ago: _bot() for ago in cases}
+    async with app.begin() as conn:
+        for ago, bot in bots.items():
+            await refused(conn, bot, status=403, now=at, ago=ago)
+    async with owner.begin() as conn:
+        rows = await conn.execute(
+            text("SELECT bot_id, minute FROM public.discord_rate_refusals WHERE bot_id = ANY(:b)"),
+            {"b": list(bots.values())},
+        )
+        minutes = dict(rows.tuples().all())
+    assert {ago: minutes[bot] for ago, bot in bots.items()} == cases
 
 
 async def test_a_budget_is_keyed_by_a_bot_id_never_by_a_token(

@@ -1,35 +1,112 @@
 """The bot hands discord.py the budget trace only where a data store is set up, so the copy can
-run; elsewhere discord.py's HTTP client traces nothing, as before. The trace's writer runs while
-the bot is connected and ends with it. What the trace records and writes is proven in
-`packages/data/tests/test_budget_trace.py`."""
+run; elsewhere discord.py's HTTP client traces nothing, as before. The trace's writer is a task
+the bot holds: started when the bot connects, ended at `close`, and nothing it does reaches the
+gateway connection. What the trace records and writes is proven in
+`packages/data/tests/test_budget_trace.py`.
+
+The gateway is a stand-in that runs until the bot closes; the store is one whose statements
+never answer and whose rollback takes 20 ms, so a writer can be caught inside a transaction.
+"""
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import discord
 import pytest
+import structlog.testing
+from daimon.adapters.discord import bot as bot_module
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.budget_trace import BudgetTrace
 from daimon.core.config import Settings
+from daimon.core.ids import BotId
 from daimon.testing.discord_builders import discord_runtime
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _DB = {"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}}
 _STORE = {"data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"}}
+#: Demo chat on for the deployment, so a write reaches the store.
+_ON = Settings.model_validate(_DB | _STORE | {"features": {"demo_workspace": "on"}})
 
 
-def _bot(settings: Settings) -> DaimonBot:
-    # A store that never answers: the writer keeps its batch and tries again until it ends.
+class Store:
+    """A session whose statements never answer and whose rollback takes 20 ms, and may fail."""
+
+    def __init__(self, *, cleanup_fails: bool = False) -> None:
+        self.waiting = asyncio.Event()
+        self.cleaning = asyncio.Event()
+        self.cleaned = 0
+        self.cleanup_fails = cleanup_fails
+
+    async def __aenter__(self) -> Store:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self.cleaning.set()
+        await asyncio.sleep(0.02)
+        if self.cleanup_fails:
+            raise RuntimeError("the rollback failed")
+        self.cleaned += 1
+
+    def begin(self) -> Store:
+        return self
+
+    async def connection(self) -> Store:
+        return self
+
+    async def execute(self, *_args: object, **_kwargs: object) -> None:
+        self.waiting.set()
+        _ = await asyncio.Event().wait()
+
+    scalar = execute
+
+
+def _bot(settings: Settings, sessionmaker: MagicMock | None = None) -> DaimonBot:
+    # By default a store that never answers: the writer keeps its batch and tries again.
     runtime = discord_runtime(
-        settings=settings, anthropic=AsyncMock(), sessionmaker=MagicMock(side_effect=OSError)
+        settings=settings,
+        anthropic=AsyncMock(),
+        sessionmaker=MagicMock(side_effect=OSError) if sessionmaker is None else sessionmaker,
     )
     return DaimonBot(runtime=runtime, intents=discord.Intents.none())
 
 
 def _writers() -> list[asyncio.Task[object]]:
     return [t for t in asyncio.all_tasks() if t.get_name() == "discord.budget_trace"]
+
+
+async def _refuse(bot: DaimonBot) -> None:
+    """One refused answer, through the trace discord.py runs."""
+    trace = bot.http.http_trace
+    assert trace is not None
+    refusal = MagicMock()
+    refusal.response.status, refusal.response.headers = 429, {}
+    await trace.on_request_end[0](MagicMock(), SimpleNamespace(), refusal)
+
+
+@pytest.fixture
+def gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    """discord.py's connection, standing in: it runs until the bot closes. The trace waits
+    10 ms, and the bot knows its own id."""
+
+    async def connect(self: discord.Client, *, reconnect: bool = True) -> None:
+        while not self.is_closed():
+            await asyncio.sleep(0.005)
+
+    def trace(
+        settings: Settings,
+        sessionmaker: Callable[[], AsyncSession],
+        bot: Callable[[], BotId | None],
+    ) -> BudgetTrace:
+        return BudgetTrace(sessionmaker, settings, bot, wait=0.01)
+
+    monkeypatch.setattr(discord.Client, "connect", connect)
+    monkeypatch.setattr(discord.Client, "user", property(lambda _: SimpleNamespace(id=10**17)))
+    monkeypatch.setattr(bot_module, "budget_trace", trace)
 
 
 async def test_the_bot_traces_its_answers_only_where_a_data_store_is_set_up() -> None:
@@ -39,28 +116,89 @@ async def test_the_bot_traces_its_answers_only_where_a_data_store_is_set_up() ->
     assert len(trace.on_request_end) == 1 and len(trace.on_response_chunk_received) == 1
 
 
-async def test_the_trace_writer_runs_while_connected_and_ends_on_close(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A refused answer met before the bot knows its own id stays to be written; the writer
-    runs beside the gateway connection and ends when `close` does, leaving no task behind."""
-
-    async def gateway(self: discord.Client, *, reconnect: bool = True) -> None:
-        while not self.is_closed():
-            await asyncio.sleep(0.005)
-
-    monkeypatch.setattr(discord.Client, "connect", gateway)
+@pytest.mark.usefixtures("gateway")
+async def test_the_trace_writer_runs_while_connected_and_ends_on_close() -> None:
+    """A refused answer is kept while the store does not answer; the writer runs beside the
+    gateway connection and ends with `close`, leaving no task behind."""
+    await _bot(Settings.model_validate(_DB | _STORE)).close()  # never connected: nothing to end
     bot = _bot(Settings.model_validate(_DB | _STORE))
-    trace = bot.http.http_trace
-    assert trace is not None
     connecting = asyncio.ensure_future(bot.connect())
-    await asyncio.sleep(0.01)
-    refusal = MagicMock()
-    refusal.response.status, refusal.response.headers = 429, {}
-    await trace.on_request_end[0](MagicMock(), SimpleNamespace(), refusal)
-    await asyncio.sleep(0.01)
+    await _refuse(bot)
+    await asyncio.sleep(0.05)
     assert len(_writers()) == 1
     await bot.close()
-    await asyncio.wait_for(connecting, 1)
-    await asyncio.sleep(0)
     assert _writers() == []
+    await asyncio.wait_for(connecting, 1)
+
+
+@pytest.mark.usefixtures("gateway")
+async def test_a_writer_that_fails_leaves_the_gateway_connected_and_logs_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Something other than the store fails in the writer: it is logged, the writer carries
+    on, and the gateway connection runs on untouched."""
+
+    def broken(_: DaimonBot) -> BotId | None:
+        raise RuntimeError("not the database")
+
+    monkeypatch.setattr(DaimonBot, "_bot_id", broken)
+    bot = _bot(Settings.model_validate(_DB | _STORE))
+    with structlog.testing.capture_logs() as logs:
+        connecting = asyncio.ensure_future(bot.connect())
+        await _refuse(bot)
+        await asyncio.sleep(0.05)
+        assert not connecting.done(), "the gateway connection still runs"
+        assert len(_writers()) == 1
+    events = [e for e in logs if e["event"] == "discord.budget_trace.write_failed"]
+    assert events and events[0]["err_type"] == "RuntimeError"
+    assert len(events) <= 6, "at most once an interval"
+    await bot.close()
+    await asyncio.wait_for(connecting, 1)
+
+
+@pytest.mark.usefixtures("gateway")
+async def test_connect_raises_what_discord_py_raises_while_the_writer_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gateway refuses the privileged intents while the writer is inside a transaction
+    whose rollback fails: `connect` raises PrivilegedIntentsRequired, as discord.py does, and
+    `close` ends the writer and swallows its error."""
+    store = Store(cleanup_fails=True)
+    bot = _bot(_ON, MagicMock(side_effect=lambda: store))
+    started = asyncio.Event()
+
+    async def refused(self: discord.Client, *, reconnect: bool = True) -> None:
+        started.set()
+        _ = await store.waiting.wait()
+        raise discord.PrivilegedIntentsRequired(None)
+
+    monkeypatch.setattr(discord.Client, "connect", refused)
+    connecting = asyncio.ensure_future(bot.connect())
+    _ = await started.wait()
+    await _refuse(bot)
+    with pytest.raises(discord.PrivilegedIntentsRequired):
+        await asyncio.wait_for(connecting, 1)
+    await bot.close()
+    assert _writers() == []
+
+
+@pytest.mark.usefixtures("gateway")
+@pytest.mark.parametrize("closes", [1, 2], ids=["alone", "overlapping"])
+async def test_close_ends_the_writer_once_and_lets_its_transaction_roll_back(
+    closes: int,
+) -> None:
+    """The writer is inside a transaction when `close` runs, alone or again while the
+    writer's rollback runs: when `close` returns the writer has ended, cancelled once, and
+    its rollback has finished."""
+    store = Store()
+    bot = _bot(_ON, MagicMock(side_effect=lambda: store))
+    connecting = asyncio.ensure_future(bot.connect())
+    await _refuse(bot)
+    _ = await asyncio.wait_for(store.waiting.wait(), 1)
+    first = asyncio.ensure_future(bot.close())
+    if closes == 2:
+        _ = await asyncio.wait_for(store.cleaning.wait(), 1)
+        await bot.close()
+    await first
+    assert _writers() == [] and store.cleaned == 2
+    await asyncio.wait_for(connecting, 1)
