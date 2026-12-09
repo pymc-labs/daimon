@@ -164,18 +164,14 @@ def held_rooms(owed: Debts, names: Mapping[str, str]) -> tuple[HeldRoom, ...]:
 
 
 def cannot_read_lines(owed: Debts, names: Mapping[str, str]) -> tuple[str, ...]:
-    """One line per room Discord said the bot cannot read: a channel by its name; a thread as
-    its parent's thread, and none when its parent has its own line."""
+    """One line per room Discord said the bot cannot read, by its display name ("#general",
+    "a thread in #team"); none for a thread whose parent has its own line."""
     channels = {c.room_key for c in owed.cannot_read if c.room_key == holder_of(c.room_key)}
-    out: list[str] = []
-    for c in owed.cannot_read:
-        parent = holder_of(c.room_key)
-        if parent == c.room_key:
-            out.append(c.line(names.get(c.channel_id, c.channel_id).removeprefix("#")))
-        elif parent not in channels:
-            pid = parent.rsplit(":", 1)[-1]
-            out.append(c.line(f"{names.get(pid, pid).removeprefix('#')}'s thread"))
-    return tuple(out)
+    return tuple(
+        c.line(names.get(c.channel_id, f"#{c.channel_id}"))
+        for c in owed.cannot_read
+        if c.room_key in channels or holder_of(c.room_key) not in channels
+    )
 
 
 async def _names(conn: AsyncConnection, source: SourceId) -> dict[str, str]:

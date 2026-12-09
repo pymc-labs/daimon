@@ -338,6 +338,25 @@ async def test_status_and_publish_say_what_the_bot_cannot_read(
         assert await say_publish(env) == publish
 
 
+@pytest.mark.parametrize(
+    ("rooms", "status"),
+    [
+        pytest.param((ROOM,), [STOPPED, f"  {NO_ROOM}"], id="all_hidden"),
+        pytest.param((), READY, id="no_channel"),
+    ],
+)
+async def test_a_server_the_bot_reads_no_room_of_is_published_only_without_channels(
+    data_db: DataDb, rooms: tuple[str, ...], status: list[str]
+) -> None:
+    """The server's own count of channels that hold messages, readable or not: rooms all
+    hidden from the bot hold the copy back; a server with no such channel may publish."""
+    async with discord_env(data_db, rooms=rooms) as env:
+        for cid in rooms:
+            env.server.hide_from_bot(cid, MISSING_ACCESS)
+        await env.until_done()
+        assert await say_status(env) == status
+
+
 async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(
     data_db: DataDb,
 ) -> None:
@@ -378,7 +397,7 @@ _WORK = SourceWork(
     rewalk_day=None,
     continue_at=None,
 )
-_NONE = Debts(False, (), (), 0, False, False, (), None, False)
+_NONE = Debts(False, (), (), 0, False, False, (), 0, None, False)
 _HELD_PARENT = ParentListing(
     parent_id="202",
     name="general",

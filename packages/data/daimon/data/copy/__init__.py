@@ -14,7 +14,6 @@ from daimon.data.copy.order import (
     StepKind,
     held_end,
     next_step,
-    scan_again,
 )
 from daimon.data.copy.rows import (
     DEMO_CHAT_ROWS,
@@ -128,7 +127,6 @@ __all__ = [
     "no_pause",
     "publish",
     "rewalk_next",
-    "scan_again",
     "run_until_stopped",
     "serve",
 ]

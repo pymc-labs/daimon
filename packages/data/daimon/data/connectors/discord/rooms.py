@@ -55,6 +55,9 @@ class Inventory:
 
     rooms: Mapping[RoomKey, Room]
     readable_parents: Mapping[str, Room]
+    server_rooms: int
+    """The server's channels that hold messages of their own (text and announcement; a forum's
+    or media channel's posts are threads), whatever the bot may read, less those left out."""
 
 
 def member_reads(
@@ -95,9 +98,11 @@ def inventory(
     threads, keyed under their parent."""
     rooms: dict[RoomKey, Room] = {}
     parents: dict[str, Room] = {}
+    server_rooms = 0
     for c in channels:
         if c.type not in THREAD_PARENTS or c.id in excluded or c.name in excluded:
             continue
+        server_rooms += c.type in TEXT_ROOMS
         if not member_reads(bot, guild, c.permission_overwrites, view_only=False):
             continue
         key = discord_room(guild.id, c.id)
@@ -108,4 +113,4 @@ def inventory(
     for t in threads:
         if holder_of(t.key) in {p.key for p in parents.values()}:
             rooms[t.key] = t
-    return Inventory(rooms, parents)
+    return Inventory(rooms, parents, server_rooms)

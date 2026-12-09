@@ -82,7 +82,6 @@ from daimon.data.copy import (
     WorkUpdate,
     held_end,
     next_step,
-    scan_again,
 )
 from pydantic import SecretStr
 
@@ -142,11 +141,7 @@ class DiscordRun:
     skip: set[str] = field(default_factory=set[str])
     held_parents: set[str] = field(default_factory=set[str])
     scanned: set[RoomKey] = field(default_factory=set[RoomKey])
-    short: set[RoomKey] = field(default_factory=set[RoomKey])
-    """Rooms the first copy's end found short of their listed head: scanned again."""
-    rescanned: set[RoomKey] = field(default_factory=set[RoomKey])
-    first_copy_open: bool = False
-    """The first copy's end found rooms this run may not scan again."""
+    """Rooms a scan started in this run: none is scanned twice in a run."""
 
     @property
     def store(self) -> Store:
@@ -170,20 +165,21 @@ class DiscordRun:
         await self.deps.pause("inventory", {})
         parents = {cid: r.name for cid, r in inv.readable_parents.items()}
         await self.store.parent_rows(lease, parents)
-        await self.store.inventory(lease, {k: r.channel_id for k, r in inv.rooms.items()})
+        rooms = {k: r.channel_id for k, r in inv.rooms.items()}
+        await self.store.inventory(lease, rooms, inv.server_rooms)
         did_new = False
         while True:
             work = await self.store.work(lease)
             now = await self.store.clock()
             view = self._view(inv, did_new)
             step = next_step(work, view, now)
+            if step.kind == "end_first_copy" and step.heads is not None and step.update:
+                if not await self._end_first_copy(step.heads, step.update):
+                    return "held"
+                step = Step("end")
             if step.kind == "end":
                 owed = held_end(view) and await self.store.owed(lease)
                 return "held" if owed else "done"
-            if step.kind == "end_first_copy" and step.heads is not None and step.update:
-                if not await self._end_first_copy(step.heads, step.update, work, view):
-                    return "held"
-                continue
             if step.kind == "new_done":
                 did_new = True
                 await self.store.finish(lease, WorkUpdate(new_due_at=now + NEW_EVERY))
@@ -198,24 +194,19 @@ class DiscordRun:
             held=frozenset(self.held_parents),
             did_new=did_new,
             scanned=frozenset(self.scanned),
-            short=frozenset(self.short),
-            first_copy_open=self.first_copy_open,
         )
 
     async def _end_first_copy(
-        self, heads: Mapping[RoomKey, str | None], update: WorkUpdate, work: Work, view: RunView
+        self, heads: Mapping[RoomKey, str | None], update: WorkUpdate
     ) -> bool:
-        """The bot's own member asked again, then the first copy's end. A room it finds short
-        is scanned again, once a run. False: the server refused the bot and the run ends."""
+        """Just before the first copy ends, the bot's own member is asked again: refused for
+        want of access, the source stops and nothing ends (False). Answered, the first copy
+        ends unless a room keeps it owed; the run ends either way (`CopyDebt.tla`, EndRun)."""
         bot = await self.client.bot_user_id()
         path = f"/guilds/{self.guild}/members/{bot}"
         if await self._server(partial(self.client.fetch, path, Member)) is None:
             return False
-        owed = await self.store.end_first_copy(self.deps.lease, heads, update)
-        again = scan_again(owed, work, view, self.rescanned)
-        self.short |= again
-        self.rescanned |= again
-        self.first_copy_open = bool(owed) and not again
+        _ = await self.store.end_first_copy(self.deps.lease, heads, update)
         return True
 
     async def _do(self, step: Step, work: Work, inv: Inventory) -> None:
@@ -228,8 +219,6 @@ class DiscordRun:
             case Step(kind="reread", mark=Mark() as mark):
                 await self._unit(self._reread(mark, work, inv))
             case Step(kind="scan", room=str() as key):
-                self.scanned.add(RoomKey(key))
-                self.short.discard(RoomKey(key))
                 room = await self._scanned_room(RoomKey(key), work, inv)
                 listed = inv.rooms.get(RoomKey(key))
                 if room is not None:
@@ -240,7 +229,8 @@ class DiscordRun:
             case Step(kind="check", parent=ParentListing() as row):
                 await self._unit(self._check_parent(row))
             case Step(kind="pending", thread=PendingThread() as thread):
-                await self._scan(self._pending_room(thread, inv), work, thread=thread.thread_id)
+                room = self._pending_room(thread, inv)
+                await self._scan(room, work, thread=thread.thread_id, listed=thread.head)
             case Step(kind="finish", update=update) if update is not None:
                 await self.store.finish(lease, update)
             case Step(kind="rewalk", room=str() as key, day=date() as day):
@@ -408,6 +398,7 @@ class DiscordRun:
         (the room's newest message in that inventory, None when it did not list the room).
         Discord keeps a deleted newest message's id as the channel's newest."""
         self.deps.deadline.at_boundary()
+        self.scanned.add(room.key)
         pos = work.positions.get(room.key)
         resume = pos.committed_day if pos is not None else None
         start = resume or max(FIRST_DAY, day_of(room.channel_id))
@@ -636,8 +627,9 @@ class DiscordRun:
 
     async def _add_pending(self, parent: Room, found: list[Thread], work: Work) -> None:
         """Found threads, each with the head the listing saw: one never scanned is pending;
-        one already copied only when its head moved since its scan."""
-        heads = {p.channel_id: p.scanned_head for p in work.positions.values()}
+        one already copied only when its head moved since its scan, or the bot could not read
+        it."""
+        known = {p.channel_id: p for p in work.positions.values()}
         rows = [
             PendingThread(
                 thread_id=t.id,
@@ -647,7 +639,12 @@ class DiscordRun:
                 head=t.last_message_id,
             )
             for t in found
-            if t.type in PUBLIC_THREADS and (t.id not in heads or heads[t.id] != t.last_message_id)
+            if t.type in PUBLIC_THREADS
+            and (
+                (p := known.get(t.id)) is None
+                or p.state == "cannot_read"
+                or p.scanned_head != t.last_message_id
+            )
         ]
         await self.store.add_pending(self.deps.lease, rows)
 
