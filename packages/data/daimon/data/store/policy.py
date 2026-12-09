@@ -27,15 +27,26 @@ from daimon.core.access_policy import (
     WorkspaceRow,
     decide_policy,
     facts_usable,
+    policy_write_fence,
 )
 from daimon.core.audience import scope
 from daimon.core.ids import TenantId
 from daimon.core.provider_keys import default_enabled_backends
+from daimon.core.session_fence_retry import schema_scoped_key
 from daimon.data.store.write import all_rows, first_row
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-__all__ = ["FeatureRow", "ResolveMode", "load_room_policy"]
+__all__ = ["FeatureRow", "ResolveMode", "hold_room_rule", "load_room_policy"]
+
+#: The schema of main's tables: the one the store's views over them name.
+MAIN_SCHEMA = "public"
+#: Main's policy-write fence, shared: it waits for a policy write that holds it and keeps the
+#: next one from committing first. An advisory lock, so it needs no right on main's tables.
+_HOLD_RULE = text(
+    f"SELECT pg_advisory_xact_lock_shared({schema_scoped_key('CAST(:schema AS text)')})"
+)
 
 #: The payload and the backend list, each decoded by the driver as main's own session decodes
 #: its column, whatever shape it holds: the decision checks them, as for main.
@@ -99,6 +110,15 @@ class _State(_Row):
 class _Room(_Row):
     channel_id: str
     narrow: bool
+
+
+async def hold_room_rule(conn: AsyncConnection, tenant_id: TenantId) -> None:
+    """Hold main's per-room rule of ``tenant_id`` until the transaction ends: no policy write
+    commits before this transaction does, and one in progress is waited for. It takes main's
+    own policy-write fence shared, the fence main's policy writes hold alone (by name,
+    ``policy_write_fence``, in main's schema). Take it before any row lock, as main's writers
+    do; they try for it without waiting, so it never waits on them in turn."""
+    await conn.execute(_HOLD_RULE, {"schema": MAIN_SCHEMA, "key": policy_write_fence(tenant_id)})
 
 
 async def load_room_policy(

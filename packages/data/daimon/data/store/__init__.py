@@ -25,7 +25,7 @@ from daimon.data.store.install import (
     install_optional,
     migrate_step,
 )
-from daimon.data.store.policy import FeatureRow, ResolveMode, load_room_policy
+from daimon.data.store.policy import FeatureRow, ResolveMode, hold_room_rule, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
     MAIN_VIEWS,
@@ -35,6 +35,7 @@ from daimon.data.store.read import (
     Visible,
     check_read_context,
     current_epochs,
+    hold_readers,
     is_stale,
     open_for,
     open_read,
@@ -94,6 +95,8 @@ __all__ = [
     "delete_records",
     "embed_pending",
     "has_vector_search",
+    "hold_readers",
+    "hold_room_rule",
     "install_optional",
     "intern",
     "is_stale",

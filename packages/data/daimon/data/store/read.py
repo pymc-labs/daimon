@@ -197,6 +197,31 @@ async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: dat
     )
 
 
+_HOLD_SOURCE = text("SELECT 1 FROM data.sources WHERE tenant_id = :t AND id = :s FOR SHARE")
+_HOLD_DIRECTORY = text("SELECT 1 FROM public.dir_generations WHERE tenant_id = :t FOR SHARE")
+
+
+async def hold_readers(conn: AsyncConnection, tenant_id: TenantId, *, source_id: SourceId) -> bool:
+    """Hold what says who may read a record of ``source_id`` until the transaction ends.
+
+    Takes the source's row (its publication and state) and the workspace's directory
+    generation row for share, so neither a source's retirement nor a directory publication can
+    commit before this transaction does. Share locks never wait on each other, so two changes
+    never wait on one another here, and a read takes no lock at all. The content epoch is
+    neither held nor moved: a change that does not alter who may read leaves every reader's
+    context valid. Call it after locking the record the transaction changes and before
+    deciding again with ``open_for``: record, source, then directory, the order the writers
+    that move them take.
+
+    False when there is nothing to hold, so nothing may be decided as held: the source is
+    gone, or the workspace has no generation row, which only a directory the store's login
+    never published lacks."""
+    await scope(conn, tenant_id)
+    source = (await conn.execute(_HOLD_SOURCE, {"t": tenant_id, "s": source_id})).first()
+    directory = (await conn.execute(_HOLD_DIRECTORY, {"t": tenant_id})).first()
+    return source is not None and directory is not None
+
+
 def sql_state(exc: BaseException) -> str | None:
     """The SQLSTATE the server sent with a database error, which the driver's error carries as
     its ``sqlstate``; None for any other error."""
