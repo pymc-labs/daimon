@@ -13,12 +13,14 @@ from __future__ import annotations
 import contextlib
 import itertools
 import json
+import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import pytest_asyncio
 from daimon.core.access_policy import AccessPolicyUnreadable, TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_audience import mode_from_rows
@@ -83,17 +85,38 @@ class Cell:
 
 #: Rows decided by their backend list alone, before any mode or fact is read: two modes do.
 SHAPES = frozenset(s for s in STORED if s.startswith(("chosen", "unchosen")))
+#: Rows refused for the stored payload alone, before any mode, fact or platform is read: one
+#: cell does.
+REFUSED_AS_STORED = frozenset({"bad field", "backends in the policy", "json null"})
 
 
 def grid() -> Iterator[Cell]:
-    """Every cell on a Discord server (a backend list's shape with the hold off and on), and
-    each stored row on a Slack workspace with the hold on and fresh facts (roles and the hold
-    apply only on Discord)."""
+    """Every cell on a Discord server (a backend list's shape with the hold off and on, a row
+    refused as stored with the hold on), and each other stored row on a Slack workspace with
+    the hold on and fresh facts (roles and the hold apply only on Discord)."""
     for stored, mode, facts in itertools.product(STORED, MODES, FACTS):
-        if stored not in SHAPES or (mode in ("off", "on") and facts == "fresh"):
+        if stored in REFUSED_AS_STORED:
+            if (mode, facts) == ("on", "fresh"):
+                yield Cell(stored, mode, facts, "discord")
+        elif stored not in SHAPES or (mode in ("off", "on") and facts == "fresh"):
             yield Cell(stored, mode, facts, "discord")
     for stored in STORED:
-        yield Cell(stored, "on", "fresh", "slack")
+        if stored not in REFUSED_AS_STORED:
+            yield Cell(stored, "on", "fresh", "slack")
+
+
+def _cell_id(cell: Cell) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", f"{cell.stored} {cell.mode} {cell.facts} {cell.platform}")
+
+
+#: One cell of each kind of answer, so an equal pair is never two empty ones.
+KINDS: dict[Cell, str] = {
+    Cell("bad field", "on", "fresh", "discord"): "refused",
+    Cell("none", "off", "fresh", "discord"): "open",
+    Cell("rules", "off", "fresh", "discord"): "stored rules",
+    Cell("none", "on", "fresh", "discord"): "automatic rules",
+    Cell("none", "on", "missing", "discord"): "facts missing",
+}
 
 
 async def _workspace(owner: AsyncEngine, cell: Cell) -> TenantId:
@@ -229,42 +252,50 @@ async def test_a_second_load_after_a_change_is_the_stores_read_of_it(data_db: Da
     assert differ == [], differ[:3]
 
 
-async def test_main_and_the_store_load_one_policy_over_the_grid(
-    data_db: DataDb, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Every cell of the grid gives main and the store the same policy, or the same refusal;
-    the grid reaches each kind of answer, so an equal pair is never two empty ones."""
+def test_the_grid_holds_a_cell_of_each_kind_of_answer() -> None:
+    assert set(KINDS) <= set(grid())
+    assert set(KINDS.values()) == {
+        "refused",
+        "open",
+        "stored rules",
+        "automatic rules",
+        "facts missing",
+    }
+
+
+@pytest_asyncio.fixture(scope="module")
+async def logins(data_db: DataDb) -> AsyncIterator[tuple[AsyncEngine, AsyncEngine]]:
+    """Main's own login and the store's, shared by every cell of the grid."""
     owner = data_db.engine(data_db.template.migrate_role, pooled=True)
     store = data_db.engine(pooled=True)
     try:
-        await _compare_grid(owner, store, monkeypatch)
+        yield owner, store
     finally:
         await owner.dispose()
         await store.dispose()
 
 
-async def _compare_grid(
-    owner: AsyncEngine, store: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("cell", [pytest.param(c, id=_cell_id(c)) for c in grid()])
+async def test_main_and_the_store_load_one_policy(
+    logins: tuple[AsyncEngine, AsyncEngine], monkeypatch: pytest.MonkeyPatch, cell: Cell
 ) -> None:
-    differ: list[tuple[Cell, Outcome, Outcome]] = []
-    kinds: set[str] = set()
-    for deployment in sorted({d for d, _, _ in MODES.values()}, key=str):
-        if deployment is None:
-            monkeypatch.delenv("DAIMON_FEATURES__AUDIENCE_HOLD", raising=False)
-        else:
-            monkeypatch.setenv("DAIMON_FEATURES__AUDIENCE_HOLD", deployment)
-        env_features.cache_clear()
-        for cell in grid():
-            if MODES[cell.mode][0] != deployment:
-                continue
-            tenant_id = await _workspace(owner, cell)
-            by_main, by_store = await _by_main(owner, tenant_id), await _by_store(store, tenant_id)
-            if by_main[0::2] != by_store[0::2] or by_main[1] != by_store[1]:
-                differ.append((cell, by_main, by_store))
-            kinds.add(by_main[0] if by_main[0] == "refused" else _kind(by_main[1]))
+    """Main and the store give the cell the same policy, or the same refusal; a cell of
+    `KINDS` gives its kind of answer."""
+    deployment = MODES[cell.mode][0]
+    if deployment is None:
+        monkeypatch.delenv("DAIMON_FEATURES__AUDIENCE_HOLD", raising=False)
+    else:
+        monkeypatch.setenv("DAIMON_FEATURES__AUDIENCE_HOLD", deployment)
     env_features.cache_clear()
-    assert differ == [], differ[:3]
-    assert kinds == {"refused", "open", "stored rules", "automatic rules", "facts missing"}, kinds
+    owner, store = logins
+    try:
+        tenant_id = await _workspace(owner, cell)
+        by_main, by_store = await _by_main(owner, tenant_id), await _by_store(store, tenant_id)
+    finally:
+        env_features.cache_clear()
+    assert by_main[0::2] == by_store[0::2] and by_main[1] == by_store[1], (by_main, by_store)
+    if cell in KINDS:
+        assert (by_main[0] if by_main[0] == "refused" else _kind(by_main[1])) == KINDS[cell]
 
 
 def _kind(policy: TenantAccessPolicy | str) -> str:
