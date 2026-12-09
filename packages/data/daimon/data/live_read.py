@@ -21,15 +21,19 @@ fetched, a binding whose namespace or label groups cannot be written as holder k
    receipt is written and committed in that transaction;
 4. returns what it let out (``Shown``). Nothing fetched is returned before the commit.
 
-Any failure from the fetch to the decision (an adapter that raises or runs out of time, a
-result too large, an item that breaks its checks or a key that cannot be written) lets
-nothing out and is ``failed``. It is logged by the family, the tool and the error's kind,
-never its message, which may carry what the outside tool returned.
+``add_on_code`` is the one boundary around everything that runs an add-on's code or steps
+over what it returned: its settings and argument models (their validators are its code), the
+fetch, the shape check, counting, building keys and deciding. A failure inside it, whatever it
+raises, lets nothing out: it is logged by the family, the tool and the exception's type,
+never its message, which may carry what the outside tool returned, and raised as
+``AddonFailed``, which the caller answers with its one failure line and a ``failed``
+receipt. Cancellation passes through as it is.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -69,9 +73,42 @@ from daimon.data.store import (
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.stdlib import BoundLogger, get_logger
 
-__all__ = ["Asker", "LiveRead", "Shown", "asker_at", "checked", "live_call", "readable"]
+__all__ = [
+    "AddonFailed",
+    "Asker",
+    "LiveRead",
+    "Shown",
+    "add_on_code",
+    "asker_at",
+    "checked",
+    "live_call",
+    "readable",
+]
 
 log: BoundLogger = get_logger(__name__)
+
+
+class AddonFailed(Exception):
+    """A call into an add-on's code, or a step over what it returned, failed. It carries
+    nothing of the failure: ``add_on_code`` logged its kind."""
+
+
+class _TooMany(Exception):
+    """A result of more than ``MAX_FETCHED_ITEMS``: refused whole, never cut short."""
+
+
+@contextmanager
+def add_on_code(family: FamilyDecl, tool: str) -> Generator[None]:
+    """The boundary around one step of a call of ``family``'s ``tool`` that runs the add-on's
+    code or reads what it returned. Any ``Exception`` inside is logged as
+    ``addon_read_failed`` by the family, the tool and the exception's type, and raised as
+    ``AddonFailed`` with no message and its context suppressed, so no traceback prints the
+    original. A ``BaseException`` (cancellation) is not caught."""
+    try:
+        yield
+    except Exception as error:
+        log.warning("addon_read_failed", family=family.key, tool=tool, error=type(error).__name__)
+        raise AddonFailed from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,29 +170,26 @@ class LiveRead:
 @dataclass(frozen=True, slots=True)
 class Shown:
     """What one live read let out, once its receipt committed: ``released`` with its items,
-    ``nothing``, or ``discarded`` (the binding or who asks changed during the fetch). A
-    ``failed`` read wrote no receipt: the caller's wrapper writes it."""
+    ``nothing``, or ``discarded`` (the binding or who asks changed during the fetch)."""
 
-    outcome: Literal["released", "nothing", "discarded", "failed"]
+    outcome: Literal["released", "nothing", "discarded"]
     items: tuple[Item, ...] = ()
 
 
 async def live_call(engine: AsyncEngine, request: LiveRead) -> Shown:
     """Fetch, check, decide, record and commit one live read, in that order. Raises
-    ``StaleRead`` when the audience expired or the directory moved past it (nothing is
-    recorded), and ``ReceiptNotWritten`` when the receipt or its commit fails (nothing is
-    let out)."""
-    kept = await _kept(request)
-    if kept is None:
-        return Shown("failed")
+    ``AddonFailed`` when a step inside ``add_on_code`` fails (nothing is recorded: the
+    caller's wrapper writes ``failed``), ``StaleRead`` when the audience expired or the
+    directory moved past it (nothing is recorded), and ``ReceiptNotWritten`` when the receipt
+    or its commit fails (nothing is let out)."""
+    with add_on_code(request.family, request.tool):
+        kept = await _kept(request)
     audience, call = request.audience, request.receipt
     async with stale_reads(), engine.connect() as conn:
         facts, epochs = await open_for(conn, audience, now=audience.use_time(), records=False)
         await check_read_context(conn)
-        decided = _decided(request, kept, facts)
-        if decided is None:
-            return Shown("failed")
-        outcome, released = decided
+        with add_on_code(request.family, request.tool):
+            outcome, released = _decided(request, kept, facts)
         await write_read_receipt(
             conn,
             call,
@@ -168,38 +202,20 @@ async def live_call(engine: AsyncEngine, request: LiveRead) -> Shown:
     return Shown(outcome, tuple(item for item, _ in released))
 
 
-async def _kept(request: LiveRead) -> tuple[Item, ...] | None:
-    """The fetched items whose shape keeps to the interface, or None when the call failed:
-    the outside tool raised or ran out of time, or returned more than ``MAX_FETCHED_ITEMS``."""
+async def _kept(request: LiveRead) -> tuple[Item, ...]:
+    """The fetched items whose shape keeps to the interface. Raises when the outside tool
+    raises or runs out of time, and ``_TooMany`` past ``MAX_FETCHED_ITEMS``."""
     family = request.family
     call = ReadCall(request.args, request.asker.subject, request.audience.in_dm)
-    # An add-on is code Daimon does not own: whatever it raises, or its items break, fails
-    # this call alone.
-    try:
-        with anyio.fail_after(request.seconds):
-            adapter = family.make_adapter(request.binding)
-            fetched = tuple(await adapter.read(request.tool, call))
-        if len(fetched) > MAX_FETCHED_ITEMS:
-            log.warning("addon_result_too_large", family=family.key, tool=request.tool)
-            return None
-        kept, dropped = checked(family, fetched)
-    except Exception as error:
-        _failed(request, error)
-        return None
+    with anyio.fail_after(request.seconds):
+        adapter = family.make_adapter(request.binding)
+        fetched = tuple(await adapter.read(request.tool, call))
+    if len(fetched) > MAX_FETCHED_ITEMS:
+        raise _TooMany
+    kept, dropped = checked(family, fetched)
     if dropped:
         log.info("addon_items_dropped", family=family.key, tool=request.tool, dropped=dropped)
     return kept
-
-
-def _failed(request: LiveRead, error: Exception) -> None:
-    """Log a failed call by its family, tool and the error's kind. Never the message: it may
-    carry what the outside tool returned."""
-    log.warning(
-        "addon_read_failed",
-        family=request.family.key,
-        tool=request.tool,
-        error=type(error).__name__,
-    )
 
 
 def checked(family: FamilyDecl, fetched: Sequence[object]) -> tuple[tuple[Item, ...], int]:
@@ -214,16 +230,11 @@ def checked(family: FamilyDecl, fetched: Sequence[object]) -> tuple[tuple[Item, 
 type _Decided = tuple[Literal["released", "nothing", "discarded"], list[tuple[Item, ReceiptItem]]]
 
 
-def _decided(request: LiveRead, kept: Sequence[Item], facts: IdentityFacts) -> _Decided | None:
-    """The outcome and what is let out under ``facts``, within the limits on what is shown;
-    None when deciding failed."""
-    try:
-        if _moved(request, facts):
-            return "discarded", []
-        found = readable(kept, request.family, request.binding, facts, request.audience)
-    except Exception as error:  # a key built from what the outside tool returned
-        _failed(request, error)
-        return None
+def _decided(request: LiveRead, kept: Sequence[Item], facts: IdentityFacts) -> _Decided:
+    """The outcome and what is let out under ``facts``, within the limits on what is shown."""
+    if _moved(request, facts):
+        return "discarded", []
+    found = readable(kept, request.family, request.binding, facts, request.audience)
     shown = found[: shown_count([item for item, _ in found])]
     return ("released" if shown else "nothing"), shown
 

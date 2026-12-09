@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -66,7 +66,7 @@ from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
-from pydantic import JsonValue
+from pydantic import JsonValue, field_validator
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -391,14 +391,92 @@ def _in(namespace: str) -> JsonValue:
     return {"key": "notes", "connection": "notes-demo", "namespace": namespace}
 
 
-#: Each way a call fails: the file's families and reader lines, the outside tool (the notes
-#: add-on's own by default; a careless one returns every owner's notes), and whether its
-#: adapter is built at all.
-FAILURES: Mapping[str, tuple[Sequence[JsonValue], Mapping[str, Sequence[str]], object, bool]] = {
-    "the outside tool raises": ((LINE,), DEALS_READ_BY_FINANCE, None, True),
-    "a namespace no key can hold": ((_in("team a"),), DEALS_READ_BY_FINANCE, _EveryNote, False),
-    "a group no key can hold": ((LINE,), {"notes:deals": ["fin ance"]}, None, False),
-    "a result past the fetch ceiling": ((LINE,), DEALS_READ_BY_FINANCE, _TooMuch, True),
+#: A value only the add-on or the file holds, which no answer, tool error or log may carry.
+MARKER = "alices secret plan"
+
+
+class _Raising:
+    """An outside tool whose read raises with what it read in the message."""
+
+    def __init__(self, binding: Binding) -> None:
+        pass
+
+    async def read(self, tool: str, call: ReadCall) -> list[Item]:
+        raise RuntimeError(MARKER)
+
+
+class _Unencodable:
+    """An outside tool that returns alice's note with a title no text encoding takes."""
+
+    def __init__(self, binding: Binding) -> None:
+        pass
+
+    async def read(self, tool: str, call: ReadCall) -> list[Item]:
+        return [Item("n-1", f"{MARKER}\ud800", "x", owner="u-alice")]
+
+
+class _CheckedSettings(notes.NotesSettings):
+    """Settings whose own check raises a plain exception that carries the value."""
+
+    @field_validator("endpoint")
+    @classmethod
+    def _known(cls, endpoint: str) -> str:
+        raise RuntimeError(f"{MARKER} {endpoint}")
+
+
+class _CheckedSearch(notes.NotesSearch):
+    """Arguments whose own check raises a plain exception that carries a marker."""
+
+    @field_validator("query")
+    @classmethod
+    def _known(cls, query: str) -> str:
+        raise RuntimeError(MARKER)
+
+
+def _adapter(make: Callable[[Binding], object]) -> Callable[[FamilyDecl], FamilyDecl]:
+    return lambda family: replace(family, make_adapter=make)
+
+
+def _searched_by(model: type[notes.NotesSearch]) -> Callable[[FamilyDecl], FamilyDecl]:
+    return lambda family: replace(family, tools=(replace(family.tools[0], args=model),))
+
+
+#: Each way a call fails: the file's families and reader lines, how the notes family is
+#: changed (a careless outside tool returns every owner's notes), and whether its adapter is
+#: built at all.
+FAILURES: Mapping[
+    str,
+    tuple[
+        Sequence[JsonValue], Mapping[str, Sequence[str]], Callable[[FamilyDecl], FamilyDecl], bool
+    ],
+] = {
+    "the outside tool raises": ((LINE,), DEALS_READ_BY_FINANCE, _adapter(_Raising), True),
+    "a namespace no key can hold": (
+        (_in("team a"),),
+        DEALS_READ_BY_FINANCE,
+        _adapter(_EveryNote),
+        False,
+    ),
+    "a group no key can hold": ((LINE,), {"notes:deals": [MARKER]}, _adapter(_EveryNote), False),
+    "a result past the fetch ceiling": ((LINE,), DEALS_READ_BY_FINANCE, _adapter(_TooMuch), True),
+    "a title no text encoding takes": (
+        (LINE,),
+        DEALS_READ_BY_FINANCE,
+        _adapter(_Unencodable),
+        True,
+    ),
+    "a settings check that raises": (
+        (LINE,),
+        DEALS_READ_BY_FINANCE,
+        lambda family: replace(family, settings=_CheckedSettings),
+        False,
+    ),
+    "an arguments check that raises": (
+        (LINE,),
+        DEALS_READ_BY_FINANCE,
+        _searched_by(_CheckedSearch),
+        False,
+    ),
 }
 
 
@@ -406,24 +484,22 @@ FAILURES: Mapping[str, tuple[Sequence[JsonValue], Mapping[str, Sequence[str]], o
 async def test_a_failing_call_gives_the_failure_line_and_a_failed_receipt_and_logs_no_record(
     workspace: Notes, case: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Whatever fails, from the outside tool to the decision, the agent gets the one failure
-    line, nothing is shared, and the receipt says ``failed``. No value of an outside record
-    (an owner, a title) reaches the answer or any log, the server's own included. A binding
-    no holder key can write is refused before its adapter is built."""
-    families, readers, adapter, builds = FAILURES[case]
+    """Whatever fails inside the add-on boundary, from its settings and argument checks to
+    counting what is shown, the agent gets the one failure line, nothing is shared, and the
+    receipt says ``failed``. No value the add-on or the file holds (an owner, a title, what a
+    check put in its message) reaches the answer, a tool error or any log, the server's own
+    included. A binding no holder key can write is refused before its adapter is built."""
+    families, readers, change, builds = FAILURES[case]
     w = await turned_on(workspace, "alice")
     await w.apply(families=families, readers=readers)
-    if case == "the outside tool raises":
-        await w.bind(endpoint="notes://nowhere")
     built = Built()
-    family = notes.FAMILY if adapter is None else replace(notes.FAMILY, make_adapter=adapter)
     with structlog.testing.capture_logs() as logs:
-        answer = await w.ask("alice", ALICES_DM, found=recorded(built, family))
+        answer = await w.ask("alice", ALICES_DM, found=recorded(built, change(notes.FAMILY)))
     assert answer == FAILED.format(title="notes")
     assert [(r.outcome, r.items) for r in await w.receipts()] == [("failed", [])]
     assert bool(built.bindings) is builds
     said = f"{answer} {logs!r} {caplog.text}"
-    assert not [value for value in ("u-alice", "u-bob", "draft plan") if value in said]
+    assert not [value for value in (MARKER, "u-alice", "u-bob", "draft plan") if value in said]
 
 
 @pytest.mark.parametrize("when", ["during the fetch", "after its receipt"])

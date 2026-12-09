@@ -30,7 +30,7 @@ from daimon.core.features.addon_catalogue import accepted
 from daimon.core.ids import TenantId
 from daimon.core.stores.addon_bindings import BindingRefused, binding_settings, field_problems
 from daimon.core.workspace_file import families_on
-from daimon.data.live_read import LiveRead, asker_at
+from daimon.data.live_read import AddonFailed, LiveRead, add_on_code, asker_at
 from daimon.data.store import CallReceipt
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -145,22 +145,23 @@ async def _read(
     arguments: Mapping[str, object],
     call: CallReceipt,
 ) -> str:
-    binding = await _binding(runtime, caller.tenant_id, family)
-    if binding is None:
-        call.outcome = "refused"
-        return NOT_ON
-    args = _arguments(tool, arguments, call)
-    asker = await asker_at(caller.engine, caller.audience, family, binding)
-    if asker is None:
-        log.warning("addon_unkeyable", family=family.key, tool=tool.name)
+    try:
+        binding = await _binding(runtime, caller.tenant_id, family, tool)
+        if binding is None:
+            call.outcome = "refused"
+            return NOT_ON
+        args = _arguments(family, tool, arguments, call)
+        asker = await asker_at(caller.engine, caller.audience, family, binding)
+        if asker is None:
+            log.warning("addon_unkeyable", family=family.key, tool=tool.name)
+            raise AddonFailed
+        request = LiveRead(caller.audience, family, tool.name, args, binding, asker, call)
+        shown = await runtime.demo.live_read(caller.engine, request)
+    except AddonFailed:
         call.outcome = "failed"
         return FAILED.format(title=family.title)
-    request = LiveRead(caller.audience, family, tool.name, args, binding, asker, call)
-    shown = await runtime.demo.live_read(caller.engine, request)
     title = family.title
     match shown.outcome:
-        case "failed":
-            return FAILED.format(title=title)
         case "discarded":
             return CHANGED
         case "released" | "nothing":
@@ -168,7 +169,9 @@ async def _read(
             return found if asker.subject else f"{found}\n\n{NOT_LINKED.format(title=title)}"
 
 
-async def _binding(runtime: McpRuntime, tenant_id: TenantId, family: FamilyDecl) -> Binding | None:
+async def _binding(
+    runtime: McpRuntime, tenant_id: TenantId, family: FamilyDecl, tool: ReadTool
+) -> Binding | None:
     """The binding the product picks for the family in this workspace: the connection and
     namespace its file line names, and the operator's settings for that connection, read again
     with the family's model. None when the family is not on here, or its model refuses them."""
@@ -176,24 +179,28 @@ async def _binding(runtime: McpRuntime, tenant_id: TenantId, family: FamilyDecl)
         on = (await families_on(session, tenant_id)).get(family.key)
     if on is None:
         return None
-    try:
-        settings = binding_settings(family, on.binding.settings)
-    except BindingRefused as refused:
-        log.warning("addon_binding_refused", family=family.key, problem=str(refused))
-        return None
+    with add_on_code(family, tool.name):
+        try:
+            settings = binding_settings(family, on.binding.settings)
+        except BindingRefused as refused:
+            log.warning("addon_binding_refused", family=family.key, problem=str(refused))
+            return None
     where = on.where
     return Binding(tenant_id, where.connection, family.provider, where.namespace, settings)
 
 
-def _arguments(tool: ReadTool, arguments: Mapping[str, object], call: CallReceipt) -> BaseModel:
-    """The call's arguments, read with the tool's model. Arguments it refuses refuse the call,
-    naming each field and never a value."""
-    try:
-        return tool.args.model_validate(dict(arguments))
-    except ValidationError as error:
-        call.outcome = "refused"
-        problems = field_problems(error, tool.args, "arguments")
-        raise ToolError(f"{tool.name} can't take these arguments: {problems}.") from None
+def _arguments(
+    family: FamilyDecl, tool: ReadTool, arguments: Mapping[str, object], call: CallReceipt
+) -> BaseModel:
+    """The call's arguments, read with the tool's model inside the add-on boundary. Arguments
+    it refuses refuse the call, naming each field and never a value."""
+    with add_on_code(family, tool.name):
+        try:
+            return tool.args.model_validate(dict(arguments))
+        except ValidationError as error:
+            problems = field_problems(error, tool.args, "arguments")
+    call.outcome = "refused"
+    raise ToolError(f"{tool.name} can't take these arguments: {problems}.")
 
 
 def _serialised(items: Sequence[Item]) -> str:

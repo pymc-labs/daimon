@@ -41,7 +41,15 @@ from daimon.core.extend import (
 from daimon.core.extend.conformance import EXAMPLE_LABELS, EXAMPLES, LabelCase
 from daimon.core.ids import ReceiptId, RoomKey, TenantId, person_identity
 from daimon.core.stores import account_identities as links
-from daimon.data.live_read import LiveRead, Shown, asker_at, checked, live_call, readable
+from daimon.data.live_read import (
+    AddonFailed,
+    LiveRead,
+    Shown,
+    asker_at,
+    checked,
+    live_call,
+    readable,
+)
 from daimon.data.store import CallReceipt, ReceiptNotWritten
 from daimon.testing.data_world import StoredReceipt, World, stored_receipts
 from daimon.testing.sources.chat_world import NOW
@@ -296,21 +304,6 @@ async def test_items_a_person_may_not_read_do_not_change_what_they_are_shown(
     assert shown.titles == ["draft plan", "deal sheet"]
 
 
-async def test_a_result_past_the_fetch_ceiling_is_refused_whole(world: World) -> None:
-    """A result of more items than the ceiling is refused whole, never cut short: nothing is
-    shown, no receipt is written (the caller's wrapper writes ``failed``), and the log says
-    which family and tool, with no count."""
-    main = await published(world)
-    await main.link("alice", outside("u-alice"))
-    await turned_on(main)
-    with structlog.testing.capture_logs() as logs:
-        refused = await read(world, Outside([DRAFT] * (MAX_FETCHED_ITEMS + 1)), "alice")
-    assert (refused.shown, refused.receipts) == (Shown("failed"), [])
-    assert [entry for entry in logs if entry["log_level"] == "warning"] == [
-        {"event": "addon_result_too_large", "family": "notes", "tool": TOOL, "log_level": "warning"}
-    ]
-
-
 #: A file whose binding no holder key can write: by its namespace, or a group of a label.
 UNKEYABLE: Mapping[str, tuple[str, Mapping[str, Sequence[str]]]] = {
     "a namespace with a space": ("team a", DEALS_READ_BY_FINANCE),
@@ -337,23 +330,6 @@ async def test_a_binding_no_key_can_hold_is_refused_before_the_fetch(
     await turned_on(main)
     plain = Binding(world.tenant_id, "notes-demo", "notes")
     assert await asker_at(world.engine, audience, family, plain) is not None
-
-
-async def test_a_decision_that_fails_lets_nothing_out_and_logs_no_value(world: World) -> None:
-    """During the outside call the file names a group no key can hold for the deal sheet's
-    label: the decision fails, so nothing is shown, no receipt is written, and the log names
-    the error's kind, never its message."""
-    main = await published(world)
-    await main.link("alice", outside("u-alice"))
-    await turned_on(main)
-    renamed = {"notes:deals": ["fin ance"]}
-    tool = Outside([DRAFT, DEALS], meanwhile=lambda: turned_on(main, readers=renamed))
-    with structlog.testing.capture_logs() as logs:
-        failed = await read(world, tool, "alice")
-    assert (failed.shown, failed.receipts) == (Shown("failed"), [])
-    [logged] = [entry for entry in logs if entry["event"] == "addon_read_failed"]
-    assert logged["error"] == "BadAccessExpr"
-    assert "fin ance" not in repr(logs)
 
 
 async def test_namespaces_keep_one_subject_apart(world: World) -> None:
@@ -398,46 +374,91 @@ async def test_a_failed_receipt_commit_shows_nothing(world: World) -> None:
     assert await stored_receipts(world.owner, world.tenant_id) == []
 
 
+#: A value an outside record or the file holds, which no log line may carry.
+MARKER = "alices secret plan"
+
+
 class _Broken:
     def __init__(self, binding: Binding) -> None:
-        raise RuntimeError("alice's secret plan leaked into this message")
+        raise RuntimeError(f"{MARKER} leaked into this message")
 
 
 async def _slow() -> None:
     await anyio.sleep_forever()
 
 
-#: How an outside tool fails: its adapter raises as it is built, or its read overruns.
-FAILS: Mapping[str, Callable[[Outside], FamilyDecl]] = {
-    "raises": lambda tool: replace(tool.family(), make_adapter=_Broken),
-    "overruns": lambda tool: replace(tool, meanwhile=_slow).family(),
+def _regrouped(main: Main) -> Outside:
+    """During the call, the file names a group no holder key can write for the deal sheet."""
+    renamed = {"notes:deals": [MARKER]}
+    return Outside([DRAFT, DEALS], meanwhile=lambda: turned_on(main, readers=renamed))
+
+
+#: Each way a step inside the add-on boundary fails: alice's outside tool, the family it is
+#: read through (its own by default), how long the call may take, and the exception's type.
+FAILS: Mapping[
+    str, tuple[Callable[[Main], Outside], Callable[[Outside], FamilyDecl], float, str]
+] = {
+    "the adapter raises": (
+        lambda main: Outside([DRAFT]),
+        lambda tool: replace(tool.family(), make_adapter=_Broken),
+        10.0,
+        "RuntimeError",
+    ),
+    # Cut to a hundredth of a second here.
+    "the read overruns": (
+        lambda main: Outside([DRAFT], meanwhile=_slow),
+        Outside.family,
+        0.01,
+        "TimeoutError",
+    ),
+    "more items than the fetch ceiling": (
+        lambda main: Outside([DRAFT] * (MAX_FETCHED_ITEMS + 1)),
+        Outside.family,
+        10.0,
+        "_TooMany",
+    ),
+    "a group no key can hold, named during the call": (
+        _regrouped,
+        Outside.family,
+        10.0,
+        "BadAccessExpr",
+    ),
+    "a title no text encoding takes": (
+        lambda main: Outside([replace(DRAFT, title=f"{MARKER}\ud800")]),
+        Outside.family,
+        10.0,
+        "UnicodeEncodeError",
+    ),
 }
 
 
 @pytest.mark.parametrize("how", list(FAILS))
-async def test_a_failing_outside_tool_lets_nothing_out_and_logs_no_content(
+async def test_a_failure_inside_the_add_on_boundary_lets_nothing_out_and_logs_only_its_kind(
     world: World, how: str
 ) -> None:
-    """An adapter that raises, or a read past its time (cut to a hundredth of a second here),
-    lets nothing out and writes no receipt (the caller's wrapper writes ``failed``). Its log
-    line names the family, the tool and the error's kind, never its message."""
+    """Whatever fails, from building the adapter to counting what is shown, the read raises
+    ``AddonFailed`` with no message, lets nothing out and writes no receipt (the caller's
+    wrapper writes ``failed``). Its one warning names the family, the tool and the
+    exception's type: never its message, a count, or anything the record or the file holds."""
+    tool_for, family_for, seconds, error = FAILS[how]
     main = await published(world)
     await main.link("alice", outside("u-alice"))
     await turned_on(main)
-    with structlog.testing.capture_logs() as logs:
-        failed = await read(
-            world, Outside([DRAFT]), "alice", family=FAILS[how](Outside([DRAFT])), seconds=0.01
-        )
-    assert (failed.shown, failed.receipts) == (Shown("failed"), [])
-    [logged] = [entry for entry in logs if entry["event"] == "addon_read_failed"]
-    error = "RuntimeError" if how == "raises" else "TimeoutError"
-    assert logged == {
-        "event": "addon_read_failed",
-        "family": "notes",
-        "tool": TOOL,
-        "error": error,
-        "log_level": "warning",
-    }
+    tool = tool_for(main)
+    with structlog.testing.capture_logs() as logs, pytest.raises(AddonFailed) as failed:
+        await read(world, tool, "alice", family=family_for(tool), seconds=seconds)
+    assert (str(failed.value), failed.value.__suppress_context__) == ("", True)
+    assert await stored_receipts(world.owner, world.tenant_id) == []
+    assert [entry for entry in logs if entry["log_level"] == "warning"] == [
+        {
+            "event": "addon_read_failed",
+            "family": "notes",
+            "tool": TOOL,
+            "error": error,
+            "log_level": "warning",
+        }
+    ]
+    assert MARKER not in repr(logs)
 
 
 def _example_facts(case: LabelCase) -> tuple[IdentityFacts, AudienceContext]:
