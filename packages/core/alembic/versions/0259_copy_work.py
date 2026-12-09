@@ -249,11 +249,14 @@ def _tables(p: str) -> None:
 def _due(p: str) -> None:
     write, definer = f"{p}daimon_data_write", f"{p}daimon_data_definer"
     op.execute(_DUE)
+    # Who may run it is set while the login owns it: the login holds the definer group without
+    # INHERIT, so after the hand-over its REVOKE and GRANT would change nothing. The hand-over
+    # carries the rights to the new owner.
+    op.execute("REVOKE ALL ON FUNCTION data.due_sources(timestamptz) FROM PUBLIC")
+    op.execute(f"GRANT EXECUTE ON FUNCTION data.due_sources(timestamptz) TO {write}")
     op.execute(f"GRANT CREATE ON SCHEMA data TO {definer}")
     op.execute(f"ALTER FUNCTION data.due_sources(timestamptz) OWNER TO {definer}")
     op.execute(f"REVOKE CREATE ON SCHEMA data FROM {definer}")
-    op.execute("REVOKE ALL ON FUNCTION data.due_sources(timestamptz) FROM PUBLIC")
-    op.execute(f"GRANT EXECUTE ON FUNCTION data.due_sources(timestamptz) TO {write}")
 
 
 def upgrade() -> None:
