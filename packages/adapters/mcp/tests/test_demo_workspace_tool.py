@@ -500,14 +500,14 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
 @dataclass(frozen=True)
 class Ask:
     """How a call is made: who asks, in which room, on which platform (none: a coding
-    client's call, which names no live turn), the words looked for, and whether every read
-    meets a moved directory."""
+    client's call, which names no live turn), the words looked for, and what of the store
+    breaks (``BROKEN``), if anything."""
 
     name: str
     place: str
     platform: str = "discord"
     query: str | None = None
-    stale: bool = False
+    broken: str | None = None
 
 
 #: Each way a call of the read ends, and its one receipt's outcome (None: the capability gate
@@ -515,11 +515,24 @@ class Ask:
 CALLS: dict[str, tuple[Ask, str | None]] = {
     "a read in alice's dm": (Ask("alice", ALICES_DM), "released"),
     "a search that matches nothing": (Ask("bob", GENERAL, query="nothing says this"), "nothing"),
-    "every attempt stale": (Ask("alice", ALICES_DM, stale=True), "stale"),
+    "every attempt stale": (Ask("alice", ALICES_DM, broken="stale"), "stale"),
     "a call from slack": (Ask("bob", GENERAL, platform="slack"), "refused"),
+    "a room the directory does not know": (Ask("bob", "299"), "refused"),
+    "the audience fails to build": (Ask("alice", ALICES_DM, broken="directory"), "failed"),
     "a call from a coding client": (Ask("bob", GENERAL, platform=""), "refused"),
     "demo chat off": (Ask("alice", ALICES_DM), None),
 }
+
+
+async def _directory_down(
+    engine: AsyncEngine,
+    tenant_id: TenantId,
+    asked: AskedFrom,
+    *,
+    now: datetime,
+    clock: Callable[[], float] = time.monotonic,
+) -> AudienceContext | None:
+    raise ConnectionError("the directory cannot be reached")
 
 
 async def _always_stale(
@@ -534,15 +547,24 @@ async def _always_stale(
     raise StaleRead("the directory moved")
 
 
+#: What of the store breaks for a call (``Ask.broken``).
+BROKEN: dict[str, Callable[[DemoPorts], DemoPorts]] = {
+    "stale": lambda ports: replace(ports, read_records=_always_stale),
+    "directory": lambda ports: replace(ports, build_audience=_directory_down),
+}
+
+
 @pytest.mark.parametrize("case", list(CALLS))
 async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     store_db: DataDb, case: str
 ) -> None:
     """Everything real. Each call that reaches the tool leaves exactly one receipt, with the
-    call's token: a read that shows something, one that shows nothing, and one that went stale
-    on every attempt name who asked, the turn they asked in and the room; a call from a path
-    that is not built is refused with neither. A call the capability gate refuses (Demo chat
-    is Off by default) never reaches the tool and leaves none."""
+    call's token and who asked and the turn they asked in, once the turn is verified as this
+    workspace's: a read that shows something, one that shows nothing, and one that went stale
+    on every attempt also name the room. A call refused on its way to an audience (from Slack,
+    from a room the directory does not know) or one whose audience fails to build names no
+    room; a call with no live turn names no one. A call the capability gate refuses (Demo
+    chat is Off by default) never reaches the tool and leaves none."""
     ask, outcome = CALLS[case]
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(pooled=True)
@@ -550,7 +572,7 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     real = DemoPorts(now=lambda: NOW)
     try:
         ws = await _stored_world(main, store, owner)
-        rt = runtime(main, store, replace(real, read_records=_always_stale) if ask.stale else real)
+        rt = runtime(main, store, BROKEN[ask.broken](real) if ask.broken else real)
         auth = ws.auth(ask.name, "s-ask" if ask.platform else None, platform=ask.platform)
         async with AsyncExitStack() as turn:
             origin = None
@@ -566,6 +588,9 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
                 async with Client(mcp) as client:
                     with pytest.raises(ToolError):
                         await client.call_tool(READ_TOOL, {})
+            elif outcome == "failed":
+                with pytest.raises(ConnectionError):
+                    await read_for_caller(rt, auth, query=ask.query)
             else:
                 await read_for_caller(rt, auth, query=ask.query)
         receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
@@ -577,13 +602,10 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
         return
     [receipt] = receipts
     assert (receipt.tool, receipt.outcome, receipt.token_id) == (READ_TOOL, outcome, auth.token_jti)
-    asked = (receipt.account_id, receipt.turn_origin_id, receipt.place)
-    if outcome == "refused":
-        assert asked == (None, None, None)
-    else:
-        assert origin is not None
-        assert asked == (ws.members[ask.name].id, origin.id, WORLD.room(ask.place))
-    assert receipt.attempts == (ATTEMPTS if ask.stale else 1)
+    who = (ws.members[ask.name].id, origin.id) if origin else (None, None)
+    where = WORLD.room(ask.place) if outcome in ("released", "nothing", "stale") else None
+    assert (receipt.account_id, receipt.turn_origin_id, receipt.place) == (*who, where)
+    assert receipt.attempts == (ATTEMPTS if ask.broken == "stale" else 1)
     assert len(receipt.items) == (3 if outcome == "released" else 0)
 
 

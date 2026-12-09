@@ -17,7 +17,6 @@ that reads nothing because no caller is built, or because every attempt went sta
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -59,16 +58,12 @@ READ_TOOL = "read_demo_records"
 
 @dataclass(frozen=True)
 class Caller:
-    """Who is asking and what they may read, as the server learned it from the call: the
-    turn origin it came from, the asker's account, and the room they ask in (``place``)."""
+    """Who is asking and what they may read, as the server learned it from the call."""
 
     engine: AsyncEngine
     tenant_id: TenantId
     person: IdentityRef
     audience: AudienceContext
-    origin_id: uuid.UUID
-    account_id: AccountId
-    place: RoomKey
 
 
 def _platform(name: str) -> Platform | None:
@@ -104,18 +99,25 @@ async def _asked_from(runtime: McpRuntime, origin: TurnOriginRow) -> AskedFrom |
     return AskedFrom(platform, asker.external_id, origin.parent_channel_id, thread, user)
 
 
-async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
+async def caller_of(runtime: McpRuntime, auth: AuthIdentity, call: CallReceipt) -> Caller | None:
     """The person and the place come from the turn origin the call's signed session names; the
     rooms they read come from the directory, and main's read rule for this place is attached
     for the read to apply in its own transaction. None: no live turn, one in another workspace,
     one its origin does not say a person started (a routine, a key, or no starter recorded), no
     person, or a place the directory does not know. Only a Discord room or DM is built; every
-    other path reads nothing (``test_each_path_that_is_not_built_reads_nothing``)."""
+    other path reads nothing (``test_each_path_that_is_not_built_reads_nothing``).
+
+    The call's receipt names the origin's account and turn as soon as the origin is verified as
+    this workspace's, so a call refused after that, or one whose audience fails to build, still
+    says who asked; it names the room once the directory gives the audience one."""
     engine, ports = runtime.data_engine, runtime.demo
     if engine is None:
         return None
     origin = await ports.session_origin(runtime, auth)
-    if origin is None or origin.started_by != "person" or origin.tenant_id != auth.tenant_id:
+    if origin is None or origin.tenant_id != auth.tenant_id:
+        return None
+    call.account_id, call.turn_origin_id = AccountId(origin.account_id), origin.id
+    if origin.started_by != "person":
         return None
     asked = await _asked_from(runtime, origin)
     if asked is None:
@@ -126,6 +128,7 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
     )
     if audience is None:
         return None
+    call.place = audience.place
     # A stored day obeys the rule of the room it came from as a live read does. Who asks and
     # from where (the verified origin, the executing agent, a hold) is settled here; the rules
     # themselves are read again by the store's read entry, on the read's own connection inside
@@ -141,15 +144,7 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
         read = replace(asking, policy=policy)
         return lambda room: read.allows(*_room_place(room))
 
-    return Caller(
-        engine,
-        tenant_id,
-        audience.asker,
-        audience.with_room_rule(room_rule),
-        origin.id,
-        AccountId(origin.account_id),
-        audience.place,
-    )
+    return Caller(engine, tenant_id, audience.asker, audience.with_room_rule(room_rule))
 
 
 async def _as_caller(
@@ -162,17 +157,15 @@ async def _as_caller(
 ) -> str:
     """Run ``use`` for the caller, building the caller again when a read meets a moved content
     epoch or directory generation, or an expired audience; what the stale read gathered is
-    dropped with its transaction, receipt and all. Each caller built names who asks and from
-    where on the call's receipt, and the attempt it is. No caller: ``NOTHING``, and the
-    receipt says ``refused``. When the attempts run out: ``exhausted``, and it says
-    ``stale``. Neither is an error."""
+    dropped with its transaction, receipt and all. The receipt names the attempt it is. No
+    caller: ``NOTHING``, and the receipt says ``refused``. When the attempts run out:
+    ``exhausted``, and it says ``stale``. Neither is an error."""
     for attempt in range(1, ATTEMPTS + 1):
-        caller = await caller_of(runtime, auth)
+        call.attempts = attempt
+        caller = await caller_of(runtime, auth, call)
         if caller is None:
             call.outcome = "refused"
             return NOTHING
-        call.account_id, call.turn_origin_id = caller.account_id, caller.origin_id
-        call.place, call.attempts = caller.place, attempt
         try:
             return await use(caller)
         except StaleRead:
