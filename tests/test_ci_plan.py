@@ -360,8 +360,6 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
 #: Files the data copy's model README maps to an action that are not in the repo yet, and
 #: which code will put them there. Remove an entry when its file lands.
 NOT_YET_IN_REPO = {
-    "packages/data/daimon/data/connectors/discord**": "the Discord source's runner",
-    "packages/data/daimon/data/sources.py": "the sources commands and their status",
     "packages/adapters/discord/daimon/adapters/discord/data_changes.py": "the chat process's marks",
 }
 
