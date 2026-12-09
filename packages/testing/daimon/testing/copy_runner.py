@@ -35,6 +35,7 @@ from daimon.data.copy import (
     WorkUpdate,
     day_id,
     next_step,
+    scan_gap,
 )
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_world import GUILD, Gone, NotAdvancing, Provider, Refused, Room
@@ -313,11 +314,10 @@ class WorldRun:
         try:
             async for day, lines, seq, closed, top in self.read_days(room, start):
                 last = not closed
-                empty_from = prev + timedelta(days=1) if prev else (resume or day)
                 await self.commit(
                     replace(
                         self.day("scan", room, day, lines, seq),
-                        empty_between=(empty_from, day),
+                        empty_between=scan_gap(prev, start, day),
                         head=None if closed else newest(listed, str(top)),
                         thread_done=None if closed else thread,
                         last=last,

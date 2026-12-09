@@ -17,6 +17,7 @@ from daimon.data.copy.order import (
     StepKind,
     held_end,
     next_step,
+    scan_gap,
 )
 from daimon.data.copy.publication import LOCK_WORK, debts, publish
 from daimon.data.copy.state import (
@@ -126,5 +127,6 @@ __all__ = [
     "reset_progress",
     "rewalk_next",
     "run_until_stopped",
+    "scan_gap",
     "serve",
 ]

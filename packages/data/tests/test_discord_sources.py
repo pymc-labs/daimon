@@ -403,6 +403,21 @@ async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(
         assert first.content not in "".join((await env.stored()).values())
 
 
+async def test_a_first_day_deleted_while_retired_is_gone_once_resumed(env: DiscordEnv) -> None:
+    """A room's first stored day is deleted at Discord while the source is retired, when no
+    mark is collected. The resumed copy reads the room from its start and deletes that day:
+    the copy holds what Discord holds."""
+    await env.until_done()
+    await lifecycle.retire(env.app, env.tenant, GUILD)
+    msgs = env.server.messages[ROOM]
+    first = min(day_of_id(m.id) for m in msgs)
+    for m in [m for m in msgs if day_of_id(m.id) == first]:
+        env.server.delete_message(ROOM, m.id)
+    await lifecycle.resume(env.app, env.tenant, GUILD, say=print)
+    await env.until_done()
+    assert await env.stored() == env.server.expected()
+
+
 # --- what status says, worked out from what is owed --------------------------------------
 
 _NOW = datetime(2026, 12, 1, tzinfo=UTC)

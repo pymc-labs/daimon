@@ -188,15 +188,17 @@ async def test_publish_keeps_its_lifecycle_guard(env: CopyEnv) -> None:
 async def test_resume_catches_up_before_it_publishes(
     env: CopyEnv, monkeypatch: pytest.MonkeyPatch, reset: bool
 ) -> None:
-    """`NoUnmarkedSeen` (`ReadReadyNoResumeReset` without the reset): a word changes while the
-    source is retired, when no mark is collected. Resume sets every room back, so once it is
-    published again no room reads until its own copy has read it again, and then the new word.
-    A resume that keeps the rooms' places publishes the old word."""
-    a = channel(env, "a", D1, D2)
+    """`NoUnmarkedSeen` (`ReadReadyNoResumeReset` without the reset): while the source is
+    retired, when no mark is collected, a word changes and the room's first day is deleted.
+    Resume sets every room back, so once it is published again no room reads until its own copy
+    has read it again from the room's start, and then the new word and not the deleted day. A
+    resume that keeps the rooms' places publishes the old word."""
+    a = channel(env, "a", D1, D2, D3)
     await env.settle()
     await publish(env)
     await lifecycle.retire(env.app, env.tenant, GUILD)
-    env.world.edit(a, D1, "changed while retired")
+    env.world.delete_day(a, D1)
+    env.world.edit(a, D2, "changed while retired")
     if not reset:
 
         async def keep_places(conn: object, source: object) -> None:
@@ -207,11 +209,11 @@ async def test_resume_catches_up_before_it_publishes(
     await publish(env)
     chunks = (await reads(env, [a]))[1]
     if not reset:
-        assert f"a on {D1}" in chunks, "the witness: the old word reads after resume"
+        assert f"a on {D2}" in chunks, "the witness: the old word reads after resume"
         return
     assert chunks == []
     await env.settle()
-    assert (await reads(env, [a]))[1] == sorted(["changed while retired", f"a on {D2}"])
+    assert (await reads(env, [a]))[1] == sorted(["changed while retired", f"a on {D3}"])
 
 
 async def test_a_forum_refusal_is_kept_by_a_failure_and_cleared_only_by_a_complete_listing(

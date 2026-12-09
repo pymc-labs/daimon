@@ -119,6 +119,14 @@ def short(position: Position, run: RunView) -> bool:
     return head is not None and (scanned is None or int(scanned) < int(head))
 
 
+def scan_gap(prev: date | None, start: date, day: date) -> tuple[date, date]:
+    """The stored days a scan's write of `day` proves hold nothing now (`DayWrite.empty_between`):
+    those after the day it read before, or, for its first day, every one from the day the scan
+    started from. A scan from a room's start (a first copy, or one after a resume) so deletes
+    the stored days before the first day the provider returns."""
+    return (prev + timedelta(days=1) if prev else start, day)
+
+
 def _first_copy_scan(work: Work, run: RunView) -> RoomKey | None:
     """The first room by key the first copy still scans: short, not `cannot_read`, not
     scanned in this run, not skipped, and not a found thread (its own step scans it)."""

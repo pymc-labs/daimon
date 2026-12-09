@@ -82,6 +82,7 @@ from daimon.data.copy import (
     WorkUpdate,
     held_end,
     next_step,
+    scan_gap,
 )
 from pydantic import SecretStr
 
@@ -420,10 +421,9 @@ class DiscordRun:
                     )
                     continue
                 last = not got.closed
-                empty_from = prev + timedelta(days=1) if prev else (resume or got.day)
                 write = replace(
                     self._write("scan", room, got.day, got.lines, got.seq),
-                    empty_between=(empty_from, got.day),
+                    empty_between=scan_gap(prev, start, got.day),
                     head=None if got.closed else _newest(got.head, listed),
                     thread_done=None if got.closed else thread,
                     last=last,
