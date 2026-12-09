@@ -5,7 +5,8 @@ Unset, there is no store and the demo chat's tool is not registered. Set, the se
 to start with a login that reaches another database than the one its own sessions reach
 (`check_same_database`), when it cannot tell which database those are, or with a login that is
 not safe to read under (`check_data_login`): a read binds main's per-room rules only when it
-reads them in its own transaction.
+reads them in its own transaction. It creates nothing: where the migrate step did not add the
+search by meaning (no pgvector), it logs that and searches by words only.
 """
 
 from __future__ import annotations
@@ -20,12 +21,16 @@ from daimon.data.store import (
     DataLoginError,
     check_data_login,
     check_same_database,
+    has_vector_search,
     use_role_prefix,
 )
 from sqlalchemy.exc import UnboundExecutionError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.stdlib import BoundLogger, get_logger
 
 __all__ = ["DataStore", "data_store_from", "data_store_ready", "prepare_data_store"]
+
+log: BoundLogger = get_logger(__name__)
 
 type MainSessions = async_sessionmaker[AsyncSession]
 type PrepareData = Callable[[MainSessions, AsyncEngine], Awaitable[None]]
@@ -48,6 +53,9 @@ async def prepare_data_store(main: MainSessions, data_engine: AsyncEngine) -> No
             raise DataLoginError("unknown_database", _UNKNOWN) from exc
         await check_same_database(conn, data_engine)
     await check_data_login(data_engine)
+    async with data_engine.connect() as conn:
+        by_meaning = await has_vector_search(conn)
+    log.info("data_store_ready", search_by_meaning=by_meaning)
 
 
 @dataclass(frozen=True)

@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 import pytest
+from daimon.adapters.mcp.data_store import prepare_data_store
 from daimon.core._models import Base
 from daimon.core.audience import AccessExpr, scope
 from daimon.core.ids import TenantId
@@ -16,6 +17,8 @@ from daimon.data.store import (
     DataLoginError,
     check_data_login,
     check_same_database,
+    has_vector_search,
+    install_optional,
     reader_role,
 )
 from daimon.data.store.install import audit_read_role
@@ -37,8 +40,14 @@ from daimon.testing.world import WORLD
 from daimon.testing.world.app_role import APP_ROLE_PASSWORD, create_login, grant_groups
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.pool import NullPool
+from structlog.testing import capture_logs
 
 STORE = load_migration("data_store")
 DIRECTORY = load_migration("data_source_and_directory")
@@ -276,6 +285,37 @@ async def test_the_store_must_be_in_mains_own_database(
     finally:
         await elsewhere.dispose()
         await drop_database(t, copy)
+
+
+async def test_the_server_only_checks_the_store_at_start(
+    data_template: DataTemplate, app: AsyncEngine, owner: AsyncEngine
+) -> None:
+    """At start the server checks the store's login, its read role and its database, and
+    makes nothing. A database the migrate step gave no search by meaning stays without it: the
+    server starts and logs that it searches by words only. A store outside main's database
+    stops the start, naming the setting."""
+    main = async_sessionmaker(owner)
+    elsewhere = create_async_engine(
+        data_template.url(data_template.app_role, data_template.template), poolclass=NullPool
+    )
+    async with owner.begin() as conn:
+        await conn.execute(text("DROP FUNCTION IF EXISTS data.search_vectors(text, integer)"))
+    try:
+        with capture_logs() as logs:
+            await prepare_data_store(main, app)
+        assert [(e["event"], e["search_by_meaning"]) for e in logs] == [("data_store_ready", False)]
+        async with app.connect() as conn:
+            assert not await has_vector_search(conn), "the server added nothing"
+        with pytest.raises(DataLoginError, match="DAIMON_DATA_STORE__URL") as refused:
+            await prepare_data_store(async_sessionmaker(elsewhere), app)
+        assert refused.value.code == "another_database"
+    finally:
+        await elsewhere.dispose()
+        async with owner.begin() as conn:
+            offered = await conn.run_sync(install_optional)
+    with capture_logs() as logs:
+        await prepare_data_store(main, app)
+    assert [(e["event"], e["search_by_meaning"]) for e in logs] == [("data_store_ready", offered)]
 
 
 async def test_a_data_login_without_its_groups_is_refused_with_the_step_to_take(
