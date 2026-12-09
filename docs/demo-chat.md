@@ -42,7 +42,7 @@ daimon sources publish --guild <server id>
 ```
 
 The copy checks for new messages every 15 minutes and reads the last 7 days again once a day.
-It reads older days again slowly, at most one a minute, with no set time.
+It reads older days again slowly, with no set time: one after every four days of that re-check, otherwise at most one a minute.
 A message deleted while the Discord bot runs is hidden from then on; an edit shows once its day
 is read again. People read a copied room as Discord lets each of them read it. Running `start` again with
 another `--exclude` list deletes the copy of each room it adds to the list.
