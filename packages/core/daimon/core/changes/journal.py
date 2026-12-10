@@ -13,7 +13,9 @@ Rows are the workspace's: every call names the workspace for its transaction (`s
 the table's row rule shows and takes no other. When a person erases their account, their
 changes keep their rows with `ERASED_MAKER` as the maker (`forget_maker`), and a row written
 for them while the request waits, or after, is written with it by the store's trigger
-(`change_journal_maker`, under the workspace's erasure lock). The table also holds the states
+(`change_journal_maker`, under the workspace's erasure lock), which the data store's migration
+puts on this table; its function is in the store's schema, so a database without that schema
+has no such trigger (`tests/changes/test_journal_triggers.py`). The table also holds the states
 `intended` and `unknown` and columns for an approval and an act outside the database;
 nothing here writes them yet.
 """
@@ -272,8 +274,10 @@ def undo_refusal(found: JournalRow[BaseModel], *, now: datetime) -> str | None:
 
 async def forget_maker(conn: AsyncConnection, tenant_id: TenantId, maker: str) -> int:
     """Put `ERASED_MAKER` in place of the person whose key is ``maker`` on the workspace's
-    changes, once they erased their account; how many rows. The caller holds the workspace's
-    erasure lock (`daimon.data.sources.erased`), so no row for them is being written."""
+    changes, once they erased their account; how many rows. The caller has taken and let go
+    the workspace's erasure lock first (`daimon.data.sources.erased`), so every row written
+    for them before their request has committed, and every later one is written with
+    `ERASED_MAKER`."""
     await scope(conn, tenant_id)
     done = await conn.execute(_FORGET, {"erased": ERASED_MAKER, "m": maker})
     return done.rowcount

@@ -6,11 +6,13 @@ workspace with a copy where the account had a Discord identity
 "name removed" (`daimon.data.store.gate`). `ERASED` is the copy worker's side task that takes
 the requests (`take_erasures`), each in turn: the scrub (`scrub_person`, the one way a name
 leaves the copy), then, in one transaction, "an erased account" in place of the person as the
-maker of their changes in the change journal (`forget_maker`) and the request deleted. That
-transaction first takes the workspace's erasure lock, which a journal row's write holds shared
-(`change_journal_maker`), so a change journaled meanwhile is rewritten too or is written with
-"an erased account". The person's key then stays only in the workspace's tombstones. A request
-taken again after a stop or a failure does each step again and changes nothing more. A
+maker of their changes in the change journal (`forget_maker`) and the request deleted. Before
+it, the worker takes the workspace's erasure lock, which a journal row's write holds shared
+(`change_journal_maker`), and lets it go at once: every write that began before the request
+was there has committed by then, so the rewrite finds its row, and every later write sees the
+request and is written with "an erased account". No write waits longer than the lock takes.
+The person's key then stays only in the workspace's tombstones. A request taken again after a
+stop or a failure does each step again and changes nothing more. A
 refused scrub keeps its request with the reason, and for days copied before who a day names
 was kept, the sources that hold them; it is tried again after `RETRY`. `ErasedPart` says what
 waits and what to run. No status line or log names the person.
@@ -63,7 +65,8 @@ _REFUSED = text(
     "UPDATE data.erasures SET refused = :r, blocked = CAST(:b AS jsonb), "
     "try_at = now() + make_interval(secs => :after) WHERE tenant_id = :t AND person_key = :k"
 )
-#: The lock a journal row's write holds shared (`data.journal_maker`).
+#: The lock a journal row's write holds shared (`data.journal_maker`), taken in a transaction
+#: of its own and let go at its commit: no journal write waits on the rewrite.
 _FENCE = text("SELECT pg_advisory_xact_lock(data.erasure_lock(:t))")
 _DONE = text("DELETE FROM data.erasures WHERE tenant_id = :t AND person_key = :k")
 _COUNTS = (
@@ -109,6 +112,7 @@ async def _take(store: AsyncEngine, tenant: TenantId, key: str) -> bool:
         return await _refused(store, tenant, key, "stopped")
     async with store.begin() as conn:
         await conn.execute(_FENCE, {"t": tenant})
+    async with store.begin() as conn:
         await forget_maker(conn, tenant, key)
         await conn.execute(_DONE, {"t": tenant, "k": key})
     log.info("data.erasure.done", tenant=str(tenant))
