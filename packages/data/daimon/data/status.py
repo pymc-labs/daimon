@@ -12,9 +12,9 @@ A status is a head line and the lines of each `Part`, one part per concern, each
 a part reads counts and its own rows, makes no request and writes nothing. A source an
 operator stopped prints its head alone. Below the head come the problems (a person must act),
 then what waits (on Discord or on time), then notes, each group in slot order. A part that
-raises becomes one problem line, `<slot>.part_failed`, and the other parts still print. The
-parts a deployment reads are `daimon.data.status_parts.PARTS`: a new kind of line is a new
-`Part` in its owner's module and one entry there.
+raises becomes one problem line, `<slot>.part_failed.<part>` (the part's class), and the
+other parts still print. The parts a deployment reads are `daimon.data.status_parts.PARTS`: a
+new kind of line is a new `Part` in its owner's module and one entry there.
 """
 
 from __future__ import annotations
@@ -180,5 +180,7 @@ async def _lines(part: Part, at: Context) -> Sequence[Line]:
         async with at.conn.begin_nested():
             return await part.lines(at)
     except Exception as err:
-        log_failure(log, "data.status.part_failed", err, slot=part.slot)
-        return (Line(f"{part.slot}.part_failed", "problem", PART_FAILED.format(slot=part.slot)),)
+        name = type(part).__name__
+        log_failure(log, "data.status.part_failed", err, slot=part.slot, part=name)
+        key = f"{part.slot}.part_failed.{name}"
+        return (Line(key, "problem", PART_FAILED.format(slot=part.slot)),)

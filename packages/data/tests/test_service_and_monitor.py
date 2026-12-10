@@ -602,7 +602,7 @@ class _Broken:
 
 @dataclass(frozen=True)
 class _Quotes:
-    slot: Slot = "scrub"
+    slot: Slot = "review"
 
     async def lines(self, at: Context) -> Sequence[Line]:
         await at.conn.execute(QUOTES_ITS_PARAMETER, {"t": PLANTED})
@@ -612,24 +612,29 @@ class _Quotes:
 async def test_one_failing_part_does_not_hide_the_others(
     env: DiscordEnv, production_log: Callable[[], str]
 ) -> None:
-    """A part that fails in the database becomes one problem line, the error is logged by its
-    type alone, and the parts after it still read in the same transaction."""
+    """A part that fails in the database becomes one problem line with a key of its own, the
+    error is logged by its type alone, and the parts after it still read in the same
+    transaction."""
     await env.mark(TEAM, "delete", date(2026, 1, 1))
     parts = (HeadPart(), HiddenPart(), _Broken(), LatePart(), _Quotes())
-    said = await report_of(env, parts)
-    assert said == [
+    [found] = await source_reports(env.app, SETTINGS, env.tenant, parts, now=env.clock.now())
+    assert found.render() == [
         f"Server {GUILD}: copying, not yet readable. The first copy is running.",
         "  Part of this status could not be read (review). The log says why.",
-        "  Part of this status could not be read (scrub). The log says why.",
+        "  Part of this status could not be read (review). The log says why.",
         "  1 day is hidden until read again.",
         "  1 change to read now.",
+    ]
+    assert [line.key for line in found.lines][:2] == [
+        "review.part_failed._Broken",
+        "review.part_failed._Quotes",
     ]
     out = production_log()
     assert PLANTED not in out
     failed = [json.loads(line) for line in out.splitlines() if "data.status.part_failed" in line]
-    assert [(e["slot"], e["error_type"]) for e in failed] == [
-        ("review", "ProgrammingError"),
-        ("scrub", "DBAPIError"),
+    assert [(e["part"], e["error_type"]) for e in failed] == [
+        ("_Broken", "ProgrammingError"),
+        ("_Quotes", "DBAPIError"),
     ]
 
 
