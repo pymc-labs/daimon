@@ -543,8 +543,8 @@ async def test_resume_prints_what_it_will_do_before_it_changes_anything(env: Cop
     await said.wait()
     assert told == [
         f"Server {GUILD} will copy again from the start, as the first copy did. Nobody can read "
-        "it until it is up to date and you publish it. This takes as long as the first copy "
-        "and uses Discord's request budget."
+        "it until you publish it, and then each room only once its own copy is done. This "
+        "takes as long as the first copy and uses Discord's request budget."
     ]
     async with env.app.connect() as watch:
         held = (await watch.execute(_HELD)).one()
@@ -552,7 +552,8 @@ async def test_resume_prints_what_it_will_do_before_it_changes_anything(env: Cop
     go.set()
     assert await resuming == [
         f"Server {GUILD} is copying again, and nobody can read it yet.",
-        f"Publish it when it is up to date: daimon sources publish --guild {GUILD}",
+        "Let people read each room once its own copy is done: "
+        f"daimon sources publish --guild {GUILD}",
     ]
     assert await publication(env) == "started"
     assert [column for column, held in (await at_default(env)).items() if not held] == []

@@ -184,15 +184,15 @@ def resume_will(guild: str) -> str:
     """What `resume` says before it changes anything."""
     return (
         f"Server {guild} will copy again from the start, as the first copy did. Nobody can "
-        "read it until it is up to date and you publish it. This takes as long as the first "
-        "copy and uses Discord's request budget."
+        "read it until you publish it, and then each room only once its own copy is done. "
+        "This takes as long as the first copy and uses Discord's request budget."
     )
 
 
 def resumed(guild: str) -> list[str]:
     return [
         f"Server {guild} is copying again, and nobody can read it yet.",
-        f"Publish it when it is up to date: {_command('publish', guild)}",
+        f"Let people read each room once its own copy is done: {_command('publish', guild)}",
     ]
 
 
