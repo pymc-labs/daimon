@@ -112,6 +112,7 @@ __all__ = [
     "NOT_A_ROOM",
     "QUERY_SHORTENED",
     "REFRESHING",
+    "ReadRequest",
     "SEARCH_TOO_WIDE",
     "Caller",
     "caller_of",
@@ -490,34 +491,45 @@ def _room_key(chosen: _Chosen, audience: AudienceContext) -> RoomKey | None:
     return check_room(audience.place.partition("/")[0])
 
 
+@dataclass(frozen=True, slots=True)
+class ReadRequest:
+    """The read tool's arguments, as the agent wrote them: how many days, the words to look
+    for, the period's first and last day, and the room to keep to."""
+
+    limit: int = 5
+    query: str | None = None
+    since: str | None = None
+    until: str | None = None
+    room: str | None = None
+
+
+PLAIN_READ = ReadRequest()
+"""The read with no argument given: the newest five days, of any time and room."""
+
+
 async def read_for_caller(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    limit: int = 5,
-    query: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
-    room: str | None = None,
+    runtime: McpRuntime, auth: AuthIdentity, request: ReadRequest = PLAIN_READ
 ) -> str:
-    """What the caller's turn may read: one line that its times are in UTC (`TIMES_IN_UTC`),
-    then each day's title, then its messages; with a ``query``, the days that match it, each
-    with the part that matched; with ``since`` or ``until``, only the days in that period
-    (`_period`); with ``room``, only the days of that room and its threads (`_room`,
-    `_room_key`). After them, what part is missing, then, when the asker holds a room this
-    room's audience may not read, that they may read more in a direct
-    message (`ALONE`). Nothing found where the copy is not readable at all says why instead,
-    still being set up or no longer kept, and still that a direct message may read more.
+    """What the caller's turn may read, as ``request`` asks: one line that its times are in UTC
+    (`TIMES_IN_UTC`), then each day's title, then its messages; with a ``query``, the days that
+    match it, each with the part that matched; with ``since`` or ``until``, only the days in
+    that period (`_period`); with ``room``, only the days of that room and its threads
+    (`_room`, `_room_key`). After them, what part is missing, then, when the asker holds a room
+    this room's audience may not read, that they may read more in a direct message (`ALONE`).
+    Nothing found where the copy is not readable at all says why instead, still being set up
+    or no longer kept, and still that a direct message may read more.
 
     A room changes what is read, never who may read it, or what the answer says is missing: a
     room that does not exist, is not copied, or that the asker or this room's audience may not
     read answers as a read that found nothing, with the same notices and log line."""
-    period = _period(since, until)
+    period = _period(request.since, request.until)
     if period is None:
         return NOT_A_PERIOD
-    chosen = _room(room) if room and room.strip() else None
-    if room and room.strip() and chosen is None:
+    room = (request.room or "").strip()
+    chosen = _room(room) if room else None
+    if room and chosen is None:
         return NOT_A_ROOM
-    words = (query or "").strip()
+    words = (request.query or "").strip()
 
     async def read(caller: Caller) -> str | Answer:
         selected = None if chosen is None else _room_key(chosen, caller.audience)
@@ -526,7 +538,7 @@ async def read_for_caller(
         found = await runtime.demo.read(
             caller.engine,
             caller.audience,
-            limit=limit,
+            limit=request.limit,
             query=words,
             period=period,
             room=selected,
@@ -659,7 +671,8 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         For a room's latest messages, read the room live instead.
         """
         auth = await caller_auth(ctx)
-        return await read_for_caller(runtime, auth, limit, query, since, until, room)
+        request = ReadRequest(limit, query, since, until, room)
+        return await read_for_caller(runtime, auth, request)
 
     async def rename_demo_record(ctx: Context, day: str, title: str) -> str:
         """Give a saved day of the demo chat a new title, for the person asking.

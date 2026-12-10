@@ -52,10 +52,12 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     NOT_A_PERIOD,
     NOT_A_ROOM,
     NOTHING,
+    PLAIN_READ,
     QUERY_SHORTENED,
     READ_TOOL,
     REFRESHING,
     SEARCH_TOO_WIDE,
+    ReadRequest,
     caller_of,
     read_for_caller,
     register_demo_workspace_tools,
@@ -501,7 +503,9 @@ async def test_an_answer_says_once_that_the_times_of_its_days_are_in_utc(
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "alice", TEAM, "s-alice"):
         answer = await read_for_caller(rt, ws.auth("alice", "s-alice"))
-        none = await read_for_caller(rt, ws.auth("alice", "s-alice"), query="nobody said")
+        none = await read_for_caller(
+            rt, ws.auth("alice", "s-alice"), ReadRequest(query="nobody said")
+        )
     assert len(titles(answer)) == 3 and "09:30 Ann UTC+8: in alice-dm" in answer
     assert answer.startswith(f"{TIMES_IN_UTC}\n\n") and answer.count(TIMES_IN_UTC) == 1
     assert TIMES_IN_UTC not in none
@@ -554,17 +558,19 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
             HIDDEN,
             UNAVAILABLE,
         ]
-        assert await read_for_caller(rt, auth, query="nothing says this by words") == "\n".join(
-            [NO_MATCH, COPYING, UNREADABLE, HIDDEN, UNAVAILABLE]
-        )
+        assert await read_for_caller(
+            rt, auth, ReadRequest(query="nothing says this by words")
+        ) == "\n".join([NO_MATCH, COPYING, UNREADABLE, HIDDEN, UNAVAILABLE])
         store.coverage = Coverage(copying=True)
         with capture_logs() as logs:
-            empty = await read_for_caller(rt, auth, limit=0)  # the fake store gives no day
-            searched = await read_for_caller(rt, auth, query="nothing says this")
+            empty = await read_for_caller(
+                rt, auth, ReadRequest(limit=0)
+            )  # the fake store gives no day
+            searched = await read_for_caller(rt, auth, ReadRequest(query="nothing says this"))
         assert (empty, searched) == (f"{COPYING}\n{NOT_COPIED_YET}", f"{NO_MATCH}\n{COPYING}")
         assert [e["cause"] for e in logs if e["event"] == "demo.read"] == ["copying"] * 2
         store.coverage = Coverage()
-        assert await read_for_caller(rt, auth, limit=0) == NOTHING
+        assert await read_for_caller(rt, auth, ReadRequest(limit=0)) == NOTHING
 
 
 _REPO = Path(__file__).resolve().parents[4]
@@ -779,7 +785,10 @@ async def test_nothing_found_says_when_the_copy_is_still_set_up_or_no_longer_kep
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
         with capture_logs() as logs:
-            assert await read_for_caller(rt, ws.auth("bob", "s-bob"), query="nowhere") == answer
+            assert (
+                await read_for_caller(rt, ws.auth("bob", "s-bob"), ReadRequest(query="nowhere"))
+                == answer
+            )
         assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == shown(GENERAL)
     line = next(e for e in logs if e["event"] == "demo.read")
     assert (line["outcome"], line["cause"]) == ("nothing", "nothing" if copy == "kept" else copy)
@@ -796,7 +805,10 @@ async def test_an_app_asking_is_told_copied_history_is_only_for_people(
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
         with capture_logs() as logs:
-            assert await read_for_caller(rt, ws.auth("bob", "s-bob"), query="general") == APP
+            assert (
+                await read_for_caller(rt, ws.auth("bob", "s-bob"), ReadRequest(query="general"))
+                == APP
+            )
     assert store.reads == []
     [line] = [e for e in logs if e["event"] == "demo.read"]
     assert (line["outcome"], line["cause"]) == ("nothing", "app")
@@ -843,7 +855,9 @@ async def test_a_period_is_read_by_whole_days_and_one_that_is_not_a_date_is_sent
     ws, store = await workspace(db_session), FakeStore()
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
-        answer = await read_for_caller(rt, ws.auth("bob", "s-bob"), since=since, until=until)
+        answer = await read_for_caller(
+            rt, ws.auth("bob", "s-bob"), ReadRequest(since=since, until=until)
+        )
     assert store.periods == ([] if read is None else [read])
     assert (answer == NOT_A_PERIOD) is (read is None)
     if read is None:
@@ -862,7 +876,9 @@ async def test_a_long_query_says_only_its_first_part_was_searched(
     for query in ("x" * MAX_QUERY, "x" * (MAX_QUERY + 1)):
         rt = runtime(sessionmaker, data_engine, FakeStore().ports())
         async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{len(query)}"):
-            answers.append(await read_for_caller(rt, ws.auth("bob", f"s-{len(query)}"), 5, query))
+            answers.append(
+                await read_for_caller(rt, ws.auth("bob", f"s-{len(query)}"), ReadRequest(5, query))
+            )
     assert answers == [NO_MATCH, f"{NO_MATCH}\n{QUERY_SHORTENED}"]
 
 
@@ -1294,7 +1310,7 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
             auth = ws.auth("alice", "s-alice", agent=agent.ref.id, anthropic_disabled=True)
             room = None if change is None else change.room
             try:
-                answer = await read_for_caller(rt, auth, room=room)
+                answer = await read_for_caller(rt, auth, ReadRequest(room=room))
             except ToolError as refused:
                 answer = str(refused)
     finally:
@@ -1332,7 +1348,7 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
         async with asking(main, ws, "alice", ALICES_DM, "s-alice-numbers"):
             plain = runtime(main, store, DemoPorts(now=lambda: NOW))
             numbers = days_by_title(
-                await read_for_caller(plain, ws.auth("alice", "s-alice-numbers"), 20)
+                await read_for_caller(plain, ws.auth("alice", "s-alice-numbers"), ReadRequest(20))
             )
         answers: dict[str, str] = {}
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
@@ -1340,7 +1356,9 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
             for query in ("in team", "alice-dm", "nothing says this"):
                 session = f"s-{name}-{query}"
                 async with asking(main, ws, name, place, session):
-                    answer = await read_for_caller(rt, ws.auth(name, session), 5, query)
+                    answer = await read_for_caller(
+                        rt, ws.auth(name, session), ReadRequest(5, query)
+                    )
                 answers[f"{name} {query}"] = answer
     finally:
         await owner.dispose()
@@ -1382,7 +1400,7 @@ async def _searches(
         for i, (name, place, query) in enumerate(asks):
             async with asking(main, ws, name, place, f"s-{i}"):
                 auth = ws.auth(name, f"s-{i}", hold=hold)
-                answers[str(i)] = await read_for_caller(rt, auth, 5, query or None)
+                answers[str(i)] = await read_for_caller(rt, auth, ReadRequest(5, query or None))
     finally:
         await owner.dispose()
         await store.dispose()
@@ -1440,10 +1458,7 @@ class _Ask:
 
     name: str
     place: str
-    room: str | None = None
-    query: str | None = None
-    since: str | None = None
-    until: str | None = None
+    read: ReadRequest = PLAIN_READ
     thread: str | None = None
 
 
@@ -1466,10 +1481,7 @@ async def _in_rooms(store_db: DataDb, asks: dict[str, _Ask]) -> dict[str, tuple[
             async with asking(main, ws, ask.name, ask.place, session, thread=ask.thread,
                               public_thread=ask.thread is not None):  # fmt: skip
                 with capture_logs() as logs:
-                    answer = await read_for_caller(
-                        rt, ws.auth(ask.name, session), 5, ask.query, ask.since, ask.until,
-                        ask.room,
-                    )  # fmt: skip
+                    answer = await read_for_caller(rt, ws.auth(ask.name, session), ask.read)
             line = [(e["outcome"], e["cause"]) for e in logs if e["event"] == "demo.read"]
             got[key] = (answer, line)
     finally:
@@ -1487,12 +1499,12 @@ async def test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_messag
     a room's name is sent back."""
     asks = {
         "room": _Ask("alice", TEAM),
-        "here": _Ask("alice", TEAM, "here"),
-        "here in a thread": _Ask("alice", TEAM, " Here ", thread="399"),
-        "here alone": _Ask("alice", ALICES_DM, "here"),
-        "team alone": _Ask("alice", ALICES_DM, f"<#{TEAM}>"),
-        "team's id alone": _Ask("alice", ALICES_DM, TEAM),
-        "team by name": _Ask("alice", ALICES_DM, "team"),
+        "here": _Ask("alice", TEAM, ReadRequest(room="here")),
+        "here in a thread": _Ask("alice", TEAM, ReadRequest(room=" Here "), thread="399"),
+        "here alone": _Ask("alice", ALICES_DM, ReadRequest(room="here")),
+        "team alone": _Ask("alice", ALICES_DM, ReadRequest(room=f"<#{TEAM}>")),
+        "team's id alone": _Ask("alice", ALICES_DM, ReadRequest(room=TEAM)),
+        "team by name": _Ask("alice", ALICES_DM, ReadRequest(room="team")),
     }
     got = await _in_rooms(store_db, asks)
     team = ["plan-thread 2026-12-05", "team 2026-12-05"]
@@ -1512,12 +1524,12 @@ async def test_a_room_that_is_missing_or_not_readable_answers_as_nothing_matched
     that matched nothing, and a newest read as one of a period with no day; general itself
     reads its day."""
     rooms = {"none": "999", "not copied": "204", "team": TEAM, "build": "203", "mention": "<#203>"}
-    asks = {"no match": _Ask("bob", GENERAL, query="nothing says this")}
-    asks["no day"] = _Ask("bob", GENERAL, since="2020-01-01", until="2020-01-01")
+    asks = {"no match": _Ask("bob", GENERAL, ReadRequest(query="nothing says this"))}
+    asks["no day"] = _Ask("bob", GENERAL, ReadRequest(since="2020-01-01", until="2020-01-01"))
     for name, room in rooms.items():
-        asks[f"{name} by words"] = _Ask("bob", GENERAL, room, query="in")
-        asks[f"{name} newest"] = _Ask("bob", GENERAL, room)
-    asks["general"] = _Ask("bob", GENERAL, GENERAL)
+        asks[f"{name} by words"] = _Ask("bob", GENERAL, ReadRequest(query="in", room=room))
+        asks[f"{name} newest"] = _Ask("bob", GENERAL, ReadRequest(room=room))
+    asks["general"] = _Ask("bob", GENERAL, ReadRequest(room=GENERAL))
     got = await _in_rooms(store_db, asks)
     assert got["no match"] == (f"{NO_MATCH}\n{ALONE}", [("nothing", "nothing")])
     assert got["no day"] == (f"{NOTHING}\n{ALONE}", [("nothing", "nothing")])
@@ -1926,7 +1938,9 @@ async def test_main_cannot_limit_a_room_while_a_rename_or_its_undo_holds_its_rul
             rt = runtime(main, store, replace(real, undo_change=undo_meanwhile))
         async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
             alice = ws.auth("alice", "s-alice")
-            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            day = days_by_title(await read_for_caller(plain, alice, ReadRequest(20)))[
+                "team 2026-12-05"
+            ]
             if op == "rename":
                 got = await rename_for_caller(rt, alice, day, "Plan")
                 done = 'Renamed "team 2026-12-05" to "Plan".'
@@ -1939,7 +1953,7 @@ async def test_main_cannot_limit_a_room_while_a_rename_or_its_undo_holds_its_rul
             assert saves == ["busy"], "main's save committed under the change"
             await limit()
             assert saves == ["busy", "limited"]
-            assert titles(await read_for_caller(plain, alice, 20)) == [
+            assert titles(await read_for_caller(plain, alice, ReadRequest(20))) == [
                 "alice-dm 2026-12-05",
                 "general 2026-12-05",
             ]
@@ -1979,7 +1993,9 @@ async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_it
         short = runtime(main, store, DemoPorts(now=lambda: NOW, retry=SHORT))
         async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
             alice = ws.auth("alice", "s-alice")
-            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            day = days_by_title(await read_for_caller(plain, alice, ReadRequest(20)))[
+                "team 2026-12-05"
+            ]
             title, done = "team 2026-12-05", 'Renamed "team 2026-12-05" to "Plan".'
             change = None
             if op == "undo":
@@ -2002,7 +2018,7 @@ async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_it
                 await worker.rollback()
             assert (got, waited < 2.0) == (TOOK_TOO_LONG, True)
             assert await _journaled(store_db, ws.tenant.id) == rows
-            assert title in titles(await read_for_caller(plain, alice, 20))
+            assert title in titles(await read_for_caller(plain, alice, ReadRequest(20)))
             assert (await call()).startswith(done)
     finally:
         await owner.dispose()
@@ -2026,7 +2042,9 @@ async def test_a_rename_that_waits_on_two_locks_in_turn_has_one_time_for_both(
         timed = runtime(main, store, DemoPorts(now=lambda: NOW, retry=Retry(bound_s=1.0)))
         async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
             alice = ws.auth("alice", "s-alice")
-            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            day = days_by_title(await read_for_caller(plain, alice, ReadRequest(20)))[
+                "team 2026-12-05"
+            ]
             rows = await _journaled(store_db, ws.tenant.id)
             async with store.connect() as copy, store.connect() as worker:
                 await scope(copy, TenantId(ws.tenant.id))
@@ -2045,7 +2063,7 @@ async def test_a_rename_that_waits_on_two_locks_in_turn_has_one_time_for_both(
                 await holds
             assert got == TOOK_TOO_LONG
             assert await _journaled(store_db, ws.tenant.id) == rows
-            assert "team 2026-12-05" in titles(await read_for_caller(plain, alice, 20))
+            assert "team 2026-12-05" in titles(await read_for_caller(plain, alice, ReadRequest(20)))
     finally:
         await owner.dispose()
         await store.dispose()
@@ -2074,11 +2092,13 @@ async def test_a_rename_whose_time_runs_out_between_statements_writes_nothing(
         rt = runtime(main, store, replace(real, run_change=slow_rename))
         async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
             alice = ws.auth("alice", "s-alice")
-            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            day = days_by_title(await read_for_caller(plain, alice, ReadRequest(20)))[
+                "team 2026-12-05"
+            ]
             rows = await _journaled(store_db, ws.tenant.id)
             assert await rename_for_caller(rt, alice, day, "Plan") == TOOK_TOO_LONG
             assert await _journaled(store_db, ws.tenant.id) == rows
-            assert "team 2026-12-05" in titles(await read_for_caller(plain, alice, 20))
+            assert "team 2026-12-05" in titles(await read_for_caller(plain, alice, ReadRequest(20)))
     finally:
         await owner.dispose()
         await store.dispose()
