@@ -3,7 +3,9 @@ the code, and no answer that waiting will not change says to try again.
 
 The refusals are found by walking what the tools call, resolved through each function's own
 module: every `ToolError` (a `ToolFailedForNow` included) and every `Answer` the tools can
-reach, the shared policy readers among them, and every refusal the capability gate returns.
+reach, the shared policy readers among them, each notice they return as it is, and every
+refusal the capability gate returns. An answer's reason is a constant or a local name, whose
+every assignment gives its values.
 """
 
 from __future__ import annotations
@@ -58,6 +60,22 @@ GATE: dict[str, Reason] = {
     "_unset_refusal(tool, key)": "not_set_up",
     "_UNREADABLE": "switch_unreadable",
     "_refusal(tool, key)": "switch_off",
+}
+#: Each notice a tool returns as it is, by `module.function: its name`, and its reason.
+RETURNED: dict[str, Reason] = {
+    "demo_workspace.too_wide: SEARCH_TOO_WIDE": "too_wide",
+    "demo_workspace.attempt: POLICY_UNREADABLE": "policy_unreadable",
+    "demo_workspace.read_for_caller: NOT_A_PERIOD": "not_a_period",
+}
+#: Notices returned as they are that refuse no read, and why.
+NOT_A_READ = {
+    "demo_workspace.rename_for_caller: NOT_FOUND": "a rename's answer for a day it cannot find",
+    "demo_workspace.undo_for_caller: NO_SUCH_RENAME": "an undo's answer for a change it cannot find",
+}
+#: An `Answer`'s reason that is neither a constant nor a local name, and where its values
+#: are checked.
+REASON_FROM = {
+    "demo_workspace.read_for_caller: found.copy": "where the copy stands: each `copy_state`",
 }
 #: Words that keep a code name, and why.
 CODE_NAMES_KEPT: dict[Reason, str] = {
@@ -117,8 +135,20 @@ def _imports(tree: ast.AST) -> dict[str, object]:
     return local
 
 
-def _reached() -> Iterator[tuple[types.FunctionType, ast.Call, type]]:
-    """Each call of an error or an answer in the functions of this package the tools reach."""
+@dataclasses.dataclass(frozen=True)
+class _Reached:
+    """A function of this package the tools reach, its syntax and its own imports."""
+
+    fn: types.FunctionType
+    tree: ast.AST
+    local: dict[str, object]
+
+    def key(self, expr: ast.expr) -> str:
+        return f"{self.fn.__module__.rsplit('.', 1)[1]}.{self.fn.__name__}: {ast.unparse(expr)}"
+
+
+def _functions() -> Iterator[_Reached]:
+    """Each function of this package the tools reach, by what each one names."""
     seen: set[types.FunctionType] = set()
     todo: list[object] = list(_TOOLS)
     while todo:
@@ -130,43 +160,100 @@ def _reached() -> Iterator[tuple[types.FunctionType, ast.Call, type]]:
             continue
         seen.add(fn)
         tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-        local = _imports(tree)
+        reached = _Reached(fn, tree, _imports(tree))
+        yield reached
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Name | ast.Attribute):
+            if isinstance(node, ast.Name | ast.Attribute):
+                todo += [t for t in _resolve(node, fn, reached.local) if not isinstance(t, type)]
+
+
+def _reached() -> Iterator[tuple[_Reached, ast.Call, type]]:
+    """Each call of an error or an answer in the functions of this package the tools reach."""
+    for at in _functions():
+        for call in ast.walk(at.tree):
+            if not isinstance(call, ast.Call):
                 continue
-            for target in _resolve(node, fn, local):
-                if not isinstance(target, type):
-                    todo.append(target)
-                    continue
-                made: type = target
-                if not (issubclass(made, ToolError) or made is Answer):
-                    continue
-                for call in ast.walk(tree):
-                    if isinstance(call, ast.Call) and call.func is node:
-                        yield fn, call, made
+            for made in _resolve(call.func, at.fn, at.local):
+                if isinstance(made, type) and (issubclass(made, ToolError) or made is Answer):
+                    yield at, call, made
 
 
-def _key(fn: types.FunctionType, call: ast.Call) -> str:
-    return f"{fn.__module__.rsplit('.', 1)[1]}.{fn.__name__}: {ast.unparse(call.args[0])}"
+def _returned() -> dict[str, str]:
+    """Each notice the tools return as it is, by `module.function: its name`, and its words:
+    a name or an attribute that names a string, alone or as a branch of the value returned."""
+    found: dict[str, str] = {}
+    for at in _functions():
+        for node in ast.walk(at.tree):
+            if not isinstance(node, ast.Return) or node.value is None:
+                continue
+            for part in _branches(node.value):
+                for words in _resolve(part, at.fn, at.local):
+                    if isinstance(words, str):
+                        found[at.key(part)] = words
+    return found
+
+
+def _branches(expr: ast.expr) -> Iterator[ast.expr]:
+    """What ``expr`` may be: itself, or each branch of a conditional or an ``or``."""
+    if isinstance(expr, ast.IfExp):
+        yield from _branches(expr.body)
+        yield from _branches(expr.orelse)
+    elif isinstance(expr, ast.BoolOp):
+        for value in expr.values:
+            yield from _branches(value)
+    else:
+        yield expr
+
+
+def _reason_of(at: _Reached, call: ast.Call) -> tuple[str, set[object]]:
+    """An `Answer`'s reason: the expression, and each constant it may be, its local name's
+    assignments in the function included; none when the reason is no constant or local name."""
+    reason = call.args[1] if len(call.args) > 1 else None
+    reason = next((k.value for k in call.keywords if k.arg == "reason"), reason)
+    if reason is None:
+        return "None", {None}
+    values = [reason]
+    if isinstance(reason, ast.Name):
+        values = [
+            node.value
+            for node in ast.walk(at.tree)
+            if isinstance(node, ast.Assign | ast.AnnAssign)
+            and node.value is not None
+            and any(
+                isinstance(t, ast.Name) and t.id == reason.id
+                for t in (node.targets if isinstance(node, ast.Assign) else [node.target])
+            )
+        ]
+    parts = [part for value in values for part in _branches(value)]
+    if not parts or not all(isinstance(part, ast.Constant) for part in parts):
+        return at.key(reason), set()
+    return at.key(reason), {part.value for part in parts if isinstance(part, ast.Constant)}
 
 
 def _errors() -> dict[str, tuple[types.FunctionType, ast.expr]]:
     """Each error the tools can reach, by `module.function: its words`; one that passes on
     another's words (`*err.args`) is that one."""
     return {
-        _key(fn, call): (fn, call.args[0])
-        for fn, call, made in _reached()
+        at.key(call.args[0]): (at.fn, call.args[0])
+        for at, call, made in _reached()
         if made is not Answer and call.args and not isinstance(call.args[0], ast.Starred)
     }
 
 
 def _answers() -> set[str]:
-    """The reasons the tools' `Answer`s give, and each cause the read logs."""
-    found = {
-        call.args[1].value
-        for _, call, made in _reached()
-        if made is Answer and len(call.args) > 1 and isinstance(call.args[1], ast.Constant)
-    }
+    """The reasons the tools' `Answer`s give, a constant or a local name's every value, and
+    each cause the read logs. A reason that is neither must be one `REASON_FROM` lists."""
+    found: set[object] = set()
+    unlisted: set[str] = set()
+    for at, call, made in _reached():
+        if made is not Answer:
+            continue
+        expr, reasons = _reason_of(at, call)
+        if reasons:
+            found |= reasons
+        elif expr not in REASON_FROM:
+            unlisted.add(expr)
+    assert not unlisted, f"an answer's reason that is no constant: {unlisted}"
     tree = ast.parse(Path(str(demo_workspace.__file__)).read_text())
     for node in ast.walk(tree):
         targets = [ast.unparse(t) for t in getattr(node, "targets", ())]
@@ -223,8 +310,13 @@ def test_every_reason_the_code_gives_is_classed_and_every_notice_belongs_to_one(
     lasting = {refused(c, lasting=True) for c in causes}  # type: ignore[arg-type]
     errors = set(_errors())
     assert errors == set(SITES) | set(PASSED_ON), "class each error the tools can reach"
+    returned = _returned()
+    assert set(returned) == set(RETURNED) | set(NOT_A_READ), "class each notice returned"
+    for key, reason in RETURNED.items():
+        assert returned[key] in WORDS[reason], f"{key} is not {reason}'s words"
     assert set(_gate()) == set(GATE), "class each refusal of the capability gate"
     found = causes | states | lasting | _answers() | set(SITES.values()) | set(GATE.values())
+    found |= set(RETURNED.values())
     assert found <= _flat(Reason), f"not a Reason: {found - _flat(Reason)}"
     assert set(CLASSES) == _flat(Reason), "class each reason, and only reasons"
     worded = {w for words in WORDS.values() for w in words}
