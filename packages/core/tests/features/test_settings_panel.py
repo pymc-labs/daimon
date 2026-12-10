@@ -7,15 +7,20 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import settings_panel as panel
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
+from daimon.core.config import DataStoreSettings
 from daimon.core.features import service
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.service import FeatureActor, read_features
+from daimon.core.features.setup_notes import ROLES_NEEDED
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.surface import choice, listed
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.testing.factories import make_tenant
 from daimon.testing.shared_helpers import settings as _settings
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -527,3 +532,29 @@ async def test_apply_choice_answers_with_the_change_or_the_refusal(
     )
     assert refused is not None and not refused[0], "a member may not set a channel"
     assert "Ask a server admin" in refused[1], refused[1]
+
+
+async def test_turning_demo_chat_on_says_who_names_the_internal_roles_first(
+    db_session: AsyncSession, db_session_factory: Sessions
+) -> None:
+    """Demo chat turned on for a server whose internal roles are not named is turned on, and
+    the answer says nobody can read copied history until a server admin names them, and
+    where; with them named, or turned off, it says nothing more."""
+    actor = _actor(await _tenant(db_session), True)
+    place = _place(actor)
+    store = _settings().model_copy(
+        update={"data_store": DataStoreSettings(url=SecretStr("postgresql+asyncpg://d:p@h/d"))}
+    )
+    said: list[str] = []
+    for value in ("on", "off", "on"):
+        if len(said) == 2:
+            async with db_session_factory.begin() as session:
+                policy = TenantAccessPolicy(internal_role_ids=("901",))
+                await set_access_policy(session, tenant_id=actor.tenant_id, policy=policy)
+        done = await panel.apply_choice(
+            db_session_factory, store, actor, choice("demo_workspace", "workspace", value), place
+        )
+        assert done is not None and done[0], done
+        said.append(done[1])
+    assert said[0].endswith(f"\n\n{ROLES_NEEDED}"), said[0]
+    assert ROLES_NEEDED not in said[1] and ROLES_NEEDED not in said[2]

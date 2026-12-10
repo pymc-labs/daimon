@@ -21,15 +21,17 @@ const view = (key: string, over: Partial<FeatureView> = {}): FeatureView => ({
 })
 let features: FeatureView[] = []
 let schemas: FeatureSchema[] = []
+let note: string | null = null
 vi.mock("./api", () => ({
   useFeatureSchema: () => ok(schemas),
   useFeatures: () => ok({ platform: "discord", features }),
-  useFeatureSave: () => ({ pending: false, run }),
+  useFeatureSave: () => ({ pending: false, run, note }),
 }))
 
 describe("FeatureSettings", () => {
   beforeEach(() => {
     run.mockReset()
+    note = null
     schemas = [schema("progress_plans", { name: "Progress plans" }), schema("guidance", { name: "Setup guidance", tiers: ["deployment", "workspace", "agent"] })]
     features = [view("progress_plans"), view("guidance")]
   })
@@ -49,6 +51,15 @@ describe("FeatureSettings", () => {
     render(<FeatureSettings place={{}} tier="workspace" edit />)
     await userEvent.click(screen.getByRole("combobox", { name: "Progress plans" }))
     expect(await screen.findByRole("option", { name: "Built-in default (Off)" })).toBeInTheDocument()
+  })
+
+  it("says what the last saved change still needs before it works, and nothing otherwise", () => {
+    const { unmount } = render(<FeatureSettings place={{}} tier="workspace" edit />)
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+    unmount()
+    note = "A server admin names the internal roles first."
+    render(<FeatureSettings place={{}} tier="workspace" edit />)
+    expect(screen.getByRole("status")).toHaveTextContent(note)
   })
 
   it("draws a key it has never heard of, with no code for it", () => {

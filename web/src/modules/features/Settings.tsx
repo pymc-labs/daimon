@@ -104,15 +104,20 @@ function useGroups(place: FeaturePlace, tier: Tier, edit: boolean, report: (erro
     if (!g) groups.push((g = { name: s.categoryName, rows: [] }))
     g.rows.push({ key: s.key, label: s.name, control: controls.get(s.key) })
   }
-  return { groups, schema, doc, controls, pending: save.pending }
+  return { groups, schema, doc, controls, pending: save.pending, note: save.note }
 }
 
 type Props = { place: FeaturePlace; tier: Tier; edit: boolean; /** Keys another page owns. */ hide?: string[]; /** Extra lines under a feature's control, by key. */ notes?: Record<string, React.ReactNode> }
 
+/** What the last saved change still needs before it works. */
+function SetupNote({ note, className }: { note: string | null; className?: string }) {
+  return note ? <p role="status" className={`text-xs text-muted-foreground ${className ?? ""}`}>{note}</p> : null
+}
+
 /** A panel's Settings: one section per category, rows as `SettingRow`s. */
 export function FeatureSettings({ place, tier, edit, hide, notes }: Props) {
   const [error, setError] = useState<string | null>(null)
-  const { groups, schema, doc } = useGroups(place, tier, edit, setError, undefined, hide)
+  const { groups, schema, doc, note } = useGroups(place, tier, edit, setError, undefined, hide)
   return (
     <QueryState query={schema.data ? doc : schema} className="px-5 py-4">{() => (
       <>
@@ -128,6 +133,7 @@ export function FeatureSettings({ place, tier, edit, hide, notes }: Props) {
             </div>
           </PanelSection>
         ))}
+        <SetupNote note={note} className="px-5 pb-3" />
         {error && <p role="alert" className="px-5 pb-3 text-xs text-destructive">{error}</p>}
       </>
     )}</QueryState>
@@ -137,13 +143,14 @@ export function FeatureSettings({ place, tier, edit, hide, notes }: Props) {
 /** A page's Settings: one bordered list per category. */
 export function FeatureList({ place, tier, edit, hide }: Props) {
   const [error, setError] = useState<string | null>(null)
-  const { groups, schema, doc } = useGroups(place, tier, edit, setError, "w-60", hide)
+  const { groups, schema, doc, note } = useGroups(place, tier, edit, setError, "w-60", hide)
   return (
     <QueryState query={schema.data ? doc : schema} className="px-4 pt-6 lg:px-6">{() => (
       <div className="px-4 py-6 lg:px-6">
         {groups.map((g, i) => (
           <SettingsList key={g.name} title={g.name} className={i ? "mt-6" : undefined} rows={g.rows as SettingsRow[]} />
         ))}
+        <SetupNote note={note} className="mx-auto mt-3 max-w-3xl" />
         {error && <p role="alert" className="mx-auto mt-3 max-w-3xl text-xs text-destructive">{error}</p>}
       </div>
     )}</QueryState>
@@ -153,7 +160,7 @@ export function FeatureList({ place, tier, edit, hide }: Props) {
 /** One feature as the same select the settings lists use: the level above's value, On or Off. */
 export function FeatureToggle({ place, tier, name, edit = true }: { place: FeaturePlace; tier: Tier; name: string; edit?: boolean }) {
   const [error, setError] = useState<string | null>(null)
-  const { controls, schema, doc } = useGroups(place, tier, edit, setError)
+  const { controls, schema, doc, note } = useGroups(place, tier, edit, setError)
   if (!schema.data || !doc.data) return <span className="h-8" />
-  return <div className="space-y-1"><div className="flex items-center gap-2">{controls.get(name)}</div>{error && <p role="alert" className="text-xs text-destructive">{error}</p>}</div>
+  return <div className="space-y-1"><div className="flex items-center gap-2">{controls.get(name)}</div><SetupNote note={note} />{error && <p role="alert" className="text-xs text-destructive">{error}</p>}</div>
 }

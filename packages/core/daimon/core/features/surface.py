@@ -119,7 +119,8 @@ def own_text(spec: FeatureSpec, own: TierSetting) -> str:
 
 
 def change_note(change: FeatureChange, platform: str | None) -> str:
-    """What a change saved, and what is in effect when another tier still decides."""
+    """What a change saved, what is in effect when another tier still decides, and what is
+    left to do before it works (`FeatureChange.note`)."""
     spec, after, resolved = change.view.spec, change.after, change.view.resolved
     where_ = where(change.tier, platform)
     if after.value == DEFAULT:
@@ -128,6 +129,8 @@ def change_note(change: FeatureChange, platform: str | None) -> str:
         note = f"{spec.name} is now {value_text(spec, after.value, after.locked)} for {where_}."
     if resolved.tier != change.tier:
         note += f" In effect: {source_text(spec, resolved, platform)}."
+    if change.note is not None:
+        note += f"\n\n{change.note.text}"
     return note
 
 

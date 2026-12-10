@@ -200,6 +200,8 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/adapters/mcp/daimon/adapters/mcp/tools/support.py": frozenset({"teams"}),
     "packages/adapters/scheduler/daimon/adapters/scheduler/settings.py": frozenset({"discord"}),
     "packages/core/daimon/core/agent_guidance.py": frozenset(_APPS),
+    # Said only where the server is a Discord one, with the operator's command for it.
+    "packages/core/daimon/core/features/setup_notes.py": frozenset({"discord"}),
     # Admin attestation errors name the platform they looked the person up on.
     "packages/core/daimon/core/github_connect_admin.py": frozenset({"slack", "teams"}),
     # The Discord bot's rate budget, for the copy worker and operators; chat never reads it.
