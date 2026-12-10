@@ -17,7 +17,7 @@
       "calls": [
         {
           "tool": "read_demo_records", "args": {"limit": 20},
-          "has": ["Part of this history is still being copied, so results may be missing."],
+          "has": ["Part of this history is still being copied, which can take hours, so results may be missing."],
           "lacks": ["ZEBRAQUARTZ"],
           "note": "Published, but no room's own copy has ended: each room waits for its own."
         }
