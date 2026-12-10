@@ -18,6 +18,7 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.auth.verifier import SCOPES_CLAIM, TOKEN_KIND_CLAIM
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
+from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED, NotOfferedMiddleware
 from daimon.adapters.mcp.middleware.own_tool_set import narrow_to_own_tool_set, own_tool_set_refusal
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.server import create_mcp_app
@@ -233,7 +234,8 @@ async def _chat_token(
     ("enabled", "name", "refusal"),
     [
         (["post", "search_tools", "call_tool"], "send_message", "call post instead"),
-        (None, "post", "Unknown tool: 'post'"),
+        # As the server answers a name it does not have.
+        (None, "post", NOT_OFFERED),
     ],
 )
 @pytest.mark.parametrize("proxied", [False, True])
@@ -337,6 +339,8 @@ class _Agent:
 
     def app(self) -> FastMCP:
         mcp = FastMCP(name="test")
+        # In `create_mcp_app`'s order: the not-offered answer outermost, then the identity.
+        mcp.add_middleware(NotOfferedMiddleware())
         mcp.add_middleware(production_identity_middleware(self.sessionmaker))
         # Tagged so an agent key's and an operator's narrowed views still hold them.
         tags = {"agent-chat", scope_tag("tenant:read")}

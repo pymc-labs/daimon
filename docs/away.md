@@ -67,7 +67,7 @@ daimon features set away_reaction on --tier workspace
 ```
 
 `/away` and `/back` work whether or not it is on. The switch only decides whether Daimon
-reacts. See [Features](features.md#away-reactions) for its levels.
+reacts. See [Features](features-chat.md#away-reactions) for its levels.
 
 ## Send statuses from another system
 

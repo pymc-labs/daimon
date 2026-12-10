@@ -13,6 +13,9 @@ results, so a feature that is Off here is not found (`_SEARCHING`).
 A tool whose setup this server lacks (`SERVER_SETUP`) leaves every list, that credential's too,
 and its call is refused as not set up: a worker can't judge that setup, and the server's
 settings, so that catalogue, stay fixed while it runs.
+
+An add-on's tools are Demo chat's, from the accepted catalogue the server registered
+(`addons`). Whether one is offered here at all is `FamilyGateMiddleware`'s to decide.
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
@@ -29,12 +32,14 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
 from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.extend import Loaded
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
 from daimon.core.features.surface import ask_to_turn_on
 from daimon.core.features.tool_gate import (
     GATED_KEYS,
     MERGED_TOOL_FEATURES,
+    NO_ADDONS,
     gated_tools,
     hides_tools,
     server_gate_key,
@@ -67,7 +72,8 @@ DENIAL_REASON: Final = "capability_off"
 UNSET_REASON: Final = "capability_unset"
 
 
-def _refusal(tool: str, key: str) -> str:
+def off_refusal(tool: str, key: str) -> str:
+    """The whole answer to a call of ``tool`` refused because feature ``key`` is Off here."""
     return (
         f"{FEATURES[key].name} is turned off here, so {tool} can't run. Nothing was done. "
         f"{ask_to_turn_on(FEATURES[key])}"
@@ -283,20 +289,22 @@ async def step_refusal(
     return None if result.allow else result.deny_message or _NO_STEP
 
 
-def _gated(tool: str) -> bool:
+def _gated(tool: str, addons: Loaded) -> bool:
     """Whether a feature can take `tool` off a list: its own, or all of a merged tool's."""
-    return server_gate_key(tool) is not None or tool in MERGED_TOOL_FEATURES
+    return server_gate_key(tool, addons) is not None or tool in MERGED_TOOL_FEATURES
 
 
-async def _refusal_for(
-    runtime: McpRuntime, auth: AuthIdentity, tool: str, origin_context_id: object
-) -> tuple[str, str] | None:
-    """Why `tool`'s capability refuses it at the caller's place, with the audit reason."""
-    key = server_gate_key(tool)
-    if key is None:
-        return None
+type _Off = Literal["unset", "off", "unreadable"]
+"""Why a feature takes its tools away from a call: not set up on this server, Off at a place
+the call may run, or its value could not be read."""
+
+
+async def _why_off(
+    runtime: McpRuntime, auth: AuthIdentity, key: str, origin_context_id: object
+) -> _Off | None:
+    """Why feature `key` takes its tools away from the caller's call, or None."""
     if not server_setup_met(FEATURES[key], runtime.settings):
-        return _unset_refusal(tool, key), UNSET_REASON
+        return "unset"
     try:
         places = await caller_places(runtime, auth, origin_context_id)
         found = [
@@ -308,11 +316,39 @@ async def _refusal_for(
             for place in places
         ]
     except Exception:  # named boundary: an unreadable feature refuses the call
-        log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
-        return _UNREADABLE, DENIAL_REASON
-    if any(hides_tools(feature) for feature in found):
-        return _refusal(tool, key), DENIAL_REASON
-    return None
+        log.warning("capability_gate.read_failed", feature=key, exc_info=True)
+        return "unreadable"
+    return "off" if any(hides_tools(feature) for feature in found) else None
+
+
+async def turned_off_here(
+    runtime: McpRuntime, auth: AuthIdentity, key: str, origin_context_id: object
+) -> bool:
+    """Whether feature `key` takes its tools away from the caller's call: not set up on this
+    server, Off at a place it may run, or unreadable."""
+    return await _why_off(runtime, auth, key, origin_context_id) is not None
+
+
+async def _refusal_for(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    tool: str,
+    origin_context_id: object,
+    addons: Loaded = NO_ADDONS,
+) -> tuple[str, str] | None:
+    """Why `tool`'s capability refuses it at the caller's place, with the audit reason."""
+    key = server_gate_key(tool, addons)
+    if key is None:
+        return None
+    match await _why_off(runtime, auth, key, origin_context_id):
+        case "unset":
+            return _unset_refusal(tool, key), UNSET_REASON
+        case "unreadable":
+            return _UNREADABLE, DENIAL_REASON
+        case "off":
+            return off_refusal(tool, key), DENIAL_REASON
+        case None:
+            return None
 
 
 async def capability_refusal(
@@ -331,10 +367,12 @@ async def capability_refusal(
 
 
 class CapabilityGateMiddleware(Middleware):
-    """Refuses a call to a tool whose capability is Off at the caller's place or not set up."""
+    """Refuses a call to a tool whose capability is Off at the caller's place or not set up.
+    ``addons`` is the accepted catalogue the server registered, whose tools are Demo chat's."""
 
-    def __init__(self, runtime: McpRuntime) -> None:
+    def __init__(self, runtime: McpRuntime, addons: Loaded = NO_ADDONS) -> None:
         self._runtime = runtime
+        self._addons = addons
 
     async def on_call_tool(
         self,
@@ -367,7 +405,7 @@ class CapabilityGateMiddleware(Middleware):
         # A new own tool is refused here only when every older tool its call can stand
         # for is Off; the tool checks the one it resolves to (`capability_refusal`).
         refusals = [
-            await _refusal_for(self._runtime, auth, part, origin_context_id)
+            await _refusal_for(self._runtime, auth, part, origin_context_id, self._addons)
             for part in sorted(parts or {tool})
         ]
         refused = [refusal for refusal in refusals if refusal is not None]
@@ -387,9 +425,11 @@ class CapabilityGateMiddleware(Middleware):
         auth = await ctx.get_state("auth") if ctx is not None else None
         if not isinstance(auth, AuthIdentity):
             return tools
-        settings = self._runtime.settings
-        unset = gated_tools(k for k in GATED_KEYS if not server_setup_met(FEATURES[k], settings))
-        tools = [t for t in tools if t.name not in unset or not _gated(t.name)]
+        settings, addons = self._runtime.settings, self._addons
+        unset = gated_tools(
+            (k for k in GATED_KEYS if not server_setup_met(FEATURES[k], settings)), addons
+        )
+        tools = [t for t in tools if t.name not in unset or not _gated(t.name, addons)]
         if _lists_everything(auth) and not _SEARCHING.get():
             return tools
         try:
@@ -404,6 +444,7 @@ class CapabilityGateMiddleware(Middleware):
             log.warning("capability_gate.list_read_failed", exc_info=True)
             return tools
         off = gated_tools(
-            key for key in GATED_KEYS if any(hides_tools(place.get(key)) for place in found)
+            (key for key in GATED_KEYS if any(hides_tools(place.get(key)) for place in found)),
+            addons,
         )
-        return [t for t in tools if t.name not in off or not _gated(t.name)]
+        return [t for t in tools if t.name not in off or not _gated(t.name, addons)]

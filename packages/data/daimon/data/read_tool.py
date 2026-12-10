@@ -3,8 +3,12 @@
 The caller builds the audience (who asks, from where, which rooms they read) from its own
 call; this function applies it through the store's read entry (``open_for``), in one
 transaction under one read context, so everything it returns was allowed under one decision.
-With no audience it reads nothing. An audience that has expired, or that the directory or the
-content moved past, raises ``StaleRead`` and reads nothing: the caller builds it again.
+An audience that has expired, or that the directory or the content moved past, raises
+``StaleRead`` and reads nothing: the caller builds it again.
+
+The call's read receipt is written in that transaction, after the rows and before the commit:
+each record it returns, with the access expression that let it be read. Nothing is returned
+unless the receipt commits with the read (``ReceiptNotWritten``).
 
 With words to look for it searches instead: the query is embedded first, outside any
 transaction, then one transaction under one read context ranks the readable days by their
@@ -15,7 +19,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
 
 from daimon.core.audience import AudienceContext
 from daimon.core.ids import RecordId
@@ -23,8 +26,11 @@ from daimon.data.embed import BadEmbedding, Embedder, checked_embedding
 from daimon.data.store import (
     CHUNKS_VIEW,
     RECORDS_VIEW,
+    CallReceipt,
     Hit,
+    ReceiptItem,
     check_read_context,
+    commit_with_receipt,
     has_vector_search,
     is_stale,
     open_for,
@@ -32,6 +38,7 @@ from daimon.data.store import (
     rank_vectors,
     sql_state,
     stale_reads,
+    write_read_receipt,
 )
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
@@ -49,10 +56,10 @@ MAX_QUERY = 500
 """The most characters of a query a search reads; the rest is left out."""
 
 _NEWEST = (
-    "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text "
+    "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text, r.acl "
     f"FROM {RECORDS_VIEW} r JOIN {CHUNKS_VIEW} c ON c.record_id = r.id "
-    "GROUP BY r.id, r.title, r.occurred_at ORDER BY r.occurred_at DESC, r.title, r.id "
-    "LIMIT :n"
+    "GROUP BY r.id, r.title, r.occurred_at, r.acl "
+    "ORDER BY r.occurred_at DESC, r.title, r.id LIMIT :n"
 )
 
 
@@ -71,40 +78,54 @@ class _Row(BaseModel):
     id: RecordId
     title: str
     text: str
+    acl: int
 
 
 async def read_demo_records(
     engine: AsyncEngine,
-    audience: AudienceContext | None,
+    audience: AudienceContext,
     *,
+    receipt: CallReceipt,
     limit: int = MAX_RECORDS,
     query: str | None = None,
     embedder: Embedder | None = None,
-    now: datetime | None = None,
 ) -> list[DemoRecord]:
     """The records the asker may read from where they ask, at most ``limit`` (1 to
-    ``MAX_RECORDS``). With no ``query`` (or a blank one), the newest, with their text. With
-    one, the days that match it best, each with the part that matched: the matches by words
-    first, then the matches by meaning not already there, where the database searches by
-    meaning and ``embedder`` embedded the query. A query that cannot be embedded, or a search
-    by meaning the database fails, is logged and the matches by words returned. ``now`` is the
-    time of use (default: the audience's own clock)."""
-    if audience is None:
-        return []
+    ``MAX_RECORDS``), at the time of use on the audience's own clock. With no ``query`` (or a
+    blank one), the newest, with their text. With one, the days that match it best, each
+    with the part that matched: the matches by words first, then the matches by meaning not
+    already there, where the database searches by meaning and ``embedder`` embedded the
+    query. A query that cannot be embedded, or a search by meaning the database fails, is
+    logged and the matches by words returned.
+
+    ``receipt`` is the call's. It commits with the read: ``released`` with one item per record
+    and the access expression that let it be read, or ``nothing``, the epochs the read was
+    opened at and the workspace file's head revision it was decided under."""
     limit = max(1, min(limit, MAX_RECORDS))
     words = (query or "").strip()[:MAX_QUERY]
     embedding = await _embedded(embedder, words) if words else None
-    async with stale_reads(), engine.begin() as conn:
+    async with stale_reads(), engine.connect() as conn:
         by_meaning = embedding is not None and await has_vector_search(conn)
-        await open_for(conn, audience, now=now or audience.use_time())
-        if not words:
+        facts, epochs = await open_for(conn, audience, now=audience.use_time())
+        if words:
+            hits = await rank_text(conn, words, limit=limit)
+            if by_meaning and embedding is not None:
+                hits = _merged(hits, await _by_meaning(conn, embedding, limit), limit)
+            found = [(DemoRecord(hit.id, hit.title, hit.text), hit.acl) for hit in hits]
+        else:
             result = await conn.execute(text(_NEWEST), {"n": limit})
             rows = [_Row.model_validate(row, from_attributes=True) for row in result]
-            return [DemoRecord(row.id, row.title, row.text) for row in rows]
-        hits = await rank_text(conn, words, limit=limit)
-        if by_meaning and embedding is not None:
-            hits = _merged(hits, await _by_meaning(conn, embedding, limit), limit)
-    return [DemoRecord(hit.id, hit.title, hit.text) for hit in hits]
+            found = [(DemoRecord(row.id, row.title, row.text), row.acl) for row in rows]
+        await write_read_receipt(
+            conn,
+            receipt,
+            outcome="released" if found else "nothing",
+            items=[ReceiptItem(str(record.id), "expression", expr_id=acl) for record, acl in found],
+            epochs=epochs,
+            file_revision=facts.revision,
+        )
+        await commit_with_receipt(conn, receipt)
+    return [record for record, _ in found]
 
 
 async def _by_meaning(conn: AsyncConnection, embedding: Sequence[float], limit: int) -> list[Hit]:

@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from daimon.core.stores import (
+    account_identities,
     account_records,
     accounts,
     agent_posts,
@@ -57,6 +58,7 @@ from daimon.core.stores import selfhosted_resources as selfhosted
 from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores import support_escalation as escalations
 from daimon.core.stores import teams_message_admissions as teams_messages
+from daimon.core.stores import workspace_file_revisions as file_revisions
 from daimon.core.stores.account_records import AccountTable
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -568,6 +570,14 @@ ERASABLE: tuple[Erasable, ...] = (
     by_dm_user("dm_grant_users", dm_access.count_grants_listing, dm_access.scrub_user_from_grants),
     # Private workflows go; shared ones the person held wait for a new owner.
     by_account("workflows", (workflows.count_for_account, workflows.erase_for_account)),
+    # Their accounts at outside tools; they cascade with the account too, but are counted.
+    by_account(
+        "outside_accounts",
+        (
+            account_identities.count_links_for_account,
+            account_identities.delete_links_for_account,
+        ),
+    ),
     # Their identities, tokens and browser sessions cascade from the person.
     by_account("web_people", (web_people.count_for_account, web_people.delete_for_account)),
     by_account(
@@ -579,4 +589,10 @@ ERASABLE: tuple[Erasable, ...] = (
     # The failures a person hit, kept for admins; the admin's own resolve or mute only
     # loses their name (ops_issue_states.by_account_id is SET NULL).
     by_account("ops_events", (ops_events.count_for_account, ops_events.delete_for_account)),
+    # The workspace's file keeps each revision; the person leaves every one of them: their
+    # account from its groups and its people, the names that meant them from its text.
+    by_account(
+        "workspace_file_revisions",
+        (file_revisions.count_for_account, file_revisions.erase_account),
+    ),
 )

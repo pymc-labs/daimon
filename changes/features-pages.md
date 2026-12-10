@@ -1,0 +1,1 @@
+- **The feature reference is split by kind.** The docs' Features page lists every feature with its levels and default, and each kind (model input, chat, capabilities, limits, guardrails) has its own page with every value. A link to a feature's section on the old single page needs the new page name.

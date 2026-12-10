@@ -69,3 +69,14 @@ def test_orm_rule_flags_a_new_core_module_and_allows_stores() -> None:
     assert orm_violations(graph) == ["daimon.adapters", f"{_CORE}.fresh"], (
         "a new core module importing the ORM, and what imports it, must be flagged"
     )
+
+
+def test_orm_rule_flags_the_add_on_interface_reaching_the_orm() -> None:
+    """The add-on interface's own contract leaves out `_models`, so this rule must catch it.
+
+    The import is added to the real graph, so the interface's actual modules are what is
+    checked; the test above holds that the graph has no such import today.
+    """
+    graph = grimp.build_graph("daimon")  # pyright: ignore[reportUnknownMemberType]
+    graph.add_import(importer=f"{_CORE}.extend.conformance", imported=_MODELS)
+    assert f"{_CORE}.extend" in orm_violations(graph)

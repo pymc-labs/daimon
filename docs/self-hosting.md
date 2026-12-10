@@ -31,7 +31,8 @@ Then check these:
   [agent identity](agent-identity.md) before enabling
   [`DAIMON_AGENT_IDENTITY__ENABLED`](configuration.md#daimon_agent_identity__enabled).
 
-Postgres backups and upgrades are in [operations](operations.md).
+Postgres backups are in [Back up and recover](backups.md), upgrades in
+[operations](operations.md).
 
 ## Run a published image
 

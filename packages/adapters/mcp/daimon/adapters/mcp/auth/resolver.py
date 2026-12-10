@@ -42,7 +42,8 @@ from dataclasses import dataclass
 
 from daimon.core.admin_actions import DelegatedAction, admin_for_action, is_personal_user_credential
 from daimon.core.channel_audience import AudienceMode
-from daimon.core.stores.domain import McpTokenKind, Role
+from daimon.core.mcp_auth import captured_tool_list
+from daimon.core.stores.domain import McpTokenKind, McpTokenSurface, Role
 from daimon.core.turn_hold import TurnHold
 
 
@@ -158,11 +159,20 @@ class AuthIdentity:
         return self.routine_id is not None or self.workflow_run_id is not None
 
     @property
+    def native_turn(self) -> bool:
+        """A provider turn's (OpenAI or Gemini) or a self-hosted harness's credential, never
+        a Claude chat turn's: Daimon runs the turn itself, with no Managed Agents session
+        around it, and its list of tools was captured when it was set up. The verifier sets
+        `no_confirmation_surface` from a `provider_turn` surface, and `captured_tool_list`
+        is the one rule both this and that capture read."""
+        surface: McpTokenSurface | None = "provider_turn" if self.no_confirmation_surface else None
+        return captured_tool_list(surface=surface, anthropic_disabled=self.anthropic_disabled)
+
+    @property
     def server_decides_step(self) -> bool:
-        """A provider turn's or a self-hosted harness's credential: no Managed Agents session
-        decides its workflow step's calls, so Daimon's server does
-        (`capability_gate.step_refusal`)."""
-        return self.no_confirmation_surface or self.anthropic_disabled
+        """A native turn's credential (`native_turn`): no Managed Agents session decides its
+        workflow step's calls, so Daimon's server does (`capability_gate.step_refusal`)."""
+        return self.native_turn
 
     @property
     def is_external_agent(self) -> bool:

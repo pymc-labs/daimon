@@ -29,7 +29,6 @@ from daimon.adapters.mcp.data_store import DataStore, data_store_ready
 from daimon.core.audience import AccessExpr, scope
 from daimon.core.ids import TenantId
 from daimon.data.embed import Embedder
-from daimon.data.read_tool import read_demo_records
 from daimon.data.store import (
     SearchSetupError,
     has_vector_search,
@@ -271,7 +270,7 @@ async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
                 await su.execute(text("DROP FUNCTION data.search_vectors(text, integer)"))
         await migrate(t, name, "downgrade", str(SEARCH.down_revision))
         with capture_logs() as logs:
-            await migrate(t, name, "upgrade", "head")
+            await migrate(t, name, "upgrade", t.revision)
         said_so = [
             (entry["event"], entry.get("why"))
             for entry in logs
@@ -288,7 +287,7 @@ async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
         await said(world)
         assert await embed_all(world) == 0
         asker = await audience(world, "alice", DM)
-        got = await read_demo_records(app, asker, query="budget", embedder=MadeUpEmbedder())
+        got = await world.read(asker, query="budget", embedder=MadeUpEmbedder())
         assert titles(got) == ["alice-dm 2026-12-05"], "by words only"
     finally:
         if installed:
@@ -332,7 +331,7 @@ async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
             assert "vec" not in str(path.scalar())
         assert await embed_all(world) == 3
         asker = await audience(world, "alice", DM)
-        got = await read_demo_records(app, asker, query="budget", embedder=MadeUpEmbedder())
+        got = await world.read(asker, query="budget", embedder=MadeUpEmbedder())
         assert sorted(titles(got)) == [
             "alice-dm 2026-12-05",
             "build 2026-12-05",

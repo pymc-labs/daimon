@@ -897,6 +897,7 @@ gemini = [
 dev = [
     { name = "aioresponses" },
     { name = "basedpyright" },
+    { name = "daimon-addon-notes" },
     { name = "daimon-testing" },
     { name = "fastmcp" },
     { name = "google-api-core" },
@@ -940,6 +941,7 @@ provides-extras = ["billing", "gemini"]
 dev = [
     { name = "aioresponses", specifier = ">=0.7.9" },
     { name = "basedpyright", specifier = "==1.40.2" },
+    { name = "daimon-addon-notes", editable = "addons/notes" },
     { name = "daimon-testing", editable = "packages/testing" },
     { name = "fastmcp", specifier = ">=3.2.4" },
     { name = "google-api-core", specifier = "<2.30" },
@@ -1243,6 +1245,21 @@ requires-dist = [
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2" },
     { name = "structlog", specifier = ">=24" },
     { name = "uvicorn", specifier = ">=0.30" },
+]
+
+[[package]]
+name = "daimon-addon-notes"
+version = "0.1.0"
+source = { editable = "addons/notes" }
+dependencies = [
+    { name = "daimon-core" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "daimon-core" },
+    { name = "pydantic", specifier = ">=2" },
 ]
 
 [[package]]

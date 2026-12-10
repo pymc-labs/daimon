@@ -23,6 +23,7 @@ from daimon.core._models import (
     PlatformPrincipal,
     Routine,
     UserConfig,
+    WorkspaceFileRevision,
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_environments import (
@@ -30,6 +31,7 @@ from daimon.core.channel_environments import (
     build_limited_network_confirm,
 )
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.ids import AccountId
 from daimon.core.privacy import (
     DELETE_PAUSED,
     MONITORED_LINE,
@@ -48,11 +50,15 @@ from daimon.core.stores import github_connect as github_connect_store
 from daimon.core.stores import github_issued_tokens as github_issued_tokens_store
 from daimon.core.stores import message_feedback as message_feedback_store
 from daimon.core.stores import microsoft_user_tokens as microsoft_tokens_store
+from daimon.core.stores import platform_names as platform_names_store
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores import slack_turn_contexts as slack_turn_contexts_store
 from daimon.core.stores import slack_user_tokens as slack_user_tokens_store
 from daimon.core.stores import workflows as workflows_store
+from daimon.core.stores import workspace_file_revisions as file_revisions_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.platform_names import KnownName
+from daimon.core.workspace_file import Plan, apply_file, plan_file
 from daimon.testing.factories import (
     link_principals,
     make_account,
@@ -61,8 +67,8 @@ from daimon.testing.factories import (
     make_tenant,
     make_wizard_session,
 )
-from sqlalchemy import Uuid, func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import MetaData, Uuid, func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 def test_plain_privacy_summary_plural_and_pause_spacing() -> None:
@@ -1079,6 +1085,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "microsoft_user_tokens": "microsoft_user_tokens",
         "web_people": "web_people",
         "web_admin_grants": "web_admin_grants",
+        "outside_accounts": "outside_accounts",
         "monitored_events": "monitored_events",
         "workflows": "workflows",
         "ops_events": "ops_events",
@@ -1090,6 +1097,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mux_release_requests": "mux_release_requests",
         "mux_operations": "mux_operations",
         "host_call_cards": "host_call_cards",
+        "workspace_file_revisions": "workspace_file_revisions",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1114,13 +1122,74 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         )
 
 
-async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
+async def test_purge_removes_the_account_from_every_workspace_file_revision(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The file's revisions hold account ids inside JSON, which the schema guard below cannot
+    see: an erased person leaves every revision's groups, people and text, and no one else
+    does."""
+    tenant = await make_tenant(db_session, workspace_id="777")
+    alice = await make_platform_principal(
+        db_session, platform="discord", external_id="71", tenant=tenant
+    )
+    bob = await make_platform_principal(
+        db_session, platform="discord", external_id="72", tenant=tenant
+    )
+    await platform_names_store.upsert_user_names(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        names={"71": KnownName(handle="alice"), "72": KnownName(handle="bob")},
+    )
+    first = "workspace: discord:777\ngroups:\n  finance:\n    people: [alice, bob]\n"
+    second = first.replace("groups:", "parent: 1\ngroups:") + "  crew:\n    people: [discord:72]\n"
+    for text in (first, second):
+        plan = await plan_file(db_session, text)
+        assert isinstance(plan, Plan), plan
+        applied = await apply_file(db_session, text, confirm=plan.digest, applied_by="op")
+        assert isinstance(applied, Plan), applied
+    await db_session.commit()
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=bob.account_id)
+    assert preview.workspace_file_revisions.count == 2, "both revisions hold bob"
+    assert "2 saved group lists" in summary_line(preview), "the privacy card must list them"
+    report = await purge_account(sm=db_session_factory, account_id=bob.account_id)
+    assert report.db.workspace_file_revisions == 2, "purge must change what it previewed"
+    async with db_session_factory() as session:
+        stored = [
+            (
+                await session.execute(
+                    select(WorkspaceFileRevision).where(
+                        WorkspaceFileRevision.revision == r,
+                        WorkspaceFileRevision.tenant_id == tenant.id,
+                    )
+                )
+            ).scalar_one()
+            for r in (1, 2)
+        ]
+        left = await file_revisions_store.count_for_account(
+            session, account_id=AccountId(bob.account_id)
+        )
+    for revision in stored:
+        text = repr((revision.groups, revision.people, revision.body))
+        assert str(bob.account_id) not in text and "bob" not in text and "discord:72" not in text
+        assert revision.groups["finance"] == [str(alice.account_id)], "alice stays a member"
+        assert revision.people["alice"] == str(alice.account_id)
+        assert revision.redacted_at is not None, "a revision an erasure changed says so"
+    assert stored[1].groups["crew"] == [], "the group stays, without bob"
+    assert left == 0
+
+
+async def test_purge_covers_every_account_or_principal_scoped_table(db_engine: AsyncEngine) -> None:
     """Schema-reflecting drift guard: any table an account purge could reach must
     be deleted by the orchestrator or on the documented carve-out allowlist.
 
     Replaces a field-parity-only guard that was structurally blind to a table the
     purge never knew about — exactly how mcp_tokens slipped through. The reflected
-    schema is the source of truth; PURGED and ALLOWLIST are the human dispositions.
+    schema is the source of truth: main's ORM tables, and the data store's tables in
+    schema `data`, which have no ORM model and are reflected from the migrated test
+    database. PURGED and ALLOWLIST are the human dispositions.
     A table is in scope if it has an FK to accounts.id, a principal_id column, or a
     UUID account id column with no FK at all.
     """
@@ -1155,6 +1224,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         # The web app: a person, with their identities, tokens and browser sessions, and
         # the admin grants of the account.
         "web_people": "account_id FK -> accounts.id",
+        "account_identities": "account_id FK -> accounts.id; account_identities.delete_links_for_account",
         "monitored_events": "account_id FK -> accounts.id; monitoring.delete_for_account",
         # workflows.erase_for_account: private workflows (with runs) deleted, shared ones
         # needs_owner, access and answers deleted, answer text cleared, runs' triggered_by
@@ -1192,6 +1262,10 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "slack_turn_contexts": "account_id; slack_turn_contexts.delete_turn_contexts_for_account",
         "gemini_runtime_state": "account_id; gemini_runtime_state.delete_records_for_account",
         "security_audit_events": "account_id erased by security_audit.erase_account_for_privacy",
+        # Demo chat's read receipts: who asked, and the owner of an item released to someone
+        # else, are cleared; the receipt stays (`read_receipts.erase_account_for_privacy`).
+        "data.read_receipts": "account_id, no FK; read_receipts.erase_account_for_privacy",
+        "data.read_receipt_items": "owner_account_id, no FK; read_receipts.erase_account_for_privacy",
         "agent_personal_memory_store": "account_id; deleted with the person's memory stores",
         "long_job_cancel_audit": "owner_account_id and requested_by (account_records)",
         "mcp_oauth_flows": "cascades from its credential request",
@@ -1354,8 +1428,11 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         }
     )
 
+    data = MetaData()
+    async with db_engine.connect() as conn:
+        await conn.run_sync(lambda sync: data.reflect(sync, schema="data", resolve_fks=False))
     in_scope: dict[str, str] = {}
-    for name, table in Base.metadata.tables.items():
+    for name, table in (Base.metadata.tables | data.tables).items():
         reasons: list[str] = []
         if any(fk.target_fullname == "accounts.id" for fk in table.foreign_keys):
             reasons.append("FK->accounts.id")

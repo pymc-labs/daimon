@@ -24,25 +24,28 @@ import secrets
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
+import anyio
 import httpx
 import pytest
 import pytest_asyncio
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import notebook as notebook_tools
 from daimon.adapters.mcp.tools import notebook_undo
 from daimon.adapters.mcp.tools import publish as publish_tools
+from daimon.adapters.mcp.tools import receipted as receipted_module
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
@@ -50,6 +53,8 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     MOVING,
     NO_MATCH,
     NOTHING,
+    READ_TOOL,
+    UNDO_TOOL,
     read_for_caller,
     register_demo_workspace_tools,
     rename_for_caller,
@@ -57,6 +62,7 @@ from daimon.adapters.mcp.tools.demo_workspace import (
 )
 from daimon.adapters.mcp.tools.notebook import EDITABLE_NOTE, UNDO_NOTE, register_notebook_tools
 from daimon.adapters.mcp.tools.publish import register_publish_tools
+from daimon.adapters.mcp.tools.receipted import NOT_RECORDED
 from daimon.core import session_update_ops
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
@@ -67,6 +73,7 @@ from daimon.core.access_policy import (
 from daimon.core.audience import AudienceContext, room_holder, scope
 from daimon.core.changes import (
     ALREADY_UNDONE,
+    CHANGED_MEANWHILE,
     NO_SUCH_CHANGE,
     NOT_FOUND,
     ChangeRequest,
@@ -79,7 +86,16 @@ from daimon.core.directory import AskedFrom
 from daimon.core.features.model_input import SessionToolset
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.features.tool_gate import gated_tools, server_gate_key
-from daimon.core.ids import Platform, RecordId, TenantId, check_room, discord_room, person_identity
+from daimon.core.ids import (
+    AccountId,
+    IdentityRef,
+    Platform,
+    RecordId,
+    TenantId,
+    check_room,
+    discord_room,
+    person_identity,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.notebooks import take_down
 from daimon.core.scope import DeploymentDefault
@@ -98,14 +114,17 @@ from daimon.core.session_snapshot import (
 )
 from daimon.core.session_update_ops import AppliedOps, apply_update_ops
 from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
+from daimon.core.stores.account_identities import Link, link_account
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow, TurnStarter
 from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn_origin import turn_origin
-from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
+from daimon.data.demo_edit import RENAME_DAY, TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.embed import Embedder
 from daimon.data.read_tool import DemoRecord
 from daimon.data.store import (
+    CallReceipt,
     StaleRead,
     embed_pending,
     has_vector_search,
@@ -113,7 +132,7 @@ from daimon.data.store import (
     use_role_prefix,
 )
 from daimon.testing.data_template import build_template, drop_template
-from daimon.testing.data_world import DataDb, make_world
+from daimon.testing.data_world import DataDb, make_world, stored_receipts
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.factories import make_account, make_tenant
@@ -134,7 +153,7 @@ from mux.testing.drivers.anthropic.ma import (
     combine_handlers,
     make_fake_ma_handler,
 )
-from pydantic import HttpUrl, SecretStr
+from pydantic import BaseModel, HttpUrl, SecretStr
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
@@ -191,13 +210,15 @@ def shown(channel: str) -> str:
 @dataclass
 class FakeStore:
     """The data side: the directory's answer for each asker, main's policy as the store reads
-    it in the read's transaction, and how many reads go stale before one is not."""
+    it in the read's transaction, how many reads go stale before one is not, and the outcome
+    of each receipt written after a call that ended without one."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
     stale: int = 0
     asked: list[AskedFrom] = field(default_factory=list[AskedFrom])
     policy_reads: int = 0
     reads: list[AudienceContext] = field(default_factory=list[AudienceContext])
+    settled: list[str] = field(default_factory=list[str])
 
     async def build_audience(
         self,
@@ -233,35 +254,40 @@ class FakeStore:
     async def read_records(
         self,
         engine: AsyncEngine,
-        audience: AudienceContext | None,
+        audience: AudienceContext,
         *,
+        receipt: CallReceipt,
         limit: int = 20,
         query: str | None = None,
         embedder: Embedder | None = None,
-        now: datetime | None = None,
     ) -> list[DemoRecord]:
         """As the store's read entry: main's rule read on the read's own connection, then the
-        days of the rooms left, those whose text holds the query's words when there is one."""
-        if audience is None:
-            return []
+        days of the rooms left, those whose text holds the query's words when there is one,
+        with the call's receipt taken as committed."""
         self.reads.append(audience)
         if self.stale:
             self.stale -= 1
             raise StaleRead("the directory moved")
         if audience.room_rule is not None:
             async with engine.connect() as conn:
-                rule = await audience.room_rule(conn, now or audience.use_time())
+                rule = await audience.room_rule(conn, audience.use_time())
             audience = audience.narrowed(rule)
         channels = [check_room(h.removeprefix("r:")).rsplit(":", 1)[1] for h in audience.held]
         days = sorted((DAYS[c] for c in channels if c in DAYS), key=lambda d: d.title)
         words = (query or "").split()
+        receipt.written = True
         return [d for d in days if all(w in d.text for w in words)][:limit]
+
+    async def settle_receipt(self, engine: AsyncEngine, call: CallReceipt) -> None:
+        self.settled.append(call.outcome)
+        call.written = True
 
     def ports(self) -> DemoPorts:
         return DemoPorts(
             build_audience=self.build_audience,
             room_policy=self.room_policy,
             read_records=self.read_records,
+            settle_receipt=self.settle_receipt,
         )
 
 
@@ -304,7 +330,7 @@ class Workspace:
         """The call's identity, as a chat turn's token gives it."""
         return auth_identity(
             self.members[name].id, self.tenant.id, role=Role.USER, platform=platform,
-            chat_session_id=session,
+            chat_session_id=session, token_jti=uuid.uuid4(),
             chat_agent_id=derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT),
         )  # fmt: skip
 
@@ -559,12 +585,401 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
         assert titles(answers[f"bob {query} by meaning"]) == ["general 2026-12-05"]
 
 
+@dataclass(frozen=True)
+class Ask:
+    """How a call is made: who asks, in which room, on which platform (none: a coding
+    client's call, which names no live turn), with which tool, the words looked for, the title
+    a rename gives, and what of the store breaks (``BROKEN``), if anything."""
+
+    name: str
+    place: str
+    platform: str = "discord"
+    tool: str = READ_TOOL
+    query: str | None = None
+    title: str = "Plan"
+    broken: str | None = None
+
+
+@dataclass(frozen=True)
+class Left:
+    """The one receipt a call leaves: its outcome, how many items it names, and whether it
+    names the room asked from."""
+
+    outcome: str
+    items: int = 0
+    room: bool = False
+
+
+RENAME = RENAME_DAY.name
+#: Each way a call of a tool ends, and its one receipt (None: the capability gate refused it
+#: before its body, so it leaves none). A rename names team's day; an undo undoes that rename.
+CALLS: dict[str, tuple[Ask, Left | None]] = {
+    "a read in alice's dm": (Ask("alice", ALICES_DM), Left("released", 3, room=True)),
+    "a search that matches nothing": (
+        Ask("bob", GENERAL, query="nothing says this"),
+        Left("nothing", room=True),
+    ),
+    "every attempt stale": (Ask("alice", ALICES_DM, broken="stale"), Left("stale", room=True)),
+    "a call from slack": (Ask("bob", GENERAL, platform="slack"), Left("refused")),
+    "a room the directory does not know": (Ask("bob", "299"), Left("refused")),
+    "the audience fails to build": (Ask("alice", ALICES_DM, broken="directory"), Left("failed")),
+    "a call from a coding client": (Ask("bob", GENERAL, platform=""), Left("refused")),
+    "a rename": (Ask("alice", ALICES_DM, tool=RENAME), Left("released", 1, room=True)),
+    "an undo": (Ask("alice", ALICES_DM, tool=UNDO_TOOL), Left("released", 1, room=True)),
+    "a rename to a title it refuses": (
+        Ask("alice", ALICES_DM, tool=RENAME, title="\u202e"),
+        Left("refused", room=True),
+    ),
+    "a rename whose day changed meanwhile": (
+        Ask("alice", ALICES_DM, tool=RENAME, broken="changed"),
+        Left("stale", room=True),
+    ),
+    "demo chat off": (Ask("alice", ALICES_DM), None),
+}
+
+
+async def _directory_down(
+    engine: AsyncEngine,
+    tenant_id: TenantId,
+    asked: AskedFrom,
+    *,
+    now: datetime,
+    clock: Callable[[], float] = time.monotonic,
+) -> AudienceContext | None:
+    raise ConnectionError("the directory cannot be reached")
+
+
+async def _always_stale(
+    engine: AsyncEngine,
+    audience: AudienceContext,
+    *,
+    receipt: CallReceipt,
+    limit: int = 20,
+    query: str | None = None,
+    embedder: Embedder | None = None,
+) -> list[DemoRecord]:
+    raise StaleRead("the directory moved")
+
+
+async def _changed_meanwhile(
+    engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+) -> Receipt:
+    return Receipt("failed", CHANGED_MEANWHILE)
+
+
+#: What of the store breaks for a call (``Ask.broken``).
+BROKEN: dict[str, Callable[[DemoPorts], DemoPorts]] = {
+    "stale": lambda ports: replace(ports, read_records=_always_stale),
+    "directory": lambda ports: replace(ports, build_audience=_directory_down),
+    "changed": lambda ports: replace(ports, run_change=_changed_meanwhile),
+}
+
+
+async def _call(rt: McpRuntime, auth: AuthIdentity, ask: Ask) -> str:
+    """``ask``'s one call of its tool. A rename first reads which number team's day has, and an
+    undo first renames it; each of those calls leaves its own receipt."""
+    if ask.tool == READ_TOOL:
+        return await read_for_caller(rt, auth, query=ask.query)
+    team = days_by_title(await read_for_caller(rt, auth, 20))["team 2026-12-05"]
+    if ask.tool == RENAME:
+        return await rename_for_caller(rt, auth, team, ask.title)
+    renamed = RENAMED.fullmatch(await rename_for_caller(rt, auth, team, ask.title))
+    assert renamed, "the rename an undo undoes"
+    return await undo_for_caller(rt, auth, renamed[2])
+
+
+@pytest.mark.parametrize("case", list(CALLS))
+async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
+    store_db: DataDb, case: str
+) -> None:
+    """Everything real. Each call that reaches a tool leaves exactly one receipt, with the
+    call's token and who asked and the turn they asked in, once the turn is verified as this
+    workspace's: a read that shows something, one that shows nothing, and one that went stale
+    on every attempt also name the room, and so do a rename, its undo (each naming the day it
+    changed, by its access expression), a rename refused for its title and one whose day
+    changed meanwhile. A call refused on its way to an audience (from Slack, from a room the
+    directory does not know) or one whose audience fails to build names no room; a call with
+    no live turn names no one. A call the capability gate refuses (Demo chat is Off by
+    default) never reaches the tool and leaves none."""
+    ask, left = CALLS[case]
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    real = DemoPorts(now=lambda: NOW)
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = runtime(main, store, BROKEN[ask.broken](real) if ask.broken else real)
+        auth = ws.auth(ask.name, "s-ask" if ask.platform else None, platform=ask.platform)
+        async with AsyncExitStack() as turn:
+            origin = None
+            if ask.platform:
+                origin = await turn.enter_async_context(
+                    asking(main, ws, ask.name, ask.place, "s-ask", platform=ask.platform)
+                )
+            if left is None:
+                mcp = FastMCP("demo")
+                register_demo_workspace_tools(mcp, rt)
+                mcp.add_middleware(_SeedAuth(auth))
+                mcp.add_middleware(CapabilityGateMiddleware(rt))
+                async with Client(mcp) as client:
+                    with pytest.raises(ToolError):
+                        await client.call_tool(READ_TOOL, {})
+            elif left.outcome == "failed":
+                with pytest.raises(ConnectionError):
+                    await _call(rt, auth, ask)
+            else:
+                await _call(rt, auth, ask)
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+        team = await _team_day(store, ws)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    if left is None:
+        assert receipts == []
+        return
+    [receipt] = [r for r in receipts if r.tool == ask.tool]
+    assert (receipt.outcome, receipt.token_id) == (left.outcome, auth.token_jti)
+    who = (ws.members[ask.name].id, origin.id) if origin else (None, None)
+    where = WORLD.room(ask.place) if left.room else None
+    assert (receipt.account_id, receipt.turn_origin_id, receipt.place) == (*who, where)
+    assert receipt.attempts == (ATTEMPTS if ask.broken == "stale" else 1)
+    assert len(receipt.items) == left.items
+    if ask.tool != READ_TOOL and receipt.items:
+        [item] = receipt.items
+        assert (item.ref, item.why, item.expr_id) == (str(team.id), "expression", team.acl)
+        assert receipt.file_revision is None, "no workspace file was applied"
+        assert receipt.content_epoch is not None and receipt.directory_generation is not None
+
+
+class _Day(BaseModel):
+    """A stored day as the store holds it: its id, access expression and person's title, and
+    how many changes the journal holds for it."""
+
+    id: RecordId
+    acl: int
+    title_override: str | None
+    changes: int
+
+
+async def _team_day(store: AsyncEngine, ws: Workspace) -> _Day:
+    """team's day, read by the store's login in the workspace."""
+    async with store.connect() as conn:
+        await scope(conn, TenantId(ws.tenant.id))
+        found = await conn.execute(
+            text(
+                "SELECT r.id, r.acl, r.title_override, (SELECT count(*) "
+                "FROM public.change_journal j WHERE j.target = r.id::text) AS changes "
+                "FROM data.records r WHERE r.title = 'team 2026-12-05'"
+            )
+        )
+        return _Day.model_validate(found.one(), from_attributes=True)
+
+
+#: How a test makes the receipt of a call that would release something fail, in its own
+#: database: half way, after the receipt and before its items; or at the commit.
+FAIL_THE_RECEIPT = {
+    "half way": "CREATE TRIGGER fail_receipt BEFORE INSERT ON data.read_receipt_items "
+    "FOR EACH ROW EXECUTE FUNCTION public.fail_receipt()",
+    "at the commit": "CREATE CONSTRAINT TRIGGER fail_receipt AFTER INSERT ON data.read_receipts "
+    "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.outcome = 'released') "
+    "EXECUTE FUNCTION public.fail_receipt()",
+}
+
+
+@pytest.mark.parametrize("tool", [READ_TOOL, RENAME, UNDO_TOOL])
+@pytest.mark.parametrize("where", list(FAIL_THE_RECEIPT))
+async def test_a_call_whose_receipt_cannot_be_written_releases_and_changes_nothing(
+    store_db: DataDb, where: str, tool: str
+) -> None:
+    """A read's receipt, a rename's or an undo's fails half way, or its commit fails: the call
+    rolls back, the agent is told that nothing could be recorded or shared, and the call's one
+    receipt says ``failed``, with no item. team's day keeps the title it had before the call,
+    and the journal holds no new change of it. The undo undoes a rename made before."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        auth = ws.auth("alice", "s-fail")
+        async with asking(main, ws, "alice", ALICES_DM, "s-fail"):
+            day = str((await _team_day(store, ws)).id)
+            renamed = None
+            if tool == UNDO_TOOL:
+                renamed = RENAMED.fullmatch(await rename_for_caller(rt, auth, day, "Plan"))
+                assert renamed, "the rename the undo undoes"
+            before = await _team_day(store, ws)
+            async with owner.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE FUNCTION public.fail_receipt() RETURNS trigger LANGUAGE plpgsql "
+                        "AS $f$ BEGIN RAISE EXCEPTION 'this test fails the receipt'; END $f$"
+                    )
+                )
+                await conn.execute(text(FAIL_THE_RECEIPT[where]))
+            try:
+                if renamed is not None:
+                    answer = await undo_for_caller(rt, auth, renamed[2])
+                elif tool == RENAME:
+                    answer = await rename_for_caller(rt, auth, day, "Plan")
+                else:
+                    answer = await read_for_caller(rt, auth)
+            finally:
+                async with owner.begin() as conn:
+                    await conn.execute(text("DROP FUNCTION public.fail_receipt() CASCADE"))
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+        after = await _team_day(store, ws)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert answer == NOT_RECORDED
+    assert [(r.outcome, r.items) for r in receipts if r.tool == tool] == [("failed", [])]
+    assert after == before
+
+
+@asynccontextmanager
+async def receipts_fail(owner: AsyncEngine) -> AsyncIterator[None]:
+    """Every receipt written meanwhile fails, in the test's own database."""
+    async with owner.begin() as conn:
+        await conn.execute(
+            text(
+                "CREATE FUNCTION public.fail_receipt() RETURNS trigger LANGUAGE plpgsql "
+                "AS $f$ BEGIN RAISE EXCEPTION 'this test fails the receipt'; END $f$"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE TRIGGER fail_receipt BEFORE INSERT ON data.read_receipts "
+                "FOR EACH ROW EXECUTE FUNCTION public.fail_receipt()"
+            )
+        )
+    try:
+        yield
+    finally:
+        async with owner.begin() as conn:
+            await conn.execute(text("DROP FUNCTION public.fail_receipt() CASCADE"))
+
+
+@asynccontextmanager
+async def receipts_wait(owner: AsyncEngine) -> AsyncIterator[None]:
+    """Every receipt written meanwhile waits on a lock main's login holds until the end."""
+    async with owner.connect() as holder:
+        await holder.execute(text("LOCK TABLE data.read_receipts IN EXCLUSIVE MODE"))
+        yield
+        await holder.rollback()
+
+
+#: How a test keeps the receipt of a call that ended without one from being written.
+UNSETTLED = {"fails": receipts_fail, "times out": receipts_wait}
+
+
+@pytest.mark.parametrize("how", list(UNSETTLED))
+async def test_a_refusal_whose_receipt_cannot_be_written_is_not_recorded(
+    store_db: DataDb, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call refused before it reads (a coding client's, which names no live turn) is
+    recorded after its body. When that receipt fails, or is not written in time, the agent
+    is told that nothing could be recorded or shared, not the refusal's answer, and no
+    receipt is kept. The time allowed is cut short so the test never waits it out."""
+    monkeypatch.setattr(receipted_module, "SETTLE_SECONDS", 0.2)
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        async with UNSETTLED[how](owner):
+            answer = await read_for_caller(rt, ws.auth("bob", None, platform=""))
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert (answer, receipts) == (NOT_RECORDED, [])
+
+
+#: Where a cancelled call is held: a read before or after its receipt commits, or a rename
+#: inside its transaction, after its decision and before its write.
+HOLDS = ["a read before its receipt", "a read after its receipt", "a rename in its transaction"]
+
+
+@pytest.mark.parametrize("where", HOLDS)
+async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
+    store_db: DataDb, where: str
+) -> None:
+    """A call held on an event the test holds, then cancelled as the server cancels a call: its
+    task group's scope, which cancels every later wait in the call too. Before its receipt
+    commits, the call leaves one ``failed`` receipt and releases nothing; a rename also changes
+    nothing and journals nothing. After, a read's ``released`` receipt stands, with no second
+    one."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    real = DemoPorts(now=lambda: NOW)
+    reached, hold = anyio.Event(), anyio.Event()
+
+    async def wait() -> None:
+        reached.set()
+        await hold.wait()
+
+    async def held(
+        engine: AsyncEngine,
+        audience: AudienceContext,
+        *,
+        receipt: CallReceipt,
+        limit: int = 20,
+        query: str | None = None,
+        embedder: Embedder | None = None,
+    ) -> list[DemoRecord]:
+        records: list[DemoRecord] = []
+        if where == "a read after its receipt":
+            records = await real.read_records(engine, audience, receipt=receipt)
+        await wait()
+        return records
+
+    async def held_rename(
+        engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+    ) -> Receipt:
+        return await real.run_change(engine, replace(request, act=_Meanwhile(request.act, wait)))
+
+    try:
+        ws = await _stored_world(main, store, owner)
+        before = await _team_day(store, ws)
+        auth = ws.auth("alice", "s-cut")
+        async with (
+            asking(main, ws, "alice", ALICES_DM, "s-cut"),
+            anyio.create_task_group() as calls,
+        ):
+            if where == "a rename in its transaction":
+                rt = runtime(main, store, replace(real, run_change=held_rename))
+                calls.start_soon(rename_for_caller, rt, auth, str(before.id), "Plan")
+            else:
+                rt = runtime(main, store, replace(real, read_records=held))
+                calls.start_soon(read_for_caller, rt, auth)
+            await reached.wait()
+            calls.cancel_scope.cancel()
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+        after = await _team_day(store, ws)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    [receipt] = receipts
+    if where == "a read after its receipt":
+        assert (receipt.outcome, len(receipt.items)) == ("released", 3)
+    else:
+        assert (receipt.outcome, receipt.items) == ("failed", [])
+    assert after == before
+
+
 async def _stored_world(
-    main: async_sessionmaker[AsyncSession], store: AsyncEngine, owner: AsyncEngine
+    main: async_sessionmaker[AsyncSession],
+    store: AsyncEngine,
+    owner: AsyncEngine,
+    dms: Mapping[str, str] = MappingProxyType({"alice": ALICES_DM}),
 ) -> Workspace:
     """The test world's server as main records it, with alice's and bob's accounts, and the
-    store's directory and one stored day each of alice's DM, team and general. The module's
-    tests share one database: the server is taken from a world an earlier test made."""
+    store's directory and one stored day each of team, general and each direct chat of
+    ``dms`` (by its owner's name; alice's alone by default). The module's tests share one
+    database: the server is taken from a world an earlier test made."""
     world = await make_world(store, owner=owner)
     await world.as_owner(
         "UPDATE tenants SET external_id = 'earlier-' || CAST(id AS text) "
@@ -589,11 +1004,12 @@ async def _stored_world(
                 )  # fmt: skip
             )
     chat = MadeUpChat()
-    dm = WORLD.room(ALICES_DM)
-    chat.add_room(dm, "alice-dm", kind="dm")
-    for key in (dm, WORLD.team, WORLD.general):
+    direct = {WORLD.room(channel): name for name, channel in dms.items()}
+    for key, name in direct.items():
+        chat.add_room(key, f"{name}-dm", kind="dm")
+    for key in (*direct, WORLD.team, WORLD.general):
         chat.say(key, at(5), "alice", f"in {chat.room(key).name}")
-    await publish(world, chat, Publication(readers={dm: ("alice",)}))
+    await publish(world, chat, Publication(readers={key: (name,) for key, name in direct.items()}))
     await run(world, chat)
     await embed_pending(store, MadeUpEmbedder(), world.tenant_id, limit=10)
     return Workspace(tenant, members)
@@ -843,6 +1259,28 @@ async def test_the_demo_workspace_is_not_offered_without_a_data_store(
         assert await bare.get_tool(name) is None, name
 
 
+async def linked_and_grouped(
+    sessionmaker: async_sessionmaker[AsyncSession], ws: Workspace, name: str
+) -> None:
+    """``name`` linked to an account at an outside tool, and in the finance group of the
+    workspace file's head, as main records them."""
+    tenant_id, account_id = TenantId(ws.tenant.id), AccountId(ws.members[name].id)
+    async with sessionmaker.begin() as db:
+        made = await link_account(
+            db, tenant_id, account_id, IdentityRef.parse(f"notes::u-{name}"), came_from="test"
+        )
+        assert isinstance(made, Link)
+        written = await add_revision(
+            db,
+            NewRevision(
+                tenant_id=tenant_id, revision=1, parent=None, body={},
+                groups={"finance": [account_id]}, readers={}, people={}, digest="d",
+                applied_by="test",
+            ),
+        )  # fmt: skip
+        assert written
+
+
 #: Each path the demo chat is not built for, and why a call from it reads nothing. A Discord
 #: room or DM, asked by a person, is the one path built.
 NOT_BUILT: dict[str, tuple[str, TurnStarter | None, str]] = {
@@ -865,11 +1303,13 @@ async def test_each_path_that_is_not_built_reads_nothing(
     path: str,
 ) -> None:
     """The same person in the same room reads the room's day from a Discord turn they started,
-    and reads and renames nothing from a path that is not built, nor undoes with no person. The audience is the
-    real one, on a store that cannot be reached: a path that is not built never gets as far as
-    the store."""
+    and reads and renames nothing from a path that is not built, nor undoes with no person,
+    though they are linked to an outside account and in a group of the workspace's file. The
+    audience is the real one, on a store that cannot be reached: a path that is not built
+    never gets as far as the store, and each call's receipt says ``refused``."""
     platform, started_by, why = NOT_BUILT[path]
     ws, store = await workspace(db_session), FakeStore()
+    await linked_and_grouped(sessionmaker, ws, "bob")
     nowhere = create_async_engine(
         "postgresql+asyncpg://nobody@127.0.0.1:1/none", poolclass=NullPool
     )
@@ -890,13 +1330,16 @@ async def test_each_path_that_is_not_built_reads_nothing(
         said = [await read_for_caller(rt, auth), await rename_for_caller(rt, auth, number, "Mine")]
         return [*said, await undo_for_caller(rt, auth, number)] if nobody else said
 
-    if not platform:
-        assert await each_tool(ws.auth("bob", None, platform="")) == expected, why
-        return
-    async with asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
-                      started_by=started_by):  # fmt: skip
-        assert await each_tool(ws.auth("bob", "s-path", platform=platform)) == expected, why
+    async with AsyncExitStack() as turn:
+        if platform:
+            await turn.enter_async_context(
+                asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
+                       started_by=started_by)
+            )  # fmt: skip
+        auth = ws.auth("bob", "s-path" if platform else None, platform=platform)
+        assert await each_tool(auth) == expected, why
     assert len(store.reads) == 1, "only the built path read"
+    assert store.settled == ["refused"] * len(expected), why
     await nowhere.dispose()
 
 

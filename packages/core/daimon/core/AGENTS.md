@@ -26,14 +26,14 @@ Core's own modules directly in this folder, such as access decisions, config sco
 ## Areas inside this one
 
 - `daimon.core.artifacts` (`packages/core/daimon/core/artifacts/`): The storage boundary for artifacts: upload a private object and return a time-limited link to it.
-- `daimon.core.audience` (`packages/core/daimon/core/audience/`): Who may read what: access expressions of holder keys that stored records carry, and the workspace a transaction names for the row rules that read it.
+- `daimon.core.audience` (`packages/core/daimon/core/audience/`): Who may read what: access expressions of holder keys that stored records carry, a person's whole identity read inside a read, the one predicate that decides it, and the workspace a transaction names for the row rules that read it.
 - `daimon.core.broker` (`packages/core/daimon/core/broker/`): Token broker dispatch: one async function over a stateless registry of token providers.
 - `daimon.core.changes` (`packages/core/daimon/core/changes/`): Changes a tool makes for a person: the one decision for a call of Daimon's own tool, the change and its journal row in one transaction, and the undo by the person who made it.
 - `daimon.core.continuity` (`packages/core/daimon/core/continuity/`): Turns that run later in a thread: hand-overs to another agent, the durable wake queue, one-shot timers, and watches with their polls, page events and reports.
 - `daimon.core.defaults` (`packages/core/daimon/core/defaults/`): Seeds and reconciles the default agents, environments and skills (`apply_defaults`), provisions a new workspace and exports one for recovery.
 - `daimon.core.described` (`packages/core/daimon/core/described/`): One description per built-in tool, and the lists computed from it.
 - `daimon.core.directory` (`packages/core/daimon/core/directory/`): Who reads which room, as the chat platform last answered: rooms, their readers and populations, people and their origins, each fresh for a time, and the count that moves when any of it changes.
-- `daimon.core.extend` (`packages/core/daimon/core/extend/`): What a tool says about itself, written once: what one call does, who reads what it writes, whether it opens access and how it is undone.
+- `daimon.core.extend` (`packages/core/daimon/core/extend/`): What a tool says about itself, written once: Daimon's own tools (what one call does, who reads what it writes, whether it opens access and how it is undone), and the add-on interface a package installed beside Daimon declares a read-only tool family through.
 - `daimon.core.features` (`packages/core/daimon/core/features/`): Every per-place feature: the registry, the resolver, the snapshot each session reads, the one writer, and the session toolset features decide.
 - `daimon.core.fire` (`packages/core/daimon/core/fire/`): One fire of an unattended turn, for a routine or a workflow step: whether it may run, the turn, its posts and its failure, over a `FireStore`.
 - `daimon.core.mcp_oauth` (`packages/core/daimon/core/mcp_oauth/`): OAuth for MCP servers that require it: discovery, the authorization-code flow, the stored grant and the connector tokens Daimon refreshes.
@@ -50,6 +50,7 @@ Core's own modules directly in this folder, such as access decisions, config sco
 - `daimon.core.turn` (`packages/core/daimon/core/turn/`): The turn pipeline: admission and spend caps, session preparation, the driver, each provider's runtime and how a turn ended.
 - `daimon.core.wizard` (`packages/core/daimon/core/wizard/`): Agent-authored, multi-step forms, platform-neutral: the spec, state, the one transition, screens and expiry.
 - `daimon.core.workflows` (`packages/core/daimon/core/workflows/`): Workflows: the spec, the run engine and its steps, triggers, waits and approvals, delivery, access and the run ledger.
+- `daimon.core.workspace_file` (`packages/core/daimon/core/workspace_file/`): A workspace's own file: its groups of people and who reads each add-on's shared results, planned against the head, applied as a revision and exported.
 
 ## This file
 

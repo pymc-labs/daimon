@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 from daimon.core.ids import RecordId
 from daimon.data.embed import checked_embedding
+from daimon.data.store.read import RECORDS_VIEW
 from daimon.data.store.roles import reader_role
 from daimon.data.store.write import all_rows, first_row
 from pydantic import BaseModel, ConfigDict
@@ -35,13 +36,15 @@ VECTORS_VIEW = "data.chunk_vectors_v"
 @dataclass(frozen=True, slots=True)
 class Hit:
     """One readable day that matched: its id and title, the part of it that matched best (one
-    of its chunks), and that part's score in its arm (higher is better; the two arms' scores
-    are not comparable)."""
+    of its chunks), that part's score in its arm (higher is better; the two arms' scores are
+    not comparable), and the id of the day's access expression (``acl``), which says why it
+    was readable."""
 
     id: RecordId
     title: str
     text: str
     score: float
+    acl: int
 
 
 class _HitRow(BaseModel):
@@ -51,16 +54,22 @@ class _HitRow(BaseModel):
     title: str
     chunk_text: str
     score: float
+    acl: int
 
     def hit(self) -> Hit:
-        return Hit(self.record_id, self.title, self.chunk_text, self.score)
+        return Hit(self.record_id, self.title, self.chunk_text, self.score, self.acl)
 
 
 async def _ranked(conn: AsyncConnection, function: str, query: str, limit: int) -> list[Hit]:
+    """The arm's hits in its order, each with its record's expression id, read from the
+    records' view in the same statement."""
     rows = await all_rows(
         conn,
         _HitRow,
-        f"SELECT record_id, title, chunk_text, score FROM {function}(:q, :n)",
+        "SELECT s.record_id, s.title, s.chunk_text, s.score, r.acl "
+        f"FROM {function}(:q, :n) WITH ORDINALITY "
+        "AS s(record_id, title, chunk_text, score, n) "
+        f"JOIN {RECORDS_VIEW} r ON r.id = s.record_id ORDER BY s.n",
         {"q": query, "n": limit},
     )
     return [row.hit() for row in rows]

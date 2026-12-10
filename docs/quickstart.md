@@ -127,4 +127,4 @@ does not support.
   production settings.
 - [Slack](slack.md), [Microsoft Teams](teams.md) and [GitHub](github.md):
   connect more platforms.
-- [Operations](operations.md): upgrades and backups.
+- [Operations](operations.md) and [Back up and recover](backups.md): upgrades and backups.

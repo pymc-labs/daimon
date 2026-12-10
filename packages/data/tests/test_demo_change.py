@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from functools import partial
 
 import pytest
 from daimon.core.audience import PUBLIC_EXPR, AudienceContext, scope
@@ -29,6 +30,7 @@ from daimon.core.changes import (
     ChangeRequest,
     Declarations,
     Receipt,
+    RecordAndCommit,
     Undeclared,
     UndoRequest,
     ask_classes,
@@ -37,7 +39,7 @@ from daimon.core.changes import (
 )
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.extend import ToolDecl
-from daimon.core.ids import ChangeId, RecordId, RoomKey, TenantId
+from daimon.core.ids import ChangeId, ReceiptId, RecordId, RoomKey, TenantId
 from daimon.data.demo_edit import (
     MAX_TITLE,
     RENAME_DAY,
@@ -48,8 +50,8 @@ from daimon.data.demo_edit import (
     TitleState,
     clean_title,
 )
-from daimon.data.read_tool import DemoRecord, read_demo_records
-from daimon.data.store import StaleRead, content_epoch
+from daimon.data.read_tool import DemoRecord
+from daimon.data.store import CallReceipt, StaleRead, content_epoch
 from daimon.testing.data_world import DataDb, World
 from daimon.testing.sources.chat_world import (
     NOW,
@@ -144,7 +146,7 @@ class Demo:
         return got
 
     async def records(self, login: str, place: RoomKey | None = None) -> list[DemoRecord]:
-        return await read_demo_records(self.engine, await self.audience(login, place))
+        return await self.world.read(await self.audience(login, place))
 
     async def titles(self, login: str, place: RoomKey | None = None) -> list[str]:
         return [r.title for r in await self.records(login, place)]
@@ -153,6 +155,11 @@ class Demo:
         """The id of the day ``login`` reads under ``title`` where they ask."""
         (found,) = [r.id for r in await self.records(login, place) if r.title == title]
         return found
+
+    def recorded(self, act: RenameDay, tool: ToolDecl) -> RecordAndCommit:
+        """How ``act``'s change records its call and commits: one call of ``tool``'s own."""
+        call = CallReceipt(ReceiptId(uuid.uuid4()), self.world.tenant_id, None, tool.name)
+        return partial(act.record_and_commit, call=call)
 
     async def rename(
         self,
@@ -169,7 +176,7 @@ class Demo:
             self.engine,
             ChangeRequest(
                 tool, CallActor(person(login)), self.world.tenant_id, day, NewTitle.of(title),
-                act, self.clock(),
+                act, self.clock(), self.recorded(act, tool),
             ),
             declared=self.declared,
         )  # fmt: skip
@@ -189,7 +196,7 @@ class Demo:
             self.engine,
             UndoRequest(
                 tool, CallActor(person(login)), self.world.tenant_id, change, act,
-                self.clock(now),
+                self.clock(now), self.recorded(act, tool),
             ),
             declared=self.declared,
         )  # fmt: skip
@@ -482,6 +489,18 @@ async def test_a_change_or_an_undo_runs_only_for_the_tool_as_declared(demo: Demo
     with pytest.raises(Undeclared):
         await demo.undo("alice", done, tool=stranger)
     assert await demo.journal() == journal and "Kickoff" in await demo.titles("alice")
+
+
+async def test_a_change_or_an_undo_cannot_leave_out_the_calls_receipt(demo: Demo) -> None:
+    """Every change the runner takes is made to a stored day, so it writes the call's receipt
+    and commits with it: a change or an undo that leaves that out cannot be asked for."""
+    act = RenameDay(await demo.audience("alice"))
+    actor, tenant_id = CallActor(person("alice")), demo.world.tenant_id
+    day, change = RecordId(uuid.uuid4()), ChangeId(uuid.uuid4())
+    with pytest.raises(TypeError):
+        ChangeRequest(RENAME_DAY, actor, tenant_id, day, NewTitle.of("x"), act, NOW)  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError):
+        UndoRequest(RENAME_DAY, actor, tenant_id, change, act, NOW)  # pyright: ignore[reportCallIssue]
 
 
 class Crash(BaseException):

@@ -24,6 +24,7 @@ _WORDS = frozenset(
         "plan-thread",
         "general",
         "build",
+        "planning",
         "finance",
         "acme-client",
         "announce",
@@ -41,8 +42,10 @@ _WORDS = frozenset(
         "client",
     }
 )
-#: Source kinds, connections and tool families the workspace's file declares.
-_SOURCES = frozenset({"discord", "discord-main", "demo", "demo-records", "notes", "notes-demo"})
+#: Source kinds, connections, tool families and their labels the workspace's file declares.
+_SOURCES = frozenset(
+    {"discord", "discord-main", "demo", "demo-records", "notes", "notes-demo", "deals"}
+)
 #: The workspace's email domains.
 _DOMAINS = frozenset({"example.com"})
 

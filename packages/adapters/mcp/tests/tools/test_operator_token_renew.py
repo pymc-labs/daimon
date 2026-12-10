@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import jwt as pyjwt
 import pytest
+from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import (
     AnthropicSettings,
@@ -161,7 +162,7 @@ async def test_a_token_without_the_scope_cannot_see_or_call_the_tool(
 
     refused, text = await _renew(app, token)
 
-    assert refused and "Unknown tool" in text, text
+    assert refused and NOT_OFFERED in text, text
     assert "renew_operator_token" not in await _tool_names(app, token)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
@@ -50,8 +51,19 @@ from sqlalchemy.pool import NullPool
 
 STORE = load_migration("data_store")
 DIRECTORY = load_migration("data_source_and_directory")
+FACTS = load_migration("identity_fact_views")
 GROUPS: tuple[str, ...] = STORE.GROUPS
-MAIN_READS: tuple[str, ...] = STORE.MAIN_READS
+#: Each view of a table of main's, and that table, from the migrations that make them: the
+#: store's (main's per-room rules) and the identity facts'.
+VIEWS_OF: dict[str, str] = {
+    view: table
+    for made_by in (STORE, FACTS)
+    for view, table in zip(made_by.MAIN_VIEWS, made_by.MAIN_READS, strict=True)
+}
+VIEW_COLUMNS: dict[str, tuple[str, ...]] = {
+    **STORE.MAIN_VIEW_COLUMNS,
+    **FACTS.MAIN_VIEW_COLUMNS,
+}
 #: The tables in `public` the store's own migrations create: the only ones in main's schema its
 #: roles may hold a grant on. The directory's and the change journal's, each under its own row
 #: rule.
@@ -171,8 +183,8 @@ async def test_the_store_login_reaches_mains_tables_only_through_their_workspace
     app: AsyncEngine, data_template: DataTemplate
 ) -> None:
     """No role of the store's, the login or any of its five groups, holds a right on any table
-    of main's. The login reads exactly the five views of main's tables (`MAIN_VIEWS`), and SQL
-    sent straight to a table of main's on it is refused."""
+    of main's. The login reads exactly the views of main's tables (`MAIN_VIEWS`), and SQL sent
+    straight to a table of main's on it, or to the accounts they name, is refused."""
     p = data_template.prefix
     roles = (data_template.app_role, *(f"{p}{g}" for g in GROUPS))
     async with app.connect() as conn:
@@ -208,25 +220,28 @@ async def test_the_store_login_reaches_mains_tables_only_through_their_workspace
                 "WHERE a.attnum > 0 AND NOT a.attisdropped "
                 "AND n.nspname || '.' || c.relname = ANY(CAST(:r AS text[])) ORDER BY a.attnum"
             ),
-            {"r": [*MAIN_VIEWS, *(f"public.{t}" for t in MAIN_READS)]},
+            {"r": [*VIEWS_OF, *(f"public.{t}" for t in VIEWS_OF.values())]},
         )
-        named: dict[str, tuple[str, ...]] = STORE.MAIN_VIEW_COLUMNS
         shapes: dict[str, dict[str, str]] = {}
         for relation, column, kind in columns.tuples():
             shapes.setdefault(relation, {})[column] = kind
-        for view, table in zip(MAIN_VIEWS, MAIN_READS, strict=True):
-            assert tuple(shapes.get(view, {})) == named[view], view
+        for view, table in VIEWS_OF.items():
+            assert tuple(shapes.get(view, {})) == VIEW_COLUMNS[view], view
             for column, kind in shapes[view].items():
                 assert shapes[f"public.{table}"].get(column) == kind, f"{view}.{column}"
-    assert MAIN_VIEWS == STORE.MAIN_VIEWS == tuple(f"data.ws_{t}" for t in MAIN_READS)
-    for table in MAIN_READS:
+    assert tuple(VIEWS_OF) == MAIN_VIEWS
+    assert all(view.startswith("data.ws_") for view in MAIN_VIEWS), "a name of its own"
+    for table in (*VIEWS_OF.values(), "accounts"):
         with pytest.raises(DBAPIError, match="permission denied"):
             async with app.begin() as conn:
                 await conn.execute(text(f"SELECT count(*) FROM public.{table}"))
 
 
 async def _main_rows(owner: AsyncEngine, tenant_id: TenantId) -> None:
-    """A row of the workspace in each of main's five tables, written by main's own login."""
+    """A row of the workspace in each of main's tables that a view shows, and the account
+    they name, written by main's own login. Every workspace has the same platform id, link
+    and group, so only the workspace tells them apart."""
+    names = {"t": tenant_id, "a": uuid.uuid4()}
     async with owner.begin() as conn:
         for sql in (
             "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, '{}')",
@@ -235,8 +250,18 @@ async def _main_rows(owner: AsyncEngine, tenant_id: TenantId) -> None:
             "INSERT INTO discord_audience_state (tenant_id, complete) VALUES (:t, true)",
             "INSERT INTO discord_channel_audience (tenant_id, channel_id, contained, narrow, "
             "generation, computed_at) VALUES (:t, '1', true, false, 1, now())",
+            "INSERT INTO accounts (id, tenant_id) VALUES (:a, :t)",
+            "INSERT INTO platform_principals (tenant_id, platform, external_id, account_id) "
+            "VALUES (:t, 'discord', '1001', :a)",
+            "INSERT INTO cli_principals (id, tenant_id, os_user, account_id) "
+            "VALUES (gen_random_uuid(), :t, 'alice', :a)",
+            "INSERT INTO account_identities (tenant_id, account_id, provider, subject, proof) "
+            "VALUES (:t, :a, 'notes', 'u-alice', 'admin')",
+            "INSERT INTO workspace_file_revisions (tenant_id, revision, body, groups, digest, "
+            "applied_by) VALUES (:t, 1, '{}', jsonb_build_object('finance', jsonb_build_array("
+            "CAST(CAST(:a AS uuid) AS text))), 'd', 'test')",
         ):
-            await conn.execute(text(sql), {"t": tenant_id})
+            await conn.execute(text(sql), names)
 
 
 async def test_a_workspace_view_shows_only_the_workspace_the_transaction_names(
@@ -583,7 +608,8 @@ async def _run_as(engine: AsyncEngine, statements: list[str]) -> None:
 
 
 async def _main_views(su: AsyncEngine, app_group: str) -> int | None:
-    """The views of main's tables that exist; none of main's tables is ever granted."""
+    """The store migration's views of main's tables that exist; none of main's tables is
+    ever granted."""
     async with su.connect() as conn:
         granted = await conn.execute(
             text(
@@ -596,7 +622,7 @@ async def _main_views(su: AsyncEngine, app_group: str) -> int | None:
         assert granted.scalar() == 0
         made = await conn.execute(
             text("SELECT count(to_regclass(v)) FROM unnest(CAST(:v AS text[])) AS v"),
-            {"v": list(MAIN_VIEWS)},
+            {"v": list(STORE.MAIN_VIEWS)},
         )
         return made.scalar()
 
@@ -647,7 +673,7 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
         for action, revision, made in one_step:
             await migrate(t, name, action, revision)
             assert await _directory(su) == made, f"one step: after the {action}"
-            assert await _main_views(su, t.group("daimon_app")) == len(MAIN_VIEWS)
+            assert await _main_views(su, t.group("daimon_app")) == len(STORE.MAIN_VIEWS)
             assert await _grants(su, me) == held, "one step takes back nothing"
         # Whatever the template's own upgrade lent, a downgrade leaves no grant of the upgrade.
         await migrate(t, name, "downgrade", down)
@@ -666,7 +692,7 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
             assert _lent(grants, me) == lent, f"after the {action}"
             assert {g for g in grants if g[1] != me} == others, f"after the {action}"
             assert await _directory(su) == (EVERY if action == "upgrade" else 0)
-        assert await _main_views(su, t.group("daimon_app")) == len(MAIN_VIEWS)
+        assert await _main_views(su, t.group("daimon_app")) == len(STORE.MAIN_VIEWS)
         assert await _recorded(su) == 2
         # Revoked by hand; revoked by hand and made again, a new grant of the same shape.
         again = f"GRANT {given} TO {me} WITH INHERIT FALSE, SET TRUE GRANTED BY {me}"
@@ -761,7 +787,7 @@ async def test_a_downgrade_by_another_login_is_refused_before_it_changes_anythin
         async with su.connect() as conn:
             version = await conn.scalar(text("SELECT version_num FROM alembic_version"))
         assert version == start
-        assert await _main_views(su, t.group("daimon_app")) == len(MAIN_VIEWS)
+        assert await _main_views(su, t.group("daimon_app")) == len(STORE.MAIN_VIEWS)
         assert await _grants(su, t.migrate_role) == before
     finally:
         await su.dispose()

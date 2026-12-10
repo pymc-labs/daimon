@@ -193,7 +193,7 @@ paragraph; these rules stop that.
 `scripts/check_docs.py` enforces the budgets in CI.
 
 **Generated pages.** `docs/configuration.md`, `docs/mcp-tools.md`,
-`docs/features.md`, `docs/code-map.md` and `docs/llms.txt` are built by the docs workflow and the
+`docs/features.md` and its category pages (`docs/features-*.md`), `docs/code-map.md` and `docs/llms.txt` are built by the docs workflow and the
 image build from `scripts/generate_*.py` (a setting's `description=`, a tool's
 docstring, the feature registry, `architecture.toml` via `generate_architecture.py`, the nav); never commit them. `.env.example` is committed: re-run
 `scripts/generate_env_example.py`, and on a merge conflict take either side and
@@ -237,7 +237,8 @@ docstrings and comments; history goes in a changelog fragment and the PR.
 | install, Compose, images, storage | `docs/self-hosting.md` |
 | model backends, OpenAI, Gemini | `docs/providers.md` |
 | self-hosted harness | `docs/self-hosted-harness.md` |
-| upgrades, backups, logs, audit | `docs/operations.md` |
+| upgrades, logs, audit | `docs/operations.md` |
+| backups, restore, workspace moves, key encryption | `docs/backups.md` |
 | operator tokens, their scopes and renewal | `docs/operator-tokens.md` |
 | Slack, Teams, GitHub, MCP servers, plugin | the page under Connect |
 | `defaults/` and seeded agents | `docs/defaults.md`, `defaults/README.md` |

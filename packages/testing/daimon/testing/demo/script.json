@@ -1,12 +1,322 @@
 {
-  "turns": [
+  "in_no_receipt": [
+    "draft plan",
+    "todo list",
+    "deal sheet"
+  ],
+  "steps": [
+    {
+      "run": [
+        "workspace-file",
+        "plan",
+        "files/first-1.yaml"
+      ],
+      "has": [
+        "alice is discord:1001",
+        "alice gains finance",
+        "notes is turned on",
+        "deals in notes is read by finance"
+      ],
+      "save": {
+        "first_1": "--confirm ([0-9a-f]{16})"
+      }
+    },
+    {
+      "run": [
+        "workspace-file",
+        "apply",
+        "files/first-1.yaml",
+        "--confirm",
+        "${first_1}"
+      ],
+      "has": [
+        "Applied revision 1 of discord:100."
+      ]
+    },
+    {
+      "run": [
+        "addons",
+        "bind",
+        "notes",
+        "{first}",
+        "notes-demo",
+        "--set",
+        "endpoint=notes://demo"
+      ],
+      "has": [
+        "Bound notes-demo to notes"
+      ]
+    },
+    {
+      "run": [
+        "identity",
+        "link",
+        "{first}",
+        "alice",
+        "notes::u-alice"
+      ],
+      "has": [
+        "alice (discord:1001) is notes::u-alice."
+      ]
+    },
+    {
+      "run": [
+        "identity",
+        "link",
+        "{first}",
+        "bob",
+        "notes::u-bob"
+      ],
+      "has": [
+        "bob (discord:1002) is notes::u-bob."
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "dm",
+      "offered": {
+        "has": [
+          "find_notes",
+          "read_demo_records"
+        ]
+      },
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "draft plan",
+            "deal sheet"
+          ],
+          "lacks": [
+            "todo list"
+          ],
+          "receipt": "alice in her dm"
+        }
+      ]
+    },
+    {
+      "person": "bob",
+      "place": "dm",
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "todo list"
+          ],
+          "lacks": [
+            "deal sheet",
+            "draft plan"
+          ],
+          "receipt": "bob in his dm"
+        }
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "planning",
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "Nothing here is readable for everyone in this conversation."
+          ],
+          "lacks": [
+            "draft plan",
+            "todo list",
+            "deal sheet"
+          ],
+          "receipt": "alice in planning"
+        }
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "general",
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "Nothing here is readable for everyone in this conversation."
+          ],
+          "lacks": [
+            "draft plan",
+            "todo list",
+            "deal sheet"
+          ],
+          "receipt": "alice in general"
+        }
+      ]
+    },
+    {
+      "run": [
+        "workspace-file",
+        "plan",
+        "files/first-2.yaml"
+      ],
+      "has": [
+        "bob gains finance"
+      ],
+      "save": {
+        "first_2": "--confirm ([0-9a-f]{16})"
+      }
+    },
+    {
+      "run": [
+        "workspace-file",
+        "apply",
+        "files/first-2.yaml"
+      ],
+      "exit": 1,
+      "has": [
+        "bob gains finance",
+        "Nothing was applied."
+      ],
+      "lacks": [
+        "Applied revision"
+      ]
+    },
+    {
+      "run": [
+        "workspace-file",
+        "export",
+        "{first}"
+      ],
+      "has": [
+        "parent: 1"
+      ]
+    },
+    {
+      "run": [
+        "workspace-file",
+        "apply",
+        "files/first-2.yaml",
+        "--confirm",
+        "${first_2}"
+      ],
+      "has": [
+        "Applied revision 2 of discord:100."
+      ]
+    },
+    {
+      "person": "bob",
+      "place": "dm",
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "todo list",
+            "deal sheet"
+          ],
+          "lacks": [
+            "draft plan"
+          ],
+          "receipt": "bob in finance"
+        }
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "planning",
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "deal sheet"
+          ],
+          "lacks": [
+            "draft plan",
+            "todo list"
+          ],
+          "receipt": "alice in planning with bob in finance"
+        }
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "general",
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "Nothing here is readable for everyone in this conversation."
+          ],
+          "lacks": [
+            "draft plan",
+            "todo list",
+            "deal sheet"
+          ]
+        }
+      ]
+    },
+    {
+      "run": [
+        "identity",
+        "unlink",
+        "{first}",
+        "bob",
+        "notes:"
+      ],
+      "has": [
+        "bob (discord:1002) is no longer linked at notes:."
+      ]
+    },
+    {
+      "person": "bob",
+      "place": "dm",
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "deal sheet",
+            "Your notes account isn't connected yet. Ask an admin to connect it."
+          ],
+          "lacks": [
+            "todo list",
+            "draft plan"
+          ]
+        }
+      ]
+    },
+    {
+      "run": [
+        "workspace-file",
+        "apply",
+        "files/first-3.yaml"
+      ],
+      "has": [
+        "bob loses finance",
+        "Applied revision 3 of discord:100."
+      ]
+    },
+    {
+      "person": "bob",
+      "place": "dm",
+      "calls": [
+        {
+          "tool": "find_notes",
+          "has": [
+            "Nothing here is readable for everyone in this conversation.",
+            "Your notes account isn't connected yet. Ask an admin to connect it."
+          ],
+          "lacks": [
+            "draft plan",
+            "todo list",
+            "deal sheet"
+          ]
+        }
+      ]
+    },
     {
       "person": "alice",
       "place": "dm",
       "calls": [
         {
           "tool": "read_demo_records",
-          "has": ["hello all", "offsite budget", "private note"],
+          "has": [
+            "hello all",
+            "offsite budget",
+            "private note"
+          ],
           "save": {
             "build_day": "build 2026-12-05 \\(day ([0-9a-f-]{36})\\)",
             "dm_day": "alice-dm 2026-12-05 \\(day ([0-9a-f-]{36})\\)"
@@ -14,15 +324,33 @@
         },
         {
           "tool": "read_demo_records",
-          "args": {"query": "budget", "limit": 1},
-          "has": ["build 2026-12-05 (day ${build_day})", "offsite budget"],
-          "lacks": ["hello all", "private note"]
+          "args": {
+            "query": "budget",
+            "limit": 1
+          },
+          "has": [
+            "build 2026-12-05 (day ${build_day})",
+            "offsite budget"
+          ],
+          "lacks": [
+            "hello all",
+            "private note"
+          ]
         },
         {
           "tool": "read_demo_records",
-          "args": {"query": "quarterly outlook", "limit": 1},
-          "has": ["build 2026-12-05 (day ${build_day})", "offsite budget"],
-          "lacks": ["hello all", "private note"]
+          "args": {
+            "query": "quarterly outlook",
+            "limit": 1
+          },
+          "has": [
+            "build 2026-12-05 (day ${build_day})",
+            "offsite budget"
+          ],
+          "lacks": [
+            "hello all",
+            "private note"
+          ]
         }
       ]
     },
@@ -32,20 +360,47 @@
       "calls": [
         {
           "tool": "read_demo_records",
-          "has": ["hello all"],
-          "lacks": ["offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"]
+          "has": [
+            "hello all"
+          ],
+          "lacks": [
+            "offsite budget",
+            "private note",
+            "build 2026",
+            "alice-dm",
+            "${build_day}",
+            "${dm_day}"
+          ]
         },
         {
           "tool": "read_demo_records",
-          "args": {"query": "offsite budget"},
-          "has": ["hello all"],
-          "lacks": ["offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"]
+          "args": {
+            "query": "offsite budget"
+          },
+          "has": [
+            "hello all"
+          ],
+          "lacks": [
+            "offsite budget",
+            "private note",
+            "build 2026",
+            "alice-dm",
+            "${build_day}",
+            "${dm_day}"
+          ]
         },
         {
           "tool": "rename_demo_record",
-          "args": {"day": "${build_day}", "title": "Mine"},
-          "has": ["can't find that among the things you may change here"],
-          "lacks": ["Renamed"]
+          "args": {
+            "day": "${build_day}",
+            "title": "Mine"
+          },
+          "has": [
+            "can't find that among the things you may change here"
+          ],
+          "lacks": [
+            "Renamed"
+          ]
         }
       ]
     },
@@ -55,21 +410,46 @@
       "calls": [
         {
           "tool": "read_demo_records",
-          "has": ["hello all"],
-          "lacks": ["offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"],
-          "save": {"general_day": "general 2026-12-05 \\(day ([0-9a-f-]{36})\\)"}
+          "has": [
+            "hello all"
+          ],
+          "lacks": [
+            "offsite budget",
+            "private note",
+            "build 2026",
+            "alice-dm",
+            "${build_day}",
+            "${dm_day}"
+          ],
+          "save": {
+            "general_day": "general 2026-12-05 \\(day ([0-9a-f-]{36})\\)"
+          }
         },
         {
           "tool": "rename_demo_record",
-          "args": {"day": "${general_day}", "title": "Launch week"},
-          "has": ["Renamed \"general 2026-12-05\" to \"Launch week\""],
-          "save": {"rename": "\\(change ([0-9a-f-]{36})\\)"}
+          "args": {
+            "day": "${general_day}",
+            "title": "Launch week"
+          },
+          "has": [
+            "Renamed \"general 2026-12-05\" to \"Launch week\""
+          ],
+          "save": {
+            "rename": "\\(change ([0-9a-f-]{36})\\)"
+          }
         },
         {
           "tool": "rename_demo_record",
-          "args": {"day": "${general_day}", "title": "Launch week"},
-          "has": ["already called \"Launch week\""],
-          "lacks": ["(change"]
+          "args": {
+            "day": "${general_day}",
+            "title": "Launch week"
+          },
+          "has": [
+            "already called \"Launch week\""
+          ],
+          "lacks": [
+            "(change"
+          ]
         }
       ]
     },
@@ -79,14 +459,29 @@
       "calls": [
         {
           "tool": "read_demo_records",
-          "has": ["Launch week (day ${general_day})"],
-          "lacks": ["offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"]
+          "has": [
+            "Launch week (day ${general_day})"
+          ],
+          "lacks": [
+            "offsite budget",
+            "private note",
+            "build 2026",
+            "alice-dm",
+            "${build_day}",
+            "${dm_day}"
+          ]
         },
         {
           "tool": "undo_change",
-          "args": {"change": "${rename}"},
-          "has": ["can't undo that rename here"],
-          "lacks": ["Put the title back"]
+          "args": {
+            "change": "${rename}"
+          },
+          "has": [
+            "can't undo that rename here"
+          ],
+          "lacks": [
+            "Put the title back"
+          ]
         }
       ]
     },
@@ -96,8 +491,12 @@
       "calls": [
         {
           "tool": "undo_change",
-          "args": {"change": "${rename}"},
-          "has": ["Put the title back to \"general 2026-12-05\""]
+          "args": {
+            "change": "${rename}"
+          },
+          "has": [
+            "Put the title back to \"general 2026-12-05\""
+          ]
         }
       ]
     },
@@ -107,8 +506,168 @@
       "calls": [
         {
           "tool": "read_demo_records",
-          "has": ["general 2026-12-05 (day ${general_day})"],
-          "lacks": ["Launch week", "offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"]
+          "has": [
+            "general 2026-12-05 (day ${general_day})"
+          ],
+          "lacks": [
+            "Launch week",
+            "offsite budget",
+            "private note",
+            "build 2026",
+            "alice-dm",
+            "${build_day}",
+            "${dm_day}"
+          ]
+        }
+      ]
+    },
+    {
+      "after": "alice in her dm",
+      "outcome": "released",
+      "items": [
+        {
+          "owner": "alice"
+        },
+        {
+          "label": "deals"
+        }
+      ],
+      "revision": 1,
+      "place": "dm"
+    },
+    {
+      "after": "bob in his dm",
+      "outcome": "released",
+      "items": [
+        {
+          "owner": "bob"
+        }
+      ],
+      "revision": 1,
+      "place": "dm"
+    },
+    {
+      "after": "alice in planning",
+      "outcome": "nothing",
+      "revision": 1,
+      "place": "planning"
+    },
+    {
+      "after": "alice in general",
+      "outcome": "nothing",
+      "revision": 1,
+      "place": "general"
+    },
+    {
+      "after": "bob in finance",
+      "outcome": "released",
+      "items": [
+        {
+          "owner": "bob"
+        },
+        {
+          "label": "deals"
+        }
+      ],
+      "revision": 2,
+      "place": "dm"
+    },
+    {
+      "after": "alice in planning with bob in finance",
+      "outcome": "released",
+      "items": [
+        {
+          "label": "deals"
+        }
+      ],
+      "revision": 2,
+      "place": "planning"
+    },
+    {
+      "run": [
+        "workspace-file",
+        "plan",
+        "files/second-1.yaml"
+      ],
+      "has": [
+        "alice gains finance",
+        "notes is turned on"
+      ],
+      "save": {
+        "second_1": "--confirm ([0-9a-f]{16})"
+      }
+    },
+    {
+      "run": [
+        "workspace-file",
+        "apply",
+        "files/second-1.yaml",
+        "--confirm",
+        "${second_1}"
+      ],
+      "has": [
+        "Applied revision 1 of discord:300."
+      ]
+    },
+    {
+      "run": [
+        "addons",
+        "bindings",
+        "{second}"
+      ],
+      "has": [
+        "No add-on bindings in this workspace."
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "dm",
+      "workspace": "second",
+      "offered": {
+        "lacks": [
+          "find_notes"
+        ]
+      },
+      "calls": [
+        {
+          "tool": "find_notes",
+          "refused": true,
+          "lacks": [
+            "draft plan",
+            "todo list",
+            "deal sheet"
+          ],
+          "not_offered": true
+        }
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "dm",
+      "server": "off",
+      "offered": {
+        "lacks": [
+          "find_notes",
+          "read_demo_records",
+          "rename_demo_record",
+          "undo_change"
+        ]
+      },
+      "calls": [
+        {
+          "tool": "find_notes",
+          "refused": true,
+          "lacks": [
+            "draft plan",
+            "todo list",
+            "deal sheet"
+          ],
+          "not_offered": true
+        },
+        {
+          "tool": "read_demo_records",
+          "refused": true,
+          "turned_off": "demo_workspace"
         }
       ]
     }

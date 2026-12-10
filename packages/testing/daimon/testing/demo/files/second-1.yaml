@@ -1,0 +1,11 @@
+# The demo's second workspace, its first file: the same lines as the first workspace's, naming
+# the same connection, which no operator has bound here.
+workspace: discord:300
+groups:
+  finance:
+    people: [alice]
+tool_families:
+  - key: notes
+    connection: notes-demo
+    readers:
+      deals: {groups: [finance], why: finance reads the deal sheets}

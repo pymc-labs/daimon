@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 #: The migration the store's tests stop at: the latest the store's reads depend on, so a later
 #: one cannot change what they see.
-STORE_MIGRATION = "change_journal"
+STORE_MIGRATION = "read_receipts"
 
 
 @pytest_asyncio.fixture(scope="session")

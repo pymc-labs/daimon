@@ -14,9 +14,10 @@ build it, and it is never committed. The repo root is not an area: its `CLAUDE.m
 hand-written and never touched here. Links and line endings are the same on every OS.
 
 It also fails a subpackage directly in `daimon/core/` that no entry names, an entry whose
-folder does not exist, a `start_at` file that does not exist, and a `terms` key the
-glossary lacks. It prints one line per finding (the rule, `file:line`, the fix) and exits
-1 on any, 0 when clean. Stdlib only.
+folder does not exist, a `start_at` file that does not exist or is a test (the image builds
+the guides, and `.dockerignore` leaves the tests out), and a `terms` key the glossary lacks.
+It prints one line per finding (the rule, `file:line`, the fix) and exits 1 on any, 0 when
+clean. Stdlib only.
 """
 
 from __future__ import annotations
@@ -276,6 +277,10 @@ def _area_findings(root: Path, area: Area, glossary: set[str]) -> list[Finding]:
         if not (root / name).is_file():
             what = f'[area."{area.key}"] starts a change at `{name}`, which does not exist'
             fix = "correct the path in `start_at`, from the repo root"
+            found.append(Finding("start file", SOURCE, area.line, what, fix))
+        elif "tests" in Path(name).parts:
+            what = f'[area."{area.key}"] starts a change at `{name}`, a test the image leaves out'
+            fix = "start at the code it tests: the image builds the guides and holds no tests"
             found.append(Finding("start file", SOURCE, area.line, what, fix))
     return found
 

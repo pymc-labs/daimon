@@ -1,8 +1,8 @@
 """The import contracts of `daimon.core.extend`, proved on a made-up tree.
 
 The contracts are read from `pyproject.toml`, so the lines proved are the lines
-`lint-imports` runs on the repo. The tree holds only the modules they name. Each case runs
-`lint-imports` once, a few tenths of a second.
+`lint-imports` runs on the repo. The tree holds only the modules they name, a made-up
+`sqlalchemy` among them. Each case runs `lint-imports` once, a few tenths of a second.
 """
 
 import tomllib
@@ -14,13 +14,27 @@ from daimon.testing.import_contracts import Contract, OptionValue, check_contrac
 PYPROJECT = Path(__file__).resolve().parents[4] / "pyproject.toml"
 PACKAGE = "daimon.core.extend"
 
-#: Shaped like the repo: the declarations import errors, and the tool safety check
-#: imports them from the package.
+#: Shaped like the repo: the declarations import errors, the add-on interface imports the id
+#: kit, the tool safety check and a store import from the package, and the runtime and the
+#: stores the interface must not reach exist beside it.
 TREE = {
     "daimon/core/errors.py": "class DaimonError(Exception):\n    pass\n",
-    "daimon/core/extend/__init__.py": "from daimon.core.extend.decl import ToolDecl\n",
+    "daimon/core/ids.py": "from daimon.core.errors import DaimonError\n",
+    "daimon/core/extend/__init__.py": (
+        "from daimon.core.extend.decl import ToolDecl\n"
+        "from daimon.core.extend.addons import FamilyDecl\n"
+        "from daimon.core.extend.loader import installed\n"
+    ),
     "daimon/core/extend/decl.py": "from daimon.core.errors import DaimonError\n",
+    "daimon/core/extend/addons.py": "from daimon.core.ids import DaimonError\n",
+    "daimon/core/extend/conformance.py": "from daimon.core.extend.addons import DaimonError\n",
+    "daimon/core/extend/loader.py": "from daimon.core.extend import conformance\n",
     "daimon/core/tool_safety.py": "from daimon.core.extend import ToolDecl\n",
+    "daimon/core/stores/addon_bindings.py": "from daimon.core.extend import FamilyDecl\n",
+    "daimon/core/db.py": "import sqlalchemy\n",
+    "daimon/data/__init__.py": "",
+    "daimon/adapters/__init__.py": "",
+    "sqlalchemy/__init__.py": "",
 }
 
 
@@ -50,7 +64,7 @@ def _package_contracts() -> dict[str, Contract]:
 @pytest.fixture(scope="module")
 def contracts() -> dict[str, Contract]:
     found = _package_contracts()
-    assert set(found) == {"layers", "protected"}, "a layers line and a protected line"
+    assert set(found) == {"layers", "protected", "forbidden"}, "a line of each kind"
     return found
 
 
@@ -61,15 +75,31 @@ def test_the_package_contracts_hold_on_a_tree_shaped_like_the_repo(
     assert results.broken == ()
 
 
-def test_an_import_of_the_declaration_module_from_outside_the_package_breaks_one(
-    tmp_path: Path, contracts: dict[str, Contract]
+@pytest.mark.parametrize("inner", ["decl", "addons", "loader"])
+def test_an_import_of_an_inner_module_from_outside_the_package_breaks_one(
+    tmp_path: Path, contracts: dict[str, Contract], inner: str
 ) -> None:
-    planted = {
-        **TREE,
-        "daimon/core/tool_safety.py": "from daimon.core.extend.decl import ToolDecl\n",
-    }
+    planted = {**TREE, "daimon/core/tool_safety.py": f"import daimon.core.extend.{inner}\n"}
     results = check_contracts(tmp_path, planted, list(contracts.values()))
     assert results.broken == (contracts["protected"].name,)
+
+
+@pytest.mark.parametrize(
+    "reached",
+    [
+        "daimon.core.stores.addon_bindings",
+        "daimon.core.db",
+        "daimon.data",
+        "daimon.adapters",
+        "sqlalchemy",
+    ],
+)
+def test_an_add_on_interface_that_imports_the_runtime_or_a_store_breaks_one(
+    tmp_path: Path, contracts: dict[str, Contract], reached: str
+) -> None:
+    planted = {**TREE, "daimon/core/extend/loader.py": f"import {reached}\n"}
+    results = check_contracts(tmp_path, planted, list(contracts.values()))
+    assert contracts["forbidden"].name in results.broken
 
 
 def test_a_declaration_that_imports_the_tool_safety_check_breaks_one(

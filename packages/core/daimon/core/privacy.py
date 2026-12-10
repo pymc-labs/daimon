@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from daimon.core.purge import PurgeReport
 
 
 class PurgePreviewRow(BaseModel):
@@ -111,6 +112,8 @@ class PurgePreview(BaseModel):
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_people: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_admin_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    # The person's accounts at outside tools (`stores.account_identities`).
+    outside_accounts: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     monitored_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     workflows: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     ops_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -124,6 +127,7 @@ class PurgePreview(BaseModel):
     mux_release_requests: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     mux_operations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     host_call_cards: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    workspace_file_revisions: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # What stays, so the confirmation can say so: conversations other people share with
     # the person (and the person's requests in them), and settlement records.
     retained_shared_conversations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -169,12 +173,14 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.microsoft_user_tokens, "saved Microsoft account"),
         (preview.web_people, "web app profile"),
         (preview.web_admin_grants, "web app admin role"),
+        (preview.outside_accounts, "account at another tool"),
         (preview.mux_slots, "saved conversation"),
         (preview.mux_journal_events, "saved conversation message"),
         (preview.host_call_cards, "approval request"),
         (preview.monitored_events, "record admins can read"),
         (preview.workflows, "workflow record"),
         (preview.ops_events, "failure record"),
+        (preview.workspace_file_revisions, "saved group list"),
     )
     parts = [
         "saved settings"
@@ -201,7 +207,7 @@ def cascade_lines(
     """
 
     def n(row: PurgePreviewRow, singular: str) -> str:
-        return f"{bold}{row.count}{bold} {singular if row.count == 1 else singular + 's'}"
+        return f"{bold}{row.count}{bold} {_plural_of(singular, row.count)}"
 
     def ex(row: PurgePreviewRow) -> str:
         return f"{code}{escape(row.example or '—')}{code}"
@@ -222,6 +228,7 @@ def cascade_lines(
             f"🧰 Forget {n(p.user_skills, 'skill')} you synced, for example {ex(p.user_skills)}",
         ),
         (p.github_user_links, f"🔗 Unlink {n(p.github_user_links, 'GitHub account')}"),
+        (p.outside_accounts, f"🔗 Unlink {n(p.outside_accounts, 'account at another tool')}"),
         (p.mcp_tokens, f"🎫 Delete {n(p.mcp_tokens, 'Daimon access token')}"),
         (p.slack_user_tokens, f"🔐 Delete {n(p.slack_user_tokens, f'saved{slack} access token')}"),
         (
@@ -246,6 +253,18 @@ def cascade_lines(
     return [line for row, line in lines if row is not None and row.count > 0]
 
 
+def _plural_of(label: str, count: int) -> str:
+    return label if count == 1 else _plural(label)
+
+
+def removed_lines(report: PurgeReport) -> list[str]:
+    """What a delete removed that every platform's message after it shows in the same words,
+    each without its platform's bullet: "2 accounts at other tools unlinked"."""
+    label = "account at another tool"
+    n = report.outside_accounts
+    return [f"{n} {_plural_of(label, n)} unlinked"] if n > 0 else []
+
+
 def summary_line(preview: PurgePreview) -> str:
     """The non-zero held-data categories, comma-joined, for the privacy panels."""
     parts = held_lines(preview)
@@ -263,6 +282,8 @@ def _plural(label: str) -> str:
         return "posts agents made for you"
     if label == "record admins can read":
         return "records admins can read"
+    if label == "account at another tool":
+        return "accounts at other tools"
     return f"{label}s"
 
 

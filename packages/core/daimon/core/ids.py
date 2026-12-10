@@ -2,7 +2,8 @@
 
 Every id has its own type here, so a signature says which id it holds: `TenantId` (a
 workspace), `AccountId`, `SourceId`, `AgentId` against `ProviderAgentId`, `SessionId`,
-`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `ChangeId`, `HolderKey` and `IdentityRef`. A raw
+`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `ReceiptId`, `ChangeId`, `HolderKey`,
+`IdentityRef` and `PlatformKey` (an install or a person by the platform's own id). A raw
 `str`, `int` or `UUID` id exists only where input is parsed, and is wrapped there. An
 existing id never changes; new
 code adds its own id to this file (`scripts/ratchet.py` checks both, and reads each
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal, NewType
 
@@ -44,6 +46,8 @@ MessageKey = NewType("MessageKey", str)
 RecordId = NewType("RecordId", uuid.UUID)
 """A record in the data store (`data.records.id`): one item a source stored, such as a chat
 room's messages for one day."""
+ReceiptId = NewType("ReceiptId", uuid.UUID)
+"""A read receipt in the data store (`data.read_receipts.id`): one call of a Demo chat tool."""
 ChangeId = NewType("ChangeId", uuid.UUID)
 """A change in the change journal (`change_journal.id`): one change a tool made on a person's
 behalf, or the undo of one."""
@@ -71,6 +75,11 @@ class InvalidId(DaimonError, ValueError):
             "no_install",
             "not_an_identity_key",
             "not_a_room_key",
+            "not_a_platform_key",
+            "unknown_platform",
+            "empty_external_id",
+            "wrong_id_shape",
+            "colon_in_workspace",
         ],
         detail: str,
     ) -> None:
@@ -113,6 +122,87 @@ class IdentityRef:
         return IdentityRef(parts[0], parts[1], parts[2])
 
 
+IdKind = Literal["workspace", "person"]
+"""What a `PlatformKey` names: a chat install or a person there."""
+
+
+@dataclass(frozen=True, slots=True)
+class IdShape:
+    """How a chat app writes one kind of its ids, and the words that describe it to a person."""
+
+    pattern: re.Pattern[str]
+    words: str
+
+
+_DIGITS = IdShape(re.compile(r"[0-9]+"), "digits")
+_UUID = IdShape(
+    re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+    "a lowercase UUID",
+)
+
+#: The one place each chat app's id shapes are declared: what Daimon stores in
+#: `tenants.external_id` (a workspace) and `platform_principals.external_id` (a person).
+#: A Discord guild or user id is digits; a Slack team id starts T (E for an Enterprise Grid
+#: organisation) and a user id U or W; a Teams organisation and a Teams person are the
+#: lowercase UUIDs of their Entra tenant and Entra object. No workspace shape holds a ':'.
+ID_SHAPES: Mapping[ChatPlatform, Mapping[IdKind, IdShape]] = {
+    "discord": {"workspace": _DIGITS, "person": _DIGITS},
+    "slack": {
+        "workspace": IdShape(
+            re.compile(r"[TE][A-Z0-9]+"), "T or E, then capital letters and digits"
+        ),
+        "person": IdShape(re.compile(r"[UW][A-Z0-9]+"), "U or W, then capital letters and digits"),
+    },
+    "teams": {"workspace": _UUID, "person": _UUID},
+}
+
+
+def _chat_app(written: str) -> ChatPlatform:
+    """The chat app `written` names, where a key's text is parsed."""
+    match written:
+        case "discord" | "slack" | "teams":
+            return written
+        case _:
+            raise InvalidId("unknown_platform", f"not a chat app Daimon knows: {written!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformKey:
+    """One thing a chat app names by its own id, written `<platform>:<external id>`: a chat
+    install (`discord:100`, a workspace's `tenants` row) or a person there
+    (`discord:1234567890`). The platform never holds a ':', so a key splits at its first one
+    and the rest is the id, which must have one of its platform's shapes (`ID_SHAPES`)."""
+
+    platform: ChatPlatform
+    external_id: str
+
+    def __post_init__(self) -> None:
+        shapes = ID_SHAPES[_chat_app(self.platform)]
+        if not self.external_id:
+            raise InvalidId("empty_external_id", f"a {self.platform} key needs an id after ':'")
+        if not any(shape.pattern.fullmatch(self.external_id) for shape in shapes.values()):
+            raise InvalidId("wrong_id_shape", f"not a {self.platform} id: {self.external_id!r}")
+
+    def key(self) -> str:
+        return f"{self.platform}:{self.external_id}"
+
+    @staticmethod
+    def parse(text: str, *, kind: IdKind | None = None) -> PlatformKey:
+        """The key `text` writes: `discord:100` is `("discord", "100")`. With `kind`, the id
+        must have that kind's shape; a workspace's id never holds a ':'."""
+        platform, colon, external_id = text.partition(":")
+        if not colon:
+            raise InvalidId("not_a_platform_key", f"not <platform>:<id>: {text!r}")
+        app = _chat_app(platform)
+        if kind == "workspace" and ":" in external_id:
+            raise InvalidId("colon_in_workspace", f"a workspace id holds no ':': {text!r}")
+        if kind is not None and not (shape := ID_SHAPES[app][kind]).pattern.fullmatch(external_id):
+            raise InvalidId(
+                "wrong_id_shape", f"a {app} {kind} id is {shape.words}: {external_id!r}"
+            )
+        return PlatformKey(app, external_id)
+
+
 def namespace_for(
     provider: str, *, workspace: str | None = None, install: TenantId | None = None
 ) -> str:
@@ -147,6 +237,12 @@ def person_identity(platform: ChatPlatform, workspace: str, user: str) -> Identi
     the namespace is `namespace_for`'s, and a Discord person is `discord::<user id>` in every
     guild."""
     return IdentityRef(platform, namespace_for(platform, workspace=workspace), user)
+
+
+def cli_identity(tenant_id: TenantId, os_user: str) -> IdentityRef:
+    """A command-line principal: the operating-system user a workspace's `daimon` command
+    runs as (`cli_principals`), namespaced by the install it belongs to."""
+    return IdentityRef("cli", namespace_for("cli", install=tenant_id), os_user)
 
 
 def _check_provider(provider: str) -> None:

@@ -15,6 +15,7 @@ Free async functions over the core tables, returning the Pydantic types in `stor
 ## Where to start a change
 
 - Config cascade: `packages/core/daimon/core/stores/scoped_config_read.py`, `packages/core/daimon/core/scope.py`
+- A person's links to their accounts at outside tools: `packages/core/daimon/core/stores/account_identities.py`, `packages/adapters/cli/daimon/adapters/cli/commands/identity.py`
 
 ## Rules
 

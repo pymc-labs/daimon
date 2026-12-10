@@ -110,6 +110,11 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         )
         self._running_step = running_step
 
+    @property
+    def tool_names(self) -> frozenset[str]:
+        """The names of the two tools the search adds: search, and the call by name."""
+        return frozenset({self._search_tool_name, self._call_tool_name})
+
     async def _get_visible_tools(self, ctx: Context) -> Sequence[Tool]:
         """The catalog search ranks: the stock one, plus the tools listed by name.
 

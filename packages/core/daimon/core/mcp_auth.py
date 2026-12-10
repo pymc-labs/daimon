@@ -54,6 +54,15 @@ from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
+def captured_tool_list(*, surface: McpTokenSurface | None, anthropic_disabled: bool) -> bool:
+    """Whether a credential's turn runs with Daimon's tools listed once, when it was set up,
+    so the server must list it nothing a workspace turns on later (add-on tools): a provider
+    turn's (OpenAI or Gemini, surface `provider_turn`), whose list `template_mcp` holds the
+    server to, or a self-hosted harness's (`anthropic_disabled`). A Claude chat turn's is
+    listed what the server offers when it calls."""
+    return surface == "provider_turn" or anthropic_disabled
+
+
 def read_private_credential_bytes(path: Path) -> bytes:
     """Read bounded, explicitly owned credential bytes without following links."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)

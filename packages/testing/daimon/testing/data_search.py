@@ -76,13 +76,20 @@ async def said(world: World, chat: MadeUpChat | None = None) -> MadeUpChat:
     return chat
 
 
-async def audience(world: World, login: str, place: RoomKey) -> AudienceContext | None:
+async def audience_or_none(world: World, login: str, place: RoomKey) -> AudienceContext | None:
     """The audience of ``login`` (a world person, or a made-up Discord id) asking in
-    ``place``."""
+    ``place``; None for someone the directory does not know."""
     channel = place.rsplit(":", 1)[1]
     user = WORLD.people[login].discord_id if login in WORLD.people else login
     asked = AskedFrom("discord", WORLD.guild, channel, None, user)
     return await build_audience(world.engine, world.tenant_id, asked, now=NOW)
+
+
+async def audience(world: World, login: str, place: RoomKey) -> AudienceContext:
+    """``audience_or_none`` for someone the directory knows."""
+    got = await audience_or_none(world, login, place)
+    assert got is not None, (login, place)
+    return got
 
 
 def titles(records: Sequence[DemoRecord]) -> list[str]:

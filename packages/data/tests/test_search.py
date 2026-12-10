@@ -11,18 +11,18 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import timedelta
+from dataclasses import replace
 
 import pytest
 from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.ids import HolderKey, RecordId, RoomKey
 from daimon.data.embed import BadEmbedding, Embedder
-from daimon.data.read_tool import read_demo_records
 from daimon.data.store import Hit, StaleRead, content_epoch, delete_records, embed_pending
 from daimon.data.store import search as search_module
 from daimon.testing.data_search import (
     DM,
     audience,
+    audience_or_none,
     embed_all,
     has_vectors,
     said,
@@ -368,7 +368,7 @@ async def test_both_arms_of_a_search_rest_on_one_read_decision(
     await said(world)
     await embed_all(world)
     asker = await audience(world, "alice", DM)
-    every = await read_demo_records(world.engine, asker, query="launch", embedder=MadeUpEmbedder())
+    every = await world.read(asker, query="launch", embedder=MadeUpEmbedder())
     assert sorted(titles(every)) == [
         "alice-dm 2026-12-05",
         "build 2026-12-05",
@@ -385,7 +385,7 @@ async def test_both_arms_of_a_search_rest_on_one_read_decision(
             await delete("build 2026-12-05")
             return await super().embed(texts)
 
-    got = await read_demo_records(world.engine, asker, query="launch", embedder=DeletesMeanwhile())
+    got = await world.read(asker, query="launch", embedder=DeletesMeanwhile())
     assert sorted(titles(got)) == ["alice-dm 2026-12-05", "general 2026-12-05"]
     if not vectors:
         return
@@ -397,7 +397,7 @@ async def test_both_arms_of_a_search_rest_on_one_read_decision(
     event.listen(world.engine.sync_engine, "after_cursor_execute", between_the_arms)
     try:
         with pytest.raises(StaleRead):
-            await read_demo_records(world.engine, asker, query="launch", embedder=MadeUpEmbedder())
+            await world.read(asker, query="launch", embedder=MadeUpEmbedder())
     finally:
         event.remove(world.engine.sync_engine, "after_cursor_execute", between_the_arms)
 
@@ -411,10 +411,10 @@ async def test_a_query_that_cannot_be_embedded_returns_the_word_matches(
     await said(world)
     await embed_all(world)
     asker = await audience(world, "alice", DM)
-    by_words_only = await read_demo_records(world.engine, asker, query="budget")
+    by_words_only = await world.read(asker, query="budget")
     assert titles(by_words_only) == ["alice-dm 2026-12-05"]
     with capture_logs() as logs:
-        got = await read_demo_records(world.engine, asker, query="budget", embedder=broken)
+        got = await world.read(asker, query="budget", embedder=broken)
     assert got == by_words_only
     assert [(e["event"], e["error"]) for e in logs] == [("query_embedding_failed", kind)]
     assert "budget" not in repr(logs), "the query's words are not logged"
@@ -442,7 +442,7 @@ async def test_a_search_by_meaning_that_fails_keeps_the_word_matches(
     await said(world)
     await embed_all(world)
     asker = await audience(world, "alice", DM)
-    by_words_only = await read_demo_records(world.engine, asker, query="budget")
+    by_words_only = await world.read(asker, query="budget")
     if failure == "embedding_refused":
 
         def refuse(numbers: Sequence[float]) -> tuple[float, ...]:
@@ -453,9 +453,7 @@ async def test_a_search_by_meaning_that_fails_keeps_the_word_matches(
     event.listen(engine, "before_cursor_execute", fail_by_meaning, retval=True)
     try:
         with capture_logs() as logs:
-            got = await read_demo_records(
-                world.engine, asker, query="budget", embedder=MadeUpEmbedder()
-            )
+            got = await world.read(asker, query="budget", embedder=MadeUpEmbedder())
     finally:
         event.remove(engine, "before_cursor_execute", fail_by_meaning)
     assert got == by_words_only
@@ -479,7 +477,7 @@ async def test_a_search_by_meaning_that_fails_still_refuses_a_stale_context(
     await said(world)
     await embed_all(world)
     asker = await audience(world, "alice", DM)
-    [day] = await read_demo_records(world.engine, asker, query="budget")
+    [day] = await world.read(asker, query="budget")
 
     async def delete() -> None:
         async with world.engine.begin() as conn:
@@ -494,11 +492,11 @@ async def test_a_search_by_meaning_that_fails_still_refuses_a_stale_context(
     event.listen(engine, "before_cursor_execute", fail_by_meaning, retval=True)
     try:
         with pytest.raises(StaleRead):
-            await read_demo_records(world.engine, asker, query="budget", embedder=MadeUpEmbedder())
+            await world.read(asker, query="budget", embedder=MadeUpEmbedder())
     finally:
         event.remove(engine, "before_cursor_execute", fail_by_meaning)
         event.remove(engine, "after_cursor_execute", between_the_arms)
-    assert await read_demo_records(world.engine, asker, query="budget") == []
+    assert await world.read(asker, query="budget") == []
 
 
 async def test_no_query_reads_as_before(world: World) -> None:
@@ -506,19 +504,19 @@ async def test_no_query_reads_as_before(world: World) -> None:
     text, as the read did before search."""
     await said(world)
     asker = await audience(world, "alice", DM)
-    before = await read_demo_records(world.engine, asker)
+    before = await world.read(asker)
     assert len(before) == 3
     for query in (None, "", "   "):
         for embedder in (None, MadeUpEmbedder()):
-            got = await read_demo_records(world.engine, asker, query=query, embedder=embedder)
+            got = await world.read(asker, query=query, embedder=embedder)
             assert got == before, (query, embedder)
 
 
 async def test_a_query_through_the_read_tool_follows_the_audience(world: World) -> None:
     """The same query from each asker and place: in a room, only what every reader of the room
-    may read; in alice's direct chat, all she may; someone the directory does not know, and
-    an audience used past its expiry, read nothing. Each day comes with the part that matched,
-    by either arm."""
+    may read; in alice's direct chat, all she may. Someone the directory does not know gets
+    no audience, and an audience used past its expiry reads nothing. Each day comes with the
+    part that matched, by either arm."""
     await said(world)
     await embed_all(world)
     asks = {
@@ -526,13 +524,12 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
         "alice in build": ("alice", WORLD.build),
         "carol in build": ("carol", WORLD.build),
         "bob in general": ("bob", WORLD.general),
-        "a stranger in general": ("4242", WORLD.general),
     }
     found: dict[str, list[list[str]]] = {}
     for name, (login, place) in asks.items():
         asker = await audience(world, login, place)
         for embedder in (None, MadeUpEmbedder()):
-            got = await read_demo_records(world.engine, asker, query="launch", embedder=embedder)
+            got = await world.read(asker, query="launch", embedder=embedder)
             found.setdefault(name, []).append(sorted(titles(got)))
     every = ["alice-dm 2026-12-05", "build 2026-12-05", "general 2026-12-05"]
     assert found == {
@@ -540,19 +537,16 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
         "alice in build": [every[1:], every[1:]],
         "carol in build": [every[1:], every[1:]],
         "bob in general": [every[2:], every[2:]],
-        "a stranger in general": [[], []],
     }
+    assert await audience_or_none(world, "4242", WORLD.general) is None, "a stranger"
     asker = await audience(world, "alice", DM)
-    assert asker is not None
-    budget = await read_demo_records(world.engine, asker, query="budget", embedder=MadeUpEmbedder())
+    budget = await world.read(asker, query="budget", embedder=MadeUpEmbedder())
     assert [(r.title, r.text) for r in budget][0] == (
         "alice-dm 2026-12-05",
         "10:00 alice: private note: launch budget\n",
     )
     with pytest.raises(StaleRead, match="expired"):
-        await read_demo_records(
-            world.engine, asker, query="launch", now=asker.valid_until + timedelta(seconds=1)
-        )
+        await world.read(replace(asker, valid_until=asker.at), query="launch")
 
 
 async def test_search_in_a_room_never_ranks_what_the_room_may_not_read(world: World) -> None:
@@ -572,9 +566,7 @@ async def test_search_in_a_room_never_ranks_what_the_room_may_not_read(world: Wo
         asker = await audience(world, "alice", place)
         got: list[list[tuple[str, str]]] = []
         for embedder in (None, MadeUpEmbedder()):
-            records = await read_demo_records(
-                world.engine, asker, query="offsite budget", embedder=embedder
-            )
+            records = await world.read(asker, query="offsite budget", embedder=embedder)
             got.append([(r.title, r.text) for r in records])
         return got
 

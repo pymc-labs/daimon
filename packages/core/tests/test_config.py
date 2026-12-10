@@ -273,6 +273,10 @@ def test_artifacts_url_ttl_rejects_values_outside_bounds(ttl: int) -> None:
 
 def test_mcp_settings_both_unset_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """Minimal deployments keep working with MCP subtree fully unset."""
+    # A library imported by other tests may load a `.env` from a parent folder into the
+    # process environment, so the test unsets these itself.
+    monkeypatch.delenv("DAIMON_MCP__JWT_SECRET", raising=False)
+    monkeypatch.delenv("DAIMON_MCP__PUBLIC_URL", raising=False)
     monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h/d")
     monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
     settings = load_settings(_env_file=None)

@@ -66,7 +66,7 @@ api = "daimon.core.artifacts"
 
 [area."daimon.core.audience"]
 path = "packages/core/daimon/core/audience"
-purpose = "Who may read what: access expressions of holder keys that stored records carry, and the workspace a transaction names for the row rules that read it."
+purpose = "Who may read what: access expressions of holder keys that stored records carry, a person's whole identity read inside a read, the one predicate that decides it, and the workspace a transaction names for the row rules that read it."
 api = "daimon.core.audience"
 rules = [
     "An access expression is an AND of OR clauses of holder keys, with no NOT; build one with `AccessExpr.of`, which keeps it canonical.",
@@ -75,6 +75,8 @@ rules = [
 start_at = [
     { change = "What a holder key or an access expression may hold", files = ["packages/core/daimon/core/audience/access.py"] },
     { change = "What a read's audience carries: who asks, from which room, its expiry and main's per-room rule", files = ["packages/core/daimon/core/audience/context.py"] },
+    { change = "What a person's whole identity holds in a read: their accounts at outside tools, command-line principals and the file's groups, read in one statement", files = ["packages/core/daimon/core/audience/identity.py"] },
+    { change = "The one predicate a stored or a live read decides with", files = ["packages/core/daimon/core/audience/access.py"] },
 ]
 
 [area."daimon.core.broker"]
@@ -151,16 +153,23 @@ start_at = [
 
 [area."daimon.core.extend"]
 path = "packages/core/daimon/core/extend"
-purpose = "What a tool says about itself, written once: what one call does, who reads what it writes, whether it opens access and how it is undone."
+purpose = "What a tool says about itself, written once: Daimon's own tools (what one call does, who reads what it writes, whether it opens access and how it is undone), and the add-on interface a package installed beside Daimon declares a read-only tool family through."
 api = "daimon.core.extend"
 rules = [
     "A fact goes on a declaration only when the code that runs a change reads it.",
     "Whether a call reaches people outside the workspace is read from its destination, never from its effect or its name.",
     "A declaration that breaks a rule of its type is refused when it is made (`DeclarationRefused`), never when a call runs.",
-    "Other code imports the declaration types from `daimon.core.extend`, never from `daimon.core.extend.decl`.",
+    "Other code imports every name from `daimon.core.extend`, never from its inner modules; add-on tests also use `daimon.core.extend.conformance`.",
+    "Daimon's own tools' declaration (`ToolDecl`) and an add-on's read family (`FamilyDecl`) stay apart.",
+    "An add-on imports nothing of Daimon's but `daimon.core.extend`, and the interface imports no runtime and no store: the id kit, errors and Pydantic only.",
+    "A change to a public name, a field, a limit or a signature of the add-on interface bumps `API_VERSION` and pins the new shape in `packages/core/tests/extend/test_addon_interface.py`.",
 ]
 start_at = [
     { change = "Add a fact to a tool's declaration, or change what one of its values means", files = ["packages/core/daimon/core/extend/decl.py"] },
+    { change = "The add-on interface: its types, its limits and its version", files = ["packages/core/daimon/core/extend/addons.py"] },
+    { change = "Which add-ons load, and why one is refused", files = ["packages/core/daimon/core/extend/loader.py", "packages/core/daimon/core/extend/conformance.py"] },
+    { change = "The checks an add-on's own tests run, and the label meanings as cases", files = ["packages/core/daimon/core/extend/conformance.py"] },
+    { change = "An operator's binding of a family's connection in a workspace", files = ["packages/core/daimon/core/stores/addon_bindings.py", "packages/adapters/cli/daimon/adapters/cli/commands/addons.py"] },
 ]
 
 [area."daimon.core.features"]
@@ -226,6 +235,7 @@ rules = [
 ]
 start_at = [
     { change = "Config cascade", files = ["packages/core/daimon/core/stores/scoped_config_read.py", "packages/core/daimon/core/scope.py"] },
+    { change = "A person's links to their accounts at outside tools", files = ["packages/core/daimon/core/stores/account_identities.py", "packages/adapters/cli/daimon/adapters/cli/commands/identity.py"] },
 ]
 
 [area."daimon.core.turn"]
@@ -249,6 +259,25 @@ purpose = "Agent-authored, multi-step forms, platform-neutral: the spec, state, 
 path = "packages/core/daimon/core/workflows"
 purpose = "Workflows: the spec, the run engine and its steps, triggers, waits and approvals, delivery, access and the run ledger."
 
+[area."daimon.core.workspace_file"]
+path = "packages/core/daimon/core/workspace_file"
+purpose = "A workspace's own file: its groups of people and who reads each add-on's shared results, planned against the head, applied as a revision and exported."
+api = "daimon.core.workspace_file"
+rules = [
+    "The file holds only what no other setting holds; a line another setting holds is refused naming the command that sets it, and a line not built yet is refused as not supported, never ignored.",
+    "Names resolve fresh at plan time and the plan shows whom; a username that now means another account than the head held under it shows as a loss and a gain.",
+    "A gain needs the plan's digest confirmed, a loss does not; apply plans again, refuses a digest that moved, takes each planned person's erasure lock, and makes one revision whose parent is the head.",
+    "A saved revision changes in place only by an account erasure, which removes one person and sets `redacted_at`; the table's trigger refuses any other change.",
+    "Export writes each person as their platform id, with the name as a comment only.",
+    "Every caller (the commands now, a chat card later) parses, resolves, plans and applies through this area.",
+]
+start_at = [
+    { change = "What a file may say, and the sentence that refuses a line", files = ["packages/core/daimon/core/workspace_file/lines.py"] },
+    { change = "How a plan resolves names, counts gains and losses, and makes its digest", files = ["packages/core/daimon/core/workspace_file/plan.py", "packages/core/daimon/core/stores/platform_names.py"] },
+    { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0258_workspace_file_revisions.py"] },
+    { change = "What an erasure may change in a saved revision", files = ["packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/daimon/core/_workspace_file_guard.py", "packages/core/alembic/versions/0258_workspace_file_revisions.py"] },
+]
+
 # --- data -------------------------------------------------------------------------------
 
 [area."daimon.data"]
@@ -269,6 +298,8 @@ start_at = [
     { change = "The demo chat's rename of a day: its title, its locks and its undo", files = ["packages/data/daimon/data/demo_edit.py"] },
     { change = "The store's login and the check of it at start", files = ["packages/data/daimon/data/store/install.py"] },
     { change = "How a search ranks the days a reader may read, by words and by meaning", files = ["packages/data/daimon/data/store/search.py", "packages/core/alembic/versions/0256_data_search.py", "packages/data/daimon/data/read_tool.py"] },
+    { change = "An add-on's live read: fetched, decided after the fetch, recorded, then let out", files = ["packages/data/daimon/data/live_read.py"] },
+    { change = "The read receipt each call of a Demo chat tool leaves: written, kept and erased", files = ["packages/data/daimon/data/store/receipts.py", "packages/adapters/mcp/daimon/adapters/mcp/tools/receipted.py", "packages/core/daimon/core/stores/read_receipts.py"] },
     { change = "What the migrate step adds where pgvector is installed, and embeddings", files = ["packages/data/daimon/data/store/search_setup.py", "packages/data/daimon/data/store/embeddings.py", "packages/data/daimon/data/embed.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
     { change = "How the chat connector turns a room's messages into day windows", files = ["packages/data/daimon/data/connectors/chat.py"] },
@@ -296,6 +327,8 @@ purpose = "The MCP server the agent calls, plus the OAuth, webhook and hub HTTP 
 rules = ["Imports no other adapter."]
 start_at = [
     { change = "The demo chat's read, rename and undo: who asks, from where, and its retries", files = ["packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py", "packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py"] },
+    { change = "Add-on tools: the accepted catalogue, the family gate and each call", files = ["packages/core/daimon/core/features/addon_catalogue.py", "packages/adapters/mcp/daimon/adapters/mcp/middleware/family_gate.py", "packages/adapters/mcp/daimon/adapters/mcp/tools/addons.py", "packages/core/daimon/core/workspace_file/families.py"] },
+    { change = "How a call to a tool the caller is not offered reads", files = ["packages/adapters/mcp/daimon/adapters/mcp/middleware/not_offered.py"] },
     { change = "The data store's engine and its check at start", files = ["packages/adapters/mcp/daimon/adapters/mcp/data_store.py"] },
 ]
 
@@ -365,9 +398,12 @@ rules = ["Product code never imports it."]
 
 [area."daimon.testing.demo"]
 path = "packages/testing/daimon/testing/demo"
-purpose = "The demo chat as a booted stack: the seed of the test world, the scripted model and the driver that sends its calls to the real MCP server (`compose.demo.yml`)."
+purpose = "The demo chat as a booted stack: the seed of the test world, the scripted model and operator, and the driver that sends the calls to the real MCP servers and runs the real `daimon` commands (`compose.demo.yml`)."
 api = "daimon.testing.demo"
 rules = ["Product code never imports it."]
+start_at = [
+    { change = "An operator's step of the demo: the `daimon` command it runs and what it checks", files = ["packages/testing/daimon/testing/demo/operator_steps.py", "packages/testing/daimon/testing/demo/model.py", "packages/testing/daimon/testing/demo/script.json"] },
+]
 
 [area."daimon.testing.turn"]
 path = "packages/testing/daimon/testing/turn"

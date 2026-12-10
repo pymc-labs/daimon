@@ -3,4 +3,4 @@
   by the old one. `daimon deployment move-workspace external-ids` prints each
   server's old and new agent UUIDs as JSON, and `rewrite` and `check` remind the
   operator to re-point those servers before the bots start
-  ([Move to another Anthropic workspace](docs/operations.md#move-to-another-anthropic-workspace)).
+  ([Move to another Anthropic workspace](docs/backups.md#move-to-another-anthropic-workspace)).

@@ -16,9 +16,14 @@ from daimon.core.self_knowledge import sections
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs"
 # Never committed: rendered here by their generators (scripts/generate_*.py), not read from disk.
-GENERATED = {
+GENERATED: dict[str, tuple[str, ...]] = {
     "configuration.md": ("generate_config_reference", "render_reference"),
     "features.md": ("generate_feature_reference", "render"),
+    "features-model-input.md": ("generate_feature_reference", "render_category", "model_input"),
+    "features-chat.md": ("generate_feature_reference", "render_category", "chat"),
+    "features-capabilities.md": ("generate_feature_reference", "render_category", "capabilities"),
+    "features-limits.md": ("generate_feature_reference", "render_category", "limits"),
+    "features-guardrails.md": ("generate_feature_reference", "render_category", "guardrails"),
     "code-map.md": ("generate_architecture", "render_code_map"),
     "mcp-tools.md": ("generate_mcp_tool_catalogue", "render_catalogue"),
 }
@@ -41,8 +46,8 @@ def _generator(script: str) -> ModuleType:
 @functools.cache
 def _text(page: str) -> str:
     if page in GENERATED:
-        script, render = GENERATED[page]
-        return getattr(_generator(script), render)()
+        script, render, *args = GENERATED[page]
+        return getattr(_generator(script), render)(*args)
     return (DOCS / page).read_text()
 
 

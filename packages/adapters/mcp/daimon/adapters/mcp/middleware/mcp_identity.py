@@ -45,6 +45,7 @@ from daimon.adapters.mcp.middleware.held_tools import (
     narrow_to_held_tools,
     report_held_refusal,
 )
+from daimon.adapters.mcp.middleware.not_offered import not_offered
 from daimon.adapters.mcp.middleware.own_tool_set import DENIAL_REASON as OWN_TOOL_SET_DENIAL
 from daimon.adapters.mcp.middleware.own_tool_set import (
     narrow_to_own_tool_set,
@@ -664,7 +665,7 @@ class IdentityMiddleware(Middleware):
                 text, own_denial = set_refusal
                 if not own_denial:
                     # As the server answers and audits any tool it does not have.
-                    raise NotFoundError(text)
+                    not_offered(called)
                 record_denial(OWN_TOOL_SET_DENIAL)
                 raise ToolError(text)
         # Each enable appends a rule to session state, which must be this

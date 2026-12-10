@@ -1,4 +1,6 @@
-"""A workspace with a source in the data store, made and written by the app's test login.
+"""A workspace with a source in the data store, made and written by the app's test login; the
+demo chat's read as one call of its tool makes it, with that call's receipt; and the receipts
+as main's login reads them back.
 
 The demo's seed uses `World` outside pytest, so the template's module (which imports pytest) is
 imported here for its type alone."""
@@ -11,16 +13,20 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from daimon.core.audience import PUBLIC, AccessExpr, scope
-from daimon.core.ids import HolderKey, RecordId, SourceId, TenantId
+from daimon.core.audience import PUBLIC, AccessExpr, AudienceContext, scope
+from daimon.core.ids import HolderKey, ReceiptId, RecordId, SourceId, TenantId
+from daimon.data.embed import Embedder
+from daimon.data.read_tool import MAX_RECORDS, DemoRecord, read_demo_records
 from daimon.data.store import (
     CHAT_WINDOW,
+    CallReceipt,
     Publication,
     RecordIn,
     Visible,
     visible_to,
     write_record,
 )
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
@@ -38,11 +44,16 @@ class DataDb:
 
     def engine(self, role: str | None = None, *, pooled: bool = False) -> AsyncEngine:
         """An engine as ``role`` (the app's test login by default). ``pooled`` keeps one
-        connection and hands it out again, as a server's pool does."""
+        connection and hands it out again, checked before each use, as a server's pool does
+        (`daimon.core.db.build_engine`)."""
         url = self.template.url(role or self.template.app_role, self.name)
         if pooled:
             return create_async_engine(
-                url, poolclass=AsyncAdaptedQueuePool, pool_size=1, max_overflow=0
+                url,
+                poolclass=AsyncAdaptedQueuePool,
+                pool_size=1,
+                max_overflow=0,
+                pool_pre_ping=True,
             )
         return create_async_engine(url, poolclass=NullPool)
 
@@ -115,7 +126,25 @@ class World:
     async def visible_to(self, held: Set[HolderKey]) -> list[Visible]:
         """The expressions a reader holding ``held`` may see, as the store works them out."""
         async with self.engine.begin() as conn:
+            await scope(conn, self.tenant_id)
             return await visible_to(conn, self.tenant_id, held)
+
+    def call(self) -> CallReceipt:
+        """One call of the demo chat's read in this workspace, as its receipt starts."""
+        return CallReceipt(ReceiptId(uuid.uuid4()), self.tenant_id, None, "read_demo_records")
+
+    async def read(
+        self,
+        audience: AudienceContext,
+        *,
+        limit: int = MAX_RECORDS,
+        query: str | None = None,
+        embedder: Embedder | None = None,
+    ) -> list[DemoRecord]:
+        """What ``audience`` is shown by one call of the read, with its own receipt."""
+        return await read_demo_records(
+            self.engine, audience, receipt=self.call(), limit=limit, query=query, embedder=embedder
+        )
 
 
 def reads(expr: AccessExpr, held: Set[HolderKey]) -> bool:
@@ -142,3 +171,46 @@ async def make_world(engine: AsyncEngine, *, owner: AsyncEngine) -> World:
     tenant_id = await add_workspace(owner)
     bare = World(engine, owner, tenant_id, SourceId(uuid.uuid4()))
     return World(engine, owner, tenant_id, await bare.add_source())
+
+
+class StoredItem(BaseModel):
+    """One released item of a stored receipt."""
+
+    ref: str
+    why: str
+    expr_id: int | None
+    label: str | None
+    owner_account_id: uuid.UUID | None
+
+
+class StoredReceipt(BaseModel):
+    """A read receipt as main's login reads it back, with its items in order."""
+
+    tool: str
+    outcome: str
+    token_id: uuid.UUID | None
+    account_id: uuid.UUID | None
+    turn_origin_id: uuid.UUID | None
+    place: str | None
+    attempts: int
+    content_epoch: int | None
+    directory_generation: int | None
+    file_revision: int | None
+    items: list[StoredItem]
+
+
+_RECEIPTS = text(
+    "SELECT r.tool, r.outcome, r.token_id, r.account_id, r.turn_origin_id, r.place, "
+    "r.attempts, r.content_epoch, r.directory_generation, r.file_revision, "
+    "coalesce((SELECT json_agg(json_build_object('ref', i.ref, 'why', i.why, "
+    "'expr_id', i.expr_id, 'label', i.label, 'owner_account_id', i.owner_account_id) "
+    "ORDER BY i.ord) FROM data.read_receipt_items i WHERE i.receipt_id = r.id), '[]') "
+    "AS items FROM data.read_receipts r WHERE r.tenant_id = :t ORDER BY r.created_at"
+)
+
+
+async def stored_receipts(owner: AsyncEngine, tenant_id: TenantId) -> list[StoredReceipt]:
+    """The workspace's read receipts, oldest first, read by main's login, which owns them."""
+    async with owner.connect() as conn:
+        rows = await conn.execute(_RECEIPTS, {"t": tenant_id})
+        return [StoredReceipt.model_validate(row, from_attributes=True) for row in rows]

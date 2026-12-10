@@ -20,6 +20,8 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - The demo chat's rename of a day: its title, its locks and its undo: `packages/data/daimon/data/demo_edit.py`
 - The store's login and the check of it at start: `packages/data/daimon/data/store/install.py`
 - How a search ranks the days a reader may read, by words and by meaning: `packages/data/daimon/data/store/search.py`, `packages/core/alembic/versions/0256_data_search.py`, `packages/data/daimon/data/read_tool.py`
+- An add-on's live read: fetched, decided after the fetch, recorded, then let out: `packages/data/daimon/data/live_read.py`
+- The read receipt each call of a Demo chat tool leaves: written, kept and erased: `packages/data/daimon/data/store/receipts.py`, `packages/adapters/mcp/daimon/adapters/mcp/tools/receipted.py`, `packages/core/daimon/core/stores/read_receipts.py`
 - What the migrate step adds where pgvector is installed, and embeddings: `packages/data/daimon/data/store/search_setup.py`, `packages/data/daimon/data/store/embeddings.py`, `packages/data/daimon/data/embed.py`
 - What a connector yields and its cursor: `packages/data/daimon/data/contract.py`
 - How the chat connector turns a room's messages into day windows: `packages/data/daimon/data/connectors/chat.py`

@@ -1,10 +1,12 @@
 """What the demo chat's tools call, as ports on `McpRuntime`.
 
 The tools learn who asks from the call's turn origin, build their audience from the directory,
-read main's per-room rule on the read's own connection, and read the stored days (or those that
-match a query) or rename one and undo that (`run_change`, `undo_change`). Each default is
-imported when the bundle is built, not when this module is, and a test passes fakes
-in instead of patching the tools' module. The clocks are ports too.
+and read: the stored days or those that match a query (reading main's per-room rule on the
+read's own connection), or an add-on's outside tool (`live_read`). They rename a day and undo
+that (`run_change`, `undo_change`). Each call writes its receipt; a call that ends without one
+has it written after (`settle_receipt`). Each default is imported when the bundle is built, not
+when this module is, and a test passes fakes in instead of patching the tools' module. The
+clocks are ports too.
 """
 
 from __future__ import annotations
@@ -27,7 +29,9 @@ if TYPE_CHECKING:
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.data.demo_edit import NewTitle, TitleState
     from daimon.data.embed import Embedder
+    from daimon.data.live_read import LiveRead, Shown
     from daimon.data.read_tool import DemoRecord
+    from daimon.data.store import CallReceipt
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = ["DemoPorts"]
@@ -75,18 +79,33 @@ class RoomPolicy(Protocol):
 
 
 class ReadRecords(Protocol):
-    """The stored days an audience reads, or those that match a query (`read_demo_records`)."""
+    """The stored days an audience reads, or those that match a query, with the call's
+    receipt committed with the read (`read_demo_records`)."""
 
     async def __call__(
         self,
         engine: AsyncEngine,
-        audience: AudienceContext | None,
+        audience: AudienceContext,
         *,
+        receipt: CallReceipt,
         limit: int = 20,
         query: str | None = None,
         embedder: Embedder | None = None,
-        now: datetime | None = None,
     ) -> list[DemoRecord]: ...
+
+
+class LiveReadPort(Protocol):
+    """An add-on's read, decided after its outside call, with the call's receipt committed
+    before anything is returned (`live_call`)."""
+
+    async def __call__(self, engine: AsyncEngine, request: LiveRead) -> Shown: ...
+
+
+class SettleReceipt(Protocol):
+    """The receipt of a call that ended without one, in its own transaction
+    (`write_unwritten_receipt`)."""
+
+    async def __call__(self, engine: AsyncEngine, call: CallReceipt) -> None: ...
 
 
 class RunChange(Protocol):
@@ -139,6 +158,18 @@ def _read_records() -> ReadRecords:
     return read_demo_records
 
 
+def _live_read() -> LiveReadPort:
+    from daimon.data.live_read import live_call
+
+    return live_call
+
+
+def _settle_receipt() -> SettleReceipt:
+    from daimon.data.store import write_unwritten_receipt
+
+    return write_unwritten_receipt
+
+
 def _run_change() -> RunChange:
     from daimon.core.changes import run_change
 
@@ -164,7 +195,9 @@ class DemoPorts:
     build_audience: BuildAudience = field(default_factory=_build_audience)
     room_policy: RoomPolicy = main_room_policy
     read_records: ReadRecords = field(default_factory=_read_records)
+    live_read: LiveReadPort = field(default_factory=_live_read)
     run_change: RunChange = field(default_factory=_run_change)
     undo_change: UndoChange = field(default_factory=_undo_change)
+    settle_receipt: SettleReceipt = field(default_factory=_settle_receipt)
     now: Callable[[], datetime] = _now
     clock: Callable[[], float] = time.monotonic

@@ -9,6 +9,7 @@ import traceback
 
 import click
 import typer
+from daimon.adapters.cli.commands.addons import addons_app
 from daimon.adapters.cli.commands.admins import admins_app
 from daimon.adapters.cli.commands.agents import agents_app
 from daimon.adapters.cli.commands.audit import audit_app
@@ -24,6 +25,7 @@ from daimon.adapters.cli.commands.environments import environments_app
 from daimon.adapters.cli.commands.features import features_app
 from daimon.adapters.cli.commands.github import github_app
 from daimon.adapters.cli.commands.help import help_app
+from daimon.adapters.cli.commands.identity import identity_app
 from daimon.adapters.cli.commands.issues import issues_app
 from daimon.adapters.cli.commands.leads import leads_app
 from daimon.adapters.cli.commands.mcp import mcp_app
@@ -44,6 +46,7 @@ from daimon.adapters.cli.commands.usage import usage_app
 from daimon.adapters.cli.commands.watches import watches_app
 from daimon.adapters.cli.commands.workflows import workflows_app
 from daimon.adapters.cli.commands.workflows_ops import ops_app
+from daimon.adapters.cli.commands.workspace_file import workspace_file_app
 from daimon.adapters.cli.logging import configure_bootstrap_logging
 from daimon.adapters.cli.run.command import run_command
 from daimon.core.observability import install_log_redaction, redact_text
@@ -53,11 +56,13 @@ from daimon.core.observability import install_log_redaction, redact_text
 app = typer.Typer(help="Daimon CMA CLI", pretty_exceptions_enable=False)
 app.add_typer(agents_app, name="agents")
 app.add_typer(admins_app, name="admins")
+app.add_typer(addons_app, name="addons")
 app.add_typer(backup_app, name="backup")
 app.add_typer(channels_app, name="channels")
 app.add_typer(deployment_app, name="deployment")
 app.add_typer(environments_app, name="environments")
 app.add_typer(tenants_app, name="tenants")
+app.add_typer(workspace_file_app, name="workspace-file")
 app.add_typer(usage_app, name="usage")
 app.add_typer(audit_app, name="audit")
 app.add_typer(issues_app, name="issues")
@@ -85,6 +90,7 @@ app.add_typer(tags_app, name="tags")
 app.add_typer(features_app, name="features")
 app.add_typer(dm_app, name="dm")
 app.add_typer(support_app, name="support")
+app.add_typer(identity_app, name="identity")
 app.command("run")(run_command)
 app.command("smoke")(smoke_command)
 

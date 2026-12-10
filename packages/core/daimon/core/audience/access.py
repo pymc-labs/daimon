@@ -9,9 +9,10 @@ read rule share one form:
     r:<room>        whoever reads that room now and sees its whole history
     in:<room>       satisfied only while the answer is shown in that room
 
-There is no NOT. This is the narrow form the data store needs to intern and store an
-expression; the audience pieces extend it (checking a room key's shape, time-qualified
-room keys, meet, implication).
+``person_holder`` and ``group_holder`` write the ``p:`` and ``g:`` keys, and ``decide`` is
+the one predicate a read is decided by. There is no NOT. This is the narrow form the data
+store needs to intern and store an expression; the audience pieces extend it (checking a room
+key's shape, time-qualified room keys, meet, implication).
 """
 
 from __future__ import annotations
@@ -19,12 +20,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
 from daimon.core.errors import DaimonError
-from daimon.core.ids import HolderKey, SourceId
+from daimon.core.ids import HolderKey, IdentityRef, SourceId
 from pydantic import TypeAdapter, ValidationError
 
 __all__ = [
@@ -35,6 +36,9 @@ __all__ = [
     "AccessExpr",
     "BadAccessExpr",
     "HolderKey",
+    "decide",
+    "group_holder",
+    "person_holder",
     "valid_holder",
 ]
 
@@ -59,6 +63,16 @@ class BadAccessExpr(DaimonError, ValueError):
 
 def valid_holder(holder: str) -> bool:
     return _HOLDER_RE.match(holder) is not None
+
+
+def person_holder(identity: IdentityRef) -> HolderKey:
+    """`p:<identity key>`: held by the one person that identity is."""
+    return f"p:{identity.key()}"
+
+
+def group_holder(group: str) -> HolderKey:
+    """`g:<group>`: held by each member of a group of the workspace's file."""
+    return f"g:{group}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,3 +136,13 @@ class AccessExpr:
 
 PUBLIC_EXPR = AccessExpr(frozenset({frozenset({PUBLIC})}))
 NOBODY_EXPR = AccessExpr(frozenset({frozenset()}))
+
+
+def decide(
+    expr: AccessExpr, held: Iterable[HolderKey], readers: Sequence[Iterable[HolderKey]]
+) -> bool:
+    """The one read predicate: whether an asker holding ``held`` may be shown what ``expr``
+    guards, in a place whose readers each hold one entry of ``readers``: the asker and each
+    of them must hold it. The store's stored read and an add-on's live read both decide with
+    it."""
+    return expr.allows(held) and all(expr.allows(reader) for reader in readers)

@@ -35,6 +35,7 @@ IDS = {
     "account_id": (ids.AccountId, uuid.UUID),
     "source_id": (ids.SourceId, uuid.UUID),
     "record_id": (ids.RecordId, uuid.UUID),
+    "receipt_id": (ids.ReceiptId, uuid.UUID),
     "change_id": (ids.ChangeId, uuid.UUID),
     "agent_id": (ids.AgentId, uuid.UUID),
     "provider_agent_id": (ids.ProviderAgentId, str),
@@ -110,6 +111,79 @@ def test_any_named_provider_makes_an_identity_and_its_key_reads_back() -> None:
         with pytest.raises(ids.InvalidId) as refused:
             ids.namespace_for(provider)
         assert refused.value.code == code
+
+
+_TEAMS_PERSON = "8f2a0c1e-5b7d-4e3a-9c61-2d4b8a7e0f13"
+
+#: One id of each kind each chat app stores.
+_EXAMPLES: dict[str, dict[ids.IdKind, str]] = {
+    "discord": {"workspace": "100", "person": "1234567890"},
+    "slack": {"workspace": "T01ABC", "person": "U01ABC"},
+    "teams": {"workspace": "6f1d2c3b-0a4e-4b5c-8d7e-9f0a1b2c3d4e", "person": _TEAMS_PERSON},
+}
+
+
+def test_every_chat_app_declares_its_id_shapes() -> None:
+    """One place says how each chat app writes its ids, and a workspace id never holds the
+    ':' that ends the platform."""
+    assert set(ids.ID_SHAPES) == set(domain.CHAT_PLATFORMS) == set(_EXAMPLES)
+    for platform, examples in _EXAMPLES.items():
+        with pytest.raises(ids.InvalidId) as refused:
+            ids.PlatformKey.parse(f"{platform}:{examples['workspace']}:1", kind="workspace")
+        assert refused.value.code == "colon_in_workspace", platform
+
+
+@pytest.mark.parametrize(
+    ("platform", "external_id", "kind"),
+    [
+        (platform, external_id, asked)
+        for platform, examples in _EXAMPLES.items()
+        for kind, external_id in examples.items()
+        for asked in (None, kind)
+    ],
+)
+def test_a_platform_key_of_each_chat_app_reads_back(
+    platform: str, external_id: str, kind: ids.IdKind | None
+) -> None:
+    """`<platform>:<external id>`: the workspace line of the workspace's file and a person's
+    platform id in it, read with or without saying which it is."""
+    text = f"{platform}:{external_id}"
+    key = ids.PlatformKey.parse(text, kind=kind)
+    assert (key.platform, key.external_id, key.key()) == (platform, external_id, text)
+    assert ids.PlatformKey.parse(key.key(), kind=kind) == key
+
+
+def test_a_platform_key_refuses_what_it_cannot_name() -> None:
+    """Not the room-key helper, and not an identity's three parts."""
+    for bad, code in [
+        ("bob", "not_a_platform_key"),
+        ("matrix:1", "unknown_platform"),
+        ("web:x", "unknown_platform"),
+        ("cli:x", "unknown_platform"),
+        (":1", "unknown_platform"),
+        ("discord:", "empty_external_id"),
+        # The key splits at its first ':', so the rest is the id, judged by its platform.
+        ("discord:1:2", "wrong_id_shape"),
+        ("discord::1", "wrong_id_shape"),
+        # Refused only by Discord's shape: digits.
+        ("discord:abc", "wrong_id_shape"),
+        ("discord:12 ", "wrong_id_shape"),
+        ("discord:١٢", "wrong_id_shape"),
+        ("slack:t01", "wrong_id_shape"),
+        ("teams:29:1abc", "wrong_id_shape"),
+        (f"teams:{_TEAMS_PERSON.upper()}", "wrong_id_shape"),
+    ]:
+        with pytest.raises(ids.InvalidId) as refused:
+            ids.PlatformKey.parse(bad)
+        assert refused.value.code == code, bad
+    wrong_kind: list[tuple[str, ids.IdKind]] = [
+        ("slack:U01ABC", "workspace"),
+        ("slack:T01ABC", "person"),
+    ]
+    for bad, kind in wrong_kind:
+        with pytest.raises(ids.InvalidId) as refused:
+            ids.PlatformKey.parse(bad, kind=kind)
+        assert refused.value.code == "wrong_id_shape", bad
 
 
 def test_platform_has_the_same_values_as_the_stores_alias() -> None:

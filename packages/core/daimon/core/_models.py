@@ -12,7 +12,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Final
 
-from daimon.core import _erasure_guards, _workflow_ledger_guard
+from daimon.core import _erasure_guards, _workflow_ledger_guard, _workspace_file_guard
+from pydantic import JsonValue
 from sqlalchemy import (
     DDL,
     JSON,
@@ -203,6 +204,89 @@ class PrincipalLink(Base):
         ForeignKey("platform_principals.id", ondelete="CASCADE")
     )
     linked_at: Mapped[TsNow]
+
+
+class AccountIdentity(Base):
+    """An account of a workspace that is also an account at an outside tool, by its key
+    `<provider>:<namespace>:<subject>` (`stores.account_identities`).
+
+    One person per outside account and one outside account per provider and namespace, in a
+    workspace; the same outside account may be linked in another. The account must be of the
+    link's workspace, which a constraint trigger checks (`ACCOUNT_IDENTITIES_SAME_WORKSPACE`).
+    """
+
+    __tablename__ = "account_identities"
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "tenant_id", "provider", "namespace", "subject", name="pk_account_identities"
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "account_id",
+            "provider",
+            "namespace",
+            name="uq_account_identities_account_provider",
+        ),
+        CheckConstraint("provider ~ '^[a-z]+$'", name="ck_account_identities_provider"),
+        CheckConstraint("position(':' in namespace) = 0", name="ck_account_identities_namespace"),
+        CheckConstraint("subject <> ''", name="ck_account_identities_subject"),
+        CheckConstraint(
+            "proof IN ('platform', 'admin', 'sign_in')", name="ck_account_identities_proof"
+        ),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE", name="fk_account_identities_tenants")
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE", name="fk_account_identities_accounts")
+    )
+    provider: Mapped[str]
+    namespace: Mapped[str] = mapped_column(server_default=text("''"))
+    subject: Mapped[str]
+    #: How the link was made: `admin` (an operator's command) is the only one written yet.
+    proof: Mapped[str]
+    #: Who made it: the operating-system user who ran `daimon identity link`.
+    came_from: Mapped[str] = mapped_column(server_default=text("''"))
+    created_at: Mapped[TsNow]
+
+
+#: The check that a link's account is of the link's workspace, as the link's migration makes
+#: it (a test keeps the two equal). It reads the accounts table beside the link's own table,
+#: so a schema built by `create_all` behaves the same. The function is replaced, not created,
+#: because one database may hold several such schemas and they share its name; the constraint
+#: trigger belongs to its own table, so each schema gets its own.
+ACCOUNT_IDENTITIES_SAME_WORKSPACE: Final = (
+    """CREATE OR REPLACE FUNCTION account_identities_same_workspace() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $guard$
+DECLARE
+    found_it boolean;
+BEGIN
+    EXECUTE format(
+        'SELECT EXISTS (SELECT 1 FROM %I.accounts WHERE id = $1 AND tenant_id = $2)',
+        TG_TABLE_SCHEMA
+    ) INTO STRICT found_it USING NEW.account_id, NEW.tenant_id;
+    IF NOT found_it THEN
+        RAISE EXCEPTION 'the account is not of the link''s workspace'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'account_identities_same_workspace';
+    END IF;
+    RETURN NULL;
+END
+$guard$""",
+    """CREATE CONSTRAINT TRIGGER account_identities_same_workspace
+AFTER INSERT OR UPDATE ON account_identities
+FOR EACH ROW EXECUTE FUNCTION account_identities_same_workspace()""",
+)
+for _statement in ACCOUNT_IDENTITIES_SAME_WORKSPACE:
+    # `DDL` formats its text with `%`, so the function's own `%I` is written `%%I`, and the
+    # trigger names the table as `DDL` does, in the schema the table is created in.
+    event.listen(
+        AccountIdentity.__table__,
+        "after_create",
+        DDL(
+            _statement.replace("%", "%%").replace(" ON account_identities\n", " ON %(fullname)s\n")
+        ),
+    )
 
 
 class UserConfig(Base):
@@ -7132,3 +7216,77 @@ class WorkspaceMoveMap(Base):
     source_version: Mapped[str | None]
     copied_at: Mapped[TsNow]
     updated_at: Mapped[TsNowOnUpdate]
+
+
+class WorkspaceFileRevision(Base):
+    """One applied revision of a workspace's file (`daimon.core.workspace_file`).
+
+    The head (the highest revision) is the authority for the workspace's groups of people
+    and for who reads each add-on's shared results. `body` is the file as applied, its names
+    display text only; `groups` maps a group to the account ids it holds; `readers` maps
+    `<family>:<label>` to the groups that read it; `people` maps each name as written (a
+    username or a platform id) to the account it resolved to, so the next plan can show a
+    username that now means someone else. `digest` is the confirmed plan's and `applied_by`
+    the operator who applied it. The chain is linear: revision 1 has no parent, every other
+    names the one before it, which must exist. Written only by main's login; deleted with the
+    workspace. A revision changes in place only by an account erasure (`erasure.ERASABLE`),
+    which removes the account from `groups`, `people` and the file's own group lines and sets
+    `redacted_at`; a trigger (`_workspace_file_guard`) refuses any other change.
+    """
+
+    __tablename__ = "workspace_file_revisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "revision", name="pk_workspace_file_revisions"),
+        CheckConstraint("revision > 0", name="ck_workspace_file_revisions_revision"),
+        CheckConstraint(
+            "parent IS NOT DISTINCT FROM NULLIF(revision - 1, 0)",
+            name="ck_workspace_file_revisions_chain",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "parent"],
+            ["workspace_file_revisions.tenant_id", "workspace_file_revisions.revision"],
+            name="fk_workspace_file_revisions_parent",
+        ),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE", name="fk_workspace_file_revisions_tenants")
+    )
+    revision: Mapped[int]
+    parent: Mapped[int | None]
+    body: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
+    groups: Mapped[dict[str, list[str]]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    readers: Mapped[dict[str, list[str]]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    people: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    digest: Mapped[str]
+    applied_by: Mapped[str]
+    applied_at: Mapped[TsNow]
+    redacted_at: Mapped[datetime | None]
+
+
+for _statement in _workspace_file_guard.INSTALL:
+    # DDL formats its text with `%`; the guard's RAISE uses `%` as plpgsql's placeholder.
+    event.listen(
+        WorkspaceFileRevision.__table__, "after_create", DDL(_statement.replace("%", "%%"))
+    )
+
+
+class AddonBinding(Base):
+    """An operator's binding of an add-on family's connection in one workspace.
+
+    `daimon addons bind` writes it: the family that reads through the connection, and the
+    settings its model checked, such as an endpoint. A binding holds no secret. A family
+    whose connection has no binding here is not offered in the workspace.
+    """
+
+    __tablename__ = "addon_bindings"
+    __table_args__ = (PrimaryKeyConstraint("tenant_id", "connection", name="pk_addon_bindings"),)
+
+    tenant_id: Mapped[TenantFK]
+    connection: Mapped[str]
+    family: Mapped[str]
+    settings: Mapped[dict[str, JsonValue]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    set_by: Mapped[str]
+    set_at: Mapped[TsNow]
