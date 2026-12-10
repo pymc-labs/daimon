@@ -53,9 +53,12 @@ _NAMING = (
 )
 #: Of the locked days, those that still name the person, read again now that they are held:
 #: one the copy rewrote while the lock was awaited names them no more and keeps its words.
-#: Each takes a new revision, so a vector of its old words cannot be attached to it.
+#: Each takes a new revision, so a vector of its old words cannot be attached to it, and loses
+#: the first message it names (`first_message`), which may be the person's: a read links to
+#: its room until the copy renders it again.
 _CLEAR = (
-    "UPDATE data.records r SET body = '[]', revision = v.rev, people_rev = v.rev FROM ("
+    "UPDATE data.records r SET body = '[]', revision = v.rev, people_rev = v.rev, "
+    "payload = r.payload - 'first_message' FROM ("
     "SELECT d.id, nextval('data.content_rev_seq') AS rev FROM unnest(CAST(:i AS uuid[])) "
     "AS d(id)) v WHERE r.id = v.id AND EXISTS (SELECT 1 FROM data.record_people p "
     "WHERE p.record_id = r.id AND p.person_key = :k) RETURNING r.id"

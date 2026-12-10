@@ -6,7 +6,8 @@ attachment as `[file: name]` with its message's link, never the file's address. 
 message that names one carries no link. The record is held by the room's holder (a thread's
 parent) and lists who the day names, by key, from the messages as read: the author of each and
 each person it mentions, never a scrubbed one. Its payload names its room, day and channel, and
-its first message (`first_message`), which a read links to. The one place a day is rendered.
+its first message (`first_message`), which a read links to, unless that message names a person
+who reads `name removed`: a read then links to the room. The one place a day is rendered.
 """
 
 from __future__ import annotations
@@ -133,6 +134,8 @@ def day_record(at: DayOf, messages: Sequence[Message], gate: Tombstones) -> Reco
     room = at.room
     guild = room_workspace(room.key)
     lines = [message_line(m, guild, room.channel_id, gate.keys) for m in messages]
+    first = messages[0]
+    anchor = {} if names_removed(first, guild, gate.keys) else {"first_message": first.id}
     return RecordIn(
         id=day_id(at.source, room.key, at.day),
         tenant_id=at.tenant,
@@ -145,7 +148,7 @@ def day_record(at: DayOf, messages: Sequence[Message], gate: Tombstones) -> Reco
             "day": at.day.isoformat(),
             "messages": len(lines),
             "channel": room.channel_id,
-            "first_message": messages[0].id,
+            **anchor,
         },
         chunks=chunk_lines(lines),
         occurred_at=datetime.combine(at.day, time.min, UTC),

@@ -536,13 +536,32 @@ async def test_a_files_link_never_opens_a_message_that_names_a_removed_person(
     assert await env.stored() == env.server.expected(scrubbed=["bob"])
 
 
-async def test_a_discord_sources_day_links_to_its_first_message(env: DiscordEnv) -> None:
-    """A day of a Discord source links to its first message in Discord."""
+@pytest.mark.parametrize("removed", [None, "erased", "scrubbed"])
+async def test_a_day_links_to_its_first_message_until_it_names_a_removed_person(
+    env: DiscordEnv, removed: str | None
+) -> None:
+    """A day of a Discord source links to its first message in Discord. bob wrote the first
+    message of a day; once his account is erased, or he is scrubbed, neither the stored day
+    nor a read points at that message, before the copy reads the day again or after: it links
+    to its room."""
     day = min(day_of_id(m.id) for m in env.server.messages[ROOM])
     first = env.server.add_message(ROOM, datetime.combine(day, time(0, 0, 1), UTC), "hi", "bob")
     await readable(env)
     room = f"https://discord.com/channels/{GUILD}/{ROOM}"
     assert f"{room}/{first}" in [r.link for r in (await read(env)).records]
+    if removed is None:
+        return
+    if removed == "erased":
+        await purge_account(sm=main(env), account_id=await account(env, env.tenant))
+        await take_erasures(env.app)
+    else:
+        await scrub_person(env.app, env.tenant, KEY)
+    anchored = "SELECT count(*) FROM data.records WHERE payload->>'first_message' = :m"
+    assert await env.value(anchored, m=first) == 0, "the scrub takes the anchor out"
+    await env.until_done()
+    assert await env.value(anchored, m=first) == 0, "the day rendered again has none"
+    links = [r.link for r in (await read(env)).records]
+    assert room in links and not any(first in (link or "") for link in links)
 
 
 _HOLD_DAY = (
