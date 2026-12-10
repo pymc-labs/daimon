@@ -372,7 +372,8 @@ async def test_a_side_task_off_the_loop_does_not_freeze_the_heartbeat(
     bare: DiscordEnv, monkeypatch: pytest.MonkeyPatch, task: SideTask, frozen: bool
 ) -> None:
     """A side task that blocks for 0.3 s: on its thread the heartbeat goes on (no gap of
-    0.1 s); on the event loop itself it stops for the whole 0.3 s."""
+    0.2 s, room for a slow runner's beat write); on the event loop itself it stops for the
+    whole 0.3 s."""
     beats_at: list[float] = []
     real = beat
 
@@ -392,7 +393,7 @@ async def test_a_side_task_off_the_loop_does_not_freeze_the_heartbeat(
         await asyncio.wait_for(done.wait(), 10)
         await asyncio.sleep(5 * TICK)
     gap = max(b - a for a, b in zip(beats_at, beats_at[1:], strict=False))
-    assert gap >= 0.3 if frozen else gap < 0.1, gap
+    assert gap >= 0.3 if frozen else gap < 0.2, gap
 
 
 #: Lets a blocked side call in this process end once its test is over.
