@@ -4,15 +4,23 @@ An exception's message, its cause, its arguments and a failed statement's text c
 copied words, and production's redaction catches credentials, not prose. So no module of
 the data package, of the data store's low-level pieces, or of an adapter module that reads
 or writes copied content passes a log call `exc_info`, calls `.exception()`, or hands it an
-exception or anything worked out from one. A failure's own line is
-`daimon.core.data_store.failures.log_failure`: a fixed event name, the error's type and ids.
-The scan reads the code (the AST), so a new module in these places is checked as it lands.
+exception or anything worked out from one; nor does it print one, warn with one, or bind one
+to a logger's context. A failure's own line is `daimon.core.data_store.failures.log_failure`:
+a fixed event name, the error's type and ids, none of them worked out from the error. The
+scan reads the code (the AST), so a new module in these places is checked as it lands.
 
+A log call is a call of a logging method on a logger: a name with "log" in it, or a name or
+attribute assigned a logger (`get_logger()`, `getLogger()`, another logger, or its `bind()`).
 What the scan sees as an exception: an `except ... as name`, `sys.exception()` and
 `sys.exc_info()`, a parameter annotated as an exception, and any name assigned from one of
 those. A name that holds only the type (`type(err).__name__`) is not one: a summary line may
-carry the class name it worked out. What it does not see: an exception's text stored on an
-attribute or passed through another function first.
+carry the class name it worked out.
+
+The rule's known limit, which this scan does not follow and review must: an exception's text
+kept on an attribute (`self.why = str(err)`) or in a container, or passed through another
+function before it is logged; an id given to `log_failure` that holds copied words without
+coming from an exception; and a library that logs an exception it is handed (FastMCP does:
+`daimon.adapters.mcp.tools._copied_content` keeps the demo chat tools' errors from it).
 """
 
 from __future__ import annotations
@@ -53,6 +61,12 @@ _LOG_METHODS = frozenset(
     | {"adebug", "ainfo", "awarning", "aerror", "aexception", "acritical"}
 )
 _EXCEPTION_ANNOTATIONS = ("BaseException", "Exception", "Error", "ExceptionGroup")
+#: Calls that make a logger from nothing, or from another logger.
+_MAKES_A_LOGGER = ("get_logger", "getLogger", ".bind", ".new", ".opt")
+#: Calls that print or warn.
+_PRINTS = frozenset({"print", "warnings.warn", "warn"})
+#: Calls that bind a value to a logger's context for every later line.
+_BINDS = frozenset({"bind", "new", "bind_contextvars"})
 
 
 @dataclass(frozen=True)
@@ -146,11 +160,52 @@ def _exception_names(fn: ast.AST, outer: frozenset[str]) -> frozenset[str]:
             return frozenset(held)
 
 
-def _is_log_call(call: ast.Call) -> bool:
+def _loggers(tree: ast.AST) -> frozenset[str]:
+    """What holds a logger in `tree`, as written (`out`, `self._say`): assigned one made by
+    `_MAKES_A_LOGGER`, or another of these, until nothing more is."""
+    found: set[str] = set()
+    assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign | ast.AnnAssign)]
+    while True:
+        before = len(found)
+        for node in assigns:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if node.value is not None and _is_logger(node.value, frozenset(found)):
+                found |= {ast.unparse(t) for t in targets}
+        if len(found) == before:
+            return frozenset(found)
+
+
+def _is_logger(node: ast.expr, loggers: frozenset[str]) -> bool:
+    text = ast.unparse(node)
+    if text in loggers or "log" in text.lower():
+        return True
+    return isinstance(node, ast.Call) and ast.unparse(node.func).endswith(_MAKES_A_LOGGER)
+
+
+def _is_log_call(call: ast.Call, loggers: frozenset[str]) -> bool:
     func = call.func
     if not isinstance(func, ast.Attribute) or func.attr not in _LOG_METHODS:
         return False
-    return "log" in ast.unparse(func.value).lower()
+    return _is_logger(func.value, loggers)
+
+
+def _given(call: ast.Call, held: frozenset[str]) -> set[str]:
+    """What of `held` the call's arguments read, its type included."""
+    args = [*call.args, *(kw.value for kw in call.keywords)]
+    return set[str]().union(*(_names(a, type_only_counts=True) for a in args)) & held
+
+
+def _other_problem(call: ast.Call, held: frozenset[str]) -> str | None:
+    """A print, a warning or a bound context given an exception."""
+    func = ast.unparse(call.func)
+    method = call.func.attr if isinstance(call.func, ast.Attribute) else func
+    args = [*call.args, *(kw.value for kw in call.keywords)]
+    if func not in _PRINTS and method not in _BINDS:
+        return None
+    if any(_is_exc_source(a) for a in args) or _given(call, held):
+        what = "prints or warns" if func in _PRINTS else "binds to a logger's context"
+        return f"{what} an exception or what was worked out from one"
+    return None
 
 
 def _log_call_problem(call: ast.Call, held: frozenset[str]) -> str | None:
@@ -163,7 +218,7 @@ def _log_call_problem(call: ast.Call, held: frozenset[str]) -> str | None:
     args = [*call.args, *(kw.value for kw in call.keywords)]
     if any(_is_exc_source(a) for a in args):
         return "logs the exception being handled"
-    if read := set[str]().union(*(_names(a, type_only_counts=True) for a in args)) & held:
+    if read := _given(call, held):
         return f"logs {', '.join(sorted(read))}, an exception or worked out from one"
     return None
 
@@ -180,24 +235,27 @@ def _helper_problem(call: ast.Call, held: frozenset[str]) -> str | None:
     return None
 
 
-def _problem(node: ast.AST, held: frozenset[str]) -> str | None:
+def _problem(node: ast.AST, held: frozenset[str], loggers: frozenset[str]) -> str | None:
     if not isinstance(node, ast.Call):
         return None
     if isinstance(node.func, ast.Name) and node.func.id == HELPER:
         return _helper_problem(node, held)
-    return _log_call_problem(node, held) if _is_log_call(node) else None
+    if _is_log_call(node, loggers):
+        return _log_call_problem(node, held)
+    return _other_problem(node, held)
 
 
 def _scan(path: Path) -> Iterator[Site]:
     rel = path.relative_to(ROOT).as_posix()
     tree = ast.parse(path.read_text(), filename=rel)
+    loggers = _loggers(tree)
 
     def visit(fn: ast.AST, name: str, outer: frozenset[str]) -> Iterator[Site]:
         held = _exception_names(fn, outer)
         for node in _own_nodes(fn):
             if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
                 yield from visit(node, node.name, held)
-            elif (rel, name) not in ALLOWED and (why := _problem(node, held)) is not None:
+            elif (rel, name) not in ALLOWED and (why := _problem(node, held, loggers)):
                 yield Site(rel, getattr(node, "lineno", 0), name, why)
 
     yield from visit(tree, "<module>", frozenset())
@@ -239,16 +297,26 @@ def f(log, store):
         kind = type(err).__name__
         log.warning("h", kind=kind)
         log_failure(log, "i", err, guild="1")
+        out = structlog.get_logger()
+        say = out
+        say.error("l", why=err.args)
+        print("m", err)
+        warnings.warn("n" + str(err))
+        log.bind(tag="o", error=err)
+        bind_contextvars(tag="p", error=repr(err))
+        detail = str(err)
+        log_failure(log, "q", err, detail=detail)
+        print("r", kind)
 def g(log, failure: ValueError | None):
     log.info("j", why=failure)
     log.info("k", why=sys.exception())
 """
     tree = ast.parse(planted)
-    lines = planted.splitlines()
+    lines, loggers = planted.splitlines(), _loggers(tree)
     events = [
         lines[node.lineno - 1].split('"')[1]
         for fn in tree.body
         for node in ast.walk(fn)
-        if isinstance(node, ast.Call) and _problem(node, _exception_names(fn, frozenset()))
+        if isinstance(node, ast.Call) and _problem(node, _exception_names(fn, frozenset()), loggers)
     ]
-    assert sorted(events) == ["a", "b", "c", "d", "e", "f", "g", "j", "k"]
+    assert sorted(events) == [*"abcdefgjklmnopq"]
