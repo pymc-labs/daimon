@@ -57,12 +57,15 @@ class SearchRefused(DaimonError, ValueError):
 @dataclass(frozen=True, slots=True)
 class Hit:
     """One readable day that matched: its id and title, the part of it that matched best (one
-    of its chunks), and that part's score (higher is better)."""
+    of its chunks), that part's score (higher is better), and the day's revision: a later
+    read of the day with another revision reads other words (a scrub, or the day read again).
+    No revision only on a database migrated to before days had one (`data_scrub`)."""
 
     id: RecordId
     title: str
     text: str
     score: float
+    revision: int | None
 
 
 class _HitRow(BaseModel):
@@ -72,9 +75,10 @@ class _HitRow(BaseModel):
     title: str
     chunk_text: str
     score: float
+    revision: int | None
 
     def hit(self) -> Hit:
-        return Hit(self.record_id, self.title, self.chunk_text, self.score)
+        return Hit(self.record_id, self.title, self.chunk_text, self.score, self.revision)
 
 
 def _checked(query: str, limit: int, since: datetime | None, until: datetime | None) -> None:
@@ -119,7 +123,8 @@ async def rank_text(
         rows = await all_rows(
             conn,
             _HitRow,
-            "SELECT record_id, title, chunk_text, score FROM data.search_words(:q, :n, :s, :u)",
+            "SELECT record_id, title, chunk_text, score, revision "
+            "FROM data.search_words(:q, :n, :s, :u)",
             {"q": query, "n": limit, "s": since, "u": until},
         )
     except DBAPIError as exc:

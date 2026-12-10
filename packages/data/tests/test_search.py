@@ -190,12 +190,16 @@ def words(text_: str) -> list[str]:
 
 async def test_the_search_by_words_agrees_with_a_plain_scan(world: World) -> None:
     """For each reader and word: the days they may read with a chunk holding it, each shown by
-    the chunk that holds it most (the earlier on a tie), ordered by how often, then title, then
-    id; a query of two words needs one chunk holding both."""
+    the chunk that holds it most (the earlier on a tie) with the day's revision, ordered by how
+    often, then title, then id; a query of two words needs one chunk holding both."""
     stored = await planned(world)
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        found = await conn.execute(text("SELECT id, revision FROM data.records"))
+        revisions = {RecordId(r[0]): int(r[1]) for r in found.tuples()}
     async with world.engine.connect() as conn:
         for held in EVERY_HELD:
-            await _agrees_by_words(world, conn, stored, held)
+            await _agrees_by_words(world, conn, stored, held, revisions)
 
 
 async def _agrees_by_words(
@@ -203,6 +207,7 @@ async def _agrees_by_words(
     conn: AsyncConnection,
     stored: dict[RecordId, tuple[AccessExpr, str, tuple[str, ...]]],
     held: Held,
+    revisions: dict[RecordId, int],
 ) -> None:
     for word in ("launch", "budget", "nothing", "lunch", "absent"):
         best: list[tuple[int, str, RecordId, str]] = []
@@ -210,10 +215,10 @@ async def _agrees_by_words(
             counts = [words(c).count(word) for c in chunks]
             if reads(expr, held) and max(counts) > 0:
                 best.append((-max(counts), title, rid, chunks[counts.index(max(counts))]))
-        want = [(rid, chunk) for _, _, rid, chunk in sorted(best)]
-        got = [(h.id, h.text) for h in await text_hits(world, held, word, on=conn)]
+        want = [(rid, chunk, revisions[rid]) for _, _, rid, chunk in sorted(best)]
+        got = [(h.id, h.text, h.revision) for h in await text_hits(world, held, word, on=conn)]
         assert got == want, (held, word)
-        assert ids(await text_hits(world, held, word, limit=2, on=conn)) == [r for r, _ in want[:2]]
+        assert ids(await text_hits(world, held, word, limit=2, on=conn)) == [r[0] for r in want[:2]]
     both = {
         rid
         for rid, (expr, _, chunks) in stored.items()

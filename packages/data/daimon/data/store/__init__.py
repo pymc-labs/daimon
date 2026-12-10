@@ -6,6 +6,11 @@ under main's facts) or ``open_generic``, which write the transaction's read cont
 to the read role, so Postgres itself hides every row whose access expression the context does
 not list.
 
+A day that names people is written under the scrub gate (``hold_gate``), with who it names
+(``PersonRef``); a scrub takes the gate exclusively (``take_exclusive``), keeps the person's
+key for good (``entomb``) and deletes the words of every day that names them
+(``clear_named``).
+
 A search ranks only what a read would show: ``rank_text`` by words, through the one protected
 relation, in a transaction whose read context is open; it refuses a request the store will not
 run (``SearchRefused``). No search is by meaning: the migrate step makes the previous
@@ -22,6 +27,8 @@ from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.login import DataLoginError, check_data_login, check_same_database
 from daimon.core.data_store.roles import reader_role, use_role_prefix
 from daimon.data.store.embeddings import embed_pending
+from daimon.data.store.gate import ScrubStale, Tombstones, entomb, hold_gate, take_exclusive
+from daimon.data.store.people import PersonRef, PersonRole, clear_named, unready
 from daimon.data.store.policy import FeatureRow, ResolveMode, hold_room_rule, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
@@ -88,28 +95,35 @@ __all__ = [
     "Hit",
     "MainMoved",
     "MainState",
+    "PersonRef",
+    "PersonRole",
     "Publication",
     "RecordIn",
     "RecordKind",
     "ResolveMode",
     "SearchRefused",
+    "ScrubStale",
     "SearchSetupError",
     "SourceStatus",
     "StaleRead",
     "StoreRefused",
     "StoredRecord",
+    "Tombstones",
     "Visible",
     "check_data_login",
     "check_directory",
     "check_read_context",
     "check_release",
     "check_same_database",
+    "clear_named",
     "content_epoch",
     "coverage",
     "current_epochs",
     "delete_records",
     "embed_pending",
+    "entomb",
     "fence",
+    "hold_gate",
     "hold_readers",
     "hold_room_rule",
     "install_optional",
@@ -127,6 +141,8 @@ __all__ = [
     "stale_reads",
     "stored_record",
     "stored_records",
+    "take_exclusive",
+    "unready",
     "use_role_prefix",
     "visible_to",
     "write_record",

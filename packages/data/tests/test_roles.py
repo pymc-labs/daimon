@@ -50,6 +50,7 @@ STORE = load_migration("data_store")
 DIRECTORY = load_migration("data_source_and_directory")
 BUDGET = load_migration("discord_rate_budget")
 COPY = load_migration("copy_work")
+SCRUB = load_migration("data_scrub")
 #: Each view of main's tables with the columns it shows at the head: `data_store`'s, then each
 #: later migration's that changed a view, in the chain's order.
 MAIN_VIEW_COLUMNS: dict[str, tuple[str, ...]] = {
@@ -125,6 +126,7 @@ async def test_the_owner_reads_and_writes_no_row_under_force(data_db: DataDb, wo
         *(f"data.{table}" for table in STORE.TABLES),
         *DIRECTORY.SOURCE_TABLES,
         *(f"data.{table}" for table in COPY.TABLES),
+        *(f"data.{table}" for table in SCRUB.TABLES),
         *(f"public.{table}" for table in DIRECTORY.DIRECTORY_TABLES),
     )
     owner = data_db.engine(data_db.template.migrate_role)

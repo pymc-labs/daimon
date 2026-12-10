@@ -191,7 +191,7 @@ layers = ["daimon.data", "daimon.core"]
 [[tool.importlinter.contracts]]
 name = "Only the data store imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.policy", "daimon.data.store.search", "daimon.data.store.search_setup", "daimon.data.store.embeddings"]
+protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.policy", "daimon.data.store.search", "daimon.data.store.search_setup", "daimon.data.store.embeddings", "daimon.data.store.gate", "daimon.data.store.people"]
 allowed_importers = ["daimon.data.store"]
 ignore_imports = ["daimon.testing.data_world -> daimon.data.store.read"]
 

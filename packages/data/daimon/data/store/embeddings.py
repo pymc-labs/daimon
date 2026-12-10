@@ -102,7 +102,9 @@ async def embed_pending(
     filled = 0
     async with engine.begin() as conn:
         await scope(conn, tenant_id)
-        for chunk, literal in zip(pending, literals, strict=True):
+        # Chunk rows in id order, as a scrub's batch and word handling's take them.
+        vectors = sorted(zip(pending, literals, strict=True), key=lambda p: p[0].id)
+        for chunk, literal in vectors:
             done = await conn.execute(
                 text(
                     f"UPDATE data.chunks SET embedding = CAST(CAST(:v AS text) AS {vector}) "
