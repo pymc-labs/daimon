@@ -1,8 +1,8 @@
 """read_receipts: one receipt per call of a Demo chat tool, and the items it released.
 
 A receipt says who asked (the account, the turn origin and the MCP token), from where, what
-the decision was read at (the content epoch, the directory generation and the file
-revision), and its outcome. Each released item is an opaque reference and why it was
+the decision was read at (the content epoch, the directory generation and the
+file revision), and its outcome. Each released item is an opaque reference and why it was
 readable: the record's access expression id, a shared label, or the owning person's local
 account id. A receipt never holds an outside account's key, a title or words. Erasing the
 owner clears `owner_account_id` and keeps `why`.

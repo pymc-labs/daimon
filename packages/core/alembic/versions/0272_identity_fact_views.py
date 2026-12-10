@@ -1,8 +1,8 @@
 """identity_fact_views: the store's login reads a person's whole identity through four views.
 
 A read through Demo chat decides with each person's local account, their command-line
-principals, their accounts at outside tools and the groups of the workspace file's head
-revision (`daimon.core.audience.identity`). The store's login reads none of the four tables
+principals, their accounts at outside tools and the groups of the workspace file's
+head revision (`daimon.core.audience.identity`). The store's login reads none of the four tables
 that hold these: each is shown through a security-barrier view in `data`, filtered to the
 workspace the transaction names (`daimon.tenant_id`), owned by the migration login and granted
 SELECT to the store's app group alone. With no workspace named a view shows no row.

@@ -28,6 +28,7 @@ from daimon.core.config import (
     TurnSettings,
     WebSettings,
 )
+from daimon.core.extend import installed
 from daimon.core.scope import DeploymentDefault
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.tools import FunctionTool, Tool
@@ -91,9 +92,16 @@ def _family(module: str) -> str:
     return module.removeprefix(TOOLS_PACKAGE).split(".")[0]
 
 
+#: Each installed add-on's tools: the add-on declares and describes them, not Daimon.
+ADDON_TOOLS: frozenset[str] = frozenset(
+    tool.name for family in installed().families for tool in family.tools
+)
+
+
 def _families(tools: Sequence[Tool]) -> dict[str, str]:
+    """Each of Daimon's own tools by its family, an installed add-on's left out."""
     found: dict[str, str] = {}
-    for tool in tools:
+    for tool in (tool for tool in tools if tool.name not in ADDON_TOOLS):
         assert isinstance(tool, FunctionTool), f"{tool.name} is not registered from a function"
         found[tool.name] = _family(tool.fn.__module__)
     return found

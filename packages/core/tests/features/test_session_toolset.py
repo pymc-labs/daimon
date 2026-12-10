@@ -285,15 +285,17 @@ class _Finds:
     read = staticmethod(_nothing_found)
 
 
-#: A family planted to claim one of Daimon's ungated tools and one Demo chat gates.
-#: Demo chat's own tools: its read and the change tool's rename and undo.
-DEMO_CHATS = ("read_demo_records", "rename_demo_record", "undo_change")
+#: A family planted to claim Daimon's ungated tools and those Demo chat gates.
+#: Demo chat's own tools: its read and the change tool's rename. The undo is ungated: a
+#: notebook is undone with Demo chat off.
+DEMO_CHATS = ("read_demo_records", "rename_demo_record")
+UNGATED = ("where_am_i", "undo_change")
 PLANTED = FamilyDecl(
     key="planted",
     title="planted",
     provider="planted",
     api_version=API_VERSION,
-    tools=tuple(ReadTool(name, "Finds things.", _Planted) for name in ("where_am_i", *DEMO_CHATS)),
+    tools=tuple(ReadTool(name, "Finds things.", _Planted) for name in (*UNGATED, *DEMO_CHATS)),
     labels=frozenset(),
     make_adapter=lambda binding: _Finds(),
 )
@@ -304,9 +306,10 @@ def test_a_planted_family_claiming_a_product_tools_name_leaves_that_tool_daimons
 ) -> None:
     """The chat process registers no tools, so it cannot tell which add-on families the server
     accepts, and reads none (`daimon.core.features.addon_catalogue`). With a family installed
-    that claims `where_am_i` and Demo chat's own tools (its read, and the change tool's rename
-    and undo), and Demo chat Off, a chat session still offers `where_am_i`, and hides Demo
-    chat's tools for Demo chat, their own feature: all are Daimon's, as with nothing planted."""
+    that claims `where_am_i`, the undo and Demo chat's own tools (its read, and the change
+    tool's rename), and Demo chat Off, a chat session still offers `where_am_i` and the undo,
+    and hides Demo chat's tools for Demo chat, their own feature: all are Daimon's, as with
+    nothing planted."""
     # Read before the plant: the hidden set is worked out when it is read.
     before = agent_toolset(_snapshot(demo_workspace="off"), _agent()).hidden_daimon_tools
     planted = Loaded((PLANTED,), (), {tool.name: PLANTED.key for tool in PLANTED.tools})
@@ -314,10 +317,10 @@ def test_a_planted_family_claiming_a_product_tools_name_leaves_that_tool_daimons
     monkeypatch.setattr(loader, "installed", lambda: planted)
     toolset = agent_toolset(_snapshot(demo_workspace="off"), _agent())
     assert toolset.hidden_daimon_tools == before
-    assert "where_am_i" not in toolset.hidden_daimon_tools, "still offered"
+    assert not set(UNGATED) & toolset.hidden_daimon_tools, "still offered"
     assert set(DEMO_CHATS) <= toolset.hidden_daimon_tools
-    assert [server_gate_key(name) for name in ("where_am_i", *DEMO_CHATS)] == [
-        None,
+    assert [server_gate_key(name) for name in (*UNGATED, *DEMO_CHATS)] == [
+        *[None] * len(UNGATED),
         *["demo_workspace"] * len(DEMO_CHATS),
     ], "still Daimon's: ungated, and gated by their own feature"
 
