@@ -117,8 +117,8 @@ NOT_A_PERIOD: Final = (
 """The answer to a period the agent wrote wrong: the agent repairs it, and asks the person
 only when the period they named is unclear."""
 NOT_A_ROOM: Final = (
-    "room was not \"here\", a room's id or a <#id> mention. A room's name is not taken. Correct "
-    "the argument and call again, or ask the person which room they mean."
+    "room was not \"here\", a room's or thread's id or a <#id> mention. A room's name is not "
+    "taken. Correct the argument and call again, or ask the person which room they mean."
 )
 HERE_IN_DM: Final = (
     '"here" is no room in a direct message. Pass the room\'s id or <#id> mention as room, or '

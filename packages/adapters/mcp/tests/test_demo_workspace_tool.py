@@ -1506,7 +1506,7 @@ async def test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_messag
     plan-thread's alone, and so in a thread Daimon opened under team. In her direct message,
     "here" is no room and reads nothing, while team's id or its mention reads team's days,
     the plan-thread's id or mention its day alone, and general's private thread's id its day;
-    a room's name is sent back."""
+    a room's name, or a blank room, is sent back before anything is read."""
     asks = {
         "room": _Ask("alice", TEAM),
         "here": _Ask("alice", TEAM, ReadRequest(room="here")),
@@ -1515,6 +1515,8 @@ async def test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_messag
         "team alone": _Ask("alice", ALICES_DM, ReadRequest(room=f"<#{TEAM}>")),
         "team's id alone": _Ask("alice", ALICES_DM, ReadRequest(room=TEAM)),
         "team by name": _Ask("alice", ALICES_DM, ReadRequest(room="team")),
+        "blank": _Ask("alice", TEAM, ReadRequest(room="")),
+        "spaces": _Ask("alice", TEAM, ReadRequest(room="  ")),
         "thread alone": _Ask("alice", ALICES_DM, ReadRequest(room="301")),
         "thread's mention": _Ask("alice", ALICES_DM, ReadRequest(room="<#301>")),
         "private thread": _Ask("alice", ALICES_DM, ReadRequest(room=PRIVATE_THREAD)),
@@ -1525,7 +1527,8 @@ async def test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_messag
     for key in ("here", "here in a thread", "team alone", "team's id alone"):
         assert titles(got[key][0]) == team, key
     assert got["here alone"] == (HERE_IN_DM, [("nothing", "not_a_room")])
-    assert got["team by name"] == (NOT_A_ROOM, [])
+    for key in ("team by name", "blank", "spaces"):
+        assert got[key] == (NOT_A_ROOM, []), key
     for key in ("thread alone", "thread's mention"):
         assert titles(got[key][0]) == ["plan-thread 2026-12-05"], key
     assert titles(got["private thread"][0]) == ["general-private 2026-12-05"]

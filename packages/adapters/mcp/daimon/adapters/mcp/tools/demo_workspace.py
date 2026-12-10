@@ -471,8 +471,8 @@ class _Chosen(NamedTuple):
 
 def _room(raw: str) -> _Chosen | None:
     """The room the agent named: ``"here"``, or a room's or thread's id, from the id or a
-    ``<#id>`` mention. None for anything else, a room's name among them: the tool looks no room
-    up."""
+    ``<#id>`` mention. None for anything else, a blank and a room's name among them: the tool
+    looks no room up."""
     raw = raw.strip()
     if raw.lower() == "here":
         return _Chosen(None)
@@ -528,9 +528,9 @@ async def read_for_caller(
     period = _period(request.since, request.until)
     if period is None:
         return NOT_A_PERIOD
-    room = (request.room or "").strip()
-    chosen = _room(room) if room else None
-    if room and chosen is None:
+    # Only a room not given reads every room: a blank one names none, and is sent back.
+    chosen = None if request.room is None else _room(request.room)
+    if request.room is not None and chosen is None:
         return NOT_A_ROOM
     words = (request.query or "").strip()
 
