@@ -21,10 +21,12 @@ from daimon.core.directory import (
     PersonFacts,
     PlatformOrigin,
     Population,
+    Reach,
     directory_generation,
     publish_people,
     publish_room,
     reach,
+    reaches,
 )
 from daimon.core.ids import RecordId, RoomKey, TenantId
 from daimon.data.demo_edit import NewTitle
@@ -417,6 +419,23 @@ async def test_a_person_the_platform_now_calls_an_app_reads_nothing(world: World
         found = await reach(conn, world.tenant_id, ALICE)
     assert found.held == frozenset()
     assert await read_as(world, ALICE) == []
+
+
+async def test_people_looked_up_together_each_read_what_their_own_lookup_reads(
+    world: World,
+) -> None:
+    """A room's listed readers are looked up in one statement: each person's answer is the one
+    their own lookup gives, for a late joiner, a guest, an app, someone the directory does
+    not know and someone named twice."""
+    await publish(world, MadeUpChat())
+    asked = [*map(person, WORLD.people), NOBODY, ALICE]
+    async with world.engine.begin() as conn:
+        await publish_people(conn, world.tenant_id, [PersonFacts(BOB, PlatformOrigin.APP)])
+        together = await reaches(conn, world.tenant_id, asked)
+        each = {who: await reach(conn, world.tenant_id, who) for who in asked}
+    assert together == each
+    assert together[ALICE].held and together[BOB] == Reach(frozenset(), known=True)
+    assert together[NOBODY] == Reach(frozenset(), known=False)
 
 
 async def test_a_room_renamed_through_the_publisher_moves_nothing(world: World) -> None:

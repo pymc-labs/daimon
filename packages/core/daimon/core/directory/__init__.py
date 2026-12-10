@@ -35,6 +35,7 @@ from daimon.core.directory.read import (
     RoomFacts,
     directory_generation,
     reach,
+    reaches,
     room_facts,
     rooms_read_by,
 )
@@ -66,6 +67,7 @@ __all__ = [
     "publish_people",
     "publish_room",
     "reach",
+    "reaches",
     "record_main_set",
     "room_facts",
     "rooms_read_by",

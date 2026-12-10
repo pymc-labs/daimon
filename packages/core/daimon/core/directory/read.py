@@ -12,6 +12,7 @@ whole history: a history start keeps a person from that room's stored history, b
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from daimon.core.audience import room_holder, scope
@@ -30,29 +31,28 @@ class Reach:
     known: bool
 
 
-_ME = (
-    select(literal_column("origin", Text))
-    .select_from(text("public.dir_people"))
-    .where(text("tenant_id = :t AND identity_key = :i"))
-)
-# A room the person is listed in without a history start, or (for a person of the workspace)
-# one open to the whole workspace; never a room where their history starts late.
-_ROOMS = (
-    select(literal_column("r.room_key", Text))
-    .select_from(text("public.dir_rooms r"))
-    .where(
+# Each person asked whom the directory knows, once for each room they read: one they are listed
+# in without a history start, or (for a person of the workspace) one open to the whole
+# workspace; never a room where their history starts late, and none for an app. A person who
+# reads no room is one row with no room.
+_REACH = (
+    select(literal_column("p.identity_key", Text), literal_column("r.room_key", Text))
+    .select_from(
         text(
-            "r.tenant_id = :t AND ("
+            "public.dir_people p LEFT JOIN public.dir_rooms r ON r.tenant_id = p.tenant_id "
+            "AND p.origin <> :app AND ("
             "EXISTS (SELECT 1 FROM public.dir_room_readers rr WHERE rr.tenant_id = r.tenant_id "
-            "AND rr.room_key = r.room_key AND rr.identity_key = :i AND rr.history_from IS NULL) "
-            "OR (:home AND EXISTS (SELECT 1 FROM public.dir_room_unlisted u "
+            "AND rr.room_key = r.room_key AND rr.identity_key = p.identity_key "
+            "AND rr.history_from IS NULL) "
+            "OR (p.origin = :home AND EXISTS (SELECT 1 FROM public.dir_room_unlisted u "
             "WHERE u.tenant_id = r.tenant_id AND u.room_key = r.room_key "
             "AND u.population = 'workspace_full_members'))) "
             "AND NOT EXISTS (SELECT 1 FROM public.dir_room_readers late "
             "WHERE late.tenant_id = r.tenant_id AND late.room_key = r.room_key "
-            "AND late.identity_key = :i AND late.history_from IS NOT NULL)"
+            "AND late.identity_key = p.identity_key AND late.history_from IS NOT NULL)"
         )
     )
+    .where(text("p.tenant_id = :t AND p.identity_key = ANY(CAST(:keys AS text[]))"))
 )
 _GENERATION = (
     select(literal_column("generation", BigInteger))
@@ -63,16 +63,30 @@ _GENERATION = (
 
 async def reach(conn: AsyncConnection, tenant_id: TenantId, identity: IdentityRef) -> Reach:
     """The holder keys (``r:<room key>``) of every room this person reads."""
+    return (await reaches(conn, tenant_id, [identity]))[identity]
+
+
+async def reaches(
+    conn: AsyncConnection, tenant_id: TenantId, identities: Iterable[IdentityRef]
+) -> dict[IdentityRef, Reach]:
+    """Each person's ``reach``, in one statement however many people are asked."""
     await scope(conn, tenant_id)
-    args = {"t": tenant_id, "i": identity.key()}
-    origin = (await conn.execute(_ME, args)).scalar()
-    if origin is None:
-        return Reach(frozenset(), False)
-    if origin == PlatformOrigin.APP.value:
-        return Reach(frozenset(), True)
-    home = origin == PlatformOrigin.HOME.value
-    rooms = (await conn.execute(_ROOMS, {**args, "home": home})).scalars().all()
-    return Reach(frozenset(room_holder(check_room(key)) for key in rooms), True)
+    asked = {identity.key(): identity for identity in identities}
+    args = {
+        "t": tenant_id,
+        "keys": list(asked),
+        "app": PlatformOrigin.APP.value,
+        "home": PlatformOrigin.HOME.value,
+    }
+    known: dict[str, set[HolderKey]] = {}
+    for key, room in (await conn.execute(_REACH, args)).tuples():
+        held = known.setdefault(key, set())
+        if room:  # NULL: a person who reads no room
+            held.add(room_holder(check_room(room)))
+    return {
+        identity: Reach(frozenset(known.get(key, ())), key in known)
+        for key, identity in asked.items()
+    }
 
 
 async def rooms_read_by(

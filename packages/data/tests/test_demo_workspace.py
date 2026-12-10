@@ -21,8 +21,18 @@ import pytest_asyncio
 from daimon.core.audience import AudienceContext, RoomRule, scope
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.channel_audience import mode_from_rows
-from daimon.core.directory import AskedFrom, build_audience
-from daimon.core.ids import Platform, RoomKey
+from daimon.core.directory import (
+    AskedFrom,
+    DirectoryRoomReaders,
+    PersonFacts,
+    PlatformOrigin,
+    Reader,
+    ReaderVia,
+    build_audience,
+    publish_people,
+    publish_room,
+)
+from daimon.core.ids import Platform, RoomKey, person_identity
 from daimon.data.read_tool import MAX_RECORDS, read_demo_records
 from daimon.data.store import StaleRead, load_room_policy
 from daimon.testing.data_world import DataDb, World
@@ -171,6 +181,43 @@ async def test_a_listed_reader_the_directory_no_longer_knows_makes_the_room_read
     assert await titles(world, "alice", WORLD.build) == days(
         "build", "general", "announce", "lobby"
     )
+
+
+async def test_a_room_listing_many_people_is_built_in_as_many_statements_as_a_small_one(
+    world: World,
+) -> None:
+    """The listed readers are looked up together: alice asking in a room that lists 64 people
+    sends the database as many statements as asking in one that lists 8."""
+    await publish(world, MadeUpChat())
+    others = [person_identity("discord", WORLD.guild, str(900_000 + n)) for n in range(63)]
+    rooms = {8: WORLD.room("6008"), 64: WORLD.room("6064")}
+    async with world.engine.begin() as conn:
+        await publish_people(
+            conn, world.tenant_id, [PersonFacts(who, PlatformOrigin.HOME) for who in others]
+        )
+        for size, key in rooms.items():
+            listed = (WORLD.did("alice"), *others[: size - 1])
+            readers = frozenset(
+                Reader(who, PlatformOrigin.HOME, ReaderVia.MEMBER) for who in listed
+            )
+            answer = DirectoryRoomReaders(key, "channel", readers, frozenset())
+            await publish_room(conn, world.tenant_id, answer)
+    sent: list[object] = []
+
+    def count(*args: object) -> None:
+        sent.append(args[2])
+
+    statements: dict[int, int] = {}
+    event.listen(world.engine.sync_engine, "before_cursor_execute", count)
+    try:
+        for listed, key in rooms.items():
+            sent.clear()
+            got = await audience_of(world, "alice", key)
+            assert got is not None and len(got.room_readers or ()) == listed
+            statements[listed] = len(sent)
+    finally:
+        event.remove(world.engine.sync_engine, "before_cursor_execute", count)
+    assert statements[8] == statements[64], statements
 
 
 async def test_a_place_the_directory_does_not_know_gives_no_audience(world: World) -> None:

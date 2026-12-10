@@ -25,9 +25,8 @@ its release main's facts checked and the audience built again under that rule.
   rule, so its time grows with what the asker may read.
 - one step of the slow re-check of older days, as the copy's own login. Over 1 s at p95:
   look each room's day up by its key instead.
-- the newest read asked in a room that lists `--listed` people, whose readers are each looked
-  up at the open and again at the release. Over 100 ms at p95: one batched query for the
-  listed readers instead of one each.
+- the newest read asked in a room that lists `--listed` people, whose readers are looked up
+  together, in one statement, at the open and again at the release. Gate: under 100 ms at p95.
 
 Search by meaning is off in this stage, so nothing here times it.
 
@@ -572,7 +571,7 @@ async def measure(
         raise SystemExit(f"the busy room lists {listed} readers, not {size.listed}")
     label = f"newest read in a room listing {size.listed}"
     samples = await timed(runs, label, partial(product_read, app, tenant, busy, None))
-    gate = under(samples, BUILD_OVER_MS, over_means="one batched query for the listed readers")
+    gate = under(samples, BUILD_OVER_MS, over_means="the listed readers' lookup is too slow")
     lines.append(timing_line(label, samples, gate))
     return lines
 

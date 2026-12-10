@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from daimon.core.audience import AudienceContext, room_holder
-from daimon.core.directory.read import directory_generation, reach, room_facts
+from daimon.core.directory.read import directory_generation, reaches, room_facts
 from daimon.core.ids import (
     HolderKey,
     Platform,
@@ -102,22 +102,19 @@ async def build_audience(
         facts = await room_facts(conn, tenant_id, place)
         if facts is None or not (facts.readers or facts.populations):
             return None  # a room the directory does not know, or knows no reader of
-        mine = await reach(conn, tenant_id, asker)
-        if not mine.known:
-            return None
-        readers: list[frozenset[HolderKey]] = []
-        if facts.populations:
-            readers.append(frozenset({room_holder(place)}))
-        for who in sorted(facts.readers, key=lambda reader: reader.key()):
-            theirs = await reach(conn, tenant_id, who)
-            if not theirs.known:
-                return None
-            readers.append(theirs.held)
+        # The asker and every listed reader at once: one statement however many the room lists.
+        each = await reaches(conn, tenant_id, [asker, *facts.readers])
+    if not all(found.known for found in each.values()):
+        return None
+    readers: list[frozenset[HolderKey]] = []
+    if facts.populations:
+        readers.append(frozenset({room_holder(place)}))
+    readers.extend(each[who].held for who in sorted(facts.readers, key=lambda r: r.key()))
     return AudienceContext(
         tenant_id=tenant_id,
         asker=asker,
         place=place,
-        held=mine.held,
+        held=each[asker].held,
         at=now,
         generation=generation,
         room_readers=tuple(readers),
