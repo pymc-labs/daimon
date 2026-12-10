@@ -20,7 +20,11 @@
     "If the person names a period (a month, \"since March\", \"last week\"), pass its",
     "first and last day as `since` and `until`, dates like 2026-03-01; both days are",
     "included. Do not invent a period they did not name. If the answer says the search",
-    "took too long, ask which period matters."
+    "took too long, ask which period matters.",
+    "",
+    "For one room's past days, pass `room`: \"here\" for the room the person is asking in,",
+    "or a room's id or <#id> mention, never its name; the room's threads come with it.",
+    "For a room's latest messages, read the room live instead."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -30,6 +34,17 @@
         "type": "integer"
       },
       "query": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "room": {
         "anyOf": [
           {
             "type": "string"

@@ -67,6 +67,7 @@ RETURNED: dict[str, Reason] = {
     "demo_workspace.too_wide: SEARCH_TOO_WIDE": "too_wide",
     "demo_workspace.attempt: POLICY_UNREADABLE": "policy_unreadable",
     "demo_workspace.read_for_caller: NOT_A_PERIOD": "not_a_period",
+    "demo_workspace.read_for_caller: NOT_A_ROOM": "not_a_room",
 }
 #: Notices returned as they are that refuse no read, and why.
 NOT_A_READ = {

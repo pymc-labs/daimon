@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from daimon.core.audience import AudienceContext
     from daimon.core.changes import ChangeRequest, Receipt, UndoRequest
     from daimon.core.directory import AskedFrom
-    from daimon.core.ids import TenantId
+    from daimon.core.ids import RoomKey, TenantId
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.data.demo_edit import NewTitle, TitleState
     from daimon.data.read_tool import DemoRead, Period
@@ -92,8 +92,9 @@ class RoomPolicy(Protocol):
 
 
 class ReadDemo(Protocol):
-    """The stored days an audience reads, or those that match a query, in a period, and what
-    the copy still owes it (`read_demo`)."""
+    """The stored days an audience reads, or those that match a query, in a period and, where
+    ``room`` names one, of that room and its threads, and what the copy still owes it
+    (`read_demo`)."""
 
     async def __call__(
         self,
@@ -103,6 +104,7 @@ class ReadDemo(Protocol):
         limit: int = 20,
         query: str | None = None,
         period: Period = ...,
+        room: RoomKey | None = None,
     ) -> DemoRead: ...
 
 

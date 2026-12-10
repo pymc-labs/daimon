@@ -39,6 +39,7 @@ from daimon.adapters.mcp.tools.demo_refusals import (
     ALONE,
     APP,
     CLASSES,
+    HERE_IN_DM,
     LASTING,
     NO_ROLES,
     NOT_KEPT,
@@ -49,6 +50,7 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     MOVING,
     NO_MATCH,
     NOT_A_PERIOD,
+    NOT_A_ROOM,
     NOTHING,
     QUERY_SHORTENED,
     READ_TOOL,
@@ -229,7 +231,8 @@ class FakeStore:
     ``refusal`` is main's refusal of every read. ``apps`` are the user ids the directory says are apps; ``copy`` is where
     the copy stands, said when a read finds nothing. ``directory`` is what
     `check_directory` raises for a place the directory holds no audience for (None: it is
-    current). The call's clock is ``t``, which only a wait or a test moves. ``days`` are the
+    current). ``rooms`` are the rooms each read was asked to keep to, which this store does
+    not apply. The call's clock is ``t``, which only a wait or a test moves. ``days`` are the
     days it holds, by channel."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
@@ -244,6 +247,7 @@ class FakeStore:
     coverage: Coverage = field(default_factory=Coverage)
     reads: list[AudienceContext] = field(default_factory=list[AudienceContext])
     periods: list[Period] = field(default_factory=list[Period])
+    rooms: list[RoomKey | None] = field(default_factory=list[RoomKey | None])
     t: float = 0.0
     slept: list[float] = field(default_factory=list[float])
     days: dict[str, DemoRecord] = field(default_factory=lambda: dict(DAYS))
@@ -301,8 +305,10 @@ class FakeStore:
         limit: int = 20,
         query: str | None = None,
         period: Period = ANY_TIME,
+        room: RoomKey | None = None,
     ) -> DemoRead:
         self.periods.append(period)
+        self.rooms.append(room)
         records = await self.read_records(engine, audience, limit=limit, query=query)
         return DemoRead(records, self.coverage, copy="kept" if records else self.copy)
 
@@ -564,9 +570,11 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
 _REPO = Path(__file__).resolve().parents[4]
 _THIS = "packages/adapters/mcp/tests/test_demo_workspace_tool.py::"
 _READY = "packages/data/tests/test_room_readiness.py::"
-#: Each sentence of the read tool's description that tells the agent what to say, mapped to the
-#: tests that prove the result gives it those words. A new such sentence fails
-#: `test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests` until it is listed.
+_READ = "packages/data/tests/test_demo_workspace.py::"
+#: Each sentence of the read tool's description that tells the agent what to say, or what
+#: keeping to a room (`room`) reads, mapped to the tests that prove it. A new such sentence
+#: fails `test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests` until it is
+#: listed.
 READ_CLAIMS: dict[str, tuple[str, ...]] = {
     "Lines after the days say what part of the history is missing here": (
         f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
@@ -585,6 +593,13 @@ READ_CLAIMS: dict[str, tuple[str, ...]] = {
     "If nothing comes back, say that nothing they may read here matches": (
         f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
     ),
+    "For one room's past days, pass `room`": (
+        f"{_THIS}test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_message_names_one",
+        f"{_THIS}test_a_room_that_is_missing_or_not_readable_answers_as_nothing_matched",
+        f"{_READ}test_a_room_reads_its_own_days_and_its_threads_newest_or_by_words",
+        f"{_READ}test_a_room_never_shows_a_private_thread_its_asker_or_its_place_may_not_read",
+        f"{_READ}test_a_room_whose_id_begins_another_rooms_selects_only_itself",
+    ),
 }
 
 
@@ -602,7 +617,7 @@ def read_tool_doc() -> str:
 async def test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests() -> None:
     doc = read_tool_doc()
     sentences = re.split(r"(?<=[.!?])\s+", " ".join(doc.split()))
-    claims = [s for s in sentences if re.search(r"\bsay\b", s)]
+    claims = [s for s in sentences if re.search(r"\bsay\b|`room`", s)]
     unmapped = [claim for claim in claims if not any(key in claim for key in READ_CLAIMS)]
     assert not unmapped, f"map these sentences to the tests that back them: {unmapped}"
     for key, node_ids in READ_CLAIMS.items():
@@ -1128,12 +1143,14 @@ class Change:
     """A change of one input of a read, committed after the read's content and before its
     release: alice, asking in ``place``, may no longer read team's day, or Demo chat is Off
     for her. ``before`` sets up what it changes. Demo chat starts On at the workspace, or at
-    the deployment with no workspace value where ``deployment_on``."""
+    the deployment with no workspace value where ``deployment_on``. ``room``: the read keeps
+    to that room, by its id."""
 
     commit: Callable[[Rig], Awaitable[None]]
     before: Callable[[Rig], Awaitable[None]] | None = None
     deployment_on: bool = False
     place: str = ALICES_DM
+    room: str | None = None
 
 
 async def _agent_made_another_rooms_own(rig: Rig, *, found: bool = True) -> None:
@@ -1191,7 +1208,10 @@ RELEASE_CHANGES: dict[str, dict[str, Change]] = {
             lambda rig: rig.main_state("UPDATE discord_audience_state SET fresh_until = :f", f=NOW)
         )
     },
-    "channel_rules": {"team inside": Change(lambda rig: rig.policy(TEAM_INSIDE))},
+    "channel_rules": {
+        "team inside": Change(lambda rig: rig.policy(TEAM_INSIDE)),
+        "team inside, read by its room": Change(lambda rig: rig.policy(TEAM_INSIDE), room=TEAM),
+    },
     "own_readers": {
         "team, asked in, kept to its own agents": Change(
             lambda rig: rig.policy(
@@ -1232,8 +1252,9 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
     store_db: DataDb, monkeypatch: pytest.MonkeyPatch, name: str, case: str
 ) -> None:
     """Everything real, through the tool: alice asks in her DM, or in team, executing as a
-    self-hosted agent, and reads team's day among hers. Each input of who may read what is
-    changed after the read's content and before its release, and the read releases nothing:
+    self-hosted agent, and reads team's day among hers, or alone when she keeps to team. Each
+    input of who may read what is changed after the read's content and before its release,
+    and the read releases nothing:
     the tool, building once, says the history was changing, or that room permissions are, or
     gives Demo chat's refusal. With nothing changed she reads all three days."""
     owner = store_db.engine(store_db.template.migrate_role)
@@ -1271,8 +1292,9 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
         place = ALICES_DM if change is None else change.place
         async with asking(main, ws, "alice", place, "s-alice", agent=agent.ref.id):
             auth = ws.auth("alice", "s-alice", agent=agent.ref.id, anthropic_disabled=True)
+            room = None if change is None else change.room
             try:
-                answer = await read_for_caller(rt, auth)
+                answer = await read_for_caller(rt, auth, room=room)
             except ToolError as refused:
                 answer = str(refused)
     finally:
@@ -1409,6 +1431,100 @@ async def test_a_turn_held_to_its_room_reads_that_room_alone(store_db: DataDb) -
     assert titles(held["0"]) == ["team 2026-12-05"]
     assert held["1"].startswith(NO_MATCH)
     assert titles(held["2"]) == ["team 2026-12-05"]
+
+
+@dataclass(frozen=True)
+class _Ask:
+    """One call of the read tool: who asks, where (in a public thread of it, if named), and
+    its arguments."""
+
+    name: str
+    place: str
+    room: str | None = None
+    query: str | None = None
+    since: str | None = None
+    until: str | None = None
+    thread: str | None = None
+
+
+async def _in_rooms(store_db: DataDb, asks: dict[str, _Ask]) -> dict[str, tuple[str, object]]:
+    """Each of ``asks`` through the tool on the stored world, everything real, with a day of
+    team's plan-thread and of build besides: its answer and its `demo.read` line's outcome
+    and cause, by its name."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    chat = MadeUpChat()
+    chat.say(WORLD.t1, at(5, 14), "bob", "in plan-thread")
+    chat.say(WORLD.build, at(5), "alice", "in build")
+    got: dict[str, tuple[str, object]] = {}
+    try:
+        ws, _ = await _stored_world(main, store, owner, chat)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        for key, ask in asks.items():
+            session = f"s-{key}"
+            async with asking(main, ws, ask.name, ask.place, session, thread=ask.thread,
+                              public_thread=ask.thread is not None):  # fmt: skip
+                with capture_logs() as logs:
+                    answer = await read_for_caller(
+                        rt, ws.auth(ask.name, session), 5, ask.query, ask.since, ask.until,
+                        ask.room,
+                    )  # fmt: skip
+            line = [(e["outcome"], e["cause"]) for e in logs if e["event"] == "demo.read"]
+            got[key] = (answer, line)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    return got
+
+
+async def test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_message_names_one(
+    store_db: DataDb,
+) -> None:
+    """alice, in team, reads general's day too; keeping to "here" she reads team's and its
+    plan-thread's alone, and so in a thread Daimon opened under team. In her direct message,
+    "here" is no room and reads nothing, while team's id or its mention reads team's days;
+    a room's name is sent back."""
+    asks = {
+        "room": _Ask("alice", TEAM),
+        "here": _Ask("alice", TEAM, "here"),
+        "here in a thread": _Ask("alice", TEAM, " Here ", thread="399"),
+        "here alone": _Ask("alice", ALICES_DM, "here"),
+        "team alone": _Ask("alice", ALICES_DM, f"<#{TEAM}>"),
+        "team's id alone": _Ask("alice", ALICES_DM, TEAM),
+        "team by name": _Ask("alice", ALICES_DM, "team"),
+    }
+    got = await _in_rooms(store_db, asks)
+    team = ["plan-thread 2026-12-05", "team 2026-12-05"]
+    assert titles(got["room"][0]) == ["general 2026-12-05", *team]
+    for key in ("here", "here in a thread", "team alone", "team's id alone"):
+        assert titles(got[key][0]) == team, key
+    assert got["here alone"] == (HERE_IN_DM, [("nothing", "not_a_room")])
+    assert got["team by name"] == (NOT_A_ROOM, [])
+
+
+async def test_a_room_that_is_missing_or_not_readable_answers_as_nothing_matched(
+    store_db: DataDb,
+) -> None:
+    """bob, in general, keeps to a room that does not exist, one he reads with no copied day,
+    one he reads that general's other readers do not (team), and one he does not read
+    (build), by id or mention. Each answers, word for word and in its log line, as a search
+    that matched nothing, and a newest read as one of a period with no day; general itself
+    reads its day."""
+    rooms = {"none": "999", "not copied": "204", "team": TEAM, "build": "203", "mention": "<#203>"}
+    asks = {"no match": _Ask("bob", GENERAL, query="nothing says this")}
+    asks["no day"] = _Ask("bob", GENERAL, since="2020-01-01", until="2020-01-01")
+    for name, room in rooms.items():
+        asks[f"{name} by words"] = _Ask("bob", GENERAL, room, query="in")
+        asks[f"{name} newest"] = _Ask("bob", GENERAL, room)
+    asks["general"] = _Ask("bob", GENERAL, GENERAL)
+    got = await _in_rooms(store_db, asks)
+    assert got["no match"] == (f"{NO_MATCH}\n{ALONE}", [("nothing", "nothing")])
+    assert got["no day"] == (f"{NOTHING}\n{ALONE}", [("nothing", "nothing")])
+    for name in rooms:
+        assert got[f"{name} by words"] == got["no match"], name
+        assert got[f"{name} newest"] == got["no day"], name
+    assert titles(got["general"][0]) == ["general 2026-12-05"]
 
 
 #: In place of the newest read, a statement that runs far past any read's deadline, named so
@@ -2174,15 +2290,21 @@ async def test_the_model_cannot_name_who_asks_or_where(
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
 ) -> None:
-    """The read takes only how many days to show, the words to look for and the period, the
-    rename only the day and its title, the undo only the change's number: an argument that
-    names a person, a room, a workspace or a change's maker is refused, and each call is the
-    asker's own."""
+    """The read takes only how many days to show, the words to look for, the period and a
+    room to keep to, the rename only the day and its title, the undo only the change's number:
+    an argument that names a person, the room asked in, a workspace or a change's maker is
+    refused, and each call is the asker's own."""
     ws, store = await workspace(db_session), FakeStore()
     mcp = FastMCP("demo")
     register_demo_workspace_tools(mcp, runtime(sessionmaker, data_engine, store.ports()))
     takes = {
-        "read_demo_records": {"limit": 5, "query": "team", "since": None, "until": None},
+        "read_demo_records": {
+            "limit": 5,
+            "query": "team",
+            "since": None,
+            "until": None,
+            "room": None,
+        },  # fmt: skip
         "rename_demo_record": {"day": str(uuid.uuid4()), "title": "Mine"},
         "undo_change": {"change": str(uuid.uuid4())},
     }

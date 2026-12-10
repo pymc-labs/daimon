@@ -36,6 +36,7 @@ type Reason = (
         "app",
         "too_wide",
         "not_a_period",
+        "not_a_room",
         "failed",
         "policy_unreadable",
         "held_unclear",
@@ -57,7 +58,8 @@ room the conversation's audience may not read (`AudienceContext.reads_more_alone
 whatever the read found. ``no_caller``: no live turn, one in
 another server, a private thread or a place the directory does not know. ``app``: the asker
 is an app. ``too_wide``: past the read's deadline. ``not_a_period``: the agent's dates were
-wrong. ``failed``: an error the tool did not expect (`_copied_content.FAILED`).
+wrong. ``not_a_room``: the agent's room was not one the tool reads as a room, or was "here" in
+a direct message. ``failed``: an error the tool did not expect (`_copied_content.FAILED`).
 ``policy_unreadable``: the stored access settings do not parse, which stays so until they are
 saved again. ``held_unclear``: the agent answers in more than one channel kept to it at once,
 so the call's channel cannot be told. The switch's
@@ -114,6 +116,16 @@ NOT_A_PERIOD: Final = (
 )
 """The answer to a period the agent wrote wrong: the agent repairs it, and asks the person
 only when the period they named is unclear."""
+NOT_A_ROOM: Final = (
+    "room was not \"here\", a room's id or a <#id> mention. A room's name is not taken. Correct "
+    "the argument and call again, or ask the person which room they mean."
+)
+HERE_IN_DM: Final = (
+    '"here" is no room in a direct message. Pass the room\'s id or <#id> mention as room, or '
+    "ask the person which room they mean."
+)
+"""The answers to a room the agent cannot have meant: the agent repairs it, and asks the
+person only when the room they mean is unclear."""
 
 CLASSES: Final[Mapping[Reason, Klass]] = {
     "moved": "passes",
@@ -134,6 +146,7 @@ CLASSES: Final[Mapping[Reason, Klass]] = {
     "app": "never",
     "too_wide": "agent_can_fix",
     "not_a_period": "agent_can_fix",
+    "not_a_room": "agent_can_fix",
     "failed": "passes",
     "policy_unreadable": "needs_person",
     "held_unclear": "passes",
@@ -162,6 +175,7 @@ WORDS: Final[Mapping[Reason, tuple[str, ...]]] = {
     "policy_unreadable": (POLICY_UNREADABLE,),
     "too_wide": (SEARCH_TOO_WIDE,),
     "not_a_period": (NOT_A_PERIOD,),
+    "not_a_room": (NOT_A_ROOM, HERE_IN_DM),
 }
 """The words for each reason, the copy's own notices for ``copying`` (`daimon.data.read_tool`).
 ``kept`` reads; a rename or an undo whose builds ran out says the change runner's not-found

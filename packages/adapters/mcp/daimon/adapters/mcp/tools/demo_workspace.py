@@ -26,6 +26,7 @@ content. A rename or an undo waits for locks no longer than what is left of the 
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
@@ -48,9 +49,11 @@ from daimon.adapters.mcp.tools.demo_refusals import (
     ALONE,
     APP,
     CLASSES,
+    HERE_IN_DM,
     MOVING,
     NO_MATCH,
     NOT_A_PERIOD,
+    NOT_A_ROOM,
     NOT_KEPT,
     NOTHING,
     POLICY_UNREADABLE,
@@ -73,7 +76,17 @@ from daimon.core.changes import (
 )
 from daimon.core.directory import AskedFrom
 from daimon.core.executing_agent import needs_executing_agent
-from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, TenantId
+from daimon.core.ids import (
+    ChangeId,
+    IdentityRef,
+    Platform,
+    RecordId,
+    RoomKey,
+    TenantId,
+    check_room,
+    discord_room,
+    room_workspace,
+)
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
@@ -96,6 +109,7 @@ __all__ = [
     "NO_MATCH",
     "NO_SUCH_RENAME",
     "NOT_A_PERIOD",
+    "NOT_A_ROOM",
     "QUERY_SHORTENED",
     "REFRESHING",
     "SEARCH_TOO_WIDE",
@@ -443,6 +457,39 @@ def _period(since: str | None, until: str | None) -> Period | None:
     return Period(start, end)
 
 
+#: A room as the agent names it: a `<#id>` mention, or the id alone.
+_ROOM_ID = re.compile(r"<#(\d+)>|(\d+)", re.ASCII)
+
+
+class _Chosen(NamedTuple):
+    """A room the agent named: one of the server asked in, by its id, or the room asked in
+    (``channel`` None, "here")."""
+
+    channel: str | None
+
+
+def _room(raw: str) -> _Chosen | None:
+    """The room the agent named: ``"here"``, or a room's id, from the id or a ``<#id>``
+    mention. None for anything else, a room's name among them: the tool looks no room up."""
+    raw = raw.strip()
+    if raw.lower() == "here":
+        return _Chosen(None)
+    named = _ROOM_ID.fullmatch(raw)
+    return None if named is None else _Chosen(named[1] or named[2])
+
+
+def _room_key(chosen: _Chosen, audience: AudienceContext) -> RoomKey | None:
+    """The key of the room the agent named, in the server asked in. ``"here"`` is the room of
+    the turn's recorded place; a thread's key gives its parent, of which the thread is one of
+    the threads. None for ``"here"`` in a direct message, which is no room. The place is the
+    turn's, fixed for the call, so every build of the call gives the same key."""
+    if chosen.channel is not None:
+        return discord_room(room_workspace(audience.place), chosen.channel)
+    if audience.in_dm:
+        return None
+    return check_room(audience.place.partition("/")[0])
+
+
 async def read_for_caller(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -450,26 +497,39 @@ async def read_for_caller(
     query: str | None = None,
     since: str | None = None,
     until: str | None = None,
+    room: str | None = None,
 ) -> str:
     """What the caller's turn may read: one line that its times are in UTC (`TIMES_IN_UTC`),
     then each day's title, then its messages; with a ``query``, the days that match it, each
     with the part that matched; with ``since`` or ``until``, only the days in that period
-    (`_period`). After them, what part is missing, then, when the
-    asker holds a room this room's audience may not read, that they may read more in a direct
+    (`_period`); with ``room``, only the days of that room and its threads (`_room`,
+    `_room_key`). After them, what part is missing, then, when the asker holds a room this
+    room's audience may not read, that they may read more in a direct
     message (`ALONE`). Nothing found where the copy is not readable at all says why instead,
-    still being set up or no longer kept, and still that a direct message may read more."""
+    still being set up or no longer kept, and still that a direct message may read more.
+
+    A room changes what is read, never who may read it, or what the answer says is missing: a
+    room that does not exist, is not copied, or that the asker or this room's audience may not
+    read answers as a read that found nothing, with the same notices and log line."""
     period = _period(since, until)
     if period is None:
         return NOT_A_PERIOD
+    chosen = _room(room) if room and room.strip() else None
+    if room and room.strip() and chosen is None:
+        return NOT_A_ROOM
     words = (query or "").strip()
 
     async def read(caller: Caller) -> str | Answer:
+        selected = None if chosen is None else _room_key(chosen, caller.audience)
+        if chosen is not None and selected is None:
+            return Answer(HERE_IN_DM, "not_a_room")
         found = await runtime.demo.read(
             caller.engine,
             caller.audience,
             limit=limit,
             query=words,
             period=period,
+            room=selected,
         )
         lines = list(found.notice())
         if len(words) > MAX_QUERY:
@@ -570,6 +630,7 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         query: str | None = None,
         since: str | None = None,
         until: str | None = None,
+        room: str | None = None,
     ) -> str:
         """Read saved days of the demo chat that the person asking may read here.
 
@@ -592,9 +653,13 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         first and last day as `since` and `until`, dates like 2026-03-01; both days are
         included. Do not invent a period they did not name. If the answer says the search
         took too long, ask which period matters.
+
+        For one room's past days, pass `room`: "here" for the room the person is asking in,
+        or a room's id or <#id> mention, never its name; the room's threads come with it.
+        For a room's latest messages, read the room live instead.
         """
         auth = await caller_auth(ctx)
-        return await read_for_caller(runtime, auth, limit, query, since, until)
+        return await read_for_caller(runtime, auth, limit, query, since, until, room)
 
     async def rename_demo_record(ctx: Context, day: str, title: str) -> str:
         """Give a saved day of the demo chat a new title, for the person asking.

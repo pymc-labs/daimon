@@ -118,6 +118,7 @@ async def build_audience(
         at=now,
         generation=generation,
         room_readers=tuple(readers),
+        in_dm=facts.kind == "dm",
         clock=clock,
         built=built,
         app=each[asker].app,
