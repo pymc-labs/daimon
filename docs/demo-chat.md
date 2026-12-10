@@ -81,8 +81,9 @@ daimon sources start --guild <server id> --exclude random
 daimon sources status --guild <server id>
 ```
 
-3. Let people read it. Each room reads once its own copy has ended, and the agent says when
-   part of the history is still being copied or missing:
+3. Let people read it once status says "Nothing is owed." Before that, a forum's older posts
+   may still be unread, and the agent cannot always tell. Each room reads once its own copy
+   has ended, and the agent says when part of the history is still being copied or missing:
 
 ```bash
 daimon sources publish --guild <server id>
