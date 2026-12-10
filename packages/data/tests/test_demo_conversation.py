@@ -166,7 +166,7 @@ class _Worker:
 
 @asynccontextmanager
 async def _servers(env: Mapping[str, str], logs: Path) -> AsyncIterator[dict[Server, str]]:
-    """The demo's two servers, Server history on and off, started together, each logging to
+    """The demo's two servers, Server history and Add-on tools on and off, started together, each logging to
     ``<logs>/<on|off>.log``; each one's MCP URL."""
     ports: dict[Server, int] = {"on": _free_port(), "off": _free_port()}
     started: dict[Server, subprocess.Popen[bytes]] = {}
@@ -177,7 +177,8 @@ async def _servers(env: Mapping[str, str], logs: Path) -> AsyncIterator[dict[Ser
                     [sys.executable, "-m", "uvicorn", "daimon.adapters.mcp.server:create_mcp_app",
                      "--factory", "--host", "127.0.0.1", "--port", str(port)],
                     env={**env, "DAIMON_MCP__PUBLIC_URL": f"http://127.0.0.1:{port}",
-                         "DAIMON_FEATURES__SERVER_HISTORY": server},
+                         "DAIMON_FEATURES__SERVER_HISTORY": server,
+                         "DAIMON_FEATURES__ADDON_TOOLS": server},
                     stdout=out, stderr=subprocess.STDOUT,
                 )  # fmt: skip
         await asyncio.gather(
@@ -224,6 +225,7 @@ async def booted(
             "DAIMON_CRYPTO__KEYS": CRYPTO_KEY,
             # The operator's commands say when nothing reads what they change; here it does.
             "DAIMON_FEATURES__SERVER_HISTORY": "on",
+            "DAIMON_FEATURES__ADDON_TOOLS": "on",
         }
         async with _servers(env, tmp_path) as servers:
             logs: dict[Server, Path] = {server: tmp_path / f"{server}.log" for server in servers}
@@ -290,7 +292,8 @@ async def test_the_scripted_conversation_holds_against_a_booted_server(booted: B
     call left one receipt of its own and every refused call none, and no receipt holds a title;
     the named receipts hold the decision's items, revision and place. The second workspace
     names the same connection and binds none: the tool is not offered there, refused as a name
-    the server does not have. The second server, Server history off, offers neither the notes tool
+    the server does not have. The second server, Server history and Add-on tools off, offers
+    neither the notes tool
     nor Server history's own, and refuses both. Each server logs an error for each call it refused,
     and nothing else."""
     done = await converse([DEFAULT_SCRIPT], booted.stack)
