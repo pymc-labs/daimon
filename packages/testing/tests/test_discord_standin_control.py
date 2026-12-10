@@ -88,7 +88,8 @@ async def test_each_control_changes_what_discord_answers() -> None:
 async def test_a_server_answers_only_for_its_own_id_and_keeps_every_id_asked() -> None:
     """A server with an id of its own keys its rooms by it. Every server route for another id
     answers Unknown Guild, and every id asked is kept, so a check can say that no request
-    named a server. The forbidden word is in #finance alone."""
+    named a server. The forbidden word is in #finance alone. Asked, `/control` gives what the
+    bot may read."""
     server = WorldServer(days=1, per_day=1, guild="700")
     expected = server.expected()
     assert all(key.startswith("discord:700:") for key in expected)
@@ -99,3 +100,4 @@ async def test_a_server_answers_only_for_its_own_id_and_keeps_every_id_asked() -
             assert await _answer(client, f"/guilds/{GUILD}{route}") == (404, 10004), route
             assert await _answer(client, f"/guilds/700{route}") == (200, None), route
         assert (await _control(client)).servers == [GUILD, "700"]
+        assert (await _control(client, expected=True)).expected == expected

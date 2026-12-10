@@ -104,7 +104,8 @@ class Control(BaseModel):
     (`WorldServer.answers`, by route or channel id); delays; a global 429; the first message
     of a day deleted; a message added; a channel or thread deleted (Discord's 10003 from
     then on); channels hidden from the bot with a named answer, or shown again; a role taken
-    from a person; the log cleared once answered."""
+    from a person; the log cleared once answered. With `expected`, the answer holds what a
+    reader of every room the bot may read sees now (`WorldServer.expected`)."""
 
     clear_answers: list[str] = []
     answers: dict[str, AnswerName] = {}
@@ -117,11 +118,13 @@ class Control(BaseModel):
     show: list[str] = []
     remove_role: _RoleOf | None = None
     reset_log: bool = False
+    expected: bool = False
 
 
 class ControlOut(BaseModel):
     """What `/control` answers: a deleted message, an added message's id, the request log,
-    the credentials seen and every server id a request named."""
+    the credentials seen, every server id a request named, and what the bot may read, when
+    asked."""
 
     deleted: str | None = None
     content: str | None = None
@@ -129,6 +132,7 @@ class ControlOut(BaseModel):
     log: list[tuple[float, str, int]] = []
     credentials: list[str] = []
     servers: list[str] = []
+    expected: dict[str, str] | None = None
 
 
 def _json[T](
@@ -356,6 +360,8 @@ class _Answers:
             s.remove_role(taken.login, taken.role)
         seen = {"log": list(s.log), "credentials": sorted(s.credentials)}
         out = out.model_copy(update={**seen, "servers": sorted(s.servers)})
+        if body.expected:
+            out.expected = s.expected()
         if body.reset_log:
             s.log.clear()
         return Response(out.model_dump_json(), media_type=_JSON)
