@@ -7,7 +7,8 @@ read or an `--exclude` names no room. `publish` makes the copy readable at the c
 `status` makes no request: it prints each source's report from the status parts
 (`daimon.data.status_parts.PARTS`), or the same as JSON. `start` and `publish` refuse a source
 that is retired, purging or purged, before anything else, with the step that comes next;
-`lifecycle` has the commands that move a source between those states.
+`lifecycle` has the commands that move a source between those states. `start` and `publish`
+end by saying when nobody can read the copy because the server names no internal roles.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from daimon.data.sources.plan import UnknownRooms, demo_chat, plan_source, start
 from daimon.data.sources.status import SourceStatus, find_source, publish_source, source_reports
 from daimon.data.status import CLOSED, StatusReport
 from daimon.data.status_parts import PARTS
+from daimon.data.store import internal_roles_named
 from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -90,7 +92,8 @@ async def start(
         return await _closed(store, place) or words.changed(guild, "start")
     found = await status(settings, place, store)
     readable = any(s.source == started.source and s.readable for s in found)
-    return words.plan_lines(plan, readable=readable, removed=started.removed)
+    plan_lines = words.plan_lines(plan, readable=readable, removed=started.removed)
+    return [*plan_lines, *await _no_roles(store, place)]
 
 
 async def publish(
@@ -118,7 +121,15 @@ async def publish(
         return words.not_copying(guild)
     if isinstance(got, SourceStatus):
         return words.not_published(got)
-    return words.already_published(guild) if before.get(got) else words.published(guild)
+    said = words.already_published(guild) if before.get(got) else words.published(guild)
+    return [*said, *await _no_roles(store, place)]
+
+
+async def _no_roles(store: AsyncEngine, place: Place) -> list[str]:
+    """The line that nobody can read the copy while the server names no internal roles."""
+    async with store.begin() as conn:
+        named = await internal_roles_named(conn, place.tenant)
+    return [] if named else [words.no_internal_roles(place.guild or "")]
 
 
 async def _closed(store: AsyncEngine, place: Place) -> list[str] | None:

@@ -43,7 +43,7 @@ from daimon.data.sources import (
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import DataDb
-from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
+from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env, name_internal_roles
 from daimon.testing.discord_standin import (
     BOT,
     GENERIC_403,
@@ -795,3 +795,34 @@ def test_a_sources_command_refuses_a_workspace_that_is_not_the_servers_own(
     )
     taken = run(sources_cli.sources_app, [*given, "--guild", GUILD, "--tenant", str(own).upper()])
     assert isinstance(taken.exception, _Opened)
+
+
+async def test_start_publish_and_status_say_nobody_can_read_without_room_permissions(
+    data_db: DataDb,
+) -> None:
+    """With no internal roles named, `start` and `publish` end by saying so, with the command
+    that names them, and `status` says it first. Named, with main's room facts withdrawn, the
+    status says so only past the limit, with how long and what to look at."""
+    async with discord_env(data_db, rooms=NARROW, publication=None, permissions=False) as env:
+        no_roles = words.no_internal_roles(GUILD)
+        started = await say_start(env)
+        published = await commands.publish(ON, place(env), env.app)
+        status = await say_status(env)
+        assert (started[-1], published[-1], status[1]) == (no_roles, no_roles, f"  {no_roles}")
+
+        await name_internal_roles(env.owner, env.tenant)
+        said: list[list[str]] = []
+        for minutes in (9, 11):
+            async with env.owner.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO discord_audience_state (tenant_id, complete, updated_at) "
+                        "VALUES (:t, false, :at) ON CONFLICT (tenant_id) DO UPDATE "
+                        "SET complete = false, updated_at = :at"
+                    ),
+                    {"t": env.tenant, "at": env.clock.now() - timedelta(minutes=minutes)},
+                )
+            said.append(await say_status(env))
+        assert all(no_roles not in line for status in said for line in status)
+        assert said[0][1:] == status[2:]
+        assert said[1][1] == f"  {words.permissions_unusable(11)}"

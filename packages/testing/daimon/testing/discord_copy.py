@@ -38,7 +38,7 @@ from daimon.data.copy import (
 from daimon.data.marks import MarkIn, write_marks
 from daimon.data.store import use_role_prefix
 from daimon.testing.copy_env import SETTINGS, TOKEN, Clock, Killed, shown_records
-from daimon.testing.data_world import DataDb, add_workspace
+from daimon.testing.data_world import DataDb, add_workspace, main_writes
 from daimon.testing.discord_standin import BOT, GUILD, WorldServer, make_app
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -280,6 +280,18 @@ class DiscordEnv:
         return await self.store().take(self.tenant, self.lease_source(), name)
 
 
+async def name_internal_roles(owner: AsyncEngine, tenant: TenantId) -> None:
+    """The workspace's policy names an internal role, as its admins name them."""
+    async with owner.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO tenant_access_policies (tenant_id, policy) "
+                "VALUES (:t, CAST(:p AS jsonb))"
+            ),
+            {"t": tenant, "p": '{"internal_role_ids": ["9001"]}'},
+        )
+
+
 @asynccontextmanager
 async def discord_env(
     data_db: DataDb,
@@ -288,9 +300,12 @@ async def discord_env(
     days: int = 3,
     per_day: int = 4,
     rooms: Collection[str] | None = None,
+    permissions: bool = True,
 ) -> AsyncIterator[DiscordEnv]:
     """A new workspace over a new stand-in (only `rooms`, when named, for a narrow world);
-    with `publication`, its source too. Its logins keep their connections, as a server's pool
+    with `publication`, its source too; with `permissions`, its internal roles named and main's
+    room facts published, fresh past any test's clock, as on a server set up for copied
+    history. Its logins keep their connections, as a server's pool
     does, rather than open one per statement. The stand-in's bot starts with a fresh budget:
     the tests of a module share one database, one at a time."""
     use_role_prefix(data_db.template.prefix)
@@ -312,6 +327,9 @@ async def discord_env(
             WorldServer(days, per_day, END, rooms=rooms),
         )
         await env.feature("on")
+        if permissions:
+            await name_internal_roles(owner, env.tenant)
+            await main_writes(owner, env.tenant, fresh_until=END + timedelta(days=3650))
         if publication is not None:
             await env.add_source(publication=publication)
         yield env

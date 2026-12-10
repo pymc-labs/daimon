@@ -47,6 +47,7 @@ CLOSED: Final[tuple[Closed, ...]] = ("retired", "purging", "purged")
 type Severity = Literal["problem", "waiting", "note"]
 """A person must act; Discord or time must act; for information."""
 type Slot = Literal[
+    "permissions",
     "head",
     "hidden",
     "refused",
@@ -58,9 +59,11 @@ type Slot = Literal[
     "search",
     "embedding",
 ]
-"""Where a part's lines go: the head part, then one slot per concern."""
+"""Where a part's lines go: whether anybody can read for want of room permissions, the head
+part, then one slot per concern."""
 
 SLOTS: Final[tuple[Slot, ...]] = (
+    "permissions",
     "head",
     "hidden",
     "refused",

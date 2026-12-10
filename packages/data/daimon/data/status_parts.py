@@ -17,10 +17,12 @@ from daimon.data.sources.parts import (
     RefusedPart,
     ReviewPart,
 )
+from daimon.data.sources.permissions import PermissionsPart
 from daimon.data.sources.word_handling import SearchPart
 from daimon.data.status import Part
 
 PARTS: Final[tuple[Part, ...]] = (
+    PermissionsPart(),
     HeadPart(),
     HiddenPart(),
     RefusedPart(),

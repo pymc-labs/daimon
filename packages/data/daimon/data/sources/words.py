@@ -322,6 +322,25 @@ def head(
     return f"Server {guild}: {' '.join([_first_lower(first), *rest])}"
 
 
+def no_internal_roles(guild: str) -> str:
+    """Server ``guild``'s policy names no internal roles, so nobody can read its copy."""
+    return (
+        f"Nobody can read this copy yet: server {guild} has no internal roles named, so its "
+        "room permissions are not worked out. Name them: daimon tenants access-policy set "
+        f"discord {guild} --internal-role <role id>"
+    )
+
+
+def permissions_unusable(minutes: int) -> str:
+    """Main's room facts have been unusable for ``minutes``, so nobody can read the copy."""
+    return (
+        f"Nobody can read this copy: room permissions have been unusable for {minutes} "
+        "minutes. Check that the Discord bot runs. If its log has "
+        "discord.audience.in_place_stopped, restart it; otherwise its last "
+        "discord.audience.reconcile_failed line says why."
+    )
+
+
 def not_copying(guild: str) -> list[str]:
     return [f"Server {guild}: not copying. Start it: {_command('start', guild)}"]
 
