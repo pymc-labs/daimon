@@ -7,7 +7,8 @@ ones too), then the scrub gate exclusively (`take_exclusive`), so every day writ
 has committed and none starts. A purge's last step that held a work row first has committed
 when the lock is granted, and its source is then not held, `purged` and given no mark; a
 source started after the lock has no stored day. Under the gate it refuses when a stored day
-was copied before who a day names was kept (`unready`), keeps the person's key for good
+was copied before who a day names was kept, a purge stopped part way included (`unready`),
+keeps the person's key for good
 (`entomb`) and writes a `delete` mark on every stored day that names them
 (`hide_named_days`): from that commit those days cannot be read. Then batches, each its own
 transaction, delete those days' words, chunks and vectors (`clear_named`); the command
@@ -31,7 +32,7 @@ from daimon.core.ids import TenantId
 from daimon.data.connectors.discord import person_key
 from daimon.data.marks import hide_named_days, hold_workspace_work
 from daimon.data.sources import words
-from daimon.data.store import clear_named, entomb, take_exclusive, unready
+from daimon.data.store import Unready, clear_named, entomb, take_exclusive, unready
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -51,11 +52,13 @@ _DEADLOCK: Final = "40P01"
 
 class ScrubRefused(DaimonError):
     """Stored days were copied before who a day names was kept: they cannot be found by key,
-    so nothing was written. Copying the source again (retire, then resume) rebuilds them."""
+    so nothing was written. Copying the source again (retire, then resume) rebuilds them;
+    finishing a purge that stopped part way deletes them."""
 
-    def __init__(self, days: int) -> None:
+    def __init__(self, sources: list[Unready]) -> None:
+        days = sum(s.days for s in sources)
         super().__init__(f"{days} stored days were copied before who they name was kept")
-        self.days: int = days
+        self.sources: list[Unready] = sources
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,5 +127,5 @@ async def scrub(store: AsyncEngine, tenant: TenantId, guild: str, user: str) -> 
     try:
         done = await scrub_person(store, tenant, key)
     except ScrubRefused as refused:
-        return words.scrub_refused(guild, refused.days)
+        return words.scrub_refused(guild, user, refused.sources)
     return words.scrubbed(guild, user, done.named, done.removed)

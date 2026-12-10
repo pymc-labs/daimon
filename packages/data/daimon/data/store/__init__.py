@@ -28,7 +28,7 @@ from daimon.core.data_store.login import DataLoginError, check_data_login, check
 from daimon.core.data_store.roles import reader_role, use_role_prefix
 from daimon.data.store.embeddings import embed_pending
 from daimon.data.store.gate import ScrubStale, Tombstones, entomb, hold_gate, take_exclusive
-from daimon.data.store.people import PersonRef, PersonRole, clear_named, unready
+from daimon.data.store.people import PersonRef, PersonRole, Unready, clear_named, unready
 from daimon.data.store.policy import FeatureRow, ResolveMode, hold_room_rule, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
@@ -109,6 +109,7 @@ __all__ = [
     "StoreRefused",
     "StoredRecord",
     "Tombstones",
+    "Unready",
     "Visible",
     "check_data_login",
     "check_directory",

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from daimon.core.audience import scope
-from daimon.core.data_store.query import all_rows, first_row
+from daimon.core.data_store.query import all_rows
 from daimon.core.ids import RecordId, SourceId, TenantId
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
@@ -61,11 +61,12 @@ _CHUNKS = (
     "DELETE FROM data.chunks WHERE id IN (SELECT id FROM data.chunks "
     "WHERE record_id = ANY(CAST(:i AS uuid[])) ORDER BY id FOR UPDATE)"
 )
+#: By source, including one being purged: its days keep their words until the purge ends.
 _UNREADY = (
-    "SELECT count(*) AS n FROM data.records r JOIN data.sources s ON s.id = r.source_id "
+    "SELECT s.connection, s.publication = 'purging' AS purging, count(*) AS days "
+    "FROM data.records r JOIN data.sources s ON s.id = r.source_id "
     "WHERE r.tenant_id = :t AND r.body <> '[]'::jsonb "
-    "AND r.people_rev IS DISTINCT FROM r.revision "
-    "AND s.publication NOT IN ('purging', 'purged')"
+    "AND r.people_rev IS DISTINCT FROM r.revision GROUP BY 1, 2 ORDER BY 1, 2"
 )
 
 
@@ -75,10 +76,15 @@ class _Day(BaseModel):
     id: RecordId
 
 
-class _Count(BaseModel):
+class Unready(BaseModel):
+    """A source's stored days that a scrub cannot find by key: its connection (a Discord
+    server's id), whether a purge of it has begun and not ended, and how many."""
+
     model_config = ConfigDict(frozen=True)
 
-    n: int
+    connection: str
+    purging: bool
+    days: int
 
 
 async def write_people(
@@ -110,13 +116,12 @@ async def forget_people(conn: AsyncConnection, days: Sequence[RecordId]) -> None
     await conn.execute(text(_FORGET), {"i": list(days)})
 
 
-async def unready(conn: AsyncConnection, tenant: TenantId) -> int:
-    """How many stored days with words have no rows built for their revision: stored before
-    who a day names was kept, so a scrub cannot find them by key. A source being purged or
-    purged is left out: its days are going."""
+async def unready(conn: AsyncConnection, tenant: TenantId) -> list[Unready]:
+    """By source, the stored days with words that have no rows built for their revision:
+    stored before who a day names was kept, so a scrub cannot find them by key. A source whose
+    purge stopped part way is among them: its days keep their words until the purge ends."""
     await scope(conn, tenant)
-    found = await first_row(conn, _Count, _UNREADY, {"t": tenant})
-    return 0 if found is None else found.n
+    return await all_rows(conn, Unready, _UNREADY, {"t": tenant})
 
 
 async def clear_named(

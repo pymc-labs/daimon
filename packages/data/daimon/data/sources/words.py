@@ -22,6 +22,7 @@ from typing import Final
 from daimon.data.sources.plan import FORUM, MEDIA, Channel, SourcePlan
 from daimon.data.sources.status import HeldRoom, HeldWhat, SourceStatus
 from daimon.data.status import CLOSED, Closed, SourceState
+from daimon.data.store import Unready
 
 OFF: Final = "Demo chat is off for this server."
 ALL_EXCLUDED: Final = "Every channel is excluded, so nothing will be copied."
@@ -300,6 +301,10 @@ def _days(n: int) -> str:
     return f"{n} day{'' if n == 1 else 's'}"
 
 
+def _scrub_command(guild: str, user: str) -> str:
+    return f"{_command('scrub', guild)} --user {user}"
+
+
 def scrubbed(guild: str, user: str, named: int, removed: int) -> list[str]:
     """What `scrub` did: the days that named the person, each hidden, and what it covers."""
     return [
@@ -312,14 +317,29 @@ def scrubbed(guild: str, user: str, named: int, removed: int) -> list[str]:
     ]
 
 
-def scrub_refused(guild: str, days: int) -> list[str]:
-    """`scrub` found stored days copied before the copy kept who each day names."""
-    return [
-        f"Nothing was scrubbed: {_days(days)} of this team's copy were stored before the copy "
-        "kept who each day names, so the person cannot be found in them.",
-        f"Copy the server again, then scrub: {_command('retire', guild)}, then "
-        f"{_command('resume', guild)}.",
+def scrub_refused(guild: str, user: str, sources: Sequence[Unready]) -> list[str]:
+    """`scrub` found stored days copied before the copy kept who each day names: for each
+    server, the exact commands that rebuild or delete them, then the scrub again."""
+    days = sum(s.days for s in sources)
+    lines = [
+        f"Nothing was scrubbed: {_days(days)} were copied before the copy kept who each day "
+        "names, so the person cannot be found in them."
     ]
+    for s in sources:
+        server = s.connection
+        if s.purging:
+            lines.append(
+                f"Server {server} has {_days(s.days)} of a purge that stopped part way. "
+                f"Finish the purge: {_command('purge', server)}"
+            )
+        else:
+            lines.append(
+                f"Server {server} has {_days(s.days)} to copy again. Run "
+                f"{_command('retire', server)}, then {_command('resume', server)}, "
+                "and let the copy finish."
+            )
+    lines.append(f"Then run the scrub again: {_scrub_command(guild, user)}")
+    return lines
 
 
 def off_lines(guild: str) -> list[str]:

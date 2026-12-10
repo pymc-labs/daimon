@@ -252,13 +252,19 @@ async def test_a_scrub_refuses_while_a_day_was_stored_before_who_it_names_was_ke
     env: DiscordEnv,
 ) -> None:
     """A day stored by the previous release has words but no who-appears rows for its
-    revision: the scrub writes nothing (no tombstone, gate move or mark) and says to copy the
-    server again. Retired and resumed, the copy rewrites that day, unchanged words and all,
-    and the scrub then finds it."""
+    revision: the scrub writes nothing (no tombstone, gate move or mark) and says exactly what
+    to run. Retired and resumed, the copy rewrites that day, unchanged words and all, and the
+    scrub then finds it."""
     await env.until_done()
     await env.sql("UPDATE data.records SET people_rev = NULL WHERE source_id = :s")
     stored = len(await env.stored())
-    assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrub_refused(GUILD, stored)
+    assert await scrub(env.app, env.tenant, GUILD, BOB) == [
+        f"Nothing was scrubbed: {stored} days were copied before the copy kept who each day "
+        "names, so the person cannot be found in them.",
+        f"Server {GUILD} has {stored} days to copy again. Run daimon sources retire --guild "
+        f"{GUILD}, then daimon sources resume --guild {GUILD}, and let the copy finish.",
+        f"Then run the scrub again: daimon sources scrub --guild {GUILD} --user {BOB}",
+    ]
     gate = "SELECT count(*) FROM data.scrub_state WHERE generation > 0"
     assert await env.value("SELECT count(*) FROM data.tombstones") == 0
     assert await env.value(gate) == 0 and await hidden(env) == 0
@@ -305,6 +311,37 @@ async def test_a_purge_in_flight_keeps_no_scrub_mark_once_it_ends(env: DiscordEn
     await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore)
     assert await hidden(env) == 0
     assert await env.value("SELECT publication FROM data.sources WHERE id = :s") == "purged"
+
+
+async def test_a_scrub_refuses_while_a_stopped_purge_holds_days_stored_before_the_upgrade(
+    env: DiscordEnv,
+) -> None:
+    """A purge stopped part way before the upgrade leaves days whose words are still stored
+    and whose names cannot be looked up: the scrub writes nothing and says to finish the
+    purge. Once it has, the scrub runs."""
+    await env.until_done()
+    await env.sql("UPDATE data.records SET people_rev = NULL WHERE source_id = :s")
+    stored = len(await env.stored())
+    await lifecycle.retire(env.app, env.tenant, GUILD)
+
+    async def stop(point: str) -> None:
+        if point == "purge:begun":
+            raise Killed(point)
+
+    number = await env.value("SELECT lifecycle_gen FROM data.sources WHERE id = :s")
+    assert isinstance(number, int)
+    with pytest.raises(Killed):
+        await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore, confirm=number, hook=stop)
+    assert await scrub(env.app, env.tenant, GUILD, BOB) == [
+        f"Nothing was scrubbed: {stored} days were copied before the copy kept who each day "
+        "names, so the person cannot be found in them.",
+        f"Server {GUILD} has {stored} days of a purge that stopped part way. Finish the purge: "
+        f"daimon sources purge --guild {GUILD}",
+        f"Then run the scrub again: daimon sources scrub --guild {GUILD} --user {BOB}",
+    ]
+    assert await env.value("SELECT count(*) FROM data.tombstones") == 0
+    await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore)
+    assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(GUILD, BOB, 0, 0)
 
 
 #: The previous release's two writes of a day's words, as its store made them: the day keeps
