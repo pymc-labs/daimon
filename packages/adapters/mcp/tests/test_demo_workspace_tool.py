@@ -1742,19 +1742,21 @@ async def test_a_rename_or_undo_ends_by_its_deadline_and_changes_nothing(
     """Everything real, with a deadline of 0.5 s and the change journal locked by another
     transaction, so the change cannot be journaled: the call ends at its deadline as one whose
     builds ran out, team's day keeps its title, and the journal holds no new change. The undo
-    undoes a rename made before the lock."""
+    undoes a rename made before the lock, with the usual deadline: only the call under test
+    has 0.5 s."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws, _ = await _stored_world(main, store, owner)
         rt = runtime(main, store, DemoPorts(now=lambda: NOW, call_deadline_s=0.5))
+        usual = runtime(main, store, DemoPorts(now=lambda: NOW))
         auth = ws.auth("alice", "s-late")
         async with asking(main, ws, "alice", ALICES_DM, "s-late"):
             day = str((await _team_day(store, ws)).id)
             renamed = None
             if tool == UNDO_TOOL:
-                renamed = RENAMED.fullmatch(await rename_for_caller(rt, auth, day, "Plan"))
+                renamed = RENAMED.fullmatch(await rename_for_caller(usual, auth, day, "Plan"))
                 assert renamed, "the rename the undo undoes"
             before = await _team_day(store, ws)
             async with main.begin() as locked:
