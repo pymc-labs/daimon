@@ -1660,17 +1660,20 @@ _STILL_RUNNING = """SELECT count(*) FROM pg_stat_activity
 
 @dataclass(frozen=True)
 class Ask:
-    """How a call is made: who asks, in which room, on which platform (none: a coding
-    client's call, which names no live turn), with which tool, the words looked for, the title
-    a rename gives, and what of the store breaks (``BROKEN``), if anything."""
+    """How a call is made: who asks, in which room, on which platform, in a live turn or not (a
+    coding client's call names none), with which tool, the words looked for, the title a
+    rename gives, what of the store breaks (``BROKEN``), if anything, and whether this server
+    has Server history set up."""
 
     name: str
     place: str
     platform: str = "discord"
+    turn: bool = True
     tool: str = READ_TOOL
     query: str | None = None
     title: str = "Plan"
     broken: str | None = None
+    set_up: bool = True
 
 
 @dataclass(frozen=True)
@@ -1693,10 +1696,10 @@ CALLS: dict[str, tuple[Ask, Left | None]] = {
         Left("nothing", room=True),
     ),
     "every attempt stale": (Ask("alice", ALICES_DM, broken="stale"), Left("stale", room=True)),
-    "a call from slack": (Ask("bob", GENERAL, platform="slack"), Left("refused")),
+    "a call from slack": (Ask("bob", GENERAL, platform="slack"), None),
     "a room the directory does not know": (Ask("bob", "299"), Left("refused")),
     "the audience fails to build": (Ask("alice", ALICES_DM, broken="directory"), Left("failed")),
-    "a call from a coding client": (Ask("bob", GENERAL, platform=""), Left("refused")),
+    "a call from a coding client": (Ask("bob", GENERAL, turn=False), Left("refused")),
     "a rename": (Ask("alice", ALICES_DM, tool=RENAME), Left("released", 1, room=True)),
     "an undo": (Ask("alice", ALICES_DM, tool=UNDO_TOOL), Left("released", 1, room=True)),
     "a rename to a title it refuses": (
@@ -1707,7 +1710,7 @@ CALLS: dict[str, tuple[Ask, Left | None]] = {
         Ask("alice", ALICES_DM, tool=RENAME, broken="changed"),
         Left("stale", room=True),
     ),
-    "server history off": (Ask("alice", ALICES_DM), None),
+    "server history off": (Ask("alice", ALICES_DM, set_up=False), None),
 }
 
 
@@ -1770,10 +1773,10 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     workspace's: a read that shows something, one that shows nothing, and one that went stale
     on every attempt also name the room, and so do a rename, its undo (each naming the day it
     changed, by its access expression), a rename refused for its title and one whose day
-    changed meanwhile. A call refused on its way to an audience (from Slack, from a room the
-    directory does not know) or one whose audience fails to build names no room; a call with
-    no live turn names no one. A call the capability gate refuses (Server history Off) never
-    reaches the tool and leaves none."""
+    changed meanwhile. A call refused on its way to an audience (from a room the directory does
+    not know) or one whose audience fails to build names no room; a call with no live turn
+    names no one. A call the capability gate refuses (Server history Off, or a call from
+    Slack, where it does not run) never reaches the tool and leaves none."""
     ask, left = CALLS[case]
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
@@ -1782,11 +1785,11 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     try:
         ws, _ = await _stored_world(main, store, owner)
         ports = BROKEN[ask.broken](real) if ask.broken else real
-        rt = runtime(main, store, ports, SETTINGS if left is not None else DEMO_OFF)
-        auth = ws.auth(ask.name, "s-ask" if ask.platform else None, platform=ask.platform)
+        rt = runtime(main, store, ports, SETTINGS if ask.set_up else DEMO_OFF)
+        auth = ws.auth(ask.name, "s-ask" if ask.turn else None, platform=ask.platform)
         async with AsyncExitStack() as turn:
             origin = None
-            if ask.platform:
+            if ask.turn:
                 origin = await turn.enter_async_context(
                     asking(main, ws, ask.name, ask.place, "s-ask", platform=ask.platform)
                 )
@@ -1963,7 +1966,7 @@ async def test_a_refusal_whose_receipt_cannot_be_written_is_not_recorded(
         ws, _ = await _stored_world(main, store, owner)
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         async with UNSETTLED[how](owner):
-            answer = await read_for_caller(rt, ws.auth("bob", None, platform=""))
+            answer = await read_for_caller(rt, ws.auth("bob", None))
         receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
     finally:
         await owner.dispose()
@@ -2494,21 +2497,41 @@ async def linked_and_grouped(
         assert written
 
 
-def _not_built() -> dict[str, tuple[str, TurnStarter | None, str | None]]:
+@dataclass(frozen=True)
+class Origin:
+    """Where a call comes from: the caller's platform ("" names none), who started its turn
+    (None: an origin that records none), its thread, and whether it has a live turn at all (a
+    coding client's call names none)."""
+
+    platform: str
+    started_by: TurnStarter | None
+    thread: str | None = None
+    turn: bool = True
+
+
+def _not_built() -> dict[str, Origin]:
     """Each origin server history is not built for, from the code's kinds: every platform with
-    every starter (None: an origin that records none) but a person on Discord; a coding
-    client's call, which names no live turn (no platform); and a private thread (its thread).
-    A person asking in a Discord room, DM or public thread is the one origin built."""
-    cases: dict[str, tuple[str, TurnStarter | None, str | None]] = {
-        f"{platform}-{starter or 'unrecorded'}": (platform, starter, None)
+    every starter but a person on Discord; a Discord person's coding client, which names no
+    live turn; a call that names no platform; and a private thread (its thread). A person
+    asking in a Discord room, DM or public thread is the one origin built."""
+    cases = {
+        f"{platform}-{starter or 'unrecorded'}": Origin(platform, starter)
         for platform in get_args(OriginPlatform)
         for starter in (*get_args(TurnStarter), None)
         if (platform, starter) != ("discord", "person")
     }
     return cases | {
-        "mcp_client": ("", "person", None),
-        "private_thread": ("discord", "person", "399"),
+        "mcp_client": Origin("discord", "person", turn=False),
+        "no_platform": Origin("", "person", turn=False),
+        "private_thread": Origin("discord", "person", "399"),
     }
+
+
+#: The answer to a call of a Server history tool off Discord: its feature runs on Discord only
+#: (`FeatureSpec.platforms`), so the capability gate refuses it before the tool runs.
+OFF_DISCORD = re.compile(
+    r"Server history isn't available here, so \w+ can't run\. Nothing was done\."
+)
 
 
 NOT_BUILT = _not_built()
@@ -2525,10 +2548,16 @@ async def test_each_origin_that_is_not_built_reads_nothing(
     and reads and renames nothing from an origin that is not built, nor undoes with no person,
     though they are linked to an outside account and in a group of the workspace's file. The
     audience is the real one, on a store that cannot be reached: an origin that is not built
-    never gets as far as the store, and each call's receipt says ``refused``. A thread that is
-    not public gets as far as the directory, which holds no room for it, and no further: never
-    as far as asking whether the directory is current."""
-    platform, started_by, thread = NOT_BUILT[path]
+    never gets as far as the store, and each call's receipt says ``refused``. Off Discord, where
+    the feature does not run, the server refuses a call of Server history's tools in the
+    feature's words before it runs (`test_server_history_listed`); called directly, as here,
+    the tool's own check of the switch refuses it the same way, and its receipt says
+    ``failed``. The Undo tool, not Server history's alone, answers as it does on Discord. A
+    thread that is not public gets as far as the directory, which holds no room for it, and no
+    further: never as far as asking whether the directory is current."""
+    origin = NOT_BUILT[path]
+    platform, started_by, thread = origin.platform, origin.started_by, origin.thread
+    elsewhere = platform != "discord"
     ws, store = await workspace(db_session), FakeStore()
     await linked_and_grouped(sessionmaker, ws, "bob")
     nowhere = create_async_engine(
@@ -2547,27 +2576,38 @@ async def test_each_origin_that_is_not_built_reads_nothing(
     # The Undo tool is built on every path a person asks from, for a published notebook
     # (`test_the_undo_tool_takes_down_a_read_only_notebook_for_its_maker_only`), so it reads
     # the store there; with no person it answers before the store, as the others do.
-    nobody = started_by != "person" or not platform
-    expected = [NOTHING, NOTHING, *([NO_SUCH] if nobody else [])]
+    nobody = started_by != "person" or not origin.turn
+    undo = [NO_SUCH] if nobody else []
+    expected = ["refused off Discord"] * 2 + undo if elsewhere else [NOTHING, NOTHING, *undo]
+    settled = ["failed"] * 2 if elsewhere else ["refused"] * 2
+
+    async def answer(call: Awaitable[str]) -> str:
+        try:
+            return await call
+        except ToolError as refused:
+            return "refused off Discord" if OFF_DISCORD.fullmatch(str(refused)) else str(refused)
 
     async def each_tool(auth: AuthIdentity) -> list[str]:
         number = str(uuid.uuid4())
-        said = [await read_for_caller(rt, auth), await rename_for_caller(rt, auth, number, "Mine")]
-        return [*said, await undo_for_caller(rt, auth, number)] if nobody else said
+        said = [
+            await answer(read_for_caller(rt, auth)),
+            await answer(rename_for_caller(rt, auth, number, "Mine")),
+        ]
+        return [*said, await answer(undo_for_caller(rt, auth, number))] if nobody else said
 
     async with AsyncExitStack() as turn:
-        if platform:
+        if origin.turn:
             await turn.enter_async_context(
                 asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
                        started_by=started_by, thread=thread)
             )  # fmt: skip
-        auth = ws.auth("bob", "s-path" if platform else None, platform=platform)
+        auth = ws.auth("bob", "s-path" if origin.turn else None, platform=platform)
         assert await each_tool(auth) == expected, path
     if thread:
         assert store.asked[-1] == AskedFrom("discord", GUILD, GENERAL, thread, "1002", False)
     assert len(store.reads) == 1, "only the built origin read"
     assert store.checked == []
-    assert store.settled == ["refused"] * len(expected), path
+    assert store.settled == settled + ["refused"] * len(undo), path
     await nowhere.dispose()
 
 

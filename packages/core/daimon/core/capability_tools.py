@@ -15,6 +15,7 @@ from daimon.core.described.views import (
 from daimon.core.described.views import (
     WORKFLOW_STEP_TOOLS as WORKFLOW_STEP_TOOLS,
 )
+from daimon.core.features.registry import FEATURES
 
 # `WORKFLOW_AUTHORING_TOOLS` is what a person's chat uses to build and run workflows; a
 # workflow step never calls them. `WORKFLOW_STEP_TOOLS` is what a running workflow step's
@@ -47,17 +48,25 @@ from the next message on; a test keeps these names equal to what the server regi
 `addon_tools` has none of Daimon's own: its tools are the add-ons' accepted catalogue
 (`daimon.core.features.tool_gate.ADDON_FEATURE`)."""
 
-LISTED_ON_PLATFORM: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
-    {"discord": frozenset({"search_server_history"})}
+LISTED_BY_NAME: Final[Mapping[str, str]] = MappingProxyType(
+    {"search_server_history": "server_history"}
 )
-"""Daimon's tools a chat on a platform is shown by name beside the tool search, not only found
-by it. Asked what was said in the server, a model searches for words like "messages" and
-"channel", and Server history's search shares none of them, so it is listed where a copy can
-exist: Discord. Its feature still decides: Off at a place, the session's toolset turns the
-tool off and the server leaves it off a caller's list (`listed_by_name`)."""
+"""Daimon's tools a chat is shown by name beside the tool search, not only found by it, each
+with its feature. Asked what was said in the server, a model searches for words like
+"messages" and "channel", and Server history's search shares none of them. Each is listed
+only on the platforms its feature's spec declares (`listed_by_name`); its feature still
+decides at the place: Off, the session's toolset turns the tool off and the server leaves it
+off a caller's list."""
 
 
 def listed_by_name(platform: str | None, hidden: frozenset[str] = frozenset()) -> frozenset[str]:
-    """The tools listed by name on `platform` (`LISTED_ON_PLATFORM`) less `hidden`, the tools
-    a place turns off. The server's tool search and a session's toolset both read this."""
-    return LISTED_ON_PLATFORM.get(platform or "", frozenset()) - hidden
+    """The tools of `LISTED_BY_NAME` whose feature runs on `platform`, less `hidden`, the
+    tools a place turns off. The server's tool search and a session's toolset both read this."""
+    return (
+        frozenset(
+            tool
+            for tool, key in LISTED_BY_NAME.items()
+            if platform and FEATURES[key].on_platform(platform)
+        )
+        - hidden
+    )

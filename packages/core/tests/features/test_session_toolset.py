@@ -114,7 +114,7 @@ def _dicts(tools: Any) -> list[Any]:
 
 
 #: The capabilities Off until a server admin turns them on, which a web place offers.
-_OFF_BY_DEFAULT = ("compute", "server_history", "addon_tools", "long_jobs")
+_OFF_BY_DEFAULT = ("compute", "server_history", "addon_tools", "long_jobs", "secret_sharing")
 
 
 def _snapshot(*, plain: bool = False, **values: str) -> FeatureSnapshot:
@@ -389,7 +389,7 @@ async def test_a_worker_without_the_mcp_servers_setup_keeps_its_tools_in_the_ses
     chat) judges its own settings, and an Off still hides them."""
     tenant = await make_tenant(db_session)
     # Cloud computers, server history and add-on tools are Off until a server admin turns them
-    # on, as here.
+    # on, as here, on Discord, the one platform server history copies.
     for key in ("compute", "server_history", "addon_tools"):
         await set_feature_value(
             db_session,
@@ -402,7 +402,7 @@ async def test_a_worker_without_the_mcp_servers_setup_keeps_its_tools_in_the_ses
         )
     await db_session.commit()
     CACHE.clear()
-    place = FeaturePlace(tenant.id, "web", agent_id="agent_tools")
+    place = FeaturePlace(tenant.id, "discord", agent_id="agent_tools")
     toolset = await place_toolset(db_session_factory, SETTINGS, place, _agent())
     server_set_up = {k for k, spec in FEATURES.items() if set(spec.requires) & SERVER_SETUP}
     assert not toolset.off_capabilities & server_set_up, "the worker judged the server's setup"

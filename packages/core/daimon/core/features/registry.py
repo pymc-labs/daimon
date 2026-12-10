@@ -1271,10 +1271,12 @@ def _capability(
     binds: Binding = "session_mutable",
     default: Literal["on", "off"] = "on",
     authority: Authority = _SETTINGS,
+    platforms: frozenset[str] = EVERY_PLATFORM,
 ) -> FeatureSpec:
     """A capability that is On unless a tier turns it Off (Off until one turns it On, for
     `default="off"`); off, the session is not offered its tools (`CAPABILITY_TOOLS`) and what
-    it does in the background stops."""
+    it does in the background stops. On a platform outside `platforms` it is Off whatever a
+    tier says, so its tools are offered nowhere there (`hides_tools`)."""
     return FeatureSpec(
         key=key,
         name=name,
@@ -1286,7 +1288,7 @@ def _capability(
         binds=binds,
         doc=doc,
         page=page,
-        platforms=EVERY_PLATFORM,
+        platforms=platforms,
         requires=requires,
         authority=authority,
         legacy_env=legacy_env,
@@ -1421,6 +1423,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="server-history.md#turn-it-on",
         default="off",
         authority=_SERVER_ADMIN,
+        # Only a Discord server's history is copied.
+        platforms=_DISCORD,
     ),
     _capability(
         "addon_tools",

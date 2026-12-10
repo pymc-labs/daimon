@@ -166,8 +166,9 @@ class SessionToolset:
     self_knowledge: bool = True
     """`self_knowledge`: the docs and source tools (`SELF_KNOWLEDGE_TOOLS`) are offered."""
     off_capabilities: frozenset[str] = frozenset()
-    """Capabilities that are Off (a tier or their default) or whose setup is missing: their tools
-    are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
+    """Capabilities that are Off (a tier or their default), whose setup is missing, or whose spec
+    leaves this platform out: their tools are not offered. Backend and dependency gaps at the
+    default tier hide nothing."""
     owner: OwnerTools = NO_OWNER_TOOLS
     """Daimon's tools the owner's rule decides here. Where the server can ask, it asks each
     on its stored card; where it cannot, it refuses them (`described.asks`)."""

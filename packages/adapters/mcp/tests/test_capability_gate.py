@@ -157,7 +157,8 @@ async def test_every_capability_tool_when_its_feature_is_off_is_refused(
     tenant_id = await _tenant(sessionmaker)
     for key in CAPABILITY_TOOLS:
         await _set(sessionmaker, tenant_id, key, "off")
-    _as(monkeypatch, tenant_id, platform="cli")
+    # Discord: every capability runs there, Server history and Secret sharing only there.
+    _as(monkeypatch, tenant_id, platform="discord")
     async with Client(mcp) as client:
         for key, tools in sorted(CAPABILITY_TOOLS.items()):
             for tool in sorted(tools - STOP_TOOLS):

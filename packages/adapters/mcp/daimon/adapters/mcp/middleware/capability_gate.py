@@ -83,6 +83,12 @@ def off_refusal(tool: str, key: str) -> str:
     )
 
 
+def _elsewhere_refusal(tool: str, key: str) -> str:
+    """A feature whose spec leaves this platform out (`FeatureSpec.platforms`): nobody here
+    can turn it on, so the answer names no one to ask."""
+    return f"{FEATURES[key].name} isn't available here, so {tool} can't run. Nothing was done."
+
+
 def _unset_refusal(tool: str, key: str) -> str:
     return (
         f"{FEATURES[key].name} isn't set up here yet, so {tool} can't run. Nothing was done. "
@@ -297,7 +303,7 @@ def _gated(tool: str, addons: Loaded) -> bool:
     return server_gate_key(tool, addons) is not None or tool in MERGED_TOOL_FEATURES
 
 
-type _Off = Literal["unset", "off", "unreadable"]
+type _Off = Literal["unset", "elsewhere", "off", "unreadable"]
 """Why a feature takes its tools away from a call: not set up on this server, Off at a place
 the call may run, or its value could not be read."""
 
@@ -321,6 +327,8 @@ async def _why_off(
     except Exception:  # named boundary: an unreadable feature refuses the call
         log.warning("capability_gate.read_failed", feature=key, exc_info=True)
         return "unreadable"
+    if any(feature.unavailable == "platform" for feature in found):
+        return "elsewhere"
     return "off" if any(hides_tools(feature) for feature in found) else None
 
 
@@ -348,6 +356,8 @@ async def _refusal_for(
             return _unset_refusal(tool, key), UNSET_REASON
         case "unreadable":
             return _UNREADABLE, DENIAL_REASON
+        case "elsewhere":
+            return _elsewhere_refusal(tool, key), DENIAL_REASON
         case "off":
             return off_refusal(tool, key), DENIAL_REASON
         case None:

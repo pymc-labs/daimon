@@ -20,7 +20,7 @@ import pytest
 from daimon.adapters.mcp.data_store import DataStore
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core import session_update_ops
-from daimon.core.capability_tools import LISTED_ON_PLATFORM, listed_by_name
+from daimon.core.capability_tools import LISTED_BY_NAME, listed_by_name
 from daimon.core.config import McpSettings, Settings
 from daimon.core.described.views import FEATURE_TOOLS
 from daimon.core.features.snapshot import FeaturePlace
@@ -48,6 +48,7 @@ from daimon.testing.ma_models import ma_agent, ma_agent_payload
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.sources.chat_world import NOW
 from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import (
@@ -216,9 +217,11 @@ async def _found(server: FastMCP, query: str) -> list[str]:
 
 
 def test_the_listed_tool_is_server_historys_search() -> None:
-    listed = dict(LISTED_ON_PLATFORM)
-    assert listed == {"discord": frozenset({TOOL})}
+    listed = dict(LISTED_BY_NAME)
+    assert listed == {TOOL: "server_history"}
     assert TOOL in FEATURE_TOOLS["server_history"]
+    assert listed_by_name("discord") == frozenset({TOOL}), "Discord, from the feature's spec"
+    assert listed_by_name("teams") == frozenset()
     assert listed_by_name("discord", frozenset({TOOL})) == frozenset()
     assert listed_by_name("slack") == listed_by_name(None) == frozenset()
 
@@ -361,3 +364,31 @@ async def test_a_conversation_begun_before_the_listing_gets_it_on_its_next_messa
     named = {c["name"]: c for c in daimon["configs"]}
     assert named[TOOL]["enabled"] is True, "the update names the tool, on"
     assert named[TOOL]["permission_policy"] == daimon["default_config"]["permission_policy"]
+
+
+#: A call of the tool where its feature cannot run: what the person is told.
+ELSEWHERE = f"Server history isn't available here, so {TOOL} can't run. Nothing was done."
+
+
+@pytest.mark.parametrize("caller", ["a Claude chat", "a person's MCP client"])
+@pytest.mark.parametrize("platform", ["slack", "teams"])
+async def test_outside_discord_server_history_is_not_shown_found_or_run_even_set_on(
+    server: FastMCP,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caller: str,
+    platform: Platform,
+) -> None:
+    """Server history copies Discord only: its feature is declared for Discord, so on Slack and
+    Teams, set on, the tool is not listed, not found, its session has it off, and a call is
+    refused in the feature's own words."""
+    tenant_id = await _workspace(sessionmaker, platform, "on")
+    assert TOOL not in await _seen(server, sessionmaker, monkeypatch, caller, tenant_id, platform)
+    if caller == "a Claude chat":
+        assert TOOL in await _session_off(sessionmaker, tenant_id, platform)
+    found = {query: TOOL in await _found(server, query) for query in PLAIN_SEARCHES}
+    assert not any(found.values()), found
+    async with Client(server) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool(TOOL, {})
+    assert str(refused.value) == ELSEWHERE

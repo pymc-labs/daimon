@@ -57,14 +57,15 @@ NO_ADDONS: Final = Loaded()
 
 
 def hides_tools(found: ResolvedFeature) -> bool:
-    """Off here hides the feature's tools. Platform, backend and dependency gaps at the
-    default tier hide nothing. Memory's tools are registered only once it is set up and not
-    locked Off, so a gap or a lock there leaves nothing to hide; any other Off hides them."""
+    """Off here hides the feature's tools, and so does a platform its spec leaves out
+    (`FeatureSpec.platforms`). Backend and dependency gaps at the default tier hide nothing.
+    Memory's tools are registered only once it is set up and not locked Off, so a gap or a
+    lock there leaves nothing to hide; any other Off hides them."""
     if found.on:
         return False
     if found.key == "repo_memory":
         return found.unavailable is None and not (found.tier == "deployment" and found.locked)
-    return found.tier != "default" or found.unavailable in (None, "requires")
+    return found.tier != "default" or found.unavailable in (None, "requires", "platform")
 
 
 #: A new own tool that does the jobs of several features' tools, by those features. It
