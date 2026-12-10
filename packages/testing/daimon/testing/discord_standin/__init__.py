@@ -18,9 +18,10 @@ channel's: each refusal by Discord's own words, `GENERIC_403` to `UNKNOWN_CHANNE
 hidden channel, and what it answers by id; as Discord does, the server's channel list holds
 only the channels the bot may view), `repeat_page` (a message page that never
 advances), `unlisted` (a thread a listing leaves out), `archive_behind` (Discord's archive
-clock behind the real one), `delay`, `remove_role`, and the changes the copy follows
-(`add_message`, `edit`, `delete_message`, `delete_channel`). `/control` exposes the ones a
-booted demo needs (`app.Control`). `rooms` keeps only some channels, for a narrow world.
+clock behind the real one), `remove_role`, and the changes the copy follows (`add_message`,
+`edit`, `delete_message`, `delete_channel`). `/control` exposes the ones a booted demo needs
+(`app.Control`), with a hold on a channel's message requests that it can see arrive and
+release. `rooms` keeps only some channels, for a narrow world.
 Every request is logged with its route and status (`log`). Message ids are snowflakes of
 their time; any number of archived threads may share one archive instant, as Discord pages
 that listing by time.

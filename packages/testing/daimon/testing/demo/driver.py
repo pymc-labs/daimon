@@ -64,10 +64,12 @@ from daimon.testing.demo.model import (
     Script,
     Standin,
     Step,
+    Stored,
     Turn,
     fill,
 )
 from daimon.testing.demo.seeding import COPY_GUILD, PREFIX_ENV, WORKSPACES, discord_id
+from daimon.testing.discord_standin.app import ControlOut
 from daimon.testing.world import WORLD
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -150,20 +152,20 @@ async def _account(
 
 
 def _checked(
-    has: Sequence[str],
-    lacks: Sequence[str],
-    save: Mapping[str, str],
-    where: str,
-    answer: str,
-    saved: dict[str, str],
+    step: Call | Operator | Standin, where: str, answer: str, saved: dict[str, str]
 ) -> None:
-    """Raise ``CallFailed`` when ``answer`` breaks the checks; keep what it saves."""
+    """Raise ``CallFailed`` when ``answer`` breaks the step's checks; keep what it saves."""
+    has, lacks, save = step.has, step.lacks, step.save
     for words in has:
         if words not in answer:
             raise CallFailed(f"{where}: expected {words!r} in:\n{answer}")
     for words in lacks:
         if words in answer:
             raise CallFailed(f"{where}: {words!r} must not be in:\n{answer}")
+    times: Mapping[str, int] = step.times if isinstance(step, Call) else {}
+    for words, count in times.items():
+        if (seen := answer.count(words)) != count:
+            raise CallFailed(f"{where}: {words!r} {seen} times, not {count}, in:\n{answer}")
     for name, pattern in save.items():
         found = re.search(pattern, answer)
         if found is None:
@@ -216,10 +218,12 @@ async def _turn(
                 answer, refused = await _call(client, call)
                 said = ", ".join(f"{name}={value!r}" for name, value in call.args.items())
                 where = f"{turn.person} in {at} ({turn.workspace}): {call.tool}({said})"
-                if refused != call.refused:
+                if refused != (call.refused is not None):
                     verdict = "refused" if refused else "answered"
                     raise CallFailed(f"{where}: the server {verdict}: {answer}")
-                _checked(call.has, call.lacks, call.save, where, answer, saved)
+                if refused and answer != call.refused:
+                    raise CallFailed(f"{where}: refused, not with {call.refused!r}: {answer}")
+                _checked(call, where, answer, saved)
                 lines.append(f"ok  {where}")
     return lines
 
@@ -241,41 +245,77 @@ async def _operator(step: Operator, stack: Stack, saved: dict[str, str]) -> str:
     program = {"daimon": str(bin_dir / "daimon"), "python": sys.executable}
     argv = [fill(arg, saved).format_map(places) for arg in step.run]
     argv[0] = program.get(argv[0], argv[0])
+    where = f"operator: {' '.join(step.run)}"
     with tempfile.TemporaryDirectory() as empty:
         done = await asyncio.create_subprocess_exec(
             *argv, cwd=empty, env=_operator_env(stack.env),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )  # fmt: skip
-        out, _ = await asyncio.wait_for(done.communicate(), _OPERATOR_S)
+        try:
+            out, _ = await asyncio.wait_for(done.communicate(), _OPERATOR_S)
+        except TimeoutError:
+            done.kill()
+            _ = await done.wait()
+            raise CallFailed(f"{where}: still running after {_OPERATOR_S:.0f} seconds") from None
     answer = out.decode()
-    where = f"operator: {' '.join(step.run)}"
     if done.returncode != step.exit:
         raise CallFailed(f"{where}: exited {done.returncode}, not {step.exit}:\n{answer}")
-    _checked(step.has, step.lacks, step.save, where, answer, saved)
+    _checked(step, where, answer, saved)
     return f"ok  {where}"
+
+
+def _logged(step: Standin, seen: ControlOut, where: str) -> None:
+    """Raise ``CallFailed`` when the stand-in's log or the servers it was asked about break
+    the step's checks."""
+    for status, count in step.answered.items():
+        if (n := sum(s == status for _, _, s in seen.log)) != count:
+            raise CallFailed(f"{where}: {n} answers of {status}, not {count}: {seen.log}")
+    for route, count in step.asked.items():
+        if (n := sum(r.startswith(route) for _, r, _ in seen.log)) != count:
+            raise CallFailed(f"{where}: {n} requests of {route!r}, not {count}: {seen.log}")
+    if step.servers is not None and tuple(seen.servers) != step.servers:
+        raise CallFailed(f"{where}: requests named servers {seen.servers}, not {step.servers}")
 
 
 async def _standin(step: Standin, side: CopySide, saved: dict[str, str]) -> str:
     answer = await side.control(step.body(saved))
     where = f"stand-in: {', '.join(step.control) or 'look'}"
-    for words, count in step.times.items():
-        if (seen := answer.count(words)) != count:
-            raise CallFailed(f"{where}: {words!r} {seen} times, not {count}:\n{answer}")
-    _checked(step.has, step.lacks, step.save, where, answer, saved)
+    if step.wait_for is not None:
+        await side.waiting(step.wait_for)
+        answer = await side.control({})
+        where += f", {step.wait_for} held"
+    _logged(step, ControlOut.model_validate_json(answer), where)
+    _checked(step, where, answer, saved)
     return f"ok  {where}"
 
 
 async def _copy_run(step: CopyRun, side: CopySide) -> str:
     match step.action:
         case "kill":
-            await side.kill(mid_run=step.mid_run)
+            await side.kill()
         case "start":
             await side.start()
         case "wait_idle":
             await side.wait_idle()
+        case "due":
+            await side.due()
     if step.matches:
         await side.matches()
-    return f"ok  worker: {step.action}" + (" (mid run)" if step.mid_run else "")
+    return f"ok  worker: {step.action}"
+
+
+async def _stored(step: Stored, side: CopySide) -> str:
+    where = f"store: server {step.stored}"
+    if step.days:
+        held = await side.days(step.stored)
+        got = {channel: held.get(channel, 0) for channel in step.days}
+        if got != step.days:
+            raise CallFailed(f"{where}: days stored {got}, not {dict(step.days)}")
+    if step.same_as is not None:
+        await side.same_as(step.stored, step.same_as)
+    if step.keep is not None:
+        await side.keep(step.stored, step.keep)
+    return f"ok  {where}"
 
 
 async def _directory(step: Directory, side: CopySide) -> str:
@@ -309,6 +349,8 @@ async def _step(
             return [await _standin(step, side, saved)]
         case CopyRun():
             return [await _copy_run(step, side)]
+        case Stored():
+            return [await _stored(step, side)]
         case Directory():
             return [await _directory(step, side)]
         case Gateway():

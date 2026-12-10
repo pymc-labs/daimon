@@ -68,6 +68,26 @@ class _Error:
     code: int
 
 
+@dataclass
+class _Hold:
+    """A channel's message requests held: the next `let` answer, then each waits until the
+    hold is released."""
+
+    let: int
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+    waiting: int = 0
+
+    async def wait(self) -> None:
+        if self.let > 0:
+            self.let -= 1
+            return
+        self.waiting += 1
+        try:
+            await self.released.wait()
+        finally:
+            self.waiting -= 1
+
+
 class _Delete(BaseModel):
     channel: str
     day: str
@@ -101,16 +121,21 @@ type AnswerName = Literal[
 
 class Control(BaseModel):
     """What `/control` may change, applied in this order: named answers cleared, then set
-    (`WorldServer.answers`, by route or channel id); delays; a global 429; the first message
-    of a day deleted; a message added; a channel or thread deleted (Discord's 10003 from
-    then on); channels hidden from the bot with a named answer, or shown again; a role taken
-    from a person; the log cleared once answered. With `expected`, the answer holds what a
-    reader of every room the bot may read sees now (`WorldServer.expected`)."""
+    (`WorldServer.answers`, by route or channel id); holds released, then set (`hold`: by
+    channel id, how many of its message requests answer before each next one waits until
+    released; `ControlOut.waiting` names the channels with one waiting); a global 429 armed
+    (`global_429`: the next request answers it, asking to wait this many seconds, and so does
+    every request until they pass); the first message of a day deleted; a message added; a
+    channel or thread deleted (Discord's 10003 from then on); channels hidden from the bot
+    with a named answer, or shown again; a role taken from a person; the log cleared once
+    answered. With `expected`, the answer holds what a reader of every room the bot may read
+    sees now (`WorldServer.expected`)."""
 
     clear_answers: list[str] = []
     answers: dict[str, AnswerName] = {}
-    delay: dict[str, float] = {}
-    global_429_for: float | None = None
+    release: list[str] = []
+    hold: dict[str, int] = {}
+    global_429: float | None = None
     delete: _Delete | None = None
     add: _Message | None = None
     delete_channel: str | None = None
@@ -122,14 +147,15 @@ class Control(BaseModel):
 
 
 class ControlOut(BaseModel):
-    """What `/control` answers: a deleted message, an added message's id, the request log,
-    the credentials seen, every server id a request named, and what the bot may read, when
-    asked."""
+    """What `/control` answers: a deleted message, an added message's id, the request log
+    (time, route, status), the channels with a held request waiting, the credentials seen,
+    every server id a request named, and what the bot may read, when asked."""
 
     deleted: str | None = None
     content: str | None = None
     added: str | None = None
     log: list[tuple[float, str, int]] = []
+    waiting: list[str] = []
     credentials: list[str] = []
     servers: list[str] = []
     expected: dict[str, str] | None = None
@@ -160,6 +186,9 @@ class _Answers:
 
     server: WorldServer
     clock: Callable[[], float]
+    holds: dict[str, _Hold] = field(default_factory=dict[str, _Hold])
+    global_429: float | None = None
+    """A global 429 armed for the next request: the seconds it asks to wait."""
 
     def log(self, route: str, status: int) -> None:
         self.server.log.append((self.clock(), route, status))
@@ -167,6 +196,8 @@ class _Answers:
     def limited(self, route: str) -> Response | None:
         s = self.server
         now = self.clock()
+        if self.global_429 is not None:
+            s.global_429_until, self.global_429 = now + self.global_429, None
         if s.global_429_next > 0:
             s.global_429_next -= 1
             s.global_429_until = max(s.global_429_until, now + ROUTE_RETRY)
@@ -288,8 +319,8 @@ class _Answers:
         refused = self.gate(cid, route)
         if isinstance(refused, Response):
             return refused
-        if (wait := s.delay.get(cid)) is not None:
-            await asyncio.sleep(wait)
+        if (hold := self.holds.get(cid)) is not None:
+            await hold.wait()
         limit = min(int(request.query_params.get("limit", "50")), 100)
         after = 0 if cid in s.repeat_page else int(request.query_params.get("after", "0"))
         page = [m for m in s.messages.get(cid, []) if int(m.id) > after][:limit]
@@ -340,9 +371,12 @@ class _Answers:
         for gone in body.clear_answers:
             _ = s.answers.pop(gone, None)
         s.answers.update({route: ANSWERS[name] for route, name in body.answers.items()})
-        s.delay.update(body.delay)
-        if body.global_429_for is not None:
-            s.global_429_until = self.clock() + body.global_429_for
+        for cid in (*body.release, *body.hold):  # a hold set again lets the old one go
+            if (held := self.holds.pop(cid, None)) is not None:
+                held.released.set()
+        self.holds.update({cid: _Hold(let) for cid, let in body.hold.items()})
+        if body.global_429 is not None:
+            self.global_429 = body.global_429
         if body.delete is not None:
             hit = _first_of_day(s.messages[body.delete.channel], body.delete.day)
             s.delete_message(body.delete.channel, hit.id)
@@ -358,7 +392,8 @@ class _Answers:
             s.show_to_bot(cid)
         if (taken := body.remove_role) is not None:
             s.remove_role(taken.login, taken.role)
-        seen = {"log": list(s.log), "credentials": sorted(s.credentials)}
+        waiting = sorted(cid for cid, held in self.holds.items() if held.waiting)
+        seen = {"log": list(s.log), "waiting": waiting, "credentials": sorted(s.credentials)}
         out = out.model_copy(update={**seen, "servers": sorted(s.servers)})
         if body.expected:
             out.expected = s.expected()

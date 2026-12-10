@@ -218,7 +218,6 @@ class WorldServer:
     global_by_header: bool = False
     """A global 429 says so only by `X-RateLimit-Scope`, not in its body."""
     route_429: dict[str, int] = field(default_factory=dict[str, int])
-    delay: dict[str, float] = field(default_factory=dict[str, float])
     repeat_page: set[str] = field(default_factory=set[str])
     unlisted: set[str] = field(default_factory=set[str])
     archive_behind: timedelta = timedelta(0)

@@ -4,16 +4,18 @@ stands, with no API key, and the steps an operator and Discord take between them
 A script is JSON (`Script`): steps, in order. A `Turn` is a person of the test world asking in a
 place of a workspace, with the calls the model makes for them. A call names one of the server's
 tools and its arguments (the server checks them), the words its answer must hold (`has`) and
-must not hold (`lacks`), whether the server refuses it (`refused`), and what to keep from the
-answer (`save`: a name and a pattern whose first group is kept), and a `note` for whoever reads
-the script, which the run ignores. A later step's arguments and checks may use `${name}`.
-Nothing is decided here: each call goes to the real server.
+must not hold (`lacks`), how often a text is in it exactly (`times`), the words the server
+refuses it with (`refused`: the whole answer), and what to keep from the answer (`save`: a name
+and a pattern whose first group is kept), and a `note` for whoever reads the script, which the
+run ignores. A later step's arguments and checks may use `${name}`. Nothing is decided here:
+each call goes to the real server.
 
 The other steps stand for the rest of the stack, so one script proves a copy from start to
 read: an operator's command (`Operator`), a change to the stand-in Discord server (`Standin`),
-the copy worker killed, started or waited for (`CopyRun`), main's read of the server and the
-copy's directory (`Directory`), a gateway event for the chat process's mark writer (`Gateway`),
-and a word nobody but its readers may find (`Absent`, which stands for the turns it expands to).
+the copy worker killed, started or waited for (`CopyRun`), what the store holds of a server
+(`Stored`), main's read of the server and the copy's directory (`Directory`), a gateway event
+for the chat process's mark writer (`Gateway`), and a word nobody but its readers may find
+(`Absent`, which stands for the turns it expands to).
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ __all__ = [
     "Script",
     "Standin",
     "Step",
+    "Stored",
     "Turn",
     "Where",
     "Workspace",
@@ -83,7 +86,8 @@ class Call(_Shape):
     args: Mapping[str, Argument] = Field(default_factory=dict[str, Argument])
     has: tuple[str, ...] = ()
     lacks: tuple[str, ...] = ()
-    refused: bool = False
+    times: Mapping[str, int] = Field(default_factory=dict[str, int])
+    refused: str | None = None
     save: Mapping[str, str] = Field(default_factory=dict[str, str])
     note: str = ""
 
@@ -131,13 +135,19 @@ class Operator(_Shape):
 
 class Standin(_Shape):
     """A change to the stand-in Discord server: ``control`` is POSTed to its ``/control``
-    (`daimon.testing.discord_standin.app.Control`). Its answer, as JSON, is checked as a
-    call's answer is; ``times`` says how often a text appears in it exactly."""
+    (`daimon.testing.discord_standin.app.Control`); with ``wait_for``, its ``/control`` is
+    then looked at until a held request of that channel waits there. The last answer, as
+    JSON, is checked as a call's answer is, and by what it holds (`ControlOut`): its request
+    log's answers of each status (``answered``) and requests whose route starts with each
+    text (``asked``), exactly; the server ids every request named (``servers``)."""
 
     control: Mapping[str, JsonValue] = Field(default_factory=dict[str, JsonValue])
+    wait_for: str | None = None
     has: tuple[str, ...] = ()
     lacks: tuple[str, ...] = ()
-    times: Mapping[str, int] = Field(default_factory=dict[str, int])
+    answered: Mapping[int, int] = Field(default_factory=dict[int, int])
+    asked: Mapping[str, int] = Field(default_factory=dict[str, int])
+    servers: tuple[str, ...] | None = None
     save: Mapping[str, str] = Field(default_factory=dict[str, str])
     note: str = ""
 
@@ -146,13 +156,27 @@ class Standin(_Shape):
 
 
 class CopyRun(_Shape):
-    """The copy worker: ``kill`` it (with ``mid_run``, once it holds the copy's lease),
-    ``start`` it, or ``wait_idle`` until it has nothing left to do; with ``matches``, the
-    store then holds exactly what the stand-in shows the bot."""
+    """The copy worker: ``kill`` it, ``start`` it, ``wait_idle`` until it has nothing left
+    to do, or make the copy's later work ``due`` now, as time passing makes it (its next pass
+    for new messages, and a run held back after a refusal); with ``matches``, the store then
+    holds exactly what the stand-in shows the bot."""
 
-    action: Literal["kill", "start", "wait_idle"]
-    mid_run: bool = False
+    action: Literal["kill", "start", "wait_idle", "due"]
     matches: bool = False
+    note: str = ""
+
+
+class Stored(_Shape):
+    """What the store holds of the copy of ``stored`` (a server id), read as the store's
+    login: ``days``, how many days it holds of each channel or thread, by its id; ``keep``,
+    a footprint of every row of the server's workspace (its sources and their work,
+    positions, marks and records), kept under that name; ``same_as``, the footprint kept
+    under that name, unchanged."""
+
+    stored: str
+    days: Mapping[str, int] = Field(default_factory=dict[str, int])
+    keep: str | None = None
+    same_as: str | None = None
     note: str = ""
 
 
@@ -211,7 +235,7 @@ class Absent(_Shape):
         )
 
 
-type Step = Turn | Operator | Standin | CopyRun | Directory | Gateway | Absent
+type Step = Turn | Operator | Standin | CopyRun | Stored | Directory | Gateway | Absent
 
 
 class Script(_Shape):

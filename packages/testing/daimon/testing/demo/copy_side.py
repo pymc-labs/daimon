@@ -45,27 +45,67 @@ from daimon.core.platform_groups import DISCORD_API
 from daimon.data.sources.status import find_source
 from daimon.data.store import stored_records
 from daimon.testing.discord_standin import BOT
+from daimon.testing.discord_standin.app import ControlOut
 from daimon.testing.discord_standin.launcher import STANDIN_TOKEN, ToStandIn, standin_settings
 from pydantic import JsonValue, SecretStr, TypeAdapter
-from sqlalchemy import text
+from sqlalchemy import BigInteger, Text, literal, literal_column, select, text, union_all
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 __all__ = ["ComposeWorker", "CopySide", "CopySideFailed", "WorkerControl", "open_copy_side"]
 
-#: How long the worker may take to finish what is due, or to take the copy's lease.
+#: How long the worker may take to finish what is due, or the stand-in to see a held request.
 WAIT_S = 120.0
 #: Work due this soon is still the worker's: a wait for Discord's limit, not an end.
 SOON = timedelta(seconds=30)
 _POLL_S = 0.2
 _HELD = "EXISTS (SELECT 1 FROM data.source_work WHERE source_id = :s AND lease_until > now())"
-_LEASED = f"SELECT {_HELD}"
 #: Leased, or due by `:soon`, read in one statement: one snapshot, so a lease taken between
 #: two reads cannot look like an idle copy.
 _BUSY = (
     f"SELECT {_HELD} OR EXISTS (SELECT 1 FROM "
     "data.due_sources(CAST(:soon AS timestamptz)) d WHERE d.source_id = :s)"
 )
+#: What fifteen minutes passing makes due (`NEW_EVERY`): the pass for new messages, and a run
+#: held back after a refusal. The worker's own clock is the database's.
+_DUE_NOW = "UPDATE data.source_work SET new_due_at = now(), continue_at = NULL WHERE source_id = :s"
+_COUNT = literal_column("count(*)", BigInteger)
+_DAYS = (
+    select(literal_column("payload->>'channel'", Text), _COUNT)
+    .select_from(text("data.records"))
+    .where(text("tenant_id = :t"))
+    .group_by(text("1"))
+)
+#: Every table of a copy, each with the workspace's rows: a footprint is each one's count and
+#: a digest of its rows, so any write shows.
+_TABLES = (
+    "sources",
+    "source_work",
+    "copy_positions",
+    "day_marks",
+    "parent_listings",
+    "pending_threads",
+    "records",
+    "chunks",
+)
+_FOOTPRINT = union_all(
+    *(
+        select(
+            literal(table, Text),
+            _COUNT,
+            literal_column(
+                "md5(coalesce(string_agg(CAST(t AS text), '|' ORDER BY CAST(t AS text)), ''))",
+                Text,
+            ),
+        )
+        .select_from(text(f"data.{table} t"))
+        .where(text("t.tenant_id = :t"))
+        for table in _TABLES
+    )
+)
 _EXPECTED: TypeAdapter[dict[str, str]] = TypeAdapter(dict[str, str])
+
+type Footprint = dict[str, tuple[int, str]]
+"""Each table's rows of a workspace: how many, and a digest of them."""
 
 
 def _rooms(days: list[str]) -> list[str]:
@@ -154,6 +194,8 @@ class CopySide:
     discord: httpx.AsyncClient
     """Discord's address, sent to the stand-in with the launcher's made-up credential."""
     renewal: asyncio.Task[None] | None = None
+    kept: dict[str, Footprint] = field(default_factory=dict[str, Footprint])
+    """Footprints kept by name (`keep`)."""
 
     @property
     def tenant(self) -> TenantId:
@@ -169,10 +211,7 @@ class CopySide:
 
     # --- the worker ---------------------------------------------------------------------
 
-    async def kill(self, *, mid_run: bool) -> None:
-        """Kill the worker; with ``mid_run``, once it holds the copy's lease."""
-        if mid_run:
-            await self._until(self._leased, "the worker never took the copy's lease")
+    async def kill(self) -> None:
         await self.worker.kill()
 
     async def start(self) -> None:
@@ -204,6 +243,49 @@ class CopySide:
                 f"{len(differ)} differ {_rooms(differ)}"
             )
 
+    async def due(self) -> None:
+        """The copy's later work is due now, as time passing makes it (`_DUE_NOW`)."""
+        source = await self._source()
+        if source is None:
+            raise CopySideFailed(f"server {self.guild} has no copy")
+        async with self.store.begin() as conn:
+            await scope(conn, self.tenant)
+            _ = await conn.execute(text(_DUE_NOW), {"s": source})
+
+    async def waiting(self, channel: str) -> None:
+        """Until a request of ``channel`` waits on the stand-in's hold."""
+
+        async def held() -> bool:
+            return channel in ControlOut.model_validate_json(await self.control({})).waiting
+
+        await self._until(held, f"no request of channel {channel} reached the stand-in's hold")
+
+    async def days(self, guild: str) -> dict[str, int]:
+        """How many days the store holds of each channel or thread of ``guild``, by its id."""
+        tenant = discord_workspace(guild)
+        async with self.store.begin() as conn:
+            await scope(conn, tenant)
+            rows = await conn.execute(_DAYS, {"t": tenant})
+            return {str(channel): days for channel, days in rows.tuples()}
+
+    async def keep(self, guild: str, name: str) -> None:
+        self.kept[name] = await self._footprint(guild)
+
+    async def same_as(self, guild: str, name: str) -> None:
+        """The workspace of ``guild`` holds what it held when its footprint was kept as
+        ``name``: no row written, changed or removed."""
+        before, now = self.kept[name], await self._footprint(guild)
+        if now != before:
+            changed = {t: (before[t][0], now[t][0]) for t in _TABLES if before[t] != now[t]}
+            raise CopySideFailed(f"server {guild}'s rows changed since {name!r}: {changed}")
+
+    async def _footprint(self, guild: str) -> Footprint:
+        tenant = discord_workspace(guild)
+        async with self.store.begin() as conn:
+            await scope(conn, tenant)
+            rows = await conn.execute(_FOOTPRINT, {"t": tenant})
+            return {table: (n, digest) for table, n, digest in rows.tuples()}
+
     async def _until(self, done: _Check, why: str) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + WAIT_S
@@ -215,9 +297,6 @@ class CopySide:
     async def _source(self) -> SourceId | None:
         found = await find_source(self.store, self.tenant, self.guild)
         return None if found is None else found.id
-
-    async def _leased(self) -> bool:
-        return await self._ask(_LEASED, {})
 
     async def _busy(self) -> bool:
         return await self._ask(_BUSY, {"soon": datetime.now(UTC) + SOON})

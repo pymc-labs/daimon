@@ -9,7 +9,7 @@
 # worker reading it, started through the stand-in's launcher. Then, on the host, from the repo:
 #   uv run python -m daimon.testing.demo prove
 # starts the copy, publishes it and checks what each person may read room by room, while it
-# kills and starts the worker and has the stand-in delete, refuse, slow down and rate-limit.
+# kills and starts the worker and has the stand-in delete, refuse, hold requests and rate-limit.
 # There is no running bot: main's read of the server, the directory step and the mark writer
 # run in the driver's process on the host.
 #
@@ -96,7 +96,8 @@ services:
     entrypoint: ["python", "-m", "daimon.testing.demo", "converse"]
     restart: "no"
 
-  # A made-up Discord server for the copy to read: three days of four messages in each room.
+  # A made-up Discord server for the copy to read: four days of four messages in each room the
+  # proof asks about.
   discord-standin:
     image: ${DEMO_PREFIX:-daimon-demo}-init
     pull_policy: never
@@ -110,7 +111,8 @@ services:
     ports:
       - "127.0.0.1:${DEMO_STANDIN_PORT:-8780}:8780"
     entrypoint: ["python", "-m", "daimon.testing.discord_standin"]
-    command: ["8780", "--host", "0.0.0.0", "--guild", "700", "--days", "3", "--per-day", "4"]
+    command: ["8780", "--host", "0.0.0.0", "--guild", "700", "--days", "4", "--per-day", "4",
+              "--rooms", "201,202,203,204,205,206,207,208,212"]
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen(urllib.request.Request('http://localhost:8780/control', b'{}', {'Content-Type': 'application/json'}))\""]
       interval: 3s
@@ -119,7 +121,7 @@ services:
     restart: unless-stopped
 
   # The copy worker, through the stand-in's launcher: it reads only the stand-in. A short lease,
-  # so a worker the proof kills mid-room frees its source in seconds.
+  # so a worker the proof kills mid-room frees its source at once.
   data-worker:
     image: ${DEMO_PREFIX:-daimon-demo}-init
     pull_policy: never
@@ -137,5 +139,5 @@ services:
       - --every
       - "0.5"
       - --lease
-      - "5"
+      - "0.4"
     restart: "no"
