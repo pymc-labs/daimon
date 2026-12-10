@@ -120,6 +120,28 @@ NOT_A_PERIOD: Final = (
 """The answer to a period the agent wrote wrong: the agent repairs it, and asks the person
 only when the period they named is unclear."""
 
+#: An add-on read's own words for the same reasons: they speak of the add-on's shared results,
+#: never of copied history, and keep the class of their copied-history twin (`Built`).
+ADDON_APP: Final = "Shared add-on results are read only for people, not for apps or bots."
+ADDON_POLICY_UNREADABLE: Final = (
+    "The access settings for this server can't be read, so shared add-on results can't be "
+    "read. Ask whoever runs Daimon to look into it."
+)
+ADDON_NO_ROLES: Final = (
+    "Shared add-on results can't be read on this server until a server admin names its "
+    "internal roles: /agent-setup, then Who answers where, then Permissions, then Name your "
+    "internal roles. Waiting will not change this."
+)
+ADDON_LASTING: Final = (
+    "Room permissions have not been available for more than "
+    f"{int(UNUSABLE_LIMIT.total_seconds() // 60)} minutes, so shared add-on results can't be "
+    "read. Ask whoever runs Daimon to look into it."
+)
+ADDON_REFRESHING: Final = (
+    "Room permissions are changing, so I can't safely share add-on results yet; please try "
+    "again after the changes finish."
+)
+
 CLASSES: Final[Mapping[Reason, Klass]] = {
     "moved": "passes",
     "withdrawn": "passes",
@@ -151,13 +173,13 @@ CLASSES: Final[Mapping[Reason, Klass]] = {
 """Each reason's class."""
 
 WORDS: Final[Mapping[Reason, tuple[str, ...]]] = {
-    "moved": (REFRESHING,),
-    "withdrawn": (REFRESHING,),
-    "lapsed": (REFRESHING,),
-    "no_state": (REFRESHING,),
-    "no_mark": (REFRESHING,),
-    "no_roles": (NO_ROLES,),
-    "lasting": (LASTING,),
+    "moved": (REFRESHING, ADDON_REFRESHING),
+    "withdrawn": (REFRESHING, ADDON_REFRESHING),
+    "lapsed": (REFRESHING, ADDON_REFRESHING),
+    "no_state": (REFRESHING, ADDON_REFRESHING),
+    "no_mark": (REFRESHING, ADDON_REFRESHING),
+    "no_roles": (NO_ROLES, ADDON_NO_ROLES),
+    "lasting": (LASTING, ADDON_LASTING),
     "stale": (MOVING,),
     "setting_up": (SETTING_UP,),
     "not_kept": (NOT_KEPT,),
@@ -165,13 +187,14 @@ WORDS: Final[Mapping[Reason, tuple[str, ...]]] = {
     "nothing": (NOTHING, NO_MATCH),
     "more_alone": (ALONE,),
     "no_caller": (NOTHING,),
-    "app": (APP,),
-    "policy_unreadable": (POLICY_UNREADABLE,),
+    "app": (APP, ADDON_APP),
+    "policy_unreadable": (POLICY_UNREADABLE, ADDON_POLICY_UNREADABLE),
     "too_wide": (SEARCH_TOO_WIDE,),
     "not_a_period": (NOT_A_PERIOD,),
     "not_recorded": (NOT_RECORDED,),
 }
 """The words for each reason, the copy's own notices for ``copying`` (`daimon.data.read_tool`).
+Copied history's words come first; an add-on read's own follow where it has them (`Built`).
 ``kept`` reads; a rename or an undo whose builds ran out says the change runner's not-found
 words; ``failed``, ``held_unclear`` and the switch's refusals are worded where they are
 decided (`_copied_content`, `_channel_policy`, the capability gate)."""

@@ -70,8 +70,27 @@ GATE: dict[str, Reason] = {
 RETURNED: dict[str, Reason] = {
     "demo_workspace.read_for_caller: SEARCH_TOO_WIDE": "too_wide",
     "receipted.receipted: NOT_RECORDED": "not_recorded",
-    "demo_workspace.attempt: POLICY_UNREADABLE": "policy_unreadable",
+    "addons.read_addon: ADDON_APP": "app",
+    "addons.read_addon: ADDON_POLICY_UNREADABLE": "policy_unreadable",
+    "addons.read_addon: ADDON_NO_ROLES": "no_roles",
+    "addons.read_addon: ADDON_LASTING": "lasting",
+    # The words for each of main's facts still changing (moved, withdrawn, lapsed, no_state,
+    # no_mark): one reason stands for the five, whose words are the same.
+    "addons.read_addon: ADDON_REFRESHING": "moved",
     "demo_workspace.read_for_caller: NOT_A_PERIOD": "not_a_period",
+}
+#: The fields of `Built` that hold the words a call answers with when it cannot build.
+_BUILT_WORDS = {f.name for f in dataclasses.fields(Built)} - {"tool", "reads", "gated"}
+#: Copied history's words in `Built`, the defaults a call answers with when it cannot build,
+#: by field, and their reasons (``moved`` stands for every change of main's facts).
+BUILT_DEFAULTS: dict[str, Reason] = {
+    "refused": "no_caller",
+    "exhausted": "stale",
+    "app": "app",
+    "unreadable": "policy_unreadable",
+    "no_roles": "no_roles",
+    "lasting": "lasting",
+    "refreshing": "moved",
 }
 #: Notices returned as they are that refuse no read, and why.
 NOT_A_READ = {
@@ -218,7 +237,7 @@ def _returned() -> dict[str, str]:
             if isinstance(node, ast.Call) and Built in _resolve(node.func, at):
                 # The words a call answers with when it cannot build (`Built`).
                 for kw in node.keywords:
-                    if kw.arg in ("refused", "exhausted", "late"):
+                    if kw.arg in _BUILT_WORDS:
                         for words in _resolve(kw.value, at):
                             if isinstance(words, str):
                                 found[at.key(kw.value)] = words
@@ -354,6 +373,10 @@ def test_every_reason_the_code_gives_is_classed_and_every_notice_belongs_to_one(
     assert own <= errors | set(returned), "an add-on's own words the code no longer has"
     for key, reason in RETURNED.items():
         assert returned[key] in WORDS[reason], f"{key} is not {reason}'s words"
+    defaults = {f.name: f.default for f in dataclasses.fields(Built) if isinstance(f.default, str)}
+    assert defaults.keys() - {"tool"} == BUILT_DEFAULTS.keys(), "class each word of `Built`"
+    for name, reason in BUILT_DEFAULTS.items():
+        assert defaults[name] in WORDS[reason], f"Built.{name} is not {reason}'s words"
     assert set(_gate()) == set(GATE), "class each refusal of the capability gate"
     named = {
         id(target)
@@ -365,7 +388,7 @@ def test_every_reason_the_code_gives_is_classed_and_every_notice_belongs_to_one(
     assert not [n for n in STOPS_NO_READ_NAMES if id(n) in named], "a read gives a copy stop"
     assert not set(NO_READ_GIVES) & _flat(Reason), "a copy stop no read gives is no Reason"
     found = causes | states | lasting | _answers() | set(SITES.values()) | set(GATE.values())
-    found |= set(RETURNED.values())
+    found |= set(RETURNED.values()) | set(BUILT_DEFAULTS.values())
     assert found <= _flat(Reason), f"not a Reason: {found - _flat(Reason)}"
     assert set(CLASSES) == _flat(Reason), "class each reason, and only reasons"
     worded = {w for words in WORDS.values() for w in words}

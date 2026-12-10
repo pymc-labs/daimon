@@ -43,6 +43,15 @@ from daimon.adapters.mcp.tools.addons import (
     register_addon_tools,
     registered_names,
 )
+from daimon.adapters.mcp.tools.demo_refusals import (
+    ADDON_APP,
+    ADDON_LASTING,
+    ADDON_NO_ROLES,
+    ADDON_POLICY_UNREADABLE,
+    ADDON_REFRESHING,
+)
+from daimon.core.access_policy import AccessPolicyUnreadable, TenantAccessPolicy
+from daimon.core.audience import AudienceContext
 from daimon.core.config import Settings
 from daimon.core.extend import (
     API_VERSION,
@@ -67,7 +76,7 @@ from daimon.core.stores.domain import FeatureTarget, TurnStarter
 from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.data.live_read import LiveRead, Shown, live_call
-from daimon.data.store import StaleRead
+from daimon.data.store import MainMoved, StaleRead
 from daimon.testing.addon_server import addon_server, tool_text
 from daimon.testing.data_world import DataDb, StoredReceipt, stored_receipts
 from daimon.testing.sources.chat_world import NOW
@@ -91,6 +100,7 @@ from .test_demo_workspace_tool import (
     GENERAL,
     IDENTITY_CHANGES,
     NOT_BUILT,
+    TEAM,
     Workspace,
     _stored_world,  # pyright: ignore[reportPrivateUsage]
     asking,
@@ -781,6 +791,80 @@ async def test_a_moving_directory_is_answered_with_the_changed_line(workspace: N
         )
     assert answer == CHANGED
     assert [r.outcome for r in await w.receipts()] == ["stale"]
+
+
+@dataclass
+class _Refused:
+    """One way an add-on call is refused before anything is shared, as the ports make it: the
+    place asked from, the live read's refusal of main's facts (raised each time), whether the
+    directory says the asker is an app, and whether the room rules cannot be read."""
+
+    place: str = ALICES_DM
+    refusal: MainMoved | None = None
+    app: bool = False
+    unreadable: bool = False
+    fetched: int = 0
+
+    def ports(self) -> DemoPorts:
+        base = DemoPorts(now=lambda: NOW)
+        build = base.build_audience
+
+        async def built(*args: Any, **kwargs: Any) -> AudienceContext | None:
+            audience = await build(*args, **kwargs)
+            return audience if audience is None or not self.app else replace(audience, app=True)
+
+        async def unreadable(conn: Any, tenant_id: TenantId, *, now: Any) -> TenantAccessPolicy:
+            raise AccessPolicyUnreadable(tenant_id=tenant_id)
+
+        async def refused(engine: AsyncEngine, request: LiveRead) -> Shown:
+            self.fetched += 1
+            assert self.refusal is not None
+            raise self.refusal
+
+        async def no_wait(seconds: float) -> None:
+            return None
+
+        return replace(
+            base,
+            build_audience=built,
+            room_policy=unreadable if self.unreadable else base.room_policy,
+            live_read=refused if self.refusal else base.live_read,
+            sleep=no_wait,
+        )
+
+
+@pytest.mark.parametrize(
+    ("refused", "answer", "outcome", "fetched"),
+    [
+        (_Refused(app=True), ADDON_APP, "refused", 0),
+        (_Refused(place=TEAM, unreadable=True), ADDON_POLICY_UNREADABLE, "refused", 0),
+        (_Refused(refusal=MainMoved("no_roles")), ADDON_NO_ROLES, "refused", 1),
+        (_Refused(refusal=MainMoved("no_state", lasting=True)), ADDON_LASTING, "refused", 1),
+        (_Refused(refusal=MainMoved("moved")), ADDON_REFRESHING, "stale", Retry().attempts),
+    ],
+    ids=[
+        "an app asking",
+        "settings unreadable",
+        "no internal roles",
+        "facts unusable too long",
+        "permissions changing",
+    ],  # fmt: skip
+)
+async def test_an_add_on_refused_before_it_shares_says_so_in_its_own_words(
+    workspace: Notes, refused: _Refused, answer: str, outcome: str, fetched: int
+) -> None:
+    """Through the real add-on call: an app asking reads nothing, as for copied history, since
+    shared add-on results are for people in the organisation's groups; settings that cannot
+    be read, a server with no internal roles named and main's facts unusable too long say who
+    must act, at once; permissions still changing once the waits are over say so. Each answer
+    is the add-on's own, about its shared results: none speaks of history. Nothing is shared,
+    and the one receipt says why."""
+    w = await turned_on(workspace, "alice")
+    said = await w.ask("alice", refused.place, ports=refused.ports())
+    assert said == answer
+    assert "history" not in said.lower()
+    assert refused.fetched == fetched
+    assert [r.outcome for r in await w.receipts()] == [outcome]
 
 
 @dataclass(frozen=True)
