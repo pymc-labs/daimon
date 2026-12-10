@@ -456,37 +456,6 @@ async def test_a_scrub_that_keeps_meeting_new_sources_gives_up_without_writing(
     assert await env.value("SELECT count(*) FROM data.tombstones") == 0
 
 
-#: The previous release's two writes of a day's words, as its store made them: the day keeps
-#: the revision it had, or takes one with no record of who it names.
-_PREVIOUS_RELEASE_WRITES = {
-    "insert": "INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, "
-    "title, body) SELECT gen_random_uuid(), tenant_id, source_id, kind, acl, occurred_at, "
-    "title, CAST('[\"bob: hello\"]' AS jsonb) FROM data.records WHERE id = :i",
-    "replace": "UPDATE data.records SET body = CAST('[\"bob: hello\"]' AS jsonb) WHERE id = :i",
-}
-
-
-@pytest.mark.parametrize("write", list(_PREVIOUS_RELEASE_WRITES))
-async def test_a_day_written_as_the_previous_release_writes_it_is_refused(
-    world: World, write: str
-) -> None:
-    """A copy worker of the previous release writes a day's words without the scrub gate or
-    who the day names, which could put a scrubbed name back where no scrub finds it: the
-    store refuses it, loudly, so that worker must be stopped. A change that leaves the words
-    alone (a title a person set) still writes."""
-    written = await world.write(AccessExpr.of(["public"]))
-    with pytest.raises(DBAPIError, match="stop the copy worker of the previous release"):
-        async with world.engine.begin() as conn:
-            await scope(conn, world.tenant_id)
-            await conn.execute(text(_PREVIOUS_RELEASE_WRITES[write]), {"i": written.id})
-    async with world.engine.begin() as conn:
-        await scope(conn, world.tenant_id)
-        await conn.execute(
-            text("UPDATE data.records SET title_override = 'renamed' WHERE id = :i"),
-            {"i": written.id},
-        )
-
-
 @pytest.mark.parametrize(
     ("statement", "refusal"),
     [

@@ -11,12 +11,6 @@ This migration gives it what it finds and guards:
   built, set by the day's own write also when it names nobody. A day with words whose
   `people_rev` is not its `revision` was stored before the lookup existed: a scrub cannot
   find it by key, so it refuses until the source is copied again.
-- `records_words_named`: a trigger that refuses a write of a day's words (an insert with
-  words, or any change of `body`) unless it takes a new revision and its `people_rev` is
-  that revision. This release's writes do; the previous release's copy worker writes words
-  without either, outside the gate, and could put a scrubbed name back where no scrub finds
-  it, so its write fails loudly instead. Its chunks are written in the same transaction as
-  the day's row and go back with it.
 - `data.record_people`: who a day names, by key and role (author or mention), bound to the
   day's revision by a deferred foreign key, so a revision cannot move unless its rows move
   with it in the same transaction.
@@ -41,13 +35,12 @@ day's revision in place of the null it carried, so a search hit says which revis
 day it matched. Both are replaced in place as their owner, the view owner: their grants stay.
 
 Adding `revision` with a default drawn from a sequence rewrites `data.records`. It is a
-contract change: the previous release's copy worker can no longer write a day's words, and
-the unique key on `data.records` and the foreign key on `data.chunk_embeddings`, a table this
-file does not create, are not additions the expand list holds. Refusing that worker is safe
-here because the copy runs only with Demo chat on, which is off by default, and no real
-server has been copied yet: stop the previous release's copy worker before this upgrade, and
-any that still runs stops at its first write. Its other writes (a title set by hand, a
-mark, a purge) are unchanged.
+contract change: the unique key on `data.records`, which the previous release writes, and the
+foreign key on `data.chunk_embeddings`, a table this file does not create, are not additions
+the expand list holds. The previous release's copy worker writes days outside the gate and
+without who they name, so it must not run against this schema; that is safe here because the
+copy runs only with Demo chat on, which is off by default, and no real server has been copied
+yet.
 
 The downgrade drops what this adds, with every tombstone and who-appears row, and puts the
 two views back as `data_store` and `data_search_barrier` made them.
@@ -102,21 +95,6 @@ _REVISION: tuple[str, ...] = (
     "ADD COLUMN people_rev bigint",
     "ALTER TABLE data.records ADD CONSTRAINT records_scope_revision "
     "UNIQUE (id, tenant_id, source_id, revision)",
-    # A day with no words names nobody and has no chunks (its words are its chunks), so an
-    # insert of one passes either way.
-    """CREATE FUNCTION data.day_words_named() RETURNS trigger LANGUAGE plpgsql
-  SET search_path = pg_catalog, pg_temp AS $$
-BEGIN
-  IF (TG_OP = 'UPDATE' AND NEW.revision = OLD.revision)
-     OR (NEW.body <> '[]'::jsonb AND NEW.people_rev IS DISTINCT FROM NEW.revision) THEN
-    RAISE EXCEPTION 'a day''s words are written only under a new revision with who the day '
-      'names: stop the copy worker of the previous release';
-  END IF;
-  RETURN NEW;
-END $$""",
-    "REVOKE ALL ON FUNCTION data.day_words_named() FROM PUBLIC",
-    """CREATE TRIGGER records_words_named BEFORE INSERT OR UPDATE OF body ON data.records
-  FOR EACH ROW EXECUTE FUNCTION data.day_words_named()""",
 )
 
 _TABLES: tuple[str, ...] = (
@@ -282,8 +260,6 @@ def downgrade() -> None:
         op.execute(f"DROP TABLE data.{table}")
     op.execute("DROP FUNCTION data.tombstone_stays()")
     op.execute("DROP FUNCTION data.scrub_generation_up()")
-    op.execute("DROP TRIGGER records_words_named ON data.records")
-    op.execute("DROP FUNCTION data.day_words_named()")
     op.execute("ALTER TABLE data.records DROP CONSTRAINT records_scope_revision")
     op.execute("ALTER TABLE data.records DROP COLUMN people_rev, DROP COLUMN revision")
     op.execute("DROP SEQUENCE data.content_rev_seq")

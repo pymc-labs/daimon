@@ -1029,18 +1029,16 @@ async def content_answers(
 
 
 #: Each copied day again this many times, every ten days back (past the copied span), each
-#: with an ordinary edit mark, written as the store writes a day (a revision, who it names): a few thousand days, seeded in a moment, which a rule probed
+#: with an ordinary edit mark: a few thousand days, seeded in a moment, which a rule probed
 #: once per record prices past the cost at which Postgres compiles a query (`jit_above_cost`).
 COPIES = 300
-_SEED = """WITH v AS (SELECT nextval('data.content_rev_seq') AS rev),
-r AS (
-  INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, payload, body,
-                            revision, people_rev)
+_SEED = """WITH r AS (
+  INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, payload, body)
   SELECT gen_random_uuid(), r.tenant_id, r.source_id, r.kind, r.acl,
          r.occurred_at - make_interval(days => 10 * g), r.title || ' ' || g,
          jsonb_set(r.payload, '{day}', to_jsonb(CAST(CAST(r.payload->>'day' AS date) - 10 * g AS text))),
-         r.body, v.rev, v.rev
-    FROM data.records r, v, generate_series(1, :n) g WHERE r.source_id = :s
+         r.body
+    FROM data.records r, generate_series(1, :n) g WHERE r.source_id = :s
   RETURNING id, tenant_id, source_id, kind, acl, occurred_at, payload),
 c AS (
   INSERT INTO data.chunks (id, record_id, tenant_id, source_id, kind, acl, occurred_at, ord, text)
