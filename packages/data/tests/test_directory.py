@@ -21,7 +21,6 @@ from daimon.core.directory import (
     PersonFacts,
     PlatformOrigin,
     Population,
-    Reach,
     directory_generation,
     publish_people,
     publish_room,
@@ -424,18 +423,41 @@ async def test_a_person_the_platform_now_calls_an_app_reads_nothing(world: World
 async def test_people_looked_up_together_each_read_what_their_own_lookup_reads(
     world: World,
 ) -> None:
-    """A room's listed readers are looked up in one statement: each person's answer is the one
-    their own lookup gives, for a late joiner, a guest, an app, someone the directory does
-    not know and someone named twice."""
+    """A room's listed readers are looked up in one statement, and each person reads what the
+    lookup of one person at a time read: a late joiner, a guest, an app, someone the directory
+    does not know and someone named twice. The rooms below are those that lookup answered."""
     await publish(world, MadeUpChat())
     asked = [*map(person, WORLD.people), NOBODY, ALICE]
     async with world.engine.begin() as conn:
         await publish_people(conn, world.tenant_id, [PersonFacts(BOB, PlatformOrigin.APP)])
         together = await reaches(conn, world.tenant_id, asked)
-        each = {who: await reach(conn, world.tenant_id, who) for who in asked}
-    assert together == each
-    assert together[ALICE].held and together[BOB] == Reach(frozenset(), known=True)
-    assert together[NOBODY] == Reach(frozenset(), known=False)
+    rooms = {
+        who.subject: (
+            " ".join(sorted(str(h).removeprefix("r:discord:100:") for h in r.held)),
+            r.known,
+        )
+        for who, r in together.items()
+    }
+    assert rooms == _EACH_READS
+
+
+#: What each person of the made-up chat reads, as the lookup of one person at a time answered
+#: it; 1002 is made an app, and 4242 is nobody the directory knows.
+_EACH_READS = {
+    "1001": ("201 201/301 202 203 205 206 207 208 209 210 211 212", True),
+    "1002": ("", True),
+    "1003": ("201 201/301 202 206 210", True),
+    "1004": ("202 203 206 210", True),
+    "1005": ("205 206 210", True),
+    "1006": ("", True),
+    "1007": ("202 204 206 210", True),
+    "1008": ("202 206 207 210", True),
+    "1009": ("206 210", True),
+    "1010": ("206 208 210 211", True),
+    "1011": ("206 210", True),
+    "1012": ("206 210", True),
+    "4242": ("", False),
+}
 
 
 async def test_a_room_renamed_through_the_publisher_moves_nothing(world: World) -> None:

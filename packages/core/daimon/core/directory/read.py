@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import cast
 
 from daimon.core.audience import room_holder, scope
 from daimon.core.directory.publish import PlatformOrigin, Population, RoomKind
@@ -86,8 +87,9 @@ async def reaches(
     known: dict[str, set[HolderKey]] = {}
     for key, room in (await conn.execute(_REACH, args)).tuples():
         held = known.setdefault(key, set())
-        if room:  # NULL: a person who reads no room
-            held.add(room_holder(check_room(room)))
+        found = cast("str | None", room)  # the LEFT JOIN's NULL: a person who reads no room
+        if found is not None:
+            held.add(room_holder(check_room(found)))
     return {
         identity: Reach(frozenset(known.get(key, ())), key in known)
         for key, identity in asked.items()
