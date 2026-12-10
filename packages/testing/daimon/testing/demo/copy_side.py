@@ -45,7 +45,7 @@ from daimon.core.ma_identity import discord_workspace
 from daimon.core.platform_groups import DISCORD_API
 from daimon.data.copy import NEW_EVERY
 from daimon.data.sources.status import find_source
-from daimon.data.store import stored_records
+from daimon.testing.copy_env import shown_records
 from daimon.testing.discord_standin import BOT
 from daimon.testing.discord_standin.app import ControlOut
 from daimon.testing.discord_standin.launcher import STANDIN_TOKEN, ToStandIn, standin_settings
@@ -289,7 +289,8 @@ class CopySide:
         await self._until(idle, "the worker still had work after the wait")
 
     async def matches(self) -> None:
-        """The store holds exactly what the stand-in shows the bot, day by day."""
+        """The store holds exactly what the stand-in shows the bot, day by day, but the days
+        held for review, which stay stored after Discord stops showing them."""
         stored = await self._stored()
         expected = _EXPECTED.validate_python(
             json.loads(await self.control({"expected": True}))["expected"]
@@ -408,7 +409,7 @@ class CopySide:
         if source is None:
             return {}
         async with self.store.begin() as conn:
-            rows = await stored_records(conn, self.tenant, source)
+            rows = await shown_records(conn, self.tenant, source)
         return {f"{r.payload['room']}@{r.payload['day']}": "".join(r.body) for r in rows}
 
     # --- main's read and the directory, as the chat process keeps them -------------------
