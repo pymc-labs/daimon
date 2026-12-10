@@ -111,18 +111,17 @@ def notice_lines(found: Coverage) -> tuple[str, ...]:
 
 
 type CopyState = Literal["kept", "setting_up", "not_kept"]
-"""Where the copy of the asker's server stands: published, or nothing to say of it
-(``kept``), not yet published (``setting_up``), or retired, being purged or purged
-(``not_kept``)."""
+"""Where the copy of the asker's server stands: published (``kept``), not set up or not yet
+published (``setting_up``), or retired, being purged or purged (``not_kept``)."""
 
 
 def copy_state(publications: Iterable[Publication]) -> CopyState:
-    """Where the copy stands, from the publication of each source of the asker's server; none
-    is nothing to say (``kept``)."""
+    """Where the copy stands, from the publication of each source of the asker's server: none
+    at all is a copy not set up."""
     found = set(publications)
-    if not found or "published" in found:
+    if "published" in found:
         return "kept"
-    if found & {"started", "shadow"}:
+    if not found or found & {"started", "shadow"}:
         return "setting_up"
     return "not_kept"
 

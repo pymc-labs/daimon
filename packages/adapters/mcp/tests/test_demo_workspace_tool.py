@@ -1260,21 +1260,24 @@ async def _searches(
     store_db: DataDb,
     asks: tuple[tuple[str, str, str], ...],
     hold: TurnHold | None = None,
-    server_copy: str | None = None,
+    server_copy: str = "published",
 ) -> dict[str, str]:
     """Each of ``asks`` (who, where, what words; none reads the newest) through the tool on the
-    stored world, everything real, each call's turn held by ``hold``; by its index. With
-    ``server_copy``, the server has a Discord source in that publication state."""
+    stored world, everything real, each call's turn held by ``hold``; by its index. The
+    server's Discord copy is in the publication state ``server_copy``."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     answers: dict[str, str] = {}
     try:
         ws, world = await _stored_world(main, store, owner)
-        if server_copy is not None:
-            async with store.begin() as conn:
-                await scope(conn, world.tenant_id)
-                await conn.execute(text(_SERVER_SOURCE), {"t": world.tenant_id, "p": server_copy})
+        async with store.begin() as conn:
+            await scope(conn, world.tenant_id)
+            await conn.execute(
+                text("UPDATE data.sources SET publication = :p "
+                     "WHERE tenant_id = :t AND kind = 'discord' AND connection = :g"),
+                {"t": world.tenant_id, "g": WORLD.guild, "p": server_copy},
+            )  # fmt: skip
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         for i, (name, place, query) in enumerate(asks):
             async with asking(main, ws, name, place, f"s-{i}"):
@@ -1286,7 +1289,7 @@ async def _searches(
     return answers
 
 
-#: The world's server's own Discord source, in a publication state (`_searches`).
+#: The world's server's own Discord source, in a publication state (`_kept_server_copy`).
 _SERVER_SOURCE = (
     "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
     f"VALUES (gen_random_uuid(), :t, 'discord', '{WORLD.guild}', :p)"
@@ -1413,7 +1416,31 @@ async def _stored_world(
     await publish(world, chat, replace(how, readers={**how.readers, dm: ("alice",)}))
     await run(world, chat)
     await embed_pending(store, MadeUpEmbedder(), world.tenant_id, limit=10)
+    await _kept_server_copy(world, chat)
     return Workspace(tenant, members), world
+
+
+async def _kept_server_copy(world: World, chat: MadeUpChat) -> None:
+    """The server's own Discord copy, published, with every room of ``chat`` read to its end
+    and nothing new owed: it says only that the server's copy is kept. The stored days are
+    ``chat``'s, read by its own source."""
+    rows = {"i": uuid.uuid4(), "t": world.tenant_id}
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        await conn.execute(
+            text(_SERVER_SOURCE.replace("gen_random_uuid()", ":i")), {**rows, "p": "published"}
+        )
+        await conn.execute(
+            text("INSERT INTO data.source_work (source_id, tenant_id, new_due_at) "
+                 "VALUES (:i, :t, :at)"),
+            {**rows, "at": NOW},
+        )  # fmt: skip
+        for key in chat.rooms_by_key:
+            await conn.execute(
+                text("INSERT INTO data.copy_positions (source_id, tenant_id, room_key, "
+                     "channel_id, state) VALUES (:i, :t, :k, :c, 'scanned')"),
+                {**rows, "k": key, "c": key.rsplit(":", 1)[-1]},
+            )  # fmt: skip
 
 
 FORUM = "213"

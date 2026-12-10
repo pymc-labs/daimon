@@ -329,10 +329,10 @@ async def test_a_read_that_finds_nothing_says_where_only_the_askers_server_copy_
     world: World,
 ) -> None:
     """Nothing found, in a room or in alice's direct message: her server's source, by the
-    directory's facts, decides what is said: none or published says nothing of it, started is
-    still being set up, retired or purged no longer kept. Another server's source in the
-    same workspace, in any state, never changes it; nor does an asker the directory gives no
-    room of the server, who is told nothing."""
+    directory's facts, decides what is said: published says nothing of it, none or started is
+    not set up yet, retired or purged no longer kept. Another server's source in the same
+    workspace, in any state, never changes it; an asker the directory gives no room of the
+    server is told nothing, whatever the sources."""
     dm = WORLD.room("5000")
     chat = MadeUpChat()
     chat.add_room(dm, "alice-dm", kind="dm")
@@ -356,6 +356,7 @@ async def test_a_read_that_finds_nothing_says_where_only_the_askers_server_copy_
     async def copy(audience: AudienceContext) -> str:
         return (await read_demo(world.engine, audience, query="nowhere")).copy
 
+    outsider = replace(asking[0], held=frozenset())
     other = await source("999", "published")
     mine: SourceId | None = None
     said: dict[tuple[str | None, str], tuple[str, ...]] = {}
@@ -364,11 +365,10 @@ async def test_a_read_that_finds_nothing_says_where_only_the_askers_server_copy_
             mine = await source(WORLD.guild, state, mine)
         for theirs in get_args(SourcePublication):
             await source("999", theirs, other)
-            said[state, theirs] = tuple([await copy(a) for a in asking])
-    told = {None: "kept", "started": "setting_up", "published": "kept", "retired": "not_kept",
-            "purged": "not_kept"}  # fmt: skip
-    assert said == {(s, t): (told[s], told[s]) for s, t in said}
-    assert await copy(replace(asking[0], held=frozenset())) == "kept"
+            said[state, theirs] = tuple([await copy(a) for a in (*asking, outsider)])
+    told = {None: "setting_up", "started": "setting_up", "published": "kept",
+            "retired": "not_kept", "purged": "not_kept"}  # fmt: skip
+    assert said == {(s, t): (told[s], told[s], "kept") for s, t in said}
 
 
 _SOURCE = (
