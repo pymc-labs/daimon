@@ -34,8 +34,8 @@ if TYPE_CHECKING:
 __all__ = ["READ_DEADLINE_S", "DemoPorts", "Retry"]
 
 READ_DEADLINE_S = 15.0
-"""The longest one call of the demo chat's tools takes, building included: a read, search or
-not, returns nothing past it; a rename or an undo waits for no lock past it."""
+"""The longest one read of copied history takes, search or not, building included: past it
+nothing is returned."""
 
 
 @dataclass(frozen=True)

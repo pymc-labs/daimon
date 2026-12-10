@@ -1,1 +1,0 @@
-- **Demo chat: a rename or an undo that has to wait too long changes nothing.** When a rename of a saved day, or its undo, would wait more than 15 seconds for the copy, the agent says it took too long and nothing changed, and the person can ask again.

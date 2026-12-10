@@ -1772,26 +1772,34 @@ async def test_main_cannot_limit_a_room_while_a_rename_or_its_undo_holds_its_rul
 
 
 _ERASURE_LOCK = text("SELECT pg_advisory_xact_lock(data.erasure_lock(:t))")
+_DAY_LOCK = text("SELECT 1 FROM data.records WHERE tenant_id = :t AND id = :i FOR UPDATE")
+_JOURNALED = text("SELECT count(*) FROM public.change_journal WHERE tenant_id = :t")
+#: The time a call gives its change here: what is left of this budget when its caller is built.
+SHORT = Retry(bound_s=0.5)
+
+
+async def _journaled(store_db: DataDb, tenant: uuid.UUID) -> object:
+    async with superuser(store_db.template.server, store_db.name) as su:
+        return (await su.execute(_JOURNALED, {"t": tenant})).scalar()
 
 
 @pytest.mark.parametrize("op", ["rename", "undo"])
-async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_its_deadline(
+async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_its_time(
     store_db: DataDb, op: str
 ) -> None:
     """Everything real. The copy worker holds the workspace's erasure lock, as it does while it
     puts "an erased account" in place of a person in the change journal, for longer than
-    alice's call may last (0.5 s here). Her rename of team's day, or her undo of that rename,
-    waits for it no longer than what is left of the call's deadline: its transaction rolls
-    back, she is told it took too long, the day keeps its title and nothing is journaled. Once
-    the lock is let go, the same call, with the same deadline, goes through."""
+    alice's call has left (0.5 s here). Her rename of team's day, or her undo of that rename,
+    waits for it no longer than that: its transaction rolls back, she is told it took too
+    long, the day keeps its title and nothing is journaled. Once the lock is let go, the same
+    call, with the same time, goes through."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine()
     main = async_sessionmaker(owner, expire_on_commit=False)
-    journaled = "SELECT count(*) FROM public.change_journal WHERE tenant_id = :t"
     try:
         ws, _ = await _stored_world(main, store, owner)
         plain = runtime(main, store, DemoPorts(now=lambda: NOW))
-        short = runtime(main, store, DemoPorts(now=lambda: NOW, deadline_s=0.5))
+        short = runtime(main, store, DemoPorts(now=lambda: NOW, retry=SHORT))
         async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
             alice = ws.auth("alice", "s-alice")
             day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
@@ -1807,8 +1815,7 @@ async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_it
                     return await rename_for_caller(short, alice, day, "Plan")
                 return await undo_for_caller(short, alice, change[2])
 
-            async with superuser(store_db.template.server, store_db.name) as su:
-                rows = (await su.execute(text(journaled), {"t": ws.tenant.id})).scalar()
+            rows = await _journaled(store_db, ws.tenant.id)
             async with store.connect() as worker:
                 await worker.execute(_ERASURE_LOCK, {"t": ws.tenant.id})
                 began = time.monotonic()
@@ -1817,13 +1824,129 @@ async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_it
                 waited = time.monotonic() - began
                 await worker.rollback()
             assert (got, waited < 2.0) == (TOOK_TOO_LONG, True)
-            async with superuser(store_db.template.server, store_db.name) as su:
-                assert (await su.execute(text(journaled), {"t": ws.tenant.id})).scalar() == rows
+            assert await _journaled(store_db, ws.tenant.id) == rows
             assert title in titles(await read_for_caller(plain, alice, 20))
             assert (await call()).startswith(done)
     finally:
         await owner.dispose()
         await store.dispose()
+
+
+async def test_a_rename_that_waits_on_two_locks_in_turn_has_one_time_for_both(
+    store_db: DataDb,
+) -> None:
+    """Everything real. alice's call has 1 s left for her rename of team's day. The copy holds
+    the day's row for 0.6 s, then the worker holds the workspace's erasure lock for 0.6 s
+    more, which her change's journal row waits for: each a little under her time, both well
+    over it. The rename is refused as too long, and it rolls back whole: the title is the
+    day's own and nothing is journaled."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        plain = runtime(main, store, DemoPorts(now=lambda: NOW))
+        timed = runtime(main, store, DemoPorts(now=lambda: NOW, retry=Retry(bound_s=1.0)))
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            alice = ws.auth("alice", "s-alice")
+            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            rows = await _journaled(store_db, ws.tenant.id)
+            async with store.connect() as copy, store.connect() as worker:
+                await scope(copy, TenantId(ws.tenant.id))
+                await copy.execute(_DAY_LOCK, {"t": ws.tenant.id, "i": day})
+                await worker.execute(_ERASURE_LOCK, {"t": ws.tenant.id})
+
+                async def let_go() -> None:
+                    await asyncio.sleep(0.6)
+                    await copy.rollback()
+                    await asyncio.sleep(0.6)
+                    await worker.rollback()
+
+                holds = asyncio.create_task(let_go())
+                async with asyncio.timeout(5):
+                    got = await rename_for_caller(timed, alice, day, "Plan")
+                await holds
+            assert got == TOOK_TOO_LONG
+            assert await _journaled(store_db, ws.tenant.id) == rows
+            assert "team 2026-12-05" in titles(await read_for_caller(plain, alice, 20))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+async def test_a_rename_whose_time_runs_out_between_statements_writes_nothing(
+    store_db: DataDb,
+) -> None:
+    """Everything real. alice's rename has 0.5 s and waits for no lock, but its act takes
+    0.6 s before it writes: the write is never sent, the rename is refused as too long, and
+    the day keeps its title."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        real = DemoPorts(now=lambda: NOW, retry=SHORT)
+
+        async def slow_rename(
+            engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+        ) -> Receipt:
+            slow = _Meanwhile(request.act, lambda: asyncio.sleep(0.6))
+            return await real.run_change(engine, replace(request, act=slow))
+
+        plain = runtime(main, store, DemoPorts(now=lambda: NOW))
+        rt = runtime(main, store, replace(real, run_change=slow_rename))
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            alice = ws.auth("alice", "s-alice")
+            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            rows = await _journaled(store_db, ws.tenant.id)
+            assert await rename_for_caller(rt, alice, day, "Plan") == TOOK_TOO_LONG
+            assert await _journaled(store_db, ws.tenant.id) == rows
+            assert "team 2026-12-05" in titles(await read_for_caller(plain, alice, 20))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+async def test_a_change_whose_time_is_spent_runs_no_statement(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """A rename or an undo given no time left is refused as too long at once: the runner
+    sends the database nothing."""
+    ws, store = await workspace(db_session), FakeStore()
+    sent: list[str] = []
+
+    def heard(*args: object) -> None:
+        sent.append(str(args[2]))
+
+    real = DemoPorts()
+
+    async def spent_rename(
+        engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+    ) -> Receipt:
+        event.listen(engine.sync_engine, "before_cursor_execute", heard)
+        try:
+            return await real.run_change(engine, replace(request, wait_s=0.0))
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", heard)
+
+    async def spent_undo(
+        engine: AsyncEngine, request: UndoRequest[TitleState, NewTitle]
+    ) -> Receipt:
+        event.listen(engine.sync_engine, "before_cursor_execute", heard)
+        try:
+            return await real.undo_change(engine, replace(request, wait_s=-1.0))
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", heard)
+
+    ports = replace(store.ports(), run_change=spent_rename, undo_change=spent_undo)
+    rt = runtime(sessionmaker, data_engine, ports)
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        auth = ws.auth("bob", "s-bob")
+        renamed = await rename_for_caller(rt, auth, str(uuid.uuid4()), "Mine")
+        undone = await undo_for_caller(rt, auth, str(uuid.uuid4()))
+    assert (renamed, undone, sent) == (TOOK_TOO_LONG, TOOK_TOO_LONG, [])
 
 
 async def test_a_change_that_keeps_meeting_stale_reads_answers_as_a_missing_one(

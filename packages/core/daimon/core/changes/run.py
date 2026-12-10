@@ -6,14 +6,21 @@ way it can fail. Only then does the act's capture lock the target and hold what 
 rests on, and decide again under the locks, so neither the target nor the person's access can
 move between the decision and the write. The act, its journal row and the row's settlement
 then commit together or not at all: a run that stops partway leaves nothing. A request may
-bound how long its transaction waits for any lock (`wait_s`, from its call's deadline): past
-it, Postgres refuses the wait, the transaction rolls back and the receipt says it took too
-long. A receipt says what the committed write left. The runner knows nothing about the thing
+carry the time its caller has left (`wait_s`), which the runner counts from when it gets it:
+before each statement, the transaction may wait for a lock only as long as is left, and with
+nothing left it runs no further statement. Either way the transaction rolls back whole and the
+receipt says it took too long; a request whose time is already spent is refused before any
+statement. The runner keeps no deadline of its own and decides nothing at the commit. A
+receipt says what the committed write left. The runner knows nothing about the thing
 changed: that is a `ToolAct`.
 """
 
 from __future__ import annotations
 
+import math
+import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal, Protocol
@@ -38,7 +45,8 @@ from daimon.core.errors import DaimonError
 from daimon.core.extend import ToolDecl, UndoHow
 from daimon.core.ids import ChangeId, RecordId, TenantId
 from pydantic import BaseModel
-from sqlalchemy import text
+from sqlalchemy import event
+from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -56,8 +64,9 @@ CHANGED_SINCE: Final = (
     "undo the later change. Change it yourself if you still want the old value."
 )
 TOOK_TOO_LONG: Final = "That took too long, so I changed nothing. Ask again in a minute."
-"""The answer for a change or an undo that waited for a lock past its call's deadline: its
-transaction rolled back, so nothing was written."""
+"""The answer for a change or an undo whose caller's time ran out (`ChangeRequest.wait_s`)
+before it or while it waited for a lock: its transaction rolled back, so nothing was
+written."""
 UNDO_OFFERED: Final = "I can undo this if you ask."
 NO_UNDO: Final = "This can't be undone."
 
@@ -151,8 +160,9 @@ class ChangeRequest[S: BaseModel, I: BaseModel]:
     act: ToolAct[S, I]
     now: datetime
     wait_s: float | None = None
-    """The longest the change's transaction may wait for a lock, in seconds; None: as long as
-    the database lets it."""
+    """The seconds the caller has left for this change, counted from when the runner gets it:
+    every statement may wait for a lock only as long as is left. None: as long as the database
+    lets it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,20 +180,46 @@ class UndoRequest[S: BaseModel, I: BaseModel]:
     """As `ChangeRequest.wait_s`."""
 
 
-#: The transaction's own bound on a lock wait, in milliseconds.
-_WAIT = text("SELECT set_config('lock_timeout', :ms, true)")
 _WAITED_OUT = "55P03"  # lock_not_available, which a lock wait past `lock_timeout` raises
+_LATE = Receipt("refused", TOOK_TOO_LONG)
 
 
-async def _bound(conn: AsyncConnection, wait_s: float | None) -> None:
-    if wait_s is not None:
-        await conn.execute(_WAIT, {"ms": f"{max(1, round(wait_s * 1000))}ms"})
+class _Spent(Exception):
+    """The time the caller gave ran out before a statement: none runs after it."""
+
+
+def _until(wait_s: float | None) -> float | None:
+    """When the caller's time runs out, on the monotonic clock, counted from now."""
+    return None if wait_s is None else time.monotonic() + wait_s
+
+
+@asynccontextmanager
+async def _bounded(conn: AsyncConnection, until: float | None) -> AsyncGenerator[None]:
+    """Before each statement on ``conn``, set the transaction's `lock_timeout` to what is left
+    until ``until``, so no lock is waited for past it, however many the change takes; with
+    nothing left, raise `_Spent` before the statement runs."""
+    if until is None:
+        yield
+        return
+
+    def before(_conn: object, cursor: DBAPICursor, *_rest: object) -> None:
+        left = until - time.monotonic()
+        if left <= 0:
+            raise _Spent
+        cursor.execute(f"SELECT set_config('lock_timeout', '{math.ceil(left * 1000)}ms', true)")
+
+    sync = conn.sync_connection
+    event.listen(sync, "before_cursor_execute", before)
+    try:
+        yield
+    finally:
+        event.remove(sync, "before_cursor_execute", before)
 
 
 def _waited_out(err: DBAPIError) -> Receipt:
     if sql_state(err) != _WAITED_OUT:
         raise err
-    return Receipt("refused", TOOK_TOO_LONG)
+    return _LATE
 
 
 async def run_change[S: BaseModel, I: BaseModel](
@@ -193,15 +229,21 @@ async def run_change[S: BaseModel, I: BaseModel](
     and decide again, make the change and journal it. It takes only a tool `declared` holds as
     it is (else `Undeclared`). A refused decision writes nothing, nor does a change that would
     leave the target as it is (`ToolAct.unchanged`); an act that finds the target moved writes
-    a `failed` row and changes nothing. A lock waited for past `wait_s` rolls it all back."""
+    a `failed` row and changes nothing. A lock waited for past `wait_s`, or a statement with
+    none of it left, rolls it all back; `wait_s` already spent runs nothing."""
+    until = _until(request.wait_s)
+    if request.wait_s is not None and request.wait_s <= 0:
+        return _LATE
     try:
-        return await _run(engine, request, declared)
+        return await _run(engine, request, declared, until)
+    except _Spent:
+        return _LATE
     except DBAPIError as err:
         return _waited_out(err)
 
 
 async def _run[S: BaseModel, I: BaseModel](
-    engine: AsyncEngine, request: ChangeRequest[S, I], declared: Declarations
+    engine: AsyncEngine, request: ChangeRequest[S, I], declared: Declarations, until: float | None
 ) -> Receipt:
     tool, act, target = request.tool, request.act, request.target
     declared.require(tool)
@@ -213,8 +255,7 @@ async def _run[S: BaseModel, I: BaseModel](
         request.tenant_id, tool.name, tool.op.code, target, request.actor.person, undo_how,
         request.intent, request.now,
     )  # fmt: skip
-    async with engine.begin() as conn:
-        await _bound(conn, request.wait_s)
+    async with engine.begin() as conn, _bounded(conn, until):
         await scope(conn, request.tenant_id)
         if not await act.readable(conn, request.tenant_id, target):
             return Receipt("refused", NOT_FOUND)
@@ -249,20 +290,25 @@ async def undo_change[S: BaseModel, I: BaseModel](
     restore compares the version the change left, not its value, so undoing a later change
     never makes an earlier undo valid again: every write takes a new version. Like
     `run_change`, it takes only a tool `declared` holds as it is (else `Undeclared`), and a
-    lock waited for past `wait_s` rolls it all back."""
+    lock waited for past `wait_s`, or a statement with none of it left, rolls it all back;
+    `wait_s` already spent runs nothing."""
+    until = _until(request.wait_s)
+    if request.wait_s is not None and request.wait_s <= 0:
+        return _LATE
     try:
-        return await _undo(engine, request, declared)
+        return await _undo(engine, request, declared, until)
+    except _Spent:
+        return _LATE
     except DBAPIError as err:
         return _waited_out(err)
 
 
 async def _undo[S: BaseModel, I: BaseModel](
-    engine: AsyncEngine, request: UndoRequest[S, I], declared: Declarations
+    engine: AsyncEngine, request: UndoRequest[S, I], declared: Declarations, until: float | None
 ) -> Receipt:
     act, tenant_id = request.act, request.tenant_id
     declared.require(request.tool)
-    async with engine.begin() as conn:
-        await _bound(conn, request.wait_s)
+    async with engine.begin() as conn, _bounded(conn, until):
         found = await own_row(
             conn, tenant_id, request.change_id, maker=request.actor.person,
             tool=request.tool.name, state=act.state_model,
