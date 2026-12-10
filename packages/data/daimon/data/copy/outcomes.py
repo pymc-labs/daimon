@@ -191,7 +191,7 @@ class Outcomes(Leased):
         """One day, in one fenced transaction (`days.write_day`), stamped unless more of its
         unit follows (`DayWrite.intermediate`). Refused twice by a deadlock, its debt is the
         day's mark."""
-        exempt = "a day with more of its unit to come"
+        exempt = "a resumed day read again, more of its unit to come"
 
         async def body() -> None:
             async with self._fenced(lease, exempt=exempt if write.intermediate else None) as tx:

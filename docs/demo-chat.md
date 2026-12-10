@@ -163,19 +163,21 @@ built for. It logs one `data.copy.wrong_database_version` line with both and wai
 the deploy or the migration. A migration may land during the pass in flight, which expand and
 contract keep safe; the check stops the out-of-date worker's next pass.
 
-When a day the copy stored is gone from Discord, the day is hidden at once. The copy removes
-it by itself while the server keeps at least its largest stored size less the delete limit. The
-limit is 10% of that size, at least 200 days, and never more than half. Past it, the days stay
-hidden and kept, and `status` gives the commands to see them and remove them:
+When a day the copy stored is gone from Discord, the day is hidden at once and kept. The copy
+deletes no such day. `status` counts them, and `review` lists them by room:
 
 ```bash
 daimon sources review --guild <server id>
-daimon sources approve-delete --guild <server id> --set <set>
 ```
 
-An approval covers only the days `review` showed. The copy reads each again first and keeps any
-day Discord shows again. A removed day Discord shows later is copied again by itself. `review`
-says how long that takes for an old day. When Discord refuses a read 12 times in a row, the copy asks nothing
+If a room's history must go at once, leave the room out, which removes its stored days. To
+remove the whole copy, retire the server and purge it.
+
+```bash
+daimon sources start --guild <server id> --exclude <room>
+```
+
+When Discord refuses a read 12 times in a row, the copy asks nothing
 more about that room until you say so. `status` names the room with the command to try again:
 
 ```bash

@@ -196,24 +196,37 @@ async def test_a_scrubbed_person_is_gone_from_the_store_and_the_copy_never_bring
     assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(BOB, 0, 0)
 
 
-async def test_a_day_held_for_review_comes_back_without_a_scrubbed_name(env: DiscordEnv) -> None:
+@pytest.mark.parametrize("discord_has_it", [True, False])
+async def test_a_day_held_for_review_keeps_no_scrubbed_name(
+    env: DiscordEnv, discord_has_it: bool
+) -> None:
     """Bob's day is held for review (Discord answered it empty) and bob is scrubbed while it is
-    held. The read that finds the day again writes it through the copy's one day writer, under
-    the gate: it comes back with "name removed", and its hold ends."""
+    held: the scrub clears the held day's words too. Found again, it is written through the
+    copy's one day writer, under the gate, with "name removed", and its hold ends; still gone,
+    it stays held and kept with no words, as this release keeps held days."""
     await env.until_done()
     source = env.lease_source()
-    held = day_id(source, discord_room(GUILD, ROOM), first_day(env))
+    day = first_day(env)
+    held = day_id(source, discord_room(GUILD, ROOM), day)
     async with env.app.begin() as conn:
         await scope(conn, env.tenant)
         await conn.execute(LOCK_WORK, {"s": source})
         assert await stage(conn, env.tenant, source, [(held, "empty_day")]) == 1
     async with env.app.begin() as conn:
         assert held not in {d.id for d in await shown_records(conn, env.tenant, source)}
+    if not discord_has_it:
+        for m in [m for m in env.server.messages[ROOM] if day_of_id(m.id) == day]:
+            env.server.delete_message(ROOM, m.id)
     _ = await scrub(env.app, env.tenant, GUILD, BOB)
     await env.until_done()
-    assert await env.stored() == env.server.expected(scrubbed=["bob"])
     assert await naming(env) == []
-    assert await env.value("SELECT count(*) FROM data.review_candidates WHERE source_id = :s") == 0
+    candidates = "SELECT count(*) FROM data.review_candidates WHERE source_id = :s"
+    if discord_has_it:
+        assert await env.stored() == env.server.expected(scrubbed=["bob"])
+        assert await env.value(candidates) == 0
+        return
+    body = "SELECT CAST(body AS text) FROM data.records WHERE id = :i"
+    assert await env.value(candidates) == 1 and await env.value(body, i=held) == "[]"
 
 
 async def lock_awaited(env: DiscordEnv) -> None:

@@ -303,7 +303,7 @@ def approve_delete_command(
     digest: Annotated[str, _SET],
     tenant: Annotated[str | None, TENANT_OPTION] = None,
 ) -> None:
-    """Remove the held days `review` showed. Each is read once more first, and kept if found."""
+    """Remove the held days `review` showed. This release refuses: held days are kept."""
     run_cli(
         run_lifecycle(tenant, guild, lambda store, ws: approve(store, ws, guild, digest)),
         console=console,

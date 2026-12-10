@@ -28,6 +28,7 @@ from daimon.data.copy.review import (
     ReviewSet,
     StageWhy,
     approve_delete,
+    deletion_on,
     remove_days,
     review_set,
 )
@@ -161,6 +162,7 @@ __all__ = [
     "choose",
     "clear_stop",
     "day_id",
+    "deletion_on",
     "debts",
     "demo_chat_on",
     "fingerprint",

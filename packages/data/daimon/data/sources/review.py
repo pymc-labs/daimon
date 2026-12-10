@@ -1,5 +1,6 @@
 """What an operator does about what the copy will not do alone: `review` lists the days held
-for review, `approve-delete --set <digest>` approves removing exactly those, `retry --room`
+for review, `approve-delete --set <digest>` approves removing exactly those (refused while
+deletion is off, `daimon.data.copy.review.HELD_DELETION`), `retry --room`
 lets the copy ask again about a room Discord refused too often, and `clear-stop` clears the
 stop of every bot token Discord refused but the deployment's own.
 
@@ -12,18 +13,15 @@ workspace; it names none of them.
 
 from __future__ import annotations
 
-import math
-from datetime import timedelta
 from typing import Final
 
 from daimon.core.audience import scope
 from daimon.core.ids import TenantId
 from daimon.data.copy import (
     LOCK_WORK,
-    SWEEP_GAP,
-    SWEEP_REST,
     approve_delete,
     clear_stop,
+    deletion_on,
     fingerprint,
     review_set,
 )
@@ -42,15 +40,10 @@ _RETRY = (
 )
 
 
-def sweep_days(stored: int) -> int:
-    """How many days the copy's re-read of old days takes to go round `stored` days, one a
-    `SWEEP_GAP`, with its rest after."""
-    return math.ceil(stored * SWEEP_GAP / timedelta(days=1)) + SWEEP_REST.days
-
-
 async def review(store: AsyncEngine, tenant: TenantId, guild: str) -> list[str]:
     """`review`'s lines: each held day by room, why it is held, and the command that approves
-    removing them, with the digest of exactly this set."""
+    removing them, with the digest of exactly this set; while deletion is off, that they are
+    kept."""
     found = await find_source(store, tenant, guild)
     if found is None:
         return words.not_copying(guild)
@@ -59,7 +52,7 @@ async def review(store: AsyncEngine, tenant: TenantId, guild: str) -> list[str]:
         held = await review_set(conn, found.id)
         names = await room_names(conn, found.id)
     days = sorted((names.get(d.channel_id, d.channel_id), d.day, d.why) for d in held.days)
-    return words.review_lines(guild, days, held.digest, sweep_days(held.stored))
+    return words.review_lines(guild, days, held.digest, deletable=deletion_on())
 
 
 async def approve(store: AsyncEngine, tenant: TenantId, guild: str, digest: str) -> list[str]:

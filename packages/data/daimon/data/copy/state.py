@@ -464,8 +464,8 @@ class DayWrite:
     """Discord refused the day: its mark, with when, and no write of the day; it writes,
     deletes and moves nothing else (the unit's stamp moves the re-check past it)."""
     intermediate: bool = False
-    """A day with more of its unit to come (a scan's day read again where it resumed, or a
-    day the sweep found after its own): no outcome of its own, so it is not stamped."""
+    """A scan's day read again where it resumed, with more to come in the same unit: no
+    outcome of its own, so it is not stamped."""
 
     def __post_init__(self) -> None:
         if self.head is not None and not self.last:

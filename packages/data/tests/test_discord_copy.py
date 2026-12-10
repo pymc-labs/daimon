@@ -31,7 +31,7 @@ from daimon.data.connectors.discord import (
     refusal,
 )
 from daimon.data.connectors.discord.wire import Message
-from daimon.data.copy import NEW_EVERY, REWALK_DAYS, SWEEP_GAP, day_id, remove_days
+from daimon.data.copy import NEW_EVERY, REWALK_DAYS
 from daimon.data.sources import commands
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS, Killed
@@ -505,26 +505,6 @@ async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(
     env.clock.advance(timedelta(days=1, minutes=1))
     assert await env.until_done() == ["done"]
     assert await env.marks() == [] and await env.stored() == env.server.expected()
-
-
-async def test_the_sweep_copies_again_an_old_day_the_copy_lacks(env: DiscordEnv) -> None:
-    """An old stored day removed while Discord still shows it (a removal whose day came back)
-    is copied again by the sweep, whose read of the stored day before it goes on to the
-    room's next stored day."""
-    await env.until_done()
-    env.clock.advance(timedelta(days=30))  # every stored day is older than the re-check's
-    days = sorted({day_of_id(m.id) for m in env.server.messages[ROOM]})
-    assert len(days) >= 3
-    rid = day_id(env.lease_source(), discord_room(GUILD, ROOM), days[1])
-    async with env.app.begin() as conn:
-        assert await remove_days(conn, env.tenant, env.lease_source(), [rid]) == 1
-    assert await env.stored() != env.server.expected()
-    for _ in range(60):
-        await env.until_done()
-        if await env.stored() == env.server.expected():
-            return
-        env.clock.advance(SWEEP_GAP)
-    raise AssertionError("the sweep did not copy the day again")
 
 
 async def test_a_thread_the_recheck_cannot_read_is_read_again_once_it_can(

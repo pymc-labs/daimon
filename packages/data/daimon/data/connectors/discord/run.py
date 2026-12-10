@@ -248,7 +248,7 @@ class DiscordRun:
                 found = thread.thread_id
                 await self._scan(room, pos, thread=found, listed=listed, backfill=step.copying)
             case Step(kind="rewalk", position=Position() as pos, day=date() as day):
-                await self._rewalk_day(pos, day, step.through or day, inv)
+                await self._rewalk_day(pos, day, inv)
             case Step(kind="review_read", held=ReviewDay() as held):
                 await self._read_held(held)
             case _:
@@ -488,14 +488,8 @@ class DiscordRun:
 
     async def _one_day(self, room: Room, day: date) -> tuple[Message, ...]:
         """One day read again: its kept messages now (none when it holds nothing)."""
-        return (await self._days_through(room, day, day)).get(day, ())
-
-    async def _days_through(
-        self, room: Room, day: date, through: date
-    ) -> dict[date, tuple[Message, ...]]:
-        """The days from `day` to `through` read again: each that keeps a message, with them."""
-        days = self._read_days(room, day, stop_after=through)
-        return {d.day: d.messages async for d in days if d.day is not None}
+        got = [d async for d in self._read_days(room, day, stop_after=day)]
+        return got[0].messages if got and got[0].day == day else ()
 
     async def _reread(self, mark: Mark, inv: Inventory) -> None:
         """A day mark: the day read again, or the mark consumed when nothing of it is kept."""
@@ -564,13 +558,10 @@ class DiscordRun:
             return
         await self.store.walk_end(lease, mark, there=True)
 
-    async def _rewalk_day(self, pos: Position, day: date, through: date, inv: Inventory) -> None:
-        """One day of the daily re-check or the sweep, read on to `through`: a day after it
-        that keeps a message, which the copy lacks, is written first, with no outcome of its
-        own. Refused, the
-        day's mark is written in the transaction that stamps the re-check past it
-        (`CopyDebt.tla`, RefusedDay). A thread the bot cannot read gets its pending row, so a
-        run reads it again once it can."""
+    async def _rewalk_day(self, pos: Position, day: date, inv: Inventory) -> None:
+        """One day of the daily re-check. Refused, the day's mark is written in the
+        transaction that stamps the re-check past it (`CopyDebt.tla`, RefusedDay). A thread the
+        bot cannot read gets its pending row, so a run reads it again once it can."""
         key = pos.room_key
         room = inv.rooms.get(key) or Room(key, holder_of(key), pos.channel_id, key, None)
         again = None
@@ -585,7 +576,7 @@ class DiscordRun:
             )
         seq = await self.store.next_seq()
         try:
-            found = await self._days_through(room, day, through)
+            messages = await self._one_day(room, day)
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key, before=seq)
             return
@@ -593,11 +584,7 @@ class DiscordRun:
             refused = replace(self._write("rewalk", room, day, (), seq), refused=True)
             await self._refusal(error, room, partial(self._commit, refused), again=again)
             return
-        for other, messages in found.items():
-            if other != day and messages:
-                write = self._write("rewalk", room, other, messages, seq)
-                await self._commit(replace(write, intermediate=True))
-        await self._commit(self._write("rewalk", room, day, found.get(day, ()), seq))
+        await self._commit(self._write("rewalk", room, day, messages, seq))
 
     async def _read_held(self, held: ReviewDay) -> None:
         """An approved held day read again: found, it is written back by the one day writer,

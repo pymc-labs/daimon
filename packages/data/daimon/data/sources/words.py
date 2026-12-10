@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Final
 
-from daimon.data.copy.state import REWALK_DAYS, PausedKind
+from daimon.data.copy.state import PausedKind
 from daimon.data.sources.plan import FORUM, MEDIA, Channel, SourcePlan
 from daimon.data.sources.status import HeldRoom, HeldWhat, SourceStatus
 from daimon.data.status import CLOSED, Closed, SourceState
@@ -163,11 +163,11 @@ def paused_line(
 
 
 def review_lines(
-    guild: str, days: Sequence[tuple[str, date, str]], digest: str, again: int
+    guild: str, days: Sequence[tuple[str, date, str]], digest: str, *, deletable: bool
 ) -> list[str]:
-    """What `review` shows: each held room with its days, the command to remove them, and how
-    long a removed day Discord shows again may take to be copied again (`again`, in days, for
-    an old one). `days` is (room name, day, why) per held day."""
+    """What `review` shows: each held room with its days, and the command to remove them, or,
+    while held days are not `deletable`, that they are kept and how to remove the copy now.
+    `days` is (room name, day, why) per held day."""
     if not days:
         return [f"Server {guild} has no days held for review."]
     out = [f"Server {guild}: {_days(len(days))} Discord no longer shows are hidden and kept."]
@@ -176,19 +176,36 @@ def review_lines(
         rooms.setdefault(name, []).append(f"{day:%d %b %Y} ({_WHY[why]})")
     for name, held in rooms.items():
         out.append(f"  #{name}: {', '.join(held)}")
+    if not deletable:
+        return [*out, *kept_lines(guild)]
     out.append(f"Remove them: {_command('approve-delete', guild)} --set {digest}")
     out.append("The copy reads each day once more first, and keeps any it finds.")
-    out.append(
-        "If Discord shows a removed day again later, the copy copies it again by itself: "
-        f"a day of the last {REWALK_DAYS} days within a day, and an older one when the copy "
-        f"next re-reads old days, one a minute, which takes about {_days(again)} here."
-    )
     return out
+
+
+def kept_lines(guild: str) -> list[str]:
+    """While held days are not removed: they are kept, and the one way to remove a copy now."""
+    return [
+        "This release keeps them: they stay hidden until a later release can delete them.",
+        "To remove a room's copy now, leave the room out: "
+        f"{_command('start', guild)} --exclude <room>",
+    ]
+
+
+def review_kept(guild: str, n: int) -> str:
+    """Held days while none is removed: how many, kept, and the command to see them."""
+    verb = "is" if n == 1 else "are"
+    return (
+        f"{_days(n)} Discord no longer shows {verb} hidden and kept until a later release can "
+        f"delete them. See them: {_command('review', guild)}"
+    )
 
 
 def approve_lines(guild: str, done: str) -> list[str]:
     """What `approve-delete` says, by what it did (`daimon.data.copy.review.Approval`)."""
     match done:
+        case "off":
+            return [f"Server {guild}: nothing was deleted.", *kept_lines(guild)]
         case "approved":
             return [
                 f"Server {guild}: the held days are removed at the copy's next pass, once it "

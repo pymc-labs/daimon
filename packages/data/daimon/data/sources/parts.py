@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from daimon.data.copy import review_set
+from daimon.data.copy import deletion_on, review_set
 from daimon.data.sources import words
 from daimon.data.sources.status import cannot_read_lines, held_rooms, late, room_names, work
 from daimon.data.status import HEAD, Context, Line, Slot
@@ -97,8 +97,9 @@ class CredentialPart:
 
 @dataclass(frozen=True, slots=True)
 class ReviewPart:
-    """The days held for review: beyond the delete limit, what to approve and the command
-    (`review.days`, a problem); within it, that the copy removes them (`review.removing`)."""
+    """The days held for review: while none is removed, how many are kept and the command to
+    see them (`review.days`); else, beyond the delete limit, what to approve and the command
+    (`review.days`, a problem), and within it, that the copy removes them (`review.removing`)."""
 
     slot: Slot = "review"
 
@@ -107,6 +108,8 @@ class ReviewPart:
             return ()
         held = await review_set(at.conn, at.source)
         n = len(held.days)
+        if not deletion_on():
+            return (Line("review.days", "waiting", words.review_kept(at.guild, n)),)
         if held.within:
             return (Line("review.removing", "waiting", words.review_removing(n)),)
         text = words.review_line(at.guild, n, held.limit, held.digest)

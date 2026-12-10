@@ -1,6 +1,10 @@
 """Held deletion: a stored day the copy no longer finds is hidden at once and kept, and removed
 only within the delete limit or on an operator's approval (`formal/data_copy/DeleteReview.tla`).
 
+This release keeps every held day: `HELD_DELETION` is off, so `settle` removes nothing, no unit
+chooses removal (`settle_due`) and `approve_delete` refuses. The removal below is whole, for a
+later release to turn on once a removed day Discord shows again is sure to come back.
+
 Every removal Discord's answer implies (a day empty between two others, the days after a
 room's last, an empty day, a room gone) is `stage`d, in the removal's own transaction: the day
 gets a `review` mark, which hides it, and a candidate row with a fresh staging number. The
@@ -72,13 +76,22 @@ SETTLE: Final = "review:settle"
 #: The most days one unit removes: its statement holds the work row, and every mark the chat
 #: process writes for the source waits for it.
 SETTLE_BATCH: Final = 500
+#: Whether held days are ever removed: the one switch. Off, nothing reads `data.deletable_days`
+#: or writes an approval (`deletion_on`, which every such function asks first).
+HELD_DELETION: Final[bool] = False
 
 type StageWhy = Literal["between", "after_last", "empty_day", "room_gone"]
 """Why a day is held: stored days between two read ones hold nothing now, the days after a
 room's last, a day read empty, or Discord said the room is gone."""
-type Approval = Literal["approved", "changed", "nothing", "closed"]
+type Approval = Literal["approved", "changed", "nothing", "closed", "off"]
 """What `approve_delete` did: approved every held day, refused a set that changed since the
-operator looked, found nothing held, or refused a source being purged."""
+operator looked, found nothing held, refused a source being purged, or refused because this
+release removes no held day (`HELD_DELETION`)."""
+
+
+def deletion_on() -> bool:
+    """Whether held days are ever removed (`HELD_DELETION`), read when asked."""
+    return HELD_DELETION
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +336,10 @@ async def read_refused(
 
 
 async def settle_due(conn: AsyncConnection, source: SourceId, epoch: int) -> bool:
-    """Whether the run holding lease `epoch` may remove a day now (`data.deletable_days`)."""
+    """Whether the run holding lease `epoch` may remove a day now (`data.deletable_days`):
+    never while deletion is off."""
+    if not deletion_on():
+        return False
     got = await first_row(conn, _Due, _SETTLE_DUE, {"s": source, "e": epoch})
     return got is not None and got.due
 
@@ -332,7 +348,9 @@ async def settle(conn: AsyncConnection, tenant: TenantId, source: SourceId, epoc
     """Remove a batch of what may go now, in the caller's fenced transaction: the work row FOR
     UPDATE first, which waits for a mark's writer in flight and holds the next one back, then
     one statement that decides and removes (`data.deletable_days`, at most `SETTLE_BATCH`).
-    Returns the days removed."""
+    Returns the days removed: none while deletion is off."""
+    if not deletion_on():
+        return 0
     await scope(conn, tenant)
     await conn.execute(LOCK_WORK, {"s": source})
     return await _remove(conn, tenant, source, _DELETABLE, e=epoch, n=SETTLE_BATCH)
@@ -357,7 +375,9 @@ async def approve_delete(
     """Approve removing exactly the held days the operator saw (`digest`): the work row FOR
     UPDATE first, then the source's state in a statement of its own, then the digest
     recomputed; approvals are written only if it still matches. Each approved day is read
-    again before it is removed."""
+    again before it is removed. Refused while deletion is off."""
+    if not deletion_on():
+        return "off"
     async with engine.begin() as conn:
         await scope(conn, tenant)
         await conn.execute(LOCK_WORK, {"s": source})

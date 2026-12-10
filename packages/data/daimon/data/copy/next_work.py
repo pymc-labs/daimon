@@ -51,14 +51,8 @@ _NEXT_STORED_DAY = (
 )
 #: The sweep's next stored day after its position, in (room, day) order: of a room recorded
 #: before its pass began that the bot may read and this run does not skip, up to `sweep_upto`.
-#: The sweep's next stored day, and the last day its read covers: the day before the room's
-#: next stored day, or the sweep's own last day (`:u`), so a day the copy lacks between two
-#: stored ones is read too.
 _NEXT_SWEEP = (
-    "SELECT c.room_key, c.channel_id, c.committed_day, c.scanned_head, c.state, c.reason, d.day, "
-    "least(CAST(:u AS date), coalesce((SELECT min(CAST(n.payload->>'day' AS date)) - 1 "
-    "FROM data.records n WHERE n.source_id = :s AND n.payload->>'room' = d.room "
-    "AND CAST(n.payload->>'day' AS date) > d.day), CAST(:u AS date))) AS through "
+    "SELECT c.room_key, c.channel_id, c.committed_day, c.scanned_head, c.state, c.reason, d.day "
     "FROM (SELECT DISTINCT payload->>'room' AS room, CAST(payload->>'day' AS date) AS day "
     "FROM data.records WHERE source_id = :s AND CAST(payload->>'day' AS date) <= :u "
     "AND (payload->>'room', CAST(payload->>'day' AS date)) > (:r, CAST(:d AS date))) d "
@@ -169,11 +163,8 @@ class _One(_Row):
     one: int
 
 
-class SweepDay(Position):
-    """The sweep's next stored day of a room, and the last day its read covers."""
-
+class _SweepDay(Position):
     day: date
-    through: date
 
 
 class _MinDay(_Row):
@@ -281,9 +272,9 @@ class NextWork(Leased):
 
     async def next_sweep(
         self, lease: Lease, sch: Schedule, skip: Collection[str]
-    ) -> SweepDay | None:
-        """The sweep's next room and stored day after where it got to, and the last day its
-        read covers (`_NEXT_SWEEP`). None: it has read them all, or its pass has not begun."""
+    ) -> tuple[Position, date] | None:
+        """The sweep's next room and stored day after where it got to (`_NEXT_SWEEP`). None:
+        it has read them all, or its pass has not begun."""
         if sch.sweep_born is None or sch.sweep_upto is None:
             return None
         args = {
@@ -295,7 +286,8 @@ class NextWork(Leased):
             "skip": sorted(skip),
         }
         async with self._begin(lease.tenant) as conn:
-            return await first_row(conn, SweepDay, _NEXT_SWEEP, args)
+            found = await first_row(conn, _SweepDay, _NEXT_SWEEP, args)
+        return None if found is None else (found, found.day)
 
     async def next_review(
         self, lease: Lease, now: datetime, skip: Collection[str]

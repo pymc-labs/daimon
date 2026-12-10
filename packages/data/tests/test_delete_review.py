@@ -32,8 +32,6 @@ from daimon.core.ids import RoomKey, SourceId, TenantId
 from daimon.data.connectors.discord import planning_client
 from daimon.data.copy import (
     NEW_EVERY,
-    SWEEP_GAP,
-    SWEEP_REST,
     ContinueAt,
     CredentialStopped,
     Fingerprint,
@@ -49,13 +47,11 @@ from daimon.data.copy import (
     review_set,
 )
 from daimon.data.copy import review as review_rule
-from daimon.data.copy.next_work import SweepDay
 from daimon.data.copy.review import SETTLE, restore, stage
-from daimon.data.copy.state import Schedule
 from daimon.data.marks import MarkIn, write_marks
 from daimon.data.sources import commands, lifecycle, words
 from daimon.data.sources.commands import Place
-from daimon.data.sources.review import clear, retry, review
+from daimon.data.sources.review import approve, clear, retry, review
 from daimon.data.sources.status import source_reports
 from daimon.data.status import StatusReport
 from daimon.data.status_parts import PARTS
@@ -70,7 +66,7 @@ from daimon.testing.migrations import load_migration
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 TODAY = Clock().now().date()
 #: Ten days of a room, weeks before the schedule's clock: no daily re-check reads them.
@@ -103,6 +99,20 @@ async def rule_replaced(owner: AsyncEngine, signature: str, unsafe: str) -> Asyn
 @pytest_asyncio.fixture
 async def env(app: AsyncEngine, owner: AsyncEngine) -> CopyEnv:
     return await make_copy_env(app, owner)
+
+
+@pytest.fixture(autouse=True)
+def deletion(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Held deletion on, as a later release turns it on, for the tests of its delete; a test
+    of what this release ships asks for `shipped`, which turns it off again."""
+    monkeypatch.setattr(review_rule, "HELD_DELETION", True)
+
+
+@pytest.fixture
+def shipped(deletion: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Held deletion as this release ships it: off."""
+    del deletion
+    monkeypatch.setattr(review_rule, "HELD_DELETION", False)
 
 
 def room_of(env: CopyEnv, name: str = "general", days: Sequence[date] = DAYS) -> Room:
@@ -293,6 +303,43 @@ async def test_a_room_discord_no_longer_shows_is_hidden_and_kept_beyond_the_limi
     ]
 
 
+async def test_as_shipped_no_held_day_is_removed_and_approve_delete_is_refused(
+    env: CopyEnv, shipped: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Held deletion off: a day within the limit and a whole room past it are held and kept
+    through every pass, the delete is never reached, status counts them and says they are
+    kept, `review` says so with what to do now, and `approve-delete` approves nothing."""
+    del shipped
+    reached: list[str] = []
+    remove = review_rule._remove  # pyright: ignore[reportPrivateUsage]
+
+    async def spied(
+        conn: AsyncConnection, tenant: TenantId, source: SourceId, picked: str, **args: object
+    ) -> int:
+        reached.append(picked)
+        return await remove(conn, tenant, source, picked, **args)
+
+    monkeypatch.setattr(review_rule, "_remove", spied)
+    a, b = room_of(env, "a"), room_of(env, "b", DAYS[:2])
+    await env.settle()
+    await emptied(env, a, DAYS[:1])
+    await gone(env, b)
+    for _ in range(3):
+        await new_pass(env)
+    stored = len(DAYS) + 2
+    assert await records(env) == stored and len(await env.held()) == 3 and reached == []
+    got = await report(env)
+    assert [(i.key, i.severity, i.text) for i in got.lines if i.key.startswith("review.")] == [
+        ("review.days", "waiting", words.review_kept(GUILD, 3))
+    ]
+    lines = await review(env.app, env.tenant, GUILD)
+    assert lines[-2:] == words.kept_lines(GUILD) and "approve-delete" not in "".join(lines)
+    digest = (await held_set(env)).digest
+    assert await approve(env.app, env.tenant, GUILD, digest) == words.approve_lines(GUILD, "off")
+    await new_pass(env)
+    assert await approved(env) == set() and await records(env) == stored and reached == []
+
+
 @pytest.mark.parametrize("variant", ["held", "baseline-per-run"])
 async def test_the_limit_survives_continuation_and_a_second_wave(
     env: CopyEnv, variant: str
@@ -453,50 +500,6 @@ async def test_a_confirmation_counts_only_in_the_run_that_read_the_day(
         assert await records(env) == 0, "an earlier run's confirmation deleted the room"
         return
     assert await env.stored() == env.world.expected() and await env.held() == set()
-
-
-class NoGapRead(Store):
-    """Unsafe: the sweep reads only its stored day, so a day the copy lacks between two
-    stored ones is never read."""
-
-    async def next_sweep(
-        self, lease: Lease, sch: Schedule, skip: Collection[str]
-    ) -> SweepDay | None:
-        got = await super().next_sweep(lease, sch, skip)
-        return None if got is None else got.model_copy(update={"through": got.day})
-
-
-@pytest.mark.parametrize("variant", ["recent", "old", "old-no-gap-read"])
-async def test_a_removed_day_discord_shows_again_is_copied_again(
-    env: CopyEnv, variant: str
-) -> None:
-    """A day removed after its read (here within the limit, with no approval), which Discord
-    then shows again, is copied again with no mark: a day of the re-check's window by the next daily pass, an older one by the sweep,
-    whose read of a stored day goes on to the room's next stored one. A sweep that reads
-    only stored days never finds it."""
-    if variant == "old-no-gap-read":
-        env.store_type = NoGapRead
-    days = DAYS if variant != "recent" else tuple(TODAY - timedelta(days=n) for n in (4, 3, 2))
-    room = room_of(env, days=days)
-    await env.settle()
-    back = days[1]
-    kept = [m for m in room.messages if m.day == back]
-    await emptied(env, room, [back])
-    assert (room.key, back) not in await env.stored()
-    room.messages = sorted([*room.messages, *kept], key=lambda m: m.id)
-    if variant == "recent":
-        env.clock.advance(timedelta(days=1))
-        await env.settle()
-        assert await env.stored() == env.world.expected()
-        return
-    env.clock.advance(SWEEP_REST)  # the sweep's rest after the first copy
-    for _ in range(2 * len(days)):
-        await env.settle()
-        env.clock.advance(SWEEP_GAP)
-    if variant == "old-no-gap-read":
-        assert (room.key, back) not in await env.stored()
-        return
-    assert await env.stored() == env.world.expected()
 
 
 async def test_a_mark_after_the_read_keeps_its_day(env: CopyEnv) -> None:
@@ -781,7 +784,6 @@ async def test_review_lists_by_room_and_the_digest_covers_every_day(env: CopyEnv
     assert lines[3] == (
         f"Remove them: daimon sources approve-delete --guild {GUILD} --set {held.digest}"
     )
-    assert lines[5].endswith("one a minute, which takes about 2 days here.")
 
 
 async def test_an_approval_while_a_source_purges_writes_nothing(env: CopyEnv) -> None:
@@ -951,6 +953,73 @@ async def test_paused_held_and_removable_are_each_defined_once(env: CopyEnv) -> 
     assert isinstance(due, str)
     assert all(rule in due for rule in ("data.paused(", "data.room_paused(", "data.held_days("))
     assert "review_approvals" not in due and "refusals >=" not in due
+
+
+#: Every caller of `remove_days` but held deletion's, and why it runs while that is off:
+#: each removes what an operator asked to remove, held or not.
+_OPERATOR_REMOVALS = {
+    "start_discord_source": "a room an operator newly leaves out loses its stored days",
+    "batch": "a purge's batch, of a source an operator retired and purges",
+}
+
+
+def _own_nodes(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
+    """The nodes of `fn`, but not of a function defined inside it, which counts on its own."""
+    found: list[ast.AST] = []
+    todo: list[ast.AST] = list(ast.iter_child_nodes(fn))
+    while todo:
+        node = todo.pop()
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            found.append(node)
+            todo.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _asks_first(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether the function's first statement after its docstring returns when held deletion
+    is off."""
+    body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
+    first = body[0]
+    return isinstance(first, ast.If) and ast.unparse(first.test) == "not deletion_on()"
+
+
+def test_no_path_reaches_the_delete_while_deletion_is_off() -> None:
+    """Held deletion ships off, and one switch decides it: every function that reads
+    `data.deletable_days` or writes an approval asks `deletion_on` first; the delete
+    (`_remove`) is called only by one of them or by `remove_days`, whose callers are an
+    operator's removals. A function added on either path without the switch fails here."""
+    source = (_DATA / "copy" / "review.py").read_text()
+    switch = [
+        n.value
+        for n in ast.parse(source).body
+        if isinstance(n, ast.AnnAssign) and ast.unparse(n.target) == "HELD_DELETION"
+        if n.value is not None
+    ]
+    assert len(switch) == 1 and ast.literal_eval(switch[0]) is False
+    constants = _sql_constants()
+    gated: set[str] = set()
+    callers: dict[str, set[str]] = {"_remove": set(), "remove_days": set()}
+    for path in _DATA.rglob("*.py"):
+        module = str(path.relative_to(_DATA))
+        for fn in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            sql = ""
+            for node in _own_nodes(fn):
+                if isinstance(node, ast.Name):
+                    sql += constants.get((module, node.id), "")
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    sql += node.value
+                if isinstance(node, ast.Call):
+                    name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                    if name in callers:
+                        callers[name].add(fn.name)
+            if "data.deletable_days" in sql or "INSERT INTO data.review_approvals" in sql:
+                gated.add(fn.name)
+                assert _asks_first(fn), f"{module}: {fn.name} does not ask deletion_on first"
+    assert gated == {"settle_due", "settle", "approve_delete"}
+    assert callers["_remove"] == {"remove_days", "settle"}
+    assert callers["remove_days"] == set(_OPERATOR_REMOVALS)
 
 
 #: The functions that may delete a stored record, and why.

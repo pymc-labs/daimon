@@ -178,7 +178,7 @@ class WorldRun:
                 pos = await self.store.position(lease, room.key)
                 await self.scan(room, pos, thread=p.thread_id, listed=p.head)
             case Step(kind="rewalk", position=Position() as pos, day=date() as day):
-                await self.rewalk_day(pos, day, step.through or day)
+                await self.rewalk_day(pos, day)
             case Step(kind="review_read", held=ReviewDay() as held):
                 await self.read_held(held)
             case _:
@@ -429,13 +429,11 @@ class WorldRun:
         else:
             await self.store.walk_end(lease, mark, there=True)
 
-    async def rewalk_day(self, pos: Position, day: date, through: date) -> None:
-        """One day of the re-check or the sweep, read on to `through`: a day after it that
-        keeps a message is written first, with no outcome of its own."""
+    async def rewalk_day(self, pos: Position, day: date) -> None:
         room = self.world.rooms[pos.channel_id]
         seq = await self.store.next_seq()
         try:
-            got = [x async for x in self.read_days(room, day, stop_after=through)]
+            got = [x async for x in self.read_days(room, day, stop_after=day)]
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key, before=seq)
             return
@@ -452,14 +450,7 @@ class WorldRun:
             if await self.cannot_read(room, refused, again=again):
                 return
             got = None
-        lines: list[str] = []
-        for other, found, *_ in got or ():
-            if other == day:
-                lines = found
-            elif found:
-                await self.commit(
-                    replace(self.day("rewalk", room, other, found, seq), intermediate=True)
-                )
+        lines = got[0][1] if got and got[0][0] == day else []
         await self.commit(replace(self.day("rewalk", room, day, lines, seq), refused=got is None))
         if got is None:
             self.skip.add(room.channel_id)
