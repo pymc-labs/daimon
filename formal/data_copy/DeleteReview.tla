@@ -26,6 +26,11 @@ EXTENDS Naturals, FiniteSets
 (* Two workers; the lease's number rises at each `Take`; every worker      *)
 (* write checks it (`Fence`).                                              *)
 (*                                                                         *)
+(* DeleteOn: whether held days are ever removed. This release ships it     *)
+(* FALSE: no removal is planned or committed, no approval is taken, and   *)
+(* the store keeps every day (`KeptWhileOff`). The configs with it TRUE   *)
+(* check the delete a later release turns on.                             *)
+(*                                                                         *)
 (* Switches, each an unsafe variant when flipped:                          *)
 (*  Staged=FALSE         evidence deletes the day at once                   *)
 (*  PerRun               the baseline is taken again at each run start      *)
@@ -40,7 +45,7 @@ EXTENDS Naturals, FiniteSets
 (*  Fence=FALSE          a stale worker's plan commits                      *)
 (***************************************************************************)
 
-CONSTANTS Days, Cap, Staged, PerRun, QuietResets, ReviewIsOrdinaryMark, ByCount, ByDay,
+CONSTANTS Days, Cap, DeleteOn, Staged, PerRun, QuietResets, ReviewIsOrdinaryMark, ByCount, ByDay,
           Reconfirm, TiedConfirm, SmallRule, Fence, MaxStg, MaxTakes, MaxReal, MaxBack,
           MaxQuiet
 
@@ -175,7 +180,7 @@ Unapproved == {d \in Cands(cand) : ~InAppr(d)}
 \* The worker picks a batch of what is held, no approval names and no mark waits on, and
 \* reads how much is stored (one step) ...
 PlanSettle(w) ==
-    /\ owner = w
+    /\ DeleteOn /\ owner = w
     /\ \E b \in SUBSET (Unapproved \ marked) :
          /\ b # {}
          /\ plan' = [plan EXCEPT ![w] = [epoch |-> epoch, days |-> b, cnt |-> Cardinality(stored)]]
@@ -192,7 +197,7 @@ CommitSettle(w) ==
         ds == IF Fence THEN p.days \cap (Unapproved \ marked) ELSE p.days \cap stored
         ok == IF Fence THEN Cardinality(stored \ Unapproved) + Lim(hw) >= hw
                        ELSE p.cnt - Cardinality(p.days) + Lim(hw) >= hw
-    IN /\ p.days # {} /\ ok
+    IN /\ DeleteOn /\ p.days # {} /\ ok
        /\ (~Fence \/ p.epoch = epoch)
        /\ stored' = stored \ ds
        /\ held' = held \ ds
@@ -214,7 +219,7 @@ Review ==
     /\ UNCHANGED rest
 
 Approve ==
-    /\ view # {}
+    /\ DeleteOn /\ view # {}
     /\ appr' = view /\ apprN' = viewN
     /\ apprHist' = apprHist \cup view
     /\ UNCHANGED <<stored, held, gone, hw, cand, stages, view, viewN, epoch, owner, plan,
@@ -250,7 +255,7 @@ ReRead(w, d) ==
 \* A later step of the worker deletes approved days, each confirmed (Reconfirm = FALSE: no
 \* fresh read at all), and the baseline falls by them.
 DeleteApproved(w) ==
-    /\ owner = w
+    /\ DeleteOn /\ owner = w
     /\ \E ds \in SUBSET Cands(cand) :
          /\ ds # {}
          /\ IF ByCount THEN Cardinality(ds) <= apprN ELSE \A d \in ds : Covered(d)
@@ -321,5 +326,8 @@ ApprovalDeletesOnlyGone == wrongAppr = {}
 
 \* The limit never removes a day an approval names: such a day waits for its fresh read.
 SettleSkipsApproved == settledAppr = {}
+
+\* With deletion off the store keeps every day: evidence only holds it.
+KeptWhileOff == DeleteOn \/ stored = Days
 
 =============================================================================
