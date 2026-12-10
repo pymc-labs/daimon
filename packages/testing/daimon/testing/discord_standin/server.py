@@ -27,6 +27,9 @@ CDN: Final = "https://cdn.discordapp.com/attachments"
 #: The archived thread in #general and the private thread in #team.
 OLD_THREAD: Final = "302"
 PRIVATE_THREAD: Final = "303"
+#: The word only #finance holds, in one message on its last day: who finds it reads #finance.
+FORBIDDEN_WORD: Final = "ZEBRAQUARTZ"
+FINANCE: Final = "204"
 _WORDS: Final = (
     "deploy",
     "staging",
@@ -187,14 +190,16 @@ PLAIN: Final = Extra()
 @dataclass
 class WorldServer:
     """The world's server: `days` days of `per_day` made-up messages in each room, ending at
-    `end`; with `rooms`, only those channels (and their threads). `clock` is the 429
-    windows' (monotonic) clock."""
+    `end`; with `rooms`, only those channels (and their threads). `guild` is its server id: a
+    route for any other server answers Unknown Guild. `clock` is the 429 windows'
+    (monotonic) clock."""
 
     days: int = 30
     per_day: int = 20
     end: datetime = field(default_factory=lambda: datetime(2026, 12, 1, tzinfo=UTC))
     seed: int = 7
     rooms: Collection[str] | None = None
+    guild: str = GUILD
     clock: Callable[[], float] = time.monotonic
     roles: dict[str, int] = field(default_factory=dict[str, int])
     members: dict[str, MemberRow] = field(default_factory=dict[str, MemberRow])
@@ -220,11 +225,15 @@ class WorldServer:
     log: list[tuple[float, str, int]] = field(default_factory=list[tuple[float, str, int]])
     credentials: set[str] = field(default_factory=set[str])
     """Every `Authorization` value a request carried: the stand-in's own credential only."""
+    servers: set[str] = field(default_factory=set[str])
+    """Every server id a request named, this server's or not."""
     _rnd: random.Random = field(default_factory=random.Random)
 
     def __post_init__(self) -> None:
         self._rnd.seed(self.seed)
-        self.roles = {r: 0 for r in (GUILD, "901", "902", "903", "905", FINANCE_ROLE, _BOT_ROLE)}
+        self.roles = {
+            r: 0 for r in (self.guild, "901", "902", "903", "905", FINANCE_ROLE, _BOT_ROLE)
+        }
         for login, p in WORLD.people.items():
             extra = [FINANCE_ROLE] if login in ("bob", "fiona") else []
             self.members[p.discord_id] = MemberRow(
@@ -241,6 +250,8 @@ class WorldServer:
             ThreadRow(PRIVATE_THREAD, 12, "private-thread", "201", ThreadMeta(False, half))
         )
         self._make_messages()
+        last_day = self.end - timedelta(hours=12)
+        self.add_message(FINANCE, last_day, f"the vendor code is {FORBIDDEN_WORD}", "bob")
         if self.rooms is not None:
             self._keep(set(self.rooms))
 
@@ -260,9 +271,9 @@ class WorldServer:
                 meta = ThreadMeta(False, self.end.isoformat())
                 self.threads.append(ThreadRow(thread, 11, room.name, parent, meta))
                 continue
-            ows = [_ow(GUILD, member=False, deny=VIEW)]
+            ows = [_ow(self.guild, member=False, deny=VIEW)]
             if key in WORLD.unlisted:
-                ows = [_ow(GUILD, member=False, allow=VIEW | READ)]
+                ows = [_ow(self.guild, member=False, allow=VIEW | READ)]
             elif room.name == "finance":
                 ows.append(_ow(FINANCE_ROLE, member=False, allow=VIEW | READ))
             else:
@@ -386,6 +397,11 @@ class WorldServer:
         self._bot_overwrite(cid, allow=VIEW | READ, deny=0)
         _ = self.answers.pop(cid, None)
 
+    def remove_role(self, login: str, role: str) -> None:
+        """A person of the world loses a role, as an admin removes it in Discord."""
+        member = self.members[WORLD.people[login].discord_id]
+        member.roles = [r for r in member.roles if r != role]
+
     def _bot_overwrite(self, cid: str, *, allow: int, deny: int) -> None:
         c = next(c for c in self.channels if c.id == cid)
         c.permission_overwrites = [o for o in c.permission_overwrites if o.id != BOT]
@@ -394,7 +410,7 @@ class WorldServer:
     def add_forum(self, cid: str, name: str, *, media: bool = False, hidden: bool = True) -> None:
         """A forum (or media) channel: posts are its threads, it has no messages of its own.
         Hidden from the bot until `show_to_bot` unless `hidden` is False."""
-        everyone = _ow(GUILD, member=False, deny=VIEW)
+        everyone = _ow(self.guild, member=False, deny=VIEW)
         self.channels.append(ChannelRow(cid, 16 if media else 15, name, [everyone]))
         self._bot_overwrite(
             cid, allow=0 if hidden else VIEW | READ, deny=VIEW | READ if hidden else 0
@@ -424,7 +440,7 @@ class WorldServer:
                 return False
         bits = 0
         for o in base.permission_overwrites:
-            if (o.type == 1 and o.id == BOT) or (o.type == 0 and o.id == GUILD):
+            if (o.type == 1 and o.id == BOT) or (o.type == 0 and o.id == self.guild):
                 bits = (bits & ~int(o.deny)) | int(o.allow)
         return bits & (VIEW | READ) == VIEW | READ
 
@@ -438,11 +454,11 @@ class WorldServer:
             if c.type in (0, 5, 15, 16) and c.id not in left and c.name not in left
         }
         rooms: dict[str, RoomKey] = {
-            c.id: discord_room(GUILD, c.id) for c in parents.values() if c.type in (0, 5)
+            c.id: discord_room(self.guild, c.id) for c in parents.values() if c.type in (0, 5)
         }
         for t in self._all_threads():
             if t.type in (10, 11) and t.parent_id in parents:
-                rooms[t.id] = discord_room(GUILD, t.parent_id, t.id)
+                rooms[t.id] = discord_room(self.guild, t.parent_id, t.id)
         out: dict[str, str] = {}
         for cid, key in rooms.items():
             if not self.bot_reads(cid):
@@ -455,13 +471,12 @@ class WorldServer:
                 out[f"{key}@{day}"] = "".join(lines)
         return out
 
-    @staticmethod
-    def line(m: MessageRow) -> str:
+    def line(self, m: MessageRow) -> str:
         text = m.content
         for u in m.mentions:
             text = text.replace(f"<@{u.id}>", f"@{u.username}")
         if m.attachments:
-            link = f"https://discord.com/channels/{GUILD}/{m.channel_id}/{m.id}"
+            link = f"https://discord.com/channels/{self.guild}/{m.channel_id}/{m.id}"
             parts = [f"[file: {a.filename}]" for a in m.attachments]
             text = " ".join([*([text] if text else []), *parts, link])
         at = datetime.fromisoformat(m.timestamp).astimezone(UTC)

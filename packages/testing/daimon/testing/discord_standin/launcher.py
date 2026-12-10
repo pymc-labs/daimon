@@ -8,6 +8,10 @@ token is never read, and its transport refuses, before anything leaves, a reques
 but Discord's or one carrying any other credential.
 
     python -m daimon.testing.discord_standin.launcher <store url> <stand-in url> [--once]
+        [--every SECONDS] [--lease SECONDS]
+
+`--lease` shortens the lease each run takes and renews, so a worker killed mid-room frees its
+source within seconds instead of the product's ten minutes.
 """
 
 from __future__ import annotations
@@ -15,13 +19,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import Mapping
+from datetime import timedelta
 from typing import Final, Literal
 
 import httpx
 from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
 from daimon.core.platform_groups import DISCORD_API
-from daimon.data.copy import ProviderKind, Runner, Store, Worker
+from daimon.data.copy import LEASE, ProviderKind, Runner, Store, Worker
 from daimon.data.runners import RUNNERS
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -78,17 +83,22 @@ def standin_worker(
     settings: Settings | None = None,
     inner: httpx.AsyncBaseTransport | None = None,
     runners: Mapping[ProviderKind, Runner] = RUNNERS,
+    lease_for: timedelta = LEASE,
 ) -> Worker:
-    """The worker over the stand-in at `standin`, with the made-up credential."""
-    store = Store(engine, settings or standin_settings(str(engine.url)))
+    """The worker over the stand-in at `standin`, with the made-up credential, taking and
+    renewing each lease for `lease_for`."""
+    store = Store(engine, settings or standin_settings(str(engine.url)), lease_for=lease_for)
     transport = ToStandIn(standin, inner)
     return Worker(store, SecretStr(STANDIN_TOKEN), transport=transport, runners=runners, idle=0.0)
 
 
-async def serve(store_url: str, standin: str, *, every: float, once: bool) -> None:
+async def serve(
+    store_url: str, standin: str, *, every: float, once: bool, lease_for: timedelta = LEASE
+) -> None:
     """Run the worker until nothing is due (`once`), or for good, idle `every` seconds."""
     engine = create_async_engine(store_url)
-    worker = standin_worker(engine, standin, settings=standin_settings(store_url))
+    settings = standin_settings(store_url)
+    worker = standin_worker(engine, standin, settings=settings, lease_for=lease_for)
     try:
         while True:
             end = await worker.once()
@@ -102,10 +112,13 @@ async def serve(store_url: str, standin: str, *, every: float, once: bool) -> No
 
 
 class _Args(argparse.Namespace):
-    store_url: str = ""
-    standin: str = ""
-    every: float = 0.0
-    once: bool = False
+    """Parsed arguments: annotations only, so argparse fills in every default."""
+
+    store_url: str
+    standin: str
+    every: float
+    once: bool
+    lease: float
 
 
 def main() -> None:
@@ -114,8 +127,14 @@ def main() -> None:
     parser.add_argument("standin", help="the stand-in's address, such as http://127.0.0.1:8765")
     parser.add_argument("--every", type=float, default=5.0, help="seconds between idle passes")
     parser.add_argument("--once", action="store_true", help="stop when nothing is due")
+    parser.add_argument(
+        "--lease", type=float, default=LEASE.total_seconds(), help="seconds a run's lease lasts"
+    )
     args = parser.parse_args(namespace=_Args())
-    asyncio.run(serve(args.store_url, args.standin, every=args.every, once=args.once))
+    lease_for = timedelta(seconds=args.lease)
+    asyncio.run(
+        serve(args.store_url, args.standin, every=args.every, once=args.once, lease_for=lease_for)
+    )
 
 
 if __name__ == "__main__":

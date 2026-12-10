@@ -12,7 +12,6 @@ from typing import Final, Literal
 from daimon.testing.discord_standin.server import (
     ANSWERS,
     BOT,
-    GUILD,
     OWNER_BOT,
     Author,
     ChannelRow,
@@ -74,6 +73,20 @@ class _Delete(BaseModel):
     day: str
 
 
+class _Message(BaseModel):
+    """A new message: at `at`, or at the server's `end` when not given."""
+
+    channel: str
+    content: str
+    login: str = "alice"
+    at: datetime | None = None
+
+
+class _RoleOf(BaseModel):
+    login: str
+    role: str
+
+
 type AnswerName = Literal[
     "generic_403",
     "html_403",
@@ -87,23 +100,35 @@ type AnswerName = Literal[
 
 
 class Control(BaseModel):
-    """What `/control` may change: named answers (`WorldServer.answers`, by route or channel
-    id), delays, a global 429, a delete, the log."""
+    """What `/control` may change, applied in this order: named answers cleared, then set
+    (`WorldServer.answers`, by route or channel id); delays; a global 429; the first message
+    of a day deleted; a message added; a channel or thread deleted (Discord's 10003 from
+    then on); channels hidden from the bot with a named answer, or shown again; a role taken
+    from a person; the log cleared once answered."""
 
+    clear_answers: list[str] = []
     answers: dict[str, AnswerName] = {}
     delay: dict[str, float] = {}
     global_429_for: float | None = None
     delete: _Delete | None = None
+    add: _Message | None = None
+    delete_channel: str | None = None
+    hide: dict[str, AnswerName] = {}
+    show: list[str] = []
+    remove_role: _RoleOf | None = None
     reset_log: bool = False
 
 
 class ControlOut(BaseModel):
-    """What `/control` answers: a deleted message, the request log and the credentials seen."""
+    """What `/control` answers: a deleted message, an added message's id, the request log,
+    the credentials seen and every server id a request named."""
 
     deleted: str | None = None
     content: str | None = None
+    added: str | None = None
     log: list[tuple[float, str, int]] = []
     credentials: list[str] = []
+    servers: list[str] = []
 
 
 def _json[T](
@@ -183,6 +208,15 @@ class _Answers:
             return Response(f"no refusal named for {route}", status_code=500)
         return found
 
+    def other_server(self, request: Request, route: str) -> Response | None:
+        """Discord's Unknown Guild for a server this one is not; every id is recorded."""
+        gid = _param(request, "gid")
+        self.server.servers.add(gid)
+        if gid == self.server.guild:
+            return None
+        self.log(route, 404)
+        return _error(404, 10004, "Unknown Guild")
+
     def ok[T](self, route: str, value: T, kind: type[T]) -> Response:
         refused = self.limited(route) or self.named(route)
         if refused is not None:
@@ -193,18 +227,21 @@ class _Answers:
     # --- Discord's routes -------------------------------------------------------------
 
     async def guild(self, request: Request) -> Response:
-        if _param(request, "gid") != GUILD:
-            return _error(404, 10004, "Unknown Guild")
-        roles = [_Role(r, str(p), r) for r, p in self.server.roles.items()]
-        return self.ok("guild", _Guild(GUILD, "Example Co", OWNER_BOT, roles), _Guild)
+        if (other := self.other_server(request, "guild")) is not None:
+            return other
+        s = self.server
+        roles = [_Role(r, str(p), r) for r, p in s.roles.items()]
+        return self.ok("guild", _Guild(s.guild, "Example Co", OWNER_BOT, roles), _Guild)
 
     async def channels(self, request: Request) -> Response:
-        del request
+        if (other := self.other_server(request, "channels")) is not None:
+            return other
         s = self.server
         return self.ok("channels", _with_heads(s, s.channels), list[ChannelRow])
 
     async def active(self, request: Request) -> Response:
-        del request
+        if (other := self.other_server(request, "threads")) is not None:
+            return other
         s = self.server
         return self.ok("threads", _Threads(_threads_with_heads(s, s.threads)), _Threads)
 
@@ -223,6 +260,8 @@ class _Answers:
         return self.ok(route, found, ThreadRow)
 
     async def members(self, request: Request) -> Response:
+        if (other := self.other_server(request, "members")) is not None:
+            return other
         s = self.server
         after = int(request.query_params.get("after", "0"))
         limit = int(request.query_params.get("limit", "1"))
@@ -231,6 +270,8 @@ class _Answers:
         return self.ok("members", page, list[MemberRow])
 
     async def member(self, request: Request) -> Response:
+        if (other := self.other_server(request, "member")) is not None:
+            return other
         uid = _param(request, "uid")
         if uid not in self.server.members:
             return _error(404, 10007, "Unknown Member")
@@ -292,6 +333,8 @@ class _Answers:
         s = self.server
         body = Control.model_validate_json(await request.body())
         out = ControlOut()
+        for gone in body.clear_answers:
+            _ = s.answers.pop(gone, None)
         s.answers.update({route: ANSWERS[name] for route, name in body.answers.items()})
         s.delay.update(body.delay)
         if body.global_429_for is not None:
@@ -300,7 +343,19 @@ class _Answers:
             hit = _first_of_day(s.messages[body.delete.channel], body.delete.day)
             s.delete_message(body.delete.channel, hit.id)
             out = ControlOut(deleted=hit.id, content=hit.content)
-        out = out.model_copy(update={"log": list(s.log), "credentials": sorted(s.credentials)})
+        if (new := body.add) is not None:
+            at = new.at or s.end
+            out.added = s.add_message(new.channel, at, new.content, new.login)
+        if body.delete_channel is not None:
+            s.delete_channel(body.delete_channel)
+        for cid, name in body.hide.items():
+            s.hide_from_bot(cid, ANSWERS[name])
+        for cid in body.show:
+            s.show_to_bot(cid)
+        if (taken := body.remove_role) is not None:
+            s.remove_role(taken.login, taken.role)
+        seen = {"log": list(s.log), "credentials": sorted(s.credentials)}
+        out = out.model_copy(update={**seen, "servers": sorted(s.servers)})
         if body.reset_log:
             s.log.clear()
         return Response(out.model_dump_json(), media_type=_JSON)

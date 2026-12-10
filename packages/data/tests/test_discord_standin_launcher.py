@@ -1,6 +1,7 @@
 """The booted demo's path, as processes: the stand-in served by `python -m
 daimon.testing.discord_standin`, and the launcher copying it into the store with its made-up
-credential while a deployment token is set in its environment."""
+credential while a deployment token is set in its environment; and the launcher's short
+lease, which frees a killed worker's source in a fraction of a second."""
 
 from __future__ import annotations
 
@@ -8,13 +9,20 @@ import asyncio
 import os
 import socket
 import sys
+from datetime import timedelta
 
 import httpx
 import pytest
+from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import DataDb
 from daimon.testing.discord_copy import END, discord_env
 from daimon.testing.discord_standin.app import ControlOut
-from daimon.testing.discord_standin.launcher import STANDIN_TOKEN, NotForStandIn, ToStandIn
+from daimon.testing.discord_standin.launcher import (
+    STANDIN_TOKEN,
+    NotForStandIn,
+    ToStandIn,
+    standin_worker,
+)
 
 SECRET = "configured-bot-token-for-this-test"
 ROOM = "201"
@@ -55,7 +63,8 @@ async def test_the_stand_in_launcher_sends_only_its_made_up_credential(
     async with discord_env(data_db, days=1, per_day=1, rooms=[ROOM]) as env:
         port = _free_port()
         base = f"http://127.0.0.1:{port}"
-        args = ["--end", END.isoformat(), "--days", "1", "--per-day", "1", "--rooms", ROOM]
+        args = ["--host", "127.0.0.1", "--end", END.isoformat(), "--days", "1", "--per-day", "1"]
+        args += ["--rooms", ROOM]
         server = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "daimon.testing.discord_standin", str(port), *args
         )
@@ -70,6 +79,8 @@ async def test_the_stand_in_launcher_sends_only_its_made_up_credential(
                 store_url,
                 base,
                 "--once",
+                "--lease",
+                "30",
                 env={**os.environ, "DAIMON_DISCORD__BOT_TOKEN": SECRET},
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
@@ -84,7 +95,7 @@ async def test_the_stand_in_launcher_sends_only_its_made_up_credential(
                     _ = await process.wait()
         assert seen.credentials == [f"Bot {STANDIN_TOKEN}"]
         assert SECRET not in out.decode()
-        assert await env.stored() == env.server.expected()
+        assert await env.stored() == env.server.expected(), out.decode()
         to = ToStandIn(base)
         async with httpx.AsyncClient(transport=to) as client:
             for url, credential in (
@@ -93,3 +104,20 @@ async def test_the_stand_in_launcher_sends_only_its_made_up_credential(
             ):
                 with pytest.raises(NotForStandIn):
                     _ = await client.get(url, headers={"Authorization": f"Bot {credential}"})
+
+
+async def test_a_short_lease_frees_a_killed_workers_source_within_it(data_db: DataDb) -> None:
+    """A worker the launcher made with a short lease takes the source and dies holding it:
+    another worker takes the source once that lease has lapsed, not the product's ten
+    minutes later."""
+    short = timedelta(seconds=0.3)
+    async with discord_env(data_db, days=1, per_day=1, rooms=[ROOM]) as env:
+        dead, other = (
+            standin_worker(env.app, "http://standin", settings=SETTINGS, lease_for=short)
+            for _ in range(2)
+        )
+        source = env.lease_source()
+        assert await dead.store.take(env.tenant, source, "dead") is not None
+        assert await other.store.take(env.tenant, source, "other") is None, "still held"
+        await asyncio.sleep(short.total_seconds() + 0.1)
+        assert await other.store.take(env.tenant, source, "other") is not None
