@@ -40,7 +40,7 @@ LOCK_WAIT = timedelta(seconds=5)
 #: One step at a time: a second migrate run waits for the first, within ``LOCK_WAIT``.
 _STEP_LOCK = "SELECT pg_advisory_xact_lock(hashtext('daimon.data.search_by_meaning'))"
 
-type SetupProblem = Literal["lock_timeout", "unexpected_column", "schema_usage"]
+type SetupProblem = Literal["lock_timeout", "unexpected_column", "schema_usage", "view_owner"]
 
 
 class SearchSetupError(DaimonError, RuntimeError):
@@ -311,9 +311,10 @@ def install_optional(conn: Connection) -> list[str]:
     nothing, and the table is never rewritten. The extension's schema is looked up and named
     in every reference, never taken from a search path. It never installs the extension. A
     lock it waits for longer than ``LOCK_WAIT`` raises ``SearchSetupError``; the caller's
-    transaction then rolls back, so nothing is half made. A migration login that may not act
-    as the view's owner changes nothing and logs, on one line, the grant to run: the upgrade
-    goes on, and the previous release's view stays readable until it is run."""
+    transaction then rolls back, so nothing is half made. Where the read role still reads the
+    previous release's view and the migration login may not act as that view's owner, it
+    raises ``SearchSetupError`` naming the grant to run: the upgrade fails rather than leave
+    that view readable."""
     try:
         before = _bound_lock_wait(conn)
         conn.execute(text(_STEP_LOCK))
@@ -330,13 +331,13 @@ def install_optional(conn: Connection) -> list[str]:
         schema = state.schema_name
         if state.view_read and (grant := _missing_lend(conn)):
             owner = view_owner_role()
-            log.warning(
-                "search_by_meaning_unavailable",
-                why=f"the migration login may not act as {owner}, which owns the previous "
-                "release's view of the embeddings, so the step changed nothing",
-                hint=f"as a superuser or an admin of {owner}, run {grant}; then migrate again",
+            raise SearchSetupError(
+                "view_owner",
+                f"The migration login may not act as {owner}, which owns {VECTORS_VIEW}, so "
+                f"the migrate step could not revoke SELECT on it from {reader_role()} and "
+                f"changed nothing. As a superuser or an admin of {owner}, run {grant}; then "
+                "migrate again.",
             )
-            return []
         made = [
             *_grant_usage(conn, schema),
             *_make_function(conn, state.function),

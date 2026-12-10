@@ -16,7 +16,7 @@ import re
 import sys
 import time
 from argparse import Namespace
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 
@@ -138,7 +138,7 @@ async def test_the_migrate_step_closes_the_previous_search_by_meaning(
 ) -> None:
     """A database the previous release's migrate step gave a search by meaning outside the
     protected relation. Run by a migration login that no longer holds the view owner, the step
-    changes nothing and logs one warning naming the grant to run. With that grant it takes the
+    fails, changes nothing and names the grant to run. With that grant it takes the
     read role's grant on the view away and makes the function answer nothing; run again, it
     changes nothing. Nothing rewrites the table, and the server searches by words. Below the
     protected relation's migration the step leaves the function as it is: the previous
@@ -161,12 +161,10 @@ async def test_the_migrate_step_closes_the_previous_search_by_meaning(
             await store.dispose()
 
 
-async def _step(owner: AsyncEngine) -> tuple[list[str], list[Mapping[str, object]]]:
-    """The migrate step on ``owner``'s connection: what it changed, and what it logged."""
-    with capture_logs() as logs:
-        async with owner.begin() as conn:
-            made = await conn.run_sync(install_optional)
-    return made, [e for e in logs if str(e["event"]).startswith("search_by_meaning")]
+async def _step(owner: AsyncEngine) -> list[str]:
+    """The migrate step on ``owner``'s connection: what it changed."""
+    async with owner.begin() as conn:
+        return await conn.run_sync(install_optional)
 
 
 async def _previous_arm_closed(t: DataTemplate, owner: AsyncEngine, store: AsyncEngine) -> None:
@@ -181,19 +179,16 @@ async def _previous_arm_closed(t: DataTemplate, owner: AsyncEngine, store: Async
     assert previous[1] is True, "the read role reads the previous release's view"
     async with owner.begin() as conn:
         await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))
-    made, logged = await _step(owner)
-    assert made == []
-    [line] = logged
-    assert (line["event"], line["log_level"]) == ("search_by_meaning_unavailable", "warning")
-    assert line["hint"] == f"as a superuser or an admin of {role}, run {grant}; then migrate again"
+    with pytest.raises(SearchSetupError, match=re.escape(f"run {grant}; then")) as refused:
+        await _step(owner)
+    assert refused.value.code == "view_owner"
     assert await arm(owner) == previous, "the step changed nothing"
     async with owner.begin() as conn:
         await conn.execute(text(grant))
-    made, _ = await _step(owner)
-    assert sorted(made) == ["function", "view"]
+    assert sorted(await _step(owner)) == ["function", "view"]
     closed = await arm(owner)
     assert closed[0] == previous[0] and closed[1] is False and closed[4] == previous[4]
-    assert (await _step(owner))[0] == [], "a second run changes nothing"
+    assert await _step(owner) == [], "a second run changes nothing"
     assert await arm(owner) == closed
     assert await started(main, store, MadeUpEmbedder()) is False, "by words only"
     async with owner.connect() as conn:
