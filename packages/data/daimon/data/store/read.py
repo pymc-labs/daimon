@@ -463,11 +463,17 @@ RELEASE_INPUTS: tuple[str, ...] = (
 )
 #: The transactions committed when a read opens, to tell an erased account's request that
 #: committed after it (`data.erasures.requested_xact`).
-_OPENED = text("SELECT CAST(pg_current_snapshot() AS text)")
+_OPENED = "SELECT CAST(pg_current_snapshot() AS text) AS snapshot"
 _ERASED_SINCE = text(
     "SELECT EXISTS (SELECT 1 FROM data.erasures WHERE tenant_id = :t "
     "AND NOT pg_visible_in_snapshot(requested_xact, CAST(CAST(:o AS text) AS pg_snapshot)))"
 )
+
+
+class _Opened(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    snapshot: str
 
 
 async def _decided(
@@ -520,7 +526,8 @@ async def read_for(
     - A day an erased account's waiting request withholds (``erasure``): each statement's
       row policy, and a request committed after the read opened refuses the read at the
       release, so no read shows a day it withholds."""
-    opened = (await conn.execute(_OPENED)).scalar_one()
+    opened = await first_row(conn, _Opened, _OPENED, {})
+    assert opened is not None  # one row
     state = await main_set(conn, audience.tenant_id, generation=audience.generation, clock=clock)
     audience = await _decided(conn, audience, clock)
     content = await content_epoch(conn, audience.tenant_id)
@@ -540,7 +547,7 @@ async def read_for(
     yield
     await check_release(conn, clock=clock)
     await conn.execute(text("RESET ROLE"))
-    erased = await conn.execute(_ERASED_SINCE, {"t": audience.tenant_id, "o": opened})
+    erased = await conn.execute(_ERASED_SINCE, {"t": audience.tenant_id, "o": opened.snapshot})
     if erased.scalar_one():
         raise StaleRead("an account was erased while the read ran")
     if audience.rebuild is None:
