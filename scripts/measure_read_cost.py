@@ -14,15 +14,19 @@ for that server grown over time.
 
 Each timing runs `--runs` times after two warm-ups and prints its p50 and p95 in ms:
 
+Each read is timed whole, as the demo chat's read tool makes it: the asker's audience built
+from the directory, main's per-room rule read on the read's own connection, the read, and at
+its release main's facts checked and the audience built again under that rule.
+
 - the newest read for the widest reader (every room), a middle one (about half) and a narrow
   one (two rooms), each asking in their own direct chat. Gate: the widest under 1 s at p95.
 - a word search for the same three. Reported, not gated: no index can be used under the row
   rule, so its time grows with what the asker may read.
 - one step of the slow re-check of older days, as the copy's own login. Over 1 s at p95:
   look each room's day up by its key instead.
-- who may read, worked out twice as one read does (at its open and at its release), asked in
-  a room that lists `--listed` people. Over 100 ms at p95: one batched query for the listed
-  readers instead of one each.
+- the newest read asked in a room that lists `--listed` people, whose readers are each looked
+  up at the open and again at the release. Over 100 ms at p95: one batched query for the
+  listed readers instead of one each.
 
 It drops its database and logins at the end, unless `--keep`.
 """
@@ -44,8 +48,11 @@ from datetime import time as midnight
 from functools import partial
 from itertools import accumulate
 
-from daimon.core.audience import AccessExpr, room_holder, scope
+from daimon.adapters.mcp.demo_ports import main_room_policy
+from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
+from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
 from daimon.core.audience_facts import AudienceChannel, AudienceMember
+from daimon.core.authz import Subject
 from daimon.core.channel_visibility import (
     DISCORD_READ_HISTORY,
     DISCORD_VIEW_CHANNEL,
@@ -61,9 +68,10 @@ from daimon.core.directory import (
     discord_directory,
     publish_discord_directory,
 )
+from daimon.core.executing_agent import needs_executing_agent
 from daimon.core.ids import RoomKey, SourceId, TenantId, discord_room
 from daimon.data.copy import REWALK_DAYS, Store, day_id
-from daimon.data.read_tool import MAX_RECORDS, read_demo
+from daimon.data.read_tool import MAX_RECORDS, DemoRead, read_demo
 from daimon.data.store import CHAT_WINDOW, intern
 from daimon.testing.data_template import (
     DataTemplate,
@@ -401,6 +409,39 @@ def _asked(person: int, channel: str) -> AskedFrom:
     return AskedFrom("discord", GUILD, channel, None, user_id(person))
 
 
+def _place(room: RoomKey) -> tuple[str, str | None]:
+    """A room key's channel and parent channel, as main's per-room rule takes them."""
+    channel, _, thread = room.rsplit(":", 1)[1].partition("/")
+    return (thread, channel) if thread else (channel, None)
+
+
+async def product_read(
+    app: AsyncEngine, tenant: TenantId, asked: AskedFrom, query: str | None
+) -> DemoRead:
+    """One read as the demo chat's read tool makes it (`caller_of`, then `read_demo`): the
+    audience from the directory, carrying main's per-room rule for the place, read on the
+    read's own connection, and the same build to run again at the read's release."""
+    subject = Subject(platform_user_id=asked.user_id)
+
+    async def room_rule(conn: AsyncConnection, now: datetime) -> Callable[[RoomKey], bool]:
+        policy = await main_room_policy(conn, tenant, now=now)
+        if needs_executing_agent(policy):
+            return lambda _room: False  # no executing agent here
+        read = ChannelReadPolicy(
+            policy=policy, origin_channel_ids=frozenset({asked.channel_id}), subject=subject
+        )
+        return lambda room: read.allows(*_place(room))
+
+    async def build(bind: AsyncEngine | AsyncConnection) -> AudienceContext | None:
+        found = await build_audience(bind, tenant, asked, now=datetime.now(UTC))
+        return None if found is None else found.with_rules(room_rule, build)
+
+    audience = await build(app)
+    if audience is None:
+        raise SystemExit(f"{asked.user_id} in {asked.channel_id} has no audience")
+    return await read_demo(app, audience, query=query)
+
+
 async def measure(
     app: AsyncEngine, settings: Settings, seeded: Seeded, size: Size, runs: int
 ) -> list[str]:
@@ -409,17 +450,13 @@ async def measure(
     lines: list[str] = []
     for kind, query in (("newest read", None), (f'word search "{seeded.word}"', seeded.word)):
         for name, person in READERS.items():
-            audience = await build_audience(
-                app, tenant, _asked(person, chat_id(person)), now=datetime.now(UTC)
-            )
-            if audience is None:
-                raise SystemExit(f"the {name} reader has no audience: the directory is wrong")
-            got = await read_demo(app, audience, query=query)
+            asked = _asked(person, chat_id(person))
+            got = await product_read(app, tenant, asked, query)
             if name == "widest" and query is None:
                 if len(got.records) < MAX_RECORDS:
                     raise SystemExit(f"the widest reader's newest read found {len(got.records)}")
                 lines.extend(f"the widest reader is told: {line}" for line in got.notice())
-            samples = await timed(runs, partial(read_demo, app, audience, query=query))
+            samples = await timed(runs, partial(product_read, app, tenant, asked, query))
             gate = "reported"
             if query is None and name == "widest":
                 gate = under(samples, NEWEST_UNDER_MS, over_means="the read is too slow")
@@ -430,16 +467,9 @@ async def measure(
     listed = None if found is None or found.room_readers is None else len(found.room_readers)
     if listed != size.listed:
         raise SystemExit(f"the busy room lists {listed} readers, not {size.listed}")
-
-    async def both_builds() -> None:
-        for _ in range(2):
-            if await build_audience(app, tenant, busy, now=datetime.now(UTC)) is None:
-                raise SystemExit("the busy room has no audience: the directory is wrong")
-
-    samples = await timed(runs, both_builds)
+    samples = await timed(runs, partial(product_read, app, tenant, busy, None))
     gate = under(samples, BUILD_OVER_MS, over_means="one batched query for the listed readers")
-    name = f"who may read, twice, in a room listing {size.listed}"
-    lines.append(timing_line(name, samples, gate))
+    lines.append(timing_line(f"newest read in a room listing {size.listed}", samples, gate))
     return lines
 
 
