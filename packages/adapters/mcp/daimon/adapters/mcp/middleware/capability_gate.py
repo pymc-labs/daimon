@@ -8,7 +8,9 @@ tools/list is filtered for every caller except a chat-execution credential: the 
 checks this catalogue against its consent, less the tools Off at its place, which a template's
 allowlist leaves out (`turn/template_mcp.py`); Claude sessions hide them in their session
 config. Such a caller is refused at call time, and `search_tools` leaves them out of its
-results, so a feature that is Off here is not found (`_SEARCHING`).
+results, so a feature that is Off here is not found (`_SEARCHING`). A tool the search shows a
+chat by name (`listed_by_name`) leaves a chat's list where it is Off, so it is shown only where
+it works; a native turn is shown none of them.
 
 A tool whose setup this server lacks (`SERVER_SETUP`) leaves every list, that credential's too,
 and its call is refused as not set up: a worker can't judge that setup, and the server's
@@ -31,6 +33,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
 from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.core.capability_tools import listed_by_name
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.extend import Loaded
 from daimon.core.features.registry import FEATURES
@@ -430,7 +433,9 @@ class CapabilityGateMiddleware(Middleware):
             (k for k in GATED_KEYS if not server_setup_met(FEATURES[k], settings)), addons
         )
         tools = [t for t in tools if t.name not in unset or not _gated(t.name, addons)]
-        if _lists_everything(auth) and not _SEARCHING.get():
+        # The tools a chat is shown by name here (`listed_by_name`); a native turn has none.
+        named = listed_by_name(auth.platform) & {t.name for t in tools}
+        if _lists_everything(auth) and not _SEARCHING.get() and not named:
             return tools
         try:
             places = await caller_places(self._runtime, auth, None)
@@ -447,4 +452,7 @@ class CapabilityGateMiddleware(Middleware):
             (key for key in GATED_KEYS if any(hides_tools(place.get(key)) for place in found)),
             addons,
         )
+        if _lists_everything(auth) and not _SEARCHING.get():
+            # A chat's list stays whole but for a tool shown by name where it is Off.
+            off &= named
         return [t for t in tools if t.name not in off or not _gated(t.name, addons)]

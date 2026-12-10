@@ -195,12 +195,16 @@ async def _seen(
     tenant_id: uuid.UUID,
     platform: str,
 ) -> set[str]:
-    """The tools the model is shown by name, before any search."""
+    """The tools the model is shown by name, before any search: the server's list, and for a
+    Claude chat that list less what its session turns off. Both agree on Server history's: a
+    session that kept an older list still has it Off where it is Off."""
     _as(monkeypatch, tenant_id, **_claims(caller, tenant_id, platform))
     async with Client(server) as client:
         listed = {tool.name for tool in await client.list_tools()}
     if caller == "a Claude chat":
-        listed -= await _session_off(sessionmaker, tenant_id, platform)
+        session_off = await _session_off(sessionmaker, tenant_id, platform)
+        assert TOOL not in listed & session_off, "the server lists no tool its session has off"
+        listed -= session_off
     return listed
 
 
