@@ -97,14 +97,11 @@ async def traces(
     async with superuser(data_db.template.server, data_db.name) as su:
         scoped = set((await su.execute(text(_WORKSPACE_TABLES))).scalars())
         for qualified, table, column in (await su.execute(text(_TABLE_COLUMNS))).tuples():
-            where = " OR ".join(
-                f'CAST("{column}" AS text) ILIKE :n{i}' for i in range(len(needles))
-            )
-            args: dict[str, object] = {f"n{i}": f"%{n}%" for i, n in enumerate(needles)}
+            where = f'CAST("{column}" AS text) ILIKE ANY(:n)'
             if workspace is not None and qualified in scoped:
-                where = f"({where}) AND tenant_id = :w"
-                args["w"] = workspace
+                where += " AND tenant_id = :w"
             count = f"SELECT count(*) FROM {qualified} WHERE {where}"
+            args = {"n": [f"%{n}%" for n in needles], "w": workspace}
             if n := (await su.execute(text(count), args)).scalar_one():
                 found[f"{table}.{column}"] = n
     return found

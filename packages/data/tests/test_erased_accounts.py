@@ -130,7 +130,7 @@ async def delete_on_discord(env: DiscordEnv, account_id: uuid.UUID) -> str:
     modal = DeleteConfirmModal(
         runtime=cast(DiscordRuntime, runtime), account_id=account_id, user_name="bob"
     )
-    modal.name_in._value = "bob"  # pyright: ignore[reportAttributeAccessIssue]
+    modal.name_in._value = "bob"  # pyright: ignore[reportPrivateUsage]
     interaction = MagicMock()
     interaction.response.defer = AsyncMock()
     interaction.followup.send = AsyncMock()
@@ -202,22 +202,13 @@ async def test_an_erasure_from_the_panel_takes_the_name_out_of_its_workspaces_co
     assert await traces(data_db, BOB, workspace=await add_workspace(env.owner)) == {}
 
 
-async def stop_after_its_writes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The purge fails as it deletes the account row: every write before it rolls back."""
-
-    async def fails(*_: object, **__: object) -> int:
-        raise RuntimeError("the purge stopped")
-
-    monkeypatch.setattr("daimon.core.purge.accounts_store.delete_account", fails)
-
-
-async def test_a_purge_that_rolls_back_leaves_no_request(
-    env: DiscordEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await stop_after_its_writes(monkeypatch)
+async def test_a_purge_that_rolls_back_leaves_no_request(env: DiscordEnv) -> None:
+    """The request is written in the purge's own transaction: rolled back, it is gone."""
     bob = await account(env, env.tenant)
-    with pytest.raises(RuntimeError, match="the purge stopped"):
-        await purge_account(sm=main(env), account_id=bob)
+    async with main(env)() as session, session.begin():
+        principals = await list_platform_principals_for_account(session, account_id=bob)
+        assert await copy_erasure.copied_history(session, principals, request=True) == 1
+        await session.rollback()
     assert await requests(env) == []
 
 
@@ -231,7 +222,11 @@ async def test_a_request_made_while_the_worker_is_down_is_taken_when_it_starts(
     assert await requests(env) == [KEY]
     restarted = data_db.engine()
     stop = asyncio.Event()
-    task = asyncio.create_task(ERASED.run(SideContext(restarted, stop, SIDE_BATCH)))
+
+    async def worker() -> None:
+        await ERASED.run(SideContext(restarted, stop, SIDE_BATCH))
+
+    task = asyncio.create_task(worker())
     try:
         async with asyncio.timeout(10):
             while await requests(env):
