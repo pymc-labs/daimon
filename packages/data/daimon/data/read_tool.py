@@ -10,7 +10,8 @@ the caller builds it again. Main's facts are checked again after the last query
 
 With words to look for it searches instead, by their words alone, in the same transaction
 under the same read context. A period (``since``, ``until``) bounds either read by the days'
-time, and a room (``room``) keeps either to that room's days and its threads'. A read that
+time, and a room (``room``) keeps either to that room's days and its threads', or a thread's
+own id to that thread's. A read that
 found nothing also says where the copy of the asker's own server stands (``copy_state``), so
 an answer of nothing is never silent about a copy that is not readable at all; no other source
 of the workspace is ever spoken of (``asker_server``).
@@ -76,14 +77,17 @@ MAX_RECORDS = 20
 #: title and id within each time, which the LIMIT stops after the first few times. A subquery
 #: with ORDER BY is not pulled up, so both sorts stay below the join and the final ORDER BY
 #: adds none. A room (``:room``, None for every room) keeps the read to its days and its
-#: threads' (a key that continues with `/`), beside the period, before both sorts and the LIMIT.
+#: threads' (a key that continues with `/`), and a thread named by its own id to that thread's
+#: (the key that ends with `/` and the id), beside the period, before both sorts and the LIMIT.
 NEWEST = (
     "SELECT r.id, r.title, c.text FROM (SELECT id, title, occurred_at FROM ("
     f"SELECT id, title, occurred_at FROM {RECORDS_VIEW} "
     "WHERE occurred_at >= coalesce(:since, '-infinity'::timestamptz) "
     "AND occurred_at < coalesce(:until, 'infinity'::timestamptz) "
     "AND (CAST(:room AS text) IS NULL OR payload->>'room' = CAST(:room AS text) "
-    "OR starts_with(payload->>'room', CAST(:room AS text) || '/')) "
+    "OR starts_with(payload->>'room', CAST(:room AS text) || '/') "
+    "OR right(payload->>'room', length('/' || split_part(CAST(:room AS text), ':', 3))) "
+    "= '/' || split_part(CAST(:room AS text), ':', 3)) "
     "ORDER BY occurred_at DESC) t "
     "ORDER BY occurred_at DESC, title, id) r CROSS JOIN LATERAL ("
     f"SELECT string_agg(text, '' ORDER BY ord) AS text FROM {CHUNKS_VIEW} "
@@ -280,10 +284,11 @@ async def read_demo(
     blank one), the newest, with their text. With one (its first ``MAX_QUERY`` characters), the
     days whose words match it best, each with the part that matched. Either read keeps to the
     days in ``period`` and, with a ``room``, to the days of that room and of its threads (a key
-    that continues with `/`), inside the protected read, before sorting, ranking and the
-    limit. Main's facts are checked at the audience's own time (``use_time``). Nothing
-    returned, where the copy of the asker's server stands (``asker_server``) is read after the
-    release, in the same transaction. With no audience nothing is read and nothing is said
+    that continues with `/`), or, for a thread's own id, of that thread (a key that ends with
+    `/` and the id), inside the protected read, before sorting, ranking and the limit. Main's
+    facts are checked at the audience's own time (``use_time``). Nothing returned, where the
+    copy of the asker's server stands (``asker_server``) is read after the release, in the
+    same transaction. With no audience nothing is read and nothing is said
     about the copy.
 
     A ``room`` only narrows: each day still passes the same permission check, and what the

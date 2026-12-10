@@ -364,10 +364,11 @@ async def test_a_thread_is_its_own_room(world: World) -> None:
     assert await titles(world, "alice", WORLD.t1) == days(*TEAMS)
 
 
-#: general's thread, a private thread of general that only alice and bob read, and a room whose
-#: id begins with general's.
+#: general's thread, a private thread of general that only alice and bob read, a room whose
+#: id begins with general's, and a thread of team whose id ends with general's thread's.
 GENERAL_THREAD, PRIVATE_THREAD = WORLD.room("202", "302"), WORLD.room("202", "303")
 ANNEX = WORLD.room("2021")
+TEAM_THREAD = WORLD.room("201", "1302")
 #: Each room a day says "lantern" in, by its key: its name, its readers and the days.
 LANTERN_DAYS: Mapping[RoomKey, tuple[str, tuple[str, ...], tuple[int, ...]]] = {
     WORLD.general: ("general", WORLD.rooms[WORLD.general].readers, (1, 2)),
@@ -375,6 +376,7 @@ LANTERN_DAYS: Mapping[RoomKey, tuple[str, tuple[str, ...], tuple[int, ...]]] = {
     PRIVATE_THREAD: ("general-private", ("alice", "bob"), (4,)),
     ANNEX: ("general-annex", WORLD.rooms[WORLD.general].readers, (4,)),
     WORLD.team: ("team", WORLD.rooms[WORLD.team].readers, (6, 7)),
+    TEAM_THREAD: ("team-thread", WORLD.rooms[WORLD.team].readers, (6,)),
 }
 
 
@@ -478,6 +480,25 @@ async def test_a_room_whose_id_begins_another_rooms_selects_only_itself(world: W
         assert "general-annex 2026-12-04" not in shown, query
         annex = await in_room(world, "alice", alone, ANNEX, query=query)
         assert annex == ["general-annex 2026-12-04"], query
+
+
+async def test_a_threads_own_id_selects_that_thread_alone(world: World) -> None:
+    """A thread named by its own id, as a room is: general's thread reads its own day, not
+    general's or its private sibling's, and not team's thread, whose id ends with its id; team's
+    thread reads its own alone. carol, who does not read general's private thread, reads
+    nothing of it by its id, as alice and bob read it; newest or by words, each time."""
+    await stored_rooms(world)
+    alice, carol, bob = DM["alice"], DM["carol"], DM["bob"]
+    for query in (None, "lantern"):
+        thread = await in_room(world, "alice", alice, WORLD.room("302"), query=query)
+        assert thread == ["general-thread 2026-12-03"], query
+        suffixed = await in_room(world, "alice", alice, WORLD.room("1302"), query=query)
+        assert suffixed == ["team-thread 2026-12-06"], query
+        private = WORLD.room("303")
+        assert await in_room(world, "carol", carol, private, query=query) == [], query
+        for login, place in (("alice", alice), ("bob", bob)):
+            shown = await in_room(world, login, place, private, query=query)
+            assert shown == ["general-private 2026-12-04"], (login, query)
 
 
 #: A thread id the directory holds no room for in any channel, as Discord's directory holds

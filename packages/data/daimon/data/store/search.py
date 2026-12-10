@@ -116,11 +116,11 @@ async def rank_text(
 ) -> list[Hit]:
     """The days the open read context (``read_for``) shows whose words match ``query``, best
     first, at most ``limit``, from ``since`` (included) to ``until`` (not included) where
-    given, and of ``room`` and its threads where given: the database keeps to them before it
-    ranks and limits. Each chunk is matched by its own word handling (``stemmed``: English
-    stems; ``plain``: the words as written), with ``websearch_to_tsquery`` and scored by
-    ``ts_rank``; a day's best chunk stands for it, a tie going to the earlier chunk; days by
-    score, then title, then id.
+    given, and of ``room`` and its threads (or of the thread whose own id ``room`` names) where
+    given: the database keeps to them before it ranks and limits. Each chunk is matched by its
+    own word handling (``stemmed``: English stems; ``plain``: the words as written), with
+    ``websearch_to_tsquery`` and scored by ``ts_rank``; a day's best chunk stands for it, a tie
+    going to the earlier chunk; days by score, then title, then id.
     ``SearchRefused`` for a request the store will not run."""
     _checked(query, limit, since, until)
     try:

@@ -1,4 +1,4 @@
-"""data_search_room: a search by words can keep to one room and its threads.
+"""data_search_room: a search by words can keep to one room and its threads, or one thread.
 
 `data.chunk_search_v` gains `room_key`, the room each chunk's day was said in (its record's
 `payload->>'room'`, as `data.records_v` shows it), as its last column. The view is replaced in
@@ -6,8 +6,9 @@ place as its owner, the view owner, so its grants stay.
 
 `data.search_words(q, lim, since, until, room)` is the search with a room: as the search
 without one (`data_search_barrier`), and with `room` it matches, ranks and limits only the days
-of that room (its key exactly) and of its threads (a key that continues with `/`), beside the
-period, inside the protected relation. A null `room` keeps to no room. It runs with its
+of that room (its key exactly) and of its threads (a key that continues with `/`), or, when
+it names a thread by its own id, of that thread (a key that ends with `/` and the id), beside
+the period, inside the protected relation. A null `room` keeps to no room. It runs with its
 caller's rights, without JIT, and only the read role may run it. The search without a room
 keeps its signature and body for the previous release.
 
@@ -65,8 +66,12 @@ DECLARE
   -- above the barrier, where it cuts only after every readable chunk has been matched.
   lo timestamptz := coalesce(since, '-infinity');
   hi timestamptz := coalesce(until, 'infinity');
-  -- A thread's key is its room's, then `/` and the thread's id.
+  -- A thread's key is its room's, then `/` and the thread's id: the room's threads continue
+  -- its key, and a thread named by its own id (`<platform>:<workspace>:<id>`) is the one key
+  -- that ends with `/` and that id. The slash is part of each match, so no id matches as the
+  -- start or the end of another.
   threads text := room || '/';
+  thread text := '/' || split_part(room, ':', 3);
 BEGIN
   IF q IS NULL OR length(q) > 500 OR lim IS NULL OR lim < 0 OR lim > 100 OR since >= until THEN
     RAISE EXCEPTION 'search request refused' USING ERRCODE = 'DA004';
@@ -82,7 +87,8 @@ BEGIN
            ts_rank(w.tsv, CASE w.word_handling WHEN 'plain' THEN plain ELSE stemmed END) AS score
       FROM data.chunk_search_v w
      WHERE w.occurred_at >= lo AND w.occurred_at < hi
-       AND (room IS NULL OR w.room_key = room OR starts_with(w.room_key, threads))
+       AND (room IS NULL OR w.room_key = room OR starts_with(w.room_key, threads)
+            OR right(w.room_key, length(thread)) = thread)
        AND w.tsv @@ CASE w.word_handling WHEN 'plain' THEN plain ELSE stemmed END
      ORDER BY w.record_id, score DESC, w.ord, w.chunk_id) h
   ORDER BY h.score DESC, h.title, h.record_id
