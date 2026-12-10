@@ -23,6 +23,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 
 import pytest
 import pytest_asyncio
@@ -34,7 +35,7 @@ from daimon.core.ids import SourceId, TenantId
 from daimon.data import service
 from daimon.data.beats import READ_BEATS, Limits, WorkerPart, beat
 from daimon.data.connectors.discord import person_key
-from daimon.data.copy import DayWrite, Lease, Store, Worker
+from daimon.data.copy import DayWrite, Lease, RunEnd, Store, Worker
 from daimon.data.copy.schema import built_head
 from daimon.data.runners import SIDE_TASKS
 from daimon.data.service import (
@@ -557,10 +558,12 @@ async def test_failing_steps_are_counted_shown_and_reset_by_a_step_that_returns(
 
 
 async def test_a_copy_write_that_fails_is_logged_by_its_type_alone(
-    env: DiscordEnv, production_log: Callable[[], str]
+    env: DiscordEnv, production_log: Callable[[], str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A day's write that the database refuses, its statement holding what was copied: the
-    failed step is logged and counted, and no line holds the words."""
+    failed step is logged and counted, and no line holds the words. The failed run keeps its
+    source's lease, so the steps after it find nothing to run: the count stands, and the next
+    beat still reports it."""
 
     @dataclass
     class Refuses(Store):
@@ -570,13 +573,32 @@ async def test_a_copy_write_that_fails_is_logged_by_its_type_alone(
 
     store = Refuses(env.app, SETTINGS, now=env.clock.now)
     worker = quick(Worker(store, TOKEN, "w", transport=env.transport, runners=env.runners))
+    steps: list[str] = []
+    once = worker.once
 
-    async def failed() -> bool:
-        row = await beat_row(env, "w")
-        return row is not None and row[1] >= 1
+    async def counted() -> RunEnd | Literal["idle"]:
+        try:
+            end = await once()
+        except Exception:
+            steps.append("failed")
+            raise
+        steps.append(end)
+        return end
 
+    async def idle_after_the_failure() -> bool:
+        return "idle" in steps[steps.index("failed") :] if "failed" in steps else False
+
+    async def beat_again() -> bool:
+        return await beat_row(env, "w") is not None
+
+    monkeypatch.setattr(worker, "once", counted)
     async with start(env.app, worker):
-        await until(failed, "a failed write was reported")
+        await until(idle_after_the_failure, "a step found nothing to run after the failure")
+        async with env.owner.begin() as conn:
+            await conn.execute(text("DELETE FROM data.worker_beats WHERE worker = 'w'"))
+        await until(beat_again, "a beat after that step")
+        row = await beat_row(env, "w")
+        assert row is not None and row[1] == 1
     out = production_log()
     assert PLANTED not in out
     assert logged(out)["data.copy.step_failed"]["error_type"] == "DBAPIError"

@@ -5,9 +5,9 @@ give it back.
 longest ago first) and runs the first one it can lease. `loop` repeats it and sleeps `idle`
 seconds when nothing is due, or when a run committed no unit's outcome (`Store.progress`), so
 a source a fresh mark keeps due is not retried as fast as it answers; it counts the steps that
-raise in a row (`failed_steps`). `stop_now` ends the run in flight at its next boundary, and
-any later one at its first, so a stopping worker gives its lease back. The process around the
-loop is `daimon.data.service`'s. One run at a time per
+raise in a row (`failed_steps`), until a step runs a source. `stop_now` ends the run in flight
+at its next boundary, and any later one at its first, so a stopping worker gives its lease
+back. The process around the loop is `daimon.data.service`'s. One run at a time per
 worker; any number of workers, each with its own name. A source's provider (`kind`) picks
 its runner from `RUNNERS`; the runner does the work in the order of work every runner keeps
 and writes only through the `Store`, each write fenced.
@@ -146,7 +146,9 @@ class Worker:
     nap: Callable[[float], Awaitable[None]] | None = None
     """Waits `idle` seconds in `loop` (tests inject one); else the loop waits on its stop."""
     failed_steps: int = field(default=0, init=False)
-    """The loop's steps that raised in a row; a step that returns sets it back to 0."""
+    """The loop's steps that raised in a row. A step that ran a source sets it back to 0; one
+    that ran none (`idle`) leaves it, as the source a failed run leased stays held until its
+    lease lapses, so an idle step says nothing of whether the failure has passed."""
     stopping: bool = field(default=False, init=False)
     """Set by `stop_now`: no run goes past its first boundary."""
     built_for: str = field(default_factory=built_head)
@@ -259,17 +261,18 @@ class Worker:
 
     async def loop(self, stop: asyncio.Event) -> None:
         """Run until `stop` is set, sleeping `idle` seconds when nothing is due or a run
-        committed no unit's outcome. A step that fails is logged and counted, and the loop goes
-        on."""
+        committed no unit's outcome. A step that fails is logged and counted until a step runs
+        a source (`failed_steps`), and the loop goes on."""
         while not stop.is_set():
             before = self.store.progress
             try:
-                await self.once()
+                end = await self.once()
             except Exception as err:
                 self.failed_steps += 1
                 log_failure(log, "data.copy.step_failed", err, worker=self.name)
             else:
-                self.failed_steps = 0
+                if end != "idle":
+                    self.failed_steps = 0
             if self.store.progress == before:
                 await self._nap(stop)
 
