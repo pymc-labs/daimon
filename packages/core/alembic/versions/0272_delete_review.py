@@ -15,22 +15,31 @@ once; a refused bot credential is one durable stop.
 - `data.credential_state`: one row per bot credential, keyed by a fingerprint that cannot be
   turned back into it: when Discord refused it (401), and the stored back-off of the bot's own-id
   request, which has no rate budget. It holds no workspace: one credential serves every source.
+- Three rules, each written once here, for `due_sources`, the copy and its status alike:
+  `data.paused` (a mark Discord refused `PAUSE` times in a row waits for an operator) and
+  `data.room_paused` (so does every other read of its room); `data.held_days` (a held day is
+  a candidate with its `review` mark, approved or not, and marked when another mark names
+  its day or its whole room); `data.deletable_days` (what the run holding a lease may
+  remove: the approved days it read again and found gone, and the days no approval names
+  when removing all of those keeps the copy within `data.within_limit`, `data.review_limit`
+  of its baseline; a marked day never).
 - `data.due_sources` keeps every condition of `fair_order` and changes two: a source with an
-  approved day still held has work while that day's `review` mark may be tried, and a mark
-  Discord refused `PAUSE` times in a row is no longer work, nor is any other work of its room
-  (its marks, its listing, its found threads, its approved days), until an operator lets it
-  be tried again. A `review` mark alone wakes nothing.
+  approved held day, not marked, has work while that day's `review` mark may be tried, and a
+  paused room's work (its marks, its listing, its found threads, its approved days) is no
+  longer work until an operator lets it be tried again. A `review` mark alone wakes nothing.
 
 The per-source tables are deleted with their source, have row security on and forced with the
 write group's rule for the workspace the transaction names, and the definer reads both for
-`due_sources`. `credential_state` has no row rule and only the write group reads and writes it.
+`due_sources`. The rules' functions run with their caller's rights, the write group's and the
+definer's. `credential_state` has no row rule and only the write group reads and writes it.
 Every new table refuses TRUNCATE. No reader is granted anything.
 
 It is a contract change: it widens the CHECK on `day_marks`, which the previous release writes,
 and replaces `due_sources`, which it runs. The previous release's worker idles on this head
 (`data.schema_head()`); its reader of marks counts a `review` mark as a kind it cannot settle.
 The downgrade deletes every `review` mark, puts back the CHECK and `fair_order`'s
-`due_sources`, and drops the rest with its rows: held days show again until the copy reads them.
+`due_sources`, and drops the rest with its rows and the rules' functions: held days show again
+until the copy reads them.
 
 Role names take the optional prefix of `data_store` (`alembic -x role_prefix=<p>`).
 
@@ -58,9 +67,10 @@ MARK_KINDS = "('edit', 'delete', 'thread_gone', 'room_edit', 'room_delete', 'rev
 TABLES = ("review_candidates", "review_approvals", "credential_state")
 #: The tables that hold rows of one source.
 SOURCE_TABLES = ("review_candidates", "review_approvals")
-#: Refusals in a row after which a mark waits for an operator
-#: (`daimon.data.copy.state.FAIL_PAUSE`).
+#: Refusals in a row after which a mark waits for an operator (`data.paused`).
 PAUSE = 12
+#: The day of a whole-room or whole-thread mark (`daimon.core.directory.NO_DAY`).
+_NO_DAY = "DATE '1970-01-01'"
 #: Why a day is held (`daimon.data.copy.review.StageWhy`).
 _WHY = "('between', 'after_last', 'empty_day', 'room_gone')"
 
@@ -107,10 +117,82 @@ _TABLES: tuple[str, ...] = (
   updated_at timestamptz NOT NULL DEFAULT now())""",
 )
 
-#: `fair_order`'s body, with one more kind of work, an approved day still held whose `review`
-#: mark may be tried, which the copy reads again before it removes it, a mark's wait that ends
-#: only by an operator once it was refused `PAUSE` times, and a room with such a mark waking
-#: nothing until then. Nothing else changes.
+#: The rules, each one text, by signature: the copy, its status and `due_sources` call them.
+#: The first three have no settings, so the planner inlines them, and name all they call.
+RULES: tuple[tuple[str, str], ...] = (
+    (
+        "data.paused(integer)",
+        f"""CREATE FUNCTION data.paused(_refusals integer) RETURNS boolean
+  LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$ SELECT _refusals >= {PAUSE} $$""",
+    ),
+    (
+        "data.review_limit(bigint)",
+        """CREATE FUNCTION data.review_limit(_baseline bigint) RETURNS bigint
+  LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT least(greatest(200, CAST(ceil(_baseline * 0.10) AS bigint)), _baseline / 2) $$""",
+    ),
+    (
+        "data.within_limit(bigint, bigint, bigint)",
+        """CREATE FUNCTION data.within_limit(_stored bigint, _held bigint, _baseline bigint)
+  RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+  SELECT _stored - _held >= greatest(_baseline, _stored)
+                            - data.review_limit(greatest(_baseline, _stored)) $$""",
+    ),
+    (
+        "data.room_paused(uuid, text)",
+        """CREATE FUNCTION data.room_paused(_source uuid, _channel text) RETURNS boolean
+  LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+  SELECT EXISTS (SELECT 1 FROM data.day_marks x WHERE x.source_id = _source
+                  AND x.channel_id = _channel AND data.paused(x.refusals)) $$""",
+    ),
+    (
+        "data.held_days(uuid)",
+        f"""CREATE FUNCTION data.held_days(_source uuid)
+  RETURNS TABLE (record_id uuid, channel_id text, day date, stage bigint, why text,
+                 approved boolean, confirmed_in bigint, marked boolean, refusals integer,
+                 refused_at timestamptz)
+  LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+  SELECT c.record_id, c.channel_id, c.day, c.stage, c.why, a.record_id IS NOT NULL,
+         a.confirmed_in,
+         EXISTS (SELECT 1 FROM data.day_marks n WHERE n.source_id = c.source_id
+                  AND n.channel_id = c.channel_id AND n.kind <> 'review'
+                  AND n.day IN (c.day, {_NO_DAY})),
+         m.refusals, m.refused_at
+    FROM data.review_candidates c
+    JOIN data.day_marks m ON m.source_id = c.source_id AND m.channel_id = c.channel_id
+     AND m.day = c.day AND m.kind = 'review'
+    LEFT JOIN data.review_approvals a ON a.source_id = c.source_id
+     AND a.record_id = c.record_id AND a.stage = c.stage
+   WHERE c.source_id = _source $$""",
+    ),
+    (
+        "data.deletable_days(uuid, bigint)",
+        """CREATE FUNCTION data.deletable_days(_source uuid, _lease bigint)
+  RETURNS TABLE (record_id uuid, approved boolean)
+  LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $$
+  WITH held AS (SELECT * FROM data.held_days(_source)),
+       confirmed AS (SELECT h.record_id FROM held h WHERE h.approved AND NOT h.marked
+                      AND h.confirmed_in = _lease)
+  SELECT c.record_id, true FROM confirmed c
+  UNION ALL
+  SELECT h.record_id, false FROM held h
+   WHERE NOT h.approved AND NOT h.marked
+     AND EXISTS (SELECT 1 FROM held u WHERE NOT u.approved AND NOT u.marked)
+     AND (SELECT data.within_limit(k.stored - k.confirmed, k.unapproved,
+                                   greatest(w.high_water - k.confirmed, 0))
+            FROM data.source_work w,
+                 (SELECT (SELECT count(*) FROM data.records r WHERE r.source_id = _source)
+                           AS stored,
+                         (SELECT count(*) FROM confirmed) AS confirmed,
+                         (SELECT count(*) FROM held u WHERE NOT u.approved) AS unapproved) k
+           WHERE w.source_id = _source) $$""",
+    ),
+)
+
+#: `fair_order`'s body, with one more kind of work, an approved held day, not marked, whose
+#: `review` mark may be tried, which the copy reads again before it removes it, a mark's wait
+#: that ends only by an operator once it is paused, and a paused room waking nothing until
+#: then. Nothing else changes.
 _DUE = """CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
   RETURNS TABLE (tenant_id uuid, source_id uuid)
   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -133,11 +215,8 @@ _DUE = """CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
                      AND {mark_due} AND {mark})
           OR EXISTS (SELECT 1 FROM data.pending_threads p WHERE p.source_id = w.source_id
                      AND {pending_readable})
-          OR EXISTS (SELECT 1 FROM data.review_approvals a JOIN data.review_candidates c
-                       ON c.source_id = a.source_id AND c.record_id = a.record_id
-                       AND c.stage = a.stage JOIN data.day_marks m ON m.source_id = c.source_id
-                       AND m.channel_id = c.channel_id AND m.day = c.day AND m.kind = 'review'
-                     WHERE a.source_id = w.source_id AND {mark_due} AND {held_free}))
+          OR EXISTS (SELECT 1 FROM data.held_days(w.source_id) m
+                     WHERE m.approved AND NOT m.marked AND {mark_due} AND {held_free}))
    ORDER BY w.run_ended_at NULLS FIRST, w.source_id
 $$"""
 
@@ -164,32 +243,29 @@ def _earlier(name: str, sql: str) -> str:
     return found
 
 
-def _free(t: str, col: str) -> str:
-    """No mark of the room `{t}.{col}` waits for an operator: a paused room is asked nothing
+def _free(source: str, channel: str) -> str:
+    """The room is not paused: a paused room is asked nothing
     (`daimon.data.copy.next_work.NextWork.paused_rooms`), so its work wakes nothing."""
-    return (
-        f"NOT EXISTS (SELECT 1 FROM data.day_marks x WHERE x.source_id = {t}.source_id "
-        f"AND x.channel_id = {t}.{col} AND x.refusals >= {PAUSE})"
-    )
+    return f"NOT data.room_paused({source}, {channel})"
 
 
 def due_sql() -> str:
     """This migration's `due_sources`, with `fair_order`'s conditions filled in as it wrote
     them, a mark's wait (also where a whole-room delete holds its parent's listing) ending
-    only by an operator once it was refused `PAUSE` times, and no work of a room with such a
-    mark waking the source."""
+    only by an operator once it is paused, and no work of a paused room waking the source."""
     waited = _earlier("0266_fair_order", "_MARK_DUE")
-    mark_due = f"(m.refusals < {PAUSE} AND {waited})"
+    mark_due = f"(NOT data.paused(m.refusals) AND {waited})"
     delete_waits = _earlier("0266_fair_order", "_DELETE_WAITS")
     assert waited in delete_waits
     readable = _earlier("0266_fair_order", "_READABLE").format(t="p", col="thread_id")
+    mark = _earlier("0266_fair_order", "_MARK")
     pieces = {
-        "mark": f"{_earlier('0266_fair_order', '_MARK')} AND {_free('m', 'channel_id')}",
+        "mark": f"{mark} AND {_free('m.source_id', 'm.channel_id')}",
         "mark_due": mark_due,
         "delete_waits": delete_waits.replace(waited, mark_due),
-        "listing_free": _free("l", "parent_id"),
-        "pending_readable": f"{readable} AND {_free('p', 'thread_id')}",
-        "held_free": _free("c", "channel_id"),
+        "listing_free": _free("l.source_id", "l.parent_id"),
+        "pending_readable": f"{readable} AND {_free('p.source_id', 'p.thread_id')}",
+        "held_free": _free("w.source_id", "m.channel_id"),
     }
     return _DUE.format(**pieces)
 
@@ -204,6 +280,15 @@ def _make_due(sql: str, write: str, definer: str) -> None:
     op.execute(f"GRANT CREATE ON SCHEMA data TO {definer}")
     op.execute(f"ALTER FUNCTION {_DUE_SOURCES} OWNER TO {definer}")
     op.execute(f"REVOKE CREATE ON SCHEMA data FROM {definer}")
+
+
+def _make_rules(write: str, definer: str) -> None:
+    """The rules, each run with its caller's rights by the write group and the definer, whose
+    `due_sources` calls them; PUBLIC runs none."""
+    for signature, sql in RULES:
+        op.execute(sql)
+        op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
+        op.execute(f"GRANT EXECUTE ON FUNCTION {signature} TO {write}, {definer}")
 
 
 def upgrade() -> None:
@@ -233,6 +318,7 @@ def upgrade() -> None:
         op.execute(
             f"CREATE POLICY definer_read ON data.{table} FOR SELECT TO {definer} USING (true)"
         )
+    _make_rules(write, definer)
     _make_due(due_sql(), write, definer)
 
 
@@ -243,6 +329,8 @@ def downgrade() -> None:
     p = _prefix()
     write, definer = f"{p}daimon_data_write", f"{p}daimon_data_definer"
     _make_due(_earlier("0266_fair_order", "_DUE"), write, definer)
+    for signature, _ in reversed(RULES):
+        op.execute(f"DROP FUNCTION {signature}")
     for table in reversed(TABLES):
         op.execute(f"DROP TABLE data.{table}")
     op.execute("ALTER TABLE data.source_work DROP COLUMN high_water")

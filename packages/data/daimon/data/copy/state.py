@@ -71,12 +71,11 @@ MARK_CAP: Final = 8
 #: refusal after, to `MARK_WAIT_MAX`.
 MARK_WAIT: Final = timedelta(minutes=1)
 MARK_WAIT_MAX: Final = timedelta(minutes=15)
-#: A mark Discord refused this many times in a row waits for an operator (`daimon sources
+#: A mark `m` may be tried at `:now` (`Mark.due`; `data.due_sources` holds the same rule): a
+#: mark refused too often in a row (`data.paused`) waits for an operator (`daimon sources
 #: retry`), still owed and still hiding what it hid.
-FAIL_PAUSE: Final = 12
-#: A mark `m` may be tried at `:now` (`Mark.due`; `data.due_sources` holds the same rule).
 MARK_WAITED: Final = (
-    f"(m.refusals < {FAIL_PAUSE} AND (m.refusals < 2 OR m.refused_at IS NULL OR "
+    "(NOT data.paused(m.refusals) AND (m.refusals < 2 OR m.refused_at IS NULL OR "
     "m.refused_at + make_interval(secs => "
     f"least({MARK_WAIT_MAX.total_seconds()}, {MARK_WAIT.total_seconds()} "
     "* power(2, m.refusals - 2))) <= :now))"
@@ -285,6 +284,9 @@ class Mark(_Row):
     """Discord refused the read that was to clear it, the last time."""
     refusals: int = 0
     """How often Discord refused it; a fresh mark has none."""
+    paused: bool = False
+    """Refused too often in a row (`data.paused`, read with the row): tried again only once
+    an operator says so."""
 
     def due(self, now: datetime) -> bool:
         """Whether it may be tried now: never refused, refused once (the run that was refused
@@ -298,11 +300,6 @@ class Mark(_Row):
         doublings = min(self.refusals - 2, 10)  # 1,024 minutes is past the cap already
         wait = min(MARK_WAIT_MAX, MARK_WAIT * (1 << doublings))
         return self.refused_at + wait <= now
-
-    @property
-    def paused(self) -> bool:
-        """Refused `FAIL_PAUSE` times in a row: tried again only once an operator says so."""
-        return self.refusals >= FAIL_PAUSE
 
     @property
     def whole(self) -> bool:
@@ -323,6 +320,19 @@ class PendingThread(_Row):
     nobody and never due, and a run reads the thread again after its listings."""
     refused: bool = False
     """Discord refused its read for another reason: it stays owed, and status names it."""
+
+
+type PausedKind = MarkKind | Literal["review"]
+"""A paused mark's kind: one the copy settles, or a held day's hold."""
+
+
+@dataclass(frozen=True, slots=True)
+class PausedMark:
+    """A mark Discord refused too often in a row (`data.paused`): its room, day and kind."""
+
+    channel_id: str
+    day: date
+    kind: PausedKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,9 +375,9 @@ class Debts:
     owes Discord nothing for them, and a held day stays hidden after a publication."""
     approved: int = 0
     """Held days an operator approved for removal, which a run reads again first."""
-    held_paused: tuple[tuple[str, date], ...] = ()
-    """Approved held days (channel id, day) whose read Discord refused `FAIL_PAUSE` times in
-    a row: they wait for an operator (`daimon sources retry`)."""
+    paused: tuple[PausedMark, ...] = ()
+    """Every mark that waits for an operator (`data.paused`), a held day's and those of a
+    room the bot cannot read included: each pauses its room until `daimon sources retry`."""
 
     def none(self) -> bool:
         """Up to date: nothing is owed (the first copy is not a debt)."""
@@ -393,10 +403,6 @@ class Debts:
         if self.unknown_kinds:
             return _UNKNOWN_KINDS
         return _NO_ROOM_READ if self.no_room_read else None
-
-    def paused(self) -> tuple[Mark, ...]:
-        """The marks that wait for an operator (`Mark.paused`)."""
-        return tuple(m for m in self.marks if m.paused)
 
     def held(self) -> bool:
         """Whether something Discord refused or holds back is owed: a parent's listing held
@@ -458,8 +464,8 @@ class DayWrite:
     """Discord refused the day: its mark, with when, and no write of the day; it writes,
     deletes and moves nothing else (the unit's stamp moves the re-check past it)."""
     intermediate: bool = False
-    """A scan's day read again where it resumed, with more to come in the same unit: no
-    outcome of its own, so it is not stamped."""
+    """A day with more of its unit to come (a scan's day read again where it resumed, or a
+    day the sweep found after its own): no outcome of its own, so it is not stamped."""
 
     def __post_init__(self) -> None:
         if self.head is not None and not self.last:

@@ -10,13 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
 from typing import Final
 
 from daimon.data.copy import review_set
 from daimon.data.sources import words
 from daimon.data.sources.status import cannot_read_lines, held_rooms, late, room_names, work
-from daimon.data.sources.words import PausedKind
 from daimon.data.status import HEAD, Context, Line, Slot
 
 #: States with no schedule to be late on.
@@ -84,8 +82,8 @@ class RefusedPart:
 
 @dataclass(frozen=True, slots=True)
 class CredentialPart:
-    """Discord refused the bot's token (`credential.refused`, a problem): the command that
-    lifts the stop names the token's fingerprint, all 16 digits."""
+    """Discord refused the bot's token (`credential.refused`, a problem): put a new one in
+    place and clear the stop. The token is never named."""
 
     slot: Slot = "credential"
 
@@ -93,7 +91,7 @@ class CredentialPart:
         stop = at.credential
         if stop is None:
             return ()
-        text = words.credential_refused(stop.credential, stop.stopped_at)
+        text = words.credential_refused(stop.stopped_at)
         return (Line("credential.refused", "problem", text),)
 
 
@@ -119,30 +117,31 @@ class ReviewPart:
 class PlacePart:
     """Each thing Discord refused too many times in a row, which waits for an operator
     (`place.paused.<n>`, a problem): a day, a whole room or thread, saying when that also
-    keeps the room's threads from being listed, then each approved held day; each with the
-    command that lets the copy ask again."""
+    keeps the room's threads from being listed, or a held day; each with the command that lets
+    the copy ask again. A room the bot cannot read is named too: its mark waits for both."""
 
     slot: Slot = "place"
 
     async def lines(self, at: Context) -> Sequence[Line]:
-        paused = at.owed.paused()
-        if not paused and not at.owed.held_paused:
+        paused = at.owed.paused
+        if not paused:
             return ()
         names = await room_names(at.conn, at.source)
         listing = {p.parent_id for p in at.owed.parents}
-        found: list[tuple[str, PausedKind, date, bool]] = []
-        for m in paused:
-            lists = m.kind == "room_delete" and m.channel_id in listing
-            found.append((m.channel_id, m.kind, m.day, lists))
-        for c, day in at.owed.held_paused:
-            found.append((c, "review", day, False))
         return [
             Line(
                 f"place.paused.{n}",
                 "problem",
-                words.paused_line(at.guild, names.get(c, f"#{c}"), kind, day, c, lists=lists),
+                words.paused_line(
+                    at.guild,
+                    names.get(m.channel_id, f"#{m.channel_id}"),
+                    m.kind,
+                    m.day,
+                    m.channel_id,
+                    lists=m.kind == "room_delete" and m.channel_id in listing,
+                ),
             )
-            for n, (c, kind, day, lists) in enumerate(found)
+            for n, m in enumerate(paused)
         ]
 
 

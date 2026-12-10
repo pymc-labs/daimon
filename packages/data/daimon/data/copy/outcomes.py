@@ -191,7 +191,7 @@ class Outcomes(Leased):
         """One day, in one fenced transaction (`days.write_day`), stamped unless more of its
         unit follows (`DayWrite.intermediate`). Refused twice by a deadlock, its debt is the
         day's mark."""
-        exempt = "a resumed day read again, more of its unit to come"
+        exempt = "a day with more of its unit to come"
 
         async def body() -> None:
             async with self._fenced(lease, exempt=exempt if write.intermediate else None) as tx:
@@ -283,10 +283,17 @@ class Outcomes(Leased):
 
     async def review_gone(self, lease: Lease, day: ReviewDay) -> None:
         """An approved held day read again, and Discord still does not show it: its approval
-        is confirmed for this lease, for this run's `review_settle` to remove it."""
-        async with self._fenced(lease) as tx:
-            await review.confirm(tx.conn, lease.source, day, lease.epoch)
-            await self._stamp(tx, lease)
+        is confirmed for this lease, and the same write removes it with what else may go
+        (`review.settle`), so a run that ends after the read loses no confirmation. Refused
+        twice by a deadlock, the day stays held and approved, and the run skips its room."""
+
+        async def body() -> None:
+            async with self._fenced(lease) as tx:
+                await review.confirm(tx.conn, lease.source, day, lease.epoch)
+                await review.settle(tx.conn, lease.tenant, lease.source, lease.epoch)
+                await self._stamp(tx, lease)
+
+        await self._retried(lease, body, day.channel_id, None)
 
     async def review_refused(self, lease: Lease, day: ReviewDay) -> None:
         """Discord refused the read of an approved held day: its `review` mark counts the
@@ -296,9 +303,10 @@ class Outcomes(Leased):
             await self._stamp(tx, lease)
 
     async def review_settle(self, lease: Lease) -> int:
-        """The held days that may go now (`review.settle`), in one fenced write: the days
-        locked in id order, then removed. Refused twice by a deadlock, every day stays held and
-        approved, and the run asks no more of them (`SETTLE`). Returns the days removed."""
+        """A batch of the held days that may go now (`review.settle`), in one fenced write:
+        the work row FOR UPDATE, then one statement that decides and removes. Refused twice by
+        a deadlock, every day stays held and approved, and the run asks no more of them
+        (`SETTLE`). Returns the days removed."""
 
         async def body() -> int:
             async with self._fenced(lease) as tx:

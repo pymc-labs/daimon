@@ -186,7 +186,7 @@ def late(owed: Debts, work: Work, now: datetime | None) -> Late:
     """What is due and what is overdue, at `now` (the database's clock when None)."""
     at = work.now if now is None else now
     due = sum(1 for m in owed.marks if m.due(at))
-    paused = len(owed.paused())
+    paused = sum(1 for m in owed.marks if m.paused)
 
     def overdue(when: datetime | None) -> datetime | None:
         return when if when is not None and when + NEW_EVERY < at else None

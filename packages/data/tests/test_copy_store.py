@@ -21,7 +21,7 @@ import pytest
 import pytest_asyncio
 from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.config import Settings
-from daimon.core.directory import NO_DAY, MarkKind
+from daimon.core.directory import MarkKind
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_one
 from daimon.core.ids import RecordId, SourceId, TenantId, discord_room
@@ -32,7 +32,6 @@ from daimon.data.copy import (
     Debts,
     FeatureOff,
     Lease,
-    Mark,
     NoStore,
     Serving,
     Store,
@@ -559,8 +558,7 @@ async def test_a_refused_mark_wakes_by_one_rule_in_python_the_choice_and_due_sou
             n=refusals,
             a=at,
         )
-        mark = Mark(channel_id="1", day=NO_DAY, kind="room_delete", seq=1, refusals=refusals)
-        python = mark.model_copy(update={"refused_at": at}).due(now)
+        python = (await env.debts()).marks[0].due(now)
         woken = (env.tenant, env.source) in await store.due()
         lease = await store.take(env.tenant, env.source, "w1")
         assert lease is not None

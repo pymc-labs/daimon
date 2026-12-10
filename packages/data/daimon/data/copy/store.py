@@ -158,7 +158,7 @@ class Store(Outcomes, NextWork, Credentials):
             if row is None:
                 raise RuntimeError("the budget's take gave no row")
             if credential is not None and row.stopped:
-                raise CredentialStopped(credential)
+                raise CredentialStopped
             if not self._on(tenant, row.features):
                 raise FeatureOff(f"Demo chat is off in workspace {tenant}")
             return parse_draw(row.wait, row.why)

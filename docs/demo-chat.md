@@ -174,7 +174,8 @@ daimon sources approve-delete --guild <server id> --set <set>
 ```
 
 An approval covers only the days `review` showed. The copy reads each again first and keeps any
-day Discord shows again. When Discord refuses a read 12 times in a row, the copy asks nothing
+day Discord shows again. A removed day Discord shows later is copied again by itself. `review`
+says how long that takes for an old day. When Discord refuses a read 12 times in a row, the copy asks nothing
 more about that room until you say so. `status` names the room with the command to try again:
 
 ```bash
@@ -183,10 +184,10 @@ daimon sources retry --guild <server id> --room <room id>
 
 When Discord refuses the bot's token, every copy stops and makes no more requests, also after a
 restart. A worker still using that token stays stopped. Put a new token in place, then clear
-the stop with the fingerprint `status` printed:
+the stop of the token that was refused:
 
 ```bash
-daimon sources clear-stop --credential <fingerprint>
+daimon sources clear-stop
 ```
 
 Stopping the worker ends the run in flight and frees the server for another worker. A worker

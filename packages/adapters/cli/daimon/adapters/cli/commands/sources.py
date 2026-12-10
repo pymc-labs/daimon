@@ -9,8 +9,8 @@ start, and `purge --confirm <number>` deletes a retired one for good; `word-hand
 how the copy's words are matched by a search; `scrub --user <id>` takes a person's name and
 account out of the copied days and keeps their messages. `review` lists the days the copy
 holds because Discord no longer shows them, `approve-delete --set` removes exactly those,
-`retry --room` asks again about a room Discord refused too often, and
-`clear-stop --credential` clears the stop of a refused bot token once another is in place.
+`retry --room` asks again about a room Discord refused too often, and `clear-stop` clears
+the stop of the token that was refused once another is in place.
 None of the commands after `start` asks Discord or reads Demo chat. Every line printed lives
 in `daimon.data.sources.words`. A server's copy lives in the server's own workspace
 (`discord_workspace`), so with `--guild` that is the workspace, and a `--tenant` naming
@@ -67,9 +67,6 @@ _CONFIRM = typer.Option(
 )
 _SET = typer.Option(..., "--set", help="The code `review` showed for the held days.")
 _ROOM = typer.Option(..., "--room", help="The room's id, as `status` showed it.")
-_CREDENTIAL = typer.Option(
-    ..., "--credential", help="The bot token's 16-character code, as `status` showed it."
-)
 
 
 class NoDataStore(DaimonError):
@@ -162,12 +159,12 @@ def _say_now(line: str) -> None:
     console.print(line, markup=False)
 
 
-async def run_clear_stop(credential: str) -> None:
-    """`clear-stop`: on the deployment's store, in no workspace."""
+async def run_clear_stop() -> None:
+    """`clear-stop`: on the deployment's store, in no workspace, against its bot token."""
     settings = load_settings()
     current = None if settings.discord is None else settings.discord.bot_token
     async with _engines(settings) as (_, store):
-        lines = await clear(store, credential, current)
+        lines = await clear(store, current)
     _say(lines)
 
 
@@ -327,6 +324,6 @@ def retry_command(
 
 
 @sources_app.command("clear-stop")
-def clear_stop_command(credential: Annotated[str, _CREDENTIAL]) -> None:
-    """Clear the stop of a bot token Discord refused, once a new token is in place."""
-    run_cli(run_clear_stop(credential), console=console)
+def clear_stop_command() -> None:
+    """Clear the stop of the token that was refused, once a new bot token is in place."""
+    run_cli(run_clear_stop(), console=console)

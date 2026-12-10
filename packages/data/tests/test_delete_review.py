@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import hashlib
-import math
 import re
 import uuid
-from collections.abc import AsyncIterator, Collection, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -31,7 +32,8 @@ from daimon.core.ids import RoomKey, SourceId, TenantId
 from daimon.data.connectors.discord import planning_client
 from daimon.data.copy import (
     NEW_EVERY,
-    REVIEW_MIN,
+    SWEEP_GAP,
+    SWEEP_REST,
     ContinueAt,
     CredentialStopped,
     Fingerprint,
@@ -44,11 +46,13 @@ from daimon.data.copy import (
     fingerprint,
     forget_room,
     remove_days,
-    review_limit,
     review_set,
 )
 from daimon.data.copy import review as review_rule
-from daimon.data.copy.review import REVIEW_FRACTION, restore, stage
+from daimon.data.copy.next_work import SweepDay
+from daimon.data.copy.review import SETTLE, restore, stage
+from daimon.data.copy.state import Schedule
+from daimon.data.marks import MarkIn, write_marks
 from daimon.data.sources import commands, lifecycle, words
 from daimon.data.sources.commands import Place
 from daimon.data.sources.review import clear, retry, review
@@ -62,8 +66,10 @@ from daimon.testing.data_world import DataDb, open_bound
 from daimon.testing.discord_copy import DiscordEnv, discord_env
 from daimon.testing.discord_standin import GUILD as SERVER
 from daimon.testing.discord_standin import Answer
+from daimon.testing.migrations import load_migration
 from pydantic import SecretStr
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 TODAY = Clock().now().date()
@@ -71,8 +77,27 @@ TODAY = Clock().now().date()
 DAYS = tuple(TODAY - timedelta(days=n) for n in range(30, 20, -1))
 _RECORDS = "SELECT count(*) FROM data.records WHERE source_id = :s"
 _APPROVED = "SELECT record_id, stage FROM data.review_approvals WHERE source_id = :s"
-#: The rule without its half: "200 or a tenth" alone.
-_NO_HALF = lambda baseline: max(REVIEW_MIN, math.ceil(baseline * REVIEW_FRACTION))  # noqa: E731
+#: The store's rules, each one function (`delete_review`), by signature.
+RULES: dict[str, str] = dict(load_migration("delete_review").RULES)
+#: The delete limit without its half: "200 or a tenth" alone.
+_NO_HALF = (
+    "CREATE OR REPLACE FUNCTION data.review_limit(_baseline bigint) RETURNS bigint "
+    "LANGUAGE sql IMMUTABLE PARALLEL SAFE AS "
+    "$$ SELECT greatest(200, CAST(ceil(_baseline * 0.10) AS bigint)) $$"
+)
+
+
+@contextlib.asynccontextmanager
+async def rule_replaced(owner: AsyncEngine, signature: str, unsafe: str) -> AsyncIterator[None]:
+    """The store's rule `signature` replaced by `unsafe` for the block, then made again as the
+    migration makes it: the tests of a module run one at a time on their own database."""
+    async with owner.begin() as conn:
+        await conn.execute(text(unsafe))
+    try:
+        yield
+    finally:
+        async with owner.begin() as conn:
+            await conn.execute(text(RULES[signature].replace("CREATE ", "CREATE OR REPLACE ", 1)))
 
 
 @pytest_asyncio.fixture
@@ -223,20 +248,22 @@ class NoReread(Store):
         return removed
 
 
-@pytest.mark.parametrize(
-    ("limit", "expected"),
-    [(0, 0), (1, 0), (150, 75), (200, 100), (1_999, 200), (2_000, 200), (3_200, 320)]
-    + [(100_000, 10_000)],
-)
-def test_the_limit_is_the_smaller_of_half_and_the_larger_of_200_or_a_tenth(
-    limit: int, expected: int
+#: The delete limit by baseline: the smaller of half and the larger of 200 or a tenth.
+LIMITS = [(0, 0), (1, 0), (150, 75), (200, 100), (1_999, 200), (2_000, 200), (3_200, 320)] + [
+    (100_000, 10_000)
+]
+
+
+async def test_the_limit_is_the_smaller_of_half_and_the_larger_of_200_or_a_tenth(
+    env: CopyEnv,
 ) -> None:
-    assert review_limit(limit) == expected
+    for baseline, expected in LIMITS:
+        assert await env.value("SELECT data.review_limit(:b)", b=baseline) == expected, baseline
 
 
 @pytest.mark.parametrize("variant", ["held", "deletes-at-once", "no-half-limit"])
 async def test_a_room_discord_no_longer_shows_is_hidden_and_kept_beyond_the_limit(
-    env: CopyEnv, variant: str, monkeypatch: pytest.MonkeyPatch
+    env: CopyEnv, variant: str
 ) -> None:
     """`DeleteReview`, `DeleteReviewDirect`, `DeleteReviewBigCap`: a room gone takes the whole
     source, past half of it, so its days are hidden at once and kept through the next pass;
@@ -244,11 +271,13 @@ async def test_a_room_discord_no_longer_shows_is_hidden_and_kept_beyond_the_limi
     half, loses every day."""
     if variant == "deletes-at-once":
         env.store_type = DeletesAtOnce
-    if variant == "no-half-limit":
-        monkeypatch.setattr(review_rule, "review_limit", _NO_HALF)
     room = room_of(env)
     await env.settle()
-    await gone(env, room)
+    if variant == "no-half-limit":
+        async with rule_replaced(env.owner, "data.review_limit(bigint)", _NO_HALF):
+            await gone(env, room)
+    else:
+        await gone(env, room)
     assert await env.stored() == {}
     if variant != "held":
         assert await records(env) == 0, "the unsafe variant keeps nothing"
@@ -390,12 +419,16 @@ async def empty_then_approve(env: CopyEnv, room: Room) -> list[Msg]:
     return kept
 
 
-async def read_again(env: CopyEnv, store: Store) -> Lease:
-    """A run's reads of the approved days: each found gone and confirmed. Its lease."""
+async def confirmed_only(env: CopyEnv, store: Store) -> Lease:
+    """A run's confirmations of every approved day, written with no removal: as an earlier run
+    left them when its removal deadlocked twice (`SETTLE`). Its lease."""
     lease = await store.take(env.tenant, env.source, "w0")
     assert lease is not None
-    while isinstance(day := await store.next_review(lease, env.clock.now(), ()), ReviewDay):
-        await store.review_gone(lease, day)
+    skip = (SETTLE,)
+    while isinstance(day := await store.next_review(lease, env.clock.now(), skip), ReviewDay):
+        async with env.app.begin() as conn:
+            await scope(conn, env.tenant)
+            await review_rule.confirm(conn, env.source, day, lease.epoch)
     return lease
 
 
@@ -403,16 +436,16 @@ async def read_again(env: CopyEnv, store: Store) -> Lease:
 async def test_a_confirmation_counts_only_in_the_run_that_read_the_day(
     env: CopyEnv, variant: str
 ) -> None:
-    """`DeleteReviewStaleConfirm`: a run reads the approved days again while Discord answers
-    the room empty, and its worker stops before it removes them; then Discord shows the room
-    again. The next run reads each day again and keeps it. Taking an earlier run's
-    confirmation as its own deletes the room."""
+    """`DeleteReviewStaleConfirm`: a run confirms the approved days while Discord answers the
+    room empty and removes none; then Discord shows the room again. The next run reads each
+    day again and keeps it. Taking an earlier run's confirmation as its own deletes the
+    room."""
     if variant == "stale-confirmation":
         env.store_type = ConfirmationOutlivesItsLease
     room = room_of(env)
     await env.settle()
     kept = await empty_then_approve(env, room)
-    await read_again(env, env.store())
+    await confirmed_only(env, env.store())
     await env.expire()
     room.messages = kept
     await env.settle()
@@ -422,20 +455,158 @@ async def test_a_confirmation_counts_only_in_the_run_that_read_the_day(
     assert await env.stored() == env.world.expected() and await env.held() == set()
 
 
-async def test_a_mark_after_the_confirmation_keeps_its_day(env: CopyEnv) -> None:
-    """A run confirms the approved days as gone; before it removes them, the chat process
-    marks one of them. The removal passes that day over, and the mark's read keeps it."""
+class NoGapRead(Store):
+    """Unsafe: the sweep reads only its stored day, so a day the copy lacks between two
+    stored ones is never read."""
+
+    async def next_sweep(
+        self, lease: Lease, sch: Schedule, skip: Collection[str]
+    ) -> SweepDay | None:
+        got = await super().next_sweep(lease, sch, skip)
+        return None if got is None else got.model_copy(update={"through": got.day})
+
+
+@pytest.mark.parametrize("variant", ["recent", "old", "old-no-gap-read"])
+async def test_a_removed_day_discord_shows_again_is_copied_again(
+    env: CopyEnv, variant: str
+) -> None:
+    """A day removed after its read (here within the limit, with no approval), which Discord
+    then shows again, is copied again with no mark: a day of the re-check's window by the next daily pass, an older one by the sweep,
+    whose read of a stored day goes on to the room's next stored one. A sweep that reads
+    only stored days never finds it."""
+    if variant == "old-no-gap-read":
+        env.store_type = NoGapRead
+    days = DAYS if variant != "recent" else tuple(TODAY - timedelta(days=n) for n in (4, 3, 2))
+    room = room_of(env, days=days)
+    await env.settle()
+    back = days[1]
+    kept = [m for m in room.messages if m.day == back]
+    await emptied(env, room, [back])
+    assert (room.key, back) not in await env.stored()
+    room.messages = sorted([*room.messages, *kept], key=lambda m: m.id)
+    if variant == "recent":
+        env.clock.advance(timedelta(days=1))
+        await env.settle()
+        assert await env.stored() == env.world.expected()
+        return
+    env.clock.advance(SWEEP_REST)  # the sweep's rest after the first copy
+    for _ in range(2 * len(days)):
+        await env.settle()
+        env.clock.advance(SWEEP_GAP)
+    if variant == "old-no-gap-read":
+        assert (room.key, back) not in await env.stored()
+        return
+    assert await env.stored() == env.world.expected()
+
+
+async def test_a_mark_after_the_read_keeps_its_day(env: CopyEnv) -> None:
+    """Discord answers an approved day empty, and the chat process marks it before the read's
+    write: the write confirms it but removes it not, and the mark's read finds it again. Every
+    other day goes in its own read's write."""
     room = room_of(env)
     await env.settle()
     kept = await empty_then_approve(env, room)
     store = env.store()
-    lease = await read_again(env, store)
-    room.messages = kept
-    await env.mark("edit", room.channel_id, DAYS[0])
-    assert await store.review_settle(lease) == len(DAYS) - 1
+    lease = await store.take(env.tenant, env.source, "w0")
+    assert lease is not None
+    while isinstance(day := await store.next_review(lease, env.clock.now(), ()), ReviewDay):
+        if day.day == DAYS[0]:
+            room.messages = kept
+            await env.mark("edit", room.channel_id, DAYS[0])
+        await store.review_gone(lease, day)
+    assert await records(env) == 1
     await store.release(lease)
     await env.settle()
     assert (room.key, DAYS[0]) in await env.stored() and await env.held() == set()
+
+
+@pytest.mark.parametrize("variant", ["held-back", "fence-only"])
+async def test_no_mark_commits_while_a_batch_is_removed(env: CopyEnv, variant: str) -> None:
+    """A batch's removal takes the work row FOR UPDATE and decides and removes in one
+    statement: the chat process's writer of a mark, which takes the row FOR KEY SHARE, waits
+    for its commit, so no mark lands between the decision and the commit. With the fence's
+    lock alone, which changes no key, a mark commits in between."""
+    if variant == "fence-only":
+        fence = "UPDATE data.source_work SET lease_until = lease_until WHERE source_id = :s"
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(review_rule, "LOCK_WORK", text(fence))
+    else:
+        monkeypatch = None
+    room = room_of(env)
+    await env.settle()
+    await empty_then_approve(env, room)
+    lease = await confirmed_only(env, env.store())
+    mark = [MarkIn(room.channel_id, "edit", DAYS[0])]
+    try:
+        async with env.app.begin() as conn:
+            assert await review_rule.settle(conn, env.tenant, env.source, lease.epoch) == len(DAYS)
+            if variant == "fence-only":
+                assert await write_marks(env.app, env.tenant, GUILD, mark, SETTINGS) == 1
+                return
+            with pytest.raises(DBAPIError, match="lock"):
+                await write_marks(env.app, env.tenant, GUILD, mark, SETTINGS, lock_wait_ms=50)
+    finally:
+        if monkeypatch is not None:
+            monkeypatch.undo()
+    assert await records(env) == 0
+
+
+@dataclass
+class OneBatchARun(Store):
+    """A run's budget fits `reads` reads of approved days: the run ends after them."""
+
+    reads: int = 2
+
+    async def review_gone(self, lease: Lease, day: ReviewDay) -> None:
+        await super().review_gone(lease, day)
+        self.reads -= 1
+        if self.reads == 0 and self.deadline is not None:
+            self.deadline.end_now()
+
+
+@dataclass
+class SettlesLast(OneBatchARun):
+    """Unsafe: a run removes the days it confirmed only once it has read every approved day,
+    so an approval larger than one run is read again from the start by each."""
+
+    async def next_review(
+        self, lease: Lease, now: datetime, skip: Collection[str]
+    ) -> ReviewDay | Literal["settle"] | None:
+        async with self._begin(lease.tenant) as conn:
+            day = await review_rule.to_confirm(conn, lease.source, lease.epoch, now, sorted(skip))
+            if day is not None:
+                return day
+            due = await review_rule.settle_due(conn, lease.source, lease.epoch)
+        return "settle" if due and SETTLE not in skip else None
+
+    async def review_gone(self, lease: Lease, day: ReviewDay) -> None:
+        async with self._fenced(lease) as tx:
+            await review_rule.confirm(tx.conn, lease.source, day, lease.epoch)
+            await self._stamp(tx, lease)
+        self.reads -= 1
+        if self.reads == 0 and self.deadline is not None:
+            self.deadline.end_now()
+
+
+@pytest.mark.parametrize("variant", ["each-read", "settles-last"])
+async def test_an_approval_larger_than_one_run_finishes(
+    env: CopyEnv, variant: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Six days approved, three batches' worth, and a run that fits one batch of reads: each
+    read's write removes its day, so the approval is done in three runs. Removing only after
+    every day was read starts each run over and never finishes."""
+    monkeypatch.setattr(review_rule, "SETTLE_BATCH", 2)
+    env.store_type = SettlesLast if variant == "settles-last" else OneBatchARun
+    room = room_of(env, days=DAYS[:6])
+    await env.settle()
+    await empty_then_approve(env, room)
+    ends = await env.settle(limit=6) if variant == "each-read" else None
+    if ends is None:
+        with pytest.raises(AssertionError, match="still due"):
+            await env.settle(limit=6)
+        assert await records(env) == 6, "no run removed a day"
+        return
+    assert ends.count("continue") == 2 and await records(env) == 0
 
 
 async def test_the_limit_never_takes_an_approved_day_whose_read_was_refused(
@@ -540,6 +711,35 @@ async def test_a_paused_room_or_thread_says_what_discord_refused(env: CopyEnv) -
     assert all("1970" not in i.text for i in got.lines)
 
 
+async def test_a_mark_paused_in_a_room_the_bot_cannot_read_gives_retry(env: CopyEnv) -> None:
+    """A whole-room edit refused 11 times is refused once more with no access: the room
+    becomes one the bot cannot read and the mark pauses. Status still gives the paused line
+    with `retry --room`, as the run's pause counts it, and `retry` brings the room back once
+    the bot can read it."""
+    room = room_of(env)
+    await env.settle()
+    await env.mark("room_edit", room.channel_id)
+    await env.sql(
+        "UPDATE data.day_marks SET refusals = 11, refused_at = :a WHERE source_id = :s",
+        a=env.clock.now() - timedelta(hours=1),
+    )
+    room.refused = True
+    await env.settle()
+    state = "SELECT state FROM data.copy_positions WHERE source_id = :s AND channel_id = :c"
+    assert await env.value(state, c=room.channel_id) == "cannot_read"
+    assert await env.value("SELECT refusals FROM data.day_marks WHERE source_id = :s") == 12
+    got = await report(env)
+    line = words.paused_line(GUILD, f"#{room.channel_id}", "room_edit", NO_DAY, room.channel_id)
+    assert [i.text for i in got.lines if i.key.startswith("place.paused.")] == [line]
+    assert f"retry --guild {GUILD} --room {room.channel_id}" in line
+    room.refused = False
+    assert await retry(env.app, env.tenant, GUILD, room.channel_id) == words.retried(GUILD, 1)
+    await new_pass(env)
+    assert await env.value(state, c=room.channel_id) != "cannot_read"
+    assert await env.stored() == env.world.expected()
+    assert not [i for i in (await report(env)).lines if i.key.startswith("place.paused.")]
+
+
 async def test_a_day_staged_again_needs_its_own_approval(env: CopyEnv) -> None:
     """`DeleteReviewRestage`, `DeleteReviewByDay`: an approval names each day with the number
     it was held at. A day found again and held again has a new number, its old approval went
@@ -581,6 +781,7 @@ async def test_review_lists_by_room_and_the_digest_covers_every_day(env: CopyEnv
     assert lines[3] == (
         f"Remove them: daimon sources approve-delete --guild {GUILD} --set {held.digest}"
     )
+    assert lines[5].endswith("one a minute, which takes about 2 days here.")
 
 
 async def test_an_approval_while_a_source_purges_writes_nothing(env: CopyEnv) -> None:
@@ -692,10 +893,70 @@ def test_every_delete_of_marks_keeps_a_held_day_but_the_holds_own() -> None:
         assert "kind <> 'review'" in sql or (kinds and "review" not in kinds[1]), where
 
 
+#: Where each of the store's rules (`delete_review`'s functions) is called from: a paused
+#: mark, a paused room, the held days, and the days a run may remove.
+_RULE_CALLERS = {
+    "data.paused(": {
+        "copy/next_work.py",
+        "copy/publication.py",
+        "copy/state.py",
+        "sources/review.py",
+    },
+    "data.room_paused(": {"copy/next_work.py"},
+    "data.held_days(": {"copy/publication.py", "copy/review.py"},
+    "data.deletable_days(": {"copy/review.py"},
+}
+#: The writers of the held days' tables, which no other text reads.
+_HELD_WRITE = re.compile(r"(INSERT INTO|DELETE FROM|UPDATE) data\.review_(candidates|approvals)")
+
+
+def _texts() -> list[tuple[str, str]]:
+    """Every string in the code of `daimon.data` but a docstring, by module."""
+    found: list[tuple[str, str]] = []
+    for path in _DATA.rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+        found += [
+            (str(path.relative_to(_DATA)), node.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            if id(node) not in docs
+        ]
+    return found
+
+
+async def test_paused_held_and_removable_are_each_defined_once(env: CopyEnv) -> None:
+    """A paused mark, a paused room, the held days and the days a run may remove are each one
+    function of the store's. The copy's choice of work, its removal, status and `retry` call
+    them, and so does `data.due_sources`; no other text restates one: no count of refusals
+    against the pause, no read of the held tables but their writers', no test of a
+    confirmation's lease."""
+    texts = _texts()
+    callers = {rule: {m for m, t in texts if rule in t} for rule in _RULE_CALLERS}
+    assert callers == _RULE_CALLERS
+    for module, sql in texts:
+        assert not re.search(r"refusals\s*(>=|>|<=|<)\s*(?!2\b)\S", sql), module
+        tables = len(re.findall(r"data\.review_(candidates|approvals)\b", sql))
+        assert tables == len(_HELD_WRITE.findall(sql)), (module, sql)
+        assert "confirmed_in = :e" not in sql or sql.startswith("UPDATE"), (module, sql)
+    for path in _DATA.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Compare) and "refusals" in ast.unparse(node):
+                assert ast.unparse(node).endswith("refusals < 2"), (path, ast.unparse(node))
+    defined = "\n".join(RULES.values())
+    assert defined.count("_refusals >= ") == 1 and defined.count("confirmed_in = _lease") == 1
+    due = await env.value(
+        "SELECT pg_get_functiondef('data.due_sources(timestamptz)'::regprocedure)"
+    )
+    assert isinstance(due, str)
+    assert all(rule in due for rule in ("data.paused(", "data.room_paused(", "data.held_days("))
+    assert "review_approvals" not in due and "refusals >=" not in due
+
+
 #: The functions that may delete a stored record, and why.
 _DELETES_RECORDS = {
     "delete_records": "the store's one statement",
-    "remove_days": "the copy's one physical delete of a day: the limit's, an approval's, an "
+    "_remove": "the copy's one physical delete of a day: the limit's, an approval's, an "
     "operator's exclusion and a purge's",
     "flush_gone": "the generic connector run's, of a record its connector says is gone; the "
     "Discord copy never runs it",
@@ -703,9 +964,12 @@ _DELETES_RECORDS = {
 
 
 def test_every_physical_delete_goes_through_one_place() -> None:
-    """Only the functions listed call `delete_records` or delete a record themselves."""
+    """Only the functions listed call `delete_records` or delete a record themselves, in SQL
+    of their own or a module constant they name."""
+    constants = _sql_constants()
     found: set[str] = set()
     for path in _DATA.rglob("*.py"):
+        module = str(path.relative_to(_DATA))
         for fn in ast.walk(ast.parse(path.read_text())):
             if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
@@ -714,7 +978,9 @@ def test_every_physical_delete_goes_through_one_place() -> None:
                     getattr(node.func, "id", None),
                     getattr(node.func, "attr", None),
                 )
-                if called or "DELETE FROM data.records" in str(getattr(node, "value", "")):
+                named = isinstance(node, ast.Name) and constants.get((module, node.id), "")
+                sql = str(getattr(node, "value", "")) + (named or "")
+                if called or "DELETE FROM data.records" in sql:
                     found.add(fn.name)
     assert found == set(_DELETES_RECORDS)
 
@@ -744,14 +1010,15 @@ class NoStop(Store):
 
 @pytest.mark.parametrize("variant", ["stop", "no-stop"])
 async def test_a_401_stops_every_source_and_the_planning_call_and_survives_restart(
-    discord: DiscordEnv, variant: str
+    discord: DiscordEnv, variant: str, production_log: Callable[[], str]
 ) -> None:
     """Discord refuses the bot's token: the run stops, and so does every later pass before any
-    request, a new worker's too, and `start`'s planning call. The status prints the token's
-    fingerprint in the command that clears the stop. That command refuses while the token is
-    still the deployment's, and clears it once a new one is in place; a worker or `start`
-    still using the refused token stays stopped, and one with the new token copies. With no
-    stop every restart asks Discord again."""
+    request, a new worker's too, and `start`'s planning call. The status gives the command
+    that clears the stop, which takes nothing: it refuses while the refused token is still
+    the deployment's, and clears it once a new one is in place; a worker or `start` still
+    using the refused token stays stopped, and one with the new token copies. Neither token
+    nor its fingerprint shows in status, a command's words or the log. With no stop every
+    restart asks Discord again."""
     env, token = discord, _token()
     store = NoStop(env.app, SETTINGS, now=env.clock.now) if variant == "no-stop" else env.store()
     env.server.refused_tokens.add(token.get_secret_value())
@@ -766,19 +1033,43 @@ async def test_a_401_stops_every_source_and_the_planning_call_and_survives_resta
     on = _on(token)
     place = Place(env.tenant, SERVER, env.clock.now())
     started = await commands.start(on, place, env.app, [], transport=env.transport)
-    assert started == [words.credential_refused(fingerprint(token), None)]
+    assert started == [words.credential_refused(None)]
     assert len(env.server.log) == asked
-    status = commands.status_text(place, await commands.status(on, place, env.app))
-    printed = re.findall(r"clear-stop --credential (\S+)", "\n".join(status))
-    assert printed == [fingerprint(token)] and len(printed[0]) == 16
-    assert await clear(env.app, printed[0], token) == words.cleared_lines(printed[0], "in_use")
+    found = await commands.status(on, place, env.app)
+    status = commands.status_text(place, found)
+    assert any(line.endswith("then: daimon sources clear-stop") for line in status)
     new = _token()
-    assert await clear(env.app, printed[0], new) == words.cleared_lines(printed[0], "cleared")
+    said = [*started, *status, commands.status_json(found)]
+    said += await clear(env.app, token)
+    assert said[-len(words.cleared_lines("in_use")) :] == words.cleared_lines("in_use")
+    said += await clear(env.app, new)
+    assert said[-len(words.cleared_lines("cleared")) :] == words.cleared_lines("cleared")
+    assert await clear(env.app, new) == words.cleared_lines("not_stopped")
     assert await env.worker(token=token).once() == "stopped"
     assert await commands.start(on, place, env.app, [], transport=env.transport) == started
     assert len(env.server.log) == asked
     assert await env.once(env.worker(token=new)) in ("done", "continue")
     assert len(env.server.log) > asked
+    seen = "\n".join([*said, production_log()])
+    assert "data.credential.stopped" in seen
+    for planted in (token, new):
+        assert planted.get_secret_value() not in seen
+        assert fingerprint(planted) not in seen
+
+
+async def test_a_401_whose_count_cannot_be_written_still_stops(discord: DiscordEnv) -> None:
+    """Discord answers the bot's own id, then refuses the token on the next request, while
+    another transaction locks the refusal counter: the count times out, and the stop, written
+    first in its own transaction, is kept, so the run ends stopped and not to continue."""
+    env, token = discord, _token()
+    env.server.answers["channels"] = Answer(401, b'{"message": "401: Unauthorized", "code": 0}')
+    worker = env.worker(token=token, budget=0.3)
+    worker.statement_floor = 0.3
+    async with env.owner.begin() as locked:
+        await locked.execute(text("LOCK TABLE public.discord_rate_refusals IN EXCLUSIVE MODE"))
+        assert await env.once(worker) == "stopped"
+    assert await env.store().stopped(fingerprint(token))
+    assert ("channels", 401) in [(route, status) for _, route, status in env.server.log]
 
 
 class NoBound(Store):

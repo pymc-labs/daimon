@@ -17,9 +17,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
-from typing import Final, Literal
+from typing import Final
 
-from daimon.core.directory import MarkKind
+from daimon.data.copy.state import REWALK_DAYS, PausedKind
 from daimon.data.sources.plan import FORUM, MEDIA, Channel, SourcePlan
 from daimon.data.sources.status import HeldRoom, HeldWhat, SourceStatus
 from daimon.data.status import CLOSED, Closed, SourceState
@@ -97,35 +97,31 @@ def hidden(days: int, rooms: int) -> str | None:
     return f"{' and '.join(parts)} {verb} hidden until read again."
 
 
-def credential_refused(credential: str, since: datetime | None) -> str:
-    """Discord refused the bot's token: nothing is copied until an operator replaces it and
-    clears the stop, which names the token by its fingerprint."""
+def credential_refused(since: datetime | None) -> str:
+    """Discord refused the bot's token: nothing is copied until an operator puts a new one in
+    place and clears the stop. The token is never named."""
     when = "" if since is None else f" on {since:%d %b %H:%M} UTC"
     return (
         f"Discord refused the bot's token{when}, so no server is copied. Put a new bot token "
-        f"in place, then: daimon sources clear-stop --credential {credential}"
+        "in place, then: daimon sources clear-stop"
     )
 
 
-def credential_not_stopped(credential: str) -> list[str]:
-    return [f"The bot's token {credential} is not stopped; nothing changed."]
-
-
-def cleared_lines(credential: str, done: str) -> list[str]:
+def cleared_lines(done: str) -> list[str]:
     """What `clear-stop` says, by what it did (`daimon.data.copy.stop.Cleared`)."""
     match done:
         case "cleared":
             return [
-                f"Cleared the stop of the bot's token {credential}. A copy worker still using "
-                "it stays stopped."
+                "Cleared the stop of the token that was refused. A copy worker still using "
+                "that token stays stopped."
             ]
         case "in_use":
             return [
-                f"The bot's token {credential} is still the one in use. Put a new bot token "
-                "in place first, then run this again."
+                "The token that was refused is still the one in use. Put a new bot token in "
+                "place first, then run this again."
             ]
         case _:
-            return credential_not_stopped(credential)
+            return ["No bot token was refused; nothing changed."]
 
 
 def review_line(guild: str, n: int, limit: int, digest: str) -> str:
@@ -143,10 +139,6 @@ def review_removing(n: int) -> str:
     """Held days within the delete limit, which the copy removes at its next pass."""
     verb = "is" if n == 1 else "are"
     return f"{_days(n)} Discord no longer shows {verb} hidden, and removed at the next pass."
-
-
-type PausedKind = MarkKind | Literal["review"]
-"""What waits for an operator: a mark of its kind, or a held day whose read again was refused."""
 
 
 def paused_line(
@@ -170,9 +162,12 @@ def paused_line(
     )
 
 
-def review_lines(guild: str, days: Sequence[tuple[str, date, str]], digest: str) -> list[str]:
-    """What `review` shows: each held room with its days, and the command to remove them.
-    `days` is (room name, day, why) per held day."""
+def review_lines(
+    guild: str, days: Sequence[tuple[str, date, str]], digest: str, again: int
+) -> list[str]:
+    """What `review` shows: each held room with its days, the command to remove them, and how
+    long a removed day Discord shows again may take to be copied again (`again`, in days, for
+    an old one). `days` is (room name, day, why) per held day."""
     if not days:
         return [f"Server {guild} has no days held for review."]
     out = [f"Server {guild}: {_days(len(days))} Discord no longer shows are hidden and kept."]
@@ -183,6 +178,11 @@ def review_lines(guild: str, days: Sequence[tuple[str, date, str]], digest: str)
         out.append(f"  #{name}: {', '.join(held)}")
     out.append(f"Remove them: {_command('approve-delete', guild)} --set {digest}")
     out.append("The copy reads each day once more first, and keeps any it finds.")
+    out.append(
+        "If Discord shows a removed day again later, the copy copies it again by itself: "
+        f"a day of the last {REWALK_DAYS} days within a day, and an older one when the copy "
+        f"next re-reads old days, one a minute, which takes about {_days(again)} here."
+    )
     return out
 
 

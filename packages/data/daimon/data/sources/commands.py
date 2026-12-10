@@ -78,8 +78,8 @@ async def start(
         return words.not_in_server(guild)
     except ContinueAt as err:
         return words.wait_lines(f"{err.at:%H:%M}")
-    except CredentialStopped as err:
-        return [words.credential_refused(err.credential, None)]
+    except CredentialStopped:
+        return [words.credential_refused(None)]
     finally:
         await client.aclose()
     try:

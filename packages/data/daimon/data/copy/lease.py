@@ -13,6 +13,10 @@ agree on who holds it.
 
 The fence's UPDATE also holds the source's work row until the write commits, which is how a
 run's write of a debt is coordinated with `publish` (`CopyDebt.tla`, `PublishedAtBoundary`).
+It changes no key column, so its lock (FOR NO KEY UPDATE) waits for `publish`'s FOR UPDATE and
+holds it back, but not the chat process's writer of marks, whose FOR KEY SHARE it does not
+block (`daimon.data.marks`). A write that must decide against every mark committed takes the
+row FOR UPDATE as well (`review.settle`).
 Take and fence then read the source's state in a statement of their own: a source that is not
 live (`LIVE`: retired, purging or purged) is never taken, and a write to it is `LeaseLost`. A
 retire holds the work row to its commit, and an UPDATE that waited for it re-reads only the row

@@ -26,9 +26,11 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Final, Literal
+from typing import Final, Literal, NoReturn
 
 import httpx
+import structlog
+from daimon.core.data_store.failures import log_failure
 from daimon.core.errors import DaimonError
 from daimon.core.ids import BotId, TenantId
 from daimon.core.limits.discord_budget import DrawClass, Wait, bot_id, route_key
@@ -47,6 +49,8 @@ from daimon.data.copy import (
 )
 from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 from sqlalchemy.exc import DBAPIError
+
+log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 
 #: Discord's code for a channel that is gone for good.
 UNKNOWN_CHANNEL: Final = 10003
@@ -176,10 +180,17 @@ class DiscordClient:
             after = await self.store.bot_id_failed(self.credential)
             raise ContinueAt(after, "unavailable") from err
 
-    async def _stop(self, status: int) -> None:
-        """Discord refused the credential: stopped for every client, then `CredentialStopped`."""
+    async def _stop(self, status: int, bot: BotId | None = None) -> NoReturn:
+        """Discord refused the credential: stopped for every client, in a transaction of its
+        own, before the refusal is counted on the bot's budget (`bot`, once its id is known).
+        A count that fails is logged and the stop stands; either way `CredentialStopped`."""
         await self.store.stop(self.credential, status)
-        raise CredentialStopped(self.credential)
+        if bot is not None:
+            try:
+                await self.store.refusal(self.tenant, bot, status)
+            except DBAPIError as err:
+                log_failure(log, "data.discord.refusal_not_counted", err, level="warning")
+        raise CredentialStopped
 
     async def get(
         self, path: str, params: Mapping[str, str] | None = None, *, draw: DrawClass = "sync"
@@ -259,10 +270,10 @@ class DiscordClient:
         status = response.status_code
         if 200 <= status < 300:
             return response.content
-        if status in (401, 403):
-            await self.store.refusal(self.tenant, bot, status)
         if status == 401:
-            await self._stop(status)
+            await self._stop(status, bot)
+        if status == 403:
+            await self.store.refusal(self.tenant, bot, status)
         error = refusal(path, response)
         if error is not None:
             raise error

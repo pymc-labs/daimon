@@ -47,6 +47,9 @@ UNCOMPILED = (*PINNED, "jit=off")
 #: A function the planner inlines into a trigger's condition has no settings, since one stops
 #: the inlining, and names everything it calls by schema instead.
 INLINED: tuple[str, ...] = ()
+#: The copy's rules (`delete_review`) run with their caller's rights: the copy's, and the
+#: definer's `due_sources`.
+COPY_RULES = ("daimon_data_write", "daimon_data_definer")
 
 
 class Declared(NamedTuple):
@@ -85,6 +88,12 @@ DECLARED: dict[str, Declared] = {
         "daimon_data_definer", True, ("daimon_data_write",)
     ),
     "data.still_copying(uuid)": Declared("daimon_data_definer", True, ("daimon_data_write",)),
+    "data.paused(integer)": Declared(LOGIN, False, COPY_RULES, INLINED),
+    "data.review_limit(bigint)": Declared(LOGIN, False, COPY_RULES, INLINED),
+    "data.within_limit(bigint, bigint, bigint)": Declared(LOGIN, False, COPY_RULES, INLINED),
+    "data.room_paused(uuid, text)": Declared(LOGIN, False, COPY_RULES),
+    "data.held_days(uuid)": Declared(LOGIN, False, COPY_RULES),
+    "data.deletable_days(uuid, bigint)": Declared(LOGIN, False, COPY_RULES),
     "data.embedding_due()": Declared("daimon_data_definer", True, ("daimon_data_write",)),
     "data.schema_head()": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "

@@ -18,8 +18,9 @@ a repeat changes only `seq`, so a refusal and its count stay. Nothing else is wr
 The source's work row is the lock shared with `publish`. `hold_work` takes it FOR KEY SHARE,
 in `source_id` order, before any other row of the store, and the writer never upgrades it:
 
-- `publish` takes it FOR UPDATE, so it waits for a writer that holds it, and a writer waits
-  for `publish` at most `lock_wait_ms` per lock, then fails; its caller keeps the batch.
+- `publish` and the copy's removal of held days (`daimon.data.copy.review.settle`) take it
+  FOR UPDATE, so each waits for a writer that holds it, and a writer waits for either at most
+  `lock_wait_ms` per lock, then fails; its caller keeps the batch.
 - The worker's lease and fence update only non-key columns of the row, which KEY SHARE does
   not block. A mark committed after a read took its number outlives that read's commit, which
   deletes only older marks (`CopyLease.tla`).

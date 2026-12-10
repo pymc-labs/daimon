@@ -12,9 +12,9 @@ ends at one committed outcome, the start or end of a pass included, and that tra
 stamps it (`Store._stamp`): its kind goes to the back of the line and the kind's position
 moves past the item; a refusal's debt is written in it too. (5) A source is still copying
 before its first inventory, or while a recorded room is `scanning` or holds an unconfirmed
-no-access answer (`data.still_copying`). (6) Once nothing else is due, an approved held day is
-read again, one a unit, and then one unit removes the held days that may go
-(`daimon.data.copy.review`).
+no-access answer (`data.still_copying`). (6) Once nothing else is due, the held days that may
+go are removed, a batch a unit, before an approved held day is read again, one a unit; a day
+the read confirms goes in that unit's own write (`daimon.data.copy.review`).
 
 What it promises once no worker of an earlier version runs the source: a kind with a unit it
 can take (not skipped, held, refused or waiting) is served after at most two units of the
@@ -23,7 +23,8 @@ not rotated among their own kinds; a mark's retry waits are capped at fifteen mi
 while the source's continuation, earlier work and repeated refusal add to them; a first copy
 ends only when rooms stop being found and each scanning room is copied faster than it grows;
 a daily pass is bounded by eight days times the rooms recorded when it began; a deletion no
-mark announced, on an older day, is found only once the sweep reaches its day.
+mark announced, on an older day, is found only once the sweep reaches its day, and so is a day
+the copy lacks between two stored days of its room (one it removed that Discord shows again).
 
 A runner asks `choose` before each step and does what it names; the step itself is the
 runner's, against its provider. Both runners call this one function.
@@ -112,6 +113,9 @@ class Step:
     backfill's share of the budget."""
     held: ReviewDay | None = None
     """An approved held day to read again (`daimon.data.copy.review`)."""
+    through: date | None = None
+    """The sweep's read of `day` goes on to this day, the day before the room's next stored
+    one, and writes any day it finds between (`next_work.SweepDay`)."""
 
 
 _MARK_STEP: dict[MarkKind, StepKind] = {
@@ -191,9 +195,8 @@ async def _sweep(store: Store, lease: Lease, sch: Schedule, run: RunView, now: d
     nxt = await store.next_sweep(lease, sch, run.skip)
     if nxt is None:
         return Step("sweep_done", Serving("daily"))
-    room, day = nxt
-    serving = Serving("daily", room.room_key, day, sweep=True)
-    return Step("rewalk", serving, position=room, day=day)
+    serving = Serving("daily", nxt.room_key, nxt.day, sweep=True)
+    return Step("rewalk", serving, position=nxt, day=nxt.day, through=nxt.through)
 
 
 _KINDS: dict[Kind, _Pick] = {"copy": _copy, "new": _new, "daily": _daily}

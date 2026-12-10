@@ -19,13 +19,14 @@ from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.directory import DAY_KINDS, ROOM_KINDS
 from daimon.core.ids import SourceId
 from daimon.data.copy.state import (
-    FAIL_PAUSE,
     CannotRead,
     CannotReadReason,
     Debts,
     Mark,
     NotStarted,
     ParentListing,
+    PausedKind,
+    PausedMark,
     PendingThread,
 )
 from pydantic import BaseModel, ConfigDict
@@ -56,7 +57,7 @@ _PARENTS = (
 #: they wait for the room (`CopyDebt.tla`, `RowsOwe`).
 _MARKS = (
     "SELECT m.channel_id, m.day, m.kind, m.seq, m.walk_seq, m.walked_through, m.refused_at, "
-    "m.refusals "
+    "m.refusals, data.paused(m.refusals) AS paused "
     "FROM data.day_marks m WHERE m.source_id = :s AND NOT EXISTS (SELECT 1 FROM "
     "data.copy_positions c WHERE c.source_id = m.source_id AND c.channel_id = m.channel_id "
     "AND c.state = 'cannot_read') ORDER BY m.seq"
@@ -99,14 +100,12 @@ async def read_marks(
 
 
 _IN_REVIEW = (
-    "SELECT count(*) AS held, count(a.record_id) AS approved FROM data.review_candidates c "
-    "LEFT JOIN data.review_approvals a ON a.source_id = c.source_id "
-    "AND a.record_id = c.record_id AND a.stage = c.stage WHERE c.source_id = :s"
+    "SELECT count(*) AS held, count(*) FILTER (WHERE approved) AS approved FROM data.held_days(:s)"
 )
-#: The held days whose read Discord refused `FAIL_PAUSE` times in a row.
-_HELD_PAUSED = (
-    "SELECT channel_id, day FROM data.day_marks WHERE source_id = :s AND kind = 'review' "
-    f"AND refusals >= {FAIL_PAUSE} ORDER BY channel_id, day"
+#: Every paused mark, of any kind and any room.
+_PAUSED = (
+    "SELECT channel_id, day, kind FROM data.day_marks WHERE source_id = :s "
+    "AND data.paused(refusals) ORDER BY seq"
 )
 
 
@@ -117,11 +116,12 @@ class _InReview(BaseModel):
     approved: int
 
 
-class _HeldDay(BaseModel):
+class _Paused(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     channel_id: str
     day: date
+    kind: PausedKind
 
 
 class _WorkDebt(BaseModel):
@@ -139,8 +139,8 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
     """The one read of what a source owes, in the caller's transaction (its workspace named):
     its marks, its pending threads, the rooms whose no-access answer is unconfirmed, each
     parent owing a listing, a daily re-check under way or due by `now` (the database's
-    clock, read at this statement, when None) and not started, the days held for review, those
-    approved and those whose read is paused;
+    clock, read at this statement, when None) and not started, the days held for review and
+    those approved, and every paused mark;
     a server-wide refusal; and, owing nothing, the rooms the bot cannot read and whether it
     read none."""
     args = {"s": source}
@@ -150,7 +150,7 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
     pending = await all_rows(conn, PendingThread, PENDING, args)
     cannot_read = await all_rows(conn, CannotRead, _CANNOT_READ, args)
     held = await first_row(conn, _InReview, _IN_REVIEW, args)
-    held_paused = await all_rows(conn, _HeldDay, _HELD_PAUSED, args)
+    paused = await all_rows(conn, _Paused, _PAUSED, args)
     return Debts(
         first_copy=None if work is None else work.first_copy,
         parents=tuple(parents),
@@ -166,7 +166,7 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
         unknown_kinds=unknown_kinds,
         in_review=0 if held is None else held.held,
         approved=0 if held is None else held.approved,
-        held_paused=tuple((d.channel_id, d.day) for d in held_paused),
+        paused=tuple(PausedMark(p.channel_id, p.day, p.kind) for p in paused),
     )
 
 
