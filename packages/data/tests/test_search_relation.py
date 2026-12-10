@@ -7,21 +7,22 @@ from __future__ import annotations
 import ast
 import copy
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final, cast
 
 import pytest
+import pytest_asyncio
 from daimon.core.audience import AccessExpr, room_holder
 from daimon.core.ids import HolderKey, RecordId
 from daimon.data import read_tool
 from daimon.data.sources.word_handling import WordHandling, rewrite_words
-from daimon.data.store import SearchRefused, rank_text, reader_role
+from daimon.data.store import SearchRefused, rank_text, reader_role, use_role_prefix
 from daimon.data.store.search import REFUSED_STATE
 from daimon.testing.data_search import open_reader
 from daimon.testing.data_template import migrate
-from daimon.testing.data_world import DAY, DataDb, World
+from daimon.testing.data_world import DAY, DataDb, World, make_world
 from daimon.testing.migrations import load_migration
 from daimon.testing.world import WORLD
 from sqlalchemy import text
@@ -301,27 +302,42 @@ async def _plan_each(
         await conn.execute(text(f"RESET {name}"))
 
 
-async def test_no_step_that_depends_on_the_query_runs_before_a_hiding_condition(
-    world: World,
-) -> None:
+type Grid = Mapping[frozenset[HolderKey], Mapping[tuple[str, str], Plan]]
+ONE, BOTH = frozenset({OPEN}), frozenset({OPEN, CREW})
+
+
+@pytest_asyncio.fixture(scope="module")
+async def grid(data_db: DataDb) -> AsyncIterator[Grid]:
+    """The plans of the module's days, captured once: by what the reader holds (one room or
+    both), then by setting and shape. A test that changes a plan changes a copy."""
+    use_role_prefix(data_db.template.prefix)
+    app, owner = data_db.engine(), data_db.engine(data_db.template.migrate_role)
+    try:
+        world = await make_world(app, owner=owner)
+        await days(world)
+        yield {held: await plans(world, held) for held in (ONE, BOTH)}
+    finally:
+        await app.dispose()
+        await owner.dispose()
+
+
+def test_no_step_that_depends_on_the_query_runs_before_a_hiding_condition(grid: Grid) -> None:
     """For each query shape under each planner setting, and with one plan for every query, as
     a reader of one room and of all of them: every step that matches or ranks the words has
     every hiding condition below it or at it."""
-    await days(world)
-    for held in (frozenset({OPEN}), frozenset({OPEN, CREW})):
-        for case, plan in (await plans(world, held)).items():
+    for held in (ONE, BOTH):
+        for case, plan in grid[held].items():
             assert missing(plan) == set(), case
 
 
 @pytest.mark.parametrize("condition", list(HIDING))
-async def test_the_placement_checker_flags_each_missing_hiding_condition(
-    world: World, condition: str
+def test_the_placement_checker_flags_each_missing_hiding_condition(
+    grid: Grid, condition: str
 ) -> None:
     """Each plan with one hiding condition taken out of its scans: the checker names that
     condition, and no other, in every plan of the grid."""
-    await days(world)
     table, pattern = HIDING[condition]
-    for case, plan in (await plans(world, frozenset({OPEN}))).items():
+    for case, plan in grid[ONE].items():
         cut = copy.deepcopy(plan)
         for node in _nodes(cut):
             if node.get("Relation Name") == table:
@@ -331,25 +347,19 @@ async def test_the_placement_checker_flags_each_missing_hiding_condition(
         assert missing(cut) == {condition}, case
 
 
-async def test_search_statements_get_no_gather(world: World) -> None:
+def test_search_statements_get_no_gather(grid: Grid) -> None:
     """The read context is found by the backend's pid, which a worker does not share: even
     with workers forced, no search plan hands a step to one."""
-    await days(world)
-    forced = {
-        case: plan
-        for case, plan in (await plans(world, frozenset({OPEN}))).items()
-        if case[0] == "workers forced"
-    }
+    forced = {case: plan for case, plan in grid[ONE].items() if case[0] == "workers forced"}
     assert forced
     for case, plan in forced.items():
         assert not any(str(n["Node Type"]).startswith("Gather") for n in _nodes(plan)), case
 
 
-async def test_a_range_qual_sits_below_the_barrier(world: World) -> None:
+def test_a_range_qual_sits_below_the_barrier(grid: Grid) -> None:
     """The period cuts at the chunks' own scan, in every plan, the one for every query too:
     days outside it are never hidden and matched first."""
-    await days(world)
-    for case, plan in (await plans(world, frozenset({OPEN}))).items():
+    for case, plan in grid[ONE].items():
         cut = [
             n
             for n in _nodes(plan)
