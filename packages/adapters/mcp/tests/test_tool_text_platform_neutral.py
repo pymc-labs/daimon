@@ -150,6 +150,19 @@ def _texts(tool: Tool) -> list[str]:
     return [tool.name, tool.description or "", *_descriptions(tool.parameters)]
 
 
+_SERVER_HISTORY = (
+    "Server history copies Discord servers only. The words tell the model which tool answers "
+    "on Discord; a Slack or Teams turn reads them as not about its own place."
+)
+#: Deliberate mentions of one platform in a shared tool's text, each with its reason: the
+#: exact words allowed, which are taken out before the check.
+DELIBERATE: dict[str, tuple[str, str]] = {
+    "read_channel": ("On Discord, when Server history is available,", _SERVER_HISTORY),
+    "search_messages": ("On Discord, when Server history is available,", _SERVER_HISTORY),
+    "search_server_history": ("Search this Discord server's past messages", _SERVER_HISTORY),
+}
+
+
 def _foreign_names(texts: list[str], platform: str) -> list[str]:
     others = [app for app in _CHAT_APPS if app != platform]
     return [
@@ -179,7 +192,14 @@ async def test_a_turn_sees_no_other_chat_platform_in_its_tool_list(
 
     tools = _visible_on(list(await mcp.local_provider.list_tools()), platform)
     assert tools, platform
-    assert [t.name for t in tools if _foreign_names(_texts(t), platform)] == []
+
+    def texts(tool: Tool) -> list[str]:
+        words, _ = DELIBERATE.get(tool.name, ("", ""))
+        found = _texts(tool)
+        assert not words or any(words in text for text in found), f"stale: {tool.name}"
+        return [text.replace(words, "") if words else text for text in found]
+
+    assert [t.name for t in tools if _foreign_names(texts(t), platform)] == []
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack"])
