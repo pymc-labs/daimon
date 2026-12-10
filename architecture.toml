@@ -92,6 +92,7 @@ rules = [
     "Whether the person may read the target is settled before any lock, with one answer for each way it can fail, then held and decided again under the locks.",
     "A change has at most one undo in any state but failed: the journal's unique index decides, never a read before the write.",
     "The journal's rows are read and written only under the workspace a transaction names (`scope`); the app's group may add and settle rows but never delete one.",
+    "The data store's migration puts the trigger `change_journal_maker` on the journal: a row written for a person whose account was erased, or whose erasure waits, is written with `ERASED_MAKER` as its maker, under the workspace's erasure lock. Its function is in the store's schema, so it exists only where that schema does; `packages/core/tests/changes/test_journal_triggers.py` lists every trigger on the table.",
 ]
 start_at = [
     { change = "What a tool's declaration makes the runner do: act, act and offer an undo, or refuse", files = ["packages/core/daimon/core/changes/decide.py"] },

@@ -25,6 +25,7 @@ Changes a tool makes for a person: the decision from the tool's declaration, the
 - Whether the person may read the target is settled before any lock, with one answer for each way it can fail, then held and decided again under the locks.
 - A change has at most one undo in any state but failed: the journal's unique index decides, never a read before the write.
 - The journal's rows are read and written only under the workspace a transaction names (`scope`); the app's group may add and settle rows but never delete one.
+- The data store's migration puts the trigger `change_journal_maker` on the journal: a row written for a person whose account was erased, or whose erasure waits, is written with `ERASED_MAKER` as its maker, under the workspace's erasure lock. Its function is in the store's schema, so it exists only where that schema does; `packages/core/tests/changes/test_journal_triggers.py` lists every trigger on the table.
 - Follow the [rules for new code](../../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../../architecture.toml).
 

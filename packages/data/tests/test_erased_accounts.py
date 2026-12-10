@@ -29,8 +29,9 @@ from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import purge as purge_module
 from daimon.core.audience import AudienceContext, room_holder, scope
 from daimon.core.changes import ERASED_MAKER
+from daimon.core.changes.journal import Entry, record
 from daimon.core.data_store import erasure as copy_erasure
-from daimon.core.ids import TenantId, discord_room, person_identity
+from daimon.core.ids import RecordId, TenantId, discord_room, person_identity
 from daimon.core.privacy import collect_purge_preview, copied_history_done, copied_history_lines
 from daimon.core.purge import AccountPurgeFailed, purge_account
 from daimon.core.stores.identity import (
@@ -38,6 +39,7 @@ from daimon.core.stores.identity import (
     list_platform_principals_for_account,
 )
 from daimon.data.connectors.discord import person_key
+from daimon.data.demo_edit import NewTitle
 from daimon.data.read_tool import HIDDEN, DemoRead, read_demo
 from daimon.data.service import SIDE_BATCH, SideContext
 from daimon.data.sources import commands, erased, lifecycle, words
@@ -56,7 +58,8 @@ from daimon.testing.discord_standin import GUILD, Extra, day_of_id
 from daimon.testing.migrations import load_migration
 from daimon.testing.world import WORLD
 from sqlalchemy import event, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 ROOM = "201"
 BOB = WORLD.people["bob"].discord_id
@@ -505,6 +508,32 @@ _HOLD_DAY = (
 )
 
 
+async def test_an_erasure_runs_whole_under_the_logins_that_run_it(env: DiscordEnv) -> None:
+    """No superuser: main's login purges, the store's login reads, as its reader role, and runs
+    the copy worker. From the purge's commit no read shows a day that names bob, and the
+    status counts the request; the worker's removal still finds and rewrites his days, and
+    the copy writes them again, so every day reads again, none naming him, and nothing is
+    hidden any more."""
+    await readable(env)
+    before = await read(env)
+    assert names_bob(before) and before.notice() == ()
+    await purge_account(sm=main(env), account_id=await account(env, env.tenant))
+    during = await read(env)
+    assert len(during.records) < len(before.records) and not names_bob(during)
+    assert during.notice() == (HIDDEN,)
+    place = Place(env.tenant, GUILD, env.clock.now())
+    [found] = await commands.status(SETTINGS, place, env.app)
+    assert [line.key for line in found.lines if line.key.startswith("erasure.")] == [
+        "erasure.waiting"
+    ]
+    assert await take_erasures(env.app) and await requests(env) == []
+    assert not await naming(env)
+    await env.until_done()
+    after = await read(env)
+    assert [r.id for r in after.records] == [r.id for r in before.records]
+    assert not names_bob(after) and after.notice() == ()
+
+
 def test_the_scrub_the_reader_and_the_status_ask_the_one_lookup() -> None:
     """The days a removal rewrites and the days a read withholds come from one function: the
     scrub's lookup, the status's count and the reader's rule each name it."""
@@ -545,6 +574,51 @@ async def test_a_change_journaled_across_the_erasure_never_keeps_the_id(
     await env.sql(_JOURNAL, target="after", m=KEY)
     makers = "SELECT array_agg(DISTINCT maker) FROM public.change_journal WHERE tenant_id = :t"
     assert await env.value(makers, t=env.tenant) == [ERASED_MAKER]
+
+
+_TRIGGERS = (
+    "SELECT t.tgname, n.nspname FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid "
+    "JOIN pg_namespace n ON n.oid = p.pronamespace "
+    "WHERE t.tgrelid = 'public.change_journal'::regclass AND NOT t.tgisinternal"
+)
+
+
+async def test_without_the_stores_schema_the_journal_is_written_as_before(data_db: DataDb) -> None:
+    """The store's schema holds the function of each trigger on main's change journal:
+    `change_journal_maker`, which the store's migration puts there, and the refusal of a
+    TRUNCATE that main's own migration puts there. Without that schema, as on a database with
+    main's schema and not the store's, the table has no trigger, and a change is journaled as
+    before: no error, and its maker as given. The superuser drops the schema in a transaction
+    it rolls back, so the module's database keeps it; the change is journaled as the app's
+    login."""
+    t = data_db.template
+    su = create_async_engine(
+        t.server.set(drivername="postgresql+asyncpg", database=data_db.name), poolclass=NullPool
+    )
+    bob = person_identity("discord", GUILD, BOB)
+    tenant = TenantId(uuid.uuid4())
+    entry = Entry(
+        tenant, "rename_day", "rename", RecordId(uuid.uuid4()), bob, "restore",
+        NewTitle.of("Plan"), datetime.now(UTC),
+    )  # fmt: skip
+    try:
+        async with su.connect() as conn:
+            got = set((await conn.execute(text(_TRIGGERS))).tuples())
+            assert got == {("change_journal_maker", "data"), ("change_journal_truncate", "data")}
+            await conn.execute(text("SET LOCAL lock_timeout = '5s'"))
+            await conn.execute(text("DROP SCHEMA data CASCADE"))
+            assert list((await conn.execute(text(_TRIGGERS))).tuples()) == []
+            await conn.execute(
+                text("INSERT INTO tenants (id, platform, external_id) VALUES (:i, 'discord', :e)"),
+                {"i": tenant, "e": str(tenant)},
+            )
+            await conn.execute(text(f'SET LOCAL ROLE "{t.app_role}"'))
+            change = await record(conn, entry, state="confirmed", before=None, after=None)
+            maker = text("SELECT maker FROM public.change_journal WHERE id = :i")
+            assert (await conn.execute(maker, {"i": change})).scalar() == bob.key()
+            await conn.rollback()
+    finally:
+        await su.dispose()
 
 
 async def test_deleting_a_workspace_takes_its_waiting_requests_with_it(
