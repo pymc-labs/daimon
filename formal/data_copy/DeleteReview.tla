@@ -7,9 +7,13 @@ EXTENDS Naturals, FiniteSets
 (* read of a day Discord still has). Evidence never deletes: it STAGES the *)
 (* day (a candidate row with a staging number and a `review` mark that     *)
 (* hides it). Physical removal is a separate step: within the limit        *)
-(* without an operator (`PlanSettle`, `CommitSettle`), beyond it only on   *)
-(* an approval of exactly the set shown, each approved day read again      *)
-(* first (`Approved`).                                                     *)
+(* without an operator (`PlanSettle`, `CommitSettle`, never a day an      *)
+(* approval names), beyond it only on an approval of exactly the set       *)
+(* shown: each approved day is read again (`ReRead`), and a later step     *)
+(* deletes it (`DeleteApproved`) only in the lease that read it and with   *)
+(* no newer mark on it. Between the two a worker may crash, the lease pass *)
+(* on, and Discord show the day again (`Reappear` with the chat process's  *)
+(* mark; without one only between runs, at `Take`).                        *)
 (*                                                                         *)
 (* The rule (production: min(max(200, a tenth of the baseline), half the   *)
 (* baseline); here Lim = min(Cap, baseline div 2)): across runs, restarts  *)
@@ -30,13 +34,15 @@ EXTENDS Naturals, FiniteSets
 (*  ByCount              an approval records how many, not which            *)
 (*  ByDay                an approval names the day, not the staging number  *)
 (*  Reconfirm=FALSE      an approved day is deleted without a fresh read    *)
+(*  TiedConfirm=FALSE    a confirmation outlives its lease and later marks  *)
 (*  SmallRule=FALSE      the limit is Cap whatever the size (a source under *)
 (*                       Cap days can lose everything)                      *)
 (*  Fence=FALSE          a stale worker's plan commits                      *)
 (***************************************************************************)
 
 CONSTANTS Days, Cap, Staged, PerRun, QuietResets, ReviewIsOrdinaryMark, ByCount, ByDay,
-          Reconfirm, SmallRule, Fence, MaxStg, MaxTakes, MaxReal, MaxQuiet
+          Reconfirm, TiedConfirm, SmallRule, Fence, MaxStg, MaxTakes, MaxReal, MaxBack,
+          MaxQuiet
 
 Workers == {1, 2}
 Min(a, b) == IF a < b THEN a ELSE b
@@ -58,13 +64,21 @@ VARIABLES
     epoch,     \* the lease's number
     owner,     \* the worker that took it (0: none yet)
     plan,      \* worker -> [epoch, days, cnt] a plan read, not yet committed
+    conf,      \* day -> the lease that read it again and found it gone (0: none)
+    marked,    \* days with a chat mark newer than the last read
     delPair,   \* history: <<day, staging number>> pairs deleted on an approval
     apprHist,  \* history: every pair an approval ever named
     wrongDel,  \* history: days deleted while Discord still had them
-    takes, real, quiets
+    wrongAppr, \* history: days deleted on an approval while Discord had them
+    settledAppr, \* history: approved days the limit removed
+    takes, real, back, quiets
 
 vars == <<stored, held, gone, hw, cand, stages, appr, apprN, view, viewN, epoch, owner, plan,
-          delPair, apprHist, wrongDel, takes, real, quiets>>
+          conf, marked, delPair, apprHist, wrongDel, wrongAppr, settledAppr, takes, real, back,
+          quiets>>
+
+\* The fields nothing but the operator and an approval's steps change.
+rest == <<conf, marked, wrongAppr, settledAppr, back>>
 
 NONE == [epoch |-> 0, days |-> {}, cnt |-> 0]
 
@@ -77,8 +91,9 @@ Init ==
     /\ cand = [d \in Days |-> 0] /\ stages = [d \in Days |-> 0]
     /\ appr = {} /\ apprN = 0 /\ view = {} /\ viewN = 0
     /\ epoch = 0 /\ owner = 0 /\ plan = [w \in Workers |-> NONE]
-    /\ delPair = {} /\ apprHist = {} /\ wrongDel = {}
-    /\ takes = 0 /\ real = 0 /\ quiets = 0
+    /\ conf = [d \in Days |-> 0] /\ marked = {}
+    /\ delPair = {} /\ apprHist = {} /\ wrongDel = {} /\ wrongAppr = {} /\ settledAppr = {}
+    /\ takes = 0 /\ real = 0 /\ back = 0 /\ quiets = 0
 
 \* --- Discord and the lease ---------------------------------------------
 
@@ -87,8 +102,18 @@ RealDelete(d) ==
     /\ gone' = gone \cup {d} /\ real' = real + 1
     /\ UNCHANGED <<stored, held, hw, cand, stages, appr, apprN, view, viewN, epoch, owner,
                    plan, delPair, apprHist, wrongDel, takes, quiets>>
+    /\ UNCHANGED rest
 
-\* A run starts: a new lease number (and a stale worker's plan is now stale).
+\* Discord shows a day again while a run may be going: the chat process marks it.
+Reappear(d) ==
+    /\ back < MaxBack /\ d \in gone
+    /\ gone' = gone \ {d} /\ marked' = marked \cup {d} /\ back' = back + 1
+    /\ UNCHANGED <<stored, held, hw, cand, stages, appr, apprN, view, viewN, epoch, owner,
+                   plan, delPair, apprHist, wrongDel, takes, real, quiets, conf, wrongAppr,
+                   settledAppr>>
+
+\* A run starts: a new lease number (and a stale worker's plan is now stale). Between runs
+\* (the last one crashed or ended) Discord may have shown a day again with no mark.
 \* ReviewIsOrdinaryMark: the hold is consumed here like an edit mark.
 \* PerRun: the baseline is taken again from what is stored now.
 Take(w) ==
@@ -97,8 +122,11 @@ Take(w) ==
     /\ held' = IF ReviewIsOrdinaryMark THEN held \ Cands(cand) ELSE held
     /\ hw' = IF PerRun THEN Cardinality(stored) ELSE hw
     /\ plan' = [plan EXCEPT ![w] = NONE]
-    /\ UNCHANGED <<stored, gone, cand, stages, appr, apprN, view, viewN, delPair,
-                   apprHist, wrongDel, real, quiets>>
+    /\ \E b \in SUBSET gone :
+         /\ Cardinality(b) <= MaxBack - back
+         /\ gone' = gone \ b /\ back' = back + Cardinality(b)
+    /\ UNCHANGED <<stored, cand, stages, appr, apprN, view, viewN, delPair,
+                   apprHist, wrongDel, real, quiets, conf, marked, wrongAppr, settledAppr>>
 
 \* --- Evidence: stage it (or, unsafe, delete) ------------------------------
 
@@ -116,33 +144,50 @@ Stage(w, d) ==
               /\ UNCHANGED <<held, cand, stages>>
     /\ UNCHANGED <<gone, hw, appr, apprN, view, viewN, epoch, owner, plan, delPair, apprHist,
                    takes, real, quiets>>
+    /\ UNCHANGED rest
 
 \* The worker reads a held day and Discord has it: the fresh copy is written, the
-\* candidate (its approvals with it) and its hold go. The only way a held day shows again.
+\* candidate (its approvals with it), its confirmation, any mark on it and its hold go. The
+\* only way a held day shows again.
 Restore(w, d) ==
     /\ owner = w
     /\ cand[d] > 0 /\ d \notin gone
     /\ cand' = [cand EXCEPT ![d] = 0]
     /\ held' = held \ {d}
+    /\ conf' = [conf EXCEPT ![d] = 0] /\ marked' = marked \ {d}
     /\ UNCHANGED <<stored, gone, hw, stages, appr, apprN, view, viewN, epoch, owner, plan,
-                   delPair, apprHist, wrongDel, takes, real, quiets>>
+                   delPair, apprHist, wrongDel, takes, real, back, quiets, wrongAppr,
+                   settledAppr>>
+
+\* A marked day's read finds it still gone: the mark is answered.
+MarkGone(w, d) ==
+    /\ owner = w /\ d \in marked /\ d \in gone
+    /\ marked' = marked \ {d}
+    /\ UNCHANGED <<stored, held, gone, hw, cand, stages, appr, apprN, view, viewN, epoch, owner,
+                   plan, conf, delPair, apprHist, wrongDel, wrongAppr, settledAppr, takes, real,
+                   back, quiets>>
 
 \* --- Settling: without an operator, within the limit --------------------
 
-\* The worker reads what is held and how much is stored (one step) ...
+InAppr(d) == <<d, cand[d]>> \in appr
+Unapproved == {d \in Cands(cand) : ~InAppr(d)}
+
+\* The worker reads what is held and no approval names, and how much is stored (one step) ...
 PlanSettle(w) ==
     /\ owner = w
-    /\ Cands(cand) # {}
-    /\ plan' = [plan EXCEPT ![w] = [epoch |-> epoch, days |-> Cands(cand),
+    /\ Unapproved # {}
+    /\ plan' = [plan EXCEPT ![w] = [epoch |-> epoch, days |-> Unapproved,
                                     cnt |-> Cardinality(stored)]]
     /\ UNCHANGED <<stored, held, gone, hw, cand, stages, appr, apprN, view, viewN,
                    epoch, owner, delPair, apprHist, wrongDel, takes, real, quiets>>
+    /\ UNCHANGED rest
 
 \* ... then commits (the fence: the lease's number is still its own, which in the code is
-\* the UPDATE of the work row that the whole transaction starts with).
+\* the UPDATE of the work row that the whole transaction starts with; an approval takes the
+\* same row, so the commit sees it).
 CommitSettle(w) ==
     LET p == plan[w]
-        ds == IF Fence THEN p.days \cap Cands(cand) ELSE p.days \cap stored
+        ds == IF Fence THEN p.days \cap Unapproved ELSE p.days \cap stored
         ok == IF Fence THEN Cardinality(stored \ ds) + Lim(hw) >= hw
                        ELSE p.cnt - Cardinality(p.days) + Lim(hw) >= hw
     IN /\ p.days # {} /\ ok
@@ -150,10 +195,12 @@ CommitSettle(w) ==
        /\ stored' = stored \ ds
        /\ held' = held \ ds
        /\ cand' = [d \in Days |-> IF d \in ds THEN 0 ELSE cand[d]]
+       /\ conf' = [d \in Days |-> IF d \in ds THEN 0 ELSE conf[d]]
        /\ wrongDel' = wrongDel \cup {d \in ds \cap stored : d \notin gone}
+       /\ settledAppr' = settledAppr \cup {d \in ds : cand[d] > 0 /\ InAppr(d)}
        /\ plan' = [plan EXCEPT ![w] = NONE]
        /\ UNCHANGED <<gone, hw, stages, appr, apprN, view, viewN, epoch, owner, delPair,
-                      apprHist, takes, real, quiets>>
+                      apprHist, takes, real, quiets, marked, wrongAppr, back>>
 
 \* --- The operator ------------------------------------------------------------
 
@@ -162,6 +209,7 @@ Review ==
     /\ view' = Pairs(cand) /\ viewN' = Cardinality(Cands(cand))
     /\ UNCHANGED <<stored, held, gone, hw, cand, stages, appr, apprN, epoch, owner, plan,
                    delPair, apprHist, wrongDel, takes, real, quiets>>
+    /\ UNCHANGED rest
 
 Approve ==
     /\ view # {}
@@ -169,28 +217,54 @@ Approve ==
     /\ apprHist' = apprHist \cup view
     /\ UNCHANGED <<stored, held, gone, hw, cand, stages, view, viewN, epoch, owner, plan,
                    delPair, wrongDel, takes, real, quiets>>
+    /\ UNCHANGED rest
 
-\* The worker settles an approval: each named candidate is read again; a day Discord still
-\* has is written (restored); a day it no longer has is deleted, and the baseline falls by
-\* those. ByCount: any candidates up to the count. ByDay: a candidate of the named day,
-\* whatever its staging number. Reconfirm = FALSE: no fresh read.
-Approved(w) ==
+\* --- An approval's two steps --------------------------------------------------
+
+\* Whether an approval covers day d. ByCount: any day while the count lasts. ByDay: an
+\* approval of the day, whatever its staging number.
+Covered(d) ==
+    IF ByCount THEN apprN > 0
+    ELSE IF ByDay THEN \E k \in 1..MaxStg : <<d, k>> \in appr
+    ELSE InAppr(d)
+
+\* A confirmation the delete may act on. TiedConfirm: read in this lease, with no mark since.
+Confirmed(d) == IF TiedConfirm THEN conf[d] = epoch /\ d \notin marked ELSE conf[d] > 0
+
+\* The worker reads an approved day again (one with a mark waits for the mark's own read):
+\* Discord has it, and it is written (restored); else this lease confirms it.
+ReRead(w, d) ==
+    /\ Reconfirm /\ owner = w
+    /\ cand[d] > 0 /\ Covered(d) /\ d \notin marked /\ ~Confirmed(d)
+    /\ IF d \in gone
+         THEN /\ conf' = [conf EXCEPT ![d] = epoch]
+              /\ UNCHANGED <<cand, held>>
+         ELSE /\ cand' = [cand EXCEPT ![d] = 0] /\ held' = held \ {d}
+              /\ conf' = [conf EXCEPT ![d] = 0]
+    /\ UNCHANGED <<stored, gone, hw, stages, appr, apprN, view, viewN, epoch, owner, plan,
+                   marked, delPair, apprHist, wrongDel, wrongAppr, settledAppr, takes, real,
+                   back, quiets>>
+
+\* A later step of the worker deletes approved days, each confirmed (Reconfirm = FALSE: no
+\* fresh read at all), and the baseline falls by them.
+DeleteApproved(w) ==
     /\ owner = w
-    /\ (appr # {} \/ apprN > 0)
     /\ \E ds \in SUBSET Cands(cand) :
          /\ ds # {}
-         /\ IF ByCount THEN Cardinality(ds) <= apprN
-            ELSE IF ByDay THEN \A d \in ds : \E k \in 1..MaxStg : <<d, k>> \in appr
-            ELSE \A d \in ds : <<d, cand[d]>> \in appr
-         /\ LET dead == IF Reconfirm THEN ds \cap gone ELSE ds
-            IN /\ stored' = stored \ dead
-               /\ held' = held \ ds
-               /\ cand' = [d \in Days |-> IF d \in ds THEN 0 ELSE cand[d]]
-               /\ delPair' = delPair \cup {<<d, cand[d]>> : d \in dead}
-               /\ wrongDel' = wrongDel \cup {d \in dead : d \notin gone}
-               /\ hw' = hw - Cardinality(dead)
-    /\ appr' = {} /\ apprN' = 0
-    /\ UNCHANGED <<gone, stages, view, viewN, epoch, owner, plan, apprHist, takes, real, quiets>>
+         /\ IF ByCount THEN Cardinality(ds) <= apprN ELSE \A d \in ds : Covered(d)
+         /\ Reconfirm => \A d \in ds : Confirmed(d)
+         /\ stored' = stored \ ds
+         /\ held' = held \ ds
+         /\ cand' = [d \in Days |-> IF d \in ds THEN 0 ELSE cand[d]]
+         /\ conf' = [d \in Days |-> IF d \in ds THEN 0 ELSE conf[d]]
+         /\ delPair' = delPair \cup {<<d, cand[d]>> : d \in ds}
+         /\ wrongDel' = wrongDel \cup {d \in ds : d \notin gone}
+         /\ wrongAppr' = wrongAppr \cup {d \in ds : d \notin gone}
+         /\ hw' = hw - Cardinality(ds)
+         /\ appr' = {p \in appr : p[1] \notin ds}
+         /\ apprN' = IF ByCount THEN apprN - Cardinality(ds) ELSE apprN
+    /\ UNCHANGED <<gone, stages, view, viewN, epoch, owner, plan, marked, apprHist,
+                   settledAppr, takes, real, back, quiets>>
 
 \* QuietResets only: after a quiet window with nothing held the baseline is taken anew.
 Quiet ==
@@ -198,16 +272,17 @@ Quiet ==
     /\ hw' = Cardinality(stored) /\ quiets' = quiets + 1
     /\ UNCHANGED <<stored, held, gone, cand, stages, appr, apprN, view, viewN, epoch, owner, plan,
                    delPair, apprHist, wrongDel, takes, real>>
+    /\ UNCHANGED rest
 
 Next ==
-    \/ \E d \in Days : RealDelete(d)
+    \/ \E d \in Days : RealDelete(d) \/ Reappear(d)
     \/ \E w \in Workers : Take(w)
-    \/ \E w \in Workers, d \in Days : Stage(w, d)
-    \/ \E w \in Workers, d \in Days : Restore(w, d)
+    \/ \E w \in Workers, d \in Days : Stage(w, d) \/ Restore(w, d) \/ MarkGone(w, d)
     \/ \E w \in Workers : PlanSettle(w)
     \/ \E w \in Workers : CommitSettle(w)
     \/ Review \/ Approve
-    \/ \E w \in Workers : Approved(w)
+    \/ \E w \in Workers, d \in Days : ReRead(w, d)
+    \/ \E w \in Workers : DeleteApproved(w)
     \/ Quiet
 
 Spec == Init /\ [][Next]_vars
@@ -237,5 +312,12 @@ ApprovalOnlyWhatShown == delPair \subseteq apprHist
 \* A day Discord still has is deleted only within the unapproved allowance: an approval
 \* reads each day again and never adds to what wrong evidence can cost.
 WrongDeletesBounded == Cardinality(wrongDel) <= Meant(Cardinality(Days))
+
+\* An approval deletes only what Discord no longer has: each day is read again in the lease
+\* that deletes it, with no mark since.
+ApprovalDeletesOnlyGone == wrongAppr = {}
+
+\* The limit never removes a day an approval names: such a day waits for its fresh read.
+SettleSkipsApproved == settledAppr = {}
 
 =============================================================================
