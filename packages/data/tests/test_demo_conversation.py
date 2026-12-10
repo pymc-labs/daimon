@@ -53,6 +53,9 @@ CRYPTO_KEY = "ZGVtby1vbmx5LWtleS1kZW1vLW9ubHkta2V5LTAxMjM="
 REQUIRE_VECTOR = os.environ.get("DAIMON_REQUIRE_VECTOR") == "1"
 STARTS_WITHIN = 60.0
 """Seconds the server and the stand-in have to answer."""
+STOPS_WITHIN = 2.0
+"""Seconds a process has to stop before it is killed: the stand-in gives a request it still
+holds one of them (`timeout_graceful_shutdown`)."""
 #: The stand-in's server: four days of four messages in each room the proof asks about,
 #: ending on 1 December. Each room's day is a request the copy's budget paces (two a second).
 STANDIN_WORLD = (
@@ -128,12 +131,12 @@ def _spawn(args: list[str], log: Path, env: Mapping[str, str]) -> subprocess.Pop
 
 
 def _stop(*processes: subprocess.Popen[bytes] | None) -> None:
-    """Each process stopped, and killed if it has not stopped within 10 seconds."""
+    """Each process stopped, and killed if it has not stopped within `STOPS_WITHIN`."""
     for process in processes:
         if process is not None and process.poll() is None:
             process.terminate()
             try:
-                _ = process.wait(timeout=10)
+                _ = process.wait(timeout=STOPS_WITHIN)
             except subprocess.TimeoutExpired:
                 process.kill()
                 _ = process.wait(timeout=10)
