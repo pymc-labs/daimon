@@ -293,7 +293,7 @@ async def test_the_scripted_conversation_holds_against_a_booted_server(booted: B
     done = await converse([DEFAULT_SCRIPT], booted.stack)
     calls = [c for turn in Script.load().turns for c in turn.calls]
     # Each call not offered is compared with one call of a name the server does not have.
-    assert len(done.refused) == sum(c.refused + c.not_offered for c in calls)
+    assert len(done.refused) == sum(bool(c.refused) + c.not_offered for c in calls)
     _logged_only_refusals(booted, done.refused)
 
 

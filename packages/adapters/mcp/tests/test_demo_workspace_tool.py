@@ -1008,15 +1008,13 @@ class Rig:
 
     async def link(self, to: IdentityRef | None) -> None:
         """Link alice to ``to`` at the notes tool, or unlink her there (None)."""
-        alice = self.ws.members["alice"].id
+        tenant, alice = TenantId(self.ws.tenant.id), AccountId(self.ws.members["alice"].id)
         async with self.main.begin() as session:
             if to is None:
-                assert await unlink_account(session, self.ws.tenant.id, alice, NOTES, "")
+                assert await unlink_account(session, tenant, alice, NOTES, "")
             else:
-                assert isinstance(
-                    await link_account(session, self.ws.tenant.id, alice, to, came_from="test"),
-                    Link,
-                )
+                made = await link_account(session, tenant, alice, to, came_from="test")
+                assert isinstance(made, Link)
 
     async def cli(self, os_user: str | None) -> None:
         """Give alice the command-line principal ``os_user``, or take hers away (None)."""
@@ -1041,7 +1039,7 @@ class Rig:
         (``<family>:<label>`` to groups) and its add-on families."""
         accounts = {name: row.id for name, row in self.ws.members.items()}
         new = NewRevision(
-            tenant_id=self.ws.tenant.id, revision=revision, parent=revision - 1 or None,
+            tenant_id=TenantId(self.ws.tenant.id), revision=revision, parent=revision - 1 or None,
             body={"tool_families": families or []},
             groups={g: [accounts[p] for p in people] for g, people in groups.items()},
             readers=readers or {}, people={}, digest=f"d{revision}", applied_by="test",
@@ -1096,7 +1094,9 @@ async def _linked(rig: Rig) -> None:
 
 
 async def _with_cli(rig: Rig) -> None:
-    await _held(rig, HELD_BY_CLI, person_holder(cli_identity(rig.ws.tenant.id, "alice-os")))
+    await _held(
+        rig, HELD_BY_CLI, person_holder(cli_identity(TenantId(rig.ws.tenant.id), "alice-os"))
+    )
     await rig.cli("alice-os")
 
 

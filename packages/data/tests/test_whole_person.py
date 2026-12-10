@@ -19,6 +19,7 @@ from daimon.core.audience import (
     AccessExpr,
     AudienceContext,
     FamilyBinding,
+    IdentityFacts,
     decide,
     group_holder,
     load_identity_facts,
@@ -268,6 +269,7 @@ async def test_a_change_after_the_facts_statement_is_refused_at_that_reads_relea
     await main.apply({"finance": ["bob"]})
     bob = await audience_of(world, "bob", DM["bob"])
     shown: set[str] = set()
+    facts = IdentityFacts()
     with pytest.raises(StaleRead):
         async with (
             stale_reads(),
