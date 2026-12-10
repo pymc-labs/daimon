@@ -54,8 +54,9 @@ Six models of the copy of a Discord server into the data store:
   is not told.
   Not modelled: search ranking, chunk text, more than two days, a server-wide refusal, the
   Demo chat check (modelled in `ReadFence`), the kinds of mark (the policy hides every kind
-  but the ones it names), an unconfirmed no-access answer (`Refuse` confirms at once), or
-  first-copy scheduling. `Retire`, `Purge` and `Resume` are the
+  but the ones it names), an unconfirmed no-access answer (`Refuse` confirms at once),
+  access returning part way through a listing (`ForumSlice` needs access, while the code's
+  slice also clears a no-access answer), or first-copy scheduling. `Retire`, `Purge` and `Resume` are the
   operator's commands (`../data_lifecycle/`): a retired source is never published again.
 
 Run them all, or one (from the repo root):
