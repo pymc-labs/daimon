@@ -38,6 +38,7 @@ from daimon.adapters.mcp.tools._copied_content import BOUNDED, FAILED
 from daimon.adapters.mcp.tools.demo_refusals import (
     ALONE,
     APP,
+    CLASSES,
     LASTING,
     NO_ROLES,
     NOT_KEPT,
@@ -1226,6 +1227,8 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
         assert titles(answer) == ["alice-dm 2026-12-05", "general 2026-12-05", "team 2026-12-05"]
     elif name == "demo_workspace":
         assert answer.startswith("Demo chat is turned off here")
+    elif name == "erasure":  # a stale read, which passes: the next build reads the new days
+        assert answer == MOVING and CLASSES["stale"] == "passes"
     else:
         assert answer in (MOVING, REFRESHING)
 

@@ -47,8 +47,9 @@ type Reason = (
 """Why a call answered with no copied content.
 
 The fence's causes (`daimon.data.store.Cause`), ``lasting`` for any of them once main's facts
-have been unusable past `UNUSABLE_LIMIT`, and ``stale`` for the directory or the content
-moving under every build. The copy's states (`daimon.data.read_tool.CopyState`; ``kept`` reads).
+have been unusable past `UNUSABLE_LIMIT`, and ``stale`` for the directory, the content or a
+member's account erased (the workspace's erasure generation) moving under every build. The
+copy's states (`daimon.data.read_tool.CopyState`; ``kept`` reads).
 ``copying``: nothing was found while part of what the asker may read is still being copied,
 search or not. ``nothing``: the copy is kept and nothing the asker may read here is in it, or
 matches. ``more_alone``: the asker holds a
