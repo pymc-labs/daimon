@@ -23,10 +23,12 @@ from typing import Final
 
 from daimon.core.audience import scope
 from daimon.core.data_store.query import all_rows, first_row
+from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId, SourceId, TenantId
 from daimon.data.copy import LIVE, LOCK_WORK, reset_progress
 from daimon.data.copy.days import delete_days
 from daimon.data.sources import words
+from daimon.data.sources.batches import BatchStopped, deadlock_retried
 from daimon.data.sources.status import find_source
 from daimon.data.store import Publication
 from pydantic import BaseModel, ConfigDict
@@ -93,6 +95,12 @@ class _Day(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: RecordId
+
+
+class PurgeStopped(DaimonError):
+    """Postgres kept aborting one of the purge's batches as a deadlock: the source stays
+    `purging`, every batch before it deleted, and running the purge again continues it. The
+    message is the line the operator reads."""
 
 
 async def _no_hook(point: str) -> None:
@@ -190,18 +198,33 @@ async def purge(
             case _:
                 return words.retire_first(guild, state.publication)
     await hook("purge:begun")
-    removed = 0
-    while True:
+    try:
+        removed = await _purge_batches(store, tenant, found.id, hook)
+    except BatchStopped as stopped:
+        raise PurgeStopped(words.purge_stopped(guild)) from stopped
+    return words.purged(guild, removed)
+
+
+async def _purge_batches(store: AsyncEngine, tenant: TenantId, source: SourceId, hook: Hook) -> int:
+    """The purge's batches of days, then its last step; how many days were deleted. Each is
+    one transaction, tried again when Postgres aborts it as a deadlock (`deadlock_retried`)."""
+
+    async def batch() -> int | None:
         async with store.begin() as conn:
             await scope(conn, tenant)
-            days = await all_rows(conn, _Day, _BATCH, {"s": found.id, "n": BATCH})
-            if not days:
-                break
-            removed += await delete_days(conn, tenant, [d.id for d in days])
+            days = await all_rows(conn, _Day, _BATCH, {"s": source, "n": BATCH})
+            return await delete_days(conn, tenant, [d.id for d in days]) if days else None
+
+    async def finish() -> None:
+        async with store.begin() as conn:
+            await _finish(conn, tenant, source)
+
+    removed = 0
+    while (deleted := await deadlock_retried(batch)) is not None:
+        removed += deleted
         await hook("purge:batch")
-    async with store.begin() as conn:
-        await _finish(conn, tenant, found.id)
-    return words.purged(guild, removed)
+    await deadlock_retried(finish)
+    return removed
 
 
 async def _finish(conn: AsyncConnection, tenant: TenantId, source: SourceId) -> None:

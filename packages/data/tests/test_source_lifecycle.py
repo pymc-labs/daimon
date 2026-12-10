@@ -21,9 +21,15 @@ import pytest_asyncio
 from daimon.core.audience import scope
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.copy import LIVE, Lease, LeaseLost, NotStarted, Store
-from daimon.data.sources import CLOSED, lifecycle
+from daimon.data.sources import CLOSED, lifecycle, words
+from daimon.data.sources.batches import BATCH_TRIES
+from daimon.data.sources.lifecycle import PurgeStopped
 from daimon.data.sources.plan import SourcePlan, start_discord_source
-from daimon.data.sources.word_handling import WordHandling, change_word_handling
+from daimon.data.sources.word_handling import (
+    WordHandling,
+    WordHandlingStopped,
+    change_word_handling,
+)
 from daimon.data.store import Publication
 from daimon.testing.copy_env import SETTINGS, Clock, CopyEnv, Hold, Killed, make_copy_env
 from daimon.testing.copy_world import GUILD
@@ -308,6 +314,94 @@ async def test_every_writer_of_a_source_takes_its_work_row_first(env: CopyEnv) -
             assert work and work[0] < source[0], statements
         ran |= {_shape(statements[i]) for i in source}
     assert ran == source_row_statements()
+
+
+#: A statement trigger that Postgres aborts as a deadlock, while the sequence is under ``n``:
+#: an abort cannot roll the sequence back, so each try counts.
+_ABORTS = (
+    "CREATE SEQUENCE data.test_aborts",
+    """CREATE FUNCTION data.test_abort() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+  AS $$ BEGIN
+  IF nextval('data.test_aborts') <= {n} THEN
+    RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+  END IF;
+  RETURN NULL;
+END $$""",
+    "CREATE TRIGGER test_abort BEFORE {op} ON data.{table} "
+    "FOR EACH STATEMENT EXECUTE FUNCTION data.test_abort()",
+)
+_UNDO_ABORTS = (
+    "DROP TRIGGER IF EXISTS test_abort ON data.{table}",
+    "DROP FUNCTION IF EXISTS data.test_abort()",
+    "DROP SEQUENCE IF EXISTS data.test_aborts",
+)
+
+
+async def purged_again(env: CopyEnv) -> object:
+    await retire(env)
+    return await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore, confirm=await number(env))
+
+
+async def plain_again(env: CopyEnv) -> object:
+    return await change_word_handling(env.app, env.tenant, GUILD, WordHandling.PLAIN, say=ignore)
+
+
+#: Each command that works in batches, as run, the table its batch writes and how, what it
+#: says done, and how it stops.
+_BATCHED = {
+    "purge": (purged_again, "records", "DELETE", PurgeStopped, words.purge_stopped(GUILD)),
+    "word-handling": (
+        plain_again,
+        "chunks",
+        "UPDATE",
+        WordHandlingStopped,
+        words.word_handling_clashed(GUILD, WordHandling.PLAIN),
+    ),
+}
+
+
+@pytest.mark.parametrize("command", list(_BATCHED))
+@pytest.mark.parametrize("aborts", [BATCH_TRIES - 1, BATCH_TRIES])
+async def test_a_batch_postgres_aborts_as_a_deadlock_is_tried_again_then_stops_with_one_line(
+    env: CopyEnv, command: str, aborts: int
+) -> None:
+    """Postgres aborts the command's first batch as a deadlock ``aborts`` times: tried that
+    often, the batch is written and the command finishes; aborted on every try, the command
+    stops with the one line that says to run it again, and run again it finishes."""
+    await copied(env)
+    run, table, op, stopped, line = _BATCHED[command]
+    args = {"n": aborts, "op": op, "table": table}
+    async with env.owner.begin() as conn:
+        for statement in _ABORTS:
+            await conn.execute(text(statement.format(**args)))
+    try:
+        if aborts < BATCH_TRIES:
+            done = await run(env)
+            assert isinstance(done, list) and "stopped" not in " ".join(done)
+            return
+        with pytest.raises(stopped) as raised:
+            await run(env)
+        assert str(raised.value) == line
+    finally:
+        async with env.owner.begin() as conn:
+            for statement in _UNDO_ABORTS:
+                await conn.execute(text(statement.format(**args)))
+    if command == "purge":
+        await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore)
+        assert (await publication(env), await stored_days(env)) == ("purged", 0)
+    else:
+        assert await plain_again(env) != []
+
+
+def test_every_command_that_works_in_batches_tries_a_deadlocked_batch_again() -> None:
+    """The purge, word handling and the scrub each run their batches through the one rule
+    (`daimon.data.sources.batches`), and no other module of `daimon.data.sources` handles
+    Postgres's deadlock code itself."""
+    sources = Path(daimon.data.__file__).parent / "sources"
+    for name in ("lifecycle", "word_handling", "scrub"):
+        assert "deadlock_retried(" in (sources / f"{name}.py").read_text(), name
+    own = [p.name for p in sources.glob("*.py") if "40P01" in p.read_text()]
+    assert own == ["batches.py"]
 
 
 async def test_purge_names_what_it_deletes_resumes_and_is_terminal(

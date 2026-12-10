@@ -30,6 +30,7 @@ from daimon.core.data_store.query import first_row
 from daimon.core.errors import DaimonError
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.sources import words
+from daimon.data.sources.batches import BatchStopped, deadlock_retried
 from daimon.data.sources.status import find_source
 from daimon.data.status import Context, Line, Slot
 from pydantic import BaseModel, ConfigDict
@@ -122,7 +123,9 @@ async def rewrite_words(
     hook: Hook = _no_hook,
 ) -> int | None:
     """Set the source's handling, tell ``told`` how many chunks it will rewrite, and rewrite
-    them; how many were rewritten, or None when a newer command took over first."""
+    them; how many were rewritten, or None when a newer command took over first. Each batch
+    is one transaction, tried again when Postgres aborts it as a deadlock (`deadlock_retried`):
+    an aborted one rolls back whole, so running the command again continues the rewrite."""
     async with store.begin() as conn:
         await scope(conn, tenant)
         await conn.execute(text(_HOLD_WORK), {"s": source})
@@ -132,19 +135,27 @@ async def rewrite_words(
         raise LookupError(f"source {source} is gone")
     told(left.n)
     await hook("word_handling:set")
-    rewritten = 0
-    while True:
+    args = {"s": source, "h": handling.value, "g": made.gen}
+
+    async def batch() -> int | None:
+        """One batch, one transaction: how many chunks it rewrote, or None when a newer
+        command took over."""
         async with store.begin() as conn:
             await scope(conn, tenant)
-            args = {"s": source, "h": handling.value, "g": made.gen}
             await conn.execute(text(_HOLD_WORK), args)
             held = await first_row(conn, _Still, _STILL, args)
             if held is None or not held.still:
                 return None
-            done = await conn.execute(text(_BATCH), {**args, "n": BATCH})
-        if done.rowcount == 0:
+            return (await conn.execute(text(_BATCH), {**args, "n": BATCH})).rowcount
+
+    rewritten = 0
+    while True:
+        done = await deadlock_retried(batch)
+        if done is None:
+            return None
+        if done == 0:
             return rewritten
-        rewritten += done.rowcount
+        rewritten += done
         await hook("word_handling:batch")
 
 
@@ -167,7 +178,10 @@ async def change_word_handling(
     def told(left: int) -> None:
         say(words.word_handling_will(guild, handling, left))
 
-    rewritten = await rewrite_words(store, tenant, found.id, handling, told, hook)
+    try:
+        rewritten = await rewrite_words(store, tenant, found.id, handling, told, hook)
+    except BatchStopped as stopped:
+        raise WordHandlingStopped(words.word_handling_clashed(guild, handling)) from stopped
     if rewritten is None:
         raise WordHandlingStopped(words.word_handling_stopped(guild))
     return words.word_handling_done(guild, handling, rewritten)

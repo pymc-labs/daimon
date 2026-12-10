@@ -350,6 +350,29 @@ def scrub_busy(guild: str, user: str) -> list[str]:
     ]
 
 
+def batch_stopped(what: str, command: str) -> str:
+    """What a command that works in batches says when Postgres kept aborting one of them."""
+    return (
+        f"The {what} stopped: Postgres kept stopping one of its steps to settle a clash with other "
+        "work. Each step is saved whole or not at all, and the ones before it are kept. Run the "
+        f"same command again: {command}"
+    )
+
+
+def purge_stopped(guild: str) -> str:
+    return batch_stopped("purge", _command("purge", guild))
+
+
+def word_handling_clashed(guild: str, handling: str) -> str:
+    return batch_stopped(
+        "word handling change", f"daimon sources word-handling {handling} --guild {guild}"
+    )
+
+
+def scrub_stopped(guild: str, user: str) -> str:
+    return batch_stopped("scrub", _scrub_command(guild, user))
+
+
 def off_lines(guild: str) -> list[str]:
     return [OFF, turn_on(guild)]
 

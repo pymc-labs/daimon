@@ -28,14 +28,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final
 
-from daimon.core.db_transient import sqlstate
 from daimon.core.errors import DaimonError
 from daimon.core.ids import TenantId
 from daimon.data.connectors.discord import person_key
 from daimon.data.marks import hide_named_days, hold_workspace_work, started_since
 from daimon.data.sources import words
+from daimon.data.sources.batches import BatchStopped, deadlock_retried
 from daimon.data.store import Unready, clear_named, entomb, take_exclusive, unready
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 type Hook = Callable[[str], Awaitable[None]]
@@ -46,11 +45,6 @@ batch's words deleted). Tests hold a scrub there."""
 
 #: How many days one batch clears.
 BATCH: Final = 50
-#: How many times a batch Postgres aborted to break a deadlock is tried again. A copy's write
-#: of a day takes its day rows across several statements, so it can meet a batch in the other
-#: order; one of the two is aborted, and each tries again.
-BATCH_TRIES: Final = 3
-_DEADLOCK: Final = "40P01"
 #: How many times a scrub starts over when a source was started while it took the work rows.
 RESTARTS: Final = 3
 
@@ -64,6 +58,12 @@ class ScrubRefused(DaimonError):
         days = sum(s.days for s in sources)
         super().__init__(f"{days} stored days were copied before who they name was kept")
         self.sources: list[Unready] = sources
+
+
+class ScrubStopped(DaimonError):
+    """Postgres kept aborting one of the scrub's batches as a deadlock: the person's days stay
+    hidden, and running the scrub again clears the rest. The message is the line the operator
+    reads."""
 
 
 class ScrubBusy(DaimonError):
@@ -106,22 +106,18 @@ async def _hide(store: AsyncEngine, tenant: TenantId, key: str, restarts: int, h
 
 
 async def _clear(store: AsyncEngine, tenant: TenantId, key: str, batch: int, hook: Hook) -> int:
-    """Batches until no stored day names the person; how many days' words were deleted."""
+    """Batches until no stored day names the person, each tried again when Postgres aborts it
+    as a deadlock (`deadlock_retried`); how many days' words were deleted."""
+
+    async def one() -> int | None:
+        async with store.begin() as conn:
+            return await clear_named(conn, tenant, key, batch)
+
     removed = 0
-    aborted = 0
-    while True:
-        try:
-            async with store.begin() as conn:
-                cleared = await clear_named(conn, tenant, key, batch)
-        except DBAPIError as error:
-            aborted += 1
-            if sqlstate(error) != _DEADLOCK or aborted >= BATCH_TRIES:
-                raise
-            continue
-        if cleared is None:
-            return removed
+    while (cleared := await deadlock_retried(one)) is not None:
         removed += cleared
         await hook("scrub:batch")
+    return removed
 
 
 async def scrub_person(
@@ -149,4 +145,6 @@ async def scrub(store: AsyncEngine, tenant: TenantId, guild: str, user: str) -> 
         return words.scrub_refused(guild, user, refused.sources)
     except ScrubBusy:
         return words.scrub_busy(guild, user)
+    except BatchStopped as stopped:
+        raise ScrubStopped(words.scrub_stopped(guild, user)) from stopped
     return words.scrubbed(user, done.named, done.removed)
