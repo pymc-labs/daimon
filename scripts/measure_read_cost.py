@@ -1,0 +1,535 @@
+"""Time the copy's reads at a given size, by hand, and print each against its gate.
+
+    uv run python scripts/measure_read_cost.py --rooms N --people N \\
+        [--days N] [--chunks N] [--listed 64] [--runs 20] [--keep]
+
+The server is the one `DAIMON_DATABASE__TEST_URL` names, with its superuser, as the data
+store's tests use it: a preview lane's own database server, never production's. The script
+makes a database and logins of its own under one prefix (`DAIMON_DATA_TEST_PREFIX`, `dt_` by
+default, and a random part), migrates it, and fills it as the copy fills it for one Discord
+server: `--rooms` rooms and `--people` people, `--days` stored days spread over the rooms and
+`--chunks` chunks of about 1,000 characters of made-up words. For the gate, give the rooms
+and people of the first real server and scale only the days and the chunks: the set stands
+for that server grown over time.
+
+Each timing runs `--runs` times after two warm-ups and prints its p50 and p95 in ms:
+
+- the newest read for the widest reader (every room), a middle one (about half) and a narrow
+  one (two rooms), each asking in their own direct chat. Gate: the widest under 1 s at p95.
+- a word search for the same three. Reported, not gated: no index can be used under the row
+  rule, so its time grows with what the asker may read.
+- one step of the slow re-check of older days, as the copy's own login. Over 1 s at p95:
+  look each room's day up by its key instead.
+- who may read, worked out twice as one read does (at its open and at its release), asked in
+  a room that lists `--listed` people. Over 100 ms at p95: one batched query for the listed
+  readers instead of one each.
+
+It drops its database and logins at the end, unless `--keep`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import random
+import statistics
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as midnight
+from functools import partial
+from itertools import accumulate
+
+from daimon.core.audience import AccessExpr, room_holder, scope
+from daimon.core.audience_facts import AudienceChannel, AudienceMember
+from daimon.core.channel_visibility import (
+    DISCORD_READ_HISTORY,
+    DISCORD_VIEW_CHANNEL,
+    DiscordOverwrite,
+)
+from daimon.core.config import Settings
+from daimon.core.data_store.roles import use_role_prefix
+from daimon.core.directory import (
+    AskedFrom,
+    DirectMessage,
+    DiscordDirectory,
+    build_audience,
+    discord_directory,
+    publish_discord_directory,
+)
+from daimon.core.ids import RoomKey, SourceId, TenantId, discord_room
+from daimon.data.copy import REWALK_DAYS, Store, day_id
+from daimon.data.read_tool import MAX_RECORDS, read_demo
+from daimon.data.store import CHAT_WINDOW, intern
+from daimon.testing.data_template import (
+    DataTemplate,
+    build_template,
+    drop_template,
+    run_prefix,
+    superuser,
+)
+from daimon.testing.data_world import add_workspace, main_writes
+from sqlalchemy import make_url, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+
+GUILD = "700000000000000001"
+_ROOM, _PERSON, _CHAT = 710_000, 720_000, 730_000
+_READ = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
+#: The three askers, by person number, and how much of the server each reads.
+READERS = {"widest": 0, "middle": 1, "narrow": 2}
+#: The rooms the busy room's and the open room's numbers.
+BUSY, OPEN = 0, 1
+CHUNK_CHARS = 1_000
+_BATCH = 2_000
+NEWEST_UNDER_MS = 1_000.0
+SWEEP_OVER_MS = 1_000.0
+BUILD_OVER_MS = 100.0
+
+
+@dataclass(frozen=True, slots=True)
+class Size:
+    """The data set: one server's rooms and people, its stored days and chunks, and how many
+    people the busy room lists."""
+
+    rooms: int
+    people: int
+    days: int
+    chunks: int
+    listed: int
+
+    def problem(self) -> str | None:
+        """Why this size cannot be built, or None."""
+        if self.rooms < 2:
+            return "--rooms must be at least 2"
+        if self.people < max(3, self.listed):
+            return "--people must be at least 3 and at least --listed"
+        if not self.rooms <= self.days <= self.chunks:
+            return "need --rooms <= --days <= --chunks: every room a day, every day a chunk"
+        return None
+
+    def days_of(self, room: int) -> int:
+        """How many stored days room `room` holds: the days spread evenly, the first rooms
+        taking what is left over."""
+        base, extra = divmod(self.days, self.rooms)
+        return base + (room < extra)
+
+    def chunks_of(self, nth: int) -> int:
+        """How many chunks the `nth` stored day holds, counted over every room in turn."""
+        base, extra = divmod(self.chunks, self.days)
+        return base + (nth < extra)
+
+    def reads(self, person: int, room: int) -> bool:
+        """Who may read a room: everyone the open room; the busy room's first `listed`
+        people; the widest reader every room, the middle one every other, the narrow one only
+        those two; anyone else every fourth room."""
+        if room == OPEN:
+            return True
+        if room == BUSY:
+            return person < self.listed
+        match person:
+            case 0:
+                return True
+            case 1:
+                return room % 2 == 0
+            case 2:
+                return False
+            case _:
+                return (room + person) % 4 == 0
+
+
+def channel_id(room: int) -> str:
+    return str(_ROOM + room)
+
+
+def user_id(person: int) -> str:
+    return str(_PERSON + person)
+
+
+def chat_id(person: int) -> str:
+    """The asker's own direct chat with the bot."""
+    return str(_CHAT + person)
+
+
+def server_directory(size: Size, read_at: datetime) -> DiscordDirectory:
+    """The directory of a server of `size`, mapped from its Discord facts as main's read gives
+    them: the open room by the everyone role, every other room by one member overwrite per
+    reader."""
+    deny = DiscordOverwrite(GUILD, 0, 0, DISCORD_VIEW_CHANNEL)
+    channels = [
+        AudienceChannel(
+            channel_id(room),
+            0,
+            f"room-{room}",
+            overwrites=()
+            if room == OPEN
+            else (
+                deny,
+                *(
+                    DiscordOverwrite(user_id(p), 1, _READ, 0)
+                    for p in range(size.people)
+                    if size.reads(p, room)
+                ),
+            ),
+        )
+        for room in range(size.rooms)
+    ]
+    return discord_directory(
+        guild_id=GUILD,
+        role_permissions={GUILD: _READ},
+        channels=channels,
+        members=[AudienceMember(user_id(p), frozenset()) for p in range(size.people)],
+        direct_messages=[DirectMessage(chat_id(p), user_id(p)) for p in READERS.values()],
+        read_at=read_at,
+    )
+
+
+def percentiles(samples: Sequence[float]) -> tuple[float, float]:
+    """p50 and p95, in the samples' unit."""
+    ordered = sorted(samples)
+    p95 = ordered[min(len(ordered) - 1, round(0.95 * (len(ordered) - 1)))]
+    return statistics.median(ordered), p95
+
+
+def timing_line(name: str, samples: Sequence[float], gate: str) -> str:
+    p50, p95 = percentiles(samples)
+    return f"{name:<44} p50 {p50:8.1f} ms  p95 {p95:8.1f} ms  {gate}"
+
+
+def under(samples: Sequence[float], limit: float, *, over_means: str) -> str:
+    """The gate's verdict: p95 under `limit` ms passes; otherwise what follows."""
+    p95 = percentiles(samples)[1]
+    return f"under {limit:g} ms: pass" if p95 < limit else f"over {limit:g} ms: {over_means}"
+
+
+# --- the data set ---------------------------------------------------------------------
+
+
+def vocabulary(rnd: random.Random, words: int = 4_000) -> list[str]:
+    """Made-up words of two to four syllables, none twice."""
+    syllables = [c + v for c in "bdfgklmnprstvz" for v in ("a", "e", "i", "o", "u", "ai", "or")]
+    found: dict[str, None] = {}
+    while len(found) < words:
+        found["".join(rnd.choices(syllables, k=rnd.randint(2, 4)))] = None
+    return list(found)
+
+
+@dataclass
+class Text:
+    """Chunks of about `CHUNK_CHARS` characters, their words drawn by rank (a few common, most
+    rare), as people write."""
+
+    rnd: random.Random
+    words: list[str]
+
+    def __post_init__(self) -> None:
+        self._weights: list[float] = list(accumulate(1 / (n + 1) for n in range(len(self.words))))
+
+    def chunk(self) -> str:
+        out = " ".join(self.rnd.choices(self.words, cum_weights=self._weights, k=140))
+        return out[:CHUNK_CHARS]
+
+    @property
+    def searched(self) -> str:
+        """A word of middling rank: found in many days, not in most."""
+        return self.words[40]
+
+
+@dataclass(frozen=True, slots=True)
+class Seeded:
+    tenant: TenantId
+    source: SourceId
+    last_day: date
+    word: str
+
+
+_SOURCE = (
+    "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+    "VALUES (:i, :t, 'discord', :g, 'published')"
+)
+#: A copy past its first: inventoried, its next passes not yet due.
+_WORK = (
+    "INSERT INTO data.source_work (source_id, tenant_id, first_copy, server_channels, "
+    "new_due_at, rewalk_due_at) VALUES (:i, :t, false, :n, now() + interval '15 minutes', "
+    "now() + interval '1 day')"
+)
+_POSITIONS = (
+    "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, "
+    "committed_day, scanned_head, state) SELECT :s, :t, k, c, :d, '1', 'scanned' "
+    "FROM unnest(CAST(:k AS text[]), CAST(:c AS text[])) AS p(k, c)"
+)
+_FEATURE = (
+    "INSERT INTO feature_values (tenant_id, tier, key, value, locked, surface) "
+    "VALUES (:t, 'workspace', 'demo_workspace', 'on', false, 'cli')"
+)
+#: The copy's own insert (`write_record`), a batch at a time.
+_RECORDS = (
+    "INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, "
+    "payload, body) SELECT i, :t, :s, :k, a, o, n, CAST(p AS jsonb), CAST(b AS jsonb) "
+    "FROM unnest(CAST(:i AS uuid[]), CAST(:a AS integer[]), CAST(:o AS timestamptz[]), "
+    "CAST(:n AS text[]), CAST(:p AS text[]), CAST(:b AS text[])) AS r(i, a, o, n, p, b)"
+)
+_CHUNKS = (
+    "INSERT INTO data.chunks (id, record_id, tenant_id, source_id, kind, acl, occurred_at, "
+    "ord, text, word_handling) SELECT i, r, :t, s.id, :k, a, o, d, x, s.word_handling "
+    "FROM unnest(CAST(:i AS uuid[]), CAST(:r AS uuid[]), CAST(:a AS integer[]), "
+    "CAST(:o AS timestamptz[]), CAST(:d AS integer[]), CAST(:x AS text[])) "
+    "AS c(i, r, a, o, d, x), data.sources s WHERE s.id = :s"
+)
+
+
+@dataclass
+class _Batch:
+    records: dict[str, list[object]]
+    chunks: dict[str, list[object]]
+
+    @classmethod
+    def empty(cls) -> _Batch:
+        return cls({k: [] for k in "iaonpb"}, {k: [] for k in "iraodx"})
+
+
+def _days(size: Size, last_day: date) -> Iterator[tuple[int, date]]:
+    """Every stored day, room by room, newest first."""
+    for room in range(size.rooms):
+        for back in range(size.days_of(room)):
+            yield room, last_day - timedelta(days=back)
+
+
+async def seed(app: AsyncEngine, owner: AsyncEngine, size: Size, rnd: random.Random) -> Seeded:
+    """One server's copy at `size`, written as the copy's own login writes it, and its
+    directory published for main's current facts."""
+    tenant = await add_workspace(owner)
+    source = SourceId(uuid.uuid4())
+    last_day = datetime.now(UTC).date() - timedelta(days=1)
+    async with owner.begin() as conn:
+        await conn.execute(text(_FEATURE), {"t": tenant})
+    rooms = {room: discord_room(GUILD, channel_id(room)) for room in range(size.rooms)}
+    async with app.begin() as conn:
+        await scope(conn, tenant)
+        await conn.execute(text(_SOURCE), {"i": source, "t": tenant, "g": GUILD})
+        await conn.execute(text(_WORK), {"i": source, "t": tenant, "n": size.rooms})
+        args = {"k": list(rooms.values()), "c": [channel_id(r) for r in rooms]}
+        await conn.execute(text(_POSITIONS), {"s": source, "t": tenant, "d": last_day, **args})
+    generation, changes, withdrawals = await main_writes(owner, tenant)
+    async with app.begin() as conn:
+
+        async def copies(_conn: AsyncConnection) -> bool:
+            return True
+
+        written = await publish_discord_directory(
+            conn,
+            tenant,
+            server_directory(size, datetime.now(UTC)),
+            main_mark=(generation, changes),
+            main_withdrawals=withdrawals,
+            copies=copies,
+        )
+        if written != "written":
+            raise SystemExit(f"the directory was not written: {written}")
+    text_of = Text(rnd, vocabulary(rnd))
+    await _write_days(app, tenant, source, size, rooms, last_day, text_of)
+    return Seeded(tenant, source, last_day, text_of.searched)
+
+
+async def _write_days(
+    app: AsyncEngine,
+    tenant: TenantId,
+    source: SourceId,
+    size: Size,
+    rooms: dict[int, RoomKey],
+    last_day: date,
+    text_of: Text,
+) -> None:
+    async with app.begin() as conn:
+        acl = {
+            room: await intern(conn, tenant, source, AccessExpr.of([room_holder(key)]))
+            for room, key in rooms.items()
+        }
+    batch, started = _Batch.empty(), time.monotonic()
+    for nth, (room, day) in enumerate(_days(size, last_day)):
+        key = rooms[room]
+        rid = day_id(source, key, day)
+        at = datetime.combine(day, midnight.min, UTC)
+        parts = [text_of.chunk() for _ in range(size.chunks_of(nth))]
+        payload = {"room": key, "day": day.isoformat(), "messages": 20, "channel": channel_id(room)}
+        for column, value in zip(
+            "iaonpb",
+            (rid, acl[room], at, f"room-{room} {day}", json.dumps(payload), json.dumps(parts)),
+            strict=True,
+        ):
+            batch.records[column].append(value)
+        for ord_, part in enumerate(parts):
+            for column, value in zip(
+                "iraodx", (uuid.uuid5(rid, str(ord_)), rid, acl[room], at, ord_, part), strict=True
+            ):
+                batch.chunks[column].append(value)
+        if len(batch.records["i"]) >= _BATCH:
+            await _flush(app, tenant, source, batch)
+            print(f"  {nth + 1:,} of {size.days:,} days, {time.monotonic() - started:.0f} s")
+            batch = _Batch.empty()
+    await _flush(app, tenant, source, batch)
+
+
+async def _flush(app: AsyncEngine, tenant: TenantId, source: SourceId, batch: _Batch) -> None:
+    if not batch.records["i"]:
+        return
+    fixed = {"t": tenant, "s": source, "k": CHAT_WINDOW}
+    async with app.begin() as conn:
+        await scope(conn, tenant)
+        await conn.execute(text(_RECORDS), {**fixed, **batch.records})
+        await conn.execute(text(_CHUNKS), {**fixed, **batch.chunks})
+
+
+# --- the timings ------------------------------------------------------------------------
+
+
+async def timed(runs: int, step: Callable[[], Awaitable[object]]) -> list[float]:
+    """`step`'s time in ms, `runs` times after two warm-ups."""
+    out: list[float] = []
+    for n in range(runs + 2):
+        start = time.perf_counter()
+        await step()
+        if n >= 2:
+            out.append((time.perf_counter() - start) * 1000)
+    return out
+
+
+def _asked(person: int, channel: str) -> AskedFrom:
+    return AskedFrom("discord", GUILD, channel, None, user_id(person))
+
+
+async def measure(
+    app: AsyncEngine, settings: Settings, seeded: Seeded, size: Size, runs: int
+) -> list[str]:
+    """Every timing, as the lines to print."""
+    tenant = seeded.tenant
+    lines: list[str] = []
+    for kind, query in (("newest read", None), (f'word search "{seeded.word}"', seeded.word)):
+        for name, person in READERS.items():
+            audience = await build_audience(
+                app, tenant, _asked(person, chat_id(person)), now=datetime.now(UTC)
+            )
+            if audience is None:
+                raise SystemExit(f"the {name} reader has no audience: the directory is wrong")
+            got = await read_demo(app, audience, query=query)
+            if name == "widest" and query is None:
+                if len(got.records) < MAX_RECORDS:
+                    raise SystemExit(f"the widest reader's newest read found {len(got.records)}")
+                lines.extend(f"the widest reader is told: {line}" for line in got.notice())
+            samples = await timed(runs, partial(read_demo, app, audience, query=query))
+            gate = "reported"
+            if query is None and name == "widest":
+                gate = under(samples, NEWEST_UNDER_MS, over_means="the read is too slow")
+            lines.append(timing_line(f"{kind}, {name} reader", samples, gate))
+    lines.append(await _sweep(app, settings, seeded, runs))
+    busy = _asked(READERS["widest"], channel_id(BUSY))
+
+    async def both_builds() -> None:
+        for _ in range(2):
+            if await build_audience(app, tenant, busy, now=datetime.now(UTC)) is None:
+                raise SystemExit("the busy room has no audience: the directory is wrong")
+
+    samples = await timed(runs, both_builds)
+    gate = under(samples, BUILD_OVER_MS, over_means="one batched query for the listed readers")
+    name = f"who may read, twice, in a room listing {size.listed}"
+    lines.append(timing_line(name, samples, gate))
+    return lines
+
+
+async def _sweep(app: AsyncEngine, settings: Settings, seeded: Seeded, runs: int) -> str:
+    store = Store(app, settings)
+    lease = await store.take(seeded.tenant, seeded.source, "measure")
+    if lease is None:
+        raise SystemExit("the copy's login could not take the source")
+    try:
+        await store.sweep_start(lease, seeded.last_day - timedelta(days=REWALK_DAYS + 1))
+        schedule = await store.schedule(lease)
+        if await store.next_sweep(lease, schedule, ()) is None:
+            raise SystemExit("the sweep found no stored day")
+        samples = await timed(runs, partial(store.next_sweep, lease, schedule, ()))
+    finally:
+        await store.release(lease)
+    gate = under(samples, SWEEP_OVER_MS, over_means="look each room's day up by its key")
+    return timing_line("one step of the re-check of older days", samples, gate)
+
+
+# --- the run ----------------------------------------------------------------------------
+
+
+class _Args(argparse.Namespace):
+    """Parsed arguments: annotations only, so argparse fills in every default."""
+
+    rooms: int
+    people: int
+    days: int
+    chunks: int
+    listed: int
+    runs: int
+    keep: bool
+
+
+async def run(size: Size, runs: int, *, keep: bool) -> None:
+    server = make_url(os.environ["DAIMON_DATABASE__TEST_URL"])
+    prefix = run_prefix()
+    use_role_prefix(prefix)
+    t = await build_template(server, prefix, "head")
+    try:
+        await _measure_on(t, size, runs)
+    finally:
+        if keep:
+            print(f"kept: database {t.template}, logins and databases under {prefix}")
+        else:
+            await drop_template(t)
+
+
+async def _measure_on(t: DataTemplate, size: Size, runs: int) -> None:
+    app_url, owner_url = (t.url(role, t.template) for role in (t.app_role, t.migrate_role))
+    app = create_async_engine(app_url, pool_size=2)
+    owner = create_async_engine(owner_url, pool_size=1)
+    try:
+        started = time.monotonic()
+        seeded = await seed(app, owner, size, random.Random(7))
+        async with superuser(t.server, t.template) as su:
+            await su.execute(text("ANALYZE"))
+        print(f"seeded in {time.monotonic() - started:.0f} s")
+        url = app_url.render_as_string(hide_password=False)
+        settings = Settings.model_validate(
+            {
+                "database": {"url": url},
+                "data_store": {"url": url},
+                "features": {"demo_workspace": "on"},
+            }
+        )
+        print(
+            f"A server of {size.rooms:,} rooms and {size.people:,} people, grown over time to "
+            f"{size.days:,} stored days and {size.chunks:,} chunks of about {CHUNK_CHARS:,} "
+            f"characters; {runs} runs each."
+        )
+        for line in await measure(app, settings, seeded, size, runs):
+            print(line)
+    finally:
+        await app.dispose()
+        await owner.dispose()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--rooms", type=int, required=True, help="the server's rooms")
+    parser.add_argument("--people", type=int, required=True, help="the server's people")
+    parser.add_argument("--days", type=int, default=3_000, help="stored days in all")
+    parser.add_argument("--chunks", type=int, default=6_000, help="chunks in all")
+    parser.add_argument("--listed", type=int, default=64, help="people the busy room lists")
+    parser.add_argument("--runs", type=int, default=20, help="timed runs of each read")
+    parser.add_argument("--keep", action="store_true", help="keep the database afterwards")
+    args = parser.parse_args(namespace=_Args())
+    size = Size(args.rooms, args.people, args.days, args.chunks, args.listed)
+    if (problem := size.problem()) is not None:
+        parser.error(problem)
+    asyncio.run(run(size, args.runs, keep=args.keep))
+
+
+if __name__ == "__main__":
+    main()
