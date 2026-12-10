@@ -1,21 +1,20 @@
-"""Where each source of a workspace stands, worked out from what it owes, and its publication.
+"""Where each source of a workspace stands, from what it owes, and the reads its status lines
+are made from.
 
-`state_of` is the one place the order of the states lives: retired, purging or purged (an
-operator stopped it, over all else); Demo chat off; not started (no work row); stopped (Discord
-refused the bot the whole server, or it can read no room); the first copy; waiting on Discord
-(a parent's listing held for a reason, or a mark whose read Discord refused); catching up
-(anything else owed); up to date (nothing owed). No run's result is read. Being published is
-not a state: `readable` sits beside it, so a source not yet readable still says what it owes.
+`source_reports` reads every Discord source of the workspace in one transaction, what each
+owes once (`debts`), and hands each to the status parts (`daimon.data.status.read`), which
+take its state from `state_of`. `held_rooms` and `cannot_read_lines` name the rooms Discord
+holds back and those the bot cannot read; `late` says what is due and what is overdue.
 `publish_source` never reads `state_of`: the copy's `publish` decides, under the work row's
-lock.
+lock, and a refusal comes back as a `SourceStatus`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Final, Literal
+from typing import Literal
 
 from daimon.core.audience import scope
 from daimon.core.config import Settings
@@ -24,18 +23,11 @@ from daimon.core.ids import SourceId, TenantId
 from daimon.data.connectors.discord import holder_of
 from daimon.data.copy import NEW_EVERY, REWALK_DAYS, Debts, Store, debts
 from daimon.data.sources.plan import SERVER_SOURCE, demo_chat
+from daimon.data.status import Context, Part, SourceState, StatusReport, read, state_of
 from daimon.data.store import Publication
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-type Closed = Literal["retired", "purging", "purged"]
-"""A source an operator stopped: nobody reads it and it does not copy."""
-type SourceState = Literal[
-    Closed, "off", "not_started", "stopped", "first_copy", "waiting", "catching_up", "up_to_date"
-]
-"""Where a source stands, the first that holds in this order."""
-
-CLOSED: Final[tuple[Closed, ...]] = ("retired", "purging", "purged")
 type HeldWhat = Literal[
     "refused", "not_readable", "paging_stuck", "day", "thread_gone", "room", "thread"
 ]
@@ -68,49 +60,17 @@ class Late:
 
 @dataclass(frozen=True, slots=True)
 class SourceStatus:
-    """A source's status: its state, whether people can read it, what it holds, what the
-    marks owed hide, and when it is tried again."""
+    """Why `publish` wrote nothing: the source's state, the rooms Discord holds back, why the
+    whole source waits and the rooms the bot cannot read."""
 
     source: SourceId
     guild_id: str
     state: SourceState
-    readable: bool
-    rooms: int
-    days: int
-    hidden_days: int
-    hidden_rooms: int
     held: tuple[HeldRoom, ...]
-    marks: int
-    pending_threads: int
-    continue_at: datetime | None
     stop: str | None = None
     """Why the whole source waits (`Debts.stop_line`)."""
     cannot_read: tuple[str, ...] = ()
     """One line per room the bot cannot read (`CannotRead.line`)."""
-    all_excluded: bool = False
-    """The last inventory found every channel left out by the operator: the copy is empty by
-    choice."""
-    late: Late | None = None
-    """What is due now, and what is overdue."""
-
-
-def state_of(publication: Publication, off: bool, owed: Debts) -> SourceState:
-    """The first state that holds, in the one fixed order."""
-    if publication in CLOSED:
-        return publication
-    if off:
-        return "off"
-    if owed.first_copy is None:
-        return "not_started"
-    if owed.stop_line() is not None:
-        return "stopped"
-    if owed.first_copy:
-        return "first_copy"
-    if owed.held():
-        return "waiting"
-    if not owed.none():
-        return "catching_up"
-    return "up_to_date"
 
 
 class _Row(BaseModel):
@@ -130,17 +90,16 @@ class ServerSource(_Row):
     publication: Publication
 
 
-class _Counts(_Row):
-    rooms: int
-    days: int
-    all_excluded: bool
+class Work(_Row):
+    """The source's schedule, from its work row, and the database's clock."""
 
-
-class _Work(_Row):
     continue_at: datetime | None
     new_due_at: datetime | None
     rewalk_due_at: datetime | None
     rewalk_since: date | None
+    all_excluded: bool
+    """The last inventory found every channel left out by the operator: the copy is empty by
+    choice."""
     now: datetime
 
 
@@ -155,13 +114,8 @@ _SOURCES = (
 )
 _SOURCE = "SELECT id, connection, publication FROM data.sources WHERE id = :s"
 _WORK = (
-    "SELECT continue_at, new_due_at, rewalk_due_at, rewalk_since, now() AS now "
+    "SELECT continue_at, new_due_at, rewalk_due_at, rewalk_since, all_excluded, now() AS now "
     "FROM data.source_work WHERE source_id = :s"
-)
-_COUNTS = (
-    "SELECT (SELECT count(*) FROM data.copy_positions WHERE source_id = :s) AS rooms, "
-    "(SELECT count(*) FROM data.records WHERE source_id = :s) AS days, coalesce((SELECT "
-    "all_excluded FROM data.source_work WHERE source_id = :s), false) AS all_excluded"
 )
 #: Each channel's name: a parent's from its listing row, a found thread's from its row, a
 #: copied thread's as a thread of its parent.
@@ -213,12 +167,18 @@ def cannot_read_lines(owed: Debts, names: Mapping[str, str]) -> tuple[str, ...]:
     )
 
 
-async def _names(conn: AsyncConnection, source: SourceId) -> dict[str, str]:
+async def room_names(conn: AsyncConnection, source: SourceId) -> dict[str, str]:
+    """Each of the source's channels by the name a person knows it by."""
     rows = await all_rows(conn, _Name, _NAMES, {"s": source})
     return {r.channel_id: r.name for r in reversed(rows)}
 
 
-def late(owed: Debts, work: _Work, now: datetime | None) -> Late:
+async def work(conn: AsyncConnection, source: SourceId) -> Work | None:
+    """The source's schedule; None when it has no work row."""
+    return await first_row(conn, Work, _WORK, {"s": source})
+
+
+def late(owed: Debts, work: Work, now: datetime | None) -> Late:
     """What is due and what is overdue, at `now` (the database's clock when None)."""
     at = work.now if now is None else now
     due = sum(1 for m in owed.marks if m.due(at))
@@ -236,43 +196,26 @@ def late(owed: Debts, work: _Work, now: datetime | None) -> Late:
     )
 
 
-async def _status(
-    conn: AsyncConnection, row: _Source, off: bool, owed: Debts, now: datetime | None = None
-) -> SourceStatus:
-    work = await first_row(conn, _Work, _WORK, {"s": row.id})
-    counts = await first_row(conn, _Counts, _COUNTS, {"s": row.id})
-    names = await _names(conn, row.id)
-    return SourceStatus(
-        source=row.id,
-        guild_id=row.connection,
-        state=state_of(row.publication, off, owed),
-        readable=row.publication == "published",
-        rooms=0 if counts is None else counts.rooms,
-        days=0 if counts is None else counts.days,
-        hidden_days=sum(1 for m in owed.marks if m.kind == "delete"),
-        hidden_rooms=sum(1 for m in owed.marks if m.kind in ("room_delete", "thread_gone")),
-        held=held_rooms(owed, names),
-        marks=len(owed.marks),
-        pending_threads=owed.pending,
-        continue_at=None if work is None else work.continue_at,
-        stop=owed.stop_line(),
-        cannot_read=cannot_read_lines(owed, names),
-        all_excluded=counts is not None and counts.all_excluded,
-        late=None if work is None else late(owed, work, now),
-    )
-
-
-async def source_status(
-    store: AsyncEngine, settings: Settings, tenant: TenantId, *, now: datetime | None = None
-) -> tuple[SourceStatus, ...]:
-    """Each Discord source of the workspace, read in one transaction; no request is made.
-    `now` is the schedule's clock (the database's when None)."""
+async def source_reports(
+    store: AsyncEngine,
+    settings: Settings,
+    tenant: TenantId,
+    parts: Sequence[Part],
+    *,
+    now: datetime | None = None,
+) -> tuple[StatusReport, ...]:
+    """Each Discord source of the workspace and its lines from `parts`, read in one
+    transaction; no request is made. `now` is the schedule's clock (the database's when
+    None)."""
     async with store.begin() as conn:
         off = not await demo_chat(conn, settings, tenant)
         rows = await all_rows(conn, _Source, _SOURCES, {})
-        return tuple(
-            [await _status(conn, r, off, await debts(conn, r.id, now=now), now) for r in rows]
-        )
+        found: list[StatusReport] = []
+        for r in rows:
+            owed = await debts(conn, r.id, now=now)
+            at = Context(conn, settings, tenant, r.id, r.connection, r.publication, off, owed, now)
+            found.append(await read(at, parts))
+        return tuple(found)
 
 
 async def find_source(store: AsyncEngine, tenant: TenantId, guild_id: str) -> ServerSource | None:
@@ -295,8 +238,8 @@ async def publish_source(
     """Publish the server's copy (`Store.publish`): its id when it is published (or already
     was); None when the workspace has no source of the server. A room reads when its own copy
     has ended, so publication does not wait for the rest; with ``complete`` it does, and
-    otherwise writes nothing and returns the status of what is owed. Raises `FeatureOff`
-    when Demo chat is off, `NotStarted` when the source is retired, purging or purged."""
+    otherwise writes nothing and returns why. Raises `FeatureOff` when Demo chat is off,
+    `NotStarted` when the source is retired, purging or purged."""
     found = await find_source(store, tenant, guild_id)
     if found is None:
         return None
@@ -310,4 +253,12 @@ async def publish_source(
         row = await first_row(conn, _Source, _SOURCE, {"s": source})
         if row is None:
             return None
-        return await _status(conn, row, False, owed)
+        names = await room_names(conn, row.id)
+        return SourceStatus(
+            source=row.id,
+            guild_id=row.connection,
+            state=state_of(row.publication, False, owed),
+            held=held_rooms(owed, names),
+            stop=owed.stop_line(),
+            cannot_read=cannot_read_lines(owed, names),
+        )

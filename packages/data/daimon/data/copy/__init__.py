@@ -69,8 +69,6 @@ from daimon.data.copy.worker import (
     SourceRun,
     Worker,
     no_pause,
-    run_until_stopped,
-    serve,
 )
 from daimon.data.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 
@@ -140,8 +138,6 @@ __all__ = [
     "no_pause",
     "publish",
     "reset_progress",
-    "run_until_stopped",
     "scan_gap",
     "write_pass",
-    "serve",
 ]

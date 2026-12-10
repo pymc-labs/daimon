@@ -1,0 +1,110 @@
+"""The status parts of a copied server: its head, what the marks owed hide, the rooms Discord
+holds back or the bot cannot read, and what the copy may read now or is late with.
+
+Each reads what the source owes (`Context.owed`) and, where it needs them, the source's work
+row and its rooms' names; the words are `daimon.data.sources.words`'.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Final
+
+from daimon.data.sources import words
+from daimon.data.sources.status import cannot_read_lines, held_rooms, late, room_names, work
+from daimon.data.status import HEAD, Context, Line, Slot
+
+#: States with no schedule to be late on.
+_NOT_COPYING: Final = ("off", "not_started")
+
+
+@dataclass(frozen=True, slots=True)
+class HeadPart:
+    """Where the source stands (`head.state`, the report's first line), why the whole source
+    waits (`head.stop`) and that the operator left out every channel (`head.all_excluded`)."""
+
+    slot: Slot = "head"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        found = await work(at.conn, at.source)
+        head = words.head(
+            at.guild,
+            at.state(),
+            at.publication == "published",
+            held=bool(held_rooms(at.owed, {})),
+            continue_at=None if found is None else found.continue_at,
+        )
+        out = [Line(HEAD, "note", head)]
+        if (stop := at.owed.stop_line()) is not None:
+            out.append(Line("head.stop", "problem", stop))
+        if found is not None and found.all_excluded:
+            out.append(Line("head.all_excluded", "note", words.ALL_EXCLUDED))
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class HiddenPart:
+    """The days and whole rooms the marks owed hide until they are read again
+    (`hidden.marks`)."""
+
+    slot: Slot = "hidden"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        marks = at.owed.marks
+        days = sum(1 for m in marks if m.kind == "delete")
+        rooms = sum(1 for m in marks if m.kind in ("room_delete", "thread_gone"))
+        text = words.hidden(days, rooms)
+        return () if text is None else (Line("hidden.marks", "waiting", text),)
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedPart:
+    """Each room Discord holds back (`refused.held.<n>`, waiting on Discord), and each the bot
+    cannot read (`refused.cannot_read.<n>`, a problem: someone must give the bot access)."""
+
+    slot: Slot = "refused"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        names = await room_names(at.conn, at.source)
+        held = [
+            Line(f"refused.held.{n}", "waiting", words.held_line(h))
+            for n, h in enumerate(held_rooms(at.owed, names))
+        ]
+        cannot = [
+            Line(f"refused.cannot_read.{n}", "problem", text)
+            for n, text in enumerate(cannot_read_lines(at.owed, names))
+        ]
+        return [*held, *cannot]
+
+
+@dataclass(frozen=True, slots=True)
+class LatePart:
+    """What the copy worker owes this source: changes to read now (`worker.changes_now`), those
+    waiting after Discord refused them (`worker.changes_waiting`), and the pass for new
+    messages or the daily re-check overdue (`worker.new_overdue`, `worker.recheck_unfinished`,
+    `worker.recheck_overdue`)."""
+
+    slot: Slot = "worker"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        found = await work(at.conn, at.source)
+        if found is None or at.state() in _NOT_COPYING:
+            return ()
+        due = late(at.owed, found, at.now)
+        out: list[Line] = []
+        if due.marks_now:
+            out.append(Line("worker.changes_now", "note", words.changes_now(due.marks_now)))
+        if due.marks_waiting:
+            text = words.changes_waiting(due.marks_waiting)
+            out.append(Line("worker.changes_waiting", "waiting", text))
+        if due.new_due_at is not None:
+            text = words.new_overdue(due.new_due_at)
+            out.append(Line("worker.new_overdue", "waiting", text))
+        if due.recheck_began is not None:
+            text = words.recheck_unfinished(due.recheck_began)
+            out.append(Line("worker.recheck_unfinished", "waiting", text))
+        if due.recheck_due_at is not None:
+            text = words.recheck_overdue(due.recheck_due_at)
+            out.append(Line("worker.recheck_overdue", "waiting", text))
+        return out

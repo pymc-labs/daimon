@@ -20,10 +20,12 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - A copy's schedule, lease, positions, marks and what it owes: `packages/data/daimon/data/copy/state.py`, `packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/days.py`, `packages/data/daimon/data/copy/publication.py`, `packages/core/alembic/versions/0259_copy_work.py`, `formal/data_copy/README.md`
 - The chat process's marks: what is written, on which sources, and its lock: `packages/data/daimon/data/marks.py`, `packages/adapters/discord/daimon/adapters/discord/data_changes.py`, `formal/data_copy/MarkFlush.tla`
 - The copy worker, its run's deadline and its loop: `packages/data/daimon/data/copy/worker.py`, `packages/data/daimon/data/copy/deadline.py`, `packages/data/daimon/data/runners.py`
+- The copy worker's process: its heartbeat, its stop, the tasks beside its loop and `--check`: `packages/data/daimon/data/service.py`, `packages/data/daimon/data/beats.py`, `packages/core/alembic/versions/0269_worker_beats.py`
 - The order of work every copy runner keeps: `packages/data/daimon/data/copy/order.py`
 - How the Discord copy asks Discord and reads a server: `packages/data/daimon/data/connectors/discord/client.py`, `packages/data/daimon/data/connectors/discord/run.py`, `packages/data/daimon/data/connectors/discord/rooms.py`
 - How a copied Discord day reads: `packages/data/daimon/data/connectors/discord/days.py`
 - What `daimon sources` does and prints: `packages/data/daimon/data/sources/commands.py`, `packages/data/daimon/data/sources/words.py`, `packages/data/daimon/data/sources/status.py`, `packages/adapters/cli/daimon/adapters/cli/commands/sources.py`
+- What a source's status says, its parts and their order: `packages/data/daimon/data/status.py`, `packages/data/daimon/data/status_parts.py`, `packages/data/daimon/data/sources/parts.py`
 - How a server's words are matched, and its change in batches: `packages/data/daimon/data/sources/word_handling.py`, `packages/core/alembic/versions/0268_data_search_barrier.py`
 - How an operator retires, resumes and purges a copy: `packages/data/daimon/data/sources/lifecycle.py`, `packages/core/alembic/versions/0263_data_lifecycle.py`, `formal/data_lifecycle/README.md`
 - The demo chat's rename of a day: its title, its locks and its undo: `packages/data/daimon/data/demo_edit.py`

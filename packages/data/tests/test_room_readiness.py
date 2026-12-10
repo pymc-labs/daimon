@@ -41,7 +41,7 @@ from daimon.data import read_tool
 from daimon.data.copy import NEW_EVERY, Lease, NotStarted, day_id
 from daimon.data.read_tool import COPYING, HIDDEN, UNAVAILABLE, UNREADABLE, notice_lines
 from daimon.data.sources import lifecycle
-from daimon.data.sources.status import source_status
+from daimon.data.sources.status import source_reports
 from daimon.data.store import (
     CHAT_WINDOW,
     CHUNKS_VIEW,
@@ -471,8 +471,8 @@ async def test_a_room_found_later_is_told_to_every_reader_until_it_is_copied(
     await publish(env)
 
     async def told() -> tuple[bool, Coverage, bool | None, str]:
-        [status] = await source_status(
-            env.app, env.store().settings, env.tenant, now=env.clock.now()
+        [status] = await source_reports(
+            env.app, env.store().settings, env.tenant, (), now=env.clock.now()
         )
         copying = await env.value("SELECT data.still_copying(:s)")
         return (

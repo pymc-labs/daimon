@@ -4,7 +4,10 @@ give it back.
 `once` lists the due sources (`Store.due`, ids across workspaces, the one whose last run ended
 longest ago first) and runs the first one it can lease. `loop` repeats it and sleeps `idle`
 seconds when nothing is due, or when a run committed no unit's outcome (`Store.progress`), so
-a source a fresh mark keeps due is not retried as fast as it answers. One run at a time per
+a source a fresh mark keeps due is not retried as fast as it answers; it counts the steps that
+raise in a row (`failed_steps`). `stop_now` ends the run in flight at its next boundary, and
+any later one at its first, so a stopping worker gives its lease back. The process around the
+loop is `daimon.data.service`'s. One run at a time per
 worker; any number of workers, each with its own name. A source's provider (`kind`) picks
 its runner from `RUNNERS`; the runner does the work in the order of work every runner keeps
 and writes only through the `Store`, each write fenced.
@@ -21,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import signal
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -32,11 +34,8 @@ from typing import Final, Literal, Protocol
 
 import httpx
 import structlog
-from daimon.core.config import Settings, load_settings
-from daimon.core.data_store.open import open_data_store
-from daimon.core.db import build_engine
+from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
-from daimon.core.logging_setup import configure_logging
 from daimon.data.copy.deadline import (
     MAX_WAITS_IN_FIRST_UNIT,
     RUN_BUDGET,
@@ -141,6 +140,10 @@ class Worker:
     max_waits: float = MAX_WAITS_IN_FIRST_UNIT
     nap: Callable[[float], Awaitable[None]] | None = None
     """Waits `idle` seconds in `loop` (tests inject one); else the loop waits on its stop."""
+    failed_steps: int = field(default=0, init=False)
+    """The loop's steps that raised in a row; a step that returns sets it back to 0."""
+    stopping: bool = field(default=False, init=False)
+    """Set by `stop_now`: no run goes past its first boundary."""
 
     @classmethod
     def for_deployment(
@@ -151,9 +154,19 @@ class Worker:
             raise NoToken("the data copy needs DAIMON_DISCORD__BOT_TOKEN")
         return cls(store, settings.discord.bot_token, runners=runners)
 
+    def stop_now(self) -> None:
+        """End the run in flight at its next boundary, which gives its lease back as any
+        run's end does, and take no source after it."""
+        self.stopping = True
+        if self.store.deadline is not None:
+            self.store.deadline.end_now()
+
     async def once(self) -> RunEnd | Literal["idle"]:
-        """One pass: the first due source this worker can lease, run; `idle` when none."""
+        """One pass: the first due source this worker can lease, run; `idle` when none or
+        when it is stopping."""
         for tenant, source in await self.store.due():
+            if self.stopping:
+                break
             lease = await self.store.take(tenant, source, self.name)
             if lease is not None:
                 return await self.run(lease)
@@ -170,6 +183,8 @@ class Worker:
             max_waits=self.max_waits,
         )
         self.store.deadline = deadline
+        if self.stopping:
+            deadline.end_now()
         self.store.held_this_run.clear()
         try:
             end, why = await self._run(lease, deadline, started.date())
@@ -215,13 +230,17 @@ class Worker:
 
     async def loop(self, stop: asyncio.Event) -> None:
         """Run until `stop` is set, sleeping `idle` seconds when nothing is due or a run
-        committed no unit's outcome. A step that fails is logged and the loop goes on."""
+        committed no unit's outcome. A step that fails is logged and counted, and the loop goes
+        on."""
         while not stop.is_set():
             before = self.store.progress
             try:
                 await self.once()
             except Exception:
+                self.failed_steps += 1
                 log.exception("data.copy.step_failed", worker=self.name)
+            else:
+                self.failed_steps = 0
             if self.store.progress == before:
                 await self._nap(stop)
 
@@ -231,31 +250,3 @@ class Worker:
             return
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), timeout=self.idle)
-
-
-async def serve(
-    settings: Settings, stop: asyncio.Event, runners: Mapping[ProviderKind, Runner]
-) -> None:
-    """Open the store as every process does and run the loop until `stop`."""
-    main = build_engine(str(settings.database.url), pool_size=2, max_overflow=2)
-    try:
-        engine = await open_data_store(settings, main)
-    finally:
-        await main.dispose()
-    if engine is None:
-        raise NoStore("the data copy needs DAIMON_DATA_STORE__URL")
-    try:
-        await Worker.for_deployment(Store(engine, settings), settings, runners).loop(stop)
-    finally:
-        await engine.dispose()
-
-
-async def run_until_stopped(runners: Mapping[ProviderKind, Runner]) -> None:
-    """The worker's process: the deployment's settings, until SIGINT or SIGTERM."""
-    settings = load_settings()
-    configure_logging(settings.log.level)
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
-    await serve(settings, stop, runners)

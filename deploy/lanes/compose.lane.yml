@@ -95,6 +95,15 @@ services:
     environment:
       DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-daimon}
     entrypoint: ["daimon-data-worker"]
+    # A stop ends the run in flight at its next boundary, which gives its lease back; a request
+    # waits at most 30 s. The check says whether the worker could run (token, store).
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "daimon-data-worker", "--check"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 30s
     restart: always
 
   slack:

@@ -14,12 +14,14 @@ generation; otherwise a newer command set it since, and this one stops without w
 only the newest finishes. Search is right
 throughout, since each chunk is matched by the handling it carries, and the same command run
 again finishes one that stopped part way. It changes no word, so it takes no lease and needs
-no copy to stop, and it never reads Demo chat.
+no copy to stop, and it never reads Demo chat. While chunks are left to rewrite, `status`
+says so (`SearchPart`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
@@ -29,6 +31,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.sources import words
 from daimon.data.sources.status import find_source
+from daimon.data.status import Context, Line, Slot
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -63,6 +66,12 @@ _STILL = (
     "SELECT word_handling = :h AND word_handling_gen = :g AS still FROM data.sources "
     "WHERE id = :s FOR SHARE"
 )
+#: The source's handling and how many of its chunks carry another: a change still under way.
+_CHANGING = (
+    "SELECT s.word_handling AS handling, count(*) AS n FROM data.sources s "
+    "JOIN data.chunks c ON c.source_id = s.id AND c.word_handling <> s.word_handling "
+    "WHERE s.id = :s GROUP BY s.word_handling"
+)
 _BATCH = """UPDATE data.chunks SET word_handling = :h WHERE id IN (
   SELECT id FROM data.chunks WHERE source_id = :s AND word_handling <> :h ORDER BY id LIMIT :n)"""
 
@@ -81,6 +90,13 @@ class _Gen(BaseModel):
 class _Left(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    n: int
+
+
+class _Changing(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    handling: WordHandling
     n: int
 
 
@@ -152,3 +168,18 @@ async def change_word_handling(
     if rewritten is None:
         raise WordHandlingStopped(words.word_handling_stopped(guild))
     return words.word_handling_done(guild, handling, rewritten)
+
+
+@dataclass(frozen=True, slots=True)
+class SearchPart:
+    """A change of word handling under way: how many chunks are left to rewrite
+    (`search.word_handling`)."""
+
+    slot: Slot = "search"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        left = await first_row(at.conn, _Changing, _CHANGING, {"s": at.source})
+        if left is None:
+            return ()
+        text = words.word_handling_left(left.handling, left.n)
+        return (Line("search.word_handling", "waiting", text),)

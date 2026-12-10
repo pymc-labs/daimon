@@ -53,8 +53,9 @@ publish it.
 daimon sources start --guild <server id> --exclude random
 ```
 
-2. See how far it got, what Discord holds back or refused, what the bot cannot read, and what
-   is overdue, in UTC:
+2. See how far it got, what Discord holds back or refused, what the bot cannot read, what is
+   overdue in UTC, and whether the copy worker is running. Problems come first, then what
+   waits, then notes. Add `--json` for a list with each line's key and severity:
 
 ```bash
 daimon sources status --guild <server id>
@@ -101,7 +102,13 @@ every 15 minutes and the last 7 days again once a day. Run it beside the Discord
 same settings.
 
 1. Set `DAIMON_DATA_STORE__URL` and the Discord bot's token, as for the bot.
-2. Start the worker:
+2. Check that it can run. It prints `ready`, or one line for each problem and exits with 1:
+
+```bash
+daimon-data-worker --check
+```
+
+3. Start the worker:
 
 ```bash
 daimon-data-worker
@@ -113,6 +120,8 @@ On a preview lane, start it with its profile:
 docker compose --profile data-worker up -d data-worker
 ```
 
-Each run logs one `data.copy.run` line with how it ended. Turning Demo chat off stops a copy at
-its next request to Discord. Any number of workers may run; each server is copied by one at a
-time.
+Each run logs one `data.copy.run` line with how it ended. The worker reports every 30 seconds,
+and `status` says when no worker has reported for 2 minutes, when it has done no work for 30
+minutes, or when its steps fail. Stopping it ends the run in flight within 45 seconds and frees
+the server for another worker. Turning Demo chat off stops a copy at its next request to
+Discord. Any number of workers may run; each server is copied by one at a time.

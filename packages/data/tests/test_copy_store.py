@@ -39,12 +39,12 @@ from daimon.data.copy import (
     Unstamped,
     Worker,
     publish,
-    serve,
 )
 from daimon.data.copy.publication import KNOWN_KINDS
 from daimon.data.demo_chat import DEMO_CHAT
 from daimon.data.marks import MarkIn, hold_work, write_marks
 from daimon.data.runners import RUNNERS
+from daimon.data.service import serve
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_env import SETTINGS, TOKEN, CopyEnv, make_copy_env
 from daimon.testing.copy_world import GUILD
