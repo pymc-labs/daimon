@@ -82,9 +82,7 @@ class _HitRow(BaseModel):
     revision: int | None
 
     def hit(self) -> Hit:
-        return Hit(
-            self.record_id, self.title, self.chunk_text, self.score, self.acl, self.revision
-        )
+        return Hit(self.record_id, self.title, self.chunk_text, self.score, self.acl, self.revision)
 
 
 def _checked(query: str, limit: int, since: datetime | None, until: datetime | None) -> None:
