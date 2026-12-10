@@ -10,9 +10,10 @@ the caller builds it again. Main's facts are checked again after the last query
 
 With words to look for it searches instead, by their words alone, in the same transaction
 under the same read context. A period (``since``, ``until``) bounds either read by the days'
-time. A read that found nothing also says where the copy of the asker's own server stands
-(``copy_state``), so an answer of nothing is never silent about a copy that is not readable at
-all; no other source of the workspace is ever spoken of (``asker_server``).
+time, and a room (``room``) keeps either to that room's days and its threads'. A read that
+found nothing also says where the copy of the asker's own server stands (``copy_state``), so
+an answer of nothing is never silent about a copy that is not readable at all; no other source
+of the workspace is ever spoken of (``asker_server``).
 """
 
 from __future__ import annotations
@@ -278,10 +279,18 @@ async def read_demo(
     read, in one transaction under one read context, on every branch. With no ``query`` (or a
     blank one), the newest, with their text. With one (its first ``MAX_QUERY`` characters), the
     days whose words match it best, each with the part that matched. Either read keeps to the
-    days in ``period``. Main's facts are checked at the audience's own time (``use_time``).
-    Nothing returned, where the copy of the asker's server stands (``asker_server``) is read
-    after the release, in the same transaction. With no audience nothing is read and nothing
-    is said about the copy."""
+    days in ``period`` and, with a ``room``, to the days of that room and of its threads (a key
+    that continues with `/`), inside the protected read, before sorting, ranking and the
+    limit. Main's facts are checked at the audience's own time (``use_time``). Nothing
+    returned, where the copy of the asker's server stands (``asker_server``) is read after the
+    release, in the same transaction. With no audience nothing is read and nothing is said
+    about the copy.
+
+    A ``room`` only narrows: each day still passes the same permission check, and what the
+    copy still owes is the audience's, whatever the room. A room that does not exist, is not
+    copied, or that the asker or the place's audience may not read reads as one with nothing
+    in it. Known limit: those answers are the same in content, but their timing is not made
+    constant; a room's id is not guessable by someone who cannot see the room."""
     if audience is None:
         return DemoRead([], Coverage())
     limit = max(1, min(limit, MAX_RECORDS))
