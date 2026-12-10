@@ -120,7 +120,7 @@ RULES: tuple[tuple[str, str], ...] = (
 #: (daimon.testing) import every adapter but web, so those adapters select them all.
 DAIMON = (
     "core", "mcp", "slack", "teams", "web", "parity", "discord", "data", "data-vector",
-    "staging-config", "journeys", "lint", "shard-check", "simulated",
+    "data-booted", "staging-config", "journeys", "lint", "shard-check", "simulated",
 )  # fmt: skip
 _HOSTS = (*DAIMON, "image-daimon")
 
@@ -150,7 +150,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "parity": ("parity", "staging-config", "lint", "shard-check"),
     "tests": DAIMON,
     # Only the data package's own tests and the shared test set-up import it.
-    "data": ("data", "data-vector", "lint", "shard-check"),
+    "data": ("data", "data-vector", "data-booted", "lint", "shard-check"),
     "simulated": ("simulated", "lint"),
     # The mux tests read the golden scenarios, defaults/ (core) and the agent-chat tool (mcp).
     "golden": (*DAIMON, "mux"),
@@ -195,7 +195,7 @@ def _shards(suite: str, count: int, paths: str, **extra: str | int) -> list[Leg]
 #: The data tests again on a server that offers pgvector, pinned by digest, where a search
 #: by meaning that would skip fails the leg instead (``DAIMON_REQUIRE_VECTOR``). The plain
 #: ``data`` leg proves the other half: without the extension the upgrade succeeds and search
-#: is by words.
+#: is by words. ci.yml's ``pytest-data-booted`` job runs the booted tests on it too.
 PGVECTOR_IMAGE = (
     "pgvector/pgvector:pg18@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d"
 )
@@ -250,6 +250,7 @@ JOBS: dict[str, tuple[str, ...]] = {
         job: tuple(dict.fromkeys(str(leg["suite"]) for leg in legs))
         for job, legs in MATRICES.items()
     },
+    "pytest-data-booted": ("data-booted",),
     "pytest-staging-config": ("staging-config",),
     "pytest-discord": ("discord",),
     "mux-standalone": ("mux",),

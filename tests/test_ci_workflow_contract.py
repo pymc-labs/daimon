@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,7 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
         "staging-quiet",
         "shard-check",
         "pytest-db",
+        "pytest-data-booted",
         "pytest-discord",
         "pytest-light",
         "mux-standalone",
@@ -161,11 +163,28 @@ def test_the_data_tests_run_with_and_without_pgvector() -> None:
     assert not any("image" in leg or "require-vector" in leg for leg in others)
 
 
+def test_the_booted_data_tests_run_in_their_own_job_and_nowhere_else() -> None:
+    """The booted tests carry a marker the default options leave out, so no leg of the
+    ordinary jobs runs them; their own job selects them, on the pinned pgvector server,
+    where a search by meaning that would skip fails."""
+    pytest = tomllib.loads((_ROOT / "pyproject.toml").read_text())["tool"]["pytest"]
+    assert "and not booted'" in pytest["ini_options"]["addopts"]
+    jobs = _workflow("ci.yml")["jobs"]
+    job = jobs["pytest-data-booted"]
+    assert job["services"]["postgres"]["image"] == _plan.PGVECTOR_IMAGE
+    assert job["env"]["DAIMON_REQUIRE_VECTOR"] == "1"
+    (command,) = _pytest_commands(job)
+    assert " -m booted " in command
+    every = [c for j in jobs.values() for c in _pytest_commands(j)]
+    assert [c for c in every if "booted" in c] == [command]
+
+
 def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
     jobs = _workflow("ci.yml")["jobs"]
     pytest_jobs = {name: job for name, job in jobs.items() if _pytest_commands(job)}
     assert set(pytest_jobs) == {
         "pytest-db",
+        "pytest-data-booted",
         "pytest-discord",
         "pytest-staging-config",
         "pytest-light",
@@ -181,7 +200,7 @@ def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
                 "journeys-offline",
             ):
                 assert " -n 2 " in command
-            elif "-m slow" not in command:
+            elif "-m slow" not in command and "-m booted" not in command:
                 assert " -n 4 --dist worksteal " in command
             if "-m slow" not in command:
                 assert "--durations=20" in command

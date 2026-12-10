@@ -214,6 +214,7 @@ async def test_the_scripted_conversation_holds_against_a_booted_server(booted: B
     assert _errors(booted.log) == [], "the demo starts and answers with no error"
 
 
+@pytest.mark.booted
 async def test_the_data_chain_holds_against_a_booted_stack(booted: Booted, tmp_path: Path) -> None:
     """The copy's proof, then the demo's own script, against the booted server with the
     stand-in and the copy worker in processes of their own. There is no running bot: main's
