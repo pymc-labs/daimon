@@ -47,8 +47,8 @@ UNCOMPILED = (*PINNED, "jit=off")
 #: A function the planner inlines into a trigger's condition has no settings, since one stops
 #: the inlining, and names everything it calls by schema instead.
 INLINED: tuple[str, ...] = ()
-#: The copy's rules (`delete_review`) run with their caller's rights: the copy's, and the
-#: definer's `due_sources`.
+#: The copy's rules (`delete_review`, and `first_copy_notice`'s `listing_hold`) run with their
+#: caller's rights: the copy's, and the definer's `due_sources` and `still_copying`.
 COPY_RULES = ("daimon_data_write", "daimon_data_definer")
 
 
@@ -92,6 +92,7 @@ DECLARED: dict[str, Declared] = {
     "data.review_limit(bigint)": Declared(LOGIN, False, COPY_RULES, INLINED),
     "data.within_limit(bigint, bigint, bigint)": Declared(LOGIN, False, COPY_RULES, INLINED),
     "data.room_paused(uuid, text)": Declared(LOGIN, False, COPY_RULES),
+    "data.listing_hold(uuid, text, timestamp with time zone)": Declared(LOGIN, False, COPY_RULES),
     "data.held_days(uuid)": Declared(LOGIN, False, COPY_RULES),
     "data.deletable_days(uuid, bigint)": Declared(LOGIN, False, COPY_RULES),
     "data.embedding_due()": Declared("daimon_data_definer", True, ("daimon_data_write",)),

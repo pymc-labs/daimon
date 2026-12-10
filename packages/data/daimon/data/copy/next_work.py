@@ -82,8 +82,9 @@ _DUE_MARK = (
 )
 #: `copy`'s items, each by its key: rooms still `scanning` (not a found thread's: its own row
 #: serves it), parents owing a listing, found threads; not skipped or held in this run. A
-#: parent whose whole-room delete Discord refused is asked nothing until that mark may be
-#: tried again, which asks for it first (`data.due_sources` holds the same rule).
+#: parent's listing runs only when `data.listing_hold` lets it, the rule `data.due_sources`
+#: and `data.still_copying` read too: not while a mark of the room waits for an operator, nor
+#: while a whole-room delete Discord refused waits to be tried again, which asks for it first.
 _COPY_ITEMS = (
     "(SELECT '1:' || c.room_key AS k, 'room' AS what, c.room_key AS id, c.born "
     "FROM data.copy_positions c WHERE c.source_id = :s AND c.state = 'scanning' "
@@ -91,9 +92,8 @@ _COPY_ITEMS = (
     "data.pending_threads p WHERE p.source_id = c.source_id AND p.thread_id = c.channel_id) "
     "UNION ALL SELECT '2:' || l.parent_id, 'list', l.parent_id, l.born "
     "FROM data.parent_listings l WHERE l.source_id = :s AND (NOT l.full_listed OR l.due) "
-    "AND l.parent_id <> ALL(CAST(:held AS text[])) AND NOT EXISTS (SELECT 1 FROM "
-    "data.day_marks m WHERE m.source_id = l.source_id AND m.channel_id = l.parent_id "
-    f"AND m.kind = 'room_delete' AND NOT {MARK_WAITED}) "
+    "AND l.parent_id <> ALL(CAST(:held AS text[])) "
+    "AND data.listing_hold(l.source_id, l.parent_id, CAST(:now AS timestamptz)) IS NULL "
     "UNION ALL SELECT '3:' || p.thread_id, 'pending', p.thread_id, p.born "
     "FROM data.pending_threads p WHERE p.source_id = :s "
     "AND p.thread_id <> ALL(CAST(:skip AS text[]))) q"

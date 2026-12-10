@@ -543,20 +543,13 @@ async def test_the_notice_and_the_status_agree_on_the_first_copy(env: CopyEnv) -
     assert (await told())[:2] == (False, Coverage(cannot=True)), "a found thread it cannot read"
 
 
-async def test_a_forums_first_listing_is_part_of_the_first_copy(env: CopyEnv) -> None:
-    """The channels are scanned while a forum created since pages its first archived listing,
-    and the posts it has found are not recorded yet: every reader is told part of the history
-    is still being copied, and the status says the first copy runs. A listing that cannot
-    complete for now (`FIRST_LISTING` is false: a page Discord cannot page past, or the bot's
-    want of access) ends it: a reader of the forum is told why by its cause, a reader of the
-    channel nothing, and the status waits on the forum's own line."""
-    listing = str(load_migration("room_readiness")._PARENT_STATE).split(" AS listing")[0]
-    assert listing.rsplit(",", 1)[1].strip() in FIRST_LISTING
+async def paging_forum(env: CopyEnv) -> tuple[Room, Room]:
+    """A scanned channel `a` and a forum created since, whose first archived listing a run
+    began and was killed before its first page: the channel and the forum."""
     a = channel(env, "a", D1)
     await env.settle()
     await publish(env)
     forum = env.world.channel("forum", holds_threads=True, has_days=False)
-    posts = [thread(env, forum, f"post {n}", D1) for n in (1, 2)]
 
     async def pause(point: PausePoint, info: Mapping[str, object]) -> None:
         if point == "request" and info.get("channel") == forum.channel_id:
@@ -570,6 +563,20 @@ async def test_a_forums_first_listing_is_part_of_the_first_copy(env: CopyEnv) ->
     with pytest.raises(Killed):
         await worker.run(lease)
     await env.expire()
+    return a, forum
+
+
+async def test_a_forums_first_listing_is_part_of_the_first_copy(env: CopyEnv) -> None:
+    """The channels are scanned while a forum created since pages its first archived listing,
+    and the posts it has found are not recorded yet: every reader is told part of the history
+    is still being copied, and the status says the first copy runs. A listing that cannot go
+    on by itself (`FIRST_LISTING` is false: a page Discord cannot page past, or the bot's want
+    of access) ends it: a reader of the forum is told why by its cause, a reader of the
+    channel nothing, and the status waits on the forum's own line."""
+    listing = str(load_migration("room_readiness")._PARENT_STATE).split(" AS listing")[0]
+    assert listing.rsplit(",", 1)[1].strip() in FIRST_LISTING
+    a, forum = await paging_forum(env)
+    posts = [thread(env, forum, f"post {n}", D1) for n in (1, 2)]
     lease = await lease_of(env)
     found = [
         PendingThread(
@@ -607,6 +614,77 @@ async def test_a_forums_first_listing_is_part_of_the_first_copy(env: CopyEnv) ->
             "UPDATE data.parent_listings SET held_reason = NULL, held_since = NULL, "
             "access = NULL WHERE source_id = :s"
         )
+
+
+#: Each state of a forum's first listing, part way through, set by `listing_state`: whether
+#: the copy would run it now, whether it counts as the first copy, the notice of a reader of
+#: the forum and the operator's status. A listing that may never complete (held, paused for an
+#: operator) does not count, though the copy tries it again; a slice Discord answers lifts the
+#: hold. One waiting out a refused delete's retry counts.
+LISTING_STATES: tuple[tuple[str, bool, bool, Coverage, str], ...] = (
+    ("paging", True, True, Coverage(copying=True), "first_copy"),
+    ("refused", True, False, Coverage(absent=True), "waiting"),
+    ("refused, then a slice", True, True, Coverage(copying=True), "first_copy"),
+    ("paused by an edit mark", False, False, Coverage(absent=True), "waiting"),
+    ("refused delete, in its wait", False, True, Coverage(copying=True), "first_copy"),
+    ("refused delete, after its wait", True, True, Coverage(copying=True), "first_copy"),
+    ("paging stuck", True, False, Coverage(absent=True), "waiting"),
+    ("no access", True, False, Coverage(cannot=True), "waiting"),
+)
+
+
+async def listing_state(env: CopyEnv, forum: Room, state: str) -> None:
+    """The forum's listing, part way through, put in `state` (`LISTING_STATES`) by the copy's
+    own writes where it has one."""
+    lease = await lease_of(env)
+    store, now = env.store(), env.clock.now()
+    await store.list_slice(lease, forum.channel_id, now, now)
+    if state.startswith("refused") and "delete" not in state:
+        await store.hold_parent(lease, forum.channel_id, "refused")
+    if state == "refused, then a slice":
+        await store.list_slice(lease, forum.channel_id, now - timedelta(days=1), now)
+    if state == "paging stuck":
+        await store.hold_parent(lease, forum.channel_id, "paging_stuck")
+    if state == "no access":
+        await store.hold_parent(lease, forum.channel_id, "refused", no_access="missing_access")
+    await store.release(lease)
+    if state.startswith(("paused", "refused delete")):
+        kind = "edit" if state.startswith("paused") else "room_delete"
+        await env.mark(kind, forum.channel_id)
+        refusals, waited = (12, 0) if kind == "edit" else (2, 0.5 if "in its" in state else 2)
+        await env.sql(
+            "UPDATE data.day_marks SET refusals = :n, refused_at = :a WHERE source_id = :s",
+            n=refusals,
+            a=now - timedelta(minutes=waited),
+        )
+
+
+async def test_a_listings_state_is_one_rule_for_the_copy_the_wake_and_the_notice(
+    env: CopyEnv,
+) -> None:
+    """In each state of a forum's first listing (`LISTING_STATES`), the copy's choice
+    (`copy_more`) and the wake (`data.due_sources`) agree on whether it runs now, through
+    `data.listing_hold`; and the first copy (`data.still_copying`), the debts, the notice and
+    the status agree on whether it is still being copied."""
+    a, forum = await paging_forum(env)
+    store = env.store()
+    found: list[tuple[str, bool, bool, Coverage, str]] = []
+    for state, *_ in LISTING_STATES:
+        await env.sql("DELETE FROM data.day_marks WHERE source_id = :s")
+        await env.sql(
+            "UPDATE data.parent_listings SET held_reason = NULL, held_since = NULL, "
+            "access = NULL WHERE source_id = :s"
+        )
+        await listing_state(env, forum, state)
+        now = env.clock.now()
+        woken = (env.tenant, env.source) in await store.due()
+        lease = await lease_of(env)
+        runs = await store.copy_more(lease, (), (), now)
+        await store.release(lease)
+        assert runs == woken, state
+        copying, _, status = await agreed(env, [a])
+        found.append((state, runs, copying, (await reads(env, [forum]))[2], status))
+    assert tuple(found) == LISTING_STATES
 
 
 async def test_a_thread_found_after_the_first_copy_is_not_told_as_still_being_copied(

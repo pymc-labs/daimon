@@ -343,8 +343,8 @@ class Debts:
     first_copy: bool | None
     """True: the source is still copying (`data.still_copying`: no inventory yet, a room it
     recorded is scanning or holds a no-access answer not yet confirmed, or a parent's first
-    listing runs, neither complete nor held). None: the source has no work row (it never
-    started)."""
+    listing runs: not complete, not held, and not paused for an operator). None: the source
+    has no work row (it never started)."""
     parents: tuple[ParentListing, ...]
     """The parents that owe a listing."""
     marks: tuple[Mark, ...]

@@ -12,8 +12,8 @@ ends at one committed outcome, the start or end of a pass included, and that tra
 stamps it (`Store._stamp`): its kind goes to the back of the line and the kind's position
 moves past the item; a refusal's debt is written in it too. (5) A source is still copying
 before its first inventory, while a recorded room is `scanning` or holds an unconfirmed
-no-access answer, or while a parent's first listing runs, neither complete nor held
-(`data.still_copying`); it changes only which share of the budget an old page draws from,
+no-access answer, or while a parent's first listing runs, neither complete, held nor
+paused (`data.still_copying`); it changes only which share of the budget an old page draws from,
 not the order. (6) Once nothing else is due, the held days that may
 go are removed, a batch a unit, before an approved held day is read again, one a unit; a day
 the read confirms goes in that unit's own write (`daimon.data.copy.review`).

@@ -5,21 +5,28 @@ copy of a source it reads has not reached its end, and a parent's first listing 
 end, read by the operator's status, the order of work and the read's notice alike. It holds
 while the source has had no inventory yet; while a recorded room or thread is `scanning` (its
 first scan has not reached `scanned`, the state a room reads in) or holds a no-access answer
-not yet confirmed; and while a parent's first archived listing is running (`FIRST_LISTING`:
-not yet complete, not held, no access fact), which also covers the threads that listing has
-found and not yet recorded. A listing that cannot complete for now (held for a refusal, a
-page Discord cannot page past, or the bot's want of access) does not keep it true: the read
-tells it by its cause (`cannot` for no access, else `absent`), and the status names it on its
-own line.
+not yet confirmed; and while a parent's first archived listing is running (`FIRST_LISTING`),
+which also covers the threads that listing has found and not yet recorded. A listing waiting
+out a refused delete's retry is asked again by itself and counts. A listing that may never
+complete does not keep it true: one held (a refusal, a page Discord cannot page past, no
+access) or in a room with a mark paused for an operator. The read tells it by its cause
+(`cannot` for no access, else `absent`), and the status names it on its own line. A slice
+Discord answers lifts the hold, and the listing counts again.
 
-`data.coverage()` answers `copying` from that fact alone. What the copy does after the first
-copy is catch-up and is not told: a thread found and not yet read, a listing paged again, a
-pass for new messages, a daily re-check. A thread found that the bot cannot read is `cannot`,
-by its own position.
+`data.listing_hold` is the one rule for whether a parent's listing may run now: the copy's
+choice of its next item (`copy_more`), `data.due_sources` and `data.still_copying` all ask it.
+`data.due_sources` wakes a source still scanning by the scanning part of the first copy alone:
+its listings wake it only when they may run.
 
-It is a contract change: it replaces two functions the previous release runs, with the same
-signatures; the previous release's order of work reads the wider fact too. The downgrade puts
-back both functions as `fair_order` made them.
+`data.coverage()` answers `copying` from `data.still_copying` alone. What the copy does after
+the first copy is catch-up and is not told: a thread found and not yet read, a listing paged
+again, a pass for new messages, a daily re-check. A thread found that the bot cannot read is
+`cannot`, by its own position.
+
+It is a contract change: it replaces three functions the previous release runs, with the same
+signatures, and adds `data.listing_hold`, which this release's copy calls. The downgrade puts
+back `still_copying` and `coverage` as `fair_order` made them and `due_sources` as
+`delete_review` made it, and drops `listing_hold`.
 
 Role names take the optional prefix of `data_store` (`alembic -x role_prefix=<p>`).
 
@@ -40,26 +47,42 @@ down_revision: str | None = "0274_erased_accounts"
 branch_labels: str | None = None
 depends_on: str | None = None
 
-#: A parent `l`'s first archived listing is running: not yet complete, not held for any
-#: reason, no no-access answer (`data.parent_state.listing` is the same test), and no
-#: whole-room delete of it that Discord refused twice or more, which holds the listing until
-#: it may be tried again (`fair_order`'s `_DELETE_WAITS`, without its clock). Any other
-#: incomplete listing cannot complete for now and waits: one with a no-access answer is told
-#: as `cannot`, one held for another reason (a refusal, a page Discord cannot page past) as
-#: `absent`, each with its own status line, and a refused delete by its mark.
+#: Why a parent's listing does not run now, the one rule the copy's choice (`copy_more`),
+#: `data.due_sources` and `data.still_copying` read: `operator`, a mark of the room paused for
+#: an operator (`data.room_paused`), a refused whole-room delete among them; `retry`, a
+#: whole-room delete Discord refused, waiting out its retry (`fair_order`'s `_MARK_DUE`, at
+#: `_now`); NULL, it may run. Run with its caller's rights by the write group and the definer.
+_LISTING_HOLD = """CREATE FUNCTION data.listing_hold(_source uuid, _parent text,
+    _now timestamptz) RETURNS text LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+  AS $$
+  SELECT CASE WHEN data.room_paused(_source, _parent) THEN 'operator'
+              WHEN EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = _source
+                            AND m.channel_id = _parent AND m.kind = 'room_delete'
+                            AND NOT {mark_due}) THEN 'retry' END
+$$"""
+#: A parent `l`'s listing may run now: what `copy_more` and `data.due_sources` ask, at the
+#: schedule's clock.
+LISTING_RUNS = "data.listing_hold(l.source_id, l.parent_id, {now}) IS NULL"
+#: A parent `l`'s first archived listing is running: not complete, not held for any reason, no
+#: no-access answer, and its room not paused for an operator. One waiting out a refused
+#: delete's retry is asked again by itself, so it counts. One that may never complete is told
+#: by its cause: `cannot` for no access, `absent` for a hold or a pause, each with its status
+#: line.
 FIRST_LISTING = (
     "NOT l.full_listed AND l.held_reason IS NULL AND l.access IS NULL "
-    "AND NOT EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = l.source_id "
-    "AND m.channel_id = l.parent_id AND m.kind = 'room_delete' AND m.refusals >= 2 "
-    "AND m.refused_at IS NOT NULL)"
+    "AND data.listing_hold(l.source_id, l.parent_id, NULL) IS DISTINCT FROM 'operator'"
+)
+#: The source `{s}` has had no inventory yet, or a recorded room is `scanning` or holds a
+#: no-access answer not yet confirmed: `fair_order`'s `data.still_copying`.
+SCANNING = (
+    "(coalesce((SELECT x.new_due_at IS NULL FROM data.source_work x "
+    "WHERE x.source_id = {s}), true) OR EXISTS (SELECT 1 FROM data.copy_positions c "
+    "WHERE c.source_id = {s} AND (c.state = 'scanning' OR c.unconfirmed)))"
 )
 
 _STILL_COPYING = f"""CREATE FUNCTION data.still_copying(_s uuid) RETURNS boolean
   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-  SELECT coalesce((SELECT w.new_due_at IS NULL FROM data.source_work w
-                    WHERE w.source_id = _s), true)
-      OR EXISTS (SELECT 1 FROM data.copy_positions c WHERE c.source_id = _s
-                  AND (c.state = 'scanning' OR c.unconfirmed))
+  SELECT {SCANNING.format(s="_s")}
       OR EXISTS (SELECT 1 FROM data.parent_listings l WHERE l.source_id = _s
                   AND {FIRST_LISTING})
 $$"""
@@ -71,7 +94,8 @@ $$"""
 #: are `cannot` (and not also `hidden`); a scanned room or day a mark or its parent's mark
 #: hides is `hidden`. A room of the audience with no position and no listing is not in the
 #: copy (`absent`), and so are the threads of a parent whose listing is held for another
-#: reason and a found thread Discord refused: the copy has no answer for them yet.
+#: reason or paused for an operator, and a found thread Discord refused: the copy has no
+#: answer for them yet.
 _COVERAGE = """CREATE FUNCTION data.coverage(OUT copying boolean, OUT cannot boolean,
     OUT hidden boolean, OUT absent boolean) LANGUAGE plpgsql STABLE SECURITY DEFINER
   SET search_path = pg_catalog, pg_temp AS $$
@@ -87,7 +111,9 @@ BEGIN
              u.cannot OR coalesce(ps.access IS NOT NULL, false) AS cannot,
              u.hidden AS hidden,
              NOT coalesce(u.own, false) AND ps.parent_id IS NULL
-               OR coalesce(ps.held OR ps.found_refused, false) AS absent
+               OR coalesce(ps.held OR ps.found_refused, false)
+               OR coalesce(ps.listing AND data.listing_hold(s.id, ps.parent_id, NULL)
+                                          = 'operator', false) AS absent
         FROM data.sources s
         JOIN unnest(c.rooms) AS a(room_key)
           ON starts_with(a.room_key, 'discord:' || s.connection || ':')
@@ -109,6 +135,15 @@ END $$"""
 
 _COVERAGE_FN = "data.coverage()"
 _STILL = "data.still_copying(uuid)"
+_HOLD = "data.listing_hold(uuid, text, timestamptz)"
+_DUE_SOURCES = "data.due_sources(timestamptz)"
+#: `delete_review`'s `due_sources` from its listing condition on: the hold of the listing it
+#: wrote out by hand, its delete's wait and its room's pause, which `data.listing_hold` says.
+_OLD_LISTING = (
+    "AND (NOT l.full_listed OR l.due) AND NOT EXISTS (SELECT 1 FROM data.day_marks m WHERE "
+    "m.source_id = l.source_id AND m.channel_id = l.parent_id AND m.kind = 'room_delete'"
+)
+_OLD_LISTING_END = "AND NOT data.room_paused(l.source_id, l.parent_id))"
 
 
 def _prefix() -> str:
@@ -131,6 +166,43 @@ def _earlier(name: str, sql: str) -> str:
     return found
 
 
+def _old_due() -> str:
+    """`delete_review`'s `due_sources`, as it made it (`due_sql`)."""
+    name = "0272_delete_review"
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    assert spec is not None and spec.loader is not None, name
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    made: object = vars(module)["due_sql"]
+    assert callable(made)
+    found: object = made()
+    if not isinstance(found, str):
+        raise TypeError(f"{name}.due_sql is not SQL")
+    return found
+
+
+def _due_sql() -> str:
+    """`delete_review`'s `due_sources` with two changes: a source still scanning wakes by
+    `SCANNING`, not `data.still_copying`, whose first listings `LISTING_RUNS` already wakes
+    only when they may run; and a listing may run by `LISTING_RUNS`."""
+    old = _old_due()
+    start = old.index(_OLD_LISTING)
+    end = old.index(_OLD_LISTING_END, start) + len(_OLD_LISTING_END)
+    listing = f"AND (NOT l.full_listed OR l.due) AND {LISTING_RUNS.format(now='_now')})"
+    new = old[:start] + listing + old[end:]
+    assert new.count("data.still_copying(w.source_id)") == 1
+    return new.replace("data.still_copying(w.source_id)", SCANNING.format(s="w.source_id"))
+
+
+def _make_hold() -> None:
+    """`data.listing_hold`, run with its caller's rights by the write group and the definer,
+    whose functions call it, as `delete_review`'s rules are."""
+    p = _prefix()
+    op.execute(_LISTING_HOLD.format(mark_due=_earlier("0266_fair_order", "_MARK_DUE")))
+    op.execute(f"REVOKE ALL ON FUNCTION {_HOLD} FROM PUBLIC")
+    op.execute(f"GRANT EXECUTE ON FUNCTION {_HOLD} TO {p}daimon_data_write, {p}daimon_data_definer")
+
+
 def _make(signature: str, sql: str, caller: str) -> None:
     """A function made again (the login cannot replace one the definer owns, but may drop it
     from the schema it owns) and handed to the definer. Who may run it is set while the login
@@ -149,12 +221,16 @@ def _make(signature: str, sql: str, caller: str) -> None:
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     p = _prefix()
+    _make_hold()
     _make(_STILL, _STILL_COPYING, f"{p}daimon_data_write")
+    _make(_DUE_SOURCES, _due_sql(), f"{p}daimon_data_write")
     _make(_COVERAGE_FN, _COVERAGE, f"{p}daimon_data_read")
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     p = _prefix()
+    _make(_DUE_SOURCES, _old_due(), f"{p}daimon_data_write")
     _make(_STILL, _earlier("0266_fair_order", "_STILL_COPYING"), f"{p}daimon_data_write")
     _make(_COVERAGE_FN, _earlier("0266_fair_order", "_COVERAGE"), f"{p}daimon_data_read")
+    op.execute(f"DROP FUNCTION {_HOLD}")

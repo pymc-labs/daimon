@@ -139,8 +139,8 @@ _LISTED = (
     "list_started = NULL WHERE source_id = :s AND parent_id = :p"
 )
 _LIST_SLICE = (
-    "UPDATE data.parent_listings SET list_before = :b, list_started = :st "
-    "WHERE source_id = :s AND parent_id = :p"
+    "UPDATE data.parent_listings SET list_before = :b, list_started = :st, held_reason = NULL, "
+    "held_since = NULL, access = NULL WHERE source_id = :s AND parent_id = :p"
 )
 _HOLD_PARENT = (
     "UPDATE data.parent_listings SET held_reason = :r, held_since = coalesce(held_since, now()), "
@@ -440,7 +440,8 @@ class Outcomes(Leased):
     ) -> None:
         """A slice of a parent's listing is read and its threads written: the next slice asks
         for threads archived before `before`; `started` is the database's clock before the
-        listing's first request, kept to the write that completes it."""
+        listing's first request, kept to the write that completes it. Discord answered, so
+        a hold an earlier slice left (`hold_parent`) is over."""
         args = {"s": lease.source, "p": parent_id, "b": before, "st": started}
         async with self._fenced(lease) as tx:
             await tx.conn.execute(text(_LIST_SLICE), args)
