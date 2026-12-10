@@ -294,6 +294,42 @@ async def test_the_stop_ends_by_one_deadline_however_many_leases_it_holds(
     assert stopped["lease_given_back"] is False
 
 
+async def test_the_last_beat_keeps_its_share_when_cancelling_is_slow(
+    bare: DiscordEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A side task that holds on through its cancellation past the whole cleanup: the stop
+    still ends by its deadline, and the last beat, written in its own share, is there."""
+    cancelled, let_go = asyncio.Event(), asyncio.Event()
+    after: list[bool] = []
+    real = beat
+
+    async def timed(engine: AsyncEngine, worker: str, units: int, **kw: str | int) -> None:
+        await real(engine, worker, units, failed_steps=0, release="test")
+        after.append(cancelled.is_set())
+
+    async def holds_on(ctx: SideContext) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await let_go.wait()
+            raise
+
+    monkeypatch.setattr(service, "beat", timed)
+    side = [SideTask("holds-on", holds_on)]
+    running = start(bare.app, quick(bare.worker()), side, stop_wait=0.1, cleanup_wait=1.0)
+    try:
+        await until(lambda: asyncio.sleep(0, bool(after)), "the first beat")
+        began = time.monotonic()
+        running.stop.set()
+        await asyncio.wait_for(running.task, 10)
+        assert time.monotonic() - began < 0.1 + 1.0 + 0.3
+    finally:
+        let_go.set()
+        await asyncio.sleep(0)
+    assert after.count(True) == 1, "one beat after the cancel: the last one"
+
+
 def test_the_stop_ends_inside_the_time_compose_gives_it() -> None:
     """The run's wait, then cancelling, giving the leases back and the last beat, all within
     one `CLEANUP_WAIT`, end before Compose kills the worker, and Compose

@@ -5,11 +5,12 @@
 callback that blocks the event loop is logged with its stack. On stop it ends the run in flight
 at its next boundary, which gives the lease back (`Worker.stop_now`), and gives the run and the
 side tasks `STOP_WAIT` seconds to finish; a request waits at most 30 seconds, so a run ends
-within that wait. Then, all within one deadline `CLEANUP_WAIT` later: what is still running
-is cancelled, every lease the store still holds is given back and a last beat is written, so
-the stop ends inside `STOP_GRACE`, the time Compose waits before it kills the process, however
-many leases there are. The stop's log line says whether every lease was given back, as the
-database answered.
+within that wait. Then, all within one deadline `CLEANUP_WAIT` later, each phase in a slice of
+its own that an earlier phase cannot take: what is still running is cancelled, every lease the
+store still holds is given back, and a last beat is written. So the stop ends inside
+`STOP_GRACE`, the time Compose waits before it kills the process, however many leases there
+are and however slowly cancelled work ends. The stop's log line says whether every lease was
+given back, as the database answered.
 
 A side task (`SideTask`) is the one way work runs beside the copy loop, never inside it: slow
 work there would freeze the heartbeat and the lease's renewals. It runs on the event loop and
@@ -18,9 +19,9 @@ batches of at most `SIDE_BATCH`, and checks `SideContext.stop` between calls: a 
 worker waits for the call in flight only as long as `STOP_WAIT`. A call still running after
 that is left to its thread, which does not hold the process open. A side task that needs its
 own process gets that mode with the first such task, which tracks the processes it owns and
-ends only those. A side task that raises is logged and started again after `SIDE_RETRY` seconds,
-doubling up to `SIDE_RETRY_MAX`; it never ends the worker. Its progress is never the copy's:
-the heartbeat counts the copy's committed units only.
+ends only those. A side task that raises is logged and started again after `SIDE_RETRY`
+seconds, doubling up to `SIDE_RETRY_MAX`; it never ends the worker. Its progress is never the
+copy's: the heartbeat counts the copy's committed units only.
 
 `serve` opens the store as every process does; `run_until_stopped` is the process, until
 SIGINT or SIGTERM. `check` is `daimon-data-worker --check`: one line per problem.
@@ -59,7 +60,10 @@ STOP_WAIT: Final = 35.0
 #: The most all the steps after that take together: cancelling, giving the leases back, the
 #: last beat.
 CLEANUP_WAIT: Final = 8.0
-#: The share of `CLEANUP_WAIT` kept for the last beat, after the leases.
+#: The share of `CLEANUP_WAIT` that cancelling may use, and the share kept for the last beat;
+#: giving the leases back has what lies between. A phase may use what an earlier one left,
+#: never a later one's share.
+_CANCEL_SHARE: Final = 0.25
 _BEAT_SHARE: Final = 0.25
 #: The most items a side task's batch holds.
 SIDE_BATCH: Final = 8
@@ -228,13 +232,13 @@ async def run_service(
         log.info("data.worker.stopping", name=worker.name)
         worker.stop_now()
         _, late = await asyncio.wait({loop, *sides}, timeout=stop_wait)
-        deadline = asyncio.get_running_loop().time() + cleanup_wait
+        cancelled_by, released_by, deadline = _phase_ends(cleanup_wait)
         for task in (*late, heart):
             task.cancel()
-        await asyncio.wait({*late, heart}, timeout=cleanup_wait)
-        # The leases first, as they free servers for other workers, leaving the last beat its
-        # share of the deadline.
-        given_back = await _give_back(worker.store, deadline - cleanup_wait * _BEAT_SHARE)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout_at(cancelled_by):
+                await asyncio.wait({*late, heart})
+        given_back = await _give_back(worker.store, released_by)
         try:
             async with asyncio.timeout_at(deadline):
                 await report()
@@ -246,6 +250,14 @@ async def run_service(
         run_cut_short=loop in late,
         lease_given_back=given_back,
     )
+
+
+def _phase_ends(cleanup_wait: float) -> tuple[float, float, float]:
+    """When, on the event loop's clock, each cleanup phase must end: its own share after the
+    ones before it."""
+    now = asyncio.get_running_loop().time()
+    deadline = now + cleanup_wait
+    return now + cleanup_wait * _CANCEL_SHARE, deadline - cleanup_wait * _BEAT_SHARE, deadline
 
 
 async def _give_back(store: Store, deadline: float) -> bool:
