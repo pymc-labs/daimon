@@ -327,7 +327,7 @@ async def test_a_read_that_finds_nothing_says_where_only_the_askers_server_copy_
     chat.say(WORLD.general, at(5), "alice", "the launch is next week")
     await publish(world, chat, Publication(readers={dm: ("alice",)}))
     await run(world, chat)
-    asking = []
+    asking: list[AudienceContext] = []
     for place in (WORLD.general, dm):
         found = await build_audience(world.engine, world.tenant_id, asked("alice", place), now=NOW)
         assert found is not None

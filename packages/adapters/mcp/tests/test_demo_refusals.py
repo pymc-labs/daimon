@@ -135,15 +135,15 @@ def _reached() -> Iterator[tuple[types.FunctionType, ast.Call, type]]:
             if not isinstance(node, ast.Name | ast.Attribute):
                 continue
             for target in _resolve(node, fn, local):
-                made = isinstance(target, type) and (
-                    issubclass(target, ToolError) or target is Answer
-                )
-                if not made:
+                if not isinstance(target, type):
                     todo.append(target)
+                    continue
+                made: type = target
+                if not (issubclass(made, ToolError) or made is Answer):
                     continue
                 for call in ast.walk(tree):
                     if isinstance(call, ast.Call) and call.func is node:
-                        yield fn, call, target
+                        yield fn, call, made
 
 
 def _key(fn: types.FunctionType, call: ast.Call) -> str:
