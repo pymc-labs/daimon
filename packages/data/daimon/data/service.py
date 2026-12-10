@@ -13,9 +13,12 @@ whether every lease was given back, as the database answered.
 A side task (`SideTask`) is the one way work runs beside the copy loop, never inside it: slow
 work there would freeze the heartbeat and the lease's renewals. It does its blocking work
 through `SideContext.off_loop`, one call at a time, on a thread or in another process as it
-chooses, in batches of at most `SIDE_BATCH`. A side task that raises is logged and started
-again after `SIDE_RETRY` seconds, doubling up to `SIDE_RETRY_MAX`; it never ends the worker.
-Its progress is never the copy's: the heartbeat counts the copy's committed units only.
+chooses, in batches of at most `SIDE_BATCH`, and checks `SideContext.stop` between calls: a
+stopping worker waits for the call in flight only as long as `STOP_WAIT`. A call still running
+after that is left to its thread, which does not hold the process open, or its process is
+terminated. A side task that raises is logged and started again after `SIDE_RETRY` seconds,
+doubling up to `SIDE_RETRY_MAX`; it never ends the worker. Its progress is never the copy's:
+the heartbeat counts the copy's committed units only.
 
 `serve` opens the store as every process does; `run_until_stopped` is the process, until
 SIGINT or SIGTERM. `check` is `daimon-data-worker --check`: one line per problem.
@@ -27,9 +30,10 @@ import asyncio
 import contextlib
 import multiprocessing
 import signal
+import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from multiprocessing.pool import Pool
 from typing import Final, Literal
 
 import structlog
@@ -67,35 +71,75 @@ _PROBE = "SELECT 1 FROM data.worker_beats LIMIT 1"
 
 type Mode = Literal["thread", "process"]
 """Where a side task's blocking work runs: a thread suits a runtime that releases the GIL; a
-process keeps its memory apart."""
+process keeps its memory apart. A process is started from a fork server, so it holds none of
+the worker's open connections, but it inherits the worker's environment, credentials
+included: it separates memory and crashes, not access."""
 
 
 @dataclass
 class SideContext:
-    """What a side task is given: the store's engine, the worker's stop, its batch size and
-    where its blocking work runs."""
+    """What a side task is given: the store's engine, the worker's stop, which it checks
+    between calls, its batch size and where its blocking work runs."""
 
     engine: AsyncEngine
     stop: asyncio.Event
     batch: int
     mode: Mode
-    _pool: Executor | None = field(default=None, init=False, repr=False)
+    _one: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+    _pool: Pool | None = field(default=None, init=False, repr=False)
 
     async def off_loop[*Ts, R](self, fn: Callable[[*Ts], R], *args: *Ts) -> R:
-        """`fn(*args)` off the event loop, one call at a time."""
-        if self._pool is None:
-            self._pool = (
-                ThreadPoolExecutor(max_workers=1)
-                if self.mode == "thread"
-                else ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("forkserver"))
-            )
-        # Submitted from a thread: a process pool's first submit starts its process.
-        done = await asyncio.to_thread(self._pool.submit, fn, *args)
-        return await asyncio.wrap_future(done)
+        """`fn(*args)` off the event loop, one call at a time: on a thread of its own that does
+        not hold the process open, or in the side task's one process."""
+        async with self._one:
+            answer = _Answer[R](asyncio.get_running_loop())
+            if self.mode == "thread":
+                threading.Thread(target=answer.call, args=(fn, *args), daemon=True).start()
+                return await answer.done
+            if self._pool is None:  # starting its process blocks: not on the event loop
+                self._pool = await asyncio.to_thread(_FORK_SERVER.Pool, 1)
+            self._pool.apply_async(fn, args, callback=answer.ok, error_callback=answer.failed)
+            return await answer.done
 
     def close(self) -> None:
+        """End the side task's process, a call in it or not; a thread's call is left to end
+        by itself."""
         if self._pool is not None:
-            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool.terminate()
+
+
+_FORK_SERVER = multiprocessing.get_context("forkserver")
+
+
+class _Answer[R]:
+    """A call's answer, settled from another thread onto `loop`; once the loop has closed,
+    nobody waits and it is dropped."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.done: asyncio.Future[R] = loop.create_future()
+
+    def call(self, fn: Callable[..., R], *args: object) -> None:
+        try:
+            result = fn(*args)
+        except BaseException as err:  # handed to the awaiting task, as an executor does
+            self.failed(err)
+        else:
+            self.ok(result)
+
+    def ok(self, result: R) -> None:
+        self._settle(lambda: self.done.set_result(result))
+
+    def failed(self, err: BaseException) -> None:
+        self._settle(lambda: self.done.set_exception(err))
+
+    def _settle(self, how: Callable[[], None]) -> None:
+        def here() -> None:
+            if not self.done.done():
+                how()
+
+        with contextlib.suppress(RuntimeError):
+            self.loop.call_soon_threadsafe(here)
 
 
 @dataclass(frozen=True, slots=True)

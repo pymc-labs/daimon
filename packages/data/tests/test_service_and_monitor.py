@@ -12,8 +12,10 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -31,7 +33,15 @@ from daimon.data import service
 from daimon.data.beats import Limits, WorkerPart, beat
 from daimon.data.copy import DayWrite, Lease, Store, Worker
 from daimon.data.runners import SIDE_TASKS
-from daimon.data.service import NO_TOKEN, SideContext, SideTask, check, run_service, self_check
+from daimon.data.service import (
+    NO_TOKEN,
+    Mode,
+    SideContext,
+    SideTask,
+    check,
+    run_service,
+    self_check,
+)
 from daimon.data.sources import commands
 from daimon.data.sources.commands import Place
 from daimon.data.sources.parts import HeadPart, HiddenPart, LatePart
@@ -274,6 +284,54 @@ async def test_a_side_task_off_the_loop_does_not_freeze_the_heartbeat(
         await asyncio.sleep(5 * TICK)
     gap = max(b - a for a, b in zip(beats_at, beats_at[1:], strict=False))
     assert gap >= 0.3 if frozen else gap < 0.1, gap
+
+
+#: Lets a blocked side call in this process end once its test is over.
+_LET_GO = threading.Event()
+
+
+def _blocks(where: str) -> None:
+    """A side call that does not end by itself in time: it says where it runs, then waits."""
+    Path(where).write_text(f"{os.getpid()} {int(threading.current_thread().daemon)}")
+    _LET_GO.wait(30)
+
+
+@pytest.mark.parametrize("mode", ["thread", "process"])
+async def test_a_side_call_running_at_the_stop_does_not_outlive_the_worker(
+    bare: DiscordEnv, tmp_path: Path, mode: Mode
+) -> None:
+    """A side call still running when the stop's wait ends: the worker stops anyway. A call on
+    a thread does not hold the process open (a daemon thread); a call in a process is ended
+    with its process."""
+    where = tmp_path / "call"
+
+    async def run(ctx: SideContext) -> None:
+        await ctx.off_loop(_blocks, str(where))
+
+    async def called() -> bool:
+        return where.exists() and bool(where.read_text())
+
+    _LET_GO.clear()
+    try:
+        side = [SideTask("stuck", run, mode)]
+        async with start(bare.app, quick(bare.worker()), side, stop_wait=0.1, cleanup_wait=0.5):
+            await until(called, "the side call started")
+        pid, daemon = map(int, where.read_text().split())
+        if mode == "thread":
+            assert (pid, daemon) == (os.getpid(), 1)
+        else:
+            assert pid != os.getpid()
+
+            async def ended() -> bool:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+                return False
+
+            await until(ended, "the side call's process ended")
+    finally:
+        _LET_GO.set()
 
 
 async def test_a_side_task_that_raises_is_restarted_and_the_worker_goes_on(
