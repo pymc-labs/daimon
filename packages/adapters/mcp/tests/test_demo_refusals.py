@@ -20,7 +20,7 @@ import textwrap
 import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Literal, TypeAliasType, get_args, get_origin
+from typing import Literal, NamedTuple, TypeAliasType, get_args, get_origin
 
 import pytest
 from daimon.adapters.mcp.demo_ports import DemoPorts
@@ -98,15 +98,28 @@ def _flat(kind: object) -> set[str]:
     return {name for arg in get_args(kind) for name in _flat(arg)}
 
 
-def _resolve(node: ast.expr, fn: types.FunctionType, local: dict[str, object]) -> list[object]:
-    """What a name or an attribute in ``fn`` names: from its own imports, its module, a
+class _Reached(NamedTuple):
+    """A function of this package the tools reach: its module, its name, its syntax, and what
+    a name in it names (its own imports first, then its module's)."""
+
+    module: str
+    name: str
+    tree: ast.AST
+    names: dict[str, object]
+
+    def key(self, expr: ast.expr) -> str:
+        return f"{self.module.rsplit('.', 1)[1]}.{self.name}: {ast.unparse(expr)}"
+
+
+def _resolve(node: ast.expr, at: _Reached) -> list[object]:
+    """What a name or an attribute in ``at`` names: from its own imports, its module, a
     module or class it names, a port of the demo chat, or a method of its module's classes."""
     if isinstance(node, ast.Name):
-        found = local.get(node.id, fn.__globals__.get(node.id))
+        found = at.names.get(node.id)
         return [] if found is None else [found]
     if not isinstance(node, ast.Attribute):
         return []
-    bases = _resolve(node.value, fn, local)
+    bases = _resolve(node.value, at)
     named = [
         getattr(b, node.attr)
         for b in bases
@@ -116,7 +129,7 @@ def _resolve(node: ast.expr, fn: types.FunctionType, local: dict[str, object]) -
         return named
     if node.attr in _PORTS:
         return [_PORTS[node.attr]]
-    module = importlib.import_module(fn.__module__)
+    module = importlib.import_module(at.module)
     return [
         getattr(vars(c)[node.attr], "__func__", vars(c)[node.attr])
         for c in vars(module).values()
@@ -135,18 +148,6 @@ def _imports(tree: ast.AST) -> dict[str, object]:
     return local
 
 
-@dataclasses.dataclass(frozen=True)
-class _Reached:
-    """A function of this package the tools reach, its syntax and its own imports."""
-
-    fn: types.FunctionType
-    tree: ast.AST
-    local: dict[str, object]
-
-    def key(self, expr: ast.expr) -> str:
-        return f"{self.fn.__module__.rsplit('.', 1)[1]}.{self.fn.__name__}: {ast.unparse(expr)}"
-
-
 def _functions() -> Iterator[_Reached]:
     """Each function of this package the tools reach, by what each one names."""
     seen: set[types.FunctionType] = set()
@@ -160,11 +161,11 @@ def _functions() -> Iterator[_Reached]:
             continue
         seen.add(fn)
         tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-        reached = _Reached(fn, tree, _imports(tree))
+        reached = _Reached(fn.__module__, fn.__name__, tree, {**fn.__globals__, **_imports(tree)})
         yield reached
         for node in ast.walk(tree):
             if isinstance(node, ast.Name | ast.Attribute):
-                todo += [t for t in _resolve(node, fn, reached.local) if not isinstance(t, type)]
+                todo += [t for t in _resolve(node, reached) if not isinstance(t, type)]
 
 
 def _reached() -> Iterator[tuple[_Reached, ast.Call, type]]:
@@ -173,7 +174,7 @@ def _reached() -> Iterator[tuple[_Reached, ast.Call, type]]:
         for call in ast.walk(at.tree):
             if not isinstance(call, ast.Call):
                 continue
-            for made in _resolve(call.func, at.fn, at.local):
+            for made in _resolve(call.func, at):
                 if isinstance(made, type) and (issubclass(made, ToolError) or made is Answer):
                     yield at, call, made
 
@@ -187,7 +188,7 @@ def _returned() -> dict[str, str]:
             if not isinstance(node, ast.Return) or node.value is None:
                 continue
             for part in _branches(node.value):
-                for words in _resolve(part, at.fn, at.local):
+                for words in _resolve(part, at):
                     if isinstance(words, str):
                         found[at.key(part)] = words
     return found
@@ -230,11 +231,11 @@ def _reason_of(at: _Reached, call: ast.Call) -> tuple[str, set[object]]:
     return at.key(reason), {part.value for part in parts if isinstance(part, ast.Constant)}
 
 
-def _errors() -> dict[str, tuple[types.FunctionType, ast.expr]]:
+def _errors() -> dict[str, tuple[str, ast.expr]]:
     """Each error the tools can reach, by `module.function: its words`; one that passes on
     another's words (`*err.args`) is that one."""
     return {
-        at.key(call.args[0]): (at.fn, call.args[0])
+        at.key(call.args[0]): (at.module, call.args[0])
         for at, call, made in _reached()
         if made is not Answer and call.args and not isinstance(call.args[0], ast.Starred)
     }
@@ -288,8 +289,8 @@ def _said(reason: Reason) -> list[str]:
     """Every wording of ``reason``: the table's, each error that refuses for it, the gate's."""
     errors = _errors()
     sites = [
-        _words(expr, importlib.import_module(fn.__module__))
-        for key, (fn, expr) in errors.items()
+        _words(expr, importlib.import_module(module))
+        for key, (module, expr) in errors.items()
         if SITES.get(key) == reason and reason not in WORDS
     ]
     gate = [words for expr, words in _gate().items() if GATE.get(expr) == reason]
