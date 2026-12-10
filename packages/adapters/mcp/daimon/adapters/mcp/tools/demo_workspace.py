@@ -60,6 +60,7 @@ from daimon.adapters.mcp.tools.demo_refusals import (
     Reason,
     refused,
 )
+from daimon.core.access_policy import AccessPolicyUnreadable
 from daimon.core.audience import AudienceContext
 from daimon.core.changes import (
     NO_SUCH_CHANGE,
@@ -297,7 +298,9 @@ class _Builds:
             if self.deadline is None:
                 raise
             return self.too_wide()
-        except AccessSettingsUnreadable:  # stays so until the settings are saved again
+        # The room rules' read, or the store's when no audience could be built: stays so
+        # until the settings are saved again.
+        except (AccessSettingsUnreadable, AccessPolicyUnreadable):
             self.tally.outcome = "refused"
             self.tally.cause = "policy_unreadable"
             return POLICY_UNREADABLE

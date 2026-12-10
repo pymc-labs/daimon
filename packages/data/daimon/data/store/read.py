@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
 
-from daimon.core.access_policy import AccessPolicyUnreadable, facts_usable
+from daimon.core.access_policy import facts_usable
 from daimon.core.audience import AccessExpr, AudienceContext, scope
 from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.query import all_rows, first_row
@@ -373,14 +373,10 @@ async def _refused(
     never written for a set of main's, while the policy names no internal roles: ``no_roles``,
     since main publishes no facts for such a server. Else the fence's cause, ``lasting`` when
     main's facts have been unusable past ``UNUSABLE_LIMIT`` at ``now``. A stored policy that
-    cannot be read keeps the fence's cause: the age then says whether a person must act."""
-    if moved.cause in ("no_state", "no_mark"):
-        try:
-            named = await internal_roles_named(conn, tenant_id)
-        except AccessPolicyUnreadable:
-            named = True
-        if not named:
-            return MainMoved("no_roles")
+    cannot be read raises ``AccessPolicyUnreadable``, as a read of the room rules does: it stays
+    so until it is saved again, which no wait changes."""
+    if moved.cause in ("no_state", "no_mark") and not await internal_roles_named(conn, tenant_id):
+        return MainMoved("no_roles")
     return MainMoved(moved.cause, lasting=age.lasting(now))
 
 
@@ -399,8 +395,9 @@ async def main_set(
     """Main's state for the workspace and the directory's record of it, in one statement, then
     the clock: raises ``MainMoved`` unless the directory was written for main's set as it
     stands and main's facts are usable now (``fence``), as a person must hear it
-    (``_refused``), and ``StaleRead`` when the directory moved past ``generation``, the one an
-    audience was built at (None: none was built).
+    (``_refused``; ``AccessPolicyUnreadable`` when that needs a policy that cannot be read),
+    and ``StaleRead`` when the directory moved past ``generation``, the one an audience was
+    built at (None: none was built).
 
     The open check is a safety check, not a repeat of the database's: the context is bound to
     the mark this returns, so past a directory written for an older set it would bind main's
@@ -443,7 +440,7 @@ async def check_directory(
 ) -> None:
     """Raise ``MainMoved`` unless the workspace's directory holds main's facts as they stand
     and they are usable now: for a place the directory has no audience for, which reads
-    nothing only when the directory is current."""
+    nothing only when the directory is current. ``AccessPolicyUnreadable`` as ``main_set``."""
     async with stale_reads(), engine.begin() as conn:
         await main_set(conn, tenant_id, generation=None, clock=clock)
 

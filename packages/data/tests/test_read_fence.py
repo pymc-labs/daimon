@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from typing import get_args
 
 import pytest
+from daimon.core.access_policy import AccessPolicyUnreadable
 from daimon.core.audience import AudienceContext, scope
 from daimon.core.directory import AskedFrom, build_audience, claim_publication, record_main_set
 from daimon.core.ids import RoomKey, SourceId
@@ -26,6 +27,7 @@ from daimon.data.store import (
     FactsAge,
     MainMoved,
     MainState,
+    check_directory,
     facts_age,
     fence,
 )
@@ -281,7 +283,8 @@ async def test_a_refusal_says_when_no_internal_roles_are_named_and_when_it_has_l
 ) -> None:
     """Main has no facts for the server. Its policy names no internal roles: the refusal says
     so, however long it lasts. Named at ``T``, the refusal is main's having no facts, lasting
-    only past the limit after ``T``; withdrawn at ``T``, the same. The clock is the read's."""
+    only past the limit after ``T``; withdrawn at ``T``, the same. The clock is the read's. A
+    policy that cannot be read is said as such."""
     audience = await said(world)
 
     async def refused(minutes: int) -> MainMoved:
@@ -311,6 +314,15 @@ async def test_a_refusal_says_when_no_internal_roles_are_named_and_when_it_has_l
         ("lapsed", False),
         ("lapsed", True),
     ]
+
+    # A stored policy that cannot be read: said as such, by a read and by the directory's
+    # check (no audience built), and never as an age, which no wait changes.
+    await main("DELETE FROM discord_audience_state")
+    await main("UPDATE tenant_access_policies SET policy = CAST(:p AS jsonb)", p='"broken"')
+    with pytest.raises(AccessPolicyUnreadable):
+        await read_demo(world.engine, on_clock(audience, lambda: T + timedelta(minutes=60)))
+    with pytest.raises(AccessPolicyUnreadable):
+        await check_directory(world.engine, world.tenant_id, clock=lambda: T)
 
 
 async def test_a_read_that_finds_nothing_says_where_only_the_askers_server_copy_stands(

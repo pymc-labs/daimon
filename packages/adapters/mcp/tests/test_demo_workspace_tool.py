@@ -891,7 +891,8 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
     the read's transaction: alice reads them in team and not from her DM. Where an agent rule
     keeps the agent the call executes as to another room, an agent the lookup cannot find
     reads nothing, as the agent found would. Access settings that cannot be read answer at
-    once that whoever runs Daimon must look, the same words for everyone."""
+    once that whoever runs Daimon must look, the same words for everyone, whether the room's
+    rules or, with no audience built, the store's check of the directory found them so."""
     ws, store = await workspace(db_session), FakeStore(policy=TEAM_INSIDE)
     rt = runtime(sessionmaker, data_engine, store.ports())
     answers: dict[str, str] = {}
@@ -916,13 +917,30 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
     ) -> TenantAccessPolicy:
         raise AccessPolicyUnreadable(tenant_id=tenant_id)
 
-    rt = runtime(sessionmaker, data_engine, replace(store.ports(), room_policy=unreadable))
-    async with asking(sessionmaker, ws, "alice", TEAM, "s-unreadable"):
-        with capture_logs() as logs:
-            said = await read_for_caller(rt, ws.auth("alice", "s-unreadable"))
-    assert said == POLICY_UNREADABLE, "who must act, at once and not as an error"
-    [line] = [e for e in logs if e["event"] == "demo.read"]
-    assert (line["outcome"], line["cause"], line["builds"]) == ("refused", "policy_unreadable", 1)
+    async def unreadable_check(
+        engine: AsyncEngine, tenant_id: TenantId, *, clock: Callable[[], datetime]
+    ) -> None:
+        raise AccessPolicyUnreadable(tenant_id=tenant_id)
+
+    # The room rules' read, and the store's when no audience is built (a server main has
+    # published no facts for yet, whose policy says whether internal roles are named).
+    ports = store.ports()
+    unreadable_paths = {
+        TEAM: replace(ports, room_policy=unreadable),
+        "299": replace(ports, check_directory=unreadable_check),
+    }
+    for place, broken in unreadable_paths.items():
+        rt = runtime(sessionmaker, data_engine, broken)
+        async with asking(sessionmaker, ws, "alice", place, f"s-unreadable-{place}"):
+            with capture_logs() as logs:
+                said = await read_for_caller(rt, ws.auth("alice", f"s-unreadable-{place}"))
+        assert said == POLICY_UNREADABLE, f"{place}: who must act, at once and not as an error"
+        [line] = [e for e in logs if e["event"] == "demo.read"]
+        assert (line["outcome"], line["cause"], line["builds"]) == (
+            "refused",
+            "policy_unreadable",
+            1,
+        ), place
 
 
 @pytest_asyncio.fixture(scope="module")
