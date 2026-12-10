@@ -17,7 +17,8 @@ import re
 import secrets
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -55,7 +56,7 @@ from daimon.testing.data_world import DataDb
 from daimon.testing.discord_copy import At, DiscordEnv, discord_env
 from daimon.testing.discord_standin import GENERIC_403, GUILD, MISSING_PERMISSIONS
 from sqlalchemy import event, text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from structlog.testing import capture_logs
 
 DATA = Path(__file__).resolve().parents[1] / "daimon" / "data"
@@ -222,6 +223,44 @@ async def test_a_run_that_does_not_end_in_time_is_cut_short_and_its_lease_given_
     [stopped] = [e for e in logs if e["event"] == "data.worker.stopped"]
     assert (stopped["run_cut_short"], stopped["lease_given_back"]) == (True, not release_blocked)
     assert await beat_row(env, "w") is not None, "the last beat was written"
+
+
+@dataclass
+class _CutAfterCommit(Store):
+    """A store whose next transaction is cancelled once it has committed, as a cancellation
+    while its connection goes back to the pool would be."""
+
+    cut: bool = True
+
+    @asynccontextmanager
+    async def _begin(self, tenant: TenantId) -> AsyncGenerator[AsyncConnection]:
+        async with super()._begin(tenant) as conn:
+            yield conn
+        if self.cut:
+            self.cut = False
+            raise asyncio.CancelledError
+
+
+async def test_a_lease_whose_take_was_cancelled_after_its_commit_is_given_back(
+    env: DiscordEnv,
+) -> None:
+    """The take commits and is cancelled before it returns: the lease is the worker's in the
+    database all the same, and the stop gives it back."""
+    store = _CutAfterCommit(env.app, SETTINGS, now=env.clock.now)
+    worker = quick(Worker(store, TOKEN, "w", transport=env.transport, runners=env.runners))
+    lease = "SELECT lease_holder FROM data.source_work WHERE source_id = :s"
+
+    async def taken() -> bool:
+        return not store.cut and await env.value(lease) == "w"
+
+    with capture_logs() as logs:
+        async with start(env.app, worker) as running:
+            await until(taken, "the take committed and was cancelled")
+            await asyncio.sleep(5 * TICK)
+            assert running.task.done() is False
+    assert await env.value(lease) is None
+    [stopped] = [e for e in logs if e["event"] == "data.worker.stopped"]
+    assert stopped["lease_given_back"] is True
 
 
 def test_the_stop_ends_inside_the_time_compose_gives_it() -> None:

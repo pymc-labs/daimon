@@ -656,9 +656,12 @@ class Store:
                     raise NotStarted(f"source {source} is not live")
                 if not self._on(tenant, row.features):
                     raise FeatureOff(f"Demo chat is off in workspace {tenant}")
+                # Kept before the commit: a take cancelled once it has committed still holds
+                # the lease, and a stopping worker gives it back (one never committed is a
+                # release that changes nothing).
+                lease = self.holding[source] = Lease(tenant, source, row.lease_epoch, holder)
         except (NotStarted, FeatureOff):
             return None
-        lease = self.holding[source] = Lease(tenant, source, row.lease_epoch, holder)
         return lease
 
     async def fence(self, conn: AsyncConnection, lease: Lease) -> None:
