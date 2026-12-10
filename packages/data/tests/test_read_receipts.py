@@ -1,7 +1,7 @@
 """The read receipt a call of server history's read leaves, written with the read's rows in the
 read's own transaction, and kept by main's login: retention and erasure.
 
-On the store's database migrated through `read_receipts`, with the test world's directory and
+On the store's database migrated through `receipt_accounts`, with the test world's directory and
 one stored day each of alice's direct chat, team and general. The receipt's way through the
 tool (refusals, a failed receipt, a cancelled call) is proven in
 `packages/adapters/mcp/tests/test_demo_workspace_tool.py`.
@@ -9,8 +9,9 @@ tool (refusals, a failed receipt, a cancelled call) is proven in
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import timedelta
 
@@ -20,13 +21,18 @@ from daimon.core.audience import AudienceContext, scope
 from daimon.core.config import Settings
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import AccountId
-from daimon.core.purge import purge_account
+from daimon.core.purge import (
+    _purge_account_transaction,  # pyright: ignore[reportPrivateUsage]
+    purge_account,
+)
 from daimon.core.retention import rules
 from daimon.core.stores import workspace_file_revisions as revisions
 from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.privacy_session_deletes import lock_account
 from daimon.data.read_tool import read_demo_records
 from daimon.data.store import (
     RECORDS_VIEW,
+    CallReceipt,
     ReceiptItem,
     StaleRead,
     commit_with_receipt,
@@ -42,7 +48,7 @@ from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 DM = WORLD.room("5000")
 HOW = Publication(readers={DM: ("alice",)})
@@ -248,3 +254,115 @@ async def test_retention_removes_receipts_older_than_the_security_audits_days(
         {"t": world.tenant_id},
     )  # fmt: skip
     assert left == len(kept.items), "the old receipt's items went with it"
+
+
+#: The advisory locks waited for, and those held, by each backend but the asker's own.
+_WAITING = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+_HELD_BY = (
+    "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+    "WHERE l.locktype = 'advisory' AND l.granted AND a.application_name = :app"
+)
+
+
+async def _until(check: Callable[[], Awaitable[bool]]) -> None:
+    """Until ``check`` holds: a state the test waits for, never a timeout it waits out."""
+    async with asyncio.timeout(5):
+        while not await check():
+            await asyncio.sleep(0.01)
+
+
+async def _someone_waits(owner: AsyncEngine) -> None:
+    async def waits() -> bool:
+        async with owner.connect() as conn:
+            return bool((await conn.execute(text(_WAITING))).scalar())
+
+    await _until(waits)
+
+
+async def _people(owner: AsyncEngine, world: World, n: int) -> list[AccountId]:
+    async with async_sessionmaker(owner, expire_on_commit=False).begin() as session:
+        tenant = TenantRow.model_validate(await session.get(Tenant, world.tenant_id))
+        return [AccountId((await make_account(session, tenant=tenant)).id) for _ in range(n)]
+
+
+def _call(world: World, asker: AccountId) -> CallReceipt:
+    call = world.call()
+    call.account_id = asker
+    return call
+
+
+async def _receipt(
+    world: World, call: CallReceipt, items: Sequence[ReceiptItem], app: str = "receipt"
+) -> None:
+    """``call``'s receipt and ``items``, written and committed as a read writes them."""
+    async with world.engine.connect() as conn:
+        await conn.execute(text("SELECT set_config('application_name', :a, false)"), {"a": app})
+        await scope(conn, world.tenant_id)
+        await write_read_receipt(conn, call, outcome="released", items=items)
+        await commit_with_receipt(conn, call)
+
+
+async def test_a_receipt_written_while_its_accounts_purge_runs_keeps_no_id(
+    world: World, owner: AsyncEngine
+) -> None:
+    """alice's purge has taken her lock and cleared her receipts, and has not committed.
+    A read's receipt naming her, as the asker and as an item's owner, waits for it; once the
+    purge commits, the receipt is written without her id, in either column: the check that
+    she still exists runs after the wait, so it sees the purge's commit."""
+    alice, bob = await _people(owner, world, 2)
+    items = [ReceiptItem("n-1", "owner", owner_account_id=alice)]
+    async with AsyncSession(owner, expire_on_commit=False) as purge, purge.begin():
+        await _purge_account_transaction(purge, account_id=alice)
+        hers = asyncio.create_task(_receipt(world, _call(world, alice), items))
+        await _someone_waits(owner)
+        assert not hers.done()
+    await hers
+    await _receipt(world, _call(world, bob), [])
+    stored = await stored_receipts(owner, world.tenant_id)
+    assert [(r.account_id, [i.owner_account_id for i in r.items]) for r in stored] == [
+        (None, [None]),
+        (bob, []),
+    ]
+
+
+async def test_a_purge_waits_for_a_receipt_written_first_and_then_clears_it(
+    world: World, owner: AsyncEngine
+) -> None:
+    """A read's receipt naming alice is written and not yet committed when her purge starts:
+    the purge cannot commit between the receipt's insert and its commit, since it waits for
+    her lock, which the receipt holds until its transaction ends; then it clears what the
+    receipt committed, in both columns."""
+    [alice] = await _people(owner, world, 1)
+    call = _call(world, alice)
+    async with world.engine.connect() as conn:
+        await scope(conn, world.tenant_id)
+        await write_read_receipt(
+            conn, call, outcome="released",
+            items=[ReceiptItem("n-1", "owner", owner_account_id=alice)],
+        )  # fmt: skip
+        purge = asyncio.create_task(purge_account(sm=async_sessionmaker(owner), account_id=alice))
+        await _someone_waits(owner)
+        assert not purge.done()
+        await commit_with_receipt(conn, call)
+    await purge
+    [stored] = await stored_receipts(owner, world.tenant_id)
+    assert (stored.account_id, [i.owner_account_id for i in stored.items]) == (None, [None])
+
+
+async def test_a_receipt_holds_its_accounts_in_the_order_of_their_ids(
+    world: World, owner: AsyncEngine
+) -> None:
+    """A receipt names two people, the asker with the greater id. While another transaction
+    holds the lesser one's lock, as `lock_people` holds several in the order of their ids, the
+    receipt waits for it holding neither: it takes them in that order, the asker's after, so
+    it never holds one of them while waiting for another that a holder of both takes first."""
+    low, high = sorted(await _people(owner, world, 2))
+    items = [ReceiptItem("n-1", "owner", owner_account_id=low)]
+    async with AsyncSession(owner) as holder, holder.begin():
+        await lock_account(holder, account_id=low)
+        written = asyncio.create_task(_receipt(world, _call(world, high), items, "ordered"))
+        await _someone_waits(owner)
+        async with owner.connect() as conn:
+            held = (await conn.execute(text(_HELD_BY), {"app": "ordered"})).scalar()
+        assert held == 0, "the asker's lock was taken before the lesser id's"
+    await written

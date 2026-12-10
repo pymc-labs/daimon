@@ -127,6 +127,7 @@ from daimon.core.ids import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.notebooks import take_down
+from daimon.core.purge import purge_account
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_compat import (
     DEFAULT_MA_CAPABILITIES,
@@ -2036,6 +2037,69 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
         assert (item.ref, item.why, item.expr_id) == (str(team.id), "expression", team.acl)
         assert receipt.file_revision is None, "no workspace file was applied"
         assert receipt.content_epoch is not None and receipt.directory_generation is not None
+
+
+async def _alice_erased(main: async_sessionmaker[AsyncSession], ws: Workspace) -> None:
+    await purge_account(sm=main, account_id=ws.members["alice"].id)
+
+
+@pytest.mark.parametrize("outcome", ["released", "stale", "refused", "failed"])
+async def test_an_account_erased_while_its_read_runs_is_in_none_of_its_receipt(
+    store_db: DataDb, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """Everything real, through the tool: alice reads in her DM, and her account is erased
+    (main's purge commits) after the read opened and before its receipt is written: after its
+    release decided (released); after its content, so the release finds her gone (stale);
+    as the room rules are read, which then cannot be (refused); or before an error ends the
+    read (failed, the wrapper's receipt). Her purge cleared every receipt there was; the one
+    written after it holds no id of hers."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        real_read, real_write = read_tool._read, read_tool.write_read_receipt  # pyright: ignore[reportPrivateUsage]
+
+        async def then_erase(conn: AsyncConnection, *args: object) -> DemoRead:
+            got = await real_read(conn, *args)  # type: ignore[arg-type]
+            await _alice_erased(main, ws)
+            if outcome == "failed":
+                raise ConnectionError("the read's connection dropped")
+            return got
+
+        async def erase_then_write(conn: AsyncConnection, *args: Any, **kwargs: Any) -> None:
+            await _alice_erased(main, ws)
+            await real_write(conn, *args, **kwargs)
+
+        async def erased_unreadable(*args: object, **kwargs: object) -> TenantAccessPolicy:
+            await _alice_erased(main, ws)
+            raise AccessPolicyUnreadable(tenant_id=TenantId(ws.tenant.id))
+
+        ports = DemoPorts(now=lambda: NOW, retry=Retry(attempts=1))
+        if outcome == "released":
+            monkeypatch.setattr(read_tool, "write_read_receipt", erase_then_write)
+        elif outcome == "refused":
+            ports = replace(ports, room_policy=erased_unreadable)
+        else:
+            monkeypatch.setattr(read_tool, "_read", then_erase)
+        rt = runtime(main, store, ports)
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            auth = ws.auth("alice", "s-alice")
+            if outcome == "failed":
+                with pytest.raises(ConnectionError):
+                    await read_for_caller(rt, auth)
+            else:
+                answer = await read_for_caller(rt, auth)
+                assert bool(titles(answer)) == (outcome == "released"), answer
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    [receipt] = receipts
+    assert receipt.outcome == outcome
+    assert receipt.account_id is None
+    assert all(item.owner_account_id is None for item in receipt.items)
+    assert receipt.items or outcome != "released"
 
 
 class _Day(BaseModel):

@@ -173,6 +173,7 @@ _HEADER = (
     "VALUES (:id, :t, :token, :a, :o, :p, :tool, :out, :n, :e, :g, :r) "
     "ON CONFLICT (id) DO NOTHING"
 )
+_HOLD = "SELECT data.hold_accounts(CAST(:a AS uuid[]))"
 _ITEMS = (
     "INSERT INTO data.read_receipt_items (receipt_id, tenant_id, ord, ref, why, expr_id, "
     "label, owner_account_id) SELECT :id, :t, u.ord - 1, u.ref, u.why, u.expr, u.label, "
@@ -196,9 +197,15 @@ async def write_read_receipt(
     workspace the transaction names stays named, so the row rules hold. ``epochs`` are those
     the decision's read context was opened at; ``file_revision`` the workspace file's revision
     it read under. Nothing is read back. The caller commits with ``commit_with_receipt``.
-    Raises ``ReceiptNotWritten``."""
+    Every account the receipt names is held first, in the order of its id, until the
+    transaction ends: a purge of one of them waits for it, and one that committed first leaves
+    no id behind (the receipts' trigger, `0280_receipt_accounts`). Raises
+    ``ReceiptNotWritten``."""
+    accounts = [call.account_id, *(i.owner_account_id for i in items)]
     try:
         await conn.execute(text("RESET ROLE"))
+        if any(accounts):
+            await conn.execute(text(_HOLD), {"a": accounts})
         await conn.execute(
             text(_HEADER),
             {

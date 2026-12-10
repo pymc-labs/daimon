@@ -44,10 +44,14 @@ async def ensure_work(
 
 
 async def lock_account(session: AsyncSession, *, account_id: uuid.UUID) -> None:
-    """Serialize local purge and retries for this account across processes."""
+    """Serialize local purge and retries for this account across processes. The lock's key
+    is the database's (`account_erasure_lock`), which a read receipt's insert also takes,
+    shared, so a receipt and a purge of its account are ordered (`0280_receipt_accounts`)."""
     await session.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:account_id, 0))"),
-        {"account_id": str(account_id)},
+        text(
+            "SELECT pg_advisory_xact_lock(public.account_erasure_lock(CAST(:account_id AS uuid)))"
+        ),
+        {"account_id": account_id},
     )
 
 

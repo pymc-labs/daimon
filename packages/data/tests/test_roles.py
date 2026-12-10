@@ -55,6 +55,7 @@ COPY = load_migration("copy_work")
 SCRUB = load_migration("data_scrub")
 REVIEW = load_migration("delete_review")
 ERASED = load_migration("erased_accounts")
+RECEIPTS = load_migration("receipt_accounts")
 GROUPS: tuple[str, ...] = STORE.GROUPS
 #: Each view of a table of main's, and that table, from the migrations that make them: the
 #: store's (main's per-room rules) and the identity facts'.
@@ -167,7 +168,9 @@ async def test_the_store_migrations_change_no_grant_on_mains_tables_and_no_defau
     app: AsyncEngine, data_template: DataTemplate
 ) -> None:
     """The store's migrations grant and revoke only on objects they create: no role of the
-    store's holds any grant on a table of main's, and no default privilege names one."""
+    store's holds any grant on a table of main's, and no default privilege names one. The
+    one column grant, the definer's read of an account's id, is checked with the receipts'
+    fence that needs it."""
     like = {"p": data_template.prefix.replace("_", "\\_") + "daimon\\_%"}
     async with app.connect() as conn:
         granted = await conn.execute(
@@ -283,6 +286,57 @@ async def test_the_store_login_runs_the_discord_budget_only_through_its_function
     for sig, mine, write, definer, owner, acl in rows:
         assert (mine, write, definer, owner) == (True, True, True, data_template.migrate_role), sig
         assert not any(grant.startswith("=") for grant in acl), f"PUBLIC may run {sig}"
+
+
+async def test_the_receipts_fence_reads_only_whether_an_account_exists(
+    app: AsyncEngine, data_template: DataTemplate
+) -> None:
+    """The receipts' fence runs as the definer group, which owns its two functions: the
+    write group may run the hold, and nobody runs the trigger's function but its trigger. The
+    store's one right on a table of main's is the definer's read of `accounts.id`, and no other
+    column; the store's login and its other groups read none of `accounts`. The lock's key is
+    main's own function, which only the definer may run besides main's login."""
+    p = data_template.prefix
+    definer, write = f"{p}daimon_data_definer", f"{p}daimon_data_write"
+    roles = [data_template.app_role, *(f"{p}{g}" for g in GROUPS)]
+    async with app.connect() as conn:
+        granted = await conn.execute(
+            text(
+                "SELECT r.rolname, c.relname, a.attname, x.privilege_type FROM pg_attribute a "
+                "JOIN pg_class c ON c.oid = a.attrelid "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(a.attacl) x "
+                "JOIN pg_roles r ON r.oid = x.grantee "
+                "WHERE n.nspname = 'public' AND r.rolname = ANY(CAST(:roles AS text[]))"
+            ),
+            {"roles": roles},
+        )
+        assert granted.tuples().all() == [(definer, "accounts", "id", "SELECT")]
+        readable = await conn.execute(
+            text(
+                "SELECT r.who, a.attname FROM pg_attribute a, unnest(CAST(:roles AS text[])) "
+                "AS r(who) WHERE a.attrelid = 'public.accounts'::regclass AND a.attnum > 0 "
+                "AND NOT a.attisdropped AND has_column_privilege(r.who, a.attrelid, a.attnum, "
+                "'SELECT, INSERT, UPDATE, REFERENCES')"
+            ),
+            {"roles": roles},
+        )
+        assert readable.tuples().all() == [(definer, "id")]
+        functions = await conn.execute(
+            text(
+                "SELECT f.sig, pg_get_userbyid(p.proowner), p.prosecdef, "
+                "ARRAY(SELECT CASE x.grantee WHEN 0 THEN 'PUBLIC' "
+                "ELSE pg_get_userbyid(x.grantee) END FROM aclexplode(p.proacl) x "
+                "WHERE x.grantee <> p.proowner ORDER BY 1) "
+                "FROM unnest(CAST(:f AS text[])) AS f(sig) "
+                "JOIN pg_proc p ON p.oid = to_regprocedure(f.sig)"
+            ),
+            {"f": [RECEIPTS.LOCK, RECEIPTS.HOLD, RECEIPTS.RECEIPT]},
+        )
+        assert functions.tuples().all() == [
+            (RECEIPTS.LOCK, data_template.migrate_role, False, [definer]),
+            (RECEIPTS.HOLD, definer, True, [write]),
+            (RECEIPTS.RECEIPT, definer, True, []),
+        ]
 
 
 async def _main_rows(owner: AsyncEngine, tenant_id: TenantId) -> None:

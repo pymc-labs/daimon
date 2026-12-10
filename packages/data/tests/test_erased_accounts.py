@@ -14,6 +14,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, time
 from time import monotonic
 from types import SimpleNamespace
@@ -31,7 +32,7 @@ from daimon.core.audience import AudienceContext, room_holder, scope
 from daimon.core.changes import ERASED_MAKER
 from daimon.core.changes.journal import Entry, record
 from daimon.core.data_store import erasure as copy_erasure
-from daimon.core.ids import RecordId, TenantId, discord_room, person_identity
+from daimon.core.ids import AccountId, RecordId, TenantId, discord_room, person_identity
 from daimon.core.privacy import collect_purge_preview, copied_history_done, copied_history_lines
 from daimon.core.purge import AccountPurgeFailed, purge_account
 from daimon.core.stores.identity import (
@@ -51,7 +52,13 @@ from daimon.data.sources.lifecycle import Hook
 from daimon.data.sources.plan import _LOCK as START_LOCK  # pyright: ignore[reportPrivateUsage]
 from daimon.data.sources.plan import SourcePlan, start_discord_source
 from daimon.data.sources.scrub import scrub_person
-from daimon.data.store import ERASURE_DAYS, people
+from daimon.data.store import (
+    ERASURE_DAYS,
+    ReceiptItem,
+    commit_with_receipt,
+    people,
+    write_read_receipt,
+)
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb, add_workspace, call_receipt, main_publishes
@@ -156,6 +163,16 @@ async def delete_on_discord(env: DiscordEnv, account_id: uuid.UUID) -> str:
 RECEIPT_TABLES = ("read_receipts", "read_receipt_items")
 
 
+async def bobs_receipt(env: DiscordEnv, bob: uuid.UUID) -> None:
+    """A read's receipt in the workspace: bob asked, and an item released to him is his."""
+    call = replace(call_receipt(env.tenant), account_id=AccountId(bob))
+    async with env.app.connect() as conn:
+        await scope(conn, env.tenant)
+        item = ReceiptItem("n-1", "owner", owner_account_id=AccountId(bob))
+        await write_read_receipt(conn, call, outcome="released", items=[item])
+        await commit_with_receipt(conn, call)
+
+
 async def test_an_erasure_from_the_panel_takes_the_name_out_of_its_workspaces_copy_only(
     env: DiscordEnv, data_db: DataDb
 ) -> None:
@@ -163,9 +180,11 @@ async def test_an_erasure_from_the_panel_takes_the_name_out_of_its_workspaces_co
     a copy; and one with its own copy, where he keeps his account. He sees the lines about
     copied history where there is one, deletes the account here on Discord's panel, and main
     names no object of the copied history but the one function (the read receipts' tables,
-    which main's login keeps, are the only other store objects it names). Once the worker has run, no column
-    of any table of the store or the change journal holds his id or name in this workspace
-    but his tombstone: his change is "an erased account"'s. The copy, read again, shows
+    which main's login keeps, are the only other store objects it names). Once the worker has
+    run, no column of any table of the store or the change journal holds his account id, his
+    Discord id or his name in this workspace but his tombstone: his change is "an erased
+    account"'s, and his read receipts, one from before and one written after the purge,
+    name nobody. The copy, read again, shows
     "name removed"; the workspace with no copy kept nothing; the other copy still names him."""
     await env.until_done()
     assert await naming(env)
@@ -179,6 +198,7 @@ async def test_an_erasure_from_the_panel_takes_the_name_out_of_its_workspaces_co
         "'restore', 'confirmed', now())",
         m=KEY,
     )
+    await bobs_receipt(env, here)
     preview = await collect_purge_preview(sm=main(env), account_id=here)
     assert preview.copied_history.count == 1
     assert all(
@@ -208,9 +228,10 @@ async def test_an_erasure_from_the_panel_takes_the_name_out_of_its_workspaces_co
         assert copied_history_done(True)[0] in done
         assert await requests(env) == [KEY]
 
+        await bobs_receipt(env, here)
         await take_erasures(env.app)
         assert await requests(env) == []
-        assert await traces(data_db, "bob", BOB, workspace=env.tenant) == {
+        assert await traces(data_db, "bob", BOB, str(here), workspace=env.tenant) == {
             "tombstones.person_key": 1
         }
         maker = "SELECT maker FROM public.change_journal WHERE tenant_id = :t"

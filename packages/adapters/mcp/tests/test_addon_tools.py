@@ -69,12 +69,14 @@ from daimon.core.features.addon_catalogue import accepted
 from daimon.core.features.tool_gate import GATED_KEYS, gated_tools, server_gate_key
 from daimon.core.ids import AccountId, IdentityRef, TenantId
 from daimon.core.notebooks import take_down
+from daimon.core.purge import purge_account
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import account_identities as links
 from daimon.core.stores.addon_bindings import OperatorBinding, remove_binding, set_binding
 from daimon.core.stores.domain import FeatureTarget, TurnStarter
 from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
+from daimon.data import live_read
 from daimon.data.live_read import LiveRead, Shown, live_call
 from daimon.data.store import MainMoved, StaleRead
 from daimon.testing.addon_server import addon_server, tool_text
@@ -88,6 +90,7 @@ from fastmcp.tools.base import ToolResult
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import JsonValue, field_validator
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
@@ -289,6 +292,29 @@ async def test_each_person_reads_their_own_and_their_groups_notes(workspace: Not
     bob = await w.ask("bob", BOBS_DM)
     assert "todo list" in bob and "deal sheet" not in bob and "draft plan" not in bob
     assert await w.ask("alice", GENERAL) == NOTHING_HERE
+
+
+async def test_an_owner_erased_while_the_read_runs_is_in_none_of_its_receipt(
+    workspace: Notes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """alice's account is erased (main's purge commits) after her read in her DM decided to
+    release her own draft plan and before its receipt is written: the receipt keeps the item,
+    and her id neither as the asker nor as the item's owner."""
+    w = await turned_on(workspace, "alice")
+    real = live_read.write_read_receipt
+
+    async def erase_then_write(conn: AsyncConnection, *args: Any, **kwargs: Any) -> None:
+        await purge_account(sm=w.main, account_id=w.ws.members["alice"].id)
+        await real(conn, *args, **kwargs)
+
+    monkeypatch.setattr(live_read, "write_read_receipt", erase_then_write)
+    assert "draft plan" in await w.ask("alice", ALICES_DM)
+    [receipt] = await w.receipts()
+    assert (receipt.outcome, receipt.account_id) == ("released", None)
+    assert [(i.ref, i.why, i.owner_account_id) for i in receipt.items] == [
+        ("n-1", "owner", None),
+        ("n-3", "label", None),
+    ]
 
 
 async def test_an_unlinked_person_gets_shared_notes_and_is_told_to_connect(

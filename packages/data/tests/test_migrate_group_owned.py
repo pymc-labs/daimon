@@ -107,6 +107,8 @@ DECLARED: dict[str, Declared] = {
     "data.withheld_here()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
     "data.erasure_hides()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
     "data.erasure_lock(uuid)": Declared("daimon_data_definer", False, ("daimon_data_write",)),
+    "data.hold_accounts(uuid[])": Declared("daimon_data_definer", True, ("daimon_data_write",)),
+    "public.account_erasure_lock(uuid)": Declared(LOGIN, False, ("daimon_data_definer",)),
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
     "timestamp with time zone)": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_cool(text, text, double precision, timestamp with time zone)": (
