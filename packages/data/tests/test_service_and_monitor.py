@@ -352,13 +352,25 @@ async def test_the_check_says_ready_or_names_the_token_and_the_store(env: Discor
     assert await check(no_store) == [NO_TOKEN, "the store is not usable (NoStore)"]
 
 
+#: How long the side task blocks: long enough for a beat to land beside it on a free loop.
+_BLOCK = 0.5
+#: When the side task's block began and ended, on the monotonic clock.
+_HELD: list[float] = []
+
+
+def _block() -> None:
+    _HELD[:] = [time.monotonic()]
+    time.sleep(_BLOCK)
+    _HELD.append(time.monotonic())
+
+
 async def _sleeps(ctx: SideContext) -> None:
-    await ctx.off_loop(time.sleep, 0.3)
+    await ctx.off_loop(_block)
 
 
 async def _sleeps_inline(ctx: SideContext) -> None:
     del ctx
-    time.sleep(0.3)  # the unsafe variant: blocking work on the event loop
+    _block()  # the unsafe variant: blocking work on the event loop
 
 
 @pytest.mark.parametrize(
@@ -371,9 +383,9 @@ async def _sleeps_inline(ctx: SideContext) -> None:
 async def test_a_side_task_off_the_loop_does_not_freeze_the_heartbeat(
     bare: DiscordEnv, monkeypatch: pytest.MonkeyPatch, task: SideTask, frozen: bool
 ) -> None:
-    """A side task that blocks for 0.3 s: on its thread the heartbeat goes on (no gap of
-    0.2 s, room for a slow runner's beat write); on the event loop itself it stops for the
-    whole 0.3 s."""
+    """A side task that blocks: on its thread the loop stays free and a beat starts while it
+    blocks; on the event loop itself no beat starts until the block ends. The count does not
+    depend on how fast the runner writes a beat."""
     beats_at: list[float] = []
     real = beat
 
@@ -392,8 +404,9 @@ async def test_a_side_task_off_the_loop_does_not_freeze_the_heartbeat(
     async with start(bare.app, quick(bare.worker()), [SideTask(task.name, run)]):
         await asyncio.wait_for(done.wait(), 10)
         await asyncio.sleep(5 * TICK)
-    gap = max(b - a for a, b in zip(beats_at, beats_at[1:], strict=False))
-    assert gap >= 0.3 if frozen else gap < 0.2, gap
+    began, ended = _HELD
+    during = sum(began < at < ended for at in beats_at)
+    assert during == 0 if frozen else during >= 1, (during, beats_at, _HELD)
 
 
 #: Lets a blocked side call in this process end once its test is over.
