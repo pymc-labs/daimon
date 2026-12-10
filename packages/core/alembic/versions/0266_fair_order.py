@@ -125,7 +125,7 @@ _READABLE = (
 _KINDS = "('edit', 'delete', 'thread_gone', 'room_edit', 'room_delete')"
 _MARK = f"m.kind IN {_KINDS} AND {_READABLE.format(t='m', col='channel_id')}"
 #: A parent `l` whose whole-room delete Discord refused owes nothing until that mark may be
-#: tried again (`daimon.data.copy.store._COPY_ITEMS`).
+#: tried again (`daimon.data.copy.next_work._COPY_ITEMS`).
 _DELETE_WAITS = (
     "EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = l.source_id "
     f"AND m.channel_id = l.parent_id AND m.kind = 'room_delete' AND NOT {_MARK_DUE})"

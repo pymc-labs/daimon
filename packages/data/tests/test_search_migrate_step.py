@@ -445,7 +445,7 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         f"{reader}=SELECT",
         False if vectors else None,
     )
-    with pytest.raises(DBAPIError, match="never truncated"):
+    with pytest.raises(DBAPIError, match=r"data\.chunks is never truncated"):
         async with owner.begin() as conn:
             await conn.execute(text("TRUNCATE data.chunks CASCADE"))
     day = await world.write(PUBLIC, chunks=("alpha",))
