@@ -1359,8 +1359,8 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     changed, by its access expression), a rename refused for its title and one whose day
     changed meanwhile. A call refused on its way to an audience (from Slack, from a room the
     directory does not know) or one whose audience fails to build names no room; a call with
-    no live turn names no one. A call the capability gate refuses (Demo chat is Off by
-    default) never reaches the tool and leaves none."""
+    no live turn names no one. A call the capability gate refuses (Demo chat Off) never
+    reaches the tool and leaves none."""
     ask, left = CALLS[case]
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
@@ -1368,7 +1368,8 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     real = DemoPorts(now=lambda: NOW)
     try:
         ws, _ = await _stored_world(main, store, owner)
-        rt = runtime(main, store, BROKEN[ask.broken](real) if ask.broken else real)
+        ports = BROKEN[ask.broken](real) if ask.broken else real
+        rt = runtime(main, store, ports, SETTINGS if left is not None else DEMO_OFF)
         auth = ws.auth(ask.name, "s-ask" if ask.platform else None, platform=ask.platform)
         async with AsyncExitStack() as turn:
             origin = None

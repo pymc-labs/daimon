@@ -681,7 +681,7 @@ async def test_each_path_that_is_not_built_reads_nothing_through_an_add_on(
     """bob, linked and in finance, calls the notes tool from a path the demo chat is not
     built for: nothing is read, no adapter is built, and the call leaves one ``refused``
     receipt with its token."""
-    platform, started_by, why = NOT_BUILT[path]
+    platform, started_by, thread = NOT_BUILT[path]
     w = await turned_on(workspace, "bob")
     await w.apply(finance=("alice", "bob"))
     built = Built()
@@ -692,11 +692,18 @@ async def test_each_path_that_is_not_built_reads_nothing_through_an_add_on(
             starter: TurnStarter | None = started_by
             await turn.enter_async_context(
                 asking(
-                    w.main, w.ws, "bob", GENERAL, "s-path", platform=platform, started_by=starter
-                )
+                    w.main,
+                    w.ws,
+                    "bob",
+                    GENERAL,
+                    "s-path",
+                    platform=platform,
+                    started_by=starter,
+                    thread=thread,
+                )  # fmt: skip
             )
         answer = await read_addon(w.runtime(), auth, family, family.tools[0], {})
-    assert (answer, built.bindings) == (NOTHING_HERE, []), why
+    assert (answer, built.bindings) == (NOTHING_HERE, []), path
     assert [(r.outcome, r.token_id) for r in await w.receipts()] == [("refused", auth.token_jti)]
 
 
