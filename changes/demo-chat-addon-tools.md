@@ -1,5 +1,5 @@
 - **Add-on tools, shown only to whom each result belongs.** A switch of their own,
-  Add-on tools, which a server admin turns on apart from Demo chat. Where it is
+  Add-on tools, which a server admin turns on apart from Server history. Where it is
   on, the workspace's file names a family and its connection is bound, the agent
   can use the family's tools in a Discord room or DM; each call is
   decided after the outside tool answers, and leaves a read receipt before

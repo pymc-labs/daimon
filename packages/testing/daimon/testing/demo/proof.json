@@ -16,7 +16,7 @@
       "person": "bob", "place": "dm", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20},
+          "tool": "search_server_history", "args": {"limit": 20},
           "has": ["Part of this history is still being copied, so results may be missing."],
           "lacks": ["ZEBRAQUARTZ"],
           "note": "Published, but no room's own copy has ended: each room waits for its own."
@@ -37,12 +37,12 @@
       "person": "bob", "place": "dm", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"},
+          "tool": "search_server_history", "args": {"query": "ZEBRAQUARTZ"},
           "has": ["finance 2026-11-30", "ZEBRAQUARTZ", "Part of this history is still being copied"],
           "note": "finance reads while the server's first copy runs."
         },
         {
-          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-30"},
+          "tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-30"},
           "has": ["finance 2026-11-30", "general 2026-11-29"],
           "lacks": ["late-joiners 2026"],
           "note": "None of late-joiners' three stored days reads."
@@ -55,7 +55,7 @@
       "person": "bob", "place": "dm", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-30", "until": "2026-11-30"},
+          "tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-30", "until": "2026-11-30"},
           "has": ["finance 2026-11-30", "late-joiners 2026-11-30"],
           "lacks": ["Part of this history is still being copied"]
         }
@@ -66,7 +66,7 @@
     {
       "person": "alice", "place": "dm", "workspace": "copy",
       "calls": [
-        {"tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"}, "has": ["build 2026-11-28", "203-1-0 "]}
+        {"tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"}, "has": ["build 2026-11-28", "203-1-0 "]}
       ]
     },
     {
@@ -80,7 +80,7 @@
       "person": "alice", "place": "dm", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"},
+          "tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"},
           "has": ["Some history here is hidden for now.", "general 2026-11-28"],
           "lacks": ["build 2026-11-28", "203-1-0 "],
           "note": "The marked day is hidden from the mark's commit until it is read again; the other rooms' days still read."
@@ -94,7 +94,7 @@
       "person": "alice", "place": "dm", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"},
+          "tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"},
           "has": ["build 2026-11-28"],
           "lacks": ["203-1-0 ", "Some history here is hidden for now."]
         }
@@ -123,7 +123,7 @@
     {
       "person": "alice", "place": "general", "workspace": "copy",
       "calls": [
-        {"tool": "read_demo_records", "args": {"query": "deploy staging budget invoice", "limit": 20}, "has": ["general 2026"], "note": "Before the deletes, the search finds general."}
+        {"tool": "search_server_history", "args": {"query": "deploy staging budget invoice", "limit": 20}, "has": ["general 2026"], "note": "Before the deletes, the search finds general."}
       ]
     },
     {"control": {"delete": {"channel": "202", "day": "2026-11-28"}}, "save": {"g1": "\"deleted\":\"(\\d+)\""}},
@@ -140,29 +140,29 @@
       "person": "alice", "place": "general", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20}, "lacks": ["general 2026"],
+          "tool": "search_server_history", "args": {"limit": 20}, "lacks": ["general 2026"],
           "note": "27 November, a day no delete named, hides too, and so does the day already read again."
         },
-        {"tool": "read_demo_records", "args": {"query": "deploy staging budget invoice", "limit": 20}, "lacks": ["general 2026"]}
+        {"tool": "search_server_history", "args": {"query": "deploy staging budget invoice", "limit": 20}, "lacks": ["general 2026"]}
       ]
     },
     {
       "person": "alice", "place": "general", "thread": "302", "public_thread": true, "workspace": "copy",
-      "calls": [{"tool": "read_demo_records", "args": {"limit": 20}, "lacks": ["general 2026"]}]
+      "calls": [{"tool": "search_server_history", "args": {"limit": 20}, "lacks": ["general 2026"]}]
     },
     {"control": {"release": ["202"]}},
     {"action": "wait_idle", "matches": true},
     {
       "person": "alice", "place": "general", "workspace": "copy",
       "calls": [
-        {"tool": "read_demo_records", "args": {"limit": 20}, "has": ["general 2026-11-27", "general 2026-11-30"]}
+        {"tool": "search_server_history", "args": {"limit": 20}, "has": ["general 2026-11-27", "general 2026-11-30"]}
       ]
     },
 
     {
       "person": "alice", "place": "dm", "workspace": "copy",
       "calls": [
-        {"tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"}, "has": ["acme-client 2026-11-29", "tailspin-supplier 2026-11-29", "old-thread 2026-11-29"]}
+        {"tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"}, "has": ["acme-client 2026-11-29", "tailspin-supplier 2026-11-29", "old-thread 2026-11-29"]}
       ]
     },
     {"stored": "700", "keep": "readable", "rooms": ["208", "302"]},
@@ -179,7 +179,7 @@
       "person": "alice", "place": "dm", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"},
+          "tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"},
           "has": ["general 2026-11-29"],
           "lacks": ["acme-client 2026", "tailspin-supplier 2026", "old-thread 2026"]
         }
@@ -204,7 +204,7 @@
       "person": "alice", "place": "dm", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"},
+          "tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"},
           "has": ["tailspin-supplier 2026-11-29", "old-thread 2026-11-29"],
           "lacks": ["acme-client 2026", "Some history here is hidden for now."]
         }
@@ -223,14 +223,14 @@
     },
     {
       "person": "bob", "place": "dm", "workspace": "copy",
-      "calls": [{"tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"}, "has": ["ZEBRAQUARTZ"]}]
+      "calls": [{"tool": "search_server_history", "args": {"query": "ZEBRAQUARTZ"}, "has": ["ZEBRAQUARTZ"]}]
     },
 
     {
       "person": "alice", "place": "general", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20}, "times": {"general 2026-": 4, "old-thread 2026-": 4},
+          "tool": "search_server_history", "args": {"limit": 20}, "times": {"general 2026-": 4, "old-thread 2026-": 4},
           "lacks": ["build 2026", "finance 2026"], "save": {"in_general": "(?s)(.+)"},
           "note": "Every day of general and of its thread, read in general."
         }
@@ -240,7 +240,7 @@
       "person": "alice", "place": "general", "thread": "302", "public_thread": true, "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20}, "equals": "${in_general}",
+          "tool": "search_server_history", "args": {"limit": 20}, "equals": "${in_general}",
           "note": "A public reply thread of general reads as general: the whole answer, day for day."
         }
       ]
@@ -249,7 +249,7 @@
       "person": "alice", "place": "team", "thread": "303", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "has": ["Nothing in the demo chat is readable for the person asking, here."],
+          "tool": "search_server_history", "has": ["Nothing in server history is readable for the person asking, here."],
           "note": "A private thread is its own place, which no room is."
         }
       ]
@@ -261,7 +261,7 @@
       "person": "bob", "place": "dm", "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"},
+          "tool": "search_server_history", "args": {"query": "ZEBRAQUARTZ"},
           "has": ["Room permissions are changing, so I can't safely search this history yet"],
           "lacks": ["ZEBRAQUARTZ"],
           "note": "Checked after main's commit, with no directory written since: nothing is read."
@@ -272,53 +272,53 @@
     {
       "person": "bob", "place": "dm", "workspace": "copy",
       "calls": [
-        {"tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"}, "lacks": ["ZEBRAQUARTZ", "finance 2026"]},
-        {"tool": "read_demo_records", "args": {"limit": 20}, "has": ["general 2026"], "lacks": ["ZEBRAQUARTZ", "finance 2026"]}
+        {"tool": "search_server_history", "args": {"query": "ZEBRAQUARTZ"}, "lacks": ["ZEBRAQUARTZ", "finance 2026"]},
+        {"tool": "search_server_history", "args": {"limit": 20}, "has": ["general 2026"], "lacks": ["ZEBRAQUARTZ", "finance 2026"]}
       ]
     },
 
-    {"control": {"reset_log": true}, "note": "A second server, whose workspace has Demo chat off."},
+    {"control": {"reset_log": true}, "note": "A second server, whose workspace has Server history off."},
     {"stored": "800", "keep": "second"},
-    {"run": ["python", "-m", "daimon.testing.discord_standin.launcher", "{store}", "{standin}", "--start", "800"], "has": ["Demo chat is off for this server."]},
-    {"run": ["daimon", "sources", "publish", "--guild", "800"], "has": ["Demo chat is off for this server."]},
+    {"run": ["python", "-m", "daimon.testing.discord_standin.launcher", "{store}", "{standin}", "--start", "800"], "has": ["Server history is off for this server."]},
+    {"run": ["daimon", "sources", "publish", "--guild", "800"], "has": ["Server history is off for this server."]},
     {"run": ["daimon", "sources", "status", "--guild", "800"], "has": ["Server 800: not copying."]},
     {"stored": "800", "same_as": "second", "note": "Nothing of the second server was written."},
     {
       "person": "alice", "place": "general", "workspace": "demo_off",
       "calls": [
-        {"tool": "search_tools", "args": {"query": "read demo chat days"}, "lacks": ["read_demo_records"]},
+        {"tool": "search_tools", "args": {"query": "read server history days"}, "lacks": ["search_server_history"]},
         {
-          "tool": "read_demo_records", "args": {"limit": 20}, "lacks": ["ZEBRAQUARTZ"],
-          "refused": "Demo chat is turned off here, so read_demo_records can't run. Nothing was done. Ask a server admin to turn it on."
+          "tool": "search_server_history", "args": {"limit": 20}, "lacks": ["ZEBRAQUARTZ"],
+          "refused": "Server history is turned off here, so search_server_history can't run. Nothing was done. Ask a server admin to turn it on."
         },
         {
-          "tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"}, "lacks": ["ZEBRAQUARTZ"],
-          "refused": "Demo chat is turned off here, so read_demo_records can't run. Nothing was done. Ask a server admin to turn it on."
+          "tool": "search_server_history", "args": {"query": "ZEBRAQUARTZ"}, "lacks": ["ZEBRAQUARTZ"],
+          "refused": "Server history is turned off here, so search_server_history can't run. Nothing was done. Ask a server admin to turn it on."
         }
       ]
     },
     {
       "person": "alice", "place": "dm", "workspace": "first",
       "calls": [
-        {"tool": "read_demo_records", "args": {"limit": 20}, "has": ["hello all", "offsite budget"], "lacks": ["ZEBRAQUARTZ", "finance 2026", "202-", "203-"]},
+        {"tool": "search_server_history", "args": {"limit": 20}, "has": ["hello all", "offsite budget"], "lacks": ["ZEBRAQUARTZ", "finance 2026", "202-", "203-"]},
         {
-          "tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"},
-          "has": ["Nothing in the demo chat that the person asking may read here matches that."], "lacks": ["ZEBRAQUARTZ"],
-          "note": "The demo's own workspace, with Demo chat on, reads its own days and none of the copy's."
+          "tool": "search_server_history", "args": {"query": "ZEBRAQUARTZ"},
+          "has": ["Nothing in server history that the person asking may read here matches that."], "lacks": ["ZEBRAQUARTZ"],
+          "note": "The demo's own workspace, with Server history on, reads its own days and none of the copy's."
         }
       ]
     },
     {"control": {}, "asked": {"": 0}, "servers": ["700"], "note": "No request named the second server, or any other."},
 
-    {"action": "kill", "note": "The copied server's workspace turns Demo chat off, with its copy kept."},
-    {"run": ["daimon", "features", "set", "demo_workspace", "off", "--guild", "700"], "has": ["demo_workspace: Off, set for the server"]},
+    {"action": "kill", "note": "The copied server's workspace turns Server history off, with its copy kept."},
+    {"run": ["daimon", "features", "set", "server_history", "off", "--guild", "700"], "has": ["server_history: Off, set for the server"]},
     {"action": "due", "note": "The copy has work due."},
     {"stored": "700", "keep": "copy_off"},
     {"control": {"reset_log": true}},
     {
       "run": ["python", "-m", "daimon.testing.discord_standin.launcher", "{store}", "{standin}", "--once", "--lease", "0.4"],
       "has": ["idle"], "lacks": ["done", "held", "continue"],
-      "note": "One pass of the worker: it takes no copy of a workspace with Demo chat off."
+      "note": "One pass of the worker: it takes no copy of a workspace with Server history off."
     },
     {"stored": "700", "same_as": "copy_off", "note": "The pass wrote nothing."},
     {"control": {}, "asked": {"": 0}, "note": "And asked Discord nothing."}

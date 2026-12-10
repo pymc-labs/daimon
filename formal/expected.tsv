@@ -453,7 +453,7 @@ data_copy	ReadFence	ReadFenceNoRelease	violates:NoReleaseAfterLapse	88825	-	a di
 data_copy	ReadFence	ReadFencePublishFirst	violates:NoReadAfterMainHandled	12517	-	a publication from a main read made before counting
 data_copy	ReadFence	ReadFenceRelease	violates:NoReleaseAfterMainHandled	190571	-	witness: main's commit between the release's statement and its return
 data_copy	ReadFence	ReadFenceSampleFirst	violates:NoReleaseAfterLapse	381669	-	the release's time taken before its statement
-data_copy	ReadFence	ReadFenceStopCounting	violates:NoReadAfterMainHandled	40010	-	counting stops when Demo chat is turned off
+data_copy	ReadFence	ReadFenceStopCounting	violates:NoReadAfterMainHandled	40010	-	counting stops when Server history is turned off
 data_copy	RoomWalk	RoomWalkAnySeq	violates:DeleteHidden	47508	-	the walk's end clears a newer mark
 data_copy	RoomWalk	RoomWalk	clean	168452	-	whole-room marks: out-of-order days, continuations, a second mark
 data_copy	RoomWalk	RoomWalkCommitted	violates:DeleteHidden	12796	-	a walk covering days up to the scan position only

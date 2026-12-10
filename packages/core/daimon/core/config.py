@@ -3031,7 +3031,7 @@ class DataStoreSettings(BaseModel):
         default=None,
         description=(
             "Database URL of the data store's own login, in Daimon's own database on the same "
-            "server (postgresql+asyncpg://...). Unset, the demo chat is not offered. At start "
+            "server (postgresql+asyncpg://...). Unset, server history is not offered. At start "
             "the MCP server checks the login and that it reaches Daimon's own database, and "
             "refuses to start with the statements to run."
         ),
@@ -3344,7 +3344,7 @@ class RetentionSettings(BaseModel):
         default=90,
         ge=0,
         description=(
-            "Days to keep security audit events, Demo chat's read receipts, secret share "
+            "Days to keep security audit events, Server history's read receipts, secret share "
             "records past their expiry, the record of messages the agent posted and the "
             "record of files it delivered. "
             "An older file version kept for its Get version button stays until the tenant "

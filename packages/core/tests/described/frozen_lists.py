@@ -334,7 +334,7 @@ CAPABILITY_TOOLS: Final = {
             "compute_write_file",
         ]
     ),
-    "demo_workspace": frozenset(["read_demo_records", "rename_demo_record"]),
+    "server_history": frozenset(["search_server_history", "rename_server_history_day"]),
     "github": frozenset(
         [
             "github_connect",
@@ -437,7 +437,7 @@ CAPABILITY_KEYS: Final = (
     "workflows",
     "long_jobs",
     "compute",
-    "demo_workspace",
+    "server_history",
     "notebooks",
     "report_publish",
     "secret_sharing",
@@ -504,7 +504,7 @@ FEATURE_TOOLS: Final = {
             "compute_write_file",
         ]
     ),
-    "demo_workspace": frozenset(["read_demo_records", "rename_demo_record"]),
+    "server_history": frozenset(["search_server_history", "rename_server_history_day"]),
     "github": frozenset(
         [
             "github_connect",
@@ -789,11 +789,11 @@ EXEMPT: Final = {
     "read_channel": "reads only; changes nothing",
     "read_daimon_docs": "reads only; changes nothing",
     "read_daimon_source": "reads only; changes nothing",
-    "read_demo_records": "reads only; changes nothing",
+    "search_server_history": "reads only; changes nothing",
     "read_thread": "reads only; changes nothing",
     "redeem_promo_code": "tenant-wide: people, admins, credits, allowances, promo codes, invites, support or providers; not scoped to a channel or an agent",
     "remove_my_data": "the caller's own data or preference",
-    "rename_demo_record": "a saved day's title in the demo chat, renamed or put back for the person asking: content, not a channel's or agent's setting. Who may change it is the data store's read rule for the caller's origin",
+    "rename_server_history_day": "a saved day's title in server history, renamed or put back for the person asking: content, not a channel's or agent's setting. Who may change it is the data store's read rule for the caller's origin",
     "rename_thread": "needs live provider (a chat platform, Microsoft or compute provider call); posts or edits content, not a setting. Its channel is checked by the isolation view",
     "renew_operator_token": "the caller's own operator token: swaps itself for a fresh one; it changes no channel's or agent's settings",
     "replace_away_statuses": "tenant-wide: people, admins, credits, allowances, promo codes, invites, support or providers; not scoped to a channel or an agent",
@@ -852,7 +852,7 @@ EXEMPT: Final = {
     "support_menu_use": "tenant-wide: people, admins, credits, allowances, promo codes, invites, support or providers; not scoped to a channel or an agent",
     "support_requests_list": "reads only; changes nothing",
     "support_requests_settle": "tenant-wide: people, admins, credits, allowances, promo codes, invites, support or providers; not scoped to a channel or an agent",
-    "undo_change": "a saved day's title in the demo chat, renamed or put back for the person asking: content, not a channel's or agent's setting. Who may change it is the data store's read rule for the caller's origin",
+    "undo_change": "a saved day's title in server history, renamed or put back for the person asking: content, not a channel's or agent's setting. Who may change it is the data store's read rule for the caller's origin",
     "update_environment": "creates or edits a tenant library item or a new agent or environment; it changes no private channel and no agent's own setup",
     "update_plan": "the caller's own data or preference",
     "update_routine": "a routine, timer, watch or long job of the caller; content side, as web SAVE_ROUTINE. The reader rule applies when it runs",

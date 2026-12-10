@@ -12,8 +12,8 @@ from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl, UndoDecl
 
 NAMES: Final[frozenset[str]] = frozenset(
     {
-        "read_demo_records",
-        "rename_demo_record",
+        "search_server_history",
+        "rename_server_history_day",
         "undo_change",
     }
 )
@@ -25,30 +25,31 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     # `read_for_caller` -> the data store's read entry, under the asking person's audience.
     Described(
         tool=ToolDecl(
-            "read_demo_records",
-            "Read saved days of the demo chat that the person asking may read here.",
-            OpDecl("read", "read_demo_records"),
+            "search_server_history",
+            "Read saved days of server history that the person asking may read here.",
+            OpDecl("read", "search_server_history"),
         ),
         family="demo_workspace",
         today=Today(sealed_exempt="reads"),
-        feature="demo_workspace",
+        feature="server_history",
+        revision=2,
     ),
     # `rename_for_caller` -> `run_change` with `RenameDay`: the day's `title_override`, which
     # everyone who may read the day reads; its undo puts the old title back.
     Described(
         tool=ToolDecl(
-            name="rename_demo_record",
-            summary="Give a saved day of the demo chat a new title.",
+            name="rename_server_history_day",
+            summary="Give a saved day of server history a new title.",
             op=OpDecl("write", "rename", UndoDecl("restore"), destination="target"),
         ),
         family="demo_workspace",
         today=_EDIT,
-        feature="demo_workspace",
+        feature="server_history",
     ),
     # `undo_for_caller` -> by the journal row's tool: `undo_change` with `RenameDay` puts the
     # title a rename replaced back; `take_down.press` takes a read-only notebook down. For the
     # person who made it; an undo is never undone. No feature: a notebook is undone with the
-    # demo chat off, and the tool is registered only with a data store.
+    # server history off, and the tool is registered only with a data store.
     Described(
         tool=ToolDecl(
             "undo_change",

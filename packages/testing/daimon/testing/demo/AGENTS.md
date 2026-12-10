@@ -2,7 +2,7 @@
 
 # daimon.testing.demo
 
-The demo chat as a booted stack: the seed of the test world, the scripted model and operator, and the driver that sends the calls to the real MCP servers and runs the real `daimon` commands (`compose.demo.yml`), and the copy's proof against the Discord stand-in.
+Server history as a booted stack: the seed of the test world, the scripted model and operator, and the driver that sends the calls to the real MCP servers and runs the real `daimon` commands (`compose.demo.yml`), and the copy's proof against the Discord stand-in.
 
 | | |
 | --- | --- |

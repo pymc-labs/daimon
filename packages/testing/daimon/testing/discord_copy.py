@@ -105,7 +105,7 @@ class At:
 
 @dataclass
 class DiscordEnv:
-    """One workspace with Demo chat on; its server is the stand-in; `source` is its started
+    """One workspace with Server history on; its server is the stand-in; `source` is its started
     (or published) Discord source, once there is one."""
 
     app: AsyncEngine
@@ -212,17 +212,17 @@ class DiscordEnv:
             return got.scalar()
 
     async def feature(self, value: str | None) -> None:
-        """Demo chat's workspace row: `on`, `off`, or none."""
+        """Server history's workspace row: `on`, `off`, or none."""
         async with self.owner.begin() as conn:
             await conn.execute(
-                text("DELETE FROM feature_values WHERE tenant_id = :t AND key = 'demo_workspace'"),
+                text("DELETE FROM feature_values WHERE tenant_id = :t AND key = 'server_history'"),
                 {"t": self.tenant},
             )
             if value is not None:
                 await conn.execute(
                     text(
                         "INSERT INTO feature_values (tenant_id, tier, key, value, locked, surface) "
-                        "VALUES (:t, 'workspace', 'demo_workspace', :v, false, 'cli')"
+                        "VALUES (:t, 'workspace', 'server_history', :v, false, 'cli')"
                     ),
                     {"t": self.tenant, "v": value},
                 )

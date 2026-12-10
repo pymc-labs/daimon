@@ -19,7 +19,7 @@ steps go to its side (`copy_side`). Exit status 0: every step held.
 
     DAIMON_DATABASE__URL        the main database (origins, credentials, receipts; the commands)
     DAIMON_MCP__JWT_SECRET      the secret the servers verify credentials with
-    DAIMON_DEMO__MCP_URL        the server with Demo chat on, default http://127.0.0.1:8765/mcp
+    DAIMON_DEMO__MCP_URL        the server with Server history on, default http://127.0.0.1:8765/mcp
     DAIMON_DEMO__MCP_OFF_URL    the second server, with it off, default http://127.0.0.1:8766/mcp
     DAIMON_DEMO__SCRIPT         `converse`'s script, default `script.json` beside this module
 
@@ -508,7 +508,7 @@ def _host_stack(env: Mapping[str, str]) -> Stack:
         "DAIMON_DATABASE__URL": f"postgresql+asyncpg://daimon:demo-owner-pass@{pg}/daimon",
         "DAIMON_DATA_STORE__URL": f"postgresql+asyncpg://daimon_app_login:demo-app-pass@{pg}/daimon",
         "DAIMON_CRYPTO__KEYS": "ZGVtby1vbmx5LWtleS1kZW1vLW9ubHkta2V5LTAxMjM=",
-        "DAIMON_FEATURES__DEMO_WORKSPACE": "on",
+        "DAIMON_FEATURES__SERVER_HISTORY": "on",
         "DAIMON_FEATURES__ADDON_TOOLS": "on",
     }
     copy = CopyStack(

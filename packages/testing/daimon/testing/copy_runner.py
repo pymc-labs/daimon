@@ -2,7 +2,7 @@
 
 The runner keeps the order of work every runner keeps (`choose`, `daimon.data.copy`), one
 stamped unit a step. It writes only through the `Store`, so every write is fenced, and it draws
-each request's token through `Store.draw`, so Demo chat is read at each request. The Discord
+each request's token through `Store.draw`, so Server history is read at each request. The Discord
 runner and its stand-in are separate. It reads a parent's listing in one unit, not in slices,
 and a surviving thread's mark does not queue the thread again: it is not the connector's twin.
 """
@@ -102,7 +102,7 @@ class WorldRun:
         return self.deps.store
 
     async def get(self, what: str, channel: str) -> None:
-        """Before every request: its token (Demo chat read with it), the waits, the log."""
+        """Before every request: its token (Server history read with it), the waits, the log."""
         await self.deps.pause("request", {"channel": channel})
         while self.world.budget_waits:
             self.deps.deadline.allow_wait(self.world.budget_waits.pop(0), "budget")

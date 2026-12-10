@@ -294,9 +294,9 @@ async def test_a_scrub_refuses_while_a_day_was_stored_before_who_it_names_was_ke
 async def test_a_scrub_hides_with_demo_chat_off_where_the_chat_processs_marks_write_none(
     env: DiscordEnv,
 ) -> None:
-    """A deliberate difference between the two mark writers: with Demo chat off the chat
+    """A deliberate difference between the two mark writers: with Server history off the chat
     process owes nothing (`write_marks` writes no mark), but a scrub still hides and clears
-    what is stored, since a hidden day is all it asks of the copy until Demo chat is on."""
+    what is stored, since a hidden day is all it asks of the copy until Server history is on."""
     await env.until_done()
     named = await naming(env)
     await env.feature("off")

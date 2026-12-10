@@ -260,7 +260,7 @@ _OWN = "the caller's own data or preference"
 _NEW = "creates or edits a tenant library item or a new agent or environment; it changes no private channel and no agent's own setup"
 _MEMORY = "memory or files of the caller's own session; the isolation view hides a private channel's own agent from an outside caller"
 _CARD = "needs live provider (a request card posted into a channel); the agent and channel go through the isolation view and the caller's origin"
-_DEMO_EDIT = "a saved day's title in the demo chat, renamed or put back for the person asking: content, not a channel's or agent's setting. Who may change it is the data store's read rule for the caller's origin"
+_DEMO_EDIT = "a saved day's title in server history, renamed or put back for the person asking: content, not a channel's or agent's setting. Who may change it is the data store's read rule for the caller's origin"
 
 #: Why a tool is not swept, by the code its description carries
 #: (`daimon.core.described.facts.SealedExempt`).

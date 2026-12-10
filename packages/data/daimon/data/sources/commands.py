@@ -1,7 +1,7 @@
 """What `daimon sources` does and prints: each command's lines, given the workspace and the
 store. The command line only finds the workspace, opens the store and prints these.
 
-`start` checks Demo chat before any request, then reads the server's rooms through the
+`start` checks Server history before any request, then reads the server's rooms through the
 planning client with the deployment's bot token; nothing is written when the server cannot be
 read or an `--exclude` names no room. `publish` makes the copy readable at the copy's boundary.
 `status` makes no request: it prints each source's report from the status parts
@@ -55,7 +55,7 @@ async def start(
     transport: httpx.AsyncBaseTransport | None = None,
     sleep: Sleep = wall_sleep,
 ) -> list[str]:
-    """`start`'s lines. Demo chat is checked before any request; nothing is written when the
+    """`start`'s lines. Server history is checked before any request; nothing is written when the
     server cannot be read or an `--exclude` names no room."""
     guild = place.guild or ""
     if (stopped := await _closed(store, place)) is not None:

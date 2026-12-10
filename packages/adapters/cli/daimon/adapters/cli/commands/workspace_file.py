@@ -3,7 +3,7 @@
 The file holds a workspace's groups of people and who reads each add-on's shared results.
 `plan` prints whom each name means now, each gain and loss, and a digest; `apply` makes the
 file the next revision, and needs `--confirm <digest>` when the plan gains anything;
-`export` prints the head revision as a file to edit. Each says in one line when Demo chat is
+`export` prints the head revision as a file to edit. Each says in one line when Server history is
 off for the workspace, so nothing reads the file yet; they work either way. The rules live
 in `daimon.core.workspace_file`; these commands only read the file and print.
 """

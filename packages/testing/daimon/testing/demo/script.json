@@ -82,7 +82,7 @@
       "offered": {
         "has": [
           "find_notes",
-          "read_demo_records"
+          "search_server_history"
         ]
       },
       "calls": [
@@ -322,7 +322,7 @@
       "place": "dm",
       "calls": [
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "has": [
             "hello all",
             "offsite budget",
@@ -334,7 +334,7 @@
           }
         },
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "args": {
             "query": "budget",
             "limit": 1
@@ -349,14 +349,14 @@
           ]
         },
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "args": {
             "query": "quarterly outlook",
             "limit": 1
           },
           "note": "No match while search is by words only; once search by meaning reads data.chunk_search_v, this expects the build day the made-up vectors rank first again.",
           "has": [
-            "Nothing in the demo chat that the person asking may read here matches that."
+            "Nothing in server history that the person asking may read here matches that."
           ],
           "lacks": [
             "build 2026",
@@ -371,7 +371,7 @@
       "place": "general",
       "calls": [
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "has": [
             "hello all"
           ],
@@ -385,13 +385,13 @@
           ]
         },
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "args": {
             "query": "offsite budget"
           },
           "note": "No match while search is by words only; once search by meaning reads data.chunk_search_v, this expects the general day (hello all) again.",
           "has": [
-            "Nothing in the demo chat that the person asking may read here matches that."
+            "Nothing in server history that the person asking may read here matches that."
           ],
           "lacks": [
             "offsite budget",
@@ -403,7 +403,7 @@
           ]
         },
         {
-          "tool": "rename_demo_record",
+          "tool": "rename_server_history_day",
           "args": {
             "day": "${build_day}",
             "title": "Mine"
@@ -422,7 +422,7 @@
       "place": "general",
       "calls": [
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "has": [
             "hello all"
           ],
@@ -439,7 +439,7 @@
           }
         },
         {
-          "tool": "rename_demo_record",
+          "tool": "rename_server_history_day",
           "args": {
             "day": "${general_day}",
             "title": "Launch week"
@@ -452,7 +452,7 @@
           }
         },
         {
-          "tool": "rename_demo_record",
+          "tool": "rename_server_history_day",
           "args": {
             "day": "${general_day}",
             "title": "Launch week"
@@ -471,7 +471,7 @@
       "place": "general",
       "calls": [
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "has": [
             "Launch week (day ${general_day})"
           ],
@@ -518,7 +518,7 @@
       "place": "general",
       "calls": [
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "has": [
             "general 2026-12-05 (day ${general_day})"
           ],
@@ -664,8 +664,8 @@
       "offered": {
         "lacks": [
           "find_notes",
-          "read_demo_records",
-          "rename_demo_record"
+          "search_server_history",
+          "rename_server_history_day"
         ]
       },
       "calls": [
@@ -680,9 +680,9 @@
           "not_offered": true
         },
         {
-          "tool": "read_demo_records",
+          "tool": "search_server_history",
           "refused": true,
-          "turned_off": "demo_workspace"
+          "turned_off": "server_history"
         }
       ]
     }

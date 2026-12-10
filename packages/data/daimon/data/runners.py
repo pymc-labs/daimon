@@ -34,7 +34,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Console script `daimon-data-worker`: the copy worker, or with `--check` whether it could
     run (`ready` and exit 0, else one line per problem and exit 1)."""
     parser = argparse.ArgumentParser(
-        prog="daimon-data-worker", description="Run the copy worker of Demo chat."
+        prog="daimon-data-worker", description="Run the copy worker of Server history."
     )
     parser.add_argument(
         "--check",

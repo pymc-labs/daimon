@@ -87,7 +87,7 @@ async def test_the_writer_marks_every_source_that_copies_the_server(env: CopyEnv
     """Started, published and disabled sources of the server take the mark (a disabled one
     heals when enabled again); a retired one takes none. A fresh mark has no refusal and no
     walk; a repeat takes a newer number and changes nothing else, so a refusal stays. With
-    Demo chat off nothing is written."""
+    Server history off nothing is written."""
     published = await add_copy_source(env.app, env.tenant, publication="published")
     disabled = await add_copy_source(env.app, env.tenant)
     await add_copy_source(env.app, env.tenant, publication="retired")

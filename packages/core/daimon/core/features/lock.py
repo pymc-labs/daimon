@@ -22,7 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 #: The features a process outside main reads from the workspace's own rows, and so holds.
-NARROW_KEYS: Final = frozenset({"demo_workspace"})
+NARROW_KEYS: Final = frozenset({"server_history"})
 
 _KEY = "hashtextextended('feature_values:' || :t, 0)"
 _CHANGING = text(f"SELECT pg_advisory_xact_lock({_KEY})")

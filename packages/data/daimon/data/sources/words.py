@@ -24,7 +24,7 @@ from daimon.data.sources.status import HeldRoom, HeldWhat, SourceStatus
 from daimon.data.status import CLOSED, Closed, SourceState
 from daimon.data.store import Unready
 
-OFF: Final = "Demo chat is off for this server."
+OFF: Final = "Server history is off for this server."
 ALL_EXCLUDED: Final = "Every channel is excluded, so nothing will be copied."
 NOTHING_COPIED: Final = "No server is being copied."
 _PARENT: Final[dict[HeldWhat, str]] = {
@@ -57,7 +57,7 @@ _STATE: Final[dict[SourceState, str]] = {
 
 
 def turn_on(guild: str) -> str:
-    return f"Turn it on: daimon features set demo_workspace on --guild {guild}"
+    return f"Turn it on: daimon features set server_history on --guild {guild}"
 
 
 def wrong_workspace(guild: str, own: uuid.UUID, named: str) -> str:
@@ -73,7 +73,7 @@ def _command(name: str, guild: str) -> str:
 
 
 def _first_lower(sentence: str) -> str:
-    return sentence if sentence.startswith("Demo chat") else sentence[0].lower() + sentence[1:]
+    return sentence if sentence.startswith("Server history") else sentence[0].lower() + sentence[1:]
 
 
 def held_line(held: HeldRoom) -> str:

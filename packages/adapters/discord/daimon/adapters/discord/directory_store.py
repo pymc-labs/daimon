@@ -2,9 +2,9 @@
 (`daimon.core.directory.publish_discord_directory`).
 
 `StoreDirectory` is the `DirectoryHook` the bot calls on the gateway's loop. A workspace
-counts the changes the bot folds in place from the moment its directory first sees Demo chat
+counts the changes the bot folds in place from the moment its directory first sees Server history
 on (`counts`), and from then on always: so main's mark stays honest whatever the switch does
-later, and a workspace that never had Demo chat on never starts. A set published before
+later, and a workspace that never had Server history on never starts. A set published before
 counting started asks the bot for one more (`MainPublication.again`); one published with no
 mark is refused.
 
@@ -50,7 +50,7 @@ class DirectoryWriter(Protocol):
     """Where the directory reads its switch and writes a set."""
 
     async def copies(self, tenant_id: TenantId) -> bool:
-        """Whether Demo chat is on for the workspace."""
+        """Whether Server history is on for the workspace."""
         ...
 
     async def write(self, publication: MainPublication) -> Outcome:
@@ -169,7 +169,7 @@ class StoreDirectory:
             self._task = asyncio.create_task(self._drain())
 
     async def _start_counting(self, publication: MainPublication) -> None:
-        """Start counting for a workspace whose Demo chat is on, and ask for a set counted
+        """Start counting for a workspace whose Server history is on, and ask for a set counted
         from here; off, the set is dropped and nothing starts."""
         tenant_id = publication.tenant_id
         try:

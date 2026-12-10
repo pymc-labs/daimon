@@ -102,7 +102,7 @@ pytestmark = pytest.mark.asyncio
 
 BOBS_DM = "5002"
 TOOL = "find_notes"
-#: Add-on tools on, with a data store. Demo chat stays off: add-ons have a switch of their own,
+#: Add-on tools on, with a data store. Server history stays off: add-ons have a switch of their own,
 #: so every case here also shows them working with the copied history's switch off.
 ON = Settings.model_validate(
     {
@@ -112,8 +112,8 @@ ON = Settings.model_validate(
     }
 )
 OFF = ON.model_copy(update={"features": {}})
-#: Demo chat on and Add-on tools off: the copied history answers, and no add-on is offered.
-HISTORY_ONLY = ON.model_copy(update={"features": {"demo_workspace": "on"}})
+#: Server history on and Add-on tools off: the copied history answers, and no add-on is offered.
+HISTORY_ONLY = ON.model_copy(update={"features": {"server_history": "on"}})
 LINE: JsonValue = {"key": "notes", "connection": "notes-demo"}
 DEALS_READ_BY_FINANCE: Mapping[str, Sequence[str]] = {"notes:deals": ["finance"]}
 
@@ -374,8 +374,8 @@ class _RemovedAfterTheGate(Middleware):
 #: How the notes tool comes to be not offered to alice: the settings it is read under, and
 #: whether the family is removed after the family gate passed the call.
 HIDDEN: Mapping[str, tuple[Settings, bool]] = {
-    "add-on tools and demo chat are off": (OFF, False),
-    "add-on tools are off, demo chat is on": (HISTORY_ONLY, False),
+    "add-on tools and server history are off": (OFF, False),
+    "add-on tools are off, server history is on": (HISTORY_ONLY, False),
     "removed between the gate and the binding recheck": (ON, True),
 }
 
@@ -389,9 +389,9 @@ async def test_a_hidden_add_on_tool_answers_exactly_as_a_tool_that_does_not_exis
     no tool has. The two whole responses are the same, byte for byte, in plain words, and
     both are audited as denied, so nothing shows that a family is installed. That holds when
     the gate refuses the call, and when the family is removed after the gate passed it and
-    the tool's own recheck refuses it (its receipt says ``refused``). With Demo chat off,
-    Daimon's own Demo chat tool keeps its own turned-off line: Daimon's tools are public, and
-    that line tells the person what to ask for. With Demo chat on and Add-on tools off, that
+    the tool's own recheck refuses it (its receipt says ``refused``). With Server history off,
+    Daimon's own Server history tool keeps its own turned-off line: Daimon's tools are public, and
+    that line tells the person what to ask for. With Server history on and Add-on tools off, that
     tool answers while the add-on stays hidden: the two switches are apart."""
     settings, removed = HIDDEN[how]
     w = await turned_on(workspace, "alice")
@@ -404,7 +404,7 @@ async def test_a_hidden_add_on_tool_answers_exactly_as_a_tool_that_does_not_exis
     server.middleware.insert(outermost + 1, audited)
     if removed:
         server.add_middleware(_RemovedAfterTheGate(w))
-    names = (TOOL, MADE_UP) if removed else (TOOL, MADE_UP, "read_demo_records")
+    names = (TOOL, MADE_UP) if removed else (TOOL, MADE_UP, "search_server_history")
     async with asking(w.main, w.ws, "alice", ALICES_DM, session), Client(server) as client:
         answers = {name: await client.call_tool_mcp(*PATHS[path](name)) for name in names}
     assert answers[TOOL].model_dump_json() == answers[MADE_UP].model_dump_json()
@@ -413,7 +413,7 @@ async def test_a_hidden_add_on_tool_answers_exactly_as_a_tool_that_does_not_exis
     if removed:
         assert [r.outcome for r in await w.receipts()] == ["refused"]
         return
-    daimons = answers["read_demo_records"]
+    daimons = answers["search_server_history"]
     turned_off = daimons.isError and "is turned off here" in tool_text(daimons)
     assert turned_off == (settings is OFF), tool_text(daimons)
 
@@ -443,8 +443,8 @@ UNOFFERED: Mapping[str, Mapping[str, Any]] = {
     "the file does not name it": {"families": []},
     "no operator binding for its connection": {"bound": None},
     "its connection is bound to another family": {"bound": "other"},
-    "add-on tools are off, demo chat is on": {"settings": HISTORY_ONLY},
-    "add-on tools and demo chat are off": {"settings": OFF},
+    "add-on tools are off, server history is on": {"settings": HISTORY_ONLY},
+    "add-on tools and server history are off": {"settings": OFF},
     "a provider turn": {"auth": {"no_confirmation_surface": True}},
     "a self-hosted turn": {"auth": {"anthropic_disabled": True}},
 }
@@ -454,7 +454,7 @@ UNOFFERED: Mapping[str, Mapping[str, Any]] = {
 async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: str) -> None:
     """The family is listed and runs where the file names it, its connection is bound to it,
     Add-on tools is on and the turn is not native, whether or not the family takes settings.
-    Demo chat's switch plays no part: it is off where the family runs, and on alone it offers
+    Server history's switch plays no part: it is off where the family runs, and on alone it offers
     nothing.
     Anywhere else it is not listed, and a call by
     its name is refused in plain words before any adapter is built. The tool itself, called
@@ -478,8 +478,8 @@ async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: s
         listed = {tool.name for tool in await client.list_tools()}
         if case in OFFERED:
             assert TOOL in listed
-            daimons = await client.call_tool_mcp("read_demo_records", {})
-            assert "is turned off here" in tool_text(daimons), "Demo chat is off"
+            daimons = await client.call_tool_mcp("search_server_history", {})
+            assert "is turned off here" in tool_text(daimons), "Server history is off"
             assert "draft plan" in tool_text(await client.call_tool(TOOL, {"query": ""}))
             assert len(built.bindings) == 1
             return
@@ -719,7 +719,7 @@ async def test_a_call_cut_short_leaves_one_receipt(workspace: Notes, when: str) 
 async def test_each_path_that_is_not_built_reads_nothing_through_an_add_on(
     workspace: Notes, path: str
 ) -> None:
-    """bob, linked and in finance, calls the notes tool from a path the demo chat is not
+    """bob, linked and in finance, calls the notes tool from a path server history is not
     built for: nothing is read, no adapter is built, and the call leaves one ``refused``
     receipt with its token."""
     platform, started_by, thread = NOT_BUILT[path]
@@ -1001,8 +1001,8 @@ async def test_registered_names_are_what_the_server_answers_to(server: Any) -> N
     [
         ("where_am_i",),
         ("search_tools",),
-        ("read_demo_records",),
-        ("rename_demo_record", "undo_change"),
+        ("search_server_history",),
+        ("rename_server_history_day", "undo_change"),
         ("where_am_i", "find_more"),
     ],
     ids=[

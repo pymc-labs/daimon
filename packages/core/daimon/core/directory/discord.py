@@ -13,7 +13,7 @@ A publication is written whole or not at all, in one transaction: it claims the 
 row first, so publications of one workspace take turns; one older than the stored mark writes
 nothing (superseded). An accepted one writes the difference with what is stored, every room
 and person in key order, and records main's mark and withdrawal count with it. Last, it holds
-the workspace's features (`hold_features`) and reads Demo chat: off, nothing of it is
+the workspace's features (`hold_features`) and reads Server history: off, nothing of it is
 committed (off); on, a change of the switch waits for its commit.
 """
 
@@ -60,7 +60,7 @@ __all__ = [
 ]
 
 Outcome = Literal["written", "superseded", "off"]
-"""What a publication did: written, older than the stored one, or Demo chat was off."""
+"""What a publication did: written, older than the stored one, or Server history was off."""
 
 _VIEW = DISCORD_VIEW_CHANNEL
 _READ = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
@@ -226,7 +226,7 @@ async def publish_discord_directory(
 ) -> Outcome:
     """Write ``directory`` whole for main's set ``main_mark`` in the caller's transaction:
     claim, write and record, then hold the workspace's features and ask ``copies`` (whether
-    Demo chat is on for the workspace) on the same connection. Superseded or off, nothing of
+    Server history is on for the workspace) on the same connection. Superseded or off, nothing of
     it stays. Only the read and the caller's commit follow the hold: a feature writer that
     holds the `tenants` row may wait on it, and the writes before it may wait on that row."""
     try:

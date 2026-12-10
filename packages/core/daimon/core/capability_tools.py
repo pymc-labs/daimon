@@ -24,7 +24,7 @@ CAPABILITY_KEYS: Final[tuple[str, ...]] = (
     "workflows",
     "long_jobs",
     "compute",
-    "demo_workspace",
+    "server_history",
     "addon_tools",
     "notebooks",
     "report_publish",

@@ -7,7 +7,7 @@ declaration. `FamilyGateMiddleware` offers a family's tools only where it is on,
 their own: the copied history's switch neither offers nor refuses them.
 
 A call is one read receipt (`receipted`). Who asks and from where come from the call's verified
-turn origin (`as_caller`), as for the demo chat's read; every path but a person's Discord room
+turn origin (`as_caller`), as for server history's read; every path but a person's Discord room
 or DM reads nothing and leaves a `refused` receipt. Then the call is admitted (`admitted`): the
 family is on here, and its binding is built from the workspace's file and the operator's
 settings. It learns who asks at that tool and hands the rest to the live read

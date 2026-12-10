@@ -17,7 +17,7 @@ run (``SearchRefused``). No search is by meaning: the migrate step makes the pre
 release's answer nothing (``install_optional``). Embeddings are written after a record is
 stored (``embed_pending``).
 
-Each call of a Demo chat tool leaves one read receipt (``CallReceipt``): a read writes it in
+Each call of a Server history tool leaves one read receipt (``CallReceipt``): a read writes it in
 its own transaction, after its rows and before its commit (``write_read_receipt``,
 ``commit_with_receipt``), so nothing read is released without it.
 

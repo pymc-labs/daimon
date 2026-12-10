@@ -206,7 +206,7 @@ daimon audit prune <tenant-uuid>
 export. Repeat per tenant for a person in several workspaces. It uses local
 database access and is not an MCP tool.
 
-Demo chat writes a read receipt for each call before it releases anything.
+Server history writes a read receipt for each call before it releases anything.
 A receipt's outcome `released` does not mean the person saw it. A process or
 database that dies mid-call leaves no receipt and releases nothing. Main's
 database login owns the receipt tables and can lift their protection.

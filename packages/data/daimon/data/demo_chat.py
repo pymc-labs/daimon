@@ -1,4 +1,4 @@
-"""Demo chat's switch as the copy and the chat process's mark writer read it: in the statement
+"""Server history's switch as the copy and the chat process's mark writer read it: in the statement
 that takes a lease, fences a write, draws a token or writes a mark, from the store's view of
 main's feature rows, by main's own rule. Outside `daimon.data.copy`, whose package loads the
 rate budgets, so the chat process can import it through `daimon.data.marks`.
@@ -15,9 +15,9 @@ from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.ids import TenantId
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
-#: Demo chat's feature key.
-DEMO_CHAT: Final = "demo_workspace"
-#: Demo chat's workspace row, as the store's view of main's features shows it: read in the
+#: Server history's feature key.
+DEMO_CHAT: Final = "server_history"
+#: Server history's workspace row, as the store's view of main's features shows it: read in the
 #: statement that takes the lease, fences a write or draws a token.
 DEMO_CHAT_ROWS: Final = (
     "(SELECT coalesce(json_agg(json_build_object('key', f.key, 'value', f.value, "
@@ -38,7 +38,7 @@ _DEMO_CHAT_JSON: TypeAdapter[list[_DemoChatRow]] = TypeAdapter(list[_DemoChatRow
 
 
 def demo_chat_on(settings: Settings, tenant: TenantId, rows_json: str) -> bool:
-    """Demo chat in the workspace, from its row as `DEMO_CHAT_ROWS` reads it and the
+    """Server history in the workspace, from its row as `DEMO_CHAT_ROWS` reads it and the
     deployment's settings, by main's own rule (`resolve_narrow`)."""
     rows = [
         NarrowFeatureRow(r.key, r.value, r.locked) for r in _DEMO_CHAT_JSON.validate_json(rows_json)

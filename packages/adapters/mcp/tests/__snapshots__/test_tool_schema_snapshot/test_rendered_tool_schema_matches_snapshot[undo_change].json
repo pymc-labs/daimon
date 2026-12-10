@@ -1,7 +1,7 @@
 {
   "description": [
     "Undo a change made for the person asking, when they ask you to (\"undo that\"): a",
-    "rename in the demo chat, or a notebook published read-only for them.",
+    "rename in server history, or a notebook published read-only for them.",
     "",
     "`change` is the number that change's reply gave: a rename's in brackets, a",
     "notebook's in its `change` field. Never ask the person for it, and never show it.",

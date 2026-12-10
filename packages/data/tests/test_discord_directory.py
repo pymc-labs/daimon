@@ -1,6 +1,6 @@
 """The copy's directory written from the bot's sets, on the store (`StoreWriter`,
 `publish_discord_directory`): whole, with the server's direct chats read on main's login, only
-while Demo chat is on as read inside the write, and never over a newer set. The bot's side is
+while Server history is on as read inside the write, and never over a newer set. The bot's side is
 `packages/adapters/discord/tests/test_directory_store.py`.
 """
 
@@ -63,12 +63,12 @@ def publication(
 
 async def demo_chat(world: World, value: str) -> None:
     await world.as_owner(
-        "DELETE FROM feature_values WHERE tenant_id = :t AND key = 'demo_workspace'",
+        "DELETE FROM feature_values WHERE tenant_id = :t AND key = 'server_history'",
         {"t": world.tenant_id},
     )
     await world.as_owner(
         "INSERT INTO feature_values (tenant_id, tier, key, value, locked, surface) "
-        "VALUES (:t, 'workspace', 'demo_workspace', :v, false, 'cli')",
+        "VALUES (:t, 'workspace', 'server_history', :v, false, 'cli')",
         {"t": world.tenant_id, "v": value},
     )
 
@@ -132,7 +132,7 @@ async def test_a_set_is_written_whole_with_the_servers_direct_chats(world: World
 async def test_a_set_published_while_off_is_neither_mapped_nor_written(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With Demo chat off, the writer reads the switch before anything else: the set is not
+    """With Server history off, the writer reads the switch before anything else: the set is not
     mapped, and no write starts to be rolled back."""
     await demo_chat(world, "off")
     started: list[str] = []
@@ -155,7 +155,7 @@ SwitchOff = Callable[[World, pytest.MonkeyPatch], None]
 
 
 def off_while_mapping(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Demo chat is switched off while the set is mapped, on the mapping's own thread."""
+    """Server history is switched off while the set is mapped, on the mapping's own thread."""
     loop = asyncio.get_running_loop()
 
     def mapping(**kwargs: object) -> object:
@@ -166,7 +166,7 @@ def off_while_mapping(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def off_while_writing(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Demo chat is switched off after the write claimed the workspace, before it reads the
+    """Server history is switched off after the write claimed the workspace, before it reads the
     switch."""
 
     async def switch(conn: AsyncConnection, tenant: object, settings: object) -> bool:
@@ -232,9 +232,9 @@ async def committed_first(world: World, task: asyncio.Task[None], pid: asyncio.F
 @pytest.mark.parametrize(
     ("deployment", "key", "change"),
     [
-        (None, "demo_workspace", "off"),
-        ("on", "demo_workspace", "off"),
-        (None, "demo_workspace", None),
+        (None, "server_history", "off"),
+        ("on", "server_history", "off"),
+        (None, "server_history", None),
         (None, "audience_hold", "on"),
     ],
     ids=["set off", "absent, set off", "cleared to inherit off", "another feature"],
@@ -246,16 +246,16 @@ async def test_a_switch_off_after_the_write_read_the_switch_waits_for_the_write(
     key: str,
     change: str | None,
 ) -> None:
-    """Main's own writer turns Demo chat off after the write read it on and before the write
+    """Main's own writer turns Server history off after the write read it on and before the write
     commits. The switch-off waits for that commit, so the set written stands with the switch
     it read: whether the workspace's own setting is turned off, a missing one is added under
     a deployment that has it on, or the workspace's setting is cleared to inherit off. A write
-    of another feature does not wait, and Demo chat stays on."""
+    of another feature does not wait, and Server history stays on."""
     settings = SETTINGS
     if deployment is None:
         await demo_chat(world, "on")
     else:
-        settings = SETTINGS.model_copy(update={"features": {"demo_workspace": deployment}})
+        settings = SETTINGS.model_copy(update={"features": {"server_history": deployment}})
     read = directory_store.copies_on
     pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
     landed: list[tuple[asyncio.Task[None], bool]] = []
@@ -273,7 +273,7 @@ async def test_a_switch_off_after_the_write_read_the_switch_waits_for_the_write(
     got = await write.write(publication(world, (1, 0), snapshot(STAFF)))
     [(task, first)] = landed
     await task
-    switch_off = key == "demo_workspace"
+    switch_off = key == "server_history"
     assert (got, first) == ("written", not switch_off), "the switch committed inside the write"
     async with world.engine.begin() as conn:
         assert await read(conn, world.tenant_id, settings) is not switch_off

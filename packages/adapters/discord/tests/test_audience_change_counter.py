@@ -412,7 +412,7 @@ async def test_each_change_main_folds_in_place_moves_its_mark_while_counting(
 async def test_a_change_between_turning_on_and_the_first_publication_is_not_missed(
     pooled: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Demo chat turns on; the directory counts from the next publish, which main read before
+    """Server history turns on; the directory counts from the next publish, which main read before
     it counted, so that publish carries no mark and the directory asks for another. A change
     folded in place before it moved nothing; the publish asked for reads `counts`, then the
     mark, in its own transaction, and its mark is main's after the change."""

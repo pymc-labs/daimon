@@ -113,7 +113,7 @@ _TAKE_CALL = (
     "CAST(:now AS timestamptz))"
 )
 TAKE_SQL: Final = f"SELECT wait, why FROM {_TAKE_CALL}"
-"""One take, as SQL that a caller may join with more (the copy worker reads Demo chat in the
+"""One take, as SQL that a caller may join with more (the copy worker reads Server history in the
 same statement). Bind it with `take_params`; its row becomes a `Draw` by `parse_draw`."""
 _TAKE = select(
     literal_column("wait", Float(asdecimal=False)), literal_column("why", Text)

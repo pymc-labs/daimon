@@ -48,16 +48,16 @@ from ..harness import build_cli_runtime
 pytestmark = pytest.mark.no_cli_local_seed
 
 OPERATOR = "ops-user"
-#: Main's settings with Demo chat off (its default), and with it on and a data store.
+#: Main's settings with Server history off (its default), and with it on and a data store.
 OFF: dict[str, object] = {
     "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
     "cli": {"local_user": OPERATOR},
 }
 ON: dict[str, object] = OFF | {
-    "features": {"demo_workspace": "on"},
+    "features": {"server_history": "on"},
     "data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"},
 }
-#: The same with Add-on tools on in place of Demo chat: either reads links.
+#: The same with Add-on tools on in place of Server history: either reads links.
 ADDONS_ON: dict[str, object] = ON | {"features": {"addon_tools": "on"}}
 
 
@@ -313,7 +313,7 @@ async def test_each_command_says_when_demo_chat_is_off(
     owner: AsyncEngine, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
     ws = await workspace(owner, "alice")
-    line = f"Demo chat and Add-on tools are off for discord:{ws.tenant_id}, so nothing reads links yet."
+    line = f"Server history and Add-on tools are off for discord:{ws.tenant_id}, so nothing reads links yet."
     for settings, said in ((OFF, True), (ON, False), (ADDONS_ON, False)):
         rt, out = runtime(sessions, settings), console()
         await identity_link(rt, out, ws.cli, "alice", "notes::u-alice")

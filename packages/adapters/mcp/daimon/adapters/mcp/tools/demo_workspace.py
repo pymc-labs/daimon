@@ -1,7 +1,7 @@
-"""The demo chat's tools: read the newest stored days the person asking may read where they
+"""Server history's tools: read the newest stored days the person asking may read where they
 ask, or those that match words to look for; give one of those days a new title; and undo that.
 
-`CapabilityGateMiddleware` hides and refuses them where `demo_workspace` is Off, each build of
+`CapabilityGateMiddleware` hides and refuses them where `server_history` is Off, each build of
 the caller checks it again, and the server registers them only with a data store. Who asks and
 from which room come from the turn origin the call's signed session names
 (`get_session_turn_origin`), never from an argument, and only a turn a person started reads or
@@ -29,7 +29,7 @@ The deadline covers finding that change and the wait for the host, not the take-
 commits its claim itself and may finish after the call, its receipt best effort (`Kept`), a
 stated exception listed in `test_deadline_commits`.
 
-Each call of a Demo chat tool leaves one read receipt (`receipted`). The read writes it with
+Each call of a Server history tool leaves one read receipt (`receipted`). The read writes it with
 its rows once the read's last check passed, and a rename or undo that answers with the day's
 title writes it in the change's own transaction. A call refused for no caller, its input or the
 change runner leaves a `refused` one; a call whose builds all went stale, or whose day moved
@@ -114,13 +114,17 @@ __all__ = [
     "undo_for_caller",
 ]
 
-READ_TOOL, RENAME_TOOL, UNDO_TOOL = "read_demo_records", "rename_demo_record", "undo_change"
-"""The tools' names, as the server registers them, which Demo chat's switch is checked for
+READ_TOOL, RENAME_TOOL, UNDO_TOOL = (
+    "search_server_history",
+    "rename_server_history_day",
+    "undo_change",
+)
+"""The tools' names, as the server registers them, which Server history's switch is checked for
 (`caller_of`) and the calls' receipts name."""
 
-NOTHING = "Nothing in the demo chat is readable for the person asking, here."
-NO_MATCH = "Nothing in the demo chat that the person asking may read here matches that."
-MOVING = "The demo chat was changing while I read it, so nothing was read. Ask again."
+NOTHING = "Nothing in server history is readable for the person asking, here."
+NO_MATCH = "Nothing in server history that the person asking may read here matches that."
+MOVING = "Server history was changing while I read it, so nothing was read. Ask again."
 REFRESHING = (
     "Room permissions are changing, so I can't safely search this history yet; please try "
     "again after the changes finish."
@@ -215,7 +219,7 @@ async def caller_of(
     has no audience for reads nothing only while the directory holds main's facts as they
     stand; otherwise it raises ``MainMoved``, as a read would.
 
-    Demo chat's switch is checked first, as the server checks ``tool`` before the call runs
+    Server history's switch is checked first, as the server checks ``tool`` before the call runs
     (`capability_refusal`): Off raises its refusal. ``tool`` is None for an add-on's tool,
     whose admission checks the switch (`admitted`). ``conn`` is the read's own connection at
     its release, which the directory is read on; None builds on a connection of its own.
@@ -404,7 +408,7 @@ class Built:
     """How ``as_caller`` builds the caller for one call of ``tool`` and answers when it cannot:
     ``refused`` with no caller, ``exhausted`` once the builds run out, ``late`` past the call's
     deadline (as when the builds run out where it says none). ``reads`` for a read of copied
-    history; ``gated`` while the build checks Demo chat's switch for ``tool`` itself, which an
+    history; ``gated`` while the build checks Server history's switch for ``tool`` itself, which an
     add-on's admission does instead (`admitted`)."""
 
     tool: str
@@ -628,31 +632,31 @@ async def _made_with(
 
 
 def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
-    """Register the demo chat's read, rename and undo; with no data store there is nothing to
+    """Register server history's read, rename and undo; with no data store there is nothing to
     register."""
     if runtime.data_engine is None:
         return
 
-    async def read_demo_records(
+    async def search_server_history(
         ctx: Context,
         limit: int = 5,
         query: str | None = None,
         since: str | None = None,
         until: str | None = None,
     ) -> str:
-        """Read saved days of the demo chat that the person asking may read here.
+        """Read saved days of server history that the person asking may read here.
 
         With `query` (words to look for, such as "the launch budget"), returns the days
         that match best, best first, each as a title line and the part that matched.
         A match may be another form of the word ("deploy" finds "deployed"), and a name
         that is also a word can match the word. Without it, returns the newest days, each
         as a title line and its messages. At most `limit` days (up to 20). Each title line
-        ends with the day's number in brackets, for `rename_demo_record`: speak of a day by
+        ends with the day's number in brackets, for `rename_server_history_day`: speak of a day by
         its title, never by its number. In a room it shows only what everyone in the room
         may read; in the person's own direct messages with Daimon, all they may read. Lines
         after the days say what part of the history is missing here, for example that part
         is still being copied: say them in your answer. If nothing comes back, say that
-        nothing they may read here matches, or that nothing in the demo chat is readable
+        nothing they may read here matches, or that nothing in server history is readable
         for them here.
 
         If the person names a period (a month, "since March", "last week"), pass its
@@ -663,10 +667,10 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         auth = await caller_auth(ctx)
         return await read_for_caller(runtime, auth, limit, query, since, until)
 
-    async def rename_demo_record(ctx: Context, day: str, title: str) -> str:
-        """Give a saved day of the demo chat a new title, for the person asking.
+    async def rename_server_history_day(ctx: Context, day: str, title: str) -> str:
+        """Give a saved day of server history a new title, for the person asking.
 
-        `day` is the day's number from `read_demo_records`; `title` is the new title, plain
+        `day` is the day's number from `search_server_history`; `title` is the new title, plain
         text of 1 to 120 characters. Only a day the person may read here can be renamed, and
         everyone who may read the day sees the new title. The rename is made at once. The
         reply says what changed and ends with that rename's number in brackets: keep it for
@@ -677,7 +681,7 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     async def undo_change(ctx: Context, change: str) -> str:
         """Undo a change made for the person asking, when they ask you to ("undo that"): a
-        rename in the demo chat, or a notebook published read-only for them.
+        rename in server history, or a notebook published read-only for them.
 
         `change` is the number that change's reply gave: a rename's in brackets, a
         notebook's in its `change` field. Never ask the person for it, and never show it.
@@ -690,6 +694,6 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         return await undo_for_caller(runtime, await caller_auth(ctx), change)
 
     # They read copied content: what they raise reaches FastMCP as fixed words alone.
-    mcp.tool(copied_content_tool(read_demo_records), name=READ_TOOL)
-    mcp.tool(copied_content_tool(rename_demo_record), name=RENAME_TOOL)
+    mcp.tool(copied_content_tool(search_server_history), name=READ_TOOL)
+    mcp.tool(copied_content_tool(rename_server_history_day), name=RENAME_TOOL)
     mcp.tool(copied_content_tool(undo_change), name=UNDO_TOOL)

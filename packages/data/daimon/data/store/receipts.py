@@ -1,4 +1,4 @@
-"""Read receipts: the record each call of a Demo chat tool leaves, written before anything
+"""Read receipts: the record each call of a Server history tool leaves, written before anything
 it read is released.
 
 A tool's call makes one ``CallReceipt`` first, so its id exists before anything is decided.
@@ -136,7 +136,7 @@ class Deadline:
 
 @dataclass(slots=True)
 class CallReceipt:
-    """One call of a Demo chat tool, made before its body runs. The tool's wrapper fills the
+    """One call of a Server history tool, made before its body runs. The tool's wrapper fills the
     workspace, token and tool; the body fills who asked and from where as it learns them,
     and ``attempts`` as it retries. ``outcome`` is what the call's receipt says when the body
     writes none: a body that refuses sets it, and any other end leaves ``failed``.

@@ -18,7 +18,7 @@ EXTENDS Naturals, Sequences, TLC
 (* its set stands and stops at a change, so they lapse when nothing        *)
 (* renews them.                                                            *)
 (*                                                                         *)
-(* Demo chat on and off: main counts changes in place only for a workspace *)
+(* Server history on and off: main counts changes in place only for a workspace *)
 (* that is counting. The chat process starts counting when it first sees   *)
 (* the feature on and publishes only from a main publish that read its     *)
 (* mark while counting (CountFirst). Once started, counting goes on; the   *)
@@ -51,7 +51,7 @@ VARIABLES
     now, until, renewing,    \* the clock; main fresh while now < until; main renews its set
     seen,         \* what main's last read saw of bob (for its next publish)
     mch, rch,     \* main's in-memory change count, and the count its read started at
-    on,           \* Demo chat is on for the workspace
+    on,           \* Server history is on for the workspace
     counting,     \* main counts changes in place for it
     toggles, fails,
     tasks,        \* directory publications queued: [g, c, bob]

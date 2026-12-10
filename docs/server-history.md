@@ -1,12 +1,12 @@
-# Demo chat
+# Server history
 
-Demo chat lets an agent read what was said in your Discord server's rooms. Daimon keeps a copy
+Server history lets an agent read what was said in your Discord server's rooms. Daimon keeps a copy
 of the rooms in its data store, and an agent reads the copy as the person asking may read it.
 
 ## Turn it on
 
-Demo chat needs the data store, which an operator sets up once with
-[`DAIMON_DATA_STORE__URL`](configuration.md). Then a server admin turns Demo chat on for the
+Server history needs the data store, which an operator sets up once with
+[`DAIMON_DATA_STORE__URL`](configuration.md). Then a server admin turns Server history on for the
 workspace. With it off, nothing is copied for that workspace and no agent reads the copy.
 
 ## Who reads what
@@ -17,7 +17,7 @@ history. The agent reads with the rights of the person who asked, never its own.
 Each answer is checked once more just before the agent gets it. A loss of permission to read
 content that Daimon recorded before the last check of an answer begins is honoured. One
 recorded while that check runs, or after it, does not recall that one answer. Such a loss is a
-change to room permissions or to a [channel rule](permissions.md#channel-rules), Demo chat
+change to room permissions or to a [channel rule](permissions.md#channel-rules), Server history
 turned off, or the person found to belong to another organisation.
 
 Whether a caller may use the tool at all (its key, the agent's tool rules, an approval) is
@@ -35,7 +35,7 @@ that passes its 15 seconds returns nothing and asks for a shorter period.
 
 A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
 
-## Search the copy
+## Search server history
 
 The agent searches the copy for the words the person gives. A word also finds its other forms,
 so "deploy" finds "deployed". The agent can keep to a period, from a first day to a last day,
@@ -161,5 +161,5 @@ contract keep safe; the check stops the out-of-date worker's next pass.
 
 Stopping the worker ends the run in flight and frees the server for another worker. A worker
 killed before it frees the server holds it for at most 10 minutes; nothing it wrote is lost or
-doubled. Turning Demo chat off stops a copy at its next request to Discord. Any number of
+doubled. Turning Server history off stops a copy at its next request to Discord. Any number of
 workers may run; each server is copied by one at a time.

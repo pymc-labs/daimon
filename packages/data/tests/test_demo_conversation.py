@@ -1,4 +1,4 @@
-"""The demo as a booted stack: a database of its own, seeded, the demo's two servers (Demo chat
+"""The demo as a booted stack: a database of its own, seeded, the demo's two servers (Server history
 on, and off) started in processes of their own, the operator's `daimon` commands run as
 processes, and the scripted conversation's calls sent to the servers over HTTP as two people in
 two workspaces. The compose file's stack runs the same seed, servers and script.
@@ -166,7 +166,7 @@ class _Worker:
 
 @asynccontextmanager
 async def _servers(env: Mapping[str, str], logs: Path) -> AsyncIterator[dict[Server, str]]:
-    """The demo's two servers, Demo chat on and off, started together, each logging to
+    """The demo's two servers, Server history on and off, started together, each logging to
     ``<logs>/<on|off>.log``; each one's MCP URL."""
     ports: dict[Server, int] = {"on": _free_port(), "off": _free_port()}
     started: dict[Server, subprocess.Popen[bytes]] = {}
@@ -177,7 +177,7 @@ async def _servers(env: Mapping[str, str], logs: Path) -> AsyncIterator[dict[Ser
                     [sys.executable, "-m", "uvicorn", "daimon.adapters.mcp.server:create_mcp_app",
                      "--factory", "--host", "127.0.0.1", "--port", str(port)],
                     env={**env, "DAIMON_MCP__PUBLIC_URL": f"http://127.0.0.1:{port}",
-                         "DAIMON_FEATURES__DEMO_WORKSPACE": server},
+                         "DAIMON_FEATURES__SERVER_HISTORY": server},
                     stdout=out, stderr=subprocess.STDOUT,
                 )  # fmt: skip
         await asyncio.gather(
@@ -223,7 +223,7 @@ async def booted(
             "DAIMON_MCP__JWT_SECRET": SECRET,
             "DAIMON_CRYPTO__KEYS": CRYPTO_KEY,
             # The operator's commands say when nothing reads what they change; here it does.
-            "DAIMON_FEATURES__DEMO_WORKSPACE": "on",
+            "DAIMON_FEATURES__SERVER_HISTORY": "on",
         }
         async with _servers(env, tmp_path) as servers:
             logs: dict[Server, Path] = {server: tmp_path / f"{server}.log" for server in servers}
@@ -290,8 +290,8 @@ async def test_the_scripted_conversation_holds_against_a_booted_server(booted: B
     call left one receipt of its own and every refused call none, and no receipt holds a title;
     the named receipts hold the decision's items, revision and place. The second workspace
     names the same connection and binds none: the tool is not offered there, refused as a name
-    the server does not have. The second server, Demo chat off, offers neither the notes tool
-    nor Demo chat's own, and refuses both. Each server logs an error for each call it refused,
+    the server does not have. The second server, Server history off, offers neither the notes tool
+    nor Server history's own, and refuses both. Each server logs an error for each call it refused,
     and nothing else."""
     done = await converse([DEFAULT_SCRIPT], booted.stack)
     calls = [c for turn in Script.load().turns for c in turn.calls]

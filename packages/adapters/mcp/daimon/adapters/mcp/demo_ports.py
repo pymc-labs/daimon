@@ -1,4 +1,4 @@
-"""What the demo chat's tools call, as ports on `McpRuntime`.
+"""What server history's tools call, as ports on `McpRuntime`.
 
 The tools learn who asks from the call's turn origin, build their audience from the directory,
 read main's per-room rule on the read's own connection, and read: the stored days or those that
@@ -227,7 +227,7 @@ def _now() -> datetime:
 
 @dataclass(frozen=True)
 class DemoPorts:
-    """The demo chat tools' collaborators; each default is the production function."""
+    """Server history tools' collaborators; each default is the production function."""
 
     session_origin: SessionOrigin = field(default_factory=_session_origin)
     read_policy: ReadPolicy = field(default_factory=_read_policy)

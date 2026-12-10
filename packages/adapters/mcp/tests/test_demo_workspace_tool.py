@@ -1,4 +1,4 @@
-"""The demo chat's tools learn who asks and from where on the server, from the turn origin
+"""Server history's tools learn who asks and from where on the server, from the turn origin
 their call's signed session names, and read, rename and undo through the data store.
 
 Main's side is real (the tenant, accounts, turn origins and main's channel rules, in the test's
@@ -400,9 +400,9 @@ _DEPLOYMENT = {
     "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
     "data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"},
 }
-#: A deployment with a data store, where Demo chat is On unless a workspace turns it Off.
-SETTINGS = Settings.model_validate(_DEPLOYMENT | {"features": {"demo_workspace": "on"}})
-#: The same deployment with Demo chat Off unless a workspace turns it On.
+#: A deployment with a data store, where Server history is On unless a workspace turns it Off.
+SETTINGS = Settings.model_validate(_DEPLOYMENT | {"features": {"server_history": "on"}})
+#: The same deployment with Server history Off unless a workspace turns it On.
 DEMO_OFF = Settings.model_validate(_DEPLOYMENT)
 
 
@@ -603,7 +603,7 @@ async def test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_test
     [doc] = [
         ast.get_docstring(node) or ""
         for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "read_demo_records"
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "search_server_history"
     ]
     sentences = re.split(r"(?<=[.!?])\s+", " ".join(doc.split()))
     claims = [s for s in sentences if re.search(r"\bsay\b", s)]
@@ -637,7 +637,7 @@ async def test_the_tool_reads_again_when_the_directory_moves_under_it(
     """A read that meets a moved directory, content or main's facts is dropped and the audience
     built again, after 0.5, 1.0 and 1.5 s. When every build meets main's facts moving, the
     answer is that room permissions are changing; when they meet only the directory or the
-    content, that the demo chat was changing. Never an error, never part of a read, and one
+    content, that server history was changing. Never an error, never part of a read, and one
     log line."""
     ws, store = await workspace(db_session), FakeStore(stale=[moved] * stale)
     rt = runtime(sessionmaker, data_engine, store.ports())
@@ -657,7 +657,7 @@ async def test_the_last_cause_decides_the_answer(
     data_engine: AsyncEngine,
 ) -> None:
     """Main's facts moved for the first builds and the directory for the last: the answer is
-    the demo chat's, and the other way round it is the refusal."""
+    server history's, and the other way round it is the refusal."""
     ws = await workspace(db_session)
     answers: list[str] = []
     for first, last in (("moved", None), (None, "lapsed")):
@@ -1084,7 +1084,7 @@ async def _team_narrow(rig: Rig) -> None:
 class Change:
     """A change of one input of a read, committed after the read's content and before its
     release: alice, asking in ``place``, may no longer read team's day, or the day ``held``
-    names, or Demo chat is Off for her. ``before`` sets up what it changes. Demo chat starts
+    names, or Server history is Off for her. ``before`` sets up what it changes. Server history starts
     On at the workspace, or at the deployment with no workspace value where
     ``deployment_on``."""
 
@@ -1268,13 +1268,13 @@ RELEASE_CHANGES: dict[str, dict[str, Change]] = {
             held=HELD_BY_GROUP,
         )
     },
-    "demo_workspace": {
-        "the workspace's On set Off": Change(lambda rig: rig.feature("demo_workspace", "off")),
+    "server_history": {
+        "the workspace's On set Off": Change(lambda rig: rig.feature("server_history", "off")),
         "no workspace value, then Off": Change(
-            lambda rig: rig.feature("demo_workspace", "off"), deployment_on=True
+            lambda rig: rig.feature("server_history", "off"), deployment_on=True
         ),
         "the workspace's On cleared to the deployment's Off": Change(
-            lambda rig: rig.feature("demo_workspace", None)
+            lambda rig: rig.feature("server_history", None)
         ),
     },
 }
@@ -1293,7 +1293,7 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
     self-hosted agent, and reads team's day among hers. Each input of who may read what is
     changed after the read's content and before its release, and the read releases nothing:
     the tool, building once, says the history was changing, or that room permissions are, or
-    gives Demo chat's refusal. With nothing changed she reads all three days."""
+    gives Server history's refusal. With nothing changed she reads all three days."""
     owner = store_db.engine(store_db.template.migrate_role)
     store, directory = store_db.engine(connections=1), store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
@@ -1309,7 +1309,7 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
         rig = Rig(main, world, ws, "local-agent", directory)
         deployment_on = change is not None and change.deployment_on
         if not deployment_on:
-            await rig.feature("demo_workspace", "on")
+            await rig.feature("server_history", "on")
         if change is not None and change.before is not None:
             await change.before(rig)
         settings = SETTINGS if deployment_on else DEMO_OFF
@@ -1341,8 +1341,8 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
             await engine.dispose()
     if change is None:
         assert titles(answer) == ["alice-dm 2026-12-05", "general 2026-12-05", "team 2026-12-05"]
-    elif name == "demo_workspace":
-        assert answer.startswith("Demo chat is turned off here")
+    elif name == "server_history":
+        assert answer.startswith("Server history is turned off here")
     else:
         assert answer in (MOVING, REFRESHING)
 
@@ -1643,7 +1643,7 @@ CALLS: dict[str, tuple[Ask, Left | None]] = {
         Ask("alice", ALICES_DM, tool=RENAME, broken="changed"),
         Left("stale", room=True),
     ),
-    "demo chat off": (Ask("alice", ALICES_DM), None),
+    "server history off": (Ask("alice", ALICES_DM), None),
 }
 
 
@@ -1708,7 +1708,7 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     changed, by its access expression), a rename refused for its title and one whose day
     changed meanwhile. A call refused on its way to an audience (from Slack, from a room the
     directory does not know) or one whose audience fails to build names no room; a call with
-    no live turn names no one. A call the capability gate refuses (Demo chat Off) never
+    no live turn names no one. A call the capability gate refuses (Server history Off) never
     reaches the tool and leaves none."""
     ask, left = CALLS[case]
     owner = store_db.engine(store_db.template.migrate_role)
@@ -2193,18 +2193,18 @@ async def test_the_undo_tool_takes_the_number_the_renames_reply_gave_and_only_it
             async def said(tool: str, arguments: dict[str, int | str]) -> str:
                 return str((await alice.call_tool(tool, arguments)).data)
 
-            days = days_by_title(await said("read_demo_records", {"limit": 20}))
+            days = days_by_title(await said("search_server_history", {"limit": 20}))
             team, dm = days["team 2026-12-05"], days["alice-dm 2026-12-05"]
             assert await rename_for_caller(rt, bob, dm, "Mine") == NOT_FOUND
-            assert await said("rename_demo_record", {"day": team, "title": "\u202e"}) == (
+            assert await said("rename_server_history_day", {"day": team, "title": "\u202e"}) == (
                 TITLE_REFUSED
             )
-            reply = await said("rename_demo_record", {"day": team, "title": "  Plan "})
+            reply = await said("rename_server_history_day", {"day": team, "title": "  Plan "})
             done = 'Renamed "team 2026-12-05" to "Plan". I can undo this if you ask.'
             change = RENAMED.fullmatch(reply)
             assert change and change[1] == done, reply
-            assert "Plan" in titles(await said("read_demo_records", {"limit": 20}))
-            again = await said("rename_demo_record", {"day": team, "title": "Plan"})
+            assert "Plan" in titles(await said("search_server_history", {"limit": 20}))
+            again = await said("rename_server_history_day", {"day": team, "title": "Plan"})
             assert again == 'That day is already called "Plan". Nothing changed.'
             assert await undo_for_caller(rt, bob, change[2]) == NO_SUCH
             nobody = ws.auth("alice", "no-such-session")
@@ -2214,7 +2214,7 @@ async def test_the_undo_tool_takes_the_number_the_renames_reply_gave_and_only_it
             assert undone == 'Put the title back to "team 2026-12-05".'
             assert await said("undo_change", {"change": change[2]}) == ALREADY
             assert await said("undo_change", {"change": "nope"}) == NO_SUCH
-            assert "team 2026-12-05" in titles(await said("read_demo_records", {"limit": 20}))
+            assert "team 2026-12-05" in titles(await said("search_server_history", {"limit": 20}))
     finally:
         await owner.dispose()
         await store.dispose()
@@ -2356,7 +2356,7 @@ async def test_a_change_that_keeps_meeting_stale_reads_answers_as_a_missing_one(
     data_engine: AsyncEngine,
 ) -> None:
     """When the attempts run out, a rename answers as for a day that is not there and an undo
-    as for a change that is not there; only a read says the demo chat was changing. Each
+    as for a change that is not there; only a read says server history was changing. Each
     attempt builds the caller anew."""
     ws, store = await workspace(db_session), FakeStore(stale=[None] * ATTEMPTS)
 
@@ -2384,16 +2384,16 @@ async def test_a_change_that_keeps_meeting_stale_reads_answers_as_a_missing_one(
 async def test_the_demo_workspace_is_not_offered_without_a_data_store(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A feature that is on is usable or not offered: with no data store the demo chat is not
+    """A feature that is on is usable or not offered: with no data store server history is not
     offered, by its registered requirement, whatever its switch says, and the server has no
     tool to offer."""
     base = {
         "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
-        "features": {"demo_workspace": "on"},
+        "features": {"server_history": "on"},
     }
-    assert not deployment_on(Settings.model_validate(base), "demo_workspace", "discord")
+    assert not deployment_on(Settings.model_validate(base), "server_history", "discord")
     store = {"data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"}}
-    assert deployment_on(Settings.model_validate(base | store), "demo_workspace", "discord")
+    assert deployment_on(Settings.model_validate(base | store), "server_history", "discord")
     bare = FastMCP("demo")
     register_demo_workspace_tools(
         bare,
@@ -2404,7 +2404,7 @@ async def test_the_demo_workspace_is_not_offered_without_a_data_store(
             deployment_default=DeploymentDefault(),
         ),  # fmt: skip
     )
-    for name in ("read_demo_records", "rename_demo_record", "undo_change"):
+    for name in ("search_server_history", "rename_server_history_day", "undo_change"):
         assert await bare.get_tool(name) is None, name
 
 
@@ -2431,7 +2431,7 @@ async def linked_and_grouped(
 
 
 def _not_built() -> dict[str, tuple[str, TurnStarter | None, str | None]]:
-    """Each origin the demo chat is not built for, from the code's kinds: every platform with
+    """Each origin server history is not built for, from the code's kinds: every platform with
     every starter (None: an origin that records none) but a person on Discord; a coding
     client's call, which names no live turn (no platform); and a private thread (its thread).
     A person asking in a Discord room, DM or public thread is the one origin built."""
@@ -2553,8 +2553,8 @@ async def test_the_model_cannot_name_who_asks_or_where(
     mcp = FastMCP("demo")
     register_demo_workspace_tools(mcp, runtime(sessionmaker, data_engine, store.ports()))
     takes = {
-        "read_demo_records": {"limit": 5, "query": "team", "since": None, "until": None},
-        "rename_demo_record": {"day": str(uuid.uuid4()), "title": "Mine"},
+        "search_server_history": {"limit": 5, "query": "team", "since": None, "until": None},
+        "rename_server_history_day": {"day": str(uuid.uuid4()), "title": "Mine"},
         "undo_change": {"change": str(uuid.uuid4())},
     }
     for name, arguments in takes.items():
@@ -2562,9 +2562,9 @@ async def test_the_model_cannot_name_who_asks_or_where(
         assert tool is not None and set(tool.parameters["properties"]) == set(arguments), name
     mcp.add_middleware(_SeedAuth(ws.auth("bob", "s-bob")))
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"), Client(mcp) as client:
-        plain = await client.call_tool("read_demo_records", {"limit": 5})
+        plain = await client.call_tool("search_server_history", {"limit": 5})
         assert titles(str(plain.data)) == ["general 2026-12-05"]
-        searched = await client.call_tool("read_demo_records", {"query": "in team"})
+        searched = await client.call_tool("search_server_history", {"query": "in team"})
         assert searched.data == NO_MATCH, "bob does not read team"
         for claim in ({"user_id": "1001"}, {"channel_id": TEAM}, {"tenant_id": str(uuid.uuid4())},
                       {"guild": "200", "person": "alice"}, {"maker": "alice"}):  # fmt: skip
@@ -2688,7 +2688,7 @@ async def on_host(
 async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_made(
     store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """bob publishes read-only and uploads, with the demo chat off. alice's Undo of it, a
+    """bob publishes read-only and uploads, with server history off. alice's Undo of it, a
     malformed number and a call with no live turn get the one refusal, and the host keeps it.
     bob publishes the same name again: the first publish's Undo finds a different version and
     leaves it; the second's takes it down. So too when he deletes it through Daimon and
@@ -2787,9 +2787,9 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
         assert late == NO_SUCH
         left = (await stored_receipts(owner, tenant_id))[kept:]
         assert [(r.tool, r.outcome) for r in left] == [(UNDO_TOOL, "failed")]
-    # Nothing hides or refuses the Undo tool where the demo chat is off.
-    off = gated_tools(("demo_workspace",))
-    assert "undo_change" not in off and "rename_demo_record" in off
+    # Nothing hides or refuses the Undo tool where server history is off.
+    off = gated_tools(("server_history",))
+    assert "undo_change" not in off and "rename_server_history_day" in off
     assert server_gate_key("undo_change") is None
 
 
@@ -2881,8 +2881,8 @@ async def test_a_take_down_keeps_its_own_answer_when_its_receipt_cannot_be_writt
 async def test_a_session_begun_before_undo_publishes_and_undoes_after_its_next_message(
     store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Before notebooks could be undone, the Undo tool was the demo chat's, so a session begun
-    with the demo chat off ran with it turned off. Its next message replaces the session's
+    """Before notebooks could be undone, the Undo tool was server history's, so a session begun
+    with server history off ran with it turned off. Its next message replaces the session's
     tools through the real reconciliation; then, calling only the tools that session has on,
     bob publishes on the real host and undoes it."""
     monkeypatch.setattr(
@@ -2915,7 +2915,7 @@ async def test_a_session_begun_before_undo_publishes_and_undoes_after_its_next_m
     )
     created = await client.beta.sessions.create(agent="ag", environment_id="env")
     agent = ma_agent(id="ag", tools=toolset)
-    demo_off = SessionToolset(off_capabilities=frozenset({"demo_workspace"}))
+    demo_off = SessionToolset(off_capabilities=frozenset({"server_history"}))
     hidden = BeforeUndo(off_capabilities=demo_off.off_capabilities)
     before = session_tools(
         agent, frozenset(), tool_safety=OPEN_TOOL_SAFETY, public_url=None, toolset=hidden
@@ -2950,7 +2950,7 @@ async def test_a_session_begun_before_undo_publishes_and_undoes_after_its_next_m
         if tool.get("mcp_server_name") == "daimon-mcp"
     ]  # fmt: skip
     off = {c["name"] for c in daimon["configs"] if c.get("enabled") is False}
-    assert {"read_demo_records", "rename_demo_record"} <= off
+    assert {"search_server_history", "rename_server_history_day"} <= off
 
     async with on_host(store_db, tmp_path, monkeypatch) as w:
 
@@ -2982,7 +2982,7 @@ async def test_each_tool_that_reads_copied_content_is_bounded(
     mcp = FastMCP("demo")
     register_demo_workspace_tools(mcp, runtime(sessionmaker, data_engine, FakeStore().ports()))
     names = copied_content_tools()
-    assert names, "the registry names the demo chat's tools"
+    assert names, "the registry names server history's tools"
     for name in sorted(names):
         tool = await mcp.get_tool(name)
         assert isinstance(tool, FunctionTool), name
@@ -2995,7 +2995,7 @@ async def test_a_tool_that_fails_reaches_the_library_as_fixed_words_alone(
     data_engine: AsyncEngine,
     production_log: Callable[[], str],
 ) -> None:
-    """Each demo chat tool, called through MCP, failing with copied words in the error and its
+    """Each server history tool, called through MCP, failing with copied words in the error and its
     cause: the agent gets fixed words, and production's log, FastMCP's lines included, holds
     the error's type and never the words."""
     planted = "planted private words"
@@ -3009,8 +3009,8 @@ async def test_a_tool_that_fails_reaches_the_library_as_fixed_words_alone(
     register_demo_workspace_tools(mcp, rt)
     mcp.add_middleware(_SeedAuth(ws.auth("bob", "s-bob")))
     calls = {
-        "read_demo_records": {"limit": 5},
-        "rename_demo_record": {"day": str(uuid.uuid4()), "title": "Mine"},
+        "search_server_history": {"limit": 5},
+        "rename_server_history_day": {"day": str(uuid.uuid4()), "title": "Mine"},
         "undo_change": {"change": str(uuid.uuid4())},
     }
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"), Client(mcp) as client:

@@ -17,7 +17,7 @@ REPO = Path(__file__).resolve().parents[4]
 PACKAGE = "daimon.core.changes"
 
 #: Shaped like the repo: the runner imports the declarations, the journal and the audience; the
-#: decision reads the tool descriptions; the tool safety check and the demo chat's change
+#: decision reads the tool descriptions; the tool safety check and server history's change
 #: import the package.
 TREE = {
     "daimon/core/errors.py": "class DaimonError(Exception):\n    pass\n",

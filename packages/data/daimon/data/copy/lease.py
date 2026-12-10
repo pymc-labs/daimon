@@ -1,9 +1,9 @@
 """The copy's numbered lease, the fence every write of a run starts with, and the stamp of
 the unit a write ends.
 
-A worker takes a source's lease (`take`): the lease's number rises, only with Demo chat on in
+A worker takes a source's lease (`take`): the lease's number rises, only with Server history on in
 the source's workspace. Every write of the run then starts with `fence`, one statement that
-checks the number is still the run's, renews the lease and reads Demo chat again, in the
+checks the number is still the run's, renews the lease and reads Server history again, in the
 write's own short transaction: no row is `LeaseLost`, off is `FeatureOff`, and either rolls the
 write back. So a second worker, a slow one and a dead one are one case: a run that lost its
 lease commits nothing (`formal/data_copy/CopyLease.tla`, `LostLeaseCommitsNothing`). The
@@ -259,7 +259,7 @@ class Leased:
         return got.at
 
     async def take(self, tenant: TenantId, source: SourceId, holder: str) -> Lease | None:
-        """Take the source's lease, only while it is free, the source live and Demo chat on in
+        """Take the source's lease, only while it is free, the source live and Server history on in
         its workspace; None otherwise, with nothing written."""
         args = {"h": holder, "f": self.lease_for.total_seconds(), "s": source}
         try:
@@ -270,7 +270,7 @@ class Leased:
                 if not await _live(conn, source):
                     raise NotStarted(f"source {source} is not live")
                 if not self._on(tenant, row.features):
-                    raise FeatureOff(f"Demo chat is off in workspace {tenant}")
+                    raise FeatureOff(f"Server history is off in workspace {tenant}")
                 # Kept before the commit: a take cancelled once it has committed still holds
                 # the lease, and a stopping worker gives it back (one never committed is a
                 # release that changes nothing).
@@ -281,7 +281,7 @@ class Leased:
 
     async def fence(self, conn: AsyncConnection, lease: Lease) -> None:
         """The first statement of every write: the lease's number must still be this run's, the
-        source live and Demo chat on; it renews the lease. Raises `LeaseLost` or `FeatureOff`,
+        source live and Server history on; it renews the lease. Raises `LeaseLost` or `FeatureOff`,
         so the caller's transaction rolls back."""
         await scope(conn, lease.tenant)
         if self.deadline is not None:
@@ -292,7 +292,7 @@ class Leased:
         if row is None or not await _live(conn, lease.source):
             raise LeaseLost(f"source {lease.source}: lease {lease.epoch} is no longer current")
         if not self._on(lease.tenant, row.features):
-            raise FeatureOff(f"Demo chat is off in workspace {lease.tenant}")
+            raise FeatureOff(f"Server history is off in workspace {lease.tenant}")
 
     async def renew(self, lease: Lease) -> None:
         """Keep the lease through a long unit: a fenced write of nothing."""

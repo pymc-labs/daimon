@@ -6,7 +6,7 @@ the data store (`daimon.core.features.registry`, `requires=("data_store",)`) is 
 through `copied_content_tool`: an error it did not expect is logged by its type alone
 (`log_failure`) and reaches the library as a `ToolFailedForNow` of fixed words; one of its own
 (`ToolError`, words written for the agent) goes on with the same words and no cause. A
-cancelled call goes on as it is. `tests` of the demo chat's tools find these tools from the
+cancelled call goes on as it is. `tests` of server history's tools find these tools from the
 registry and check each is bounded.
 """
 
@@ -24,7 +24,7 @@ from fastmcp.exceptions import ToolError
 
 log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 
-FAILED: Final = "The demo chat could not answer this time. Try again in a minute."
+FAILED: Final = "Server history could not answer this time. Try again in a minute."
 """What such a tool says of an error it did not expect; the log has the error's type."""
 
 BOUNDED: Final[weakref.WeakSet[Callable[..., Awaitable[str]]]] = weakref.WeakSet()

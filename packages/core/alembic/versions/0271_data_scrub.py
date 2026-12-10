@@ -43,7 +43,7 @@ contract change: the unique key on `data.records`, which the previous release wr
 foreign key on `data.chunk_embeddings`, a table this file does not create, are not additions
 the expand list holds. The previous release's copy worker writes days outside the gate and
 without who they name, so it must not run against this schema; that is safe here because the
-copy runs only with Demo chat on, which is off by default, and no real server has been copied
+copy runs only with Server history on, which is off by default, and no real server has been copied
 yet. Workers from this release on check the version before each pass (`data.schema_head()`).
 
 The downgrade drops what this adds, with every tombstone and who-appears row, and puts the

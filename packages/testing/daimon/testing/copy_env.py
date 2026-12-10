@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 _DB = {"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}}
 _STORE = {"data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"}}
-#: A deployment with a data store and Demo chat set nowhere: each workspace's own row decides.
+#: A deployment with a data store and Server history set nowhere: each workspace's own row decides.
 SETTINGS = Settings.model_validate(_DB | _STORE)
 #: A made-up bot token: no request leaves the process.
 TOKEN = SecretStr("not-a-real-token")
@@ -97,7 +97,7 @@ class Hold:
 
 @dataclass
 class CopyEnv:
-    """One workspace with Demo chat on and one started source of kind `discord`."""
+    """One workspace with Server history on and one started source of kind `discord`."""
 
     app: AsyncEngine
     owner: AsyncEngine
@@ -159,17 +159,17 @@ class CopyEnv:
         )
 
     async def feature(self, value: str | None) -> None:
-        """Demo chat's workspace row: `on`, `off`, or none."""
+        """Server history's workspace row: `on`, `off`, or none."""
         async with self.owner.begin() as conn:
             await conn.execute(
-                text("DELETE FROM feature_values WHERE tenant_id = :t AND key = 'demo_workspace'"),
+                text("DELETE FROM feature_values WHERE tenant_id = :t AND key = 'server_history'"),
                 {"t": self.tenant},
             )
             if value is not None:
                 await conn.execute(
                     text(
                         "INSERT INTO feature_values (tenant_id, tier, key, value, locked, surface) "
-                        "VALUES (:t, 'workspace', 'demo_workspace', :v, false, 'cli')"
+                        "VALUES (:t, 'workspace', 'server_history', :v, false, 'cli')"
                     ),
                     {"t": self.tenant, "v": value},
                 )

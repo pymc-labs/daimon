@@ -1,4 +1,4 @@
-"""An in-process MCP server with Demo chat's tools and add-on tools, registered and gated as
+"""An in-process MCP server with Server history's tools and add-on tools, registered and gated as
 `create_mcp_app` does it, for tests that call it through a client.
 
 One identity stands in for the identity middleware, on every request. The add-on families
@@ -57,7 +57,7 @@ class _SetAuth(Middleware):
 def addon_server(
     runtime: McpRuntime, auth: AuthIdentity, found: Loaded | None = None, *, search: bool = False
 ) -> FastMCP:
-    """The demo chat's read and the add-on tools, with the not-offered answer and the family
+    """Server history's read and the add-on tools, with the not-offered answer and the family
     and capability gates in the order `create_mcp_app` adds them; with ``search``, behind the
     tool search."""
     mcp = FastMCP("daimon", on_duplicate="error")

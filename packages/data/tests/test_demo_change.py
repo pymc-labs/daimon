@@ -1,4 +1,4 @@
-"""The demo chat's rename under the decision, the journal and the undo, as the store's login on
+"""Server history's rename under the decision, the journal and the undo, as the store's login on
 the test world: rename a stored day, journal what it replaced and left, undo it as the person
 who made it.
 
@@ -256,7 +256,7 @@ async def test_a_rename_is_journaled_and_offers_its_undo(demo: Demo) -> None:
     (row,) = await demo.journal()
     assert (row.id, row.state, row.maker, row.op, row.undo_how, row.tool, row.target) == (
         receipt.change_id, "confirmed", person("alice").key(), "rename", "restore",
-        "rename_demo_record", str(day),
+        "rename_server_history_day", str(day),
     )  # fmt: skip
     assert (row.before_title, row.after_title) == (GENERAL, "Kickoff")
     assert row.after_version != row.before_version, "the write moved the version"

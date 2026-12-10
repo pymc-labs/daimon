@@ -1,5 +1,5 @@
 """`daimon sources start | publish | status` over the real store and the stand-in: copy first,
-publish later, Demo chat checked before any request, and the bot's token sent only to
+publish later, Server history checked before any request, and the bot's token sent only to
 Discord's fixed address.
 
 `start` and the worker reach the stand-in through an `httpx` transport behind Discord's
@@ -85,7 +85,7 @@ async def env(data_db: DataDb) -> AsyncIterator[DiscordEnv]:
 
 @pytest_asyncio.fixture
 async def bare(data_db: DataDb) -> AsyncIterator[DiscordEnv]:
-    """A workspace with Demo chat on and no source yet."""
+    """A workspace with Server history on and no source yet."""
     async with discord_env(data_db, publication=None) as env:
         yield env
 
@@ -195,7 +195,7 @@ async def test_with_demo_chat_off_start_and_publish_ask_and_write_nothing(
     bare: DiscordEnv,
 ) -> None:
     await bare.feature("off")
-    off = [words.OFF, f"Turn it on: daimon features set demo_workspace on --guild {GUILD}"]
+    off = [words.OFF, f"Turn it on: daimon features set server_history on --guild {GUILD}"]
     assert await say_start(bare) == off and bare.server.log == []
     assert await say_publish(bare) == off
     assert await bare.value("SELECT count(*) FROM data.sources") == 0
@@ -536,7 +536,7 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     for state in ("first_copy", "waiting", "catching_up"):
         assert head(state, False).startswith(f"Server {GUILD}: copying, not yet readable. "), state
     assert head("off", False) == (
-        f"Server {GUILD}: {words.OFF} Turn it on: daimon features set demo_workspace on "
+        f"Server {GUILD}: {words.OFF} Turn it on: daimon features set server_history on "
         f"--guild {GUILD}"
     )
     assert head("not_started", False) == (

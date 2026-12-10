@@ -20,7 +20,7 @@ The rule's known limit, which this scan does not follow and review must: an exce
 kept on an attribute (`self.why = str(err)`) or in a container, or passed through another
 function before it is logged; an id given to `log_failure` that holds copied words without
 coming from an exception; and a library that logs an exception it is handed (FastMCP does:
-`daimon.adapters.mcp.tools._copied_content` keeps the demo chat tools' errors from it).
+`daimon.adapters.mcp.tools._copied_content` keeps server history tools' errors from it).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ("packages/data/daimon/data", "packages/core/daimon/core/data_store")
 #: The adapter modules that read or write copied content.
 ADAPTER_MODULES = (
-    # The demo chat's read, rename and undo, their boundary, and the ports they call.
+    # Server history's read, rename and undo, their boundary, and the ports they call.
     "packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py",
     "packages/adapters/mcp/daimon/adapters/mcp/tools/_copied_content.py",
     "packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py",

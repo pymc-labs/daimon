@@ -301,7 +301,7 @@ _WITH_WORKSPACE = (*(f"public.{t}" for t in DIRECTORY_TABLES), JOURNAL)
 def _journaled(tenant_id: TenantId) -> Entry[BaseModel]:
     """A change journaled for the workspace, as the store's login writes one."""
     return Entry(
-        tenant_id, "rename_demo_record", "rename", RecordId(uuid.uuid4()), ALICE, "restore",
+        tenant_id, "rename_server_history_day", "rename", RecordId(uuid.uuid4()), ALICE, "restore",
         NewTitle.of("Kickoff"), NOW,
     )  # fmt: skip
 

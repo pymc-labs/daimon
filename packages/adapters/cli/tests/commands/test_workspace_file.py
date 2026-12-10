@@ -35,7 +35,7 @@ pytestmark = pytest.mark.no_cli_local_seed
 GUILD = "555"
 FILE = f"workspace: discord:{GUILD}\ngroups:\n  finance:\n    people: [bob]\n"
 WORKSPACE = PlatformKey("discord", GUILD)
-OFF = f"Demo chat and Add-on tools are off for discord:{GUILD}: nothing reads this file yet."
+OFF = f"Server history and Add-on tools are off for discord:{GUILD}: nothing reads this file yet."
 
 
 def _console() -> Console:
@@ -46,7 +46,7 @@ def _out(console: Console) -> str:
     return cast(StringIO, console.file).getvalue()
 
 
-def _demo_on(key: str = "demo_workspace") -> Settings:
+def _demo_on(key: str = "server_history") -> Settings:
     settings = bare_settings()
     return settings.model_copy(
         update={
@@ -113,11 +113,11 @@ async def test_each_command_says_demo_chat_is_off_and_works_anyway(
     assert yaml.safe_load(_out(exported))["groups"] == {"finance": {"people": ["discord:42"]}}
 
 
-@pytest.mark.parametrize("reader", ["demo_workspace", "addon_tools"])
+@pytest.mark.parametrize("reader", ["server_history", "addon_tools"])
 async def test_with_demo_chat_on_no_command_prints_the_line(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], reader: str
 ) -> None:
-    """Either reader of the file, Demo chat or Add-on tools, on alone keeps the line out."""
+    """Either reader of the file, Server history or Add-on tools, on alone keeps the line out."""
     rt = await _workspace(db_session, db_session_factory, _demo_on(reader))
     planned = _console()
     await file_plan(rt=rt, console=planned, text=FILE)

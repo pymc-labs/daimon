@@ -7,7 +7,7 @@ and what the copy does next (`next_work`). The rest is here: the publication's b
 run reads of its source once, a change number before a read, the bot's budget, and a copy from
 the start.
 
-`draw` takes a request's token from the bot's rate budget and reads Demo chat in the same
+`draw` takes a request's token from the bot's rate budget and reads Server history in the same
 statement: off rolls the token back. It needs no lease, so a client that plans a copy before
 any source exists draws the same way.
 
@@ -136,14 +136,14 @@ class Store(Outcomes, NextWork):
     async def draw(
         self, tenant: TenantId, bot: BotId, draw: DrawClass, *, route: str | None
     ) -> Draw:
-        """One request's token from the bot's budget, with Demo chat read in the same
+        """One request's token from the bot's budget, with Server history read in the same
         statement: off raises `FeatureOff` and the token goes back."""
         async with self._begin(tenant) as conn:
             row = await first_row(conn, _Drawn, _DRAW, take_params(bot, draw, route=route))
             if row is None:
                 raise RuntimeError("the budget's take gave no row")
             if not self._on(tenant, row.features):
-                raise FeatureOff(f"Demo chat is off in workspace {tenant}")
+                raise FeatureOff(f"Server history is off in workspace {tenant}")
             return parse_draw(row.wait, row.why)
 
     async def cool(self, tenant: TenantId, bot: BotId, *, on: str, seconds: float) -> None:
@@ -179,8 +179,8 @@ class Store(Outcomes, NextWork):
     async def publish(
         self, tenant: TenantId, source: SourceId, *, complete: bool = False
     ) -> Debts | None:
-        """The publication (`publish`), with Demo chat read in the statement that holds the work
-        row: None published (or already). Off raises `FeatureOff`; a source that is not
+        """The publication (`publish`), with Server history read in the statement that holds
+        the work row: None published (or already). Off raises `FeatureOff`; a source that is not
         `started` raises `NotStarted`. With `complete`, nothing is written
         and what is owed is returned unless the first copy is done and nothing is owed."""
         async with self._begin(tenant) as conn:
@@ -188,7 +188,7 @@ class Store(Outcomes, NextWork):
             if row is None:
                 return await self.debts(conn, source)
             if not self._on(tenant, row.features):
-                raise FeatureOff(f"Demo chat is off in workspace {tenant}")
+                raise FeatureOff(f"Server history is off in workspace {tenant}")
             return await publish(
                 conn, source, now=None if self.now is None else self.now(), complete=complete
             )

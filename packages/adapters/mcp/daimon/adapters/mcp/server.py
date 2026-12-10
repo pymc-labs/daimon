@@ -708,7 +708,7 @@ def create_mcp_app(
     register_ops_issues_tools(mcp, runtime)  # failures and warnings
     register_away_tools(mcp, runtime)  # a feed's away statuses
     register_operator_token_renew_tools(mcp, runtime)  # an operator token renews itself
-    register_demo_workspace_tools(mcp, runtime)  # the demo chat's tools, with a data store only
+    register_demo_workspace_tools(mcp, runtime)  # server history's tools, with a data store only
 
     register_upload_tool(mcp, runtime=runtime)
 

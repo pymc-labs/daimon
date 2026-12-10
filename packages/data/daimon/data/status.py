@@ -1,7 +1,7 @@
 """A source's status: where it stands, and the lines each part of the copy adds below that.
 
 `state_of` is the one place the order of the states lives: retired, purging or purged (an
-operator stopped it, over all else); Demo chat off; not started (no work row); stopped (Discord
+operator stopped it, over all else); Server history off; not started (no work row); stopped (Discord
 refused the bot the whole server, or it can read no room); the first copy; waiting on Discord
 (a parent's listing held for a reason, or a mark whose read Discord refused); catching up
 (anything else owed); up to date (nothing owed). No run's result is read. Being published is
@@ -120,7 +120,7 @@ class Context:
     guild: str
     publication: Publication
     off: bool
-    """Demo chat is off in the workspace."""
+    """Server history is off in the workspace."""
     owed: Debts
     now: datetime | None = None
 

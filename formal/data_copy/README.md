@@ -18,7 +18,7 @@ Six models of the copy of a Discord server into the data store:
   thread holds a stored day and asks Discord for the room (`Store.walk_end`); that is carried
   by tests in `packages/data/tests/test_room_readiness.py` and `test_discord_copy.py`.
 - `ReadFence.tla`: a read after main withdraws or closes a server's facts, or lets them lapse,
-  Demo chat turned on and off (when main counts), and the source's publication in the read's
+  Server history turned on and off (when main counts), and the source's publication in the read's
   own check. The read opens, reads its rows, then checks once more before release; the
   clock is read after each check's statement. A loss of permission to read content that
   Daimon recorded before the last check of an answer begins is honoured. One recorded while
@@ -50,7 +50,7 @@ Six models of the copy of a Discord server into the data store:
   writers and does not wait for the source's debts; the notice speaks only of the audience,
   and to every reader while the source's first copy is open.
   Not modelled: search ranking, chunk text, more than two days, a server-wide refusal, the
-  Demo chat check (modelled in `ReadFence`), the kinds of mark (the policy hides every kind
+  Server history check (modelled in `ReadFence`), the kinds of mark (the policy hides every kind
   but the ones it names), or first-copy scheduling. `Retire`, `Purge` and `Resume` are the
   operator's commands (`../data_lifecycle/`): a retired source is never published again.
 
@@ -76,7 +76,7 @@ otherwise). Name the file of any code you map to an action here.
    "delete", a walk cleared a whole-room mark without reading every stored day or while a
    thread under the room still held one, or a refused check showed a deleted thread again.
 7. The rewalk or a walk never ends.
-8. A person removed from a room still reads its stored days, also across Demo chat turned off
+8. A person removed from a room still reads its stored days, also across Server history turned off
    and on.
 9. A source is published while it still owes: a delete on a day copied while unreadable shows
    its words, a mark that committed just before the publication is missed, a room refused
@@ -204,7 +204,7 @@ otherwise). Name the file of any code you map to an action here.
 | `ReadFenceNone` | violates `NoReadAfterMainHandled` | 17,781 | the slice's directory check alone |
 | `ReadFenceMainToday` | violates `NoReadAfterMainHandled` | 15,255 | main before the counter: a close in place writes nothing |
 | `ReadFencePublishFirst` | violates `NoReadAfterMainHandled` | 12,517 | publishing from a main read made before counting |
-| `ReadFenceStopCounting` | violates `NoReadAfterMainHandled` | 40,010 | counting stops when Demo chat is turned off |
+| `ReadFenceStopCounting` | violates `NoReadAfterMainHandled` | 40,010 | counting stops when Server history is turned off |
 | `ReadFenceNoRelease` | violates `NoReleaseAfterLapse` | 88,825 | a direct entry with main bound: no check after the rows |
 | `ReadFenceSampleFirst` | violates `NoReleaseAfterLapse` | 381,669 | the release's time taken before its statement |
 | `ReadFenceRelease` | violates `NoReleaseAfterMainHandled` | 190,571 | witness: main's commit between the release's statement and its return |

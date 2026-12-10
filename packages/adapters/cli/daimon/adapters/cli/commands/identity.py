@@ -3,7 +3,7 @@
 A link says that a person's account here is also an account at an outside tool, written
 `<provider>:<namespace>:<subject>` (`notes::u-alice`). An operator makes it with `link`,
 removes it with `unlink` and reads them with `list`; the rules are the store's
-(`daimon.core.stores.account_identities`). Nothing reads a link until Demo chat is on for the
+(`daimon.core.stores.account_identities`). Nothing reads a link until Server history is on for the
 workspace and an add-on asks who a person is, so each command says so while it is off.
 
 A person is named by their username or by `<platform>:<user id>`, resolved as the
@@ -45,11 +45,12 @@ identity_app = typer.Typer(
         "Who a person is at an outside tool. A link says that a person's account here is "
         "also <provider>:<namespace>:<subject> at that tool, such as notes::u-alice. An "
         "outside account belongs to one person in a workspace, and a person has one account "
-        "per provider and namespace. Links are read only where Demo chat or Add-on tools is on."
+        "per provider and namespace. Links are read only where Server history or Add-on tools "
+        "is on."
     )
 )
 
-_READERS = ("demo_workspace", "addon_tools")
+_READERS = ("server_history", "addon_tools")
 """The features that read links: the copied history's read and the add-ons'."""
 _PLATFORM = Annotated[str, typer.Argument(help="The workspace's platform: discord, slack, ...")]
 _WORKSPACE = Annotated[

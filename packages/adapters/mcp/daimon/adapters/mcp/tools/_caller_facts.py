@@ -1,4 +1,4 @@
-"""What a Demo chat call's read decision takes from its identity, and what it reads again.
+"""What a Server history call's read decision takes from its identity, and what it reads again.
 
 The identity middleware builds the call's `AuthIdentity` once, when the call arrives, from the
 signed credential and from stored rows. A read of copied history, an add-on's read, a rename
@@ -185,11 +185,13 @@ DOORS: Final[Mapping[str, Door]] = {
         2, "where the call's conversation started, for sealed settings; a read uses its own origin"
     ),
     "FamilyGateMiddleware": Door(
-        1, "an add-on family offered here: Demo chat's switch, the file, the binding", _ADMITTED
+        1,
+        "an add-on family offered here: Server history's switch, the file, the binding",
+        _ADMITTED,
     ),
     "CapabilityGateMiddleware": Door(
         1,
-        "Demo chat's switch where the call may run (an add-on's through `admitted`); its "
+        "Server history's switch where the call may run (an add-on's through `admitted`); its "
         "workflow step refusal is decided once, as the step's door",
         _CALLER_OF,
     ),

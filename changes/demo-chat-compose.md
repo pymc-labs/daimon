@@ -1,4 +1,4 @@
-- **Demo chat: try it on your own machine with one command.**
+- **Server history: try it on your own machine with one command.**
   `docker compose -f compose.demo.yml up --build` starts Postgres with pgvector and
   an MCP server answering from a made-up workspace, on 127.0.0.1 only, with no chat
   platform, no model key and no outside call. It skips Daimon's default agents,

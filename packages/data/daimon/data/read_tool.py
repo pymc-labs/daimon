@@ -1,4 +1,4 @@
-"""The demo chat's one read: where the read rule is applied to stored records.
+"""Server history's one read: where the read rule is applied to stored records.
 
 The caller builds the audience (who asks, from where, which rooms they read) from its own
 call; this function applies it through the store's read entry (``read_for``), in one

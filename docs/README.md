@@ -33,7 +33,7 @@ server](https://daimon.decision.ai/) instead.
   [Repository memory](repo-memory.md),
   [Context providers](context-providers.md),
   [Lead intake](lead-intake.md), [Away status](away.md), [Ask a person](support.md) and
-  [Demo chat](demo-chat.md). The [workspace file](workspace-file.md) holds a workspace's
+  [Server history](server-history.md). The [workspace file](workspace-file.md) holds a workspace's
   groups of people. [Move routines in](routine-migration.md)
   and [people in](people-migration.md) from another system.
 

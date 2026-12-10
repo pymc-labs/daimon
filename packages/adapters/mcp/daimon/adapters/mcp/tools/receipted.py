@@ -1,4 +1,4 @@
-"""One read receipt for every call of a Demo chat tool: the wrapper around each tool's body.
+"""One read receipt for every call of a Server history tool: the wrapper around each tool's body.
 
 ``receipted`` makes the call's ``CallReceipt`` from its token (the workspace, the token's id
 and the tool) before the body runs, so its input checks run inside it too, with the call's one
@@ -11,7 +11,7 @@ receipt could not be written. That write is shielded from a cancellation for at 
 
 A call whose receipt could not be written, by its body or after it (it failed or ran out of
 time), released nothing; the agent is told so in one line (``NOT_RECORDED``), in place of the
-body's answer, and says it in its own words. A call the capability gate refuses (Demo chat
+body's answer, and says it in its own words. A call the capability gate refuses (Server history
 Off) never reaches its body and leaves no receipt. A process or database that dies mid-call
 leaves none either, and releases nothing.
 
@@ -63,7 +63,7 @@ async def receipted(
     seconds: float,
 ) -> str:
     """Run ``body`` for this call with its receipt and its one deadline, ``seconds`` from now
-    on the demo chat's clock, and leave exactly one receipt behind: the body's answer once the
+    on server history's clock, and leave exactly one receipt behind: the body's answer once the
     receipt is written, else ``NOT_RECORDED``. A ``Kept`` answer is given either way, its
     receipt best effort. An error or a cancellation goes on after the receipt."""
     deadline = Deadline.after(seconds, runtime.demo.clock)

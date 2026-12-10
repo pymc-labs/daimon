@@ -44,7 +44,7 @@ class Seen(BaseModel):
 def entry(tenant_id: TenantId, *, undoes: ChangeId | None = None) -> Entry[BaseModel]:
     intent: BaseModel = UndoOf(undoes=undoes) if undoes else Seen(title="Kickoff")
     return Entry(
-        tenant_id, "rename_demo_record", "rename", RecordId(uuid.uuid4()), person("alice"),
+        tenant_id, "rename_server_history_day", "rename", RecordId(uuid.uuid4()), person("alice"),
         "none" if undoes else "restore", intent, NOW, undoes=undoes,
     )  # fmt: skip
 
@@ -164,7 +164,7 @@ async def _hold(conn: AsyncConnection, tenant_id: TenantId, change: ChangeId, st
     await conn.execute(
         text(
             f"INSERT INTO {TABLE} (id, tenant_id, tool, op, target, maker, undo_how, state, "
-            "undoes, created_at) VALUES (gen_random_uuid(), :t, 'rename_demo_record', "
+            "undoes, created_at) VALUES (gen_random_uuid(), :t, 'rename_server_history_day', "
             "'rename', 'x', 'x', 'none', :state, :u, now())"
         ),
         {"t": tenant_id, "state": state, "u": change},

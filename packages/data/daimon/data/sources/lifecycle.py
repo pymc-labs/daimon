@@ -13,7 +13,7 @@ the stored days in batches, each its own transaction, and ends in `_finish`. A p
 part way is continued by running it again; nothing leaves `purging` or `purged`. Retire, resume
 and the start of a purge each raise the lifecycle number.
 
-None of them reads Demo chat: they only reduce what is stored or readable.
+None of them reads Server history: they only reduce what is stored or readable.
 """
 
 from __future__ import annotations

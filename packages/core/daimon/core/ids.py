@@ -47,7 +47,7 @@ RecordId = NewType("RecordId", uuid.UUID)
 """A record in the data store (`data.records.id`): one item a source stored, such as a chat
 room's messages for one day."""
 ReceiptId = NewType("ReceiptId", uuid.UUID)
-"""A read receipt in the data store (`data.read_receipts.id`): one call of a Demo chat tool."""
+"""A read receipt in the data store (`data.read_receipts.id`): one call of a Server history tool."""
 ChangeId = NewType("ChangeId", uuid.UUID)
 """A change in the change journal (`change_journal.id`): one change a tool made on a person's
 behalf, or the undo of one."""

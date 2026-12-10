@@ -238,7 +238,7 @@ async def publish_source(
     """Publish the server's copy (`Store.publish`): its id when it is published (or already
     was); None when the workspace has no source of the server. A room reads when its own copy
     has ended, so publication does not wait for the rest; with ``complete`` it does, and
-    otherwise writes nothing and returns why. Raises `FeatureOff` when Demo chat is off,
+    otherwise writes nothing and returns why. Raises `FeatureOff` when Server history is off,
     `NotStarted` when the source is retired, purging or purged."""
     found = await find_source(store, tenant, guild_id)
     if found is None:

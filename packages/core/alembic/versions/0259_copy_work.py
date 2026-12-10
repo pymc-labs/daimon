@@ -172,7 +172,7 @@ END $$""",
 )
 
 # Ids only, across workspaces: which sources may have work. The worker then opens a
-# transaction in each one's workspace, checks Demo chat there and takes the lease there. A
+# transaction in each one's workspace, checks Server history there and takes the lease there. A
 # source copies whether or not it is readable yet: started or published. The lease is free by
 # the database's clock; the schedule is due by `_now`. A mark on a room Discord said the bot
 # cannot read is not due, nor a pending thread it cannot read: the pass for new messages, on its

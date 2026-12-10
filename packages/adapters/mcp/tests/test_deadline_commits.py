@@ -1,6 +1,6 @@
 """Every commit a deadline call can reach, and how it stands to that call's deadline.
 
-A call of a Demo chat tool or an add-on's tool has one deadline (`Deadline`), checked once,
+A call of a Server history tool or an add-on's tool has one deadline (`Deadline`), checked once,
 by `Deadline.last_check`, just before the commit that carries its receipt. That covers every
 answer that shows stored content and every change to it. Ruling 418 names the commits that do
 not pass that check, as stated exceptions:

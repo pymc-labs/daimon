@@ -95,7 +95,7 @@ class NotStarted(DaimonError):
 
 
 class FeatureOff(DaimonError):
-    """Demo chat is off for the workspace: no request is made and no row written for it."""
+    """Server history is off for the workspace: no request is made and no row written for it."""
 
     code: Literal["feature_off"] = "feature_off"
 

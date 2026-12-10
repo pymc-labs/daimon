@@ -1,4 +1,4 @@
-- **Demo chat: search finds other forms of a word, and keeps to a period.** A search
+- **Server history: search finds other forms of a word, and keeps to a period.** A search
   for "deploy" also finds "deployed", and the agent can search from a first day to a
   last day. `daimon sources word-handling plain --guild <server id>` makes a server
   match only words as written. A long request is searched by its first part, and the

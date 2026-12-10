@@ -1,7 +1,7 @@
 """Every request the copy makes to Discord, at Discord's fixed address.
 
 `DiscordClient.get` draws a token from the bot's rate budget first, in the statement that
-reads Demo chat (`Store.draw`): off raises `FeatureOff` and nothing is asked. A budget wait,
+reads Server history (`Store.draw`): off raises `FeatureOff` and nothing is asked. A budget wait,
 or a 429, waits only as long as the run's deadline allows, else the run continues at the
 wait's end. A 429 writes its cooldown, on the whole bot or on the route, for every taker.
 Discord's answers become typed rows here, or one of these exceptions: `Gone` (10003, the

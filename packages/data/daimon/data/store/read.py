@@ -399,7 +399,7 @@ RELEASE_INPUTS: tuple[str, ...] = (
     "file_groups",
     "file_reader_lines",
     "file_families",
-    "demo_workspace",
+    "server_history",
 )
 
 
@@ -455,7 +455,7 @@ async def read_for(
     25 for anything else (the receipt's ``Deadline``, checked at the commit that carries it).
     A notebook's take-down may finish after the call (``test_deadline_commits``). The losses
     honoured include a ``channel_rules`` change, an unlink, a group or reader line removed,
-    the Demo chat switch turned off, and the person marked as another organisation's. What
+    server history switch turned off, and the person marked as another organisation's. What
     the copy holds (a message deleted, a day hidden, a room the copy can no longer read) is
     as of the statement that read it.
 
@@ -467,7 +467,7 @@ async def read_for(
       withdrawal count, which every statement checks; their freshness is checked at the open
       and at the release.
     - Main's per-room rule (``channel_rules``, readers ``own`` among them, ``agent_rules`` with
-      the executing agent, the audience hold) and the Demo chat switch (``demo_workspace``): a
+      the executing agent, the audience hold) and server history switch (``server_history``): a
       change moves nothing a statement checks; the release reads each again in the rebuild.
       ``category_rules`` limit who may write in a room, not who reads it, so no read reads
       them.

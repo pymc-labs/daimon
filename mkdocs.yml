@@ -46,7 +46,7 @@ nav:
       - Away status: away.md
       - Ask a person: support.md
       - Workspace file: workspace-file.md
-      - Demo chat: demo-chat.md
+      - Server history: server-history.md
   - Concepts:
       - How Daimon works: how-daimon-works.md
       - Architecture: architecture.md

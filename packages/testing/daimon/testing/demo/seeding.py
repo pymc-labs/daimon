@@ -24,7 +24,7 @@ them with `daimon` commands, as the script does.
 The proof's workspaces are recorded on main's side only, as main records a server's: `copy`,
 the stand-in's server (`COPY_GUILD`), with the world's roles as its internal roles, and alice,
 bob, carol and an outsider who is not in the server, each with a direct chat with Daimon; and
-`demo_off` (`DEMO_OFF_GUILD`), with Demo chat off. The proof copies `copy` itself, through the
+`demo_off` (`DEMO_OFF_GUILD`), with Server history off. The proof copies `copy` itself, through the
 worker; nothing of it is in the store before it does.
 
 The stack is a throwaway: each run sets the login's password again, and no step removes
@@ -101,7 +101,7 @@ COPY_GUILD = "700"
 """The server the proof copies from the stand-in: its own, apart from the demo's, so the copy's
 directory and the demo's are never written over each other."""
 DEMO_OFF_GUILD = "800"
-"""A server whose workspace has Demo chat off."""
+"""A server whose workspace has Server history off."""
 OUTSIDER = "otto"
 """A person with a direct chat with Daimon who is not a member of the copied server."""
 _OUTSIDER_ID = "1099"
@@ -119,7 +119,7 @@ class DemoWorkspace:
     with Daimon, and its rooms by name with who reads each. ``world``: the test world's rooms
     are its rooms too, by name. ``stored``: the seed publishes its directory and reads its
     made-up chat into the store (the proof's workspaces are on main's side only).
-    ``demo_chat``: Demo chat is on there."""
+    ``demo_chat``: Server history is on there."""
 
     guild: str
     people: tuple[str, ...]
@@ -236,7 +236,7 @@ async def _login(owner: AsyncEngine, password: str, prefix: str) -> None:
 
 async def _people(owner: AsyncEngine, ws: DemoWorkspace) -> Seeded:
     """The workspace and its people's accounts on main's side, made or found, each with the
-    username the file and the operator's commands name them by; their direct chats, Demo chat
+    username the file and the operator's commands name them by; their direct chats, Server history
     off where it is off, and the world's internal roles where a server's room facts are read."""
     async with build_session_factory(owner).begin() as session:
         found = await get_tenant(session, ws.tenant_id)
@@ -258,7 +258,7 @@ async def _people(owner: AsyncEngine, ws: DemoWorkspace) -> Seeded:
             policy = TenantAccessPolicy(internal_role_ids=internal)
             await set_access_policy(session, tenant_id=ws.tenant_id, policy=policy)
         if not ws.demo_chat:
-            for key in ("demo_workspace", "addon_tools"):
+            for key in ("server_history", "addon_tools"):
                 await set_feature_value(
                     session, tenant_id=ws.tenant_id, target=FeatureTarget("workspace"),
                     key=key, value="off", set_by=None, surface="cli",

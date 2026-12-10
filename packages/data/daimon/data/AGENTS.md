@@ -29,10 +29,10 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - What a source's status says, its parts and their order: `packages/data/daimon/data/status.py`, `packages/data/daimon/data/status_parts.py`, `packages/data/daimon/data/sources/parts.py`
 - How a server's words are matched, and its change in batches: `packages/data/daimon/data/sources/word_handling.py`, `packages/core/alembic/versions/0268_data_search_barrier.py`
 - How an operator retires, resumes and purges a copy: `packages/data/daimon/data/sources/lifecycle.py`, `packages/core/alembic/versions/0263_data_lifecycle.py`, `formal/data_lifecycle/README.md`
-- The demo chat's rename of a day: its title, its locks and its undo: `packages/data/daimon/data/demo_edit.py`
+- Server history's rename of a day: its title, its locks and its undo: `packages/data/daimon/data/demo_edit.py`
 - How a search ranks the days a reader may read, and keeps to a period: `packages/data/daimon/data/store/search.py`, `packages/core/alembic/versions/0268_data_search_barrier.py`, `packages/data/daimon/data/read_tool.py`
 - An add-on's live read: fetched, decided after the fetch, recorded, then let out: `packages/data/daimon/data/live_read.py`
-- The read receipt each call of a Demo chat tool leaves: written, kept and erased: `packages/data/daimon/data/store/receipts.py`, `packages/adapters/mcp/daimon/adapters/mcp/tools/receipted.py`, `packages/core/daimon/core/stores/read_receipts.py`
+- The read receipt each call of a Server history tool leaves: written, kept and erased: `packages/data/daimon/data/store/receipts.py`, `packages/adapters/mcp/daimon/adapters/mcp/tools/receipted.py`, `packages/core/daimon/core/stores/read_receipts.py`
 - What the migrate step does where pgvector is installed, and embeddings: `packages/data/daimon/data/store/search_setup.py`, `packages/data/daimon/data/store/embeddings.py`, `packages/data/daimon/data/embed.py`
 - The embeddings' tables, their specification and the embedders a deployment may run: `packages/core/alembic/versions/0270_data_embeddings.py`, `packages/data/daimon/data/embedding/spec.py`
 - What a connector yields and its cursor: `packages/data/daimon/data/contract.py`

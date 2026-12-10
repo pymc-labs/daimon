@@ -1262,7 +1262,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table(db_engine: A
         "slack_turn_contexts": "account_id; slack_turn_contexts.delete_turn_contexts_for_account",
         "gemini_runtime_state": "account_id; gemini_runtime_state.delete_records_for_account",
         "security_audit_events": "account_id erased by security_audit.erase_account_for_privacy",
-        # Demo chat's read receipts: who asked, and the owner of an item released to someone
+        # Server history's read receipts: who asked, and the owner of an item released to someone
         # else, are cleared; the receipt stays (`read_receipts.erase_account_for_privacy`).
         "data.read_receipts": "account_id, no FK; read_receipts.erase_account_for_privacy",
         "data.read_receipt_items": "owner_account_id, no FK; read_receipts.erase_account_for_privacy",

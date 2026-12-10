@@ -1,4 +1,4 @@
-"""The read receipt a call of the demo chat's read leaves, written with the read's rows in the
+"""The read receipt a call of server history's read leaves, written with the read's rows in the
 read's own transaction, and kept by main's login: retention and erasure.
 
 On the store's database migrated through `read_receipts`, with the test world's directory and

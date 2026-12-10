@@ -22,7 +22,7 @@ Who reads which room, as the chat platform last answered: rooms, their readers a
 ## Rules
 
 - The directory has no time of its own: it counts only while it was written for main's current mark and withdrawal count, which the read's fence checks (`daimon.data.store.read_for`). A person reads nothing unless the directory holds facts about them.
-- A Discord server's directory is written whole, in one transaction that claims its workspace row first: a set older than the stored mark, or one written while Demo chat is off, writes nothing.
+- A Discord server's directory is written whole, in one transaction that claims its workspace row first: a set older than the stored mark, or one written while Server history is off, writes nothing.
 - A room open to the whole workspace is a population, never a list of people; a reader whose history starts late holds no key to the room's stored history.
 - Every statement that changes who reads what moves the workspace's directory generation once; a reader's context carries the generation it was worked out at. Writers write only the difference, and a room's new name moves nothing.
 - An app is never a reader: a person whose facts say they are an app reads no room, whatever a room still lists.

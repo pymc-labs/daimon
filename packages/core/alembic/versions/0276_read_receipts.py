@@ -1,4 +1,4 @@
-"""read_receipts: one receipt per call of a Demo chat tool, and the items it released.
+"""read_receipts: one receipt per call of a Server history tool, and the items it released.
 
 A receipt says who asked (the account, the turn origin and the MCP token), from where, what
 the decision was read at (the content epoch, the directory generation and the

@@ -15,7 +15,7 @@ set stands for that server grown over time. Sizes are given each run, never kept
 
 Each timing runs `--runs` times after two warm-ups and prints its p50 and p95 in ms:
 
-Each read is timed whole, as the demo chat's read tool makes it: the asker's audience built
+Each read is timed whole, as server history's read tool makes it: the asker's audience built
 from the directory, main's per-room rule read on the read's own connection, the read, and at
 its release main's facts checked and the audience built again under that rule.
 
@@ -306,7 +306,7 @@ _POSITIONS = (
 )
 _FEATURE = (
     "INSERT INTO feature_values (tenant_id, tier, key, value, locked, surface) "
-    "VALUES (:t, 'workspace', 'demo_workspace', 'on', false, 'cli')"
+    "VALUES (:t, 'workspace', 'server_history', 'on', false, 'cli')"
 )
 #: The copy's own insert (`write_record`), a batch at a time.
 _RECORDS = (
@@ -519,7 +519,7 @@ def _place(room: RoomKey) -> tuple[str, str | None]:
 async def product_read(
     app: AsyncEngine, tenant: TenantId, asked: AskedFrom, query: str | None
 ) -> DemoRead:
-    """One read as the demo chat's read tool makes it (`caller_of`, then `read_demo`): the
+    """One read as server history's read tool makes it (`caller_of`, then `read_demo`): the
     audience from the directory, carrying main's per-room rule for the place, read on the
     read's own connection, and the same build to run again at the read's release."""
     subject = Subject(platform_user_id=asked.user_id)
@@ -673,7 +673,7 @@ async def _measure_on(t: DataTemplate, size: Size, runs: int, *, explain: bool) 
             {
                 "database": {"url": url},
                 "data_store": {"url": url},
-                "features": {"demo_workspace": "on"},
+                "features": {"server_history": "on"},
             }
         )
         print(

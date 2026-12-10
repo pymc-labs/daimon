@@ -118,7 +118,7 @@ class _Feature(BaseModel):
 
 
 async def copies_on(conn: AsyncConnection, tenant: TenantId, settings: Settings) -> bool:
-    """Whether Demo chat is on for the workspace, by the worker's own rule, read in the
+    """Whether Server history is on for the workspace, by the worker's own rule, read in the
     caller's transaction, which it names the workspace for: the mark writer's and the
     directory's one switch. The deployment's setting comes from ``settings``, this process's
     own, and no lock holds it: while a switch-off at the deployment rolls out, a process
@@ -150,8 +150,8 @@ async def write_marks(
     lock_wait_ms: int = MARK_LOCK_WAIT_MS,
 ) -> int:
     """Write `marks` on every source of the workspace `tenant` that copies `guild`, in one
-    transaction: the rows written, 0 with Demo chat off in the workspace (nothing is owed)
-    or no such source. The caller passes the server's own workspace. Demo chat is read by the
+    transaction: the rows written, 0 with Server history off in the workspace (nothing is owed)
+    or no such source. The caller passes the server's own workspace. Server history is read by the
     worker's own rule. Raises what the store raises; nothing is written then."""
     if not marks:
         return 0
@@ -193,7 +193,7 @@ async def started_since(
 async def hide_named_days(conn: AsyncConnection, tenant: TenantId, person_key: str) -> int:
     """A `delete` mark on every stored day of the workspace that names `person_key`, in one
     statement, so the reading policy hides each from this commit. The caller holds every
-    work row (`hold_workspace_work`) and the scrub gate. Written whatever Demo chat says,
+    work row (`hold_workspace_work`) and the scrub gate. Written whatever Server history says,
     unlike `write_marks`: it only hides, and a copy that is off reads nothing again until it
     is on. Returns how many days it marked."""
     return len(await all_rows(conn, _Held, _HIDE_NAMED, {"t": tenant, "k": person_key}))

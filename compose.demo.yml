@@ -1,9 +1,9 @@
-# The demo chat, standalone: `docker compose -f compose.demo.yml up --build -d --wait`.
+# Server history, standalone: `docker compose -f compose.demo.yml up --build -d --wait`.
 # It builds Daimon's image, then the demo's image FROM it with the made-up notes add-on
 # installed (addons/notes/Dockerfile), as an operator installs an add-on. Two made-up
 # workspaces that alice and bob are both in (the first with rooms, a direct chat each and a
 # few days of chat; the second with their direct chats only) and two real MCP servers on that
-# image: one with Demo chat on, and a second with it off. No chat platform, no model key and no
+# image: one with Server history on, and a second with it off. No chat platform, no model key and no
 # outside call.
 # `docker compose -f compose.demo.yml --profile script run --rm converse` runs the scripted
 # proof against them: the operator's `daimon` commands (the workspace's file, the add-on's
@@ -35,7 +35,7 @@ x-demo-env: &demo-env
   # A Fernet key that decodes to "demo-only-key-demo-only-key-0123".
   DAIMON_CRYPTO__KEYS: ZGVtby1vbmx5LWtleS1kZW1vLW9ubHkta2V5LTAxMjM=
   DAIMON_MCP__PUBLIC_URL: http://127.0.0.1:${DEMO_MCP_PORT:-8765}
-  DAIMON_FEATURES__DEMO_WORKSPACE: "on"
+  DAIMON_FEATURES__SERVER_HISTORY: "on"
   DAIMON_FEATURES__ADDON_TOOLS: "on"
   # The seed and the driver live in the testing package, which the image carries as source.
   PYTHONPATH: /app/packages/testing
@@ -102,7 +102,7 @@ services:
     ports:
       - "127.0.0.1:${DEMO_MCP_PORT:-8765}:8765"
 
-  # The same image and database with Demo chat and Add-on tools off: it offers neither Demo
+  # The same image and database with Server history and Add-on tools off: it offers neither Demo
   # chat's tools nor the add-on's, and leaves no receipt.
   mcp-off:
     <<: *server
@@ -110,7 +110,7 @@ services:
     environment:
       <<: *demo-env
       DAIMON_MCP__PUBLIC_URL: http://127.0.0.1:${DEMO_MCP_OFF_PORT:-8766}
-      DAIMON_FEATURES__DEMO_WORKSPACE: "off"
+      DAIMON_FEATURES__SERVER_HISTORY: "off"
       DAIMON_FEATURES__ADDON_TOOLS: "off"
     ports:
       - "127.0.0.1:${DEMO_MCP_OFF_PORT:-8766}:8765"

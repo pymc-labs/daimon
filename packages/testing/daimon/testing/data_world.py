@@ -1,5 +1,5 @@
 """A workspace with a source in the data store, made and written by the app's test login; the
-demo chat's read as one call of its tool makes it, with that call's receipt; and the receipts
+server history's read as one call of its tool makes it, with that call's receipt; and the receipts
 as main's login reads them back.
 
 The demo's seed uses `World` outside pytest, so the template's module (which imports pytest) is
@@ -163,7 +163,7 @@ class World:
             return await visible_to(conn, self.tenant_id, held)
 
     def call(self) -> CallReceipt:
-        """One call of the demo chat's read in this workspace, as its receipt starts."""
+        """One call of server history's read in this workspace, as its receipt starts."""
         return call_receipt(self.tenant_id)
 
     async def read(
@@ -180,8 +180,8 @@ class World:
 
 
 def call_receipt(tenant_id: TenantId) -> CallReceipt:
-    """One call of the demo chat's read in workspace ``tenant_id``, as its receipt starts."""
-    return CallReceipt(ReceiptId(uuid.uuid4()), tenant_id, None, "read_demo_records")
+    """One call of server history's read in workspace ``tenant_id``, as its receipt starts."""
+    return CallReceipt(ReceiptId(uuid.uuid4()), tenant_id, None, "search_server_history")
 
 
 def on_clock(audience: AudienceContext, now: Callable[[], datetime]) -> AudienceContext:

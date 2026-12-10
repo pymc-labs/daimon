@@ -171,7 +171,7 @@ _RAISE_LEASE = (
 
 
 async def demo_chat(conn: AsyncConnection, settings: Settings, tenant: TenantId) -> bool:
-    """Demo chat in the workspace, read now in the caller's transaction, by main's rule."""
+    """Server history in the workspace, read now in the caller's transaction, by main's rule."""
     await scope(conn, tenant)
     row = await first_row(conn, _Feature, _DEMO_CHAT, {})
     return row is not None and demo_chat_on(settings, tenant, row.features)
@@ -182,12 +182,12 @@ async def start_discord_source(
 ) -> SourceId:
     """Start copying the server, or replace its left-out list, in one transaction that takes an
     existing source's work row before its row, as every writer of both does. Raises `FeatureOff`
-    when Demo chat is off, and `NotStarted` when the server's source is retired, purging or
+    when Server history is off, and `NotStarted` when the server's source is retired, purging or
     purged, writing nothing."""
     g = plan.guild_id
     async with store.begin() as conn:
         if not await demo_chat(conn, settings, tenant):
-            raise FeatureOff(f"Demo chat is off in workspace {tenant}")
+            raise FeatureOff(f"Server history is off in workspace {tenant}")
         await conn.execute(text(_LOCK), {"g": g})
         have = await first_row(conn, _Existing, SERVER_SOURCE, {"g": g})
         if have is not None:

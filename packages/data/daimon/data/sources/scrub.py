@@ -18,7 +18,7 @@ returns once no stored day names the person. The copy reads each day again and r
 person as "name removed", under the gate (`daimon.data.connectors.discord.days`); a day
 Discord will not give again keeps its mark and stays hidden.
 
-With Demo chat off, nothing copies, so nothing is read again; the command still hides and
+With Server history off, nothing copies, so nothing is read again; the command still hides and
 deletes what is stored.
 """
 

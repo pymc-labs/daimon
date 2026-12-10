@@ -1,4 +1,4 @@
-"""What a Demo chat call's release reads again, and what its doors decide once (`_caller_facts`):
+"""What a Server history call's release reads again, and what its doors decide once (`_caller_facts`):
 every field of the call's identity and every door the built server registers is classified."""
 
 from __future__ import annotations

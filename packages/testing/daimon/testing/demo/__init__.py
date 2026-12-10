@@ -1,4 +1,4 @@
-"""The demo chat as a booted stack: a seed of the test world in its workspaces, a scripted model
+"""Server history as a booted stack: a seed of the test world in its workspaces, a scripted model
 and operator, and the driver that sends the model's calls to the real servers and runs the
 operator's commands, with the copy's proof: a Discord server copied from the stand-in through
 the worker and read. Product code never imports it; only the demo stack

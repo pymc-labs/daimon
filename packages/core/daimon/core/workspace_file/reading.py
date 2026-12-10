@@ -1,4 +1,4 @@
-"""Whether anything reads a workspace's file yet: Demo chat (`demo_workspace`) and Add-on tools
+"""Whether anything reads a workspace's file yet: Server history (`server_history`) and Add-on tools
 (`addon_tools`) do (`READERS`)."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 #: The features that read a workspace's file: the copied history's groups and reader lines,
 #: and the add-ons' families.
-READERS: Final = ("demo_workspace", "addon_tools")
+READERS: Final = ("server_history", "addon_tools")
 
 
 async def tenant_of(session: AsyncSession, workspace: PlatformKey) -> TenantId | None:
@@ -50,11 +50,12 @@ async def file_is_read(
 async def unread_line(
     session: AsyncSession, settings: Settings | None, workspace: PlatformKey | None
 ) -> str | None:
-    """The one line a command prints while Demo chat and Add-on tools are off for the
+    """The one line a command prints while Server history and Add-on tools are off for the
     workspace and nothing reads its file yet; None when one is on, or when there is no such
     workspace."""
     if workspace is None or (tenant_id := await tenant_of(session, workspace)) is None:
         return None
     if await file_is_read(session, settings, tenant_id, workspace.platform):
         return None
-    return f"Demo chat and Add-on tools are off for {workspace.key()}: nothing reads this file yet."
+    off = f"Server history and Add-on tools are off for {workspace.key()}"
+    return f"{off}: nothing reads this file yet."

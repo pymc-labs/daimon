@@ -68,9 +68,10 @@ of the turn's workspace, by name."""
 type Argument = str | int
 type WorkspaceName = Literal["first", "second", "copy", "demo_off"]
 """A seeded workspace: the demo's two (`first`, `second`), the one whose Discord server the
-proof copies from the stand-in (`copy`), and one with Demo chat off (`demo_off`)."""
+proof copies from the stand-in (`copy`), and one with Server history off (`demo_off`)."""
 type Server = Literal["on", "off"]
-"""The demo's server with Demo chat on, or the second server, from the same image, with it off."""
+"""The demo's server with Server history on, or the second server, from the same image, with
+it off."""
 
 _SAVED = re.compile(r"\$\{(\w+)\}")
 
@@ -322,8 +323,8 @@ class Absent(_Shape):
 
     def turns(self) -> tuple[Turn, ...]:
         calls = (
-            Call(tool="read_demo_records", args={"limit": 20}, lacks=(self.word,)),
-            Call(tool="read_demo_records", args={"query": self.word}, lacks=(self.word,)),
+            Call(tool="search_server_history", args={"limit": 20}, lacks=(self.word,)),
+            Call(tool="search_server_history", args={"query": self.word}, lacks=(self.word,)),
         )
         return tuple(
             Turn(

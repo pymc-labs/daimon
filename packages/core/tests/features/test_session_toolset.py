@@ -114,7 +114,7 @@ def _dicts(tools: Any) -> list[Any]:
 
 
 #: The capabilities Off until a server admin turns them on, which a web place offers.
-_OFF_BY_DEFAULT = ("compute", "demo_workspace", "addon_tools", "long_jobs")
+_OFF_BY_DEFAULT = ("compute", "server_history", "addon_tools", "long_jobs")
 
 
 def _snapshot(*, plain: bool = False, **values: str) -> FeatureSnapshot:
@@ -285,10 +285,10 @@ class _Finds:
     read = staticmethod(_nothing_found)
 
 
-#: A family planted to claim Daimon's ungated tools and those Demo chat gates.
-#: Demo chat's own tools: its read and the change tool's rename. The undo is ungated: a
-#: notebook is undone with Demo chat off.
-DEMO_CHATS = ("read_demo_records", "rename_demo_record")
+#: A family planted to claim Daimon's ungated tools and those Server history gates.
+#: Server history's own tools: its read and the change tool's rename. The undo is ungated: a
+#: notebook is undone with Server history off.
+DEMO_CHATS = ("search_server_history", "rename_server_history_day")
 UNGATED = ("where_am_i", "undo_change")
 PLANTED = FamilyDecl(
     key="planted",
@@ -306,22 +306,22 @@ def test_a_planted_family_claiming_a_product_tools_name_leaves_that_tool_daimons
 ) -> None:
     """The chat process registers no tools, so it cannot tell which add-on families the server
     accepts, and reads none (`daimon.core.features.addon_catalogue`). With a family installed
-    that claims `where_am_i`, the undo and Demo chat's own tools (its read, and the change
-    tool's rename), and Demo chat Off, a chat session still offers `where_am_i` and the undo,
-    and hides Demo chat's tools for Demo chat, their own feature: all are Daimon's, as with
+    that claims `where_am_i`, the undo and Server history's own tools (its read, and the change
+    tool's rename), and Server history Off, a chat session still offers `where_am_i` and the undo,
+    and hides Server history's tools for Server history, their own feature: all are Daimon's, as with
     nothing planted."""
     # Read before the plant: the hidden set is worked out when it is read.
-    before = agent_toolset(_snapshot(demo_workspace="off"), _agent()).hidden_daimon_tools
+    before = agent_toolset(_snapshot(server_history="off"), _agent()).hidden_daimon_tools
     planted = Loaded((PLANTED,), (), {tool.name: PLANTED.key for tool in PLANTED.tools})
     monkeypatch.setattr(extend, "installed", lambda: planted)
     monkeypatch.setattr(loader, "installed", lambda: planted)
-    toolset = agent_toolset(_snapshot(demo_workspace="off"), _agent())
+    toolset = agent_toolset(_snapshot(server_history="off"), _agent())
     assert toolset.hidden_daimon_tools == before
     assert not set(UNGATED) & toolset.hidden_daimon_tools, "still offered"
     assert set(DEMO_CHATS) <= toolset.hidden_daimon_tools
     assert [server_gate_key(name) for name in (*UNGATED, *DEMO_CHATS)] == [
         *[None] * len(UNGATED),
-        *["demo_workspace"] * len(DEMO_CHATS),
+        *["server_history"] * len(DEMO_CHATS),
     ], "still Daimon's: ungated, and gated by their own feature"
 
 
@@ -388,9 +388,9 @@ async def test_a_worker_without_the_mcp_servers_setup_keeps_its_tools_in_the_ses
     keeps their tools for the MCP server to judge, a session that server starts itself (agent
     chat) judges its own settings, and an Off still hides them."""
     tenant = await make_tenant(db_session)
-    # Cloud computers, the demo chat and add-on tools are Off until a server admin turns them
+    # Cloud computers, server history and add-on tools are Off until a server admin turns them
     # on, as here.
-    for key in ("compute", "demo_workspace", "addon_tools"):
+    for key in ("compute", "server_history", "addon_tools"):
         await set_feature_value(
             db_session,
             tenant_id=tenant.id,

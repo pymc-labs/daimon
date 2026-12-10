@@ -1,4 +1,4 @@
-"""The copy's store: the publication boundary against the chat process's marks, Demo chat read
+"""The copy's store: the publication boundary against the chat process's marks, Server history read
 by main's rule, the lease's number, the bot's budget, and the rule that every write is fenced.
 
 The two-connection tests hold a transaction open on one connection, start the other's step
@@ -482,7 +482,7 @@ async def test_demo_chat_read_narrow_equals_mains_resolver_at_every_tier(
     workspace: tuple[str, bool] | None,
     store_set: bool,
 ) -> None:
-    """The copy's read of Demo chat (the store's view, in the take's own statement) against
+    """The copy's read of Server history (the store's view, in the take's own statement) against
     main's resolver over main's own rows, for the deployment's value, the workspace's row and
     the store set or not."""
     config: dict[str, object] = {"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}}
@@ -707,7 +707,7 @@ def test_every_write_of_a_run_is_fenced() -> None:
 #: store's view of them), and why it may. Main resolves from its own tables.
 NARROW_READERS = {
     "packages/data/daimon/data/demo_chat.py": "the copy's take, fence, draw and publish, and the "
-    "chat process's mark writer, read Demo chat in their own statement, through the store's view",
+    "chat process's mark writer, read Server history in their own statement, through the store's view",
 }
 
 

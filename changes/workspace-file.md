@@ -5,6 +5,6 @@
   revision, and needs `--confirm` with that digest when anyone gains access;
   `daimon workspace-file export` prints the applied file, each person as their platform id.
   Lines that another setting holds are refused naming its command. Nothing reads the file
-  while Demo chat is off, and each command says so. Deleting a person's account removes
+  while Server history is off, and each command says so. Deleting a person's account removes
   them from every revision, and the privacy panel counts them. The upgrade adds a table of
   the file's revisions.

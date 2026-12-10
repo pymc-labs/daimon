@@ -1,5 +1,5 @@
-- **Demo chat: the agent can read saved days of chat, only those the asker may.** A
-  new feature, Demo chat, Off until a server admin turns it on and offered only
+- **Server history: the agent can read saved days of chat, only those the asker may.** A
+  new feature, Server history, Off until a server admin turns it on and offered only
   once `DAIMON_DATA_STORE__URL` names the data store's login in Daimon's own
   database. In a Discord room the agent is shown only what everyone in the room
   may read; in a person's own DM, what they may read; anywhere else, nothing.

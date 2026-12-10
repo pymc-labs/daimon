@@ -88,7 +88,7 @@ def test_two_add_ons_claiming_one_tool_name_are_both_refused_in_any_order(
 ) -> None:
     hold(cases, NOTES=family("notes", "find_notes"))
     hold(cases, CLASH=family("clash", "find_notes"))
-    hold(cases, TAKEOVER=family("takeover", "read_demo_records"))
+    hold(cases, TAKEOVER=family("takeover", "search_server_history"))
     hold(cases, OTHER=family("other", "find_other"))
     points = [
         point("notes"),
@@ -99,7 +99,7 @@ def test_two_add_ons_claiming_one_tool_name_are_both_refused_in_any_order(
         point("other"),
     ][::order]
 
-    loaded = load({"read_demo_records"}, points)
+    loaded = load({"search_server_history"}, points)
 
     assert [f.key for f in loaded.families] == ["other"], "the rest load"
     assert dict(loaded.owners) == {"find_other": "other"}
@@ -108,7 +108,7 @@ def test_two_add_ons_claiming_one_tool_name_are_both_refused_in_any_order(
         ("gone", "did not import: ModuleNotFoundError"),
         ("clash", "another add-on claims find_notes"),
         ("notes", "another add-on claims find_notes"),
-        ("takeover", "Daimon has read_demo_records"),
+        ("takeover", "Daimon has search_server_history"),
     ], "the same refusals in the same order, whatever order the entry points came in"
 
 

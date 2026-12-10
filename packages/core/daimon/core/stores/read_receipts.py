@@ -1,6 +1,6 @@
 """Read receipts as main's login keeps them: retention and erasure.
 
-Demo chat writes a receipt for each call of its tools as the data store's login, which may
+Server history writes a receipt for each call of its tools as the data store's login, which may
 insert and read receipts and never change or delete one (`daimon.data.store.receipts`). Main's
 login owns the tables (`data.read_receipts` and their items) and is the one path that removes
 an old receipt or clears a person from one. An item goes with its receipt.

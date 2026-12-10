@@ -87,7 +87,7 @@ class McpRuntime:
     # Signs who a chat account is for a connection node's token exchange; None: no node.
     identity_key: Ed25519PrivateKey | None = None
     node_held: NodeHolds = field(default_factory=_no_holds)
-    # The data store's login (`DAIMON_DATA_STORE__URL`); None: the demo chat is not offered.
+    # The data store's login (`DAIMON_DATA_STORE__URL`); None: server history is not offered.
     data_engine: AsyncEngine | None = None
     demo: DemoPorts = field(default_factory=DemoPorts)
 

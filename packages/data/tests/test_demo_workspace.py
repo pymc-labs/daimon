@@ -1,5 +1,5 @@
 """The read decision on the test world: who asks and from which room give the audience
-(`build_audience`), and the store's read entry applies it (`read_demo_records`).
+(`build_audience`), and the store's read entry applies it (`search_server_history`).
 
 Each decision of what one read may show has a test here: a person in a room and in their own
 direct chat, a late joiner, a room open to the whole workspace, a listed reader the directory

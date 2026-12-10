@@ -14,7 +14,7 @@ generation; otherwise a newer command set it since, and this one stops without w
 only the newest finishes. Search is right
 throughout, since each chunk is matched by the handling it carries, and the same command run
 again finishes one that stopped part way. It changes no word, so it takes no lease and needs
-no copy to stop, and it never reads Demo chat. While chunks are left to rewrite, `status`
+no copy to stop, and it never reads Server history. While chunks are left to rewrite, `status`
 says so (`SearchPart`).
 """
 

@@ -1,5 +1,5 @@
 """`daimon sources start | publish | status | retire | resume | purge | word-handling | scrub`:
-copy a Discord server for Demo chat.
+copy a Discord server for Server history.
 
 `start` reads the server's rooms through Discord's own address with the deployment's bot
 token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` makes it readable
@@ -8,7 +8,7 @@ no request to Discord. `retire` stops a copy, `resume` copies a retired one agai
 start, and `purge --confirm <number>` deletes a retired one for good; `word-handling` changes
 how the copy's words are matched by a search; `scrub --user <id>` takes a person's name and
 account out of the copied days and keeps their messages. None of these five asks Discord or
-reads Demo chat. Every line printed lives in `daimon.data.sources.words`. A server's copy
+reads Server history. Every line printed lives in `daimon.data.sources.words`. A server's copy
 lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
 workspace, and a `--tenant` naming another is refused before anything is opened. Without
 `--guild`, `status` takes `--tenant`'s workspace.
@@ -46,7 +46,7 @@ from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 sources_app = typer.Typer(
-    help="Copy a Discord server for Demo chat: start, publish, status, retire, resume, purge, "
+    help="Copy a Discord server for Server history: start, publish, status, retire, resume, purge, "
     "word-handling, scrub.",
     cls=TenantLast,
 )
@@ -81,7 +81,7 @@ async def _engines(settings: Settings) -> AsyncIterator[tuple[AsyncEngine, Async
     try:
         store = await open_data_store(settings, main)
         if store is None:
-            raise NoDataStore("Demo chat's copy needs DAIMON_DATA_STORE__URL")
+            raise NoDataStore("Server history's copy needs DAIMON_DATA_STORE__URL")
         try:
             yield main, store
         finally:

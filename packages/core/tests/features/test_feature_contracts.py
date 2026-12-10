@@ -103,7 +103,7 @@ _NARROWED: dict[str, str] = {
     "dm_completion_pings": "a workspace policy for DMs, which have no channel or thread to choose",
     "thread_new": "read when /new runs, before an agent is chosen",
     "audience_hold": "a server admin's choice, read at admission once for the whole server",
-    "demo_workspace": "a server admin's choice for the whole server; who reads what is the read rule's",
+    "server_history": "a server admin's choice for the whole server; who reads what is the read rule's",
     "addon_tools": "a server admin's choice for the whole server; who reads what is the read rule's",
     "dm_history_depth": "DMs have no channel or thread; an agent and its workspace set the memory",
     "dm_debounce_seconds": "read before any agent is chosen, so only the workspace sets it",

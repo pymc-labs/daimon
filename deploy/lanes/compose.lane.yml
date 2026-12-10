@@ -81,8 +81,8 @@ services:
     entrypoint: ["daimon-scheduler"]
     restart: unless-stopped
 
-  # The data store's copy of the Discord server (Demo chat). Opt in with the profile, with
-  # DAIMON_DATA_STORE__URL set in .env; it copies only workspaces with Demo chat on.
+  # The data store's copy of the Discord server (Server history). Opt in with the profile, with
+  # DAIMON_DATA_STORE__URL set in .env; it copies only workspaces with Server history on.
   data-worker:
     image: ${DAIMON_LANE_IMAGE:?DAIMON_LANE_IMAGE is required}
     profiles: ["data-worker"]

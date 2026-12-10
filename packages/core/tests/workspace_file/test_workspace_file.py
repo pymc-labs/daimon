@@ -51,11 +51,11 @@ WORKSPACE = PlatformKey.parse(WORLD.key)
 
 
 def _demo_on() -> Settings:
-    """A deployment with the data store set up and Demo chat on."""
+    """A deployment with the data store set up and Server history on."""
     settings = bare_settings()
     return settings.model_copy(
         update={
-            "features": {"demo_workspace": "on"},
+            "features": {"server_history": "on"},
             "data_store": settings.data_store.model_copy(update={"url": "postgresql://x"}),
         }
     )
@@ -583,5 +583,5 @@ async def test_with_demo_chat_off_the_commands_say_nothing_reads_the_file_yet(
         off = await unread_line(session, bare_settings(), WORKSPACE)
         on = await unread_line(session, _demo_on(), WORKSPACE)
         elsewhere = await unread_line(session, bare_settings(), PlatformKey("discord", "404"))
-    assert off == "Demo chat is off for discord:100: nothing reads this file yet."
+    assert off == "Server history is off for discord:100: nothing reads this file yet."
     assert on is None and elsewhere is None

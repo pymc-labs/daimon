@@ -1,4 +1,4 @@
-- **Demo chat: watch a Discord server's copy work end to end on your own machine.**
+- **Server history: watch a Discord server's copy work end to end on your own machine.**
   `docker compose -f compose.demo.yml --profile data-worker up --build -d --wait` also
   starts a made-up Discord server and the copy worker that reads it, on 127.0.0.1
   only. `uv run python -m daimon.testing.demo prove` then starts the copy,

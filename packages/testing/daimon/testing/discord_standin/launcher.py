@@ -81,14 +81,14 @@ class ToStandIn(httpx.AsyncBaseTransport):
 
 def standin_settings(store_url: str) -> Settings:
     """Made-up settings, never the environment's: the store, the made-up credential as the
-    bot's token, and Demo chat on for the deployment (a workspace's own row still decides for
+    bot's token, and Server history on for the deployment (a workspace's own row still decides for
     it)."""
     return Settings.model_validate(
         {
             "database": {"url": store_url},
             "data_store": {"url": store_url},
             "discord": {"bot_token": STANDIN_TOKEN},
-            "features": {"demo_workspace": "on", "addon_tools": "on"},
+            "features": {"server_history": "on", "addon_tools": "on"},
         }
     )
 

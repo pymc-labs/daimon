@@ -38,6 +38,8 @@ _TERMS = re.compile(
     + r"turns?(?!\s+(?:\S+\s+){0,2}?(?:on|off|back|into|around|to)\b)"
     + r"|backends?|tenants?|admission|resolvers?|forks?|sessions?|responders?|deployments?"
     + r"|access\s+polic(?:y|ies)|open\s+networks?"
+    # The copied history's old working name: people and the model say "Server history".
+    + r"|demo[\s-]+chat|demo\s+records?"
     + r")"
     + _BOUNDARY_AFTER,
     re.IGNORECASE,
@@ -130,11 +132,12 @@ _NOT_TEXT = ("/alembic/", "/tests/")
 
 
 #: Scanned for plain words only, outside the packages above: every line `daimon sources`
-#: prints (Discord's own commands, so not in the foreign-platform scan), and the status's
-#: line for a part that failed.
+#: prints (Discord's own commands, so not in the foreign-platform scan), the status's
+#: line for a part that failed, and the notices server history's read gives the model.
 _ALSO_SCANNED = (
     "packages/data/daimon/data/sources/words.py",
     "packages/data/daimon/data/status.py",
+    "packages/data/daimon/data/read_tool.py",
 )
 
 

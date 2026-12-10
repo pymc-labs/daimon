@@ -1411,12 +1411,14 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         authority=_SERVER_ADMIN,
     ),
     _capability(
-        "demo_workspace",
-        "Demo chat",
-        "Reads and renames the demo chat. Needs the data store; an admin turns it on.",
+        "server_history",
+        "Server history",
+        "Daimon keeps a copy of this server's rooms, so the agent can search past messages, "
+        "showing each person only what they may read. Needs the data store; a server admin "
+        "turns it on.",
         tiers=("deployment", "workspace"),
         requires=("data_store",),
-        page="demo-chat.md#turn-it-on",
+        page="server-history.md#turn-it-on",
         default="off",
         authority=_SERVER_ADMIN,
     ),

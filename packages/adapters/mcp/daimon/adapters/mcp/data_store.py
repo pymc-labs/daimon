@@ -1,7 +1,7 @@
 """The data store as the MCP server holds it: its engine, from `DAIMON_DATA_STORE__URL`, and the
 check of its login before the server takes a call.
 
-Unset, there is no store and the demo chat's tool is not registered. Set, the server refuses
+Unset, there is no store and server history's tool is not registered. Set, the server refuses
 to start with a store that `daimon.core.data_store.open.check_data_store` refuses: a login that
 reaches another database than the one its own sessions reach, a server that cannot tell which
 database those are, or a login that is not safe to read under. Every process opens the store

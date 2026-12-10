@@ -1,4 +1,4 @@
-"""The demo chat's one built-in change: give a saved day a new title.
+"""Server history's one built-in change: give a saved day a new title.
 
 It is the smallest real change the store's data allows: a day the person may read where they
 ask gets a title of their choosing. The tool is described once, in the table of tool
@@ -68,7 +68,7 @@ __all__ = [
 MAX_TITLE: Final = 120
 """The longest title a day may be given, in characters."""
 
-RENAME_DAY: Final = DECLARED.declare(TABLE["rename_demo_record"].tool)
+RENAME_DAY: Final = DECLARED.declare(TABLE["rename_server_history_day"].tool)
 """The rename, as its description declares it: it writes a title everyone who may read the
 day reads, and puts the old one back on undo."""
 RENAME_NOUN: Final = "rename"
