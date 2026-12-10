@@ -97,7 +97,7 @@ class RunDeps:
     transport: httpx.AsyncBaseTransport | None
     """Tests and the stand-in's launcher only; the provider's own address otherwise."""
     pause: Pause
-    today: date
+    run_day: date
 
 
 type Runner = Callable[[RunDeps], SourceRun]
