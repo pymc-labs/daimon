@@ -22,7 +22,9 @@ Six models of the copy of a Discord server into the data store:
   own check. The read opens, reads its rows, then checks once more before release; the
   clock is read after each check's statement. A loss of access that Daimon recorded before
   the last check of a read is honoured. One recorded while that last check runs, or after it,
-  does not recall that one answer (`ReadFenceRelease`). The model does not carry main's
+  does not recall that one answer (`ReadFenceRelease`). What the copy holds (a message
+  deleted, a day hidden, a room the copy can no longer read) is as of the statement that read
+  it. The model does not carry main's
   per-room rule (`channel_rules` and the rest of main's access policy), which `read_for` reads
   at the open and again at the release; tests carry it.
 - `CopyDebt.tla`: what a source owes after a refusal, and when it may say "up to date": the

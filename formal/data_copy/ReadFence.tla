@@ -299,7 +299,9 @@ NoReleaseAfterLapse == ~staleRel
 (* commit lands between the release's statement and its return.             *)
 (* A loss of access that Daimon recorded before the last check of a read is *)
 (* honoured. One recorded while that last check runs, or after it, does not *)
-(* recall that one answer.                                                   *)
+(* recall that one answer. What the copy holds (a message deleted, a day    *)
+(* hidden, a room the copy can no longer read) is as of the statement that  *)
+(* read it.                                                                 *)
 NoReleaseAfterMainHandled == ~late
 
 (* Witness: between Discord's event and main's handling a read can still    *)

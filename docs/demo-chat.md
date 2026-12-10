@@ -16,9 +16,12 @@ history. The agent reads with the rights of the person who asked, never its own.
 
 Each answer is checked once more just before the agent gets it. A change saved before that
 check stops the answer: to room permissions, to a
-[channel rule](permissions.md#channel-rules), or turning Demo chat off. While permissions are still changing, the agent says to try again in a few
-seconds. A change saved after that check does not take back an answer already given. A
-question that takes more than 15 seconds returns nothing and asks for a shorter period.
+[channel rule](permissions.md#channel-rules), or turning Demo chat off. A change saved after
+that check does not take back an answer already given. What the copy holds (a message deleted,
+a day hidden, a room the copy lost) is as of the statement that read it.
+
+While permissions are still changing, the agent says to try again in a few seconds. A question
+that takes more than 15 seconds returns nothing and asks for a shorter period.
 
 A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
 
