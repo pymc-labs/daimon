@@ -1,5 +1,6 @@
 """Every line `daimon sources` prints, in one place: the plan `start` shows, the status of a
-source, `publish`'s answer, and what `retire`, `resume`, `purge` and `word-handling` say.
+source, `publish`'s answer, and what `retire`, `resume`, `purge`, `word-handling` and `scrub`
+say.
 
 A status is one block per source. Its first line says where the source stands (the state, the
 first that holds in `state_of`'s order); a retired, purging or purged source has that line
@@ -279,6 +280,46 @@ def word_handling_stopped(guild: str) -> str:
         f"Word handling for server {guild} was changed again by another command, so this one "
         "stopped. The newer choice is being applied."
     )
+
+
+#: What a scrub covers, and what it does not: printed with every scrub.
+SCRUB_COVERS: Final = (
+    "Covered: the person's name and account as the author or as a mention in the copied days. "
+    "Those days are hidden at once, their stored words, search words and meaning vectors are "
+    'deleted, and each is read from Discord again with the person shown as "name removed".'
+)
+SCRUB_NOT_COVERED: Final = (
+    "Not covered: a name typed as plain text in anyone's message (the copy knows only who "
+    "wrote a message and whom it mentions), titles a person set by hand, room and thread names, "
+    "attachment names, the directory of current members and the chat's name cache, answers "
+    "Daimon already gave, logs, caches and backups."
+)
+
+
+def _days(n: int) -> str:
+    return f"{n} day{'' if n == 1 else 's'}"
+
+
+def scrubbed(guild: str, user: str, named: int, removed: int) -> list[str]:
+    """What `scrub` did: the days that named the person, each hidden, and what it covers."""
+    return [
+        f"Scrubbed Discord user {user} from the copy of server {guild}, for good.",
+        f"{_days(named)} named the person: each is hidden until the copy reads it from Discord "
+        f"again, and {removed} had their stored words deleted by this run.",
+        SCRUB_COVERS,
+        SCRUB_NOT_COVERED,
+        "A day Discord will not give again stays hidden.",
+    ]
+
+
+def scrub_refused(guild: str, days: int) -> list[str]:
+    """`scrub` found stored days copied before the copy kept who each day names."""
+    return [
+        f"Nothing was scrubbed: {_days(days)} of this team's copy were stored before the copy "
+        "kept who each day names, so the person cannot be found in them.",
+        f"Copy the server again, then scrub: {_command('retire', guild)}, then "
+        f"{_command('resume', guild)}.",
+    ]
 
 
 def off_lines(guild: str) -> list[str]:

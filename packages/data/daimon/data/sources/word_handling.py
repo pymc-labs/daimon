@@ -72,8 +72,11 @@ _CHANGING = (
     "JOIN data.chunks c ON c.source_id = s.id AND c.word_handling <> s.word_handling "
     "WHERE s.id = :s GROUP BY s.word_handling"
 )
+#: A batch locks its chunks in id order, as a scrub's batch does (`clear_named`), so the two
+#: never wait on each other in a circle.
 _BATCH = """UPDATE data.chunks SET word_handling = :h WHERE id IN (
-  SELECT id FROM data.chunks WHERE source_id = :s AND word_handling <> :h ORDER BY id LIMIT :n)"""
+  SELECT id FROM data.chunks WHERE source_id = :s AND word_handling <> :h
+   ORDER BY id LIMIT :n FOR NO KEY UPDATE)"""
 
 
 class WordHandlingStopped(DaimonError):

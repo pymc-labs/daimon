@@ -42,7 +42,7 @@ from daimon.data.connectors.discord.client import (
     NonAdvancing,
     Refused,
 )
-from daimon.data.connectors.discord.days import DayOf, day_record, message_line
+from daimon.data.connectors.discord.days import DayOf, day_record
 from daimon.data.connectors.discord.rooms import (
     KEPT_MESSAGES,
     PUBLIC_THREADS,
@@ -104,13 +104,13 @@ type Record = Callable[[], Awaitable[None]]
 
 @dataclass(frozen=True, slots=True)
 class _Day:
-    """A day read: its lines, the change number taken before the page that held its first
-    message, whether a later message closed it, and the newest message id read so far (any
-    type; None before the first). With no `day`, the read found no message at all; `seq` is
-    the number taken before the page that showed it."""
+    """A day read: its kept messages, the change number taken before the page that held its
+    first message, whether a later message closed it, and the newest message id read so far
+    (any type; None before the first). With no `day`, the read found no message at all; `seq`
+    is the number taken before the page that showed it."""
 
     day: date | None
-    lines: tuple[str, ...]
+    messages: tuple[Message, ...]
     seq: int
     closed: bool
     head: str | None
@@ -339,7 +339,7 @@ class DiscordRun:
         recent = self.deps.run_day - timedelta(days=REWALK_DAYS)
         newest: str | None = None
         day: date | None = None
-        lines: list[str] = []
+        kept: list[Message] = []
         day_seq = 0
         while True:
             seq = await self.store.next_seq()
@@ -360,30 +360,33 @@ class DiscordRun:
                 d = day_of(m.id)
                 if stop_after is not None and d > stop_after:
                     if day is not None:
-                        yield _Day(day, tuple(lines), day_seq, True, newest)
+                        yield _Day(day, tuple(kept), day_seq, True, newest)
                     return
                 if day is not None and d != day:
-                    yield _Day(day, tuple(lines), day_seq, True, newest)
-                    lines = []
+                    yield _Day(day, tuple(kept), day_seq, True, newest)
+                    kept = []
                 if day is None or d != day:
                     day, day_seq = d, seq
                 newest = m.id
                 if m.type in KEPT_MESSAGES:
-                    lines.append(message_line(m, self.guild, room.channel_id))
+                    kept.append(m)
             if msgs:
                 after = int(msgs[-1].id)
             if len(msgs) < PAGE:
-                yield _Day(day, tuple(lines), day_seq if day is not None else seq, False, newest)
+                yield _Day(day, tuple(kept), day_seq if day is not None else seq, False, newest)
                 return
             await self.store.renew(self.deps.lease)
             self.deps.deadline.at_boundary()
 
     def _write(
-        self, unit: UnitKind, room: Room, day: date, lines: tuple[str, ...], seq: int
+        self, unit: UnitKind, room: Room, day: date, messages: tuple[Message, ...], seq: int
     ) -> DayWrite:
+        """The day's write, its record rendered in the write's transaction under the scrub
+        gate; none when it keeps no message."""
         lease = self.deps.lease
-        record = day_record(DayOf(lease.tenant, lease.source, room, day), lines)
-        return DayWrite(unit, room.key, room.channel_id, day, seq, record)
+        at = DayOf(lease.tenant, lease.source, room, day)
+        render = partial(day_record, at, messages) if messages else None
+        return DayWrite(unit, room.key, room.channel_id, day, seq, render)
 
     async def _commit(self, write: DayWrite) -> None:
         info = {"room": write.room, "day": write.day, "unit": write.unit}
@@ -427,7 +430,7 @@ class DiscordRun:
                         )
                         return
                     write = replace(
-                        self._write("scan", room, got.day, got.lines, got.seq),
+                        self._write("scan", room, got.day, got.messages, got.seq),
                         empty_between=scan_gap(prev, start, got.day),
                         head=None if got.closed else _newest(got.head, listed),
                         thread_done=None if got.closed else thread,
@@ -477,10 +480,10 @@ class DiscordRun:
         await self.store.cannot_read(self.deps.lease, channel, key, reason, again=again)
         self.skip.add(channel)
 
-    async def _one_day(self, room: Room, day: date) -> tuple[str, ...]:
-        """One day read again: its lines now (none when it holds nothing)."""
+    async def _one_day(self, room: Room, day: date) -> tuple[Message, ...]:
+        """One day read again: its kept messages now (none when it holds nothing)."""
         got = [d async for d in self._read_days(room, day, stop_after=day)]
-        return got[0].lines if got and got[0].day == day else ()
+        return got[0].messages if got and got[0].day == day else ()
 
     async def _reread(self, mark: Mark, inv: Inventory) -> None:
         """A day mark: the day read again, or the mark consumed when nothing of it is kept."""
@@ -493,7 +496,7 @@ class DiscordRun:
             )
             return
         try:
-            lines = await self._one_day(room, mark.day)
+            messages = await self._one_day(room, mark.day)
         except Gone:
             await self.store.delete_room(lease, room.channel_id, room.key, before=seq)
             return
@@ -502,7 +505,7 @@ class DiscordRun:
             mark_it = partial(refuse, lease, mark.channel_id, mark.day, mark.kind, before=seq)
             await self._refusal(error, room, mark_it)
             return
-        await self._commit(self._write("mark", room, mark.day, lines, seq))
+        await self._commit(self._write("mark", room, mark.day, messages, seq))
 
     async def _walk(self, mark: Mark, inv: Inventory) -> None:
         """A whole room's mark: every stored day after `walked_through`, one a unit."""
@@ -518,7 +521,7 @@ class DiscordRun:
             return
         seq = await self.store.next_seq()
         try:
-            lines = await self._one_day(room, day)
+            messages = await self._one_day(room, day)
         except Gone:
             await self.store.delete_room(lease, room.channel_id, room.key, before=seq)
             return
@@ -527,7 +530,7 @@ class DiscordRun:
             mark_it = partial(refuse, lease, room.channel_id, mark.day, mark.kind, before=seq)
             await self._refusal(error, room, mark_it)
             return
-        await self._commit(replace(self._write("walk", room, day, lines, seq), walk=mark.kind))
+        await self._commit(replace(self._write("walk", room, day, messages, seq), walk=mark.kind))
 
     async def _walk_asks(self, mark: Mark, room: Room | None) -> None:
         """A whole-room delete walked to its end while rooms under it (a forum's posts) still
@@ -567,7 +570,7 @@ class DiscordRun:
             )
         seq = await self.store.next_seq()
         try:
-            lines = await self._one_day(room, day)
+            messages = await self._one_day(room, day)
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key, before=seq)
             return
@@ -575,7 +578,7 @@ class DiscordRun:
             refused = replace(self._write("rewalk", room, day, (), seq), refused=True)
             await self._refusal(error, room, partial(self._commit, refused), again=again)
             return
-        await self._commit(self._write("rewalk", room, day, lines, seq))
+        await self._commit(self._write("rewalk", room, day, messages, seq))
 
     # --- threads -----------------------------------------------------------------------
 

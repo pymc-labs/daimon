@@ -183,6 +183,8 @@ class Extra:
     files: tuple[str, ...] = ()
 
 
+#: How the copy writes a scrubbed person, for `expected`.
+_REMOVED: Final = "name removed"
 #: A default message: kept (type 0), no mentions, no files.
 PLAIN: Final = Extra()
 
@@ -453,10 +455,14 @@ class WorldServer:
                 bits = (bits & ~int(o.deny)) | int(o.allow)
         return bits
 
-    def expected(self, excluded: Iterable[str] = ()) -> dict[str, str]:
+    def expected(
+        self, excluded: Iterable[str] = (), scrubbed: Iterable[str] = ()
+    ) -> dict[str, str]:
         """What a reader of every room the bot may read sees now, by room key and day, in the
-        copy's words: `HH:MM name: text`, mentions by name, files by name and message link."""
+        copy's words: `HH:MM name: text`, mentions by name, files by name and message link;
+        each login in `scrubbed` reads `name removed`, as author and as mention."""
         left = set(excluded)
+        gone = {WORLD.people[login].discord_id for login in scrubbed}
         parents = {
             c.id: c
             for c in self.channels
@@ -475,18 +481,23 @@ class WorldServer:
             by_day: dict[str, list[str]] = {}
             for m in sorted(self.messages.get(cid, []), key=lambda m: int(m.id)):
                 if m.type in (0, 19, 20, 23):
-                    by_day.setdefault(day_of_id(m.id).isoformat(), []).append(self.line(m) + "\n")
+                    day = day_of_id(m.id).isoformat()
+                    by_day.setdefault(day, []).append(self.line(m, gone) + "\n")
             for day, lines in by_day.items():
                 out[f"{key}@{day}"] = "".join(lines)
         return out
 
-    def line(self, m: MessageRow) -> str:
+    def line(self, m: MessageRow, gone: Collection[str] = ()) -> str:
+        """A message in the copy's words; a user id in `gone` reads `name removed`."""
         text = m.content
         for u in m.mentions:
-            text = text.replace(f"<@{u.id}>", f"@{u.username}")
+            text = text.replace(f"<@{u.id}>", _REMOVED if u.id in gone else f"@{u.username}")
+        for user in gone:
+            text = text.replace(f"<@{user}>", _REMOVED)
         if m.attachments:
             link = f"https://discord.com/channels/{self.guild}/{m.channel_id}/{m.id}"
             parts = [f"[file: {a.filename}]" for a in m.attachments]
             text = " ".join([*([text] if text else []), *parts, link])
         at = datetime.fromisoformat(m.timestamp).astimezone(UTC)
-        return f"{at:%H:%M} {m.author.username}: {text}"
+        author = _REMOVED if m.author.id in gone else m.author.username
+        return f"{at:%H:%M} {author}: {text}"

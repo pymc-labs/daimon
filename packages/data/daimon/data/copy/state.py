@@ -12,7 +12,7 @@ A provider's kind (`ProviderKind`, `data.sources.kind`) says who a source is; a 
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Final, Literal
@@ -20,7 +20,7 @@ from typing import Final, Literal
 from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RoomKey, SourceId, TenantId
-from daimon.data.store import Publication, RecordIn
+from daimon.data.store import Publication, RecordIn, Tombstones
 from pydantic import BaseModel, ConfigDict
 
 type ProviderKind = Literal["discord"]
@@ -386,6 +386,12 @@ class Work:
     excluded: frozenset[str]
 
 
+type Render = Callable[[Tombstones], RecordIn | None]
+"""A day's record rendered under the scrub gate's tombstones: a source whose days name people
+renders in the write's own transaction while it holds the gate (`hold_gate`), so no scrub
+commits between the render and the write."""
+
+
 @dataclass(frozen=True, slots=True)
 class DayWrite:
     """One day's write, in one fenced transaction (`Store.commit_day`)."""
@@ -397,8 +403,9 @@ class DayWrite:
     read_seq: int
     """The change number taken before the first page that held the day: marks older than it
     are answered by this read."""
-    record: RecordIn | None
-    """The day as read now; None: the day holds nothing now."""
+    record: RecordIn | Render | None
+    """The day as read now, or how to render it under the scrub gate; None (or a render
+    giving None): the day holds nothing now."""
     empty_between: tuple[date, date] | None = None
     """Stored days in [lo, hi) hold nothing now."""
     head: str | None = None

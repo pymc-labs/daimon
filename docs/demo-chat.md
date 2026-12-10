@@ -95,6 +95,23 @@ daimon sources purge --guild <server id> --confirm <number>
 A purge that stops part way finishes when you run `purge` again. A purged server cannot be
 copied again.
 
+## Remove a person from a copy
+
+Scrub a person to remove their name and account from a server's copied days, for good:
+
+```bash
+daimon sources scrub --guild <server id> --user <Discord user id>
+```
+
+Each day that names them, as the author of a message or as a mention, is hidden at once. Its
+stored words and search data are deleted. The copy then reads it from Discord again and shows
+the person as "name removed", also in days it copies later. A day Discord will not give again
+stays hidden.
+
+A scrub does not reach a name typed as plain text, titles people set by hand, room names, file
+names, the member directory, answers already given, logs or backups. A copy stored before
+this release refuses a scrub until you copy the server again with `retire` and `resume`.
+
 ## Run the copy worker
 
 The copy worker keeps the copy current: it copies each started server, then reads new messages

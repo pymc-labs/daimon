@@ -19,7 +19,13 @@ from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.ids import RecordId, RoomKey, SourceId, TenantId
 from daimon.data.copy.state import DayWrite, Lease, WrongDay
 from daimon.data.engine.flush import record_id
-from daimon.data.store import delete_records, replace_record, stored_record, write_record
+from daimon.data.store import (
+    delete_records,
+    hold_gate,
+    replace_record,
+    stored_record,
+    write_record,
+)
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -174,9 +180,13 @@ async def write_day(
 
 
 async def _put_day(conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
-    """The day as read now: written, replaced, left alone when unchanged, or deleted."""
+    """The day as read now: written, replaced, left alone when unchanged, or deleted. A day
+    rendered here is rendered under the scrub gate, held from before the render to the
+    commit."""
     rid = day_id(lease.source, write.room, write.day)
     record = write.record
+    if callable(record):
+        record = record(await hold_gate(conn, lease.tenant))
     if record is None:
         await delete_days(conn, lease.tenant, [rid])
         return
