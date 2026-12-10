@@ -495,7 +495,7 @@ async def test_a_failure_inside_the_add_on_boundary_lets_nothing_out_and_logs_on
             "event": "addon_read_failed",
             "family": "notes",
             "tool": TOOL,
-            "error": error,
+            "error_type": error,
             "log_level": "warning",
         }
     ]

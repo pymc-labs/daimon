@@ -56,6 +56,7 @@ from daimon.core.audience import (
     scope,
     valid_holder,
 )
+from daimon.core.data_store.failures import log_failure
 from daimon.core.extend import (
     CALL_SECONDS,
     MAX_FETCHED_ITEMS,
@@ -106,13 +107,13 @@ class _TooMany(Exception):
 def add_on_code(family: FamilyDecl, tool: str) -> Generator[None]:
     """The boundary around one step of a call of ``family``'s ``tool`` that runs the add-on's
     code or reads what it returned. Any ``Exception`` inside is logged as
-    ``addon_read_failed`` by the family, the tool and the exception's type, and raised as
-    ``AddonFailed`` with no message and its context suppressed, so no traceback prints the
-    original. A ``BaseException`` (cancellation) is not caught."""
+    ``addon_read_failed`` by the family, the tool and the exception's type (`log_failure`), and
+    raised as ``AddonFailed`` with no message and its context suppressed, so no traceback prints
+    the original. A ``BaseException`` (cancellation) is not caught."""
     try:
         yield
     except Exception as error:
-        log.warning("addon_read_failed", family=family.key, tool=tool, error=type(error).__name__)
+        log_failure(log, "addon_read_failed", error, level="warning", family=family.key, tool=tool)
         raise AddonFailed from None
 
 
