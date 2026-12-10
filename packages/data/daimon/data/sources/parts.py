@@ -111,7 +111,7 @@ class ReviewPart:
         n = len(held.days)
         if not deletion_on():
             names = await room_names(at.conn, at.source)
-            rooms = sorted({names.get(d.channel_id, d.channel_id) for d in held.days})
+            rooms = sorted({names.get(d.channel_id, f"#{d.channel_id}") for d in held.days})
             return (Line("review.days", "note", words.review_kept(at.guild, n, rooms)),)
         if held.within:
             return (Line("review.removing", "waiting", words.review_removing(n)),)

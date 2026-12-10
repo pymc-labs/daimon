@@ -167,7 +167,7 @@ def review_lines(
 ) -> list[str]:
     """What `review` shows: each held room with its days, and the command to remove them, or,
     while held days are not `deletable`, that they are kept and how to remove the copy now.
-    `days` is (room name, day, why) per held day."""
+    `days` is (room name, as `room_names` gives it, day, why) per held day."""
     if not days:
         return [f"Server {guild} has no days held for review."]
     out = [f"Server {guild}: {_days(len(days))} Discord no longer shows are hidden and kept."]
@@ -175,7 +175,7 @@ def review_lines(
     for name, day, why in days:
         rooms.setdefault(name, []).append(f"{day:%d %b %Y} ({_WHY[why]})")
     for name, held in rooms.items():
-        out.append(f"  #{name}: {', '.join(held)}")
+        out.append(f"  {name}: {', '.join(held)}")
     if not deletable:
         return [*out, *kept_lines(guild)]
     out.append(f"Remove them: {_command('approve-delete', guild)} --set {digest}")
@@ -194,12 +194,10 @@ def kept_lines(guild: str) -> list[str]:
 
 def review_kept(guild: str, n: int, rooms: Sequence[str]) -> str:
     """Held days while none is removed: how many, that Discord no longer shows them, that they
-    are kept, the rooms they are in (a room the bot lost by mistake shows here) and the command
-    that lists them."""
+    are kept, the `rooms` they are in, as `room_names` gives them (a room the bot lost by mistake
+    shows here), and the command that lists them."""
     verb = "is" if n == 1 else "are"
-    where = "#" + rooms[0] if len(rooms) == 1 else ", ".join(f"#{r}" for r in rooms[:-1])
-    if len(rooms) > 1:
-        where += f" and #{rooms[-1]}"
+    where = rooms[-1] if len(rooms) == 1 else f"{', '.join(rooms[:-1])} and {rooms[-1]}"
     return (
         f"{_days(n)} Discord no longer shows {verb} hidden and kept, in {where}. "
         f"See them: {_command('review', guild)}"

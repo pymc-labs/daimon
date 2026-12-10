@@ -309,7 +309,7 @@ async def test_as_shipped_no_held_day_is_removed_and_approve_delete_is_refused(
     """Held deletion off: a day within the limit and a whole room past it are held and kept
     through every pass, and the delete is never reached. Status heads the otherwise current
     source as up to date, with a line under it that counts the held days and names their
-    rooms; a source also behind says both. `review` says they are kept with what to do now,
+    rooms, by name where the copy lists one; a source also behind says both. `review` says they are kept with what to do now,
     and `approve-delete` approves nothing."""
     del shipped
     reached: list[str] = []
@@ -323,6 +323,7 @@ async def test_as_shipped_no_held_day_is_removed_and_approve_delete_is_refused(
 
     monkeypatch.setattr(review_rule, "_remove", spied)
     a, b = room_of(env, "a"), room_of(env, "b", DAYS[:2])
+    a.holds_threads = True
     await env.settle()
     await emptied(env, a, DAYS[:1])
     await gone(env, b)
@@ -330,10 +331,10 @@ async def test_as_shipped_no_held_day_is_removed_and_approve_delete_is_refused(
         await new_pass(env)
     stored = len(DAYS) + 2
     assert await records(env) == stored and len(await env.held()) == 3 and reached == []
-    held_line = words.review_kept(GUILD, 3, sorted([a.channel_id, b.channel_id]))
+    held_line = words.review_kept(GUILD, 3, [f"#{b.channel_id}", "#a"])
     assert held_line == (
-        f"3 days Discord no longer shows are hidden and kept, in #{a.channel_id} and "
-        f"#{b.channel_id}. See them: daimon sources review --guild {GUILD}"
+        f"3 days Discord no longer shows are hidden and kept, in #{b.channel_id} and #a. "
+        f"See them: daimon sources review --guild {GUILD}"
     )
     for behind in (False, True):
         if behind:

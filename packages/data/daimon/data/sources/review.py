@@ -51,7 +51,7 @@ async def review(store: AsyncEngine, tenant: TenantId, guild: str) -> list[str]:
         await scope(conn, tenant)
         held = await review_set(conn, found.id)
         names = await room_names(conn, found.id)
-    days = sorted((names.get(d.channel_id, d.channel_id), d.day, d.why) for d in held.days)
+    days = sorted((names.get(d.channel_id, f"#{d.channel_id}"), d.day, d.why) for d in held.days)
     return words.review_lines(guild, days, held.digest, deletable=deletion_on())
 
 
