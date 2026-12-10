@@ -39,6 +39,8 @@ from daimon.core.stores.identity import (
     list_platform_principals_for_account,
 )
 from daimon.data.connectors.discord import person_key
+from daimon.data.copy import LOCK_WORK, day_id
+from daimon.data.copy.review import stage
 from daimon.data.demo_edit import NewTitle
 from daimon.data.read_tool import HIDDEN, DemoRead, read_demo
 from daimon.data.service import SIDE_BATCH, SideContext
@@ -506,6 +508,53 @@ _HOLD_DAY = (
     "SELECT id FROM data.records WHERE tenant_id = :t AND id IN (SELECT record_id "
     "FROM data.record_people WHERE person_key = :k) FOR UPDATE"
 )
+
+
+async def status_lines(env: DiscordEnv) -> dict[str, str]:
+    """The status of the workspace's one source: each line's key to its text."""
+    [found] = await commands.status(SETTINGS, Place(env.tenant, GUILD, env.clock.now()), env.app)
+    return {line.key: line.text for line in found.lines}
+
+
+async def test_a_day_held_for_review_that_names_the_person_is_withheld_rewritten_and_counted(
+    env: DiscordEnv,
+) -> None:
+    """bob's day is held for review (Discord answered it empty and no longer shows it) when he
+    is erased. While his request waits, the one lookup withholds the day by his name and the
+    status counts it held as before; the removal rewrites it with no words, and after the copy
+    runs again it is still held and counted, naming nobody."""
+    await readable(env)
+    source = env.lease_source()
+    day = min(day_of_id(m.id) for m in env.server.messages[ROOM])
+    held = day_id(source, discord_room(GUILD, ROOM), day)
+    async with env.app.begin() as conn:
+        await scope(conn, env.tenant)
+        await conn.execute(LOCK_WORK, {"s": source})
+        assert await stage(conn, env.tenant, source, [(held, "empty_day")]) == 1
+    for m in [m for m in env.server.messages[ROOM] if day_of_id(m.id) == day]:
+        env.server.delete_message(ROOM, m.id)
+    review = (await status_lines(env))["review.days"]
+    await purge_account(sm=main(env), account_id=await account(env, env.tenant))
+    assert await env.value(_WITHHELD, t=env.tenant, k=KEY, i=held) == 1
+    during = await status_lines(env)
+    assert "erasure.waiting" in during and during["review.days"] == review
+    assert held not in {r.id for r in (await read(env)).records}
+    assert await take_erasures(env.app) and await requests(env) == []
+    for _ in range(2):  # taken out, then copied again
+        assert not await naming(env)
+        assert await env.value(_BODY, i=held) == "[]" and await env.value(_HELD, i=held) == 1
+        after = await status_lines(env)
+        assert after["review.days"] == review and not [k for k in after if "erasure" in k]
+        await env.until_done()
+
+
+#: Whether the one lookup withholds a day by the erased person's name.
+_WITHHELD = (
+    f"SELECT count(*) FROM {ERASURE_DAYS}(:t, ARRAY[CAST(:k AS text)]) AS d "
+    "WHERE d.record_id = :i AND d.named"
+)
+_BODY = "SELECT CAST(body AS text) FROM data.records WHERE id = :i"
+_HELD = "SELECT count(*) FROM data.review_candidates WHERE record_id = :i"
 
 
 async def test_an_erasure_runs_whole_under_the_logins_that_run_it(env: DiscordEnv) -> None:
