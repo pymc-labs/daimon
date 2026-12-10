@@ -237,7 +237,7 @@ class _Answers:
         if (other := self.other_server(request, "channels")) is not None:
             return other
         s = self.server
-        return self.ok("channels", _with_heads(s, s.channels), list[ChannelRow])
+        return self.ok("channels", _with_heads(s, s.bot_views()), list[ChannelRow])
 
     async def active(self, request: Request) -> Response:
         if (other := self.other_server(request, "threads")) is not None:

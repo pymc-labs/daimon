@@ -366,13 +366,14 @@ async def test_a_server_the_bot_reads_no_room_of_is_published_only_without_chann
     publish: list[str] | None,
 ) -> None:
     """The server's own count of channels that hold messages, readable or not, less those the
-    operator left out: rooms all hidden from the bot hold the copy back; a server with no such
-    channel publishes, and status says when that is because every channel is left out."""
+    operator left out: rooms the bot sees listed but may not read hold the copy back; a server
+    with no such channel publishes, and status says when that is because every channel is
+    left out."""
     async with discord_env(data_db, rooms=rooms) as env:
         if excluded:
             await env.sql("UPDATE data.sources SET excluded = :x WHERE id = :s", x=list(rooms))
         for cid in () if excluded else rooms:
-            env.server.hide_from_bot(cid, MISSING_ACCESS)
+            env.server.hide_from_bot(cid, MISSING_ACCESS, listed=True)
         await env.until_done()
         assert await say_status(env) == status
         if publish is not None:

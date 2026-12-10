@@ -15,7 +15,8 @@ Controls change what it answers: `answers` (a named answer in place of a route's
 channel's: each refusal by Discord's own words, `GENERIC_403` to `UNKNOWN_CHANNEL`, and
 `MALFORMED`; no refusal is a default), `global_429_until`, `global_429_next` and `route_429`
 (Discord's rate limits, with `X-RateLimit-Scope`), `hide_from_bot` and `show_to_bot` (a
-hidden channel, and what it answers by id), `repeat_page` (a message page that never
+hidden channel, and what it answers by id; as Discord does, the server's channel list holds
+only the channels the bot may view), `repeat_page` (a message page that never
 advances), `unlisted` (a thread a listing leaves out), `archive_behind` (Discord's archive
 clock behind the real one), `delay`, `remove_role`, and the changes the copy follows
 (`add_message`, `edit`, `delete_message`, `delete_channel`). `/control` exposes the ones a

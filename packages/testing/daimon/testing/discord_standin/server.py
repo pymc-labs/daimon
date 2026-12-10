@@ -281,7 +281,9 @@ class WorldServer:
                     late = room.name == "late-joiners" and login == "carol"
                     bits = VIEW if late else VIEW | READ
                     ows.append(_ow(WORLD.people[login].discord_id, member=True, allow=bits))
-            if room.name != "staffonly":
+            if room.name == "staffonly":  # listed for the bot, its history denied
+                ows.append(_ow(BOT, member=True, allow=VIEW, deny=READ))
+            else:
                 ows.append(_ow(BOT, member=True, allow=VIEW | READ))
             self.channels.append(ChannelRow(channel, 0, room.name, ows))
 
@@ -387,10 +389,11 @@ class WorldServer:
                     return
         raise KeyError(tid)
 
-    def hide_from_bot(self, cid: str, refusal: Answer) -> None:
-        """The bot loses the channel (and so its threads): its overwrite denies it, and asked
-        by id it answers `refusal`."""
-        self._bot_overwrite(cid, allow=0, deny=VIEW | READ)
+    def hide_from_bot(self, cid: str, refusal: Answer, *, listed: bool = False) -> None:
+        """The bot loses the channel (and so its threads): its overwrite denies it, so the
+        server's channel list leaves it out, and asked by id it answers `refusal`. `listed`:
+        the bot keeps View Channel and loses only the history, so the list still holds it."""
+        self._bot_overwrite(cid, allow=VIEW if listed else 0, deny=READ if listed else VIEW | READ)
         self.answers[cid] = refusal
 
     def show_to_bot(self, cid: str) -> None:
@@ -438,11 +441,18 @@ class WorldServer:
             base = next((c for c in self.channels if c.id == thread.parent_id), None)
             if base is None:
                 return False
+        return self._bot_bits(base) & (VIEW | READ) == VIEW | READ
+
+    def bot_views(self) -> list[ChannelRow]:
+        """The channels the bot may view: the only ones Discord lists for it."""
+        return [c for c in self.channels if self._bot_bits(c) & VIEW]
+
+    def _bot_bits(self, channel: ChannelRow) -> int:
         bits = 0
-        for o in base.permission_overwrites:
+        for o in channel.permission_overwrites:
             if (o.type == 1 and o.id == BOT) or (o.type == 0 and o.id == self.guild):
                 bits = (bits & ~int(o.deny)) | int(o.allow)
-        return bits & (VIEW | READ) == VIEW | READ
+        return bits
 
     def expected(self, excluded: Iterable[str] = ()) -> dict[str, str]:
         """What a reader of every room the bot may read sees now, by room key and day, in the

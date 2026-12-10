@@ -47,9 +47,15 @@ async def _answer(client: httpx.AsyncClient, path: str) -> tuple[int, int | None
     return got.status_code, None if got.is_success else got.json().get("code")
 
 
+async def _listed(client: httpx.AsyncClient) -> set[str]:
+    """The server's channel list, by id."""
+    return {c["id"] for c in (await client.get(f"{API}/guilds/{GUILD}/channels")).json()}
+
+
 async def test_each_control_changes_what_discord_answers() -> None:
     """A message added is the channel's next page; a deleted channel is Discord's 10003; a
-    channel hidden from the bot answers its named refusal until shown again; a deleted thread
+    channel hidden from the bot answers its named refusal and leaves the server's channel
+    list until shown again; a deleted thread
     answers what was named for it until that is cleared, then 10003; a role taken from a
     person is gone from their member."""
     async with _client(WorldServer(days=2, per_day=1)) as client:
@@ -64,8 +70,10 @@ async def test_each_control_changes_what_discord_answers() -> None:
 
         _ = await _control(client, hide={TAILSPIN: "missing_access"})
         assert await _answer(client, f"/channels/{TAILSPIN}/messages") == (403, 50001)
+        assert TAILSPIN not in await _listed(client), "Discord lists only what the bot views"
         _ = await _control(client, show=[TAILSPIN])
         assert await _answer(client, f"/channels/{TAILSPIN}/messages") == (200, None)
+        assert TAILSPIN in await _listed(client)
 
         _ = await _control(client, delete_channel=OLD_THREAD, answers={OLD_THREAD: "generic_403"})
         assert await _answer(client, f"/channels/{OLD_THREAD}") == (403, 0)
