@@ -184,7 +184,8 @@ async def hold_workspace_work(conn: AsyncConnection, tenant: TenantId) -> list[S
 
 async def hide_named_days(conn: AsyncConnection, tenant: TenantId, person_key: str) -> int:
     """A `delete` mark on every stored day of the workspace that names `person_key`, in one
-    statement, so the reading policy hides each from this commit. The caller holds every work row (`hold_workspace_work`) and the scrub gate.
-    Written whatever Demo chat says, unlike `write_marks`: it only hides, and a copy that is
-    off reads nothing again until it is on. Returns how many days it marked."""
+    statement, so the reading policy hides each from this commit. The caller holds every
+    work row (`hold_workspace_work`) and the scrub gate. Written whatever Demo chat says,
+    unlike `write_marks`: it only hides, and a copy that is off reads nothing again until it
+    is on. Returns how many days it marked."""
     return len(await all_rows(conn, _Held, _HIDE_NAMED, {"t": tenant, "k": person_key}))

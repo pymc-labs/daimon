@@ -6,10 +6,10 @@ day that names people (the Discord copy) holds the gate FOR SHARE from before it
 day to its commit (`hold_gate`): the tombstones it renders with are read in a statement after
 the lock is held, so none can be added until the day is stored. Its write checks the
 generation it rendered under (`check_rendered_under`): a day rendered before a scrub
-committed is `ScrubStale` and is not stored. The copy renders in its write's own transaction,
-holding the gate (`daimon.data.copy.state.Render`), so its days are never stale. A scrub takes the gate FOR UPDATE
-(`take_exclusive`): it waits for every write in flight and holds new ones off until its
-tombstone has committed (`entomb`).
+committed is `ScrubStale` and is not stored. The copy renders in its write's own
+transaction, holding the gate (`daimon.data.copy.state.Render`), so its days are never stale.
+A scrub takes the gate FOR UPDATE (`take_exclusive`): it waits for every write in flight and
+holds new ones off until its tombstone has committed (`entomb`).
 
 The gate is the second lock of the store's order: after the sources' work rows, before the
 day rows (`daimon.data.sources.scrub`).
