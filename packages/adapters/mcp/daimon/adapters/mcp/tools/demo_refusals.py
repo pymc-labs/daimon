@@ -1,19 +1,18 @@
 """Every reason server history's tools answer with no copied content, or with less than the
 asker may read, in one table, and the words the agent reads for each.
 
-Each reason is classed by what helps (`Klass`): it passes by itself, so the answer may say to
-try again, never "shortly"; it needs a person, so the answer says who and what and never to
-try again; the asker can fix it by asking in a direct message; the agent can fix it by
-changing the call, so the answer says what to change; or it is never fixable, by design, so
-the answer says so and never to try again. A test finds the reasons from the code (the
-fence's causes, a stale read, the copy's states, every refusal the tools can reach, the
-switch's refusals) and fails on one this table does not class
+Each reason has one entry (`REFUSALS`), classed by what helps (`Klass`): it passes by
+itself, so the answer may say to try again, never "shortly"; it needs a person, so the answer
+says who and what and never to try again; the asker can fix it by asking in a direct message;
+the agent can fix it by changing the call, so the answer says what to change; or it is never
+fixable, by design, so the answer says so and never to try again
 (`packages/adapters/mcp/tests/test_demo_refusals.py`).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Final, Literal
 
 from daimon.adapters.mcp.tools.receipted import NOT_RECORDED
@@ -120,84 +119,83 @@ NOT_A_PERIOD: Final = (
 """The answer to a period the agent wrote wrong: the agent repairs it, and asks the person
 only when the period they named is unclear."""
 
-#: An add-on read's own words for the same reasons: they speak of the add-on's shared results,
-#: never of copied history, and keep the class of their copied-history twin (`Built`).
-ADDON_APP: Final = "Shared add-on results are read only for people, not for apps or bots."
-ADDON_POLICY_UNREADABLE: Final = (
-    "The access settings for this server can't be read, so shared add-on results can't be "
-    "read. Ask whoever runs Daimon to look into it."
-)
-ADDON_NO_ROLES: Final = (
-    "Shared add-on results can't be read on this server until a server admin names its "
-    "internal roles: /agent-setup, then Who answers where, then Permissions, then Name your "
-    "internal roles. Waiting will not change this."
-)
-ADDON_LASTING: Final = (
-    "Room permissions have not been available for more than "
-    f"{int(UNUSABLE_LIMIT.total_seconds() // 60)} minutes, so shared add-on results can't be "
-    "read. Ask whoever runs Daimon to look into it."
-)
-ADDON_REFRESHING: Final = (
+type Reader = Literal["history", "addon"]
+"""Whose words a call answers with: Server history's, or an add-on read's, which speak of the
+add-on's shared results, never of copied history."""
+
+
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """A reason's class; Server history's words for it, the first the one a call that cannot
+    build answers with (``copying`` and ``nothing`` also have a search's); and an add-on
+    read's own words, where they differ. A reason with no words is worded where it is
+    decided: ``failed`` and ``held_unclear`` in `_copied_content` and `_channel_policy`, the
+    switch's refusals in the capability gate; ``kept`` reads."""
+
+    klass: Klass
+    words: tuple[str, ...] = ()
+    addon: str | None = None
+
+    def said(self, reader: Reader) -> str:
+        """The words a call of ``reader`` answers with for this reason."""
+        return self.addon if reader == "addon" and self.addon is not None else self.words[0]
+
+
+_CHANGING: Final = Refusal(
+    "passes",
+    (REFRESHING,),
     "Room permissions are changing, so I can't safely share add-on results yet; please try "
-    "again after the changes finish."
+    "again after the changes finish.",
 )
 
-CLASSES: Final[Mapping[Reason, Klass]] = {
-    "moved": "passes",
-    "withdrawn": "passes",
-    "lapsed": "passes",
-    "no_state": "passes",
-    "no_mark": "passes",
-    "no_roles": "needs_person",
-    "lasting": "needs_person",
-    "stale": "passes",
-    "kept": "passes",
-    "setting_up": "needs_person",
-    "not_kept": "needs_person",
-    "copying": "passes",
-    "nothing": "never",
-    "more_alone": "asker_can_fix",
-    "no_caller": "never",
-    "app": "never",
-    "too_wide": "agent_can_fix",
-    "not_a_period": "agent_can_fix",
-    "failed": "passes",
-    "not_recorded": "passes",
-    "policy_unreadable": "needs_person",
-    "held_unclear": "passes",
-    "switch_unreadable": "passes",
-    "switch_off": "needs_person",
-    "elsewhere": "never",
-    "not_set_up": "needs_person",
+REFUSALS: Final[Mapping[Reason, Refusal]] = {
+    "moved": _CHANGING,
+    "withdrawn": _CHANGING,
+    "lapsed": _CHANGING,
+    "no_state": _CHANGING,
+    "no_mark": _CHANGING,
+    "no_roles": Refusal(
+        "needs_person",
+        (NO_ROLES,),
+        "Shared add-on results can't be read on this server until a server admin names its "
+        "internal roles: /agent-setup, then Who answers where, then Permissions, then Name your "
+        "internal roles. Waiting will not change this.",
+    ),
+    "lasting": Refusal(
+        "needs_person",
+        (LASTING,),
+        "Room permissions have not been available for more than "
+        f"{int(UNUSABLE_LIMIT.total_seconds() // 60)} minutes, so shared add-on results can't "
+        "be read. Ask whoever runs Daimon to look into it.",
+    ),
+    "stale": Refusal("passes", (MOVING,)),
+    "kept": Refusal("passes"),
+    "setting_up": Refusal("needs_person", (SETTING_UP,)),
+    "not_kept": Refusal("needs_person", (NOT_KEPT,)),
+    "copying": Refusal("passes", (COPYING, NOT_COPIED_YET)),
+    "nothing": Refusal("never", (NOTHING, NO_MATCH)),
+    "more_alone": Refusal("asker_can_fix", (ALONE,)),
+    "no_caller": Refusal("never", (NOTHING,)),
+    "app": Refusal(
+        "never", (APP,), "Shared add-on results are read only for people, not for apps or bots."
+    ),
+    "too_wide": Refusal("agent_can_fix", (SEARCH_TOO_WIDE,)),
+    "not_a_period": Refusal("agent_can_fix", (NOT_A_PERIOD,)),
+    "failed": Refusal("passes"),
+    "not_recorded": Refusal("passes", (NOT_RECORDED,)),
+    "policy_unreadable": Refusal(
+        "needs_person",
+        (POLICY_UNREADABLE,),
+        "The access settings for this server can't be read, so shared add-on results can't be "
+        "read. Ask whoever runs Daimon to look into it.",
+    ),
+    "held_unclear": Refusal("passes"),
+    "switch_unreadable": Refusal("passes"),
+    "switch_off": Refusal("needs_person"),
+    "elsewhere": Refusal("never"),
+    "not_set_up": Refusal("needs_person"),
 }
-"""Each reason's class."""
-
-WORDS: Final[Mapping[Reason, tuple[str, ...]]] = {
-    "moved": (REFRESHING, ADDON_REFRESHING),
-    "withdrawn": (REFRESHING, ADDON_REFRESHING),
-    "lapsed": (REFRESHING, ADDON_REFRESHING),
-    "no_state": (REFRESHING, ADDON_REFRESHING),
-    "no_mark": (REFRESHING, ADDON_REFRESHING),
-    "no_roles": (NO_ROLES, ADDON_NO_ROLES),
-    "lasting": (LASTING, ADDON_LASTING),
-    "stale": (MOVING,),
-    "setting_up": (SETTING_UP,),
-    "not_kept": (NOT_KEPT,),
-    "copying": (COPYING, NOT_COPIED_YET),
-    "nothing": (NOTHING, NO_MATCH),
-    "more_alone": (ALONE,),
-    "no_caller": (NOTHING,),
-    "app": (APP, ADDON_APP),
-    "policy_unreadable": (POLICY_UNREADABLE, ADDON_POLICY_UNREADABLE),
-    "too_wide": (SEARCH_TOO_WIDE,),
-    "not_a_period": (NOT_A_PERIOD,),
-    "not_recorded": (NOT_RECORDED,),
-}
-"""The words for each reason, the copy's own notices for ``copying`` (`daimon.data.read_tool`).
-Copied history's words come first; an add-on read's own follow where it has them (`Built`).
-``kept`` reads; a rename or an undo whose builds ran out says the change runner's not-found
-words; ``failed``, ``held_unclear`` and the switch's refusals are worded where they are
-decided (`_copied_content`, `_channel_policy`, the capability gate)."""
+"""Each reason's class and words: adding a reason is one entry here."""
 
 
 def refused(cause: Cause, *, lasting: bool) -> Reason:

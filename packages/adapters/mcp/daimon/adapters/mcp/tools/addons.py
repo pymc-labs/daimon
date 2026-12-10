@@ -34,13 +34,6 @@ from daimon.adapters.mcp.middleware.not_offered import not_offered
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools._ctx import caller_auth
-from daimon.adapters.mcp.tools.demo_refusals import (
-    ADDON_APP,
-    ADDON_LASTING,
-    ADDON_NO_ROLES,
-    ADDON_POLICY_UNREADABLE,
-    ADDON_REFRESHING,
-)
 from daimon.adapters.mcp.tools.demo_workspace import Built, Caller, as_caller
 from daimon.adapters.mcp.tools.receipted import receipted
 from daimon.core.audience import AudienceContext
@@ -181,12 +174,7 @@ async def read_addon(
             refused=NOTHING_HERE,
             exhausted=CHANGED,
             late=FAILED.format(title=family.title),
-            # Its own words for what refuses a build: shared add-on results, never history.
-            app=ADDON_APP,
-            unreadable=ADDON_POLICY_UNREADABLE,
-            no_roles=ADDON_NO_ROLES,
-            lasting=ADDON_LASTING,
-            refreshing=ADDON_REFRESHING,
+            reader="addon",  # shared add-on results, never history
             gated=False,  # its admission checks Add-on tools' switch (`admitted`)
         )
         return await as_caller(runtime, auth, call, use, built)

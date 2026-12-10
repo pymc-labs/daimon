@@ -52,11 +52,12 @@ from daimon.adapters.mcp.tools._copied_content import BOUNDED, FAILED
 from daimon.adapters.mcp.tools.demo_refusals import (
     ALONE,
     APP,
-    CLASSES,
     LASTING,
     NO_ROLES,
     NOT_KEPT,
     POLICY_UNREADABLE,
+    REFRESHING,
+    REFUSALS,
     SETTING_UP,
 )
 from daimon.adapters.mcp.tools.demo_workspace import (
@@ -66,7 +67,6 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     NOTHING,
     QUERY_SHORTENED,
     READ_TOOL,
-    REFRESHING,
     SEARCH_TOO_WIDE,
     UNDO_TOOL,
     caller_of,
@@ -1540,7 +1540,7 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
     elif name == "server_history":
         assert answer.startswith("Server history is turned off here")
     elif name == "erasure":  # a stale read, which passes: the next build reads the new days
-        assert answer == MOVING and CLASSES["stale"] == "passes"
+        assert answer == MOVING and REFUSALS["stale"].klass == "passes"
     else:
         assert answer in (MOVING, REFRESHING)
 

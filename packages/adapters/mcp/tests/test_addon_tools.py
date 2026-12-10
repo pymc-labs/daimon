@@ -43,13 +43,7 @@ from daimon.adapters.mcp.tools.addons import (
     register_addon_tools,
     registered_names,
 )
-from daimon.adapters.mcp.tools.demo_refusals import (
-    ADDON_APP,
-    ADDON_LASTING,
-    ADDON_NO_ROLES,
-    ADDON_POLICY_UNREADABLE,
-    ADDON_REFRESHING,
-)
+from daimon.adapters.mcp.tools.demo_refusals import REFUSALS, Reason
 from daimon.core.access_policy import AccessPolicyUnreadable, TenantAccessPolicy
 from daimon.core.audience import AudienceContext
 from daimon.core.config import Settings
@@ -860,13 +854,13 @@ class _Refused:
 
 
 @pytest.mark.parametrize(
-    ("refused", "answer", "outcome", "fetched"),
+    ("refused", "reason", "outcome", "fetched"),
     [
-        (_Refused(app=True), ADDON_APP, "refused", 0),
-        (_Refused(place=TEAM, unreadable=True), ADDON_POLICY_UNREADABLE, "refused", 0),
-        (_Refused(refusal=MainMoved("no_roles")), ADDON_NO_ROLES, "refused", 1),
-        (_Refused(refusal=MainMoved("no_state", lasting=True)), ADDON_LASTING, "refused", 1),
-        (_Refused(refusal=MainMoved("moved")), ADDON_REFRESHING, "stale", Retry().attempts),
+        (_Refused(app=True), "app", "refused", 0),
+        (_Refused(place=TEAM, unreadable=True), "policy_unreadable", "refused", 0),
+        (_Refused(refusal=MainMoved("no_roles")), "no_roles", "refused", 1),
+        (_Refused(refusal=MainMoved("no_state", lasting=True)), "lasting", "refused", 1),
+        (_Refused(refusal=MainMoved("moved")), "moved", "stale", Retry().attempts),
     ],
     ids=[
         "an app asking",
@@ -877,17 +871,17 @@ class _Refused:
     ],  # fmt: skip
 )
 async def test_an_add_on_refused_before_it_shares_says_so_in_its_own_words(
-    workspace: Notes, refused: _Refused, answer: str, outcome: str, fetched: int
+    workspace: Notes, refused: _Refused, reason: Reason, outcome: str, fetched: int
 ) -> None:
     """Through the real add-on call: an app asking reads nothing, as for copied history, since
     shared add-on results are for people in the organisation's groups; settings that cannot
     be read, a server with no internal roles named and main's facts unusable too long say who
     must act, at once; permissions still changing once the waits are over say so. Each answer
-    is the add-on's own, about its shared results: none speaks of history. Nothing is shared,
-    and the one receipt says why."""
+    is the table's add-on words for its reason, about its shared results: none speaks of
+    history. Nothing is shared, and the one receipt says why."""
     w = await turned_on(workspace, "alice")
     said = await w.ask("alice", refused.place, ports=refused.ports())
-    assert said == answer
+    assert said == REFUSALS[reason].addon
     assert "history" not in said.lower()
     assert refused.fetched == fetched
     assert [r.outcome for r in await w.receipts()] == [outcome]

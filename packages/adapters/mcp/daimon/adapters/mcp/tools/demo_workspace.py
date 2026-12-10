@@ -68,20 +68,15 @@ from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.adapters.mcp.tools._maker import Maker, maker_of
 from daimon.adapters.mcp.tools.demo_refusals import (
     ALONE,
-    APP,
-    CLASSES,
-    LASTING,
     MOVING,
     NO_MATCH,
-    NO_ROLES,
     NOT_A_PERIOD,
     NOT_KEPT,
     NOTHING,
-    POLICY_UNREADABLE,
-    REFRESHING,
+    REFUSALS,
     SEARCH_TOO_WIDE,
     SETTING_UP,
-    WORDS,
+    Reader,
     Reason,
     refused,
 )
@@ -127,7 +122,6 @@ __all__ = [
     "NOT_A_PERIOD",
     "QUERY_SHORTENED",
     "READ_TOOL",
-    "REFRESHING",
     "RENAME_TOOL",
     "SEARCH_TOO_WIDE",
     "UNDO_TOOL",
@@ -368,7 +362,7 @@ class _Builds:
                     answer = Answer(built.refused, "no_caller")
                 elif caller.audience.app:
                     self.call.outcome = "refused"
-                    answer = Answer(built.app, "app")
+                    answer = Answer(built.words("app"), "app")
                 else:
                     answer = await use(caller)
         except CallLate:
@@ -379,11 +373,11 @@ class _Builds:
             self.call.outcome = "refused"
             self.tally.outcome = "refused"
             self.tally.cause = "policy_unreadable"
-            return built.unreadable
+            return built.words("policy_unreadable")
         except StaleRead as stale:
             moved = isinstance(stale, MainMoved)
             self.tally.cause = refused(stale.cause, lasting=stale.lasting) if moved else "stale"
-            if CLASSES[self.tally.cause] == "needs_person":  # no wait will help
+            if REFUSALS[self.tally.cause].klass == "needs_person":  # no wait will help
                 self.call.outcome = "refused"
                 self.tally.outcome = "refused"
                 return built.words(self.tally.cause)
@@ -448,33 +442,22 @@ class _Builds:
 class Built:
     """How ``as_caller`` builds the caller for one call of ``tool`` and answers when it cannot:
     ``refused`` with no caller, ``exhausted`` once the builds run out, ``late`` past the call's
-    deadline (as when the builds run out where it says none). The words for what refuses a
-    build before anything is read, each in the class of its reason (`demo_refusals`): ``app``
-    for an app asking, ``unreadable`` for access settings that cannot be read, ``no_roles``
-    and ``lasting`` for main's facts that need a person, and ``refreshing`` once the builds
-    run out while main's facts are still changing. The defaults are copied history's; an
-    add-on's read gives its own. ``reads`` for a read of copied history; ``gated`` while the
-    build checks Server history's switch for ``tool`` itself, which an add-on's admission
-    does instead (`admitted`)."""
+    deadline (as when the builds run out where it says none). What refuses a build before
+    anything is read answers in ``reader``'s words for its reason (`demo_refusals.REFUSALS`).
+    ``reads`` for a read of copied history; ``gated`` while the build checks Server history's
+    switch for ``tool`` itself, which an add-on's admission does instead (`admitted`)."""
 
     tool: str
     refused: str = NOTHING
     exhausted: str = MOVING
     late: str | None = None
-    app: str = APP
-    unreadable: str = POLICY_UNREADABLE
-    no_roles: str = NO_ROLES
-    lasting: str = LASTING
-    refreshing: str = REFRESHING
+    reader: Reader = "history"
     reads: bool = False
     gated: bool = True
 
     def words(self, reason: Reason) -> str:
-        """The words this call answers with for a refusal of main's facts (``reason``): its
-        own for a reason it carries words for, else the table's."""
-        own: dict[Reason, str] = {"no_roles": self.no_roles, "lasting": self.lasting}
-        said = own.get(reason, WORDS[reason][0])
-        return self.refreshing if said == REFRESHING else said
+        """The words this call answers with when ``reason`` refuses its build."""
+        return REFUSALS[reason].said(self.reader)
 
 
 async def as_caller(
