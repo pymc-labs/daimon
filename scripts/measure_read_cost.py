@@ -1,7 +1,7 @@
 """Time the copy's reads at a given size, by hand, and print each against its gate.
 
     uv run python scripts/measure_read_cost.py --rooms N --people N \\
-        [--threads N] [--days N] [--chunks N] [--listed 64] [--runs 20] [--keep]
+        [--threads N] [--days N] [--chunks N] [--listed 64] [--runs 20] [--explain] [--keep]
 
 The server is the one `DAIMON_DATABASE__TEST_URL` names, with its superuser, as the data
 store's tests use it: a preview lane's own database server, never production's. The script
@@ -29,6 +29,12 @@ its release main's facts checked and the audience built again under that rule.
   up at the open and again at the release. Over 100 ms at p95: one batched query for the
   listed readers instead of one each.
 
+Search by meaning is off in this stage, so nothing here times it.
+
+`--explain` prints, in each timing's first warm-up, every statement the step sends with its
+`EXPLAIN (ANALYZE, BUFFERS)`, taken in a savepoint rolled back at once so it changes nothing;
+a statement EXPLAIN cannot take (SET, RESET) is printed without a plan.
+
 It drops every database and login it made at the end, whichever step failed, unless
 `--keep`: those under its prefix, and main's two unprefixed roles when it had to make them.
 """
@@ -43,7 +49,8 @@ import random
 import statistics
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as midnight
@@ -84,7 +91,8 @@ from daimon.testing.data_template import (
     superuser,
 )
 from daimon.testing.data_world import add_workspace, main_writes
-from sqlalchemy import URL, make_url, text
+from sqlalchemy import URL, Connection, event, make_url, text
+from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
@@ -427,12 +435,73 @@ async def _flush(app: AsyncEngine, tenant: TenantId, source: SourceId, batch: _B
 # --- the timings ------------------------------------------------------------------------
 
 
-async def timed(runs: int, step: Callable[[], Awaitable[object]]) -> list[float]:
-    """`step`'s time in ms, `runs` times after two warm-ups."""
+_EXPLAINED = frozenset({"SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "VALUES"})
+
+
+class Plans:
+    """With `--explain`: each statement sent on `engine` while a step is named, printed with
+    its `EXPLAIN (ANALYZE, BUFFERS)`. ANALYZE runs the statement, so the plan is taken in a
+    savepoint that is rolled back at once: nothing it does stays."""
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self.step: str | None = None
+        event.listen(engine.sync_engine, "before_cursor_execute", self._before)
+
+    @contextmanager
+    def of(self, step: str) -> Iterator[None]:
+        print(f"\n=== the statements of: {step}")
+        self.step = step
+        try:
+            yield
+        finally:
+            self.step = None
+
+    def _before(
+        self,
+        conn: Connection,
+        cursor: DBAPICursor,
+        statement: str,
+        parameters: Sequence[object] | Mapping[str, object] | None,
+        _context: object,
+        executemany: bool,
+    ) -> None:
+        if self.step is None or executemany:
+            return
+        print(f"\n{' '.join(statement.split())}")
+        if statement.split(None, 1)[0].upper() not in _EXPLAINED:
+            return
+        failed: type[Exception] = conn.dialect.loaded_dbapi.Error
+        cursor.execute("SAVEPOINT measure_plan")
+        try:
+            cursor.execute(f"EXPLAIN (ANALYZE, BUFFERS) {statement}", parameters)
+            for (line,) in cursor.fetchall():
+                print(f"  {line}")
+        except failed as exc:
+            print(f"  not explained: {exc}")
+        finally:
+            cursor.execute("ROLLBACK TO SAVEPOINT measure_plan")
+            cursor.execute("RELEASE SAVEPOINT measure_plan")
+
+
+@dataclass(frozen=True, slots=True)
+class Runs:
+    """How many timed runs each step gets, and where its statements' plans go, if anywhere."""
+
+    count: int
+    plans: Plans | None = None
+
+
+async def timed(runs: Runs, name: str, step: Callable[[], Awaitable[object]]) -> list[float]:
+    """`step`'s time in ms, `runs.count` times after two warm-ups; the first warm-up prints
+    its statements' plans when asked."""
     out: list[float] = []
-    for n in range(runs + 2):
+    for n in range(runs.count + 2):
         start = time.perf_counter()
-        await step()
+        if n == 0 and runs.plans is not None:
+            with runs.plans.of(name):
+                await step()
+        else:
+            await step()
         if n >= 2:
             out.append((time.perf_counter() - start) * 1000)
     return out
@@ -476,7 +545,7 @@ async def product_read(
 
 
 async def measure(
-    app: AsyncEngine, settings: Settings, seeded: Seeded, size: Size, runs: int
+    app: AsyncEngine, settings: Settings, seeded: Seeded, size: Size, runs: Runs
 ) -> list[str]:
     """Every timing, as the lines to print."""
     tenant = seeded.tenant
@@ -489,24 +558,26 @@ async def measure(
                 if len(got.records) < MAX_RECORDS:
                     raise SystemExit(f"the widest reader's newest read found {len(got.records)}")
                 lines.extend(f"the widest reader is told: {line}" for line in got.notice())
-            samples = await timed(runs, partial(product_read, app, tenant, asked, query))
+            label = f"{kind}, {name} reader"
+            samples = await timed(runs, label, partial(product_read, app, tenant, asked, query))
             gate = "reported"
             if query is None and name == "widest":
                 gate = under(samples, NEWEST_UNDER_MS, over_means="the read is too slow")
-            lines.append(timing_line(f"{kind}, {name} reader", samples, gate))
+            lines.append(timing_line(label, samples, gate))
     lines.append(await _sweep(app, settings, seeded, runs))
     busy = _asked(READERS["widest"], channel_id(BUSY))
     found = await build_audience(app, tenant, busy, now=datetime.now(UTC))
     listed = None if found is None or found.room_readers is None else len(found.room_readers)
     if listed != size.listed:
         raise SystemExit(f"the busy room lists {listed} readers, not {size.listed}")
-    samples = await timed(runs, partial(product_read, app, tenant, busy, None))
+    label = f"newest read in a room listing {size.listed}"
+    samples = await timed(runs, label, partial(product_read, app, tenant, busy, None))
     gate = under(samples, BUILD_OVER_MS, over_means="one batched query for the listed readers")
-    lines.append(timing_line(f"newest read in a room listing {size.listed}", samples, gate))
+    lines.append(timing_line(label, samples, gate))
     return lines
 
 
-async def _sweep(app: AsyncEngine, settings: Settings, seeded: Seeded, runs: int) -> str:
+async def _sweep(app: AsyncEngine, settings: Settings, seeded: Seeded, runs: Runs) -> str:
     store = Store(app, settings)
     lease = await store.take(seeded.tenant, seeded.source, "measure")
     if lease is None:
@@ -516,11 +587,15 @@ async def _sweep(app: AsyncEngine, settings: Settings, seeded: Seeded, runs: int
         schedule = await store.schedule(lease)
         if await store.next_sweep(lease, schedule, ()) is None:
             raise SystemExit("the sweep found no stored day")
-        samples = await timed(runs, partial(store.next_sweep, lease, schedule, ()))
+        step = partial(store.next_sweep, lease, schedule, ())
+        samples = await timed(runs, _SWEEP, step)
     finally:
         await store.release(lease)
     gate = under(samples, SWEEP_OVER_MS, over_means="look each room's day up by its key")
-    return timing_line("one step of the re-check of older days", samples, gate)
+    return timing_line(_SWEEP, samples, gate)
+
+
+_SWEEP = "one step of the re-check of older days"
 
 
 # --- the run ----------------------------------------------------------------------------
@@ -536,17 +611,18 @@ class _Args(argparse.Namespace):
     chunks: int
     listed: int
     runs: int
+    explain: bool
     keep: bool
 
 
-async def run(size: Size, runs: int, *, keep: bool) -> None:
+async def run(size: Size, runs: int, *, explain: bool, keep: bool) -> None:
     """Set up, measure and drop what it made, whichever step fails."""
     t = DataTemplate(make_url(os.environ["DAIMON_DATABASE__TEST_URL"]), run_prefix(), "head")
     use_role_prefix(t.prefix)
     made = await _missing(t.server, MAIN_ROLES)
     try:
         _ = await build_template(t.server, t.prefix, t.revision)
-        await _measure_on(t, size, runs)
+        await _measure_on(t, size, runs, explain=explain)
     finally:
         if keep:
             print(f"kept: every database and login under {t.prefix}, and {', '.join(made)}")
@@ -583,7 +659,7 @@ async def _drop_made(server: URL, roles: Sequence[str]) -> str:
     return f"dropped {', '.join(roles)}, which it made"
 
 
-async def _measure_on(t: DataTemplate, size: Size, runs: int) -> None:
+async def _measure_on(t: DataTemplate, size: Size, runs: int, *, explain: bool) -> None:
     app_url, owner_url = (t.url(role, t.template) for role in (t.app_role, t.migrate_role))
     app = create_async_engine(app_url, pool_size=2)
     owner = create_async_engine(owner_url, pool_size=1)
@@ -607,7 +683,8 @@ async def _measure_on(t: DataTemplate, size: Size, runs: int) -> None:
             f"{size.days:,} stored days and {size.chunks:,} chunks of about {CHUNK_CHARS:,} "
             f"characters; {runs} runs each."
         )
-        for line in await measure(app, settings, seeded, size, runs):
+        timing = Runs(runs, Plans(app) if explain else None)
+        for line in await measure(app, settings, seeded, size, timing):
             print(line)
     finally:
         await app.dispose()
@@ -623,12 +700,13 @@ def main() -> None:
     parser.add_argument("--chunks", type=int, default=6_000, help="chunks in all")
     parser.add_argument("--listed", type=int, default=64, help="people the busy room lists")
     parser.add_argument("--runs", type=int, default=20, help="timed runs of each read")
+    parser.add_argument("--explain", action="store_true", help="print each statement's plan")
     parser.add_argument("--keep", action="store_true", help="keep the database afterwards")
     args = parser.parse_args(namespace=_Args())
     size = Size(args.rooms, args.people, args.days, args.chunks, args.listed, args.threads)
     if (problem := size.problem()) is not None:
         parser.error(problem)
-    asyncio.run(run(size, args.runs, keep=args.keep))
+    asyncio.run(run(size, args.runs, explain=args.explain, keep=args.keep))
 
 
 if __name__ == "__main__":
