@@ -25,12 +25,13 @@ STORE = load_migration("data_store")
 FAIR = load_migration("fair_order")
 SCRIPT = ScriptDirectory(str(Path(__file__).resolve().parents[3] / "packages/core/alembic"))
 #: Tables that exist only while the store's migration is applied, only while the directory's
-#: is, and only while the change journal's is; the function the migrate step adds where
-#: pgvector is installed.
+#: is, and only while the change journal's is; the function and the vectors' table the migrate
+#: step adds a column to where pgvector is installed.
 STORE_TABLE = "data.records"
 DIRECTORY_TABLE = "public.dir_generations"
 JOURNAL_TABLE: str = load_migration("change_journal").TABLE
 BY_MEANING = "data.search_vectors(text, integer)"
+VECTORS = "data.chunk_embeddings"
 
 #: The owner the migrations give a function they do not hand to a group.
 LOGIN = "migration login"
@@ -81,6 +82,7 @@ DECLARED: dict[str, Declared] = {
         "daimon_data_definer", True, ("daimon_data_write",)
     ),
     "data.still_copying(uuid)": Declared("daimon_data_definer", True, ("daimon_data_write",)),
+    "data.embedding_due()": Declared("daimon_data_definer", True, ("daimon_data_write",)),
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
     "timestamp with time zone)": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_cool(text, text, double precision, timestamp with time zone)": (
@@ -176,22 +178,25 @@ async def _schema(su: AsyncConnection) -> list[str]:
     return list((await su.execute(text(_SCHEMA))).scalars())
 
 
-async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool, bool]:
+async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool, bool, bool]:
     row = await su.execute(
         text(
             "SELECT (SELECT version_num FROM alembic_version), "
             "to_regclass(:store) IS NOT NULL, to_regclass(:directory) IS NOT NULL, "
-            "to_regclass(:journal) IS NOT NULL, to_regprocedure(:meaning) IS NOT NULL"
+            "to_regclass(:journal) IS NOT NULL, to_regprocedure(:meaning) IS NOT NULL, "
+            "EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass(:vectors) "
+            "AND attname = 'vec' AND NOT attisdropped)"
         ),
         {
             "store": STORE_TABLE,
             "directory": DIRECTORY_TABLE,
             "journal": JOURNAL_TABLE,
             "meaning": BY_MEANING,
+            "vectors": VECTORS,
         },
     )
-    version, store, directory, journal, meaning = row.one()
-    return version, store, directory, journal, meaning
+    version, store, directory, journal, meaning, vectors = row.one()
+    return version, store, directory, journal, meaning, vectors
 
 
 async def test_the_migrations_run_where_the_login_owns_the_database_through_a_group(
@@ -276,8 +281,8 @@ async def _walk(t: DataTemplate) -> None:
                         assert found == {
                             s: d for s, d in DECLARED.items() if offered or s != BY_MEANING
                         }
-                        assert await _state(su) == (revision, True, True, True, offered)
-                assert await _state(su) == (down, False, False, False, False)
+                        assert await _state(su) == (revision, True, True, True, offered, offered)
+                assert await _state(su) == (down, False, False, False, False, False)
             finally:
                 await su.execute(text(f"ALTER DATABASE {name} OWNER TO {t.migrate_role}"))
                 await su.execute(text(f"DROP ROLE {group}"))

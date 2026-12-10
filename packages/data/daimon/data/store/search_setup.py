@@ -6,8 +6,9 @@ decide the schema. Every search reads through the one protected relation
 (``data.chunk_search_v``, migration ``data_search_barrier``), which holds no vector yet. Where
 pgvector is installed and that relation is migrated, ``install_optional`` keeps the
 embeddings' column, makes ``data.search_vectors``, which the previous release calls, answer
-nothing, and takes the read role's grant on that release's view of the embeddings away;
-elsewhere it changes nothing. The server searches by words alone.
+nothing, and takes the read role's grant on that release's view of the embeddings away; where
+the vectors' table is migrated too (``data_embeddings``), it gives that table its column
+(``install_vector_column``). Elsewhere it changes nothing. The server searches by words alone.
 """
 
 from __future__ import annotations
@@ -32,6 +33,8 @@ log: BoundLogger = get_logger(__name__)
 
 DIMENSIONS = EMBEDDING_WIDTH
 """The width of the embedding column the migrate step adds."""
+VECTORS_TABLE = "data.chunk_embeddings"
+"""The vectors' table (migration ``data_embeddings``), one row per chunk and specification."""
 
 #: How long the step waits for a lock before it gives up and changes nothing: the same as
 #: every migration, or the session's own setting where that is shorter.
@@ -102,18 +105,26 @@ class _FunctionState(BaseModel):
     source: str
 
 
+#: A column's type as ``schema.type``, with ``(width)`` where it has one; null where the table
+#: or the column is absent.
+_TYPE_OF = """(SELECT format('%I.%I', n.nspname, t.typname)
+     || CASE WHEN a.atttypmod >= 0 THEN format('(%s)', a.atttypmod) ELSE '' END
+     FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+     JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE a.attrelid = to_regclass('{table}') AND a.attname = '{column}'
+      AND NOT a.attisdropped)"""
 #: What the step finds, in one read: the extension's schema, whether the protected relation is
-#: migrated, the embeddings' column's type, whether the read role may still read the previous
-#: release's view of the embeddings, and the search by meaning's columns under a
-#: ``function_`` prefix (null where it is absent).
+#: migrated, the embeddings' column's type, whether the vectors' table is migrated and its
+#: column's type, whether the read role may still read the previous release's view of the
+#: embeddings, and the search by meaning's columns under a ``function_`` prefix (null where it
+#: is absent).
 _STATE = f"""SELECT
   (SELECT quote_ident(n.nspname) FROM pg_extension e
      JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'vector') AS schema_name,
   to_regclass('data.chunk_search_v') IS NOT NULL AS protected,
-  (SELECT format('%I.%I(%s)', n.nspname, t.typname, a.atttypmod) FROM pg_attribute a
-     JOIN pg_type t ON t.oid = a.atttypid JOIN pg_namespace n ON n.oid = t.typnamespace
-    WHERE a.attrelid = to_regclass('data.chunks') AND a.attname = 'embedding'
-      AND NOT a.attisdropped) AS column_type,
+  {_TYPE_OF.format(table="data.chunks", column="embedding")} AS column_type,
+  to_regclass('{VECTORS_TABLE}') IS NOT NULL AS vectors_table,
+  {_TYPE_OF.format(table=VECTORS_TABLE, column="vec")} AS vector_type,
   coalesce((SELECT has_table_privilege(CAST(:reader AS name), c.oid, 'SELECT') FROM pg_class c
              WHERE c.oid = to_regclass('{VECTORS_VIEW}')), false) AS view_read,
   {", ".join(f"f.{name} AS function_{name}" for name in _FunctionState.model_fields)}
@@ -128,6 +139,8 @@ class _State(BaseModel):
     schema_name: str | None
     protected: bool
     column_type: str | None
+    vectors_table: bool
+    vector_type: str | None
     view_read: bool
     function: _FunctionState | None
 
@@ -208,6 +221,31 @@ def _add_column(conn: Connection, schema: str, found: str | None) -> list[str]:
     # No default: Postgres adds the column without rewriting the table.
     conn.execute(text(f"ALTER TABLE data.chunks ADD COLUMN embedding {want}"))
     return ["column"]
+
+
+def install_vector_column(
+    conn: Connection, schema: str, table: bool, found: str | None
+) -> list[str]:
+    """Give the vectors' table, where it is migrated (``table``), its column ``vec``: pgvector's
+    type with no fixed width, since each specification has its own and the code checks it,
+    and never null. ``found`` is the column's type as ``_TYPE_OF`` gives it, or None. The
+    column goes with its table, so nothing takes it away."""
+    want = f"{schema}.vector"
+    if not table or found == want:
+        return []
+    if found is not None:
+        raise SearchSetupError(
+            "unexpected_column",
+            f"{VECTORS_TABLE}.vec is {found}, not {want}: the migrate step changed nothing. "
+            "Drop that column, or make it the step's type, and migrate again.",
+        )
+    conn.execute(
+        text(
+            f"ALTER TABLE {VECTORS_TABLE} ADD COLUMN vec {want}, "
+            "ADD CONSTRAINT chunk_embeddings_vec CHECK (vec IS NOT NULL)"
+        )
+    )
+    return ["vector column"]
 
 
 def _grant_usage(conn: Connection, schema: str) -> list[str]:
@@ -303,8 +341,9 @@ def _make_function(conn: Connection, found: _FunctionState | None) -> list[str]:
 def install_optional(conn: Connection) -> list[str]:
     """Where pgvector is installed and the protected relation is migrated, inside the caller's
     transaction, as the migration login: keep the embeddings' column (``embed_pending`` fills
-    it), make ``data.search_vectors`` answer nothing and take the read role's grant on
-    ``data.chunk_vectors_v`` away. Returns what it changed.
+    it), make ``data.search_vectors`` answer nothing, take the read role's grant on
+    ``data.chunk_vectors_v`` away and give the vectors' table its column
+    (``install_vector_column``). Returns what it changed.
 
     It changes only what differs from what it would make: a second run, or two at once, change
     nothing, and the table is never rewritten. The extension's schema is looked up and named
@@ -342,6 +381,7 @@ def install_optional(conn: Connection) -> list[str]:
             *_make_function(conn, state.function),
             *_close_view(conn, state.view_read),
             *_add_column(conn, schema, state.column_type),
+            *install_vector_column(conn, schema, state.vectors_table, state.vector_type),
         ]
         conn.execute(text("SELECT set_config('lock_timeout', :v, true)"), {"v": before})
         log.info("search_by_meaning_step", made=made, schema=schema)

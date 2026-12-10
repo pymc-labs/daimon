@@ -411,8 +411,8 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
     and only the read role may run it. The protected relation belongs to the view owner, is a
     security barrier and only the read role reads it. The read role reaches what a plain read
     does, the relation and the searches: never the table or its embedding column, nor the
-    previous release's view of it. The table still refuses TRUNCATE, and the writer still
-    writes only its workspace's chunks."""
+    previous release's view of it. The table still refuses TRUNCATE, also with the vectors
+    that reference it, and the writer still writes only its workspace's chunks."""
     vectors = await has_vectors(app)
     reader = data_template.group("daimon_data_read")
     async with owner.connect() as conn:
@@ -433,6 +433,7 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         "data.coverage()",
         "data.ctx_main_fresh_until()",
         "data.chunk_search_v",
+        "data.embedding_pin_v",
         "data.search_text(text,integer)",
         words,
         *(("data.search_vectors(text,integer)",) if vectors else ()),
@@ -446,7 +447,7 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
     )
     with pytest.raises(DBAPIError, match="never truncated"):
         async with owner.begin() as conn:
-            await conn.execute(text("TRUNCATE data.chunks"))
+            await conn.execute(text("TRUNCATE data.chunks CASCADE"))
     day = await world.write(PUBLIC, chunks=("alpha",))
     elsewhere = await world.other_workspace()
     async with app.begin() as conn:

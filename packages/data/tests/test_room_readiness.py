@@ -780,9 +780,10 @@ def plain(env: CopyEnv, name: str, payload: Mapping[str, object], room: RoomKey)
     )
 
 
-#: The relations of `data` the reader role may select that are not content: main's rows,
-#: each filtered to the workspace. Every other one is a content reader, read below directly.
-WORKSPACE = {m.removeprefix("data.") for m in MAIN_VIEWS}
+#: The relations of `data` the reader role may select that are not content, each filtered to
+#: the workspace: main's rows, and the id of the embedding specification its search uses.
+#: Every other one is a content reader, read below directly.
+WORKSPACE = {*(m.removeprefix("data.") for m in MAIN_VIEWS), "embedding_pin_v"}
 #: The functions the reader role may run, by signature: the context's, and the searches, each
 #: read below (the search by words through its product entry). A new one, or a new overload,
 #: fails until it is declared here and read.
