@@ -1417,7 +1417,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "the data store; an admin turns it on.",
         tiers=("deployment", "workspace"),
         requires=("data_store",),
-        page="features-capabilities.md#demo-chat",
+        page="demo-chat.md#turn-it-on",
         default="off",
         authority=_SERVER_ADMIN,
     ),

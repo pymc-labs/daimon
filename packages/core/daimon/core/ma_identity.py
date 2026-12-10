@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import uuid
 
+from daimon.core.ids import TenantId
 from daimon.core.stores.domain import Platform
 
 # Frozen namespace UUID. Generated once via `uuid.uuid4()` on 2026-05-12.
@@ -60,3 +61,11 @@ def derive_tenant_uuid(*, platform: Platform, workspace_id: str) -> uuid.UUID:
     NOTE: defined here, NOT wired into the live bootstrap path.
     """
     return uuid.uuid5(_DAIMON_TENANT_NS, f"{platform}:{workspace_id}")
+
+
+def discord_workspace(guild_id: int | str) -> TenantId:
+    """The workspace of a Discord server: always its own. The chat process keeps what it
+    learns of a server (its members, its rooms' readers) under this workspace, and a copy of
+    the server lives there too, so `daimon sources` refuses any other. A server living in a
+    chosen workspace would change here, for all of them."""
+    return TenantId(derive_tenant_uuid(platform="discord", workspace_id=str(guild_id)))

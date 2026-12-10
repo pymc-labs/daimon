@@ -20,6 +20,8 @@ server-wide, and any run of main's migrations on the server uses them.
 
 from __future__ import annotations
 
+import os
+import secrets
 from argparse import Namespace
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -137,6 +139,25 @@ async def build_template(server: URL, prefix: str, revision: str) -> DataTemplat
     async with superuser(server) as su:
         await grant_groups(su, t.app_role, t.groups())
     return t
+
+
+def run_prefix() -> str:
+    """A new prefix for one run's databases and roles: ``DAIMON_DATA_TEST_PREFIX`` (``dt_``
+    by default) and a random part, so runs on one server never share a name."""
+    return os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + secrets.token_hex(3) + "_"
+
+
+@asynccontextmanager
+async def own_template(shared: DataTemplate) -> AsyncGenerator[DataTemplate]:
+    """A template like ``shared`` with roles of its own, dropped afterwards. A test that takes
+    back or makes the migration login's grants (a downgrade past the store's migration does)
+    needs one: memberships are the server's, not a database's, so on a copy of ``shared`` the
+    change would reach every later test that uses ``shared``'s roles."""
+    t = await build_template(shared.server, run_prefix(), shared.revision)
+    try:
+        yield t
+    finally:
+        await drop_template(t)
 
 
 async def install_offered_vector(t: DataTemplate, database: str) -> bool:

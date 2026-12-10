@@ -57,7 +57,7 @@ from daimon.adapters.discord.audience_rest import (
     rooms_from_snapshot,
 )
 from daimon.core.audience_facts import (
-    _ROOMS,  # pyright: ignore[reportPrivateUsage]  # the room rule's own list of room types
+    ROOM_TYPES,
     AudienceChannel,
     AudienceMember,
 )
@@ -345,7 +345,7 @@ def _channel(basis: AudienceBasis, data: Mapping[str, Any]) -> AudienceBasis | U
     channel = channel_from_payload(data)
     if basis.channels.get(channel.id) == channel:
         return basis
-    if channel.type in _ROOMS:
+    if channel.type in ROOM_TYPES:
         own = _own(basis)
         if own is None:
             return Unfoldable(OWN_VIEW)

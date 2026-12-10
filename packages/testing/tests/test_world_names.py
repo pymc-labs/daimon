@@ -20,9 +20,9 @@ What is read:
   string under a key in `NAME_KEYS` (and a team-room line's `by`), the string literals in a
   list under a key in `LIST_KEYS`, and each literal `name=` or `handle=` given to a call in
   `NAMED_CALLS`;
-- the demo's script: each turn's person, each receipt check's item owners, and each place
-  unless it is the person's own direct chat (`OWN_DM`); and the workspace files beside it, as
-  a workspace file is read above.
+- the demo's scripts (the conversation and the copy's proof): each turn's person, each
+  receipt check's item owners, and each place unless it is the person's own direct chat
+  (`OWN_DM`); and the workspace files beside them, as a workspace file is read above.
 
 Not read, because they name nothing: ids and keys (the guild, the Slack team, the workspace
 key and the file's `workspace`, Discord user and role ids, room keys), the closed sets (`origin`, the unlisted
@@ -30,7 +30,7 @@ populations), numbers, and the reasons a line gives (`why`), which are prose.
 """
 
 import ast
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -38,7 +38,16 @@ from typing import cast
 import daimon.testing.demo
 import daimon.testing.world
 import yaml
-from daimon.testing.demo import DEFAULT_SCRIPT, OWN_DM, Operator, ReceiptCheck, Script, Turn
+from daimon.testing.demo import (
+    DEFAULT_SCRIPT,
+    OWN_DM,
+    PROOF_SCRIPT,
+    Absent,
+    ReceiptCheck,
+    Script,
+    Step,
+    Turn,
+)
 from daimon.testing.world import WORLD, WorldData, world_file
 from daimon.testing.world.names import MADE_UP
 
@@ -211,9 +220,11 @@ def _names_in_data(world: WorldData) -> Iterator[tuple[str, str]]:
         yield from ((n, "groups") for n in (group, *body.roles, *body.people))
 
 
-def collect(world: WorldData, script: Path = DEFAULT_SCRIPT) -> dict[str, set[str]]:
-    """name -> where it is written (a field of the data, the file, file:line, or a turn of the
-    demo's script)."""
+def collect(
+    world: WorldData, scripts: Sequence[Path] = (DEFAULT_SCRIPT, PROOF_SCRIPT)
+) -> dict[str, set[str]]:
+    """name -> where it is written (a field of the data, the file, file:line, or a turn of one
+    of the demo's scripts)."""
     found: dict[str, set[str]] = {}
 
     def add(name: str, where: str) -> None:
@@ -227,26 +238,32 @@ def collect(world: WorldData, script: Path = DEFAULT_SCRIPT) -> dict[str, set[st
         rel = path.relative_to(WORLD_DIR.parent).as_posix()
         for name, line in names_in_source(path.read_text(encoding="utf-8")):
             add(name, f"{rel}:{line}")
-    for path in sorted(script.parent.rglob("*.yaml")):
-        for name in _names_in_file(yaml.safe_load(path.read_text(encoding="utf-8"))):
-            add(name, path.relative_to(script.parent).as_posix())
-    for number, step in enumerate(Script.load(script).steps):
-        for name in _names_in_step(step):
-            add(name, f"{script.name} step {number}")
+    for folder in sorted({script.parent for script in scripts}):
+        for path in sorted(folder.rglob("*.yaml")):
+            for name in _names_in_file(yaml.safe_load(path.read_text(encoding="utf-8"))):
+                add(name, path.relative_to(folder).as_posix())
+    for script in scripts:
+        for number, step in enumerate(Script.load(script).steps):
+            for name in _names_in_step(step):
+                add(name, f"{script.name} step {number}")
     return found
 
 
-def _names_in_step(step: Turn | Operator | ReceiptCheck) -> Iterator[str]:
-    """A turn's person and room, and a receipt check's room and item owners; an operator's
-    command is read through the files it names."""
+def _names_in_step(step: Step) -> Iterator[str]:
+    """A turn's person and room (and those of each turn an `Absent` stands for), and a receipt
+    check's room and item owners; an operator's command is read through the files it names."""
     match step:
         case Turn():
             yield step.person
             places = [step.place]
+        case Absent():
+            for turn in step.turns():
+                yield from _names_in_step(turn)
+            places = []
         case ReceiptCheck():
             yield from (item.owner for item in step.items if item.owner is not None)
             places = [step.place] if step.place is not None else []
-        case Operator():
+        case _:
             places = []
     yield from (place for place in places if place != OWN_DM)
 
@@ -321,6 +338,6 @@ def test_the_check_finds_an_unknown_name_wherever_the_world_writes_one(tmp_path:
     in_world = {"Planted Co", "planted-login", "planted-staff", "planted-users"}
     in_world |= {"planted-person", "planted-place", "planted-owner", "planted-room-read-back"}
     in_world |= {"planted-file-group", "planted-file-person", "planted-label", "planted-reader"}
-    assert in_world <= _unknown(set(collect(world, script)))
+    assert in_world <= _unknown(set(collect(world, [script])))
     assert _name("#general") == "general" and _name("carol@example.com") == "carol"
     assert _name("carol@example.org") == "carol@example.org"

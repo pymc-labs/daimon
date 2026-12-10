@@ -1,26 +1,40 @@
 """The store's read entry: open a read context, then read through the views.
 
-``open_read`` writes this transaction's read context (the workspace, the access expressions
-the reader may see, and the content epoch and directory generation they were worked out at),
-then switches the connection to the reader role. That role holds no table: it reads
-``data.records_v`` and ``data.chunks_v``, whose owner's row policy keeps a row only when the
-context names its workspace and access expression. A record's row carries that expression's id
-(``acl``), so a read can say why it was readable; the expression's holders stay unreadable.
-With no context it reads nothing; with one
-that has gone stale the statement raises (``DA001``), which ``stale_reads`` turns into
-``StaleRead`` for the caller to work out what the reader may see again. ``open_for`` opens the
-context of an audience (``AudienceContext``) under main's per-room rule, decided with the
-whole identity of the asker and of every listed reader.
+A read context names the workspace, the access expressions the reader may see, and the
+content epoch and directory generation they were worked out at; the connection then switches
+to the reader role. That role holds no table: it reads ``data.records_v`` and
+``data.chunks_v``, whose owner's row policy keeps a row only when the context names its
+workspace and access expression. A record's row carries that expression's id (``acl``), so a
+read can say why it was readable; the expression's holders stay unreadable. With no context it
+reads nothing; with one that has gone stale the statement raises (``DA001``), which
+``stale_reads`` turns into ``StaleRead`` for the caller to work out what the reader may see
+again.
+
+``read_for`` is the one reader of a Discord source: it opens the context of an audience
+(``AudienceContext``) only while the directory was written for main's current facts and those
+are usable (``main_set``), binds the context to main's mark, which every statement of the read
+checks (``DA003`` once it moves: ``MainMoved``), and checks main's facts again before it
+releases what was read (``check_release``), then works the audience out again. Both checks of
+main's facts take a clock and sample it after their statement. ``open_generic`` opens a
+context with no mark, for a source that is not Discord's; the database refuses one that names
+a Discord source or a room.
+
+The read is decided with the whole identity of the asker and of every listed reader
+(``load_identity_facts``: outside accounts, command-line principals and the workspace file's
+groups, in one statement), read on the read's own connection just before what they may see is
+worked out; ``read_for`` yields those facts and the epochs the context was opened at
+(``Opened``), which a read's receipt records.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Literal, NamedTuple
 
+from daimon.core.access_policy import facts_usable
 from daimon.core.audience import (
     AccessExpr,
     AudienceContext,
@@ -29,14 +43,16 @@ from daimon.core.audience import (
     load_identity_facts,
     scope,
 )
+from daimon.core.data_store.query import all_rows, first_row
+from daimon.core.data_store.roles import reader_role
+from daimon.core.directory import direct_chats
 from daimon.core.errors import DaimonError
 from daimon.core.ids import HolderKey, SourceId, TenantId
-from daimon.data.store.roles import reader_role
-from daimon.data.store.write import all_rows, content_epoch
+from daimon.data.store.write import content_epoch
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 RECORDS_VIEW = "data.records_v"
 CHUNKS_VIEW = "data.chunks_v"
@@ -59,13 +75,67 @@ MAIN_VIEWS: tuple[str, ...] = (
 )
 #: The SQLSTATE ``data.ctx_row`` raises when a context has gone stale.
 STALE_STATE = "DA001"
+#: The SQLSTATE ``data.ctx_row`` raises when main's facts moved from the mark the context
+#: was opened under.
+MAIN_MOVED_STATE = "DA003"
 
 
 class StaleRead(DaimonError):
-    """What a read was worked out from has moved since (the content, the directory) or its
-    audience has expired: nothing was read. Work out what the reader may see again."""
+    """What a read was worked out from has moved since (the content, the directory, main's
+    facts): nothing was read. Work out what the reader may see again."""
 
     code: Literal["stale_context"] = "stale_context"
+
+
+Cause = Literal["moved", "withdrawn", "lapsed", "no_state", "no_mark"]
+"""Why main's facts do not let a read open or release: they moved from the set the directory
+was written for, main withdrew them since, they lapsed (incomplete, or past main's
+``fresh_until``), main has none, or the directory was never written for a set of main's."""
+
+
+class MainMoved(StaleRead):
+    """The directory does not hold main's facts as they stand, or those are not usable now:
+    nothing was read. Room permissions are changing; build the audience again."""
+
+    def __init__(self, cause: Cause) -> None:
+        super().__init__(f"main's room facts: {cause}")
+        self.cause: Cause = cause
+
+
+@dataclass(frozen=True, slots=True)
+class MainState:
+    """Main's state row for the server as a read saw it: its mark (``generation``,
+    ``changes``), withdrawal count, and whether its facts are complete and until when fresh."""
+
+    complete: bool
+    generation: int
+    changes: int
+    withdrawals: int
+    fresh_until: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryMark:
+    """The mark and withdrawal count of main's set the directory was last written from."""
+
+    generation: int
+    changes: int
+    withdrawals: int
+
+
+def fence(directory: DirectoryMark | None, state: MainState | None, *, now: datetime) -> None:
+    """Raise ``MainMoved`` unless the directory was written for main's set as it stands and
+    main's facts are usable at ``now`` by main's own rule (``facts_usable``)."""
+    if state is None:
+        raise MainMoved("no_state")
+    if directory is None:
+        raise MainMoved("no_mark")
+    if directory.withdrawals != state.withdrawals:
+        raise MainMoved("withdrawn")
+    if (directory.generation, directory.changes) != (state.generation, state.changes):
+        raise MainMoved("moved")
+    if not facts_usable(state.complete, state.fresh_until, now):
+        raise MainMoved("lapsed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,14 +164,16 @@ class Visible(NamedTuple):
 
 _OPEN = (
     "INSERT INTO data.read_contexts (pid, xact, tenant_id, content_epoch, "
-    "directory_generation, acls, acl_sources, valid_until) "
+    "directory_generation, acls, acl_sources, rooms, main_generation, main_changes, "
+    "main_withdrawals) "
     "VALUES (pg_backend_pid(), pg_current_xact_id(), :t, :e, :g, "
-    "CAST(:a AS integer[]), CAST(:s AS uuid[]), clock_timestamp() + CAST(:v AS interval)) "
+    "CAST(:a AS integer[]), CAST(:s AS uuid[]), CAST(:r AS text[]), :mg, :mc, :mw) "
     "ON CONFLICT (pid) DO UPDATE SET xact = excluded.xact, "
     "tenant_id = excluded.tenant_id, content_epoch = excluded.content_epoch, "
     "directory_generation = excluded.directory_generation, "
-    "acls = excluded.acls, acl_sources = excluded.acl_sources, "
-    "valid_until = excluded.valid_until, written_at = clock_timestamp()"
+    "acls = excluded.acls, acl_sources = excluded.acl_sources, rooms = excluded.rooms, "
+    "main_generation = excluded.main_generation, main_changes = excluded.main_changes, "
+    "main_withdrawals = excluded.main_withdrawals, written_at = clock_timestamp()"
 )
 
 
@@ -111,16 +183,21 @@ async def open_read(
     tenant_id: TenantId,
     visible: Sequence[Visible],
     epochs: Epochs,
-    valid_for: timedelta | None = None,
+    main: MainState | None,
+    rooms: Collection[str] = (),
 ) -> None:
-    """Write this transaction's read context and switch to the reader role.
+    """Write this transaction's read context and switch to the reader role: the raw open,
+    which only this module's two entries call in the product (`test_read_paths.py`) and only
+    the store and the test world can import (the store's import contract).
 
     ``epochs`` are the workspace's epochs (``current_epochs``) at the moment ``visible`` was
-    worked out; ``valid_for`` how long the audience it came from has left (None: no expiry),
-    stored as a time on the database's clock. Call it inside the transaction that reads; the
-    role and the context end with it. The database checks each pair against its own rows: an
-    expression counts only with the source that holds it, while that source is published and
-    active, so a pair that does not match reads nothing.
+    worked out; ``main`` the state of main's set the read was let in under, whose mark every
+    statement checks (None: no mark, which the database refuses for a Discord source or a
+    room). ``rooms`` are the rooms of the audience of the read that the copy covers, which
+    only `coverage` reads. Call it inside the transaction that reads; the role and the context
+    end with it. The database checks each pair against its own rows: an expression counts
+    only with the source that holds it, while that source is published and active, so a pair
+    that does not match reads nothing.
     """
     await scope(conn, tenant_id)
     pairs = sorted(set(visible))
@@ -132,10 +209,21 @@ async def open_read(
             "g": epochs.directory,
             "a": [v.expr_id for v in pairs],
             "s": [v.source_id for v in pairs],
-            "v": valid_for,
+            "r": sorted(rooms),
+            "mg": None if main is None else main.generation,
+            "mc": None if main is None else main.changes,
+            "mw": None if main is None else main.withdrawals,
         },
     )
     await conn.execute(text(f'SET LOCAL ROLE "{reader_role()}"'))
+
+
+async def open_generic(
+    conn: AsyncConnection, *, tenant_id: TenantId, visible: Sequence[Visible], epochs: Epochs
+) -> None:
+    """Open a read context for a source that is not Discord's: no mark of main's and no room.
+    The database refuses it from its first statement if it names a Discord source."""
+    await open_read(conn, tenant_id=tenant_id, visible=visible, epochs=epochs, main=None)
 
 
 async def current_epochs(conn: AsyncConnection, tenant_id: TenantId) -> Epochs:
@@ -162,8 +250,8 @@ async def visible_to(
     transaction that has named the workspace (``scope``); none in one that has not.
 
     It scans the workspace's expressions and tests each one here by the one read predicate
-    (``decide``). Take ``current_epochs`` BEFORE calling this and pass them to ``open_read``
-    with the result, so a change in between is caught.
+    (``decide``). Take ``current_epochs`` BEFORE calling this and open the context with the
+    result, so a change in between is caught.
 
     ``with_readers`` is the place rule: in a shared room, the holder keys of every reader of the
     room, and an expression is visible only if each of them (and the asker) may see it. The
@@ -188,50 +276,250 @@ async def visible_to(
     ]
 
 
-async def open_for(
-    conn: AsyncConnection, audience: AudienceContext, *, now: datetime, records: bool = True
-) -> Opened:
-    """Open the read context of ``audience`` in this transaction, used at ``now``, and return
-    the facts of the people it was decided with and the epochs it was opened at (``Opened``).
-    ``records=False`` opens it for a live read, which reads no stored record: the context
-    then lists no expression and holds only the audience's generation and expiry, and no
-    room rule is read.
+_MAIN_SET = (
+    "SELECT s.complete, s.generation, s.changes, s.withdrawals, s.fresh_until, "
+    "w.main_generation, w.main_changes, w.main_withdrawals, "
+    "coalesce(g.generation, 1) AS directory_generation "
+    "FROM (SELECT CAST(:t AS uuid) AS t) a "
+    "LEFT JOIN data.ws_discord_audience_state s ON s.tenant_id = a.t "
+    "LEFT JOIN public.dir_workspaces w ON w.tenant_id = a.t "
+    "LEFT JOIN public.dir_generations g ON g.tenant_id = a.t"
+)
 
-    Raises ``StaleRead`` when the audience has expired. The workspace is named first. Then
-    main's per-room rule, when the audience carries one, and the whole identity of the asker
-    and of every listed reader (``load_identity_facts``: outside accounts, command-line
-    principals and the file's groups, in one statement) are read here, on this connection
-    inside this transaction, just before what they may see is worked out. Nothing either
-    decides is carried in from before, so a change committed before this read holds for it.
-    The context carries the audience's directory generation and what is left of it on the
-    database's clock, so a publication since it was built, or its use past its expiry, makes
-    the read raise ``DA001`` (``stale_reads`` turns that into ``StaleRead``)."""
-    started = audience.clock()
-    left = audience.valid_until - now
-    if left <= timedelta(0):
-        raise StaleRead("the audience has expired")
-    await scope(conn, audience.tenant_id)
-    if records and audience.room_rule is not None:
-        audience = audience.narrowed(await audience.room_rule(conn, now))
+
+class _MainSet(BaseModel):
+    """`_MAIN_SET`'s row: main's state (none when main has no row), the directory's record of
+    main's set (none when never written), and the directory's generation."""
+
+    complete: bool | None
+    generation: int | None
+    changes: int | None
+    withdrawals: int | None
+    fresh_until: datetime | None
+    main_generation: int | None
+    main_changes: int | None
+    main_withdrawals: int | None
+    directory_generation: int
+
+    def state(self) -> MainState | None:
+        if self.generation is None:
+            return None
+        return MainState(
+            bool(self.complete), self.generation, self.changes or 0, self.withdrawals or 0,
+            self.fresh_until,
+        )  # fmt: skip
+
+    def mark(self) -> DirectoryMark | None:
+        if self.main_generation is None:
+            return None
+        return DirectoryMark(
+            self.main_generation, self.main_changes or 0, self.main_withdrawals or 0
+        )
+
+
+class _Release(BaseModel):
+    bound: bool
+    fresh_until: datetime | None
+
+
+async def main_set(
+    conn: AsyncConnection,
+    tenant_id: TenantId,
+    *,
+    generation: int | None,
+    clock: Callable[[], datetime],
+) -> MainState:
+    """Main's state for the workspace and the directory's record of it, in one statement, then
+    the clock: raises ``MainMoved`` unless the directory was written for main's set as it
+    stands and main's facts are usable now (``fence``), and ``StaleRead`` when the directory
+    moved past ``generation``, the one an audience was built at (None: none was built).
+
+    The open check is a safety check, not a repeat of the database's: the context is bound to
+    the mark this returns, so past a directory written for an older set it would bind main's
+    new mark to the directory's old permissions, and every later statement would pass
+    (``test_every_reader_refuses_a_read_main_has_left``, "moved before open")."""
+    await scope(conn, tenant_id)
+    row = await first_row(conn, _MainSet, _MAIN_SET, {"t": tenant_id})
+    assert row is not None  # one row, whatever is missing
+    now = clock()
+    state = row.state()
+    fence(row.mark(), state, now=now)
+    if generation is not None and row.directory_generation != generation:
+        raise StaleRead("the directory moved since the audience was built")
+    assert state is not None  # the fence let it in
+    return state
+
+
+async def check_release(conn: AsyncConnection, *, clock: Callable[[], datetime]) -> None:
+    """Main's facts once more, after the read's last query and before anything it read is
+    released: the statement checks the context as every one of the read does, and gives main's
+    ``fresh_until``; then the clock. Raises ``MainMoved`` when main's mark moved or its facts
+    lapsed before this check, or the context has no mark of main's. With the audience worked
+    out again after it (``read_for``), this is the read's last check."""
+    row = await first_row(
+        conn, _Release, "SELECT bound, fresh_until FROM data.ctx_main_fresh_until()", {}
+    )
+    assert row is not None  # the function returns one row
+    now = clock()
+    if not row.bound:
+        raise MainMoved("no_mark")
+    if not facts_usable(True, row.fresh_until, now):
+        raise MainMoved("lapsed")
+
+
+async def check_directory(
+    engine: AsyncEngine, tenant_id: TenantId, *, clock: Callable[[], datetime]
+) -> None:
+    """Raise ``MainMoved`` unless the workspace's directory holds main's facts as they stand
+    and they are usable now: for a place the directory has no audience for, which reads
+    nothing only when the directory is current."""
+    async with stale_reads(), engine.begin() as conn:
+        await main_set(conn, tenant_id, generation=None, clock=clock)
+
+
+#: Each input of who may read what that a read's release works out again, as ``read_for``'s
+#: list names them: a change of any of them committed after a read opens and before its last
+#: check refuses the read. A test changes each one there
+#: (``test_a_change_of_any_input_between_open_and_release_refuses_the_read``).
+RELEASE_INPUTS: tuple[str, ...] = (
+    "directory",
+    "main_mark",
+    "main_withdrawal",
+    "main_freshness",
+    "channel_rules",
+    "own_readers",
+    "agent_rules",
+    "audience_hold",
+    "demo_workspace",
+)
+
+
+async def _decided(
+    conn: AsyncConnection, audience: AudienceContext, clock: Callable[[], datetime]
+) -> AudienceContext:
+    """``audience`` narrowed by main's per-room rule, read on this connection now; as it is
+    when it carries none."""
+    rule = audience.room_rule
+    return audience if rule is None else audience.narrowed(await rule(conn, clock()))
+
+
+@asynccontextmanager
+async def read_for(
+    conn: AsyncConnection, audience: AudienceContext, *, clock: Callable[[], datetime]
+) -> AsyncGenerator[Opened]:
+    """Read as ``audience`` inside the block, in this transaction, and decide again when the
+    block ends without raising, before what it read leaves the read. The block gets the facts
+    the read was decided with and the epochs its context was opened at (``Opened``).
+
+    Opens only under ``main_set``, whose check is a safety check (see there); then main's
+    per-room rule, when the audience carries one, is read on this connection, just before what
+    it may see is worked out, and the context is bound to main's mark and the audience's
+    directory generation, so a move of either makes any statement of the read raise. The
+    last check runs after the block's last statement, ``return`` included: main's facts
+    (``check_release``), then, back at the login's own role, the whole decision again: the
+    audience's ``rebuild``, the way its caller first built it, narrowed by its own per-room
+    rule read on this connection. It raises ``StaleRead`` unless that may read all the read
+    was let in to (``AudienceContext.reads_within``). A loss of access that Daimon recorded
+    before the last check of a read is honoured, a ``channel_rules`` change or the Demo chat
+    switch turned off among them. One recorded while that last check runs, or after it, does
+    not recall that one answer. What the copy holds (a message deleted, a day hidden, a room
+    the copy can no longer read) is as of the statement that read it.
+
+    What decides who reads which room, and what holds it to the read (``RELEASE_INPUTS``):
+
+    - Discord's rooms, members and permissions, through the directory: a publication moves
+      the directory generation, which every statement checks.
+    - Main's room facts and the role lists behind them: moving them moves main's mark or
+      withdrawal count, which every statement checks; their freshness is checked at the open
+      and at the release.
+    - Main's per-room rule (``channel_rules``, readers ``own`` among them, ``agent_rules`` with
+      the executing agent, the audience hold) and the Demo chat switch (``demo_workspace``): a
+      change moves nothing a statement checks; the release reads each again in the rebuild.
+      ``category_rules`` limit who may write in a room, not who reads it, so no read reads
+      them.
+    - The asker, the place and whether a thread is public: the turn's recorded origin, fixed
+      for the turn. A thread made private later has fewer readers, all of whom read its room.
+    - The caller's credential (who it is, a hold): fixed for the call, as for a live read in
+      the same call.
+    - A day hidden by a mark, or a room not yet open: each statement's row policy.
+    - A person's whole identity (outside accounts, command-line principals, the workspace
+      file's groups): read in one statement at the open and not again at the release, so a
+      change committed after that statement is not seen by this read."""
+    state = await main_set(conn, audience.tenant_id, generation=audience.generation, clock=clock)
+    audience = await _decided(conn, audience, clock)
     facts = await load_identity_facts(conn, audience.tenant_id, audience.people())
     whole = facts.widened(audience)
-    epochs = Epochs(await content_epoch(conn, whole.tenant_id), whole.generation)
+    epochs = Epochs(await content_epoch(conn, audience.tenant_id), audience.generation)
     readers = None if whole.room_readers is None else [r.held for r in whole.room_readers]
-    visible = (
-        await visible_to(conn, whole.tenant_id, whole.held, with_readers=readers) if records else []
-    )
+    visible = await visible_to(conn, whole.tenant_id, whole.held, with_readers=readers)
+    # A direct chat with the bot is never copied, so never missing from the copy.
+    readable = audience.readable_rooms()
     await open_read(
         conn,
-        tenant_id=whole.tenant_id,
+        tenant_id=audience.tenant_id,
         visible=visible,
         epochs=epochs,
-        valid_for=left - timedelta(seconds=audience.clock() - started),
+        main=state,
+        rooms=readable - await direct_chats(conn, audience.tenant_id, readable),
     )
-    return Opened(facts, epochs)
+    yield Opened(facts, epochs)
+    await check_release(conn, clock=clock)
+    await conn.execute(text("RESET ROLE"))
+    if audience.rebuild is None:
+        return
+    again = await audience.rebuild(conn)
+    if again is None or not audience.reads_within(await _decided(conn, again, clock)):
+        raise StaleRead("worked out again, the audience no longer reads all the read was let in to")
 
 
 _HOLD_SOURCE = text("SELECT 1 FROM data.sources WHERE tenant_id = :t AND id = :s FOR SHARE")
 _HOLD_DIRECTORY = text("SELECT 1 FROM public.dir_generations WHERE tenant_id = :t FOR SHARE")
+
+
+@dataclass(frozen=True, slots=True)
+class Coverage:
+    """What is missing from what this read's audience may read, as yes-or-no answers, never a
+    name or a count, and about no room outside the audience: some of it is still being
+    copied (`copying`), some could not be copied for want of access (`cannot`), some is
+    hidden for now by a mark or by its parent (`hidden`), some is not in the copy for a cause
+    the copy has no answer for yet (`absent`)."""
+
+    copying: bool = False
+    cannot: bool = False
+    hidden: bool = False
+    absent: bool = False
+
+    def with_(self, other: Coverage) -> Coverage:
+        """What either answer says is missing. A read runs under read committed, so a room
+        that finishes between its content query and its final coverage query is in the
+        content of neither: the answer from before the first query keeps its say, and the
+        notice is a limit of this read, not a claim about the copy now."""
+        return Coverage(
+            self.copying or other.copying,
+            self.cannot or other.cannot,
+            self.hidden or other.hidden,
+            self.absent or other.absent,
+        )
+
+
+class _Coverage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    copying: bool
+    cannot: bool
+    hidden: bool
+    absent: bool
+
+
+async def coverage(conn: AsyncConnection) -> Coverage:
+    """The coverage of the audience whose context this transaction holds (`read_for`).
+    `data.coverage()` reads the rooms from the context row, which the same epoch, directory
+    generation and main's mark guard as the content, and takes none from the caller."""
+    rows = await all_rows(
+        conn, _Coverage, "SELECT copying, cannot, hidden, absent FROM data.coverage()", {}
+    )
+    row = rows[0]
+    return Coverage(row.copying, row.cannot, row.hidden, row.absent)
 
 
 async def hold_readers(conn: AsyncConnection, tenant_id: TenantId, *, source_id: SourceId) -> bool:
@@ -243,7 +531,7 @@ async def hold_readers(conn: AsyncConnection, tenant_id: TenantId, *, source_id:
     never wait on one another here, and a read takes no lock at all. The content epoch is
     neither held nor moved: a change that does not alter who may read leaves every reader's
     context valid. Call it after locking the record the transaction changes and before
-    deciding again with ``open_for``: record, source, then directory, the order the writers
+    deciding again with ``read_for``: record, source, then directory, the order the writers
     that move them take.
 
     False when there is nothing to hold, so nothing may be decided as held: the source is
@@ -265,26 +553,29 @@ def sql_state(exc: BaseException) -> str | None:
 
 
 def is_stale(exc: BaseException) -> bool:
-    """Whether a database error is the read context's ``DA001`` (stale)."""
-    return sql_state(exc) == STALE_STATE
+    """Whether a database error is the read context's ``DA001`` (stale) or ``DA003`` (main's
+    facts moved)."""
+    return sql_state(exc) in (STALE_STATE, MAIN_MOVED_STATE)
 
 
 async def check_read_context(conn: AsyncConnection) -> None:
-    """Raise ``DA001``, as a read through the views does, where this transaction's read context
-    has gone stale since it was opened (``stale_reads`` turns it into ``StaleRead``); nothing
-    where it holds. It checks the context as it stands and never opens another. It is a check at
-    one moment: the context can go stale after it and before the answer is delivered, as with any
-    read."""
+    """Raise, as a read through the views does, where this transaction's read context has gone
+    stale since it was opened (``stale_reads`` turns it into ``StaleRead``); nothing where it
+    holds. It checks the context as it stands and never opens another. A check mid-read, never
+    the release (``check_release``)."""
     await conn.execute(text("SELECT data.ctx_workspace()"))
 
 
 @asynccontextmanager
 async def stale_reads() -> AsyncGenerator[None]:
-    """Turn a stale read context (``DA001``) raised inside the block into ``StaleRead``. Put it
-    outside the transaction, so the transaction has rolled back when it is raised."""
+    """Turn a stale read context raised inside the block into ``StaleRead``, and main's facts
+    moved under it (``DA003``) into ``MainMoved``. Put it outside the transaction, so the
+    transaction has rolled back when it is raised."""
     try:
         yield
     except DBAPIError as exc:
+        if sql_state(exc) == MAIN_MOVED_STATE:
+            raise MainMoved("moved") from exc
         if is_stale(exc):
             raise StaleRead("the read context went stale") from exc
         raise

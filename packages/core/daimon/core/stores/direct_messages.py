@@ -16,6 +16,7 @@ from daimon.core._models import (
     ThreadAgentBinding,
 )
 from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.ids import TenantId
 from daimon.core.session_fence_retry import FenceUnavailable, try_fence
 from daimon.core.stores.thread_sessions import retire_dm_scope
 from pydantic import BaseModel, ConfigDict
@@ -141,6 +142,20 @@ async def list_dm_origins(session: AsyncSession, *, tenant_id: uuid.UUID) -> lis
         DmOrigin(channel_id=channel, scope_id=scope, source_channel_id=source)
         for channel, scope, source in rows.tuples()
     ]
+
+
+async def list_discord_dms(session: AsyncSession, *, tenant_id: TenantId) -> list[tuple[str, str]]:
+    """Each Discord direct chat of the workspace: its channel and the person's user id, in
+    channel order."""
+    rows = await session.execute(
+        select(DirectMessageConversation.channel_id, DirectMessageConversation.external_user_id)
+        .where(
+            DirectMessageConversation.platform == "discord",
+            DirectMessageConversation.tenant_id == tenant_id,
+        )
+        .order_by(DirectMessageConversation.channel_id)
+    )
+    return list(rows.tuples())
 
 
 async def get_conversation(

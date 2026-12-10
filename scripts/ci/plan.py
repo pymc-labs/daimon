@@ -8,6 +8,7 @@ Stdlib only: it runs before any setup step.
 
     plan.py tests [--base REV]   a pull request; no REV selects every job
     plan.py deploy [--base REV]  REV is the deployed commit; none or unreadable deploys all
+    plan.py formal [--base REV]  which model-checking jobs run; no REV selects both
 
 Writes key=value lines to $GITHUB_OUTPUT when it is set, else to stdout.
 """
@@ -21,6 +22,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 #: Files outside the code that tests read or lint regenerates and compares.
@@ -110,6 +112,8 @@ RULES: tuple[tuple[str, str], ...] = (
     ("apps/notebook-host/", "notebook-host"),
     ("apps/report-host/", "report-host"),
     ("scripts/check_report_host_lock.py", "report-host"),
+    # The data store's tests replay the copy's models.
+    ("formal/data_copy/", "formal-data"),
     # The Discord card tests replay this model.
     ("formal/", "formal"),
 )
@@ -138,6 +142,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     # A script, so ruff and the public-repo scan run on it as well.
     "teams-builder": ("teams", "parity", "lint"),
     "formal": ("discord", "lint"),
+    "formal-data": ("data", "discord", "lint"),
     # tests/parity reads web/src for the plain-words rules.
     "spa": ("spa", "parity", "image-daimon"),
     "web": ("web", "parity", "lint", "shard-check", "image-daimon"),
@@ -330,6 +335,81 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
     return {"suites": json.dumps(sorted(suites)), "jobs": json.dumps(jobs), **matrices}
 
 
+_REPO = Path(__file__).resolve().parents[2]
+#: The data copy's models, which run in a job of their own.
+DATA_COPY_MODELS = "formal/data_copy/"
+#: The model folders whose README maps each model action to the code it describes, and the
+#: job that checks each: a change to that code re-checks the folder's models.
+MAPPED_MODELS: Mapping[str, str] = {
+    DATA_COPY_MODELS: "data_copy",
+    "formal/data_lifecycle/": "models",
+}
+#: Files every model check reads: a change to one runs both jobs.
+_FORMAL_SHARED = frozenset({
+    "formal/check.sh", "formal/expected.tsv", ".github/workflows/formal-models.yml",
+    "scripts/ci/plan.py",
+})  # fmt: skip
+_CODE_PATH = re.compile(r"`((?:packages|apps|scripts)/[^`\s]+)`")
+
+
+def mapped_code(folder: str, readme: str | None = None) -> dict[str, tuple[str, ...]]:
+    """The code a folder of `MAPPED_MODELS` describes, by model action: every path named in the
+    "Action to code" table of its README (a glob where a name changes, as a migration's number
+    does). A change to any of them re-checks the folder's models."""
+    text = readme if readme is not None else (_REPO / folder / "README.md").read_text()
+    section = text.split("## Action to code", 1)[1].split("\n## ", 1)[0]
+    rows: dict[str, tuple[str, ...]] = {}
+    for line in section.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 2 or set(cells[0]) <= {"-", " "} or cells[0] == "Model action":
+            continue
+        rows[cells[0]] = tuple(_CODE_PATH.findall(cells[1]))
+    return rows
+
+
+def _glob(pattern: str) -> re.Pattern[str]:
+    parts = re.split(r"(\*\*|\*)", pattern)
+    body = "".join(
+        ".*" if part == "**" else "[^/]*" if part == "*" else re.escape(part) for part in parts
+    )
+    return re.compile(body)
+
+
+def matches(pattern: str, path: str) -> bool:
+    """Whether `path` is `pattern`, where `*` stands for part of one name and `**` for any
+    number of them."""
+    return _glob(pattern).fullmatch(path) is not None
+
+
+def plan_formal(paths: Iterable[str] | None) -> dict[str, str]:
+    """Which model-checking jobs a change needs: `models`, every model but the data copy's;
+    `data_copy`, the data copy's; each also for a change to the code a README of its
+    `MAPPED_MODELS` maps. A job not needed still runs and reports success, so a required check
+    never waits."""
+    if paths is None:
+        return {"models": "true", "data_copy": "true"}
+    changed = list(paths)
+
+    def maps(job: str) -> bool:
+        code = {
+            pattern
+            for folder, runs in MAPPED_MODELS.items()
+            if runs == job
+            for row in mapped_code(folder).values()
+            for pattern in row
+        }
+        return any(matches(pattern, p) for pattern in code for p in changed)
+
+    models = maps("models") or any(
+        p in _FORMAL_SHARED or (p.startswith("formal/") and not p.startswith(DATA_COPY_MODELS))
+        for p in changed
+    )
+    data_copy = maps("data_copy") or any(
+        p in _FORMAL_SHARED or p.startswith(DATA_COPY_MODELS) for p in changed
+    )
+    return {"models": str(models).lower(), "data_copy": str(data_copy).lower()}
+
+
 def matrix_legs(job: Mapping[str, Any]) -> list[Leg]:
     """A ci.yml job's legs: its matrix, or the MATRICES entry its matrix expression names."""
     matrix = job.get("strategy", {}).get("matrix", {})
@@ -379,7 +459,7 @@ def plan_deploy(paths: Iterable[str] | None) -> dict[str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("mode", choices=("tests", "deploy"))
+    parser.add_argument("mode", choices=("tests", "deploy", "formal"))
     parser.add_argument("--base", default="")
     parser.add_argument("--head", default="HEAD")
     args = parser.parse_args(argv)
@@ -389,7 +469,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"plan: {len(paths)} changed paths, areas: {areas}", file=sys.stderr)
     else:
         print("plan: no comparable base, selecting everything", file=sys.stderr)
-    plan = plan_tests(paths) if args.mode == "tests" else plan_deploy(paths)
+    plans = {"tests": plan_tests, "deploy": plan_deploy, "formal": plan_formal}
+    plan = plans[args.mode](paths)
     lines = "".join(f"{key}={value}\n" for key, value in plan.items())
     output = os.environ.get("GITHUB_OUTPUT")
     if output:

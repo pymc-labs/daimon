@@ -5904,12 +5904,42 @@ class DiscordAudienceState(Base):
     """
 
     __tablename__ = "discord_audience_state"
+    __table_args__ = (CheckConstraint("changes >= 0", name="ck_discord_audience_state_changes"),)
 
     tenant_id: Mapped[TenantPk]
     complete: Mapped[bool] = mapped_column(server_default=text("false"))
     generation: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     fresh_until: Mapped[datetime | None]
     updated_at: Mapped[TsNow]
+    # The changes the bot folded into the set in place (`count_change`), moved
+    # only for a workspace whose copy of the server is on. With `generation` it is main's
+    # mark (`published_mark`), which a read of the copy compares with the mark its
+    # directory was published under. It only goes up: the migration adds a trigger that
+    # refuses a lower value.
+    changes: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    # Main's withdrawals of the set: only the trigger (`WITHDRAWAL_COUNT`) moves it, by one
+    # whenever an update sets `complete` false and moves the generation. A directory records
+    # it with the mark, so a set from before a withdrawal never matches again.
+    withdrawals: Mapped[int] = mapped_column(BigInteger, server_default=text("0"), deferred=True)
+
+
+#: The trigger that counts main's withdrawals (`DiscordAudienceState.withdrawals`). Migration
+#: `directory_fence` carries the same statements; a test keeps them equal.
+WITHDRAWAL_COUNT: tuple[str, ...] = (
+    """CREATE OR REPLACE FUNCTION discord_audience_count_withdrawals() RETURNS trigger
+  LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  NEW.withdrawals := OLD.withdrawals
+    + CASE WHEN NOT NEW.complete AND NEW.generation IS DISTINCT FROM OLD.generation
+           THEN 1 ELSE 0 END;
+  RETURN NEW;
+END $$""",
+    """CREATE OR REPLACE TRIGGER discord_audience_state_withdrawals
+  BEFORE UPDATE ON discord_audience_state FOR EACH ROW
+  EXECUTE FUNCTION discord_audience_count_withdrawals()""",
+)
+for _statement in WITHDRAWAL_COUNT:
+    event.listen(DiscordAudienceState.__table__, "after_create", DDL(_statement))
 
 
 class DiscordChannelAudience(Base):

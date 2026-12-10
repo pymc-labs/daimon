@@ -1,6 +1,6 @@
 """A read decided with the whole person: each person's outside accounts, command-line
 principals and the workspace file's groups, for the asker and every listed reader of the room,
-read in one statement inside the read's own transaction (`load_identity_facts`, `open_for`).
+read in one statement inside the read's own transaction (`load_identity_facts`, `read_for`).
 
 Main's rows (accounts, principals, links, the file's revisions) are written by main's own
 login, links and revisions through main's stores; the directory and the records by the
@@ -14,7 +14,6 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import timedelta
 
 import pytest
 from daimon.core.audience import (
@@ -30,7 +29,6 @@ from daimon.core.audience import (
 from daimon.core.directory import (
     AskedFrom,
     DirectoryRoomReaders,
-    Freshness,
     PersonFacts,
     PlatformOrigin,
     Reader,
@@ -38,7 +36,6 @@ from daimon.core.directory import (
     build_audience,
     publish_people,
     publish_room,
-    publish_workspace,
 )
 from daimon.core.ids import (
     AccountId,
@@ -51,7 +48,7 @@ from daimon.core.ids import (
 from daimon.core.stores import account_identities as links
 from daimon.core.stores import workspace_file_revisions as revisions
 from daimon.data.read_tool import read_demo_records
-from daimon.data.store import RECORDS_VIEW, open_for, stale_reads
+from daimon.data.store import RECORDS_VIEW, read_for, stale_reads
 from daimon.testing.data_world import DataDb, World
 from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.sources.chat_world import NOW, Publication, publish
@@ -271,8 +268,12 @@ async def test_a_change_after_the_facts_statement_is_not_seen_by_that_read_and_n
     main = await published(world)
     await main.apply({"finance": ["bob"]})
     bob = await audience_of(world, "bob", DM["bob"])
-    async with stale_reads(), world.engine.begin() as conn:
-        facts, _ = await open_for(conn, bob, now=bob.use_time())
+    async with (
+        stale_reads(),
+        world.engine.connect() as conn,
+        read_for(conn, bob, clock=bob.use_time) as opened,
+    ):
+        facts = opened.facts
         await main.apply({"finance": []})
         rows = await conn.execute(text(f"SELECT title FROM {RECORDS_VIEW}"))
         shown = set(rows.scalars().all())
@@ -444,8 +445,8 @@ async def test_a_read_never_uses_another_workspaces_links_or_groups(world: World
     )
     bob = await audience_of(world, "bob", DM["bob"])
     assert await titles(world, bob) & set(HELD) == set()
-    async with world.engine.begin() as conn:
-        facts, _ = await open_for(conn, bob, now=bob.use_time())
+    async with world.engine.connect() as conn, read_for(conn, bob, clock=bob.use_time) as opened:
+        facts = opened.facts
     assert facts.families == {NOTES: FamilyBinding("notes-demo", "")}
     assert facts.of(WORLD.did("bob")) == {person_holder(WORLD.did("bob"))}
 
@@ -467,22 +468,15 @@ def recorded(engine: AsyncEngine) -> Iterator[list[str]]:
 
 async def _room_of(world: World, size: int, channel: str) -> tuple[RoomKey, IdentityRef]:
     """A room listing ``size`` made-up people, and one of them."""
-    fresh = Freshness(NOW, NOW + timedelta(days=1))
     people = [person_identity("discord", WORLD.guild, f"9{channel}{n:04d}") for n in range(size)]
     room = WORLD.room(channel)
     async with world.engine.begin() as conn:
         await publish_people(
-            conn,
-            world.tenant_id,
-            [PersonFacts(who, PlatformOrigin.HOME, fresh) for who in people],
-            now=NOW,
+            conn, world.tenant_id, [PersonFacts(who, PlatformOrigin.HOME) for who in people]
         )
         listed = frozenset(Reader(who, PlatformOrigin.HOME, ReaderVia.MEMBER) for who in people)
         await publish_room(
-            conn,
-            world.tenant_id,
-            DirectoryRoomReaders(room, "channel", listed, frozenset(), fresh),
-            now=NOW,
+            conn, world.tenant_id, DirectoryRoomReaders(room, "channel", listed, frozenset())
         )
     return room, people[0]
 
@@ -493,8 +487,7 @@ async def test_the_audience_and_the_read_cost_the_same_for_2_listed_readers_as_f
     """Counted with a cursor listener: building the audience runs the same statements for a
     room of 2 listed readers as for one of 200, and so does the read, whose facts are one
     statement."""
-    async with world.engine.begin() as conn:
-        await publish_workspace(conn, world.tenant_id, WORLD.discord_name, now=NOW)
+    await publish(world, MadeUpChat())
     await world.write(AccessExpr.of([IN_FINANCE]), title=FINANCE)
     counts: list[tuple[int, int, int]] = []
     for size, channel in ((2, "601"), (200, "602")):
@@ -554,7 +547,7 @@ async def test_the_stored_read_and_the_live_predicate_agree_for_every_person_pla
     for title, expr in exprs.items():
         await world.write(expr, title=title)
     every = {**HELD, **exprs}
-    store = data_db.engine(pooled=True)
+    store = data_db.engine(connections=1)
     checked: list[tuple[str, RoomKey]] = []
     try:
         for login in WORLD.with_person:

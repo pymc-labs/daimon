@@ -355,3 +355,71 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
     *notice, script, mode, flag, passed = result.stdout.splitlines()
     assert [script, mode, flag, passed] == ["scripts/ci/plan.py", "deploy", "--base", base]
     assert bool(notice) is not bool(base)
+
+
+#: Files a mapped model README maps to an action that are not in the repo yet, by folder, and
+#: which code will put them there. Remove an entry when its file lands.
+NOT_YET_IN_REPO: dict[str, dict[str, str]] = {}
+
+
+@pytest.mark.parametrize("folder", sorted(plan.MAPPED_MODELS))
+def test_every_action_the_mapped_models_map_names_its_code(folder: str) -> None:
+    """Each row of a mapped folder's README "Action to code" names a file, and each named file
+    exists (a glob matches one) unless listed as not built yet; a listed one that exists must
+    leave the list. `plan formal` reads the same table, so the job's trigger cannot drift from
+    it."""
+    rows = plan.mapped_code(folder)
+    assert rows
+    assert [action for action, paths in rows.items() if not paths] == []
+    named = {p for paths in rows.values() for p in paths}
+    pending = set(NOT_YET_IN_REPO.get(folder, {}))
+    assert pending <= named
+    files = [f.relative_to(_ROOT).as_posix() for f in _ROOT.glob("packages/**/*.py")]
+    found = {p for p in named if any(plan.matches(p, f) for f in files)}
+    assert sorted(named - found - pending) == []
+    assert sorted(found & pending) == []
+
+
+def _formal(paths: list[str] | None) -> tuple[str, str]:
+    got = plan.plan_formal(paths)
+    return got["models"], got["data_copy"]
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        (None, ("true", "true")),
+        ([], ("false", "false")),
+        (["docs/quickstart.md", "packages/core/daimon/core/turn/run.py"], ("false", "false")),
+        (["formal/discord_install/Install.tla"], ("true", "false")),
+        (["formal/data_copy/CopyDebt.tla"], ("false", "true")),
+        (["formal/expected.tsv"], ("true", "true")),
+        ([".github/workflows/formal-models.yml"], ("true", "true")),
+        (["packages/data/daimon/data/copy/store.py"], ("true", "true")),
+        (["packages/data/daimon/data/sources/lifecycle.py"], ("true", "false")),
+        (["packages/data/daimon/data/store/read.py"], ("false", "true")),
+        (["packages/core/alembic/versions/0301_copy_work.py"], ("false", "true")),
+        (["packages/data/daimon/data/connectors/discord/run.py"], ("false", "true")),
+        (["packages/adapters/discord/daimon/adapters/discord/audience_sync.py"], ("false", "true")),
+        (["packages/core/alembic/versions/0260_discord_audience_changes.py"], ("false", "true")),
+        (["packages/data/daimon/data/store/write.py"], ("false", "false")),
+        (["packages/data/daimon/data/connectors/chat.py"], ("false", "false")),
+    ],
+)
+def test_plan_formal_runs_a_model_job_only_for_what_it_checks(
+    paths: list[str] | None, expected: tuple[str, str]
+) -> None:
+    assert _formal(paths) == expected
+
+
+@pytest.mark.parametrize(("folder", "job"), sorted(plan.MAPPED_MODELS.items()))
+def test_every_file_the_mapped_models_map_runs_their_job(folder: str, job: str) -> None:
+    for paths in plan.mapped_code(folder).values():
+        for path in paths:
+            example = path.replace("**", "/run.py").replace("*", "0300")
+            assert plan.plan_formal([example])[job] == "true", path
+
+
+def test_the_mapped_paths_come_from_the_readme_table() -> None:
+    readme = "## Action to code\n\n| Model action | Code |\n| --- | --- |\n| `A` | `f` (`packages/x/y.py`) |\n| `B` | none |\n\n## Next\n| `C` | `packages/z.py` |\n"
+    assert plan.mapped_code("formal/data_copy/", readme) == {"`A`": ("packages/x/y.py",), "`B`": ()}

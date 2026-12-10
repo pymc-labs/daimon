@@ -23,7 +23,7 @@ from __future__ import annotations
 from alembic import op
 
 revision: str = "0258_workspace_file_revisions"
-down_revision: str | None = "0257_change_journal"
+down_revision: str | None = "0268_data_search_barrier"
 branch_labels: str | None = None
 depends_on: str | None = None
 

@@ -12,11 +12,11 @@ from datetime import UTC, datetime
 
 import httpx
 from daimon.core.config import Settings
-from daimon.core.db import build_engine
+from daimon.core.data_store.login import DataLoginError
+from daimon.core.data_store.open import open_data_store
 from daimon.core.ids import TenantId
 from daimon.core.notebooks.take_down import PASS, Bounds, Io, chat_teller, host_sender, redrive
 from daimon.core.stores.tenants import list_all_tenant_ids
-from daimon.data.store import DataLoginError, check_store, use_role_prefix
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -75,8 +75,8 @@ async def open_take_downs(
     settings: Settings, main: AsyncEngine, sm: async_sessionmaker[AsyncSession]
 ) -> TakeDowns | None:
     """The step, ready to run; None when it cannot run, logged once as an operator error. It
-    needs the data store's login, checked as the MCP server checks it (`check_store`): main's
-    login would see no claim, and one above the row rules every workspace's."""
+    needs the data store's login, checked as every process opens it (`open_data_store`):
+    main's login would see no claim, and one above the row rules every workspace's."""
     host, secret = settings.notebook.host_url, settings.notebook.admin_secret
     url = settings.data_store.url
     if host is None or secret is None or url is None:
@@ -85,15 +85,12 @@ async def open_take_downs(
         unset = next(name for name, value in named.items() if value is None)
         log.error(_OFF, cause=f"DAIMON_{unset} is unset: notebook take-downs are not sent again")
         return None
-    use_role_prefix(settings.data_store.role_prefix)
-    data = build_engine(url.get_secret_value(), pool_size=2, max_overflow=2)
     try:
-        async with main.connect() as conn:
-            await check_store(conn, data)
+        data = await open_data_store(settings, main)
     except (DataLoginError, SQLAlchemyError, OSError) as refused:
         log.error(_OFF, cause=str(refused))
-        await data.dispose()
         return None
+    assert data is not None  # the store's URL is set: checked above
     return TakeDowns(data, sm, host, secret)
 
 

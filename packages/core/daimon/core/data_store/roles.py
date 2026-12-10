@@ -9,6 +9,16 @@ from typing import Literal
 
 from daimon.core.errors import DaimonError
 
+__all__ = [
+    "BadRolePrefix",
+    "app_role",
+    "reader_role",
+    "role_prefix",
+    "use_role_prefix",
+    "view_owner_role",
+    "writer_role",
+]
+
 _PREFIX = re.compile(r"[a-z][a-z0-9_]{0,24}")
 _prefix = ""
 

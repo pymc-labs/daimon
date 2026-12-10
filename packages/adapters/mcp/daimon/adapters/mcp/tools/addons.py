@@ -148,7 +148,9 @@ async def read_addon(
         async def use(caller: Caller) -> str:
             return await _read(request, caller, call)
 
-        return await as_caller(runtime, auth, call, use, refused=NOTHING_HERE, exhausted=CHANGED)
+        return await as_caller(
+            runtime, auth, call, use, tool=tool.name, refused=NOTHING_HERE, exhausted=CHANGED
+        )
 
     return await receipted(runtime, auth, tool.name, body)
 

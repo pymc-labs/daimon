@@ -51,8 +51,8 @@ from daimon.data.demo_edit import (
     clean_title,
 )
 from daimon.data.read_tool import DemoRecord
-from daimon.data.store import CallReceipt, StaleRead, content_epoch
-from daimon.testing.data_world import DataDb, World
+from daimon.data.store import CallReceipt, MainMoved, StaleRead, content_epoch
+from daimon.testing.data_world import FRESH_UNTIL, DataDb, World
 from daimon.testing.sources.chat_world import (
     NOW,
     Publication,
@@ -696,20 +696,50 @@ async def test_access_lost_after_the_first_decision_and_before_the_locks_changes
     assert BUILD in await demo.titles("alice")
 
 
+async def test_a_publication_of_room_facts_during_the_write_refuses_the_change(
+    demo: Demo,
+) -> None:
+    """Main commits a new set of room facts (one that may drop alice from build) while her
+    rename is being written. The write's own read after it is made opens again, and its open
+    check finds the directory still written for the set before: the whole change rolls back
+    and nothing is journaled. That open check is a safety check: past it, the new context
+    would bind main's new mark to the directory's old permissions, every statement of the
+    read would pass, and the rename would stand. (The directory's own publication cannot land
+    there: it waits for the change's hold on who reads, `hold_readers`.)"""
+    build = await demo.day("alice", BUILD)
+
+    class Moved(RenameDay):
+        async def apply(
+            self,
+            conn: AsyncConnection,
+            tenant_id: TenantId,
+            target: RecordId,
+            intent: NewTitle,
+            before: TitleState,
+        ) -> TitleState:
+            await demo.world.main_writes()
+            return await super().apply(conn, tenant_id, target, intent, before)
+
+    version = await demo.version(build)
+    with pytest.raises(MainMoved, match="moved"):
+        await demo.rename("alice", build, "Mine", act=Moved(await demo.audience("alice")))
+    assert (await demo.journal(), await demo.version(build)) == ([], version)
+
+
 @pytest.mark.parametrize("op", ["rename", "undo"])
-async def test_an_audience_that_expires_before_the_write_rolls_the_whole_change_back(
+async def test_main_facts_that_lapse_before_the_write_roll_the_whole_change_back(
     demo: Demo, op: str
 ) -> None:
-    """alice's audience expires after her change's capture and before its write: its own clock
-    is moved past its expiry, with no real wait. The write is a stale read (the tool builds the
-    audience again): the title, its version and the journal are as they were, and an undo
+    """Main's room facts lapse after alice's change's capture and before its write: her
+    audience's own clock is moved past them, with no real wait. The write is refused at its
+    read's release: the title, its version and the journal are as they were, and an undo
     claims nothing."""
     day = await demo.day("alice", GENERAL)
     done = changed(await demo.rename("alice", day, "Kickoff")) if op == "undo" else None
     audience = await demo.audience("alice")
     late = [0.0]
     aged = replace(audience, clock=lambda: audience.built + late[0])
-    past = (audience.valid_until - audience.at).total_seconds() + 1
+    past = (FRESH_UNTIL - audience.at).total_seconds() + 1
 
     class Expires(RenameDay):
         async def apply(
@@ -735,7 +765,7 @@ async def test_an_audience_that_expires_before_the_write_rolls_the_whole_change_
             return await super().restore(conn, tenant_id, target, before, after)
 
     journal, version = await demo.journal(), await demo.version(day)
-    with pytest.raises(StaleRead):
+    with pytest.raises(MainMoved, match="lapsed"):
         if done is None:
             await demo.rename("alice", day, "Mine", act=Expires(aged))
         else:

@@ -1,10 +1,13 @@
-"""The deploy's migrate step: the search by meaning, where pgvector is installed.
+"""The deploy's migrate step: what of the search by meaning pgvector decides.
 
 Alembic's environment runs ``migrate_step`` (the ``daimon.migrate_steps`` entry point) after
 every online run, as the migration login, so a migration head plus the installed extensions
-decide the schema. Where pgvector is installed, ``install_optional`` adds the search by
-meaning; elsewhere it adds nothing. The server only checks: it runs without the search by
-meaning where the step did not add it (``has_vector_search``).
+decide the schema. Every search reads through the one protected relation
+(``data.chunk_search_v``, migration ``data_search_barrier``), which holds no vector yet. Where
+pgvector is installed and that relation is migrated, ``install_optional`` keeps the
+embeddings' column, makes ``data.search_vectors``, which the previous release calls, answer
+nothing, and takes the read role's grant on that release's view of the embeddings away;
+elsewhere it changes nothing. The server searches by words alone.
 """
 
 from __future__ import annotations
@@ -14,10 +17,10 @@ from contextlib import contextmanager
 from datetime import timedelta
 from typing import Literal
 
+from daimon.core.data_store.roles import reader_role, role_prefix, view_owner_role, writer_role
 from daimon.core.errors import DaimonError
 from daimon.data.embed import EMBEDDING_WIDTH
 from daimon.data.store.read import sql_state
-from daimon.data.store.roles import reader_role, role_prefix, view_owner_role, writer_role
 from daimon.data.store.search import VECTOR_SEARCH, VECTORS_VIEW
 from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import text
@@ -36,45 +39,34 @@ LOCK_WAIT = timedelta(seconds=5)
 #: One step at a time: a second migrate run waits for the first, within ``LOCK_WAIT``.
 _STEP_LOCK = "SELECT pg_advisory_xact_lock(hashtext('daimon.data.search_by_meaning'))"
 
-type SetupProblem = Literal["lock_timeout", "unexpected_column", "schema_usage"]
+type SetupProblem = Literal["lock_timeout", "unexpected_column", "schema_usage", "view_owner"]
 
 
 class SearchSetupError(DaimonError, RuntimeError):
-    """The migrate step could not add the search by meaning, and changed nothing; the message
-    says why and what to run."""
+    """The migrate step could not finish, and changed nothing; the message says why and what to
+    run."""
 
     def __init__(self, code: SetupProblem, detail: str) -> None:
         super().__init__(detail)
         self.code: SetupProblem = code
 
 
-def _function(schema: str) -> str:
-    """The search by meaning, with the extension's schema in every name that needs it: it runs
-    with its caller's rights and reads only the views, like ``data.search_text``, and takes the
-    query as text, so its caller need not know where the extension lives. A chunk whose
-    distance is undefined (an embedding of all zeros, which no write through
-    ``embed_pending`` makes) has no meaning to rank and is left out."""
-    return f"""
-  SELECT h.record_id, h.title, h.chunk_text, h.score FROM (
-    SELECT DISTINCT ON (r.id) r.id AS record_id, r.title, c.text AS chunk_text,
-           CAST(1 - (v.embedding OPERATOR({schema}.<=>) query.q) AS real) AS score, c.ord
-      FROM {VECTORS_VIEW} v
-      JOIN data.chunks_v c ON c.id = v.id
-      JOIN data.records_v r ON r.id = c.record_id,
-      LATERAL (SELECT CAST(search_vectors.q AS {schema}.vector) AS q) query
-     WHERE v.embedding IS NOT NULL
-       AND (v.embedding OPERATOR({schema}.<=>) query.q) <> 'NaN'
-     ORDER BY r.id, score DESC, c.ord) h
-  ORDER BY h.score DESC, h.title, h.record_id
-  LIMIT greatest(lim, 0)
+#: The search by meaning as the previous release calls it, answering nothing: no search
+#: compares a vector outside the one protected relation (`data.chunk_search_v`), and the
+#: previous release reads no vector and searches by words alone.
+_NOTHING = """
+  SELECT CAST(NULL AS uuid), CAST(NULL AS text), CAST(NULL AS text), CAST(NULL AS real)
+   WHERE false
 """
-
-
+_WHY_NOTHING = (
+    "Answers nothing: a search reads only data.chunk_search_v, so the release that calls this "
+    "searches by words alone. jit = off, as on every search."
+)
 _CREATE_FUNCTION = (
     "CREATE FUNCTION data.search_vectors(q text, lim integer) "
     "RETURNS TABLE (record_id uuid, title text, chunk_text text, score real) "
-    "LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $search$"
-    "{body}$search$"
+    "LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp SET jit = off AS $search$"
+    f"{_NOTHING}$search$"
 )
 #: Each grant on an object, but its owner's, as `role=PRIVILEGE`, in order.
 _GRANTS = (
@@ -84,27 +76,6 @@ _GRANTS = (
     "FROM aclexplode(coalesce({acl}, acldefault('{kind}', {owner}))) x "
     "WHERE x.grantee <> {owner}) g), '{{}}')"
 )
-#: The extension's schema, whether the search by words is migrated, and the column's type.
-_ARM_STATE = """SELECT
-  (SELECT quote_ident(n.nspname) FROM pg_extension e
-     JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'vector') AS schema_name,
-  to_regprocedure('data.search_text(text, integer)') IS NOT NULL AS searched,
-  (SELECT format('%I.%I(%s)', n.nspname, t.typname, a.atttypmod) FROM pg_attribute a
-     JOIN pg_type t ON t.oid = a.atttypid JOIN pg_namespace n ON n.oid = t.typnamespace
-    WHERE a.attrelid = to_regclass('data.chunks') AND a.attname = 'embedding'
-      AND NOT a.attisdropped) AS column_type"""
-#: The view of the embeddings as the step compares it with its own; no row where it is absent.
-_VIEW_STATE = f"""SELECT pg_get_userbyid(c.relowner) AS owner,
-  coalesce(c.reloptions, '{{}}') AS options,
-  coalesce((SELECT array_agg(a.attname::text ORDER BY a.attnum) FROM pg_attribute a
-             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '{{}}') AS columns,
-  coalesce((SELECT array_agg(DISTINCT format('%I.%I', rn.nspname, rc.relname))
-     FROM pg_rewrite w JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass
-      AND d.objid = w.oid AND d.refclassid = 'pg_class'::regclass
-     JOIN pg_class rc ON rc.oid = d.refobjid JOIN pg_namespace rn ON rn.oid = rc.relnamespace
-    WHERE w.ev_class = c.oid AND d.refobjid <> c.oid), '{{}}') AS reads,
-  {_GRANTS.format(acl="c.relacl", kind="r", owner="c.relowner")} AS grants
-  FROM pg_class c WHERE c.oid = to_regclass('{VECTORS_VIEW}')"""
 #: The search by meaning as the step compares it with its own; no row where it is absent.
 _FUNCTION_STATE = f"""SELECT p.prosecdef AS definer, p.provolatile::text AS volatility,
   l.lanname::text AS language, pg_get_function_result(p.oid) AS result,
@@ -113,18 +84,6 @@ _FUNCTION_STATE = f"""SELECT p.prosecdef AS definer, p.provolatile::text AS vola
   p.prosrc AS source
   FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
  WHERE p.oid = to_regprocedure('{VECTOR_SEARCH}')"""
-
-
-class _ViewState(BaseModel):
-    """The view's owner, its options, its columns, the tables it reads and its grants."""
-
-    model_config = ConfigDict(frozen=True)
-
-    owner: str
-    options: tuple[str, ...]
-    columns: tuple[str, ...]
-    reads: frozenset[str]
-    grants: tuple[str, ...]
 
 
 class _FunctionState(BaseModel):
@@ -143,35 +102,43 @@ class _FunctionState(BaseModel):
     source: str
 
 
-#: What the step finds, in one read: the three above side by side, each column of the view
-#: and of the function under a ``view_`` or ``function_`` prefix (null where it is absent).
-_STATE = f"""SELECT arm.*,
-  {", ".join(f"v.{name} AS view_{name}" for name in _ViewState.model_fields)},
+#: What the step finds, in one read: the extension's schema, whether the protected relation is
+#: migrated, the embeddings' column's type, whether the read role may still read the previous
+#: release's view of the embeddings, and the search by meaning's columns under a
+#: ``function_`` prefix (null where it is absent).
+_STATE = f"""SELECT
+  (SELECT quote_ident(n.nspname) FROM pg_extension e
+     JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'vector') AS schema_name,
+  to_regclass('data.chunk_search_v') IS NOT NULL AS protected,
+  (SELECT format('%I.%I(%s)', n.nspname, t.typname, a.atttypmod) FROM pg_attribute a
+     JOIN pg_type t ON t.oid = a.atttypid JOIN pg_namespace n ON n.oid = t.typnamespace
+    WHERE a.attrelid = to_regclass('data.chunks') AND a.attname = 'embedding'
+      AND NOT a.attisdropped) AS column_type,
+  coalesce((SELECT has_table_privilege(CAST(:reader AS name), c.oid, 'SELECT') FROM pg_class c
+             WHERE c.oid = to_regclass('{VECTORS_VIEW}')), false) AS view_read,
   {", ".join(f"f.{name} AS function_{name}" for name in _FunctionState.model_fields)}
-  FROM ({_ARM_STATE}) arm LEFT JOIN ({_VIEW_STATE}) v ON true
-  LEFT JOIN ({_FUNCTION_STATE}) f ON true"""
+  FROM (SELECT 1) one LEFT JOIN ({_FUNCTION_STATE}) f ON true"""
 
 
 class _State(BaseModel):
-    """What the step finds: the extension's schema, whether the search by words is migrated,
-    the column's type, and the view and the function as found (``None`` where absent)."""
+    """What the step finds (``_STATE``), the function gathered from its prefixed columns."""
 
     model_config = ConfigDict(frozen=True)
 
     schema_name: str | None
-    searched: bool
+    protected: bool
     column_type: str | None
-    view: _ViewState | None
+    view_read: bool
     function: _FunctionState | None
 
     @model_validator(mode="before")
     @classmethod
     def _nest(cls, row: Mapping[str, object]) -> Mapping[str, object]:
-        """Gather the prefixed columns of one row into the view and the function."""
+        """Gather the prefixed columns of one row into the function."""
         found = dict(row)
-        for part, model in (("view", _ViewState), ("function", _FunctionState)):
-            columns = {name: found.pop(f"{part}_{name}", None) for name in model.model_fields}
-            found[part] = None if all(v is None for v in columns.values()) else columns
+        fields = _FunctionState.model_fields
+        columns = {name: found.pop(f"function_{name}", None) for name in fields}
+        found["function"] = None if all(v is None for v in columns.values()) else columns
         return found
 
 
@@ -200,25 +167,15 @@ def _row[M: BaseModel](
     return None if row is None else model.model_validate(row, from_attributes=True)
 
 
-def _expected_view() -> _ViewState:
-    return _ViewState(
-        owner=view_owner_role(),
-        options=("security_barrier=true",),
-        columns=("id", "record_id", "embedding"),
-        reads=frozenset({"data.chunks"}),
-        grants=(f"{reader_role()}=SELECT",),
-    )
-
-
-def _expected_function(schema: str) -> _FunctionState:
+def _expected_function() -> _FunctionState:
     return _FunctionState(
         definer=False,
         volatility="s",
         language="sql",
         result="TABLE(record_id uuid, title text, chunk_text text, score real)",
-        config=("search_path=pg_catalog, pg_temp",),
+        config=("search_path=pg_catalog, pg_temp", "jit=off"),
         grants=(f"{reader_role()}=EXECUTE",),
-        source=_function(schema),
+        source=_NOTHING,
     )
 
 
@@ -245,8 +202,8 @@ def _add_column(conn: Connection, schema: str, found: str | None) -> list[str]:
     if found is not None:
         raise SearchSetupError(
             "unexpected_column",
-            f"data.chunks.embedding is {found}, not {want}: the search by meaning was not "
-            "added. Drop that column, or make it the step's type, and migrate again.",
+            f"data.chunks.embedding is {found}, not {want}: the migrate step changed nothing. "
+            "Drop that column, or make it the step's type, and migrate again.",
         )
     # No default: Postgres adds the column without rewriting the table.
     conn.execute(text(f"ALTER TABLE data.chunks ADD COLUMN embedding {want}"))
@@ -254,17 +211,17 @@ def _add_column(conn: Connection, schema: str, found: str | None) -> list[str]:
 
 
 def _grant_usage(conn: Connection, schema: str) -> list[str]:
-    """The migration login names the extension's type and operator in what it makes, the read
-    role ranks with them and the writer casts to the type, so each needs USAGE on the
-    extension's schema. The step grants it where the login may; elsewhere the schema's owner
-    runs the grant the refusal names, before anything is made."""
+    """The migration login names the extension's type in the column it adds and the writer
+    casts to it, so each needs USAGE on the extension's schema. The step grants it where the
+    login may; elsewhere the schema's owner runs the grant the refusal names, before anything
+    is made."""
     me = _row(conn, _Name, "SELECT CAST(current_user AS text) AS name", {})
-    roles = [r for r in (me.name if me else "", reader_role(), writer_role()) if r]
+    roles = [r for r in (me.name if me else "", writer_role()) if r]
     lacking = [role for role in roles if not _uses(conn, role, schema)]
     refused = SearchSetupError(
         "schema_usage",
         f"The migration login may not use or grant USAGE on schema {schema}, where pgvector "
-        f"lives, so the search by meaning was not added. As that schema's owner, run "
+        f"lives, so the migrate step changed nothing. As that schema's owner, run "
         f"GRANT USAGE ON SCHEMA {schema} TO {', '.join(lacking)}; then migrate again.",
     )
     if me is None or me.name in lacking:
@@ -298,28 +255,20 @@ def _uses(conn: Connection, role: str, schema: str) -> bool:
     return held is not None and held.usage
 
 
-def _make_view(conn: Connection, found: _ViewState | None) -> list[str]:
-    """The view of the chunks' embeddings belongs to the role whose row policy guards
-    ``data.chunks`` (the store's migration lends it), so it shows a reader exactly the rows
-    ``data.chunks_v`` shows. Remade when it is anything else: the schema's owner may drop it."""
-    if found == _expected_view():
+def _close_view(conn: Connection, readable: bool) -> list[str]:
+    """Take the read role's grant on the previous release's view of the embeddings away, as
+    the view's owner (the store's migration lends that role), where the view still has it.
+    The view stays, for its owner, until the release that calls it is gone."""
+    if not readable:
         return []
-    owner, reader = view_owner_role(), reader_role()
-    for statement in (
-        f"DROP VIEW IF EXISTS {VECTORS_VIEW}",
-        f"CREATE VIEW {VECTORS_VIEW} WITH (security_barrier) AS "
-        "SELECT id, record_id, embedding FROM data.chunks",
-        f"GRANT SELECT ON {VECTORS_VIEW} TO {reader}",
-        f"GRANT CREATE ON SCHEMA data TO {owner}",
-        f"ALTER VIEW {VECTORS_VIEW} OWNER TO {owner}",
-        f"REVOKE CREATE ON SCHEMA data FROM {owner}",
-    ):
-        conn.execute(text(statement))
+    conn.execute(text(f"SET LOCAL ROLE {view_owner_role()}"))
+    conn.execute(text(f"REVOKE SELECT ON {VECTORS_VIEW} FROM {reader_role()}"))
+    conn.execute(text("RESET ROLE"))
     return ["view"]
 
 
 def _missing_lend(conn: Connection) -> str | None:
-    """The grant the migration login needs to hand the view to its owner, where it lacks it;
+    """The grant the migration login needs to act as the view's owner, where it lacks it;
     None where it holds that role with SET, as the store's migration lends it. A copy of the
     database whose store was taken down takes the lend back from every copy: roles are the
     server's."""
@@ -337,12 +286,13 @@ def _missing_lend(conn: Connection) -> str | None:
     return f"GRANT {owner} TO {login} WITH INHERIT FALSE, SET TRUE"
 
 
-def _make_function(conn: Connection, schema: str, found: _FunctionState | None) -> list[str]:
-    if found == _expected_function(schema):
+def _make_function(conn: Connection, found: _FunctionState | None) -> list[str]:
+    if found == _expected_function():
         return []
     for statement in (
         f"DROP FUNCTION IF EXISTS {VECTOR_SEARCH}",
-        _CREATE_FUNCTION.format(body=_function(schema)),
+        _CREATE_FUNCTION,
+        f"COMMENT ON FUNCTION {VECTOR_SEARCH} IS '{_WHY_NOTHING}'",
         f"REVOKE ALL ON FUNCTION {VECTOR_SEARCH} FROM PUBLIC",
         f"GRANT EXECUTE ON FUNCTION {VECTOR_SEARCH} TO {reader_role()}",
     ):
@@ -350,56 +300,59 @@ def _make_function(conn: Connection, schema: str, found: _FunctionState | None) 
     return ["function"]
 
 
-def install_optional(conn: Connection) -> bool:
-    """Add the search by meaning where pgvector is installed and the search by words is
-    migrated, inside the caller's transaction, as the migration login. Says whether the
-    database has it.
+def install_optional(conn: Connection) -> list[str]:
+    """Where pgvector is installed and the protected relation is migrated, inside the caller's
+    transaction, as the migration login: keep the embeddings' column (``embed_pending`` fills
+    it), make ``data.search_vectors`` answer nothing and take the read role's grant on
+    ``data.chunk_vectors_v`` away. Returns what it changed.
 
     It changes only what differs from what it would make: a second run, or two at once, change
     nothing, and the table is never rewritten. The extension's schema is looked up and named
     in every reference, never taken from a search path. It never installs the extension. A
     lock it waits for longer than ``LOCK_WAIT`` raises ``SearchSetupError``; the caller's
-    transaction then rolls back, so nothing is half made. A migration login that may not hand
-    the view to its owner changes nothing and logs, on one line, the grant to run: the upgrade
-    goes on, and a database without the view searches by words alone until it is run."""
+    transaction then rolls back, so nothing is half made. Where the read role still reads the
+    previous release's view and the migration login may not act as that view's owner, it
+    raises ``SearchSetupError`` naming the grant to run: the upgrade fails rather than leave
+    that view readable."""
     try:
         before = _bound_lock_wait(conn)
         conn.execute(text(_STEP_LOCK))
-        state = _State.model_validate(conn.execute(text(_STATE)).mappings().one())
-        if state.schema_name is None or not state.searched:
+        found = conn.execute(text(_STATE), {"reader": reader_role()}).mappings().one()
+        state = _State.model_validate(found)
+        if state.schema_name is None or not state.protected:
             why = (
                 "the data store's search is not migrated here"
                 if state.schema_name is not None
                 else "pgvector is not installed here"
             )
             log.info("search_by_meaning_unavailable", why=why)
-            return False
+            return []
         schema = state.schema_name
-        if state.view != _expected_view() and (grant := _missing_lend(conn)):
+        if state.view_read and (grant := _missing_lend(conn)):
             owner = view_owner_role()
-            log.warning(
-                "search_by_meaning_unavailable",
-                why=f"the migration login may not hand the search by meaning's view to {owner}, "
-                "so the step changed nothing",
-                hint=f"as a superuser or an admin of {owner}, run {grant}; then migrate again",
+            raise SearchSetupError(
+                "view_owner",
+                f"The migration login may not act as {owner}, which owns {VECTORS_VIEW}, so "
+                f"the migrate step could not revoke SELECT on it from {reader_role()} and "
+                f"changed nothing. As a superuser or an admin of {owner}, run {grant}; then "
+                "migrate again.",
             )
-            return False
         made = [
             *_grant_usage(conn, schema),
+            *_make_function(conn, state.function),
+            *_close_view(conn, state.view_read),
             *_add_column(conn, schema, state.column_type),
-            *_make_view(conn, state.view),
-            *_make_function(conn, schema, state.function),
         ]
         conn.execute(text("SELECT set_config('lock_timeout', :v, true)"), {"v": before})
-        log.info("search_by_meaning_ready", made=made, schema=schema)
-        return True
+        log.info("search_by_meaning_step", made=made, schema=schema)
+        return made
     except DBAPIError as exc:
         if sql_state(exc) != "55P03":
             raise
         raise SearchSetupError(
             "lock_timeout",
-            "The search by meaning was not added: another session held an object it changes "
-            "for longer than the migrate step waits. Nothing was changed; migrate again.",
+            "Another session held an object the migrate step changes for longer than the step "
+            "waits. Nothing was changed; migrate again.",
         ) from exc
 
 

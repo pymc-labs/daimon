@@ -406,6 +406,97 @@ tool_rules	ToolRules	ToolRulesAnyClicker	violates:RunAuthorized	61	-	unsafe: a n
 tool_rules	ToolRules	ToolRulesBlindUpsert	violates:NoResurrection	553	-	unsafe: a save from before a clear restores the rule
 tool_rules	ToolRules	ToolRulesSaveIfLost	violates:SaveFollowsSettlement	534	-	unsafe: a click that lost to expiry or Deny still saves a rule
 # ---- upstream session cleanup when create_ma_session fails after sessions.create ----
+# ---- data_lifecycle ----
+data_lifecycle	Lifecycle	Lifecycle	clean	1528248	-	the design: retire, resume, purge, publish, a reader, 2 workers, a crash, 3 operator commands
+data_lifecycle	Lifecycle	LifecycleRetireOnlyPublication	violates:NoWriteAfterRetireOrPurge	358	-	retire changes only publication; the lease and fence know nothing of it
+data_lifecycle	Lifecycle	LifecycleLeaseOnly	violates:NoWriteAfterRetireOrPurge	513	-	retire moves the lease number but a take after it is not checked against the state
+data_lifecycle	Lifecycle	LifecycleGenOnly	violates:NoWriteAfterRetireOrPurge	501	-	the lifecycle number in the fence and no state check at take: a take after retire writes
+data_lifecycle	Lifecycle	LifecycleLifeOnly	violates:NoWriteAfterRetireOrPurge	965	-	the state checked at take and fence alone, no lease move at retire: a worker that read before a retire writes after the resume
+data_lifecycle	Lifecycle	LifecyclePurgeNotTerminal	violates:PurgeIsTerminal	449	-	resume is allowed from purging
+data_lifecycle	Lifecycle	LifecyclePublishAnyState	violates:PurgeCannotRepublish	498	-	publish's UPDATE has no state guard: a purge is published
+data_lifecycle	Lifecycle	LifecyclePurgeStateOnly	violates:PurgeOfWhatWasShown	36	-	purge checks the state, not the lifecycle number the operator was shown
+data_lifecycle	Lifecycle	LifecycleReadAnyState	violates:ReadsStartOnlyWhenReadable	9	-	a read may start on a retired source
+data_lifecycle	Lifecycle	LifecycleReadSpansRetire	violates:ReadSpansRetire	143	-	witness: a read begun before retire finishes after it (the narrow promise)
+data_lifecycle	Lifecycle	LifecycleProgress	clean	37164	-	liveness: a purge begun finishes (WF on its batches)
+data_lifecycle	Lifecycle	LifecycleRepublish	clean	37164	-	liveness: a resumed source can be published again
+# ---- data_copy ----
+data_copy	CopyLease	CopyLeaseAbsenceDeletes	violates:NoDeleteWithoutEvidence	129	-	absence from a listing taken as deletion
+data_copy	CopyLease	CopyLeaseConsumeAll	violates:ConsumedMarkerHeld	431	-	a commit that consumes marks newer than its read
+data_copy	CopyLease	CopyLeaseDropUnstored	violates:NoHistorySkipped	4309	-	marks dropped for days not yet stored
+data_copy	CopyLease	CopyLeaseEarlyHead	violates:NoHistorySkipped	2500	-	the room head written before its days
+data_copy	CopyLease	CopyLeaseGoneRefused	violates:DeletedThreadHidden	6834	-	a refused check on a deleted thread clears its mark
+data_copy	CopyLease	CopyLeaseKnownSkipped	violates:NoHistorySkipped	19572	-	a known thread whose head moved is skipped
+data_copy	CopyLease	CopyLeaseListRefused	violates:ThreadNeverLost	1124	-	a refused listing moves the archived mark
+data_copy	CopyLease	CopyLeaseMarkFirst	violates:ThreadNeverLost	72	-	the listing mark before found threads
+data_copy	CopyLease	CopyLeaseNoFence	violates:LostLeaseCommitsNothing	1314	-	a write that does not check the lease number
+data_copy	CopyLease	CopyLeaseOneWorker	clean	2676284	-	the design: 2 events, crash, deadline, a refusal
+data_copy	CopyLease	CopyLeaseOverlapWitness	violates:NoOverlap	89	-	witness: a slow run overlaps the next
+data_copy	CopyLease	CopyLeaseProgress	clean	46335	-	the rewalk finishes across continuations (1 worker, 1 event, deadline, refusal)
+data_copy	CopyLease	CopyLeaseRestartRewalk	violates:RewalkFinishes	~16823	-	a rewalk that restarts at each take
+data_copy	CopyLease	CopyLeaseStaleOverwrite	violates:ConsumedMarkerHeld	11117	-	a slow worker's old day over a newer one
+data_copy	CopyLease	CopyLeaseTwoWorkers	clean	10401932	-	the design: 2 workers, 1 event, crash, lease expiry, a refusal
+data_copy	MarkFlush	MarkFlush	clean	210830	-	failed flushes kept and merged, overflow to the whole room counted with the batch in flight, a crash, shutdown; marks while unreadable, publish
+data_copy	MarkFlush	MarkFlushCollapseEdit	violates:DeleteKept	18	-	overflow collapses to an edit
+data_copy	MarkFlush	MarkFlushCrash	violates:NoCrashLoss	32	-	witness: a delete lost with the process
+data_copy	MarkFlush	MarkFlushDropFailed	violates:DeleteKept	144	-	a failed batch dropped
+data_copy	MarkFlush	MarkFlushPendingOnlyLimit	violates:BoundedMemory	93	-	the limit counts only what waits, not the batch in flight
+data_copy	MarkFlush	MarkFlushExitDropsInFlight	violates:CleanExitLosesNothing	549	-	shutdown exits once nothing waits, dropping the batch in flight
+data_copy	MarkFlush	MarkFlushDropUnpublished	violates:ShownDeleteKept	481	-	marks dropped while the source is unreadable, then publish
+data_copy	MarkFlush	MarkFlushWindow	violates:HiddenFromEvent	5	-	witness: hiding starts at the mark's commit
+data_copy	ReadFence	ReadFenceBoundary	violates:NoReadAfterDiscord	89086	-	witness: Discord's event to main's commit stays open
+data_copy	ReadFence	ReadFenceFirstRead	violates:FirstReadWaitsForMain	5355	-	witness: the first read after publish uses the directory already live
+data_copy	ReadFence	ReadFenceFromPublish	clean	1630520	-	the alternative: counting starts at publication (the first read waits for main)
+data_copy	ReadFence	ReadFence	clean	4840102	-	open, rows, then release under main's helper; counting on and off; a lapse; publication in the read's own check
+data_copy	ReadFence	ReadFenceMainToday	violates:NoReadAfterMainHandled	15255	-	main before the counter: a close in place writes nothing
+data_copy	ReadFence	ReadFenceNone	violates:NoReadAfterMainHandled	17781	-	the slice's directory check alone
+data_copy	ReadFence	ReadFenceNoRelease	violates:NoReleaseAfterLapse	88825	-	a direct entry with main bound and no check after the rows
+data_copy	ReadFence	ReadFencePublishFirst	violates:NoReadAfterMainHandled	12517	-	a publication from a main read made before counting
+data_copy	ReadFence	ReadFenceRelease	violates:NoReleaseAfterMainHandled	190571	-	witness: main's commit between the release's statement and its return
+data_copy	ReadFence	ReadFenceSampleFirst	violates:NoReleaseAfterLapse	381669	-	the release's time taken before its statement
+data_copy	ReadFence	ReadFenceStopCounting	violates:NoReadAfterMainHandled	40010	-	counting stops when Demo chat is turned off
+data_copy	RoomWalk	RoomWalkAnySeq	violates:DeleteHidden	47508	-	the walk's end clears a newer mark
+data_copy	RoomWalk	RoomWalk	clean	168452	-	whole-room marks: out-of-order days, continuations, a second mark
+data_copy	RoomWalk	RoomWalkCommitted	violates:DeleteHidden	12796	-	a walk covering days up to the scan position only
+data_copy	RoomWalk	RoomWalkInMemory	violates:RoomMarkCleared	~1066	-	the walk's position kept in the run's memory
+data_copy	RoomWalk	RoomWalkNoReset	violates:DeleteHidden	66646	-	a restarted walk resumes where it got to
+data_copy	RoomWalk	RoomWalkProgress	clean	1172	-	the walk finishes across continuations
+data_copy	CopyDebt	CopyDebt	clean	7100793	-	debts per parent and per refused day; a parent dropped, back, first seen late; a restart; publish at the boundary
+data_copy	CopyDebt	CopyDebtDelete	clean	9250501	-	the same with a deleted parent: only 10003 or a complete listing clears a debt
+data_copy	CopyDebt	CopyDebtProgress	clean	645936	-	liveness: every debt on a readable parent is paid, with a stuck listing (weak fairness)
+data_copy	CopyDebt	CopyDebtProgressDelete	clean	1071395	-	liveness: the same with a deleted parent and no stuck listing
+data_copy	CopyDebt	CopyDebtGlobalMark	violates:ThreadNeverLost	630	-	one listing mark for the source, cleared over the current inventory only
+data_copy	CopyDebt	CopyDebtNewFromMark	violates:UpToDateIsTrue	189	-	a parent first seen late is taken as listed through now
+data_copy	CopyDebt	CopyDebtRefusedDay	violates:UpToDateIsTrue	2075	-	a refused re-check day moves the position with no mark
+data_copy	CopyDebt	CopyDebtHeldBit	violates:UpToDateOwesNothing	57	-	status from the last run's stored result
+data_copy	CopyDebt	CopyDebtNoMargin	violates:ThreadNeverLost	1033	-	the listing asks from the mark with no margin for Discord's clock
+data_copy	CopyDebt	CopyDebtPublish	clean	929557	-	publish against two of the chat process's marks, a refused listing, a move, a crash, a tick at any moment, and the first copy's room
+data_copy	CopyDebt	CopyDebtPublishRoom	clean	2637258	-	the same with one mark and one change to the first copy's room or the server
+data_copy	CopyDebt	CopyDebtRoomBack	clean	3510646	-	the first copy's room out of the listing and back, its access or the server's lost and back, a new day, emptied or its newest message deleted, against a mark, a move and a crash
+data_copy	CopyDebt	CopyDebtRoomBackRefused	clean	1191541	-	the same with a refused read in place of the move
+data_copy	CopyDebt	CopyDebtPublishProgress	clean	672053	-	liveness: a started source copies until it could be published, with a move and a change to the first copy's room (weak fairness)
+data_copy	CopyDebt	CopyDebtPublishProgressMoves	clean	180680	-	liveness: the same with two moves of a parent and no change to the first copy's room
+data_copy	CopyDebt	CopyDebtPublishUnlocked	violates:PublishedAtBoundary	46	-	publish's debt check with no lock against the mark writer
+data_copy	CopyDebt	CopyDebtDropUnpublished	violates:PublishedAtBoundary	40	-	marks dropped while the source is unreadable
+data_copy	CopyDebt	CopyDebtShadowIdle	violates:CanPublish	~1	-	the worker schedules only published sources
+data_copy	CopyDebt	CopyDebtPublishClockAtStart	violates:PublishedAtBoundary	101	-	publish's check reads the re-check's due time by its transaction's start, before the lock
+data_copy	CopyDebt	CopyDebtFirstCopyRefused	violates:PublishedAtBoundary	67	-	the first copy ends with a refused room not scanned to its head
+data_copy	CopyDebt	CopyDebtInferFromInventory	violates:PublishedAtBoundary	157	-	the first copy ends over the inventory as it now is, after a room it started left it
+data_copy	CopyDebt	CopyDebtInferEmpty	violates:PublishedAtBoundary	197	-	a room with a position and no newest message taken as scanned
+data_copy	CopyDebt	CopyDebtCannotReadAny	violates:PublishedAtBoundary	43	-	any refusal, not only no access, ends a room as cannot-read
+data_copy	CopyDebt	CopyDebtScannedAnyHead	violates:PublishedAtBoundary	21439	-	a scanned room counts as done whatever head the run's inventory lists
+data_copy	CopyDebt	CopyDebtNoneRead	violates:PublishedAtBoundary	571	-	an empty inventory of a server with channels publishes: only the rooms listed count
+data_copy	CopyDebt	CopyDebtServerEndsRooms	violates:PublishedAtBoundary	1047	-	a server-wide no-access answer ends every room as cannot-read, with no question before the first copy ends
+data_copy	CopyDebt	CopyDebtNoServerCheck	violates:PublishedAtBoundary	8752	-	the first copy ends with no server-wide question first, confirming a no-access answer the server's loss gave
+data_copy	CopyDebt	CopyDebtCheckNoRevert	violates:PublishedAtBoundary	14523	-	a refused server-wide question stops the source and leaves the no-access ends as they are
+data_copy	CopyDebt	CopyDebtRevertSameRun	violates:PublishedAtBoundary	16835	-	only the no-access ends of the run whose question is refused go back
+data_copy	CopyDebt	CopyDebtServerBackAnyTime	violates:PublishedAtBoundary	8880	-	witness: the bot leaves the server and returns between two server-wide questions
+data_copy	CopyDebt	CopyDebtThreadCannot	clean	7064	-	a found thread the bot loses and gets back: its row waits, is read again, and the copy publishes
+data_copy	CopyDebt	CopyDebtThreadPendingOwed	violates:CanPublish	~6420	-	a found thread the bot cannot read keeps its row owed
+data_copy	CopyDebt	CopyDebtThreadNeverRetried	violates:Heals	~6327	-	a found thread the bot cannot read is never read again
+data_copy	CopyDebt	CopyDebtRecheckNoPending	violates:Heals	~6976	-	a thread the daily re-check cannot read gets no found row and is never read again
+data_copy	CopyDebt	CopyDebtHeadNotEnd	violates:HeadProven	5	-	a page short of the room's end records the listed head
+data_copy	CopyDebt	CopyDebtHeadAfter	violates:HeadProven	84	-	the head is read after the scan's last page
+data_copy	CopyDebt	CopyDebtHeadRead	violates:CanPublish	~347	-	the head is the newest message read, and Discord's pointer stays on a deleted one
 session_create_cleanup	SessionCreateCleanup	CleanupSafe	clean	48	-	create_ma_session archives its session on a failure in the lookup window; every caller archive and the adopt path keep the invariants
 session_create_cleanup	SessionCreateCleanup	CleanupSafeReplay	clean	65	-	fixed rule with a replayed recorded create, row-named or not: the window archives it only when no row names it, and never an adopted session
 session_create_cleanup	SessionCreateCleanup	CleanupReplayUnconditional	violates:WindowNeverArchivesNamed	10	-	rejected rule: the window archives a replayed session without asking whether a row names it
@@ -417,3 +508,21 @@ session_create_cleanup	SessionCreateCleanup	CleanupCallerNoCleanup	violates:NoOr
 session_create_cleanup	SessionCreateCleanup	CleanupAmbiguousCommit	violates:NoArchiveNamed	22	-	residual: a commit that lands but raises makes the caller archive a session its row names
 session_create_cleanup	SessionCreateCleanup	CleanupWitnessWindow	violates:NoWindowCleanup	8	-	witness: the window cleanup is reachable
 session_create_cleanup	SessionCreateCleanup	CleanupWitnessSuccess	violates:NoCreatedSuccess	21	-	witness: a created session reaches a committed row
+data_copy	ReadReady	ReadReady	clean	640320	-	every reader invariant; per-room readiness, publish keeps guard and order
+data_copy	ReadReady	ReadReadyOpenWaits	clean	528716	-	a room opening waits for in-flight mark writers (the switchable alternative)
+data_copy	ReadReady	ReadReadySourceFlag	clean	640320	-	readiness from the source flag is safe but not live
+data_copy	ReadReady	ReadReadyHealthyOpens	clean	512	-	a stuck room beside a finished one: the finished one opens
+data_copy	ReadReady	ReadReadyPostOpens	clean	2080	-	a forum post opens from the forum's own fact
+data_copy	ReadReady	ReadReadyOpenWindow	violates:OpenOrdered	5042	-	a room opening after publication has the ordinary pre-mark-commit window
+data_copy	ReadReady	ReadReadyEarlyScanned	violates:NoReadBeforeEnd	494	-	a room marked scanned before its records are complete
+data_copy	ReadReady	ReadReadyMissingOnReader	violates:NoReadBeforeEnd	65	-	the predicate missing on one reader
+data_copy	ReadReady	ReadReadyNoParent	violates:NoChildOfUnreadable	4280	-	a thread ready without its parent's state
+data_copy	ReadReady	ReadReadyPublishAnyState	violates:NeverOpenedWhenClosed	97	-	publish without the lifecycle guard opens a retired or purging source
+data_copy	ReadReady	ReadReadyNoResumeReset	violates:NoUnmarkedSeen	35578	-	a resume that does not reset positions
+data_copy	ReadReady	ReadReadyPublishUnlocked	violates:PublishOrdered	4322	-	publish without the work row lock overtakes a mark writer
+data_copy	ReadReady	ReadReadyAskerNotice	violates:NoticeWithinAudience	14	-	a notice scoped to the asker names a room of nobody else's
+data_copy	ReadReady	ReadReadyRecordsNotice	violates:NoticeHonest	13	-	a notice taken from the records misses a room never found
+data_copy	ReadReady	ReadReadyNoFirstCopyNotice	violates:NoticeWhileFirstCopy	30549	-	a notice from the audience's rooms alone is silent while the first copy is open and the audience is complete
+data_copy	ReadReady	ReadReadySourceFlagStuck	violates:HealthyOpens	~512	-	readiness from the source flag: a finished room never opens beside a stuck one
+data_copy	ReadReady	ReadReadyPostNeedsParent	violates:PostOpens	~2080	-	a post waits for its forum's scan position, which a forum never has
+data_copy	ReadReady	ReadReadyForumClearedByFailure	violates:NoChildOfUnreadable	9937	-	an ordinary failure of the forum's listing clears its no-access fact: the posts read again with no proof

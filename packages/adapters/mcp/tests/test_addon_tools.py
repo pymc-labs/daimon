@@ -202,11 +202,11 @@ async def workspace(store_db: DataDb) -> AsyncIterator[Notes]:
     """A new workspace of the test world with alice's and bob's direct chats, and nothing of
     the notes family yet: no file, no binding, no link."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         dms = {"alice": ALICES_DM, "bob": BOBS_DM}
-        yield Notes(main, store, owner, await _stored_world(main, store, owner, dms))
+        yield Notes(main, store, owner, (await _stored_world(main, store, owner, dms=dms))[0])
     finally:
         await owner.dispose()
         await store.dispose()
@@ -458,13 +458,13 @@ async def test_two_workspaces_naming_one_connection_read_through_their_own_bindi
     put her in the same group. Each operator bound it to another endpoint: each workspace's
     alice reads her own workspace's notes, from an adapter built with its own settings."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     built = Built()
     answers: list[str] = []
     try:
         for endpoint in ("notes://demo", "notes://demo-2"):
-            w = Notes(main, store, owner, await _stored_world(main, store, owner))
+            w = Notes(main, store, owner, (await _stored_world(main, store, owner))[0])
             await w.apply()
             await w.bind(endpoint=endpoint)
             await w.link("alice")

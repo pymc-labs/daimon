@@ -23,6 +23,7 @@ import structlog.contextvars
 from daimon.adapters.discord import theme, workflow_asks, workflow_cards
 from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
 from daimon.adapters.discord.attachments import prepare_attachments, video_attachments
+from daimon.adapters.discord.audience_directory import DirectoryHook
 from daimon.adapters.discord.audience_rest import reader_from_settings
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
@@ -37,6 +38,7 @@ from daimon.adapters.discord.context import (
     forwarded_lines,
 )
 from daimon.adapters.discord.continuation_dispatch import dispatch_pending_continuations
+from daimon.adapters.discord.data_changes import DataChanges, watch_data_changes
 from daimon.adapters.discord.document_versions import (
     DocumentVersions,
     SweepOwner,
@@ -787,6 +789,8 @@ class DaimonBot(commands.Bot):
         intents: discord.Intents,
         http_client: HTTPClient | None = None,
         clock: Callable[[], datetime] | None = None,
+        data_changes: DataChanges | None = None,
+        directory: DirectoryHook | None = None,
     ) -> None:
         # Member lists load in the background (MemberSync), so ready is never held for them.
         super().__init__(command_prefix=[], intents=intents, chunk_guilds_at_startup=False)  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
@@ -921,11 +925,17 @@ class DaimonBot(commands.Bot):
         self._committed_message_ids: set[str] = set()
         self._orphans_retired: bool = False
         self._audience_sync = AudienceSync(
-            self.runtime.sessionmaker, reader=reader_from_settings(self.runtime.settings)
+            self.runtime.sessionmaker,
+            reader=reader_from_settings(self.runtime.settings),
+            directory=directory,
         )
-        # Room-fact withdrawals come from the raw gateway events, before discord.py's
-        # cache and before any handler (see `watch_gateway`).
-        watch_gateway(self._connection.parsers, self._audience_event)  # pyright: ignore[reportPrivateUsage]
+        # Room-fact withdrawals, and edits and deletes for the data copy, come from the raw
+        # gateway events, before discord.py's cache and before any handler (see
+        # `watch_gateway` and `data_changes`).
+        parsers = self._connection.parsers  # pyright: ignore[reportPrivateUsage]
+        watch_gateway(parsers, self._audience_event)
+        self.data_changes = data_changes
+        watch_data_changes(parsers, data_changes)
         self._audience_renewal: asyncio.Task[None] | None = None
         self._member_sync = MemberSync(self.runtime.sessionmaker, audience=self._audience_sync)
         self._member_reload: asyncio.Task[None] | None = None

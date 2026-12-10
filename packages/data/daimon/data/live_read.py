@@ -11,14 +11,16 @@ fetched, a binding whose namespace or label groups cannot be written as holder k
    result of more than ``MAX_FETCHED_ITEMS`` is refused whole;
 2. keeps each item whose shape keeps to the interface (``checked``) and drops the rest,
    counted;
-3. in one short transaction, opens the audience's read context with no stored record
-   (``open_for``), which reads the facts of everyone it decides for in one statement, and
-   checks it. When the family's binding or the asker's account at the tool changed during
+3. in one short transaction, opens the audience's read context through the store's one read
+   entry (``read_for``), which reads the facts of everyone it decides for in one statement
+   and reads no stored record here. When the family's binding or the asker's account at the
+   tool changed during
    the fetch, the items came from elsewhere or are someone else's: all are dropped
    (``discarded``). Otherwise each item is decided by the one predicate under those facts
    (``readable``), so a group or reader line changed meanwhile is simply applied, and only
-   then are ``MAX_ITEMS`` and ``MAX_RESULT_BYTES`` applied, to what may be shown. The
-   receipt is written and committed in that transaction;
+   then are ``MAX_ITEMS`` and ``MAX_RESULT_BYTES`` applied, to what may be shown. Once the
+   read entry's last check has passed, the receipt is written and committed in that
+   transaction;
 4. returns what it let out (``Shown``). Nothing fetched is returned before the commit.
 
 ``add_on_code`` is the one boundary around everything that runs an add-on's code or steps
@@ -64,9 +66,8 @@ from daimon.core.ids import AccountId, HolderKey, IdentityRef, InvalidId
 from daimon.data.store import (
     CallReceipt,
     ReceiptItem,
-    check_read_context,
     commit_with_receipt,
-    open_for,
+    read_for,
     stale_reads,
     write_read_receipt,
 )
@@ -179,24 +180,23 @@ class Shown:
 async def live_call(engine: AsyncEngine, request: LiveRead) -> Shown:
     """Fetch, check, decide, record and commit one live read, in that order. Raises
     ``AddonFailed`` when a step inside ``add_on_code`` fails (nothing is recorded: the
-    caller's wrapper writes ``failed``), ``StaleRead`` when the audience expired or the
-    directory moved past it (nothing is recorded), and ``ReceiptNotWritten`` when the receipt
-    or its commit fails (nothing is let out)."""
+    caller's wrapper writes ``failed``), ``StaleRead`` when the directory, main's facts or the
+    per-room rule moved past the audience (nothing is recorded), and ``ReceiptNotWritten``
+    when the receipt or its commit fails (nothing is let out)."""
     with add_on_code(request.family, request.tool):
         kept = await _kept(request)
     audience, call = request.audience, request.receipt
     async with stale_reads(), engine.connect() as conn:
-        facts, epochs = await open_for(conn, audience, now=audience.use_time(), records=False)
-        await check_read_context(conn)
-        with add_on_code(request.family, request.tool):
-            outcome, released = _decided(request, kept, facts)
+        async with read_for(conn, audience, clock=audience.use_time) as opened:
+            with add_on_code(request.family, request.tool):
+                outcome, released = _decided(request, kept, opened.facts)
         await write_read_receipt(
             conn,
             call,
             outcome=outcome,
             items=[why for _, why in released],
-            epochs=epochs,
-            file_revision=facts.revision,
+            epochs=opened.epochs,
+            file_revision=opened.facts.revision,
         )
         await commit_with_receipt(conn, call)
     return Shown(outcome, tuple(item for item, _ in released))

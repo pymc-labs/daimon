@@ -15,6 +15,7 @@ test_publication.py`: no marimo and no jail). The caller's identity is seeded, a
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import importlib.util
 import json
@@ -30,7 +31,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, cast, get_args
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -39,22 +40,26 @@ import pytest
 import pytest_asyncio
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.demo_ports import DemoPorts, Retry
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import demo_workspace, notebook_undo
 from daimon.adapters.mcp.tools import notebook as notebook_tools
-from daimon.adapters.mcp.tools import notebook_undo
 from daimon.adapters.mcp.tools import publish as publish_tools
 from daimon.adapters.mcp.tools import receipted as receipted_module
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
-    ATTEMPTS,
     MOVING,
     NO_MATCH,
+    NOT_A_PERIOD,
     NOTHING,
+    QUERY_SHORTENED,
     READ_TOOL,
+    REFRESHING,
+    SEARCH_TOO_WIDE,
     UNDO_TOOL,
+    caller_of,
     read_for_caller,
     register_demo_workspace_tools,
     rename_for_caller,
@@ -67,10 +72,12 @@ from daimon.core import session_update_ops
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
     AccessPolicyUnreadable,
+    AgentRule,
     ChannelRule,
     TenantAccessPolicy,
 )
 from daimon.core.audience import AudienceContext, room_holder, scope
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.changes import (
     ALREADY_UNDONE,
     CHANGED_MEANWHILE,
@@ -88,9 +95,11 @@ from daimon.core.features.snapshot import deployment_on
 from daimon.core.features.tool_gate import gated_tools, server_gate_key
 from daimon.core.ids import (
     AccountId,
+    HolderKey,
     IdentityRef,
     Platform,
     RecordId,
+    RoomKey,
     TenantId,
     check_room,
     discord_room,
@@ -115,37 +124,66 @@ from daimon.core.session_snapshot import (
 from daimon.core.session_update_ops import AppliedOps, apply_update_ops
 from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
 from daimon.core.stores.account_identities import Link, link_account
-from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow, TurnStarter
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+from daimon.core.stores.domain import (
+    AccountRow,
+    FeatureTarget,
+    Role,
+    TenantRow,
+    TurnOriginRow,
+    TurnStarter,
+)
+from daimon.core.stores.domain import (
+    Platform as OriginPlatform,
+)
+from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn_origin import turn_origin
+from daimon.data import read_tool
 from daimon.data.demo_edit import RENAME_DAY, TITLE_REFUSED, NewTitle, TitleState
-from daimon.data.embed import Embedder
-from daimon.data.read_tool import DemoRecord
+from daimon.data.read_tool import (
+    ANY_TIME,
+    COPYING,
+    HIDDEN,
+    NOT_COPIED_YET,
+    UNAVAILABLE,
+    UNREADABLE,
+    DemoRead,
+    DemoRecord,
+    Period,
+)
 from daimon.data.store import (
+    MAX_QUERY,
+    RELEASE_INPUTS,
     CallReceipt,
+    Coverage,
+    MainMoved,
     StaleRead,
     embed_pending,
-    has_vector_search,
     reader_role,
     use_role_prefix,
 )
-from daimon.testing.data_template import build_template, drop_template
-from daimon.testing.data_world import DataDb, make_world, stored_receipts
+from daimon.testing.data_search import has_vectors, leave_previous_search_by_meaning
+from daimon.testing.data_template import build_template, drop_template, superuser
+from daimon.testing.data_world import DataDb, World, make_world, stored_receipts
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
-from daimon.testing.sources.chat_world import NOW, Publication, at, publish, run
-from daimon.testing.sources.made_up_chat import MadeUpChat
+from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
+from daimon.testing.sources.made_up_chat import MadeUpChat, MadeUpRoom
 from daimon.testing.world import WORLD
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
 from mcp import types as mt
+from mux.contracts.ids import ModelRef, Scope
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
     NotHandled,
@@ -154,7 +192,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_ma_handler,
 )
 from pydantic import BaseModel, HttpUrl, SecretStr
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -164,6 +202,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
+from structlog.testing import capture_logs
 
 from .harness import auth_identity
 
@@ -180,10 +219,14 @@ DAYS = {
 }
 #: The channels each person reads, as the directory would say, by their user id.
 HELD = {"1001": (TEAM, GENERAL, ALICES_DM), "1002": (GENERAL,)}
+#: The rooms the directory holds: no thread, as Discord's directory holds none.
+ROOMS = frozenset(discord_room(GUILD, channel) for channel in DAYS)
 #: A day's title line: its title, then its number in brackets.
 HOST_SECRET = "test-secret"
 """The notebook host harness's admin secret, which Daimon also signs upload links with."""
 TITLE_LINE = re.compile(r"^(.+) \(day ([0-9a-f-]{36})\)$", re.MULTILINE)
+#: The builds a call makes at most while the directory moves under it.
+ATTEMPTS = Retry().attempts
 
 
 #: A rename's reply: what changed, then that rename, its number in brackets for the tools.
@@ -210,19 +253,42 @@ def shown(channel: str) -> str:
 @dataclass
 class FakeStore:
     """The data side: the directory's answer for each asker, main's policy as the store reads
-    it in the read's transaction, how many reads go stale before one is not, and the outcome
-    of each receipt written after a call that ended without one."""
+    it in the read's transaction, and the reads that go stale before one is not, each by its
+    cause (None: the directory or the content moved, else how main's facts moved), and the
+    outcome of each receipt written after a call that ended without one. ``directory`` is what
+    `check_directory` raises for a place the directory holds no audience for (None: it is
+    current). The call's clock is ``t``, which only a wait or a test moves."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
-    stale: int = 0
+    stale: list[str | None] = field(default_factory=list[str | None])
+    directory: str | None = None
     asked: list[AskedFrom] = field(default_factory=list[AskedFrom])
+    checked: list[TenantId] = field(default_factory=list[TenantId])
     policy_reads: int = 0
+    coverage: Coverage = field(default_factory=Coverage)
     reads: list[AudienceContext] = field(default_factory=list[AudienceContext])
     settled: list[str] = field(default_factory=list[str])
+    periods: list[Period] = field(default_factory=list[Period])
+    t: float = 0.0
+    slept: list[float] = field(default_factory=list[float])
+
+    def clock(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.t += seconds
+
+    async def check_directory(
+        self, engine: AsyncEngine, tenant_id: TenantId, *, clock: Callable[[], datetime]
+    ) -> None:
+        self.checked.append(tenant_id)
+        if self.directory is not None:
+            raise MainMoved(self.directory)  # type: ignore[arg-type]
 
     async def build_audience(
         self,
-        engine: AsyncEngine,
+        bind: AsyncEngine | AsyncConnection,
         tenant_id: TenantId,
         asked: AskedFrom,
         *,
@@ -231,15 +297,14 @@ class FakeStore:
     ) -> AudienceContext | None:
         self.asked.append(asked)
         channels = HELD.get(asked.user_id)
-        if channels is None or asked.platform != "discord":
+        if channels is None or asked.platform != "discord" or asked.place() not in ROOMS:
             return None
         return AudienceContext(
             tenant_id=tenant_id,
             asker=person_identity("discord", asked.guild, asked.user_id),
-            place=discord_room(asked.guild, asked.channel_id, asked.thread_id),
+            place=asked.place(),
             held=frozenset(room_holder(discord_room(asked.guild, c)) for c in channels),
             at=now,
-            valid_until=now + timedelta(minutes=10),
             generation=1,
             clock=clock,
             built=clock(),
@@ -251,6 +316,23 @@ class FakeStore:
         self.policy_reads += 1
         return self.policy
 
+    async def read(
+        self,
+        engine: AsyncEngine,
+        audience: AudienceContext | None,
+        *,
+        receipt: CallReceipt,
+        limit: int = 20,
+        query: str | None = None,
+        period: Period = ANY_TIME,
+    ) -> DemoRead:
+        self.periods.append(period)
+        assert audience is not None
+        records = await self.read_records(
+            engine, audience, receipt=receipt, limit=limit, query=query
+        )
+        return DemoRead(records, self.coverage)
+
     async def read_records(
         self,
         engine: AsyncEngine,
@@ -259,15 +341,14 @@ class FakeStore:
         receipt: CallReceipt,
         limit: int = 20,
         query: str | None = None,
-        embedder: Embedder | None = None,
     ) -> list[DemoRecord]:
         """As the store's read entry: main's rule read on the read's own connection, then the
         days of the rooms left, those whose text holds the query's words when there is one,
         with the call's receipt taken as committed."""
         self.reads.append(audience)
         if self.stale:
-            self.stale -= 1
-            raise StaleRead("the directory moved")
+            cause = self.stale.pop(0)
+            raise StaleRead("the directory moved") if cause is None else MainMoved(cause)  # type: ignore[arg-type]
         if audience.room_rule is not None:
             async with engine.connect() as conn:
                 rule = await audience.room_rule(conn, audience.use_time())
@@ -286,12 +367,22 @@ class FakeStore:
         return DemoPorts(
             build_audience=self.build_audience,
             room_policy=self.room_policy,
-            read_records=self.read_records,
+            read=self.read,
+            check_directory=self.check_directory,
             settle_receipt=self.settle_receipt,
+            clock=self.clock,
+            sleep=self.sleep,
         )
 
 
-SETTINGS = Settings.model_validate({"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}})
+_DEPLOYMENT = {
+    "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
+    "data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"},
+}
+#: A deployment with a data store, where Demo chat is On unless a workspace turns it Off.
+SETTINGS = Settings.model_validate(_DEPLOYMENT | {"features": {"demo_workspace": "on"}})
+#: The same deployment with Demo chat Off unless a workspace turns it On.
+DEMO_OFF = Settings.model_validate(_DEPLOYMENT)
 
 
 @pytest_asyncio.fixture
@@ -308,15 +399,14 @@ def runtime(
     sessionmaker: async_sessionmaker[AsyncSession],
     engine: AsyncEngine,
     ports: DemoPorts,
-    embedder: Embedder | None = None,
+    settings: Settings = SETTINGS,
 ) -> McpRuntime:
     return McpRuntime(
         session_factory=sessionmaker,
         client=AsyncAnthropic(api_key="test"),
-        settings=SETTINGS,
+        settings=settings,
         deployment_default=DeploymentDefault(),
         data_engine=engine,
-        data_embedder=embedder,
         demo=ports,
     )
 
@@ -326,12 +416,20 @@ class Workspace:
     tenant: TenantRow
     members: dict[str, AccountRow]
 
-    def auth(self, name: str, session: str | None, platform: str = "discord") -> AuthIdentity:
-        """The call's identity, as a chat turn's token gives it."""
+    def auth(
+        self,
+        name: str,
+        session: str | None,
+        platform: str = "discord",
+        agent: str = AGENT,
+        **claims: object,
+    ) -> AuthIdentity:
+        """The call's identity, as a chat turn's token gives it, executing as ``agent``."""
         return auth_identity(
             self.members[name].id, self.tenant.id, role=Role.USER, platform=platform,
             chat_session_id=session, token_jti=uuid.uuid4(),
-            chat_agent_id=derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT),
+            chat_agent_id=derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=agent),
+            **claims,
         )  # fmt: skip
 
 
@@ -364,14 +462,19 @@ async def asking(
     thread: str | None = None,
     platform: str = "discord",
     started_by: TurnStarter | None = "person",
+    public_thread: bool = False,
+    agent: str = AGENT,
 ) -> AsyncIterator[TurnOriginRow]:
-    """A live turn of ``name`` in ``place`` as a chat adapter records it: started by a person
-    unless ``started_by`` says otherwise (None: an origin that records no starter)."""
+    """A live turn of ``name`` in ``place`` as a chat adapter records it, answered by
+    ``agent``: started by a person unless ``started_by`` says otherwise (None: an origin that
+    records no starter), in ``thread`` if one is named, public only where ``public_thread``
+    records the platform's word (false, the column's default, is also a row written before the
+    field was recorded)."""
     async with turn_origin(
         sessionmaker, tenant_id=ws.tenant.id, account_id=ws.members[name].id, platform=platform,
-        parent_channel_id=place, thread_id=thread or place, responder_ma_agent_id=AGENT,
+        parent_channel_id=place, thread_id=thread or place, responder_ma_agent_id=agent,
         responder_name="daimon", role=Role.USER, chat_session_id=session, sender_foreign=False,
-        shared_channel=False, started_by=started_by,
+        shared_channel=False, started_by=started_by, public_thread=public_thread,
     ) as origin:  # fmt: skip
         async with sessionmaker.begin() as db:
             # Main's own flag says a person started it in every case: the starter decides.
@@ -413,21 +516,337 @@ async def test_the_tool_reads_for_the_asker_the_turn_origin_names(
     assert len(store.asked) == 3, "no live turn: nothing is built"
 
 
-async def test_the_tool_reads_again_when_the_directory_moves_under_it(
+async def test_the_tool_says_what_is_missing_after_what_it_found(
     db_session: AsyncSession,
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
 ) -> None:
-    """A read that meets a moved directory or content is dropped and the audience built again;
-    when every attempt meets one, the answer says the demo chat was changing. Never an error,
-    never part of a read."""
+    """The product path of the notice: each of the four causes is one sentence after the
+    records. An empty newest read while part is still being copied says so first, then that
+    nothing is copied yet; an empty match says it matched nothing, then what is missing, never
+    that the copy is empty."""
+    ws, store = await workspace(db_session), FakeStore()
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        auth = ws.auth("bob", "s-bob")
+        assert await read_for_caller(rt, auth) == shown(GENERAL)
+        for cause, line in (
+            (Coverage(copying=True), COPYING),
+            (Coverage(cannot=True), UNREADABLE),
+            (Coverage(hidden=True), HIDDEN),
+            (Coverage(absent=True), UNAVAILABLE),
+        ):
+            store.coverage = cause
+            assert await read_for_caller(rt, auth) == f"{shown(GENERAL)}\n\n{line}"
+        store.coverage = Coverage(copying=True, cannot=True, hidden=True, absent=True)
+        assert (await read_for_caller(rt, auth)).splitlines()[-4:] == [
+            COPYING,
+            UNREADABLE,
+            HIDDEN,
+            UNAVAILABLE,
+        ]
+        assert await read_for_caller(rt, auth, query="nothing says this by words") == "\n".join(
+            [NO_MATCH, COPYING, UNREADABLE, HIDDEN, UNAVAILABLE]
+        )
+        store.coverage = Coverage(copying=True)
+        empty = await read_for_caller(rt, auth, limit=0)  # the fake store gives no day
+        assert empty == f"{COPYING}\n{NOT_COPIED_YET}"
+        assert (
+            await read_for_caller(rt, auth, query="nothing says this") == f"{NO_MATCH}\n{COPYING}"
+        )
+        store.coverage = Coverage()
+        assert await read_for_caller(rt, auth, limit=0) == NOTHING
+
+
+_REPO = Path(__file__).resolve().parents[4]
+_THIS = "packages/adapters/mcp/tests/test_demo_workspace_tool.py::"
+_READY = "packages/data/tests/test_room_readiness.py::"
+#: Each sentence of the read tool's description that tells the agent what to say, mapped to the
+#: tests that prove the result gives it those words. A new such sentence fails
+#: `test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests` until it is listed.
+READ_CLAIMS: dict[str, tuple[str, ...]] = {
+    "Lines after the days say what part of the history is missing here": (
+        f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
+        f"{_READY}test_each_cause_is_told_on_its_own",
+        f"{_READY}test_a_notice_names_only_what_the_audience_may_read",
+        f"{_READY}test_a_first_copy_still_running_is_told_to_every_reader_of_its_source",
+        f"{_READY}test_a_room_found_later_is_told_to_every_reader_until_it_is_copied",
+        f"{_READY}test_a_room_that_opens_between_the_content_and_the_notice_is_still_told_of",
+    ),
+    "If nothing comes back, say that nothing they may read here matches": (
+        f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
+    ),
+}
+
+
+async def test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests() -> None:
+    source = Path(cast(str, demo_workspace.__file__)).read_text()
+    [doc] = [
+        ast.get_docstring(node) or ""
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "read_demo_records"
+    ]
+    sentences = re.split(r"(?<=[.!?])\s+", " ".join(doc.split()))
+    claims = [s for s in sentences if re.search(r"\bsay\b", s)]
+    unmapped = [claim for claim in claims if not any(key in claim for key in READ_CLAIMS)]
+    assert not unmapped, f"map these sentences to the tests that back them: {unmapped}"
+    for key, node_ids in READ_CLAIMS.items():
+        assert any(key in claim for claim in claims), f"stale claim: {key!r}"
+        for node_id in node_ids:
+            path, name = node_id.split("::")
+            assert f"def {name}(" in (_REPO / path).read_text(), f"{node_id} backs {key!r}"
+
+
+@pytest.mark.parametrize(
+    ("stale", "moved", "answer", "outcome"),
+    [
+        (ATTEMPTS - 1, "moved", shown(GENERAL), "passed"),
+        (ATTEMPTS, "moved", REFRESHING, "refused"),
+        (ATTEMPTS, None, MOVING, "moving"),
+    ],
+    ids=["caught up", "main moving", "directory moving"],
+)
+async def test_the_tool_reads_again_when_the_directory_moves_under_it(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    stale: int,
+    moved: str | None,
+    answer: str,
+    outcome: str,
+) -> None:
+    """A read that meets a moved directory, content or main's facts is dropped and the audience
+    built again, after 0.5, 1.0 and 1.5 s. When every build meets main's facts moving, the
+    answer is that room permissions are changing; when they meet only the directory or the
+    content, that the demo chat was changing. Never an error, never part of a read, and one
+    log line."""
+    ws, store = await workspace(db_session), FakeStore(stale=[moved] * stale)
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs:
+            assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == answer
+    assert len(store.asked) == len(store.reads) == ATTEMPTS, "built anew for each read"
+    assert store.slept == [0.5, 1.0, 1.5]
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["builds"], line["wait_requested_s"]) == (outcome, ATTEMPTS, 3.0)
+    assert line["cause"] == ("stale" if moved is None else moved)
+
+
+async def test_the_last_cause_decides_the_answer(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """Main's facts moved for the first builds and the directory for the last: the answer is
+    the demo chat's, and the other way round it is the refusal."""
     ws = await workspace(db_session)
-    for stale, answer in ((ATTEMPTS - 1, shown(GENERAL)), (ATTEMPTS, MOVING)):
-        store = FakeStore(stale=stale)
+    answers: list[str] = []
+    for first, last in (("moved", None), (None, "lapsed")):
+        store = FakeStore(stale=[first] * (ATTEMPTS - 1) + [last])
         rt = runtime(sessionmaker, data_engine, store.ports())
-        async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{stale}"):
-            assert await read_for_caller(rt, ws.auth("bob", f"s-{stale}")) == answer
-        assert len(store.asked) == len(store.reads) == ATTEMPTS, "built anew for each read"
+        async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{first}"):
+            answers.append(await read_for_caller(rt, ws.auth("bob", f"s-{first}")))
+    assert answers == [MOVING, REFRESHING]
+
+
+@pytest.mark.parametrize(
+    ("build_s", "overrun_s", "builds"),
+    [(1.2, 0.0, 2), (0.0, 3.0, 1)],
+    ids=["slow builds", "a wait that overruns"],
+)
+async def test_no_build_starts_past_the_refresh_budget(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    build_s: float,
+    overrun_s: float,
+    builds: int,
+) -> None:
+    """Main's facts keep moving. Builds of 1.2 s: the second ends at 2.9 s, and a wait of
+    1.0 s would start a third past 3.5 s. A first wait of 0.5 s that takes 3.5 s (a stalled
+    loop) ends at the bound. Either way no build starts past 3.5 s, and the call is refused."""
+    ws, store = await workspace(db_session), FakeStore(stale=["moved"] * ATTEMPTS)
+    build, sleep = store.build_audience, store.sleep
+
+    async def slow(*args: object, **kwargs: object) -> AudienceContext | None:
+        store.t += build_s
+        return await build(*args, **kwargs)  # type: ignore[arg-type]
+
+    async def overrunning(seconds: float) -> None:
+        await sleep(seconds)
+        store.t += overrun_s
+
+    ports = replace(store.ports(), build_audience=slow, sleep=overrunning)
+    rt = runtime(sessionmaker, data_engine, ports)
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == REFRESHING
+    assert (len(store.asked), store.slept) == (builds, [0.5])
+
+
+async def test_a_place_missing_reads_nothing_and_a_directory_behind_is_refused(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """bob asks in a room the directory holds no audience for. While the directory holds
+    main's facts as they stand, the room is simply missing and he reads nothing; while it does
+    not, he is told room permissions are changing, after the waits, as a read would be."""
+    ws = await workspace(db_session)
+    answers: list[tuple[str, int]] = []
+    for directory in (None, "lapsed"):
+        store = FakeStore(directory=directory)
+        rt = runtime(sessionmaker, data_engine, store.ports())
+        async with asking(sessionmaker, ws, "bob", "299", f"s-{directory}"):
+            answers.append((await read_for_caller(rt, ws.auth("bob", f"s-{directory}")),
+                            len(store.checked)))  # fmt: skip
+        assert store.reads == []
+    assert answers == [(NOTHING, 1), (REFRESHING, ATTEMPTS)]
+
+
+def _march(day: int) -> datetime:
+    return datetime(2026, 3, day, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("since", "until", "read"),
+    [
+        ("2026-03-01", "2026-03-31", Period(_march(1), datetime(2026, 4, 1, tzinfo=UTC))),
+        ("2026-03-05", "2026-03-05", Period(_march(5), _march(6))),
+        (None, " 2026-03-05 ", Period(None, _march(6))),
+        ("", None, ANY_TIME),
+        ("last spring", None, None),
+        ("2026-03-06", "2026-03-05", None),
+        ("2026-02-30", None, None),
+        (None, "9999-12-31", None),
+    ],
+    ids=[
+        "a month",
+        "one day",
+        "until alone",
+        "blank",
+        "words",
+        "reversed",
+        "no such day",
+        "past the calendar",
+    ],
+)
+async def test_a_period_is_read_by_whole_days_and_one_that_is_not_a_date_is_sent_back(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    since: str | None,
+    until: str | None,
+    read: Period | None,
+) -> None:
+    """``since`` and ``until`` are dates, both days included. Anything else is sent back to
+    the agent before any read, with what to correct; it asks the person only when their
+    period is unclear."""
+    ws, store = await workspace(db_session), FakeStore()
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        answer = await read_for_caller(rt, ws.auth("bob", "s-bob"), since=since, until=until)
+    assert store.periods == ([] if read is None else [read])
+    assert (answer == NOT_A_PERIOD) is (read is None)
+    if read is None:
+        assert store.asked == []
+
+
+async def test_a_long_query_says_only_its_first_part_was_searched(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """A query longer than a search takes is searched by its first part (`read_demo`), and the
+    answer says so after what was found; a query of that length says nothing."""
+    ws = await workspace(db_session)
+    answers: list[str] = []
+    for query in ("x" * MAX_QUERY, "x" * (MAX_QUERY + 1)):
+        rt = runtime(sessionmaker, data_engine, FakeStore().ports())
+        async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{len(query)}"):
+            answers.append(await read_for_caller(rt, ws.auth("bob", f"s-{len(query)}"), 5, query))
+    assert answers == [NO_MATCH, f"{NO_MATCH}\n{QUERY_SHORTENED}"]
+
+
+async def test_a_read_of_copied_history_is_bounded_whole_by_its_deadline(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """One deadline bounds every read, search or not, building included: a deadline already
+    past starts no build; a build that never returns is cut off (here after 0.05 s); work that
+    returns after the deadline is dropped; each says the read took too long. A deadline met
+    while waiting for room permissions is that refusal instead: a wait that would end past it
+    is not started, and one that stalls is cut off at it, its time so far counted."""
+    ws = await workspace(db_session)
+    never = asyncio.Event()
+
+    async def stuck(*args: object, **kwargs: object) -> AudienceContext | None:
+        await never.wait()
+        return None
+
+    def stalling(store: FakeStore) -> Callable[[float], Awaitable[None]]:
+        async def sleep(seconds: float) -> None:
+            store.t += 0.02
+            await never.wait()
+
+        return sleep
+
+    def late_read(store: FakeStore) -> Callable[..., Awaitable[DemoRead]]:
+        async def read(*args: object, **kwargs: object) -> DemoRead:
+            store.t += 15.0
+            return await store.read(*args, **kwargs)  # type: ignore[arg-type]
+
+        return read
+
+    got: dict[str, tuple[str, str, int, float]] = {}
+    for case in ("past", "stuck build", "late work", "late wait", "stalled wait"):
+        waits = case in ("late wait", "stalled wait")
+        store = FakeStore(stale=["moved"] * ATTEMPTS) if waits else FakeStore()
+        ports = replace(store.ports(), deadline_s={"past": 0.0, "stuck build": 0.05}.get(case, 1.0))
+        if case == "stuck build":
+            ports = replace(ports, build_audience=stuck)
+        if case == "late work":
+            ports = replace(ports, read=late_read(store), deadline_s=15.0)
+        if case == "stalled wait":
+            ports = replace(
+                ports, sleep=stalling(store), retry=Retry(waits=(0.01,)), deadline_s=0.05
+            )
+        rt = runtime(sessionmaker, data_engine, ports)
+        async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{case}"):
+            with capture_logs() as logs:
+                answer = await read_for_caller(rt, ws.auth("bob", f"s-{case}"))
+        [line] = [e for e in logs if e["event"] == "demo.read"]
+        got[case] = (answer, line["outcome"], line["builds"], line["wait_measured_s"])
+    assert got == {
+        "past": (SEARCH_TOO_WIDE, "too_wide", 0, 0.0),
+        "stuck build": (SEARCH_TOO_WIDE, "too_wide", 1, 0.0),
+        "late work": (SEARCH_TOO_WIDE, "too_wide", 1, 0.0),
+        "late wait": (REFRESHING, "refused", 2, 0.5),
+        "stalled wait": (REFRESHING, "refused", 1, 0.02),
+    }
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_a_read_that_fails_unexpectedly_still_ends_in_one_line(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    error: type[BaseException],
+) -> None:
+    """An error the tool does not expect, or the call cancelled, goes up as it is, after the
+    read's one log line, which names the error's type and never its message."""
+    ws, store = await workspace(db_session), FakeStore()
+
+    async def fails(*args: object, **kwargs: object) -> AudienceContext | None:
+        raise error("a private detail")
+
+    rt = runtime(sessionmaker, data_engine, replace(store.ports(), build_audience=fails))
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs, pytest.raises(error):
+            await read_for_caller(rt, ws.auth("bob", "s-bob"))
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["err_type"], line["builds"]) == ("error", error.__name__, 1)
+    assert "a private detail" not in str(line)
 
 
 #: A room rule: team may be read only by a conversation inside it.
@@ -441,8 +860,10 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
 ) -> None:
     """team's readers are limited to conversations inside it, so the live channel tool reads
     team only from a turn in team. Its stored days follow the same rule, read by the store in
-    the read's transaction: alice reads them in team and not from her DM. A rule that cannot
-    be read refuses the call for now, the same words for everyone."""
+    the read's transaction: alice reads them in team and not from her DM. Where an agent rule
+    keeps the agent the call executes as to another room, an agent the lookup cannot find
+    reads nothing, as the agent found would. A rule that cannot be read refuses the call for
+    now, the same words for everyone."""
     ws, store = await workspace(db_session), FakeStore(policy=TEAM_INSIDE)
     rt = runtime(sessionmaker, data_engine, store.ports())
     answers: dict[str, str] = {}
@@ -451,6 +872,16 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
             answers[place] = await read_for_caller(rt, ws.auth("alice", f"s-{place}"))
     assert "team 2026-12-05" in titles(answers[TEAM])
     assert titles(answers[ALICES_DM]) == ["alice-dm 2026-12-05", "general 2026-12-05"]
+
+    kept_elsewhere = TenantAccessPolicy(
+        channel_rules={"299": ChannelRule(readers="own", writers="own")},
+        agent_rules={AGENT: AgentRule(runs_in=("299",))},
+    )
+    rt = runtime(sessionmaker, data_engine, FakeStore(policy=kept_elsewhere).ports())
+    async with asking(sessionmaker, ws, "alice", ALICES_DM, "s-not-found"):
+        # No such self-hosted agent, and the provider is not asked.
+        unfound = ws.auth("alice", "s-not-found", anthropic_disabled=True)
+        assert await read_for_caller(rt, unfound) == NOTHING
 
     async def unreadable(
         conn: AsyncConnection, tenant_id: TenantId, *, now: datetime
@@ -487,12 +918,12 @@ async def test_main_limiting_a_room_binds_the_next_read_on_the_stores_connection
     starts, or after the tool settles who asks and before its read, the limit binds that
     call: alice, asking from her DM, reads team's day before it and not after."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     team = WORLD.team.rsplit(":", 1)[1]
     limited = TenantAccessPolicy(channel_rules={team: ChannelRule(readers="inside")})
     try:
-        ws = await _stored_world(main, store, owner)
+        ws, _ = await _stored_world(main, store, owner)
 
         async def limit(policy: TenantAccessPolicy) -> None:
             async with main.begin() as other:
@@ -533,56 +964,285 @@ async def test_main_limiting_a_room_binds_the_next_read_on_the_stores_connection
     assert answers == [everything, everything[:2], everything[:2]]
 
 
-async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
-    """Everything real, with the made-up embedder. The words to look for are the only thing
-    the caller adds: who asks and from where still come from the turn origin. alice, in her
-    DM, is shown the day whose words match first, then the rest she may read by meaning; bob,
-    in general, never gets alice's DM or team's day, whatever he looks for."""
+@dataclass(frozen=True)
+class Rig:
+    """The stored world as one case of the release test changes it: main's sessions, the
+    store's world, the server's people, its agent's name, and the store's login apart from
+    the read's own connection."""
+
+    main: async_sessionmaker[AsyncSession]
+    world: World
+    ws: Workspace
+    agent: str
+    directory: AsyncEngine
+
+    async def policy(self, policy: TenantAccessPolicy) -> None:
+        async with self.main.begin() as session:
+            await set_access_policy(session, tenant_id=self.ws.tenant.id, policy=policy)
+
+    async def feature(self, key: str, value: str | None) -> None:
+        """Set ``key`` at the workspace, or clear it there (None) so it inherits."""
+        target = FeatureTarget("workspace")
+        async with self.main.begin() as session:
+            if value is None:
+                await clear_feature_value(
+                    session, tenant_id=self.ws.tenant.id, target=target, key=key
+                )
+            else:
+                await set_feature_value(
+                    session, tenant_id=self.ws.tenant.id, target=target, key=key, value=value,
+                    set_by=None, surface="chat",
+                )  # fmt: skip
+
+    async def main_state(self, sql: str, **params: object) -> None:
+        for statement in sql.split("; "):
+            await self.world.as_owner(
+                f"{statement} WHERE tenant_id = :t", {"t": self.world.tenant_id, **params}
+            )
+
+
+async def _team_narrow(rig: Rig) -> None:
+    """Main's facts say team is narrow, which only the audience hold makes a limit."""
+    rooms = {
+        str(201 + n): StoredRoom(RoomFacts(contained=n == 0, narrow=n == 0)) for n in range(12)
+    }
+    rooms[ALICES_DM] = StoredRoom(RoomFacts(contained=False, narrow=False))
+    async with rig.main.begin() as session:
+        await publish_facts(
+            session, tenant_id=rig.ws.tenant.id, rooms=rooms, now=NOW,
+            fresh_until=NOW + timedelta(hours=1),
+        )  # fmt: skip
+    await rig.world.main_publishes(fresh_until=None)
+
+
+@dataclass(frozen=True)
+class Change:
+    """A change of one input of a read, committed after the read's content and before its
+    release: alice, asking in ``place``, may no longer read team's day, or Demo chat is Off
+    for her. ``before`` sets up what it changes. Demo chat starts On at the workspace, or at
+    the deployment with no workspace value where ``deployment_on``."""
+
+    commit: Callable[[Rig], Awaitable[None]]
+    before: Callable[[Rig], Awaitable[None]] | None = None
+    deployment_on: bool = False
+    place: str = ALICES_DM
+
+
+async def _agent_made_another_rooms_own(rig: Rig, *, found: bool = True) -> None:
+    """The agent's rule runs it only in room 299, whose readers are its own agents; not
+    ``found``, it is archived too, so the lookup of the agent the call executes as fails."""
+    await rig.policy(
+        TenantAccessPolicy(
+            channel_rules={"299": ChannelRule(readers="own", writers="own")},
+            agent_rules={rig.agent: AgentRule(runs_in=("299",))},
+        )
+    )
+    if not found:
+        await rig.main_state("UPDATE selfhosted_agents SET archived_at = now()")
+
+
+async def _team_removed(rig: Rig) -> None:
+    """The directory's own login removes team, on a connection of its own."""
+    async with rig.directory.begin() as conn:
+        await scope(conn, rig.world.tenant_id)
+        await conn.execute(text("DELETE FROM dir_rooms WHERE room_key = :r"), {"r": WORLD.team})
+
+
+#: Each input of ``RELEASE_INPUTS``, by how a case changes it. A new input fails at collection
+#: until it has a case here.
+RELEASE_CHANGES: dict[str, dict[str, Change]] = {
+    "directory": {"team removed": Change(_team_removed)},
+    "main_mark": {
+        "a change folded in place": Change(
+            lambda rig: rig.main_state("UPDATE discord_audience_state SET changes = changes + 1")
+        )
+    },
+    "main_withdrawal": {
+        "a withdrawal and a recovery": Change(
+            lambda rig: rig.main_state(
+                "UPDATE discord_audience_state SET complete = false, generation = generation + 1; "
+                "UPDATE discord_audience_state SET complete = true, generation = generation + 1"
+            )
+        )
+    },
+    "main_freshness": {
+        "past fresh_until": Change(
+            lambda rig: rig.main_state("UPDATE discord_audience_state SET fresh_until = :f", f=NOW)
+        )
+    },
+    "channel_rules": {"team inside": Change(lambda rig: rig.policy(TEAM_INSIDE))},
+    "own_readers": {
+        "team, asked in, kept to its own agents": Change(
+            lambda rig: rig.policy(
+                TenantAccessPolicy(channel_rules={TEAM: ChannelRule(readers="own", writers="own")})
+            ),
+            place=TEAM,
+        )
+    },
+    "agent_rules": {
+        "the agent made another room's own": Change(_agent_made_another_rooms_own),
+        "the agent made another room's own, and not found": Change(
+            lambda rig: _agent_made_another_rooms_own(rig, found=False)
+        ),
+    },
+    "audience_hold": {
+        "turned on": Change(lambda rig: rig.feature("audience_hold", "on"), before=_team_narrow)
+    },
+    "demo_workspace": {
+        "the workspace's On set Off": Change(lambda rig: rig.feature("demo_workspace", "off")),
+        "no workspace value, then Off": Change(
+            lambda rig: rig.feature("demo_workspace", "off"), deployment_on=True
+        ),
+        "the workspace's On cleared to the deployment's Off": Change(
+            lambda rig: rig.feature("demo_workspace", None)
+        ),
+    },
+}
+RELEASE_CASES = [(name, case) for name in RELEASE_INPUTS for case in RELEASE_CHANGES[name]]
+
+
+@pytest.mark.parametrize(
+    ("name", "case"),
+    [*RELEASE_CASES, ("", "nothing")],
+    ids=[*map("/".join, RELEASE_CASES), "nothing"],
+)
+async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
+    store_db: DataDb, monkeypatch: pytest.MonkeyPatch, name: str, case: str
+) -> None:
+    """Everything real, through the tool: alice asks in her DM, or in team, executing as a
+    self-hosted agent, and reads team's day among hers. Each input of who may read what is
+    changed after the read's content and before its release, and the read releases nothing:
+    the tool, building once, says the history was changing, or that room permissions are, or
+    gives Demo chat's refusal. With nothing changed she reads all three days."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store, directory = store_db.engine(connections=1), store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
+    change = RELEASE_CHANGES[name][case] if name else None
     try:
-        ws = await _stored_world(main, store, owner)
-        async with store.connect() as conn:
-            by_meaning = await has_vector_search(conn)
+        ws, world = await _stored_world(main, store, owner)
+        agent = await SelfHostedAgents(main).create(
+            Scope(tenant_id=str(ws.tenant.id), account_id=str(ws.members["alice"].id),
+                  principal_id="test", authorization_id="test"),
+            AgentSpec(name="local-agent", model=ModelRef(provider="selfhosted", id="m")),
+            key="local-agent",
+        )  # fmt: skip
+        rig = Rig(main, world, ws, "local-agent", directory)
+        deployment_on = change is not None and change.deployment_on
+        if not deployment_on:
+            await rig.feature("demo_workspace", "on")
+        if change is not None and change.before is not None:
+            await change.before(rig)
+        settings = SETTINGS if deployment_on else DEMO_OFF
+        real = read_tool._read  # pyright: ignore[reportPrivateUsage]
+
+        async def then_change(conn: AsyncConnection, *args: object) -> DemoRead:
+            got = await real(conn, *args)  # type: ignore[arg-type]
+            assert "team 2026-12-05" in [r.title for r in got.records], "let in to team's day"
+            if change is not None:
+                await change.commit(rig)
+            return got
+
+        monkeypatch.setattr(read_tool, "_read", then_change)
+        rt = runtime(
+            main, store, DemoPorts(now=lambda: NOW, retry=Retry(attempts=1)), settings=settings
+        )
+        place = ALICES_DM if change is None else change.place
+        async with asking(main, ws, "alice", place, "s-alice", agent=agent.ref.id):
+            auth = ws.auth("alice", "s-alice", agent=agent.ref.id, anthropic_disabled=True)
+            try:
+                answer = await read_for_caller(rt, auth)
+            except ToolError as refused:
+                answer = str(refused)
+    finally:
+        for engine in (owner, store, directory):
+            await engine.dispose()
+    if change is None:
+        assert titles(answer) == ["alice-dm 2026-12-05", "general 2026-12-05", "team 2026-12-05"]
+    elif name == "demo_workspace":
+        assert answer.startswith("Demo chat is turned off here")
+    else:
+        assert answer in (MOVING, REFRESHING)
+
+
+async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
+    """Everything real. The words to look for are the only thing the caller adds: who asks and
+    from where still come from the turn origin. alice, in her DM, is shown the day whose words
+    match; bob, in general, never gets alice's DM or team's day, whatever he looks for. The
+    search is by words, on a database that still has the previous release's search by meaning
+    (its migrate step did not run): no statement the store is sent names it."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    sent: list[str] = []
+
+    def log(*args: object) -> None:
+        sent.append(str(args[2]))
+
+    event.listen(store.sync_engine, "before_cursor_execute", log)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        if await has_vectors(store):
+            await leave_previous_search_by_meaning(owner)
         async with asking(main, ws, "alice", ALICES_DM, "s-alice-numbers"):
             plain = runtime(main, store, DemoPorts(now=lambda: NOW))
             numbers = days_by_title(
                 await read_for_caller(plain, ws.auth("alice", "s-alice-numbers"), 20)
             )
         answers: dict[str, str] = {}
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         for name, place in (("alice", ALICES_DM), ("bob", GENERAL)):
             for query in ("in team", "alice-dm", "nothing says this"):
-                for embedder in (None, MadeUpEmbedder()):
-                    rt = runtime(main, store, DemoPorts(now=lambda: NOW), embedder)
-                    session = f"s-{name}-{query}-{embedder is None}"
-                    async with asking(main, ws, name, place, session):
-                        answer = await read_for_caller(rt, ws.auth(name, session), 5, query)
-                    answers[f"{name} {query} {'by meaning' if embedder else 'by words'}"] = answer
+                session = f"s-{name}-{query}"
+                async with asking(main, ws, name, place, session):
+                    answer = await read_for_caller(rt, ws.auth(name, session), 5, query)
+                answers[f"{name} {query}"] = answer
     finally:
         await owner.dispose()
         await store.dispose()
+    assert [s for s in sent if re.search("search_vectors|chunk_vectors_v", s)] == []
     team = f"team 2026-12-05 (day {numbers['team 2026-12-05']})\n10:00 alice: in team"
-    assert answers["alice in team by words"] == team
-    assert answers["alice nothing says this by words"] == NO_MATCH
+    assert answers["alice in team"] == team
+    assert answers["alice nothing says this"] == NO_MATCH
     for query in ("in team", "alice-dm", "nothing says this"):
-        assert answers[f"bob {query} by words"] == NO_MATCH
-    if not by_meaning:  # where the database cannot search by meaning, the embedder adds nothing
-        words = {k: v for k, v in answers.items() if k.endswith("by words")}
-        assert words == {
-            k[: -len("by meaning")] + "by words": v
-            for k, v in answers.items()
-            if k.endswith("by meaning")
-        }
-        return
-    assert answers["alice in team by meaning"].startswith(team + "\n\n")
-    assert titles(answers["alice in team by meaning"]) == [
-        "alice-dm 2026-12-05",
-        "general 2026-12-05",
-        "team 2026-12-05",
-    ]
-    for query in ("in team", "alice-dm", "nothing says this"):
-        assert titles(answers[f"bob {query} by meaning"]) == ["general 2026-12-05"]
+        assert answers[f"bob {query}"] == NO_MATCH
+
+
+#: In place of the newest read, a statement that runs far past any read's deadline, named so
+#: the server's list of running statements can find it.
+_SLOW_READ = "SELECT gen_random_uuid() AS id, 'slow' AS title, pg_sleep(60)::text AS text"
+
+
+async def test_a_read_cut_off_by_its_deadline_leaves_no_statement_running(
+    store_db: DataDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Everything real, with a deadline of 0.5 s and a store whose read sleeps for a minute:
+    the person is told the read took too long, and the database stops the statement at once;
+    it is not left running for its minute."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    monkeypatch.setattr(read_tool, "NEWEST", _SLOW_READ)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW, deadline_s=0.5))
+        async with asking(main, ws, "alice", ALICES_DM, "s-slow"):
+            answer = await read_for_caller(rt, ws.auth("alice", "s-slow"))
+        assert answer == SEARCH_TOO_WIDE
+        running = 1
+        async with superuser(store_db.template.server, store_db.name) as su:
+            for _ in range(20):  # at most a second, at once where the statement is stopped
+                running = (await su.execute(text(_STILL_RUNNING), {"q": "pg_sleep(60)"})).scalar()
+                if not running:
+                    break
+                await asyncio.sleep(0.05)
+        assert running == 0, "the cut-off read still runs in the database"
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+_STILL_RUNNING = """SELECT count(*) FROM pg_stat_activity
+ WHERE state = 'active' AND pid <> pg_backend_pid() AND position(:q IN query) > 0"""
 
 
 @dataclass(frozen=True)
@@ -651,13 +1311,13 @@ async def _directory_down(
 
 async def _always_stale(
     engine: AsyncEngine,
-    audience: AudienceContext,
+    audience: AudienceContext | None,
     *,
     receipt: CallReceipt,
     limit: int = 20,
     query: str | None = None,
-    embedder: Embedder | None = None,
-) -> list[DemoRecord]:
+    period: Period = ANY_TIME,
+) -> DemoRead:
     raise StaleRead("the directory moved")
 
 
@@ -669,7 +1329,7 @@ async def _changed_meanwhile(
 
 #: What of the store breaks for a call (``Ask.broken``).
 BROKEN: dict[str, Callable[[DemoPorts], DemoPorts]] = {
-    "stale": lambda ports: replace(ports, read_records=_always_stale),
+    "stale": lambda ports: replace(ports, read=_always_stale),
     "directory": lambda ports: replace(ports, build_audience=_directory_down),
     "changed": lambda ports: replace(ports, run_change=_changed_meanwhile),
 }
@@ -703,11 +1363,11 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     default) never reaches the tool and leaves none."""
     ask, left = CALLS[case]
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     real = DemoPorts(now=lambda: NOW)
     try:
-        ws = await _stored_world(main, store, owner)
+        ws, _ = await _stored_world(main, store, owner)
         rt = runtime(main, store, BROKEN[ask.broken](real) if ask.broken else real)
         auth = ws.auth(ask.name, "s-ask" if ask.platform else None, platform=ask.platform)
         async with AsyncExitStack() as turn:
@@ -796,10 +1456,10 @@ async def test_a_call_whose_receipt_cannot_be_written_releases_and_changes_nothi
     receipt says ``failed``, with no item. team's day keeps the title it had before the call,
     and the journal holds no new change of it. The undo undoes a rename made before."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
-        ws = await _stored_world(main, store, owner)
+        ws, _ = await _stored_world(main, store, owner)
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         auth = ws.auth("alice", "s-fail")
         async with asking(main, ws, "alice", ALICES_DM, "s-fail"):
@@ -883,10 +1543,10 @@ async def test_a_refusal_whose_receipt_cannot_be_written_is_not_recorded(
     receipt is kept. The time allowed is cut short so the test never waits it out."""
     monkeypatch.setattr(receipted_module, "SETTLE_SECONDS", 0.2)
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
-        ws = await _stored_world(main, store, owner)
+        ws, _ = await _stored_world(main, store, owner)
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         async with UNSETTLED[how](owner):
             answer = await read_for_caller(rt, ws.auth("bob", None, platform=""))
@@ -912,7 +1572,7 @@ async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
     nothing and journals nothing. After, a read's ``released`` receipt stands, with no second
     one."""
     owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine(pooled=True)
+    store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     real = DemoPorts(now=lambda: NOW)
     reached, hold = anyio.Event(), anyio.Event()
@@ -928,13 +1588,13 @@ async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
         receipt: CallReceipt,
         limit: int = 20,
         query: str | None = None,
-        embedder: Embedder | None = None,
-    ) -> list[DemoRecord]:
-        records: list[DemoRecord] = []
+        period: Period = ANY_TIME,
+    ) -> DemoRead:
+        read = DemoRead([], Coverage())
         if where == "a read after its receipt":
-            records = await real.read_records(engine, audience, receipt=receipt)
+            read = await real.read(engine, audience, receipt=receipt)
         await wait()
-        return records
+        return read
 
     async def held_rename(
         engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
@@ -942,7 +1602,7 @@ async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
         return await real.run_change(engine, replace(request, act=_Meanwhile(request.act, wait)))
 
     try:
-        ws = await _stored_world(main, store, owner)
+        ws, _ = await _stored_world(main, store, owner)
         before = await _team_day(store, ws)
         auth = ws.auth("alice", "s-cut")
         async with (
@@ -953,7 +1613,7 @@ async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
                 rt = runtime(main, store, replace(real, run_change=held_rename))
                 calls.start_soon(rename_for_caller, rt, auth, str(before.id), "Plan")
             else:
-                rt = runtime(main, store, replace(real, read_records=held))
+                rt = runtime(main, store, replace(real, read=held))
                 calls.start_soon(read_for_caller, rt, auth)
             await reached.wait()
             calls.cancel_scope.cancel()
@@ -974,13 +1634,19 @@ async def _stored_world(
     main: async_sessionmaker[AsyncSession],
     store: AsyncEngine,
     owner: AsyncEngine,
+    chat: MadeUpChat | None = None,
+    how: Publication | None = None,
     dms: Mapping[str, str] = MappingProxyType({"alice": ALICES_DM}),
-) -> Workspace:
+) -> tuple[Workspace, World]:
     """The test world's server as main records it, with alice's and bob's accounts, and the
-    store's directory and one stored day each of team, general and each direct chat of
-    ``dms`` (by its owner's name; alice's alone by default). The module's tests share one
-    database: the server is taken from a world an earlier test made."""
+    store's directory of ``chat``'s rooms published as ``how`` says, with one stored day each
+    of team, general and each direct chat of ``dms`` (by its owner's name; alice's alone by
+    default) besides what ``chat`` holds."""
     world = await make_world(store, owner=owner)
+    # The module's tests share one database: an earlier test's server gives up its id first.
+    await world.as_owner(
+        "UPDATE tenants SET external_id = id::text WHERE external_id = :g", {"g": WORLD.guild}
+    )
     await world.as_owner(
         "UPDATE tenants SET external_id = 'earlier-' || CAST(id AS text) "
         "WHERE external_id = :g AND id <> :t",
@@ -1003,16 +1669,149 @@ async def _stored_world(
                     account_id=members[name].id,
                 )  # fmt: skip
             )
-    chat = MadeUpChat()
+    chat = chat or MadeUpChat()
     direct = {WORLD.room(channel): name for name, channel in dms.items()}
     for key, name in direct.items():
         chat.add_room(key, f"{name}-dm", kind="dm")
     for key in (*direct, WORLD.team, WORLD.general):
         chat.say(key, at(5), "alice", f"in {chat.room(key).name}")
-    await publish(world, chat, Publication(readers={key: (name,) for key, name in direct.items()}))
+    how = how or Publication()
+    dm_readers = {key: (name,) for key, name in direct.items()}
+    await publish(world, chat, replace(how, readers={**how.readers, **dm_readers}))
     await run(world, chat)
     await embed_pending(store, MadeUpEmbedder(), world.tenant_id, limit=10)
-    return Workspace(tenant, members)
+    return Workspace(tenant, members), world
+
+
+FORUM = "213"
+#: A public thread of each kind, by its parent channel and its id: a new reply thread in
+#: general, team's plan-thread, archived on 5 December with a day said in it, and a post in a
+#: forum. Discord calls each public; the tool sees each as an origin in a thread of its parent.
+THREADS = {
+    "new thread": (GENERAL, "399"),
+    "archived thread": (TEAM, "301"),
+    "forum post": (FORUM, "499"),
+}
+#: A room rule: general may be read only by a conversation inside it.
+GENERAL_INSIDE = TenantAccessPolicy(channel_rules={GENERAL: ChannelRule(readers="inside")})
+
+
+async def _thread_world(
+    main: async_sessionmaker[AsyncSession], store: AsyncEngine, owner: AsyncEngine
+) -> tuple[Workspace, World, MadeUpChat, Publication]:
+    """The stored world with a forum that alice and bob read, and no thread the directory
+    holds: team's plan-thread is held back, as a thread not yet reconciled. Main limits
+    general's readers to conversations inside it."""
+    chat = MadeUpChat()
+    del chat.rooms_by_key[WORLD.t1]
+    forum = WORLD.room(FORUM)
+    chat.add_room(forum, "ideas")
+    chat.say(forum, at(5), "bob", "in ideas")
+    how = Publication(readers={forum: ("alice", "bob"), WORLD.room(ALICES_DM): ("alice",)})
+    ws, world = await _stored_world(main, store, owner, chat, how)
+    async with main.begin() as session:
+        await set_access_policy(session, tenant_id=ws.tenant.id, policy=GENERAL_INSIDE)
+    return ws, world, chat, how
+
+
+async def _reconcile_thread(world: World, chat: MadeUpChat, how: Publication) -> None:
+    """team's plan-thread is reconciled: a day said in it is copied, and the directory,
+    published again, holds it as a room that team's readers read."""
+    chat.rooms_by_key[WORLD.t1] = MadeUpRoom(WORLD.t1, WORLD.name_of(WORLD.t1))
+    chat.say(WORLD.t1, at(5, 14), "bob", "in plan-thread")
+    await run(world, chat)
+    await publish_rooms(world, chat, how)
+
+
+type Rooms = tuple[RoomKey, frozenset[HolderKey], tuple[frozenset[HolderKey], ...] | None]
+
+
+async def _rooms_of(rt: McpRuntime, auth: AuthIdentity, store: AsyncEngine) -> Rooms | None:
+    """What ``caller_of`` gives the call: the place, the rooms main's read rule leaves the
+    asker from there, and the readers every record must suit."""
+    caller = await caller_of(rt, auth, READ_TOOL)
+    if caller is None:
+        return None
+    audience = caller.audience
+    assert audience.room_rule is not None
+    async with store.begin() as conn:
+        rule = await audience.room_rule(conn, NOW)
+    readers = audience.room_readers
+    held = None if readers is None else tuple(reader.held for reader in readers)
+    return audience.place, audience.narrowed(rule).held, held
+
+
+async def test_through_the_tool_a_public_thread_reads_as_its_room(store_db: DataDb) -> None:
+    """Everything real, with main's rule that only a conversation inside general reads general.
+    For a new thread, an archived one and a forum post, before and after the thread is
+    reconciled, ``caller_of`` gives a question in the public thread exactly the place, rooms
+    and readers of the same question in its parent, and the tool reads the same days: general's
+    in general's thread and nowhere else, and the reconciled thread's once it is reconciled."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    shown: dict[tuple[str, str], list[str]] = {}
+    try:
+        ws, world, chat, how = await _thread_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        for stage in ("before", "after"):
+            if stage == "after":
+                await _reconcile_thread(world, chat, how)
+            for kind, (parent, thread) in THREADS.items():
+                got: dict[str, tuple[Rooms | None, str]] = {}
+                for where, in_thread in (("room", None), ("thread", thread)):
+                    session = f"s-{stage}-{kind}-{where}"
+                    async with asking(main, ws, "alice", parent, session, thread=in_thread,
+                                      public_thread=in_thread is not None):  # fmt: skip
+                        auth = ws.auth("alice", session)
+                        got[where] = (await _rooms_of(rt, auth, store),
+                                      await read_for_caller(rt, auth))  # fmt: skip
+                assert got["thread"] == got["room"], (stage, kind)
+                assert got["room"][0] is not None, (stage, kind)
+                shown[stage, kind] = titles(got["thread"][1])
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    general, plan = ["general 2026-12-05"], "plan-thread 2026-12-05"
+    assert shown["before", "new thread"] == shown["after", "new thread"] == general
+    assert shown["before", "archived thread"] == ["team 2026-12-05"]
+    assert shown["after", "archived thread"] == sorted([plan, "team 2026-12-05"])
+    assert shown["before", "forum post"] == ["ideas 2026-12-05", "team 2026-12-05"]
+    assert shown["after", "forum post"] == sorted([plan, "ideas 2026-12-05", "team 2026-12-05"])
+
+
+async def test_an_origin_recorded_public_reads_as_its_room_and_one_recorded_private_reads_nothing(
+    store_db: DataDb,
+) -> None:
+    """The platform's word on the origin decides. The same thread of each kind, recorded
+    public, reads as its room; recorded private (a private thread, or a row written before the
+    field was recorded) it is its own place, which the directory does not hold, as Discord's
+    holds no thread: ``caller_of`` gives nothing and the tool reads nothing."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    answers: dict[tuple[str, bool], str] = {}
+    try:
+        ws, _, _, _ = await _thread_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        for kind, (parent, thread) in THREADS.items():
+            for public in (True, False):
+                session = f"s-{kind}-{public}"
+                async with asking(main, ws, "alice", parent, session, thread=thread,
+                                  public_thread=public):  # fmt: skip
+                    auth = ws.auth("alice", session)
+                    assert (await caller_of(rt, auth, READ_TOOL) is None) is not public, (
+                        kind,
+                        public,
+                    )
+                    answers[kind, public] = await read_for_caller(rt, auth)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    for kind in THREADS:
+        assert answers[kind, False] == NOTHING, kind
+        assert answers[kind, True] != NOTHING, kind
+    assert titles(answers["new thread", True]) == ["general 2026-12-05"]
 
 
 async def test_the_undo_tool_takes_the_number_the_renames_reply_gave_and_only_its_maker_may(
@@ -1029,7 +1828,7 @@ async def test_the_undo_tool_takes_the_number_the_renames_reply_gave_and_only_it
     store = store_db.engine()
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
-        ws = await _stored_world(main, store, owner)
+        ws, _ = await _stored_world(main, store, owner)
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         mcp = FastMCP("demo")
         register_demo_workspace_tools(mcp, rt)
@@ -1146,7 +1945,7 @@ async def test_main_cannot_limit_a_room_while_a_rename_or_its_undo_holds_its_rul
     limited = TenantAccessPolicy(channel_rules={team: ChannelRule(readers="inside")})
     saves: list[str] = []
     try:
-        ws = await _stored_world(main, store, owner)
+        ws, _ = await _stored_world(main, store, owner)
 
         async def limit() -> None:
             try:
@@ -1209,7 +2008,7 @@ async def test_a_change_that_keeps_meeting_stale_reads_answers_as_a_missing_one(
     """When the attempts run out, a rename answers as for a day that is not there and an undo
     as for a change that is not there; only a read says the demo chat was changing. Each
     attempt builds the caller anew."""
-    ws, store = await workspace(db_session), FakeStore(stale=ATTEMPTS)
+    ws, store = await workspace(db_session), FakeStore(stale=[None] * ATTEMPTS)
 
     async def stale_rename(
         engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
@@ -1281,39 +2080,51 @@ async def linked_and_grouped(
         assert written
 
 
-#: Each path the demo chat is not built for, and why a call from it reads nothing. A Discord
-#: room or DM, asked by a person, is the one path built.
-NOT_BUILT: dict[str, tuple[str, TurnStarter | None, str]] = {
-    "slack": ("slack", "person", "the directory knows Discord rooms only"),
-    "teams": ("teams", "person", "the directory knows Discord rooms only"),
-    "web": ("web", "person", "the web app's conversations are in no chat room"),
-    "cli": ("cli", "person", "a terminal session is in no chat room"),
-    "mcp_client": ("", "person", "a coding client's call names no live chat turn"),
-    "routines": ("discord", "routine", "a routine's turn is not a person asking"),
-    "keys": ("discord", "key", "a turn a key started is not a person asking"),
-    "unrecorded": ("discord", None, "an origin that does not say what started it"),
-}
+def _not_built() -> dict[str, tuple[str, TurnStarter | None, str | None]]:
+    """Each origin the demo chat is not built for, from the code's kinds: every platform with
+    every starter (None: an origin that records none) but a person on Discord; a coding
+    client's call, which names no live turn (no platform); and a private thread (its thread).
+    A person asking in a Discord room, DM or public thread is the one origin built."""
+    cases: dict[str, tuple[str, TurnStarter | None, str | None]] = {
+        f"{platform}-{starter or 'unrecorded'}": (platform, starter, None)
+        for platform in get_args(OriginPlatform)
+        for starter in (*get_args(TurnStarter), None)
+        if (platform, starter) != ("discord", "person")
+    }
+    return cases | {
+        "mcp_client": ("", "person", None),
+        "private_thread": ("discord", "person", "399"),
+    }
+
+
+NOT_BUILT = _not_built()
 
 
 @pytest.mark.parametrize("path", sorted(NOT_BUILT))
-async def test_each_path_that_is_not_built_reads_nothing(
+async def test_each_origin_that_is_not_built_reads_nothing(
     db_session: AsyncSession,
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
     path: str,
 ) -> None:
     """The same person in the same room reads the room's day from a Discord turn they started,
-    and reads and renames nothing from a path that is not built, nor undoes with no person,
+    and reads and renames nothing from an origin that is not built, nor undoes with no person,
     though they are linked to an outside account and in a group of the workspace's file. The
-    audience is the real one, on a store that cannot be reached: a path that is not built
-    never gets as far as the store, and each call's receipt says ``refused``."""
-    platform, started_by, why = NOT_BUILT[path]
+    audience is the real one, on a store that cannot be reached: an origin that is not built
+    never gets as far as the store, and each call's receipt says ``refused``. A thread that is
+    not public gets as far as the directory, which holds no room for it, and no further: never
+    as far as asking whether the directory is current."""
+    platform, started_by, thread = NOT_BUILT[path]
     ws, store = await workspace(db_session), FakeStore()
     await linked_and_grouped(sessionmaker, ws, "bob")
     nowhere = create_async_engine(
         "postgresql+asyncpg://nobody@127.0.0.1:1/none", poolclass=NullPool
     )
-    ports = replace(store.ports(), build_audience=DemoPorts().build_audience)
+    ports = (
+        store.ports()
+        if thread
+        else replace(store.ports(), build_audience=DemoPorts().build_audience)
+    )
     rt = runtime(sessionmaker, nowhere, ports)
     built = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-built"):
@@ -1334,12 +2145,15 @@ async def test_each_path_that_is_not_built_reads_nothing(
         if platform:
             await turn.enter_async_context(
                 asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
-                       started_by=started_by)
+                       started_by=started_by, thread=thread)
             )  # fmt: skip
         auth = ws.auth("bob", "s-path" if platform else None, platform=platform)
-        assert await each_tool(auth) == expected, why
-    assert len(store.reads) == 1, "only the built path read"
-    assert store.settled == ["refused"] * len(expected), why
+        assert await each_tool(auth) == expected, path
+    if thread:
+        assert store.asked[-1] == AskedFrom("discord", GUILD, GENERAL, thread, "1002", False)
+    assert len(store.reads) == 1, "only the built origin read"
+    assert store.checked == []
+    assert store.settled == ["refused"] * len(expected), path
     await nowhere.dispose()
 
 
@@ -1381,14 +2195,15 @@ async def test_the_model_cannot_name_who_asks_or_where(
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
 ) -> None:
-    """The read takes only how many days to show and the words to look for, the rename only the
-    day and its title, the undo only the change's number: an argument that names a person, a
-    room, a workspace or a change's maker is refused, and each call is the asker's own."""
+    """The read takes only how many days to show, the words to look for and the period, the
+    rename only the day and its title, the undo only the change's number: an argument that
+    names a person, a room, a workspace or a change's maker is refused, and each call is the
+    asker's own."""
     ws, store = await workspace(db_session), FakeStore()
     mcp = FastMCP("demo")
     register_demo_workspace_tools(mcp, runtime(sessionmaker, data_engine, store.ports()))
     takes = {
-        "read_demo_records": {"limit": 5, "query": "team"},
+        "read_demo_records": {"limit": 5, "query": "team", "since": None, "until": None},
         "rename_demo_record": {"day": str(uuid.uuid4()), "title": "Mine"},
         "undo_change": {"change": str(uuid.uuid4())},
     }
@@ -1507,7 +2322,7 @@ async def on_host(
         }
     )  # fmt: skip
     try:
-        ws = await _stored_world(main, store, owner)
+        ws, _ = await _stored_world(main, store, owner)
         rt = replace(runtime(main, store, DemoPorts(now=lambda: NOW)), settings=settings)
         async with (
             asking(main, ws, "bob", GENERAL, "s-bob"),

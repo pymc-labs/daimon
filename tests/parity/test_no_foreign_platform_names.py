@@ -206,6 +206,8 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     # `replace_channel_file` (only on Teams, tools/teams/): a tool one platform registers
     # is described in that platform's words, as its own package, skipped below, is.
     "packages/core/daimon/core/described/families/channels.py": frozenset({"discord", "teams"}),
+    # The Discord bot's rate budget, for the copy worker and operators; chat never reads it.
+    "packages/core/daimon/core/limits/discord_budget.py": frozenset({"discord"}),
     "packages/core/daimon/core/platform_system.py": frozenset(_APPS),
     "packages/core/daimon/core/platform_sign_in.py": frozenset({"discord", "slack"}),
     "packages/core/daimon/core/platform_words.py": frozenset(_APPS),

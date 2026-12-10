@@ -1,0 +1,118 @@
+# Demo chat
+
+Demo chat lets an agent read what was said in your Discord server's rooms. Daimon keeps a copy
+of the rooms in its data store, and an agent reads the copy as the person asking may read it.
+
+## Turn it on
+
+Demo chat needs the data store, which an operator sets up once with
+[`DAIMON_DATA_STORE__URL`](configuration.md). Then a server admin turns Demo chat on for the
+workspace. With it off, nothing is copied for that workspace and no agent reads the copy.
+
+## Who reads what
+
+A person reads a copied day only when they can read its room in Discord, with its whole
+history. The agent reads with the rights of the person who asked, never its own.
+
+Each answer is checked once more just before the agent gets it. A change saved before that
+check stops the answer: to room permissions, to a
+[channel rule](permissions.md#channel-rules), or turning Demo chat off. A change saved after
+that check does not take back an answer already given. What the copy holds (a message deleted,
+a day hidden, a room the copy lost) is as of the statement that read it. How soon a change
+to room permissions takes effect is in [Permissions](permissions.md#channel-rules).
+
+While permissions are still changing, the agent says to try again in a few seconds. A question
+that takes more than 15 seconds returns nothing and asks for a shorter period.
+
+A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
+
+## Search the copy
+
+The agent searches the copy for the words the person gives. A word also finds its other forms,
+so "deploy" finds "deployed". The agent can keep to a period, from a first day to a last day,
+both included. It asks the person which days they mean when the period is unclear.
+
+A server whose people write in another language may match only words as written:
+
+```bash
+daimon sources word-handling plain --guild <server id>
+```
+
+The days already copied change in batches, and search keeps working meanwhile. Run it again to
+finish a change that stopped part way. `stemmed` puts back the default. When a second
+`word-handling` command starts, the first one stops and the second one finishes.
+
+## Copy a Discord server
+
+An operator starts the copy, checks it, then publishes it. Nobody can read the copy until you
+publish it.
+
+1. Start copying the server. Add `--exclude` with a room's name for each room to leave out:
+
+```bash
+daimon sources start --guild <server id> --exclude random
+```
+
+2. See how far it got, what Discord holds back or refused, what the bot cannot read, and what
+   is overdue, in UTC:
+
+```bash
+daimon sources status --guild <server id>
+```
+
+3. Let people read it. Each room reads once its own copy has ended, and the agent says when
+   part of the history is still being copied or missing:
+
+```bash
+daimon sources publish --guild <server id>
+```
+
+The copy checks for new messages every 15 minutes and reads the last 7 days again once a day.
+It reads older days again slowly, with no set time: one after every four days of that re-check, otherwise at most one a minute.
+A message deleted while the bot runs is hidden from later reads once the bot notes
+it; an edit shows once its day is read again. People read a copied room as Discord lets each of them read it. Running `start` again with
+another `--exclude` list deletes the copy of each room it adds to the list.
+
+## Stop or delete a copy
+
+Retire a copy to stop copying it and hide it from everything agents read after that. Its stored days stay:
+
+```bash
+daimon sources retire --guild <server id>
+```
+
+Resume copies a retired server again from the start, as the first copy did, and nobody reads
+it until you publish it again. Purge deletes a retired copy's stored days for good. Run it once
+to see how many days it deletes and the number to confirm with, then again with that number:
+
+```bash
+daimon sources resume --guild <server id>
+daimon sources purge --guild <server id>
+daimon sources purge --guild <server id> --confirm <number>
+```
+
+A purge that stops part way finishes when you run `purge` again. A purged server cannot be
+copied again.
+
+## Run the copy worker
+
+The copy worker keeps the copy current: it copies each started server, then reads new messages
+every 15 minutes and the last 7 days again once a day. Run it beside the Discord bot, with the
+same settings.
+
+1. Set `DAIMON_DATA_STORE__URL` and the Discord bot's token, as for the bot.
+2. Start the worker:
+
+```bash
+daimon-data-worker
+```
+
+On a preview lane, start it with its profile:
+
+```bash
+docker compose --profile data-worker up -d data-worker
+```
+
+Each run logs one `data.copy.run` line with how it ended. Turning Demo chat off stops a copy at
+its next request to Discord. Any number of workers may run; each server is copied by one at a
+time.

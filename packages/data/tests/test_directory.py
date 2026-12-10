@@ -1,8 +1,7 @@
 """The directory of who reads which room, as security data: each way it can go wrong (a person
-removed from a room, a room closed to the workspace, a late joiner, a room deleted, a person's
-own facts expired, a shortened answer, two publications at once, a workspace deleted) ends
-with the person reading no more than the directory now says, and an audience built before the
-change read as stale."""
+removed from a room, a room closed to the workspace, a late joiner, a room deleted, two
+publications at once, a workspace deleted) ends with the person reading no more than the
+directory now says, and an audience built before the change read as stale."""
 
 from __future__ import annotations
 
@@ -12,13 +11,11 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import timedelta
 
 import pytest
-from daimon.core.audience import room_holder, scope
+from daimon.core.audience import scope
 from daimon.core.changes.journal import Entry, record
 from daimon.core.directory import (
-    DEFAULT_TTL,
     DirectoryRefused,
     DirectoryRoomReaders,
     PersonFacts,
@@ -28,6 +25,7 @@ from daimon.core.directory import (
     publish_people,
     publish_room,
     reach,
+    reaches,
 )
 from daimon.core.ids import RecordId, RoomKey, TenantId
 from daimon.data.demo_edit import NewTitle
@@ -43,7 +41,6 @@ from daimon.testing.sources.chat_world import (
     audience_of,
     person,
     publish,
-    publish_rooms,
     read_as,
     read_with,
     run,
@@ -82,21 +79,22 @@ def _titles(rows: list[tuple[str, str]]) -> list[str]:
     return [title for title, _ in rows]
 
 
-async def test_a_publication_that_shortens_freshness_moves_the_generation(world: World) -> None:
-    """An answer that now lasts less moves the directory generation, so an audience built on
-    the longer answer is stale; one that lasts as long or longer does not."""
+async def test_the_same_answer_again_writes_nothing_and_moves_nothing(world: World) -> None:
+    """A republish with nothing changed writes nothing, so an audience built before it still
+    reads; one statement that changes many readers moves the generation once."""
     chat = await _said(world, (WORLD.general, "alice"), (WORLD.build, "alice"))
     before = await audience_of(world, ALICE)
     first = await _generation(world)
-    await publish(world, chat)
-    assert await _generation(world) == first, "the same freshness again moves nothing"
-    await publish(world, chat, Publication(fresh_for=timedelta(minutes=5)))
-    shortened = await _generation(world)
-    assert shortened > first
-    with pytest.raises(StaleRead):
-        await read_with(world, before)
-    await publish(world, chat)
-    assert await _generation(world) == shortened, "a longer answer moves nothing"
+    async with world.engine.begin() as conn:
+        for room in chat.rooms_by_key.values():
+            assert not await publish_room(conn, world.tenant_id, Publication().answer(room))
+    assert await _generation(world) == first
+    assert _titles(await read_with(world, before)) == ["build 2026-12-05", "general 2026-12-05"]
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        moved = await conn.execute(text("UPDATE dir_room_readers SET via = 'moderator'"))
+        assert moved.rowcount > 1
+    assert await _generation(world) == first + 1
 
 
 async def test_a_person_left_out_of_a_room_reads_it_no_more(world: World) -> None:
@@ -188,33 +186,16 @@ async def test_a_room_deleted_takes_its_readers_and_moves_the_generation(world: 
     assert await read_as(world, ALICE) == []
 
 
-async def test_a_person_whose_own_facts_expired_reads_nothing(world: World) -> None:
-    """A person reads nothing once the directory's facts about them expire, though a room
-    published since still lists them: a person who left is out once their facts lapse."""
-    chat = await _said(world, (WORLD.general, "alice"))
-    async with world.engine.begin() as conn:
-        now = await reach(conn, world.tenant_id, ALICE, now=NOW)
-    assert (now.known, now.until) == (True, NOW + DEFAULT_TTL)
-    assert room_holder(WORLD.general) in now.held
-    later = NOW + timedelta(minutes=8)
-    await publish_rooms(world, chat, Publication(now=later))
-    after = NOW + DEFAULT_TTL + timedelta(minutes=1)
-    assert await read_as(world, ALICE, now=after) == []
-    async with world.engine.begin() as conn:
-        gone = await reach(conn, world.tenant_id, ALICE, now=after)
-    assert (gone.held, gone.known, gone.until) == (frozenset(), False, None)
-
-
 async def test_a_reader_listed_twice_in_one_answer_is_refused(world: World) -> None:
     chat = await _said(world)
     answer = Publication().answer(chat.room(WORLD.build))
     late = replace(next(r for r in answer.readers if r.identity == ALICE), history_from=NOW)
     twice = DirectoryRoomReaders(
-        answer.room_key, answer.kind, answer.readers | {late}, answer.unlisted, answer.freshness
+        answer.room_key, answer.kind, answer.readers | {late}, answer.unlisted
     )
     with pytest.raises(DirectoryRefused) as refused:
         async with world.engine.begin() as conn:
-            await publish_room(conn, world.tenant_id, twice, now=NOW, ttl=DEFAULT_TTL)
+            await publish_room(conn, world.tenant_id, twice)
     assert refused.value.code == "reader_twice"
 
 
@@ -235,9 +216,8 @@ async def _waiting_on_a_lock(engine: AsyncEngine) -> None:
 
 
 async def test_two_publications_of_a_room_at_once_end_with_one_answer(world: World) -> None:
-    """A publication waits for another of the same room, then compares with what that one
-    wrote: the room ends with the last answer whole, never a mix or an error. An answer read
-    before the one stored, published late, changes nothing."""
+    """A publication waits for another of the same workspace, then compares with what that one
+    wrote: the room ends with the last answer whole, never a mix or an error."""
     chat = await _said(world, (WORLD.lobby, "ted"))
     room = chat.room(WORLD.build)
     first = Publication(readers={WORLD.build: ("alice",)}).answer(room)
@@ -245,25 +225,16 @@ async def test_two_publications_of_a_room_at_once_end_with_one_answer(world: Wor
 
     async def publish_second() -> bool:
         async with world.engine.begin() as conn:
-            return await publish_room(conn, world.tenant_id, second, now=NOW, ttl=DEFAULT_TTL)
+            return await publish_room(conn, world.tenant_id, second)
 
     async with world.engine.connect() as conn:
         await conn.begin()
-        assert await publish_room(conn, world.tenant_id, first, now=NOW, ttl=DEFAULT_TTL)
+        assert await publish_room(conn, world.tenant_id, first)
         waiting = asyncio.create_task(publish_second())
         await _waiting_on_a_lock(world.engine)
         await conn.commit()
     assert await waiting, "the second answer differs from the first, which it now sees"
     assert await _listed(world) == {BOB.key()}
-    earlier = Publication(now=NOW - timedelta(minutes=1), readers={WORLD.build: ("alice",)})
-    async with world.engine.begin() as conn:
-        assert not await publish_room(conn, world.tenant_id, earlier.answer(room), now=NOW)
-        stale = PersonFacts(BOB, PlatformOrigin.GUEST, earlier.freshness)
-        await publish_people(conn, world.tenant_id, [stale], now=NOW)
-    assert await _listed(world) == {BOB.key()}, "an answer read before the stored one is dropped"
-    assert _titles(await read_as(world, BOB)) == ["lobby 2026-12-05"], (
-        "a person's facts read before the stored ones are dropped too"
-    )
 
 
 async def _listed(world: World) -> set[str]:
@@ -280,9 +251,7 @@ async def _listed(world: World) -> set[str]:
     ("sql", "moves"),
     [
         ("UPDATE dir_rooms SET name = 'renamed' WHERE room_key = :room", False),
-        ("UPDATE dir_rooms SET read_at = read_at + interval '1 minute'", False),
-        ("UPDATE dir_rooms SET valid_until = valid_until + interval '1 minute'", False),
-        ("UPDATE dir_rooms SET valid_until = valid_until - interval '1 second'", True),
+        ("UPDATE dir_rooms SET kind = kind", False),
         ("UPDATE dir_rooms SET kind = 'dm' WHERE room_key = :room", True),
         ("UPDATE dir_rooms SET room_key = :moved WHERE room_key = :room", True),
         ("DELETE FROM dir_rooms WHERE room_key = :room", True),
@@ -297,8 +266,7 @@ async def _listed(world: World) -> set[str]:
         ),
         ("DELETE FROM dir_room_unlisted", True),
         ("UPDATE dir_people SET name = 'renamed'", False),
-        ("UPDATE dir_people SET valid_until = valid_until + interval '1 minute'", False),
-        ("UPDATE dir_people SET valid_until = valid_until - interval '1 second'", True),
+        ("UPDATE dir_room_readers SET via = via", False),
         ("UPDATE dir_people SET origin = 'guest' WHERE identity_key = :who", True),
         ("DELETE FROM dir_people WHERE identity_key = :who", True),
         ("UPDATE dir_workspaces SET name = 'renamed'", False),
@@ -307,9 +275,8 @@ async def _listed(world: World) -> set[str]:
 async def test_each_change_of_who_reads_what_moves_the_generation(
     world: World, sql: str, moves: bool
 ) -> None:
-    """Row by row, whoever writes the directory: a change that can widen what a person reads,
-    or shorten how long an answer holds, moves the generation; a name or a later expiry does
-    not."""
+    """Statement by statement, whoever writes the directory: a change that can widen what a
+    person reads moves the generation; a name, or a row written as it was, does not."""
     await _said(world)
     first = await _generation(world)
     async with world.engine.begin() as conn:
@@ -442,16 +409,55 @@ async def test_no_one_truncates_the_directory(world: World, data_db: DataDb) -> 
 
 
 async def test_a_person_the_platform_now_calls_an_app_reads_nothing(world: World) -> None:
-    """An app is never a reader: once a person's fresh facts say they are an app, the rooms
+    """An app is never a reader: once a person's facts say they are an app, the rooms
     that listed them before grant them nothing, with no room published again."""
     await _said(world, (WORLD.general, "alice"))
     assert _titles(await read_as(world, ALICE)) == ["general 2026-12-05"]
     async with world.engine.begin() as conn:
-        app = PersonFacts(ALICE, PlatformOrigin.APP, Publication().freshness)
-        await publish_people(conn, world.tenant_id, [app], now=NOW)
-        found = await reach(conn, world.tenant_id, ALICE, now=NOW)
+        await publish_people(conn, world.tenant_id, [PersonFacts(ALICE, PlatformOrigin.APP)])
+        found = await reach(conn, world.tenant_id, ALICE)
     assert found.held == frozenset()
     assert await read_as(world, ALICE) == []
+
+
+async def test_people_looked_up_together_each_read_what_their_own_lookup_reads(
+    world: World,
+) -> None:
+    """A room's listed readers are looked up in one statement, and each person reads what the
+    lookup of one person at a time read: a late joiner, a guest, an app, someone the directory
+    does not know and someone named twice. The rooms below are those that lookup answered."""
+    await publish(world, MadeUpChat())
+    asked = [*map(person, WORLD.people), NOBODY, ALICE]
+    async with world.engine.begin() as conn:
+        await publish_people(conn, world.tenant_id, [PersonFacts(BOB, PlatformOrigin.APP)])
+        together = await reaches(conn, world.tenant_id, asked)
+    rooms = {
+        who.subject: (
+            " ".join(sorted(str(h).removeprefix("r:discord:100:") for h in r.held)),
+            r.known,
+        )
+        for who, r in together.items()
+    }
+    assert rooms == _EACH_READS
+
+
+#: What each person of the made-up chat reads, as the lookup of one person at a time answered
+#: it; 1002 is made an app, and 4242 is nobody the directory knows.
+_EACH_READS = {
+    "1001": ("201 201/301 202 203 205 206 207 208 209 210 211 212", True),
+    "1002": ("", True),
+    "1003": ("201 201/301 202 206 210", True),
+    "1004": ("202 203 206 210", True),
+    "1005": ("205 206 210", True),
+    "1006": ("", True),
+    "1007": ("202 204 206 210", True),
+    "1008": ("202 206 207 210", True),
+    "1009": ("206 210", True),
+    "1010": ("206 208 210 211", True),
+    "1011": ("206 210", True),
+    "1012": ("206 210", True),
+    "4242": ("", False),
+}
 
 
 async def test_a_room_renamed_through_the_publisher_moves_nothing(world: World) -> None:
@@ -463,7 +469,7 @@ async def test_a_room_renamed_through_the_publisher_moves_nothing(world: World) 
     chat.room(WORLD.general).name = "plaza"
     async with world.engine.begin() as conn:
         answer = Publication().answer(chat.room(WORLD.general))
-        assert not await publish_room(conn, world.tenant_id, answer, now=NOW)
+        assert not await publish_room(conn, world.tenant_id, answer)
         await scope(conn, world.tenant_id)
         named = await conn.execute(
             text("SELECT name FROM dir_rooms WHERE room_key = :k"), {"k": WORLD.general}

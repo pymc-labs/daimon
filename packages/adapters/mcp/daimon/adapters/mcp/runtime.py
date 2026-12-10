@@ -27,7 +27,6 @@ from daimon.core.membership import MembershipResolver
 from daimon.core.node_exchange import NodeHolds
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
-from daimon.data.embed import Embedder
 from google import genai
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -90,8 +89,6 @@ class McpRuntime:
     node_held: NodeHolds = field(default_factory=_no_holds)
     # The data store's login (`DAIMON_DATA_STORE__URL`); None: the demo chat is not offered.
     data_engine: AsyncEngine | None = None
-    # Embeds a search's words for the search by meaning; None (the default): by words only.
-    data_embedder: Embedder | None = None
     demo: DemoPorts = field(default_factory=DemoPorts)
 
     def __post_init__(self) -> None:

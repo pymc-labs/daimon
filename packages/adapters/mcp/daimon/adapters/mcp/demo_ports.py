@@ -1,18 +1,20 @@
 """What the demo chat's tools call, as ports on `McpRuntime`.
 
 The tools learn who asks from the call's turn origin, build their audience from the directory,
-and read: the stored days or those that match a query (reading main's per-room rule on the
-read's own connection), or an add-on's outside tool (`live_read`). They rename a day and undo
-that (`run_change`, `undo_change`). Each call writes its receipt; a call that ends without one
-has it written after (`settle_receipt`). Each default is imported when the bundle is built, not
-when this module is, and a test passes fakes in instead of patching the tools' module. The
-clocks are ports too.
+read main's per-room rule on the read's own connection, and read: the stored days or those that
+match a query, in a period, with what the copy still owes it, or an add-on's outside tool
+(`live_read`). They rename a day and undo that (`run_change`, `undo_change`). Each call writes
+its receipt; a call that ends without one has it written after (`settle_receipt`). Each default
+is imported when the bundle is built, not when this module is, and a test passes fakes in
+instead of patching the tools' module. The clocks, the waits between builds and their bounds
+(`Retry`, `READ_DEADLINE_S`) are ports too.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
@@ -28,13 +30,27 @@ if TYPE_CHECKING:
     from daimon.core.ids import TenantId
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.data.demo_edit import NewTitle, TitleState
-    from daimon.data.embed import Embedder
     from daimon.data.live_read import LiveRead, Shown
-    from daimon.data.read_tool import DemoRecord
+    from daimon.data.read_tool import DemoRead, Period
     from daimon.data.store import CallReceipt
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-__all__ = ["DemoPorts"]
+__all__ = ["READ_DEADLINE_S", "DemoPorts", "Retry"]
+
+READ_DEADLINE_S = 15.0
+"""The longest one read of copied history takes, search or not, building included: past it
+nothing is returned."""
+
+
+@dataclass(frozen=True)
+class Retry:
+    """How a call builds its audience again while room permissions are changing: at most
+    ``attempts`` builds, waiting ``waits`` between them, and none started ``bound_s`` after
+    the call began."""
+
+    attempts: int = 4
+    waits: tuple[float, ...] = (0.5, 1.0, 1.5)
+    bound_s: float = 3.5
 
 
 class SessionOrigin(Protocol):
@@ -57,11 +73,12 @@ class ReadPolicy(Protocol):
 
 
 class BuildAudience(Protocol):
-    """The asker's audience in a place, from the directory (`build_audience`)."""
+    """The asker's audience in a place, from the directory (`build_audience`), read on an
+    engine or on a read's own connection."""
 
     async def __call__(
         self,
-        engine: AsyncEngine,
+        bind: AsyncEngine | AsyncConnection,
         tenant_id: TenantId,
         asked: AskedFrom,
         *,
@@ -78,9 +95,9 @@ class RoomPolicy(Protocol):
     ) -> TenantAccessPolicy: ...
 
 
-class ReadRecords(Protocol):
-    """The stored days an audience reads, or those that match a query, with the call's
-    receipt committed with the read (`read_demo_records`)."""
+class ReadDemo(Protocol):
+    """The stored days an audience reads, or those that match a query, in a period, and what
+    the copy still owes it, with the call's receipt committed with the read (`read_demo`)."""
 
     async def __call__(
         self,
@@ -90,8 +107,17 @@ class ReadRecords(Protocol):
         receipt: CallReceipt,
         limit: int = 20,
         query: str | None = None,
-        embedder: Embedder | None = None,
-    ) -> list[DemoRecord]: ...
+        period: Period = ...,
+    ) -> DemoRead: ...
+
+
+class CheckDirectory(Protocol):
+    """Whether the workspace's directory holds main's facts as they stand (`check_directory`):
+    raises `MainMoved` when not."""
+
+    async def __call__(
+        self, engine: AsyncEngine, tenant_id: TenantId, *, clock: Callable[[], datetime]
+    ) -> None: ...
 
 
 class LiveReadPort(Protocol):
@@ -152,10 +178,16 @@ def _build_audience() -> BuildAudience:
     return build_audience
 
 
-def _read_records() -> ReadRecords:
-    from daimon.data.read_tool import read_demo_records
+def _read() -> ReadDemo:
+    from daimon.data.read_tool import read_demo
 
-    return read_demo_records
+    return read_demo
+
+
+def _check_directory() -> CheckDirectory:
+    from daimon.data.store import check_directory
+
+    return check_directory
 
 
 def _live_read() -> LiveReadPort:
@@ -194,10 +226,14 @@ class DemoPorts:
     read_policy: ReadPolicy = field(default_factory=_read_policy)
     build_audience: BuildAudience = field(default_factory=_build_audience)
     room_policy: RoomPolicy = main_room_policy
-    read_records: ReadRecords = field(default_factory=_read_records)
+    read: ReadDemo = field(default_factory=_read)
+    check_directory: CheckDirectory = field(default_factory=_check_directory)
     live_read: LiveReadPort = field(default_factory=_live_read)
     run_change: RunChange = field(default_factory=_run_change)
     undo_change: UndoChange = field(default_factory=_undo_change)
     settle_receipt: SettleReceipt = field(default_factory=_settle_receipt)
     now: Callable[[], datetime] = _now
     clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    retry: Retry = field(default_factory=Retry)
+    deadline_s: float = READ_DEADLINE_S

@@ -1,9 +1,9 @@
 """The store's search as tests and oracles ask it, and the chat days the search tests share.
 
-The product reads through an audience (``open_for``); ``search_text`` and ``search_vectors``
-open a read context from holder keys instead, then rank through the store's own search
-(``rank_text``, ``rank_vectors``). Call each in a transaction of its own: it ends as the read
-role.
+The product reads through an audience (``read_for``); ``open_reader`` opens a read context
+from holder keys instead, for the chat world's source, which is not Discord's
+(``open_generic``), and ``search_text`` then ranks through the store's own search
+(``rank_text``). Call each in a transaction of its own: it ends as the read role.
 """
 
 from __future__ import annotations
@@ -13,18 +13,16 @@ from collections.abc import Iterable, Sequence
 
 import pytest
 from daimon.core.audience import AudienceContext
+from daimon.core.data_store.roles import reader_role, view_owner_role
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import HolderKey, RoomKey, TenantId
-from daimon.data.embed import checked_embedding
 from daimon.data.read_tool import DemoRecord
 from daimon.data.store import (
     Hit,
     current_epochs,
     embed_pending,
-    has_vector_search,
-    open_read,
+    open_generic,
     rank_text,
-    rank_vectors,
     visible_to,
 )
 from daimon.testing.data_world import World
@@ -36,26 +34,60 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 #: Set on CI's leg whose server offers pgvector: there, a test that would skip for its lack
-#: fails, so the search by meaning cannot go untested without anyone seeing.
+#: fails, so the migrate step's half cannot go untested without anyone seeing.
 REQUIRE_VECTOR = os.environ.get("DAIMON_REQUIRE_VECTOR") == "1"
 #: alice's own direct chat with Daimon.
 DM = WORLD.room("5000")
 
 
 async def has_vectors(app: AsyncEngine) -> bool:
-    """Whether the database searches by meaning: always where the server offers pgvector, as
-    the template installs it there, so a search by meaning that went missing fails a test
-    instead of skipping it. With ``DAIMON_REQUIRE_VECTOR=1``, a server without pgvector
-    fails it too."""
+    """Whether the database keeps embeddings (the migrate step's column): always where the
+    server offers pgvector, as the template installs it there, so a column that went missing
+    fails a test instead of skipping it. With ``DAIMON_REQUIRE_VECTOR=1``, a server without
+    pgvector fails it too."""
     async with app.connect() as conn:
         offered = await conn.execute(
             text("SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'vector')")
         )
-        found = await has_vector_search(conn)
-    assert found == offered.scalar(), "the template adds the search by meaning with pgvector"
+        column = await conn.execute(
+            text(
+                "SELECT EXISTS (SELECT FROM pg_attribute WHERE attname = 'embedding' "
+                "AND attrelid = to_regclass('data.chunks') AND NOT attisdropped)"
+            )
+        )
+        found = column.scalar()
+    assert found == offered.scalar(), "the template keeps embeddings with pgvector"
     if REQUIRE_VECTOR and not found:
         pytest.fail("DAIMON_REQUIRE_VECTOR=1, but this server does not offer pgvector")
-    return found
+    return bool(found)
+
+
+#: The previous release's search by meaning as its migrate step left it: a view of the
+#: embeddings for the read role, owned by the view owner, and a function that reads it. So is
+#: a database at this release's head whose migrate step did not run, or failed.
+_PREVIOUS = (
+    "DROP FUNCTION IF EXISTS data.search_vectors(text, integer)",
+    "CREATE VIEW data.chunk_vectors_v WITH (security_barrier) AS "
+    "SELECT id, record_id, embedding FROM data.chunks",
+    "GRANT SELECT ON data.chunk_vectors_v TO {reader}",
+    "GRANT CREATE ON SCHEMA data TO {owner}",
+    "ALTER VIEW data.chunk_vectors_v OWNER TO {owner}",
+    "REVOKE CREATE ON SCHEMA data FROM {owner}",
+    "CREATE FUNCTION data.search_vectors(q text, lim integer) RETURNS TABLE (record_id uuid, "
+    "title text, chunk_text text, score real) LANGUAGE sql STABLE AS "
+    "'SELECT record_id, ''previous'', ''previous'', CAST(0 AS real) "
+    "FROM data.chunk_vectors_v LIMIT lim'",
+    "GRANT EXECUTE ON FUNCTION data.search_vectors(text, integer) TO {reader}",
+)
+
+
+async def leave_previous_search_by_meaning(owner: AsyncEngine) -> None:
+    """Give the database the previous release's search by meaning (``_PREVIOUS``), as the
+    migration login ``owner``; needs pgvector's column."""
+    names = {"reader": reader_role(), "owner": view_owner_role()}
+    async with owner.begin() as conn:
+        for statement in _PREVIOUS:
+            await conn.execute(text(statement.format(**names)))
 
 
 async def embed_all(world: World) -> int:
@@ -96,15 +128,17 @@ def titles(records: Sequence[DemoRecord]) -> list[str]:
     return [r.title for r in records]
 
 
-async def _open(
+async def open_reader(
     conn: AsyncConnection,
     tenant_id: TenantId,
     held: Iterable[HolderKey],
-    with_readers: Sequence[Iterable[HolderKey]] | None,
+    with_readers: Sequence[Iterable[HolderKey]] | None = (),
 ) -> None:
+    """A read context for a reader holding ``held``, as the read role, in ``conn``'s
+    transaction."""
     epochs = await current_epochs(conn, tenant_id)
     visible = await visible_to(conn, tenant_id, held, with_readers=with_readers)
-    await open_read(conn, tenant_id=tenant_id, visible=visible, epochs=epochs)
+    await open_generic(conn, tenant_id=tenant_id, visible=visible, epochs=epochs)
 
 
 async def search_text(
@@ -118,22 +152,5 @@ async def search_text(
 ) -> list[Hit]:
     """The days a reader holding ``held`` may read whose words match ``query``, best first,
     at most ``limit``."""
-    await _open(conn, tenant_id, held, with_readers)
+    await open_reader(conn, tenant_id, held, with_readers)
     return await rank_text(conn, query, limit=limit)
-
-
-async def search_vectors(
-    conn: AsyncConnection,
-    tenant_id: TenantId,
-    held: Iterable[HolderKey],
-    embedding: Sequence[float],
-    *,
-    limit: int,
-    with_readers: Sequence[Iterable[HolderKey]] | None = (),
-) -> list[Hit]:
-    """The days a reader holding ``held`` may read nearest to ``embedding``, best first, at
-    most ``limit``. Needs ``has_vector_search``. A bad embedding is refused before the read
-    is opened."""
-    checked = checked_embedding(embedding)
-    await _open(conn, tenant_id, held, with_readers)
-    return await rank_vectors(conn, checked, limit=limit)

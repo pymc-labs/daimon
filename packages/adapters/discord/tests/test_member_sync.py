@@ -11,8 +11,9 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 from daimon.adapters.discord.audience_sync import AudienceSync
-from daimon.adapters.discord.member_sync import MemberSync, tenant_of
+from daimon.adapters.discord.member_sync import MemberSync
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.ma_identity import discord_workspace
 from daimon.core.stores import audience_facts as facts_store
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -81,7 +82,9 @@ async def test_the_list_follows_reload_and_events(
 
     await sync.removed(_GUILD)
     async with db_session_factory() as session:
-        assert await members_store.list_synced(session, tenant_ids=[tenant_of(_GUILD)]) == {}
+        assert (
+            await members_store.list_synced(session, tenant_ids=[discord_workspace(_GUILD)]) == {}
+        )
     assert await _rows(db_session_factory) == {}
 
 
@@ -161,7 +164,7 @@ async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
     real = members_store.replace_members
 
     async def fail_once(session: AsyncSession, **kwargs: Any) -> None:
-        if kwargs["tenant_id"] == tenant_of(failing.id):
+        if kwargs["tenant_id"] == discord_workspace(failing.id):
             raise OperationalError("INSERT", {}, Exception("connection reset"))
         await real(session, **kwargs)
 
@@ -171,9 +174,9 @@ async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
 
     async with db_session_factory() as session:
         synced = await members_store.list_synced(
-            session, tenant_ids=[tenant_of(g.id) for g in (stuck, failing, fine)]
+            session, tenant_ids=[discord_workspace(g.id) for g in (stuck, failing, fine)]
         )
-    assert set(synced) == {tenant_of(fine.id)}, "only the healthy server loaded, and it did"
+    assert set(synced) == {discord_workspace(fine.id)}, "only the healthy server loaded, and it did"
 
 
 async def _with_room_facts(
@@ -184,7 +187,7 @@ async def _with_room_facts(
     await make_tenant(db_session, platform="discord", workspace_id=str(_GUILD))
     await set_access_policy(
         db_session,
-        tenant_id=tenant_of(_GUILD),
+        tenant_id=discord_workspace(_GUILD),
         policy=TenantAccessPolicy(internal_role_ids=(str(fake.CORE), str(fake.FRIEND))),
     )
     await db_session.commit()
@@ -206,7 +209,7 @@ async def _with_room_facts(
 async def _usable(factory: async_sessionmaker[AsyncSession]) -> bool:
     async with factory() as session:
         status = await facts_store.read_status(
-            session, tenant_id=tenant_of(_GUILD), now=datetime.now(UTC)
+            session, tenant_id=discord_workspace(_GUILD), now=datetime.now(UTC)
         )
     return status is not None and status.usable
 

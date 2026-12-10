@@ -6,7 +6,8 @@
 #
 # Usage: formal/check.sh
 # Set FORMAL_CHECK_FILTER to part of a registry directory or dir/config (for
-# example, github_connect_cancel) to run only the matching configs.
+# example, github_connect_cancel) to run only the matching configs, and
+# FORMAL_CHECK_SKIP to leave out the matching ones.
 # Needs java (17+) and TLA2TOOLS_JAR (default: formal/tla2tools.jar), the
 # tla2tools v1.7.4 release pinned in formal/README.md.
 #
@@ -14,6 +15,9 @@
 # so does a count of 0 or a missing count: a model whose Init is empty or whose
 # Next is over-constrained still reports "No error has been found", so the
 # verdict alone would pass it as clean without checking anything.
+# A count written ~N belongs to a liveness counterexample: TLC checks a temporal
+# property on a timer, so where it stops depends on the machine's load. Such a
+# row compares the verdict and a nonzero count; N is the count of a run alone.
 #
 # Verdicts: clean | violates:<Invariant> | violates:<Property> | deadlock | error.
 # TLC reports a temporal violation without naming the property, so the name is
@@ -141,7 +145,7 @@ check_row() {
     problem="no distinct-state count in TLC output"
   elif [[ "$states" == 0 ]]; then
     problem="0 distinct states: nothing was checked"
-  elif [[ "$states" != "$expect_states" ]]; then
+  elif [[ "$expect_states" != \~* && "$states" != "$expect_states" ]]; then
     problem="expected $expect_states distinct states, got $states"
   fi
   if [[ -z "$problem" ]]; then
@@ -173,6 +177,7 @@ select_rows() {
   while IFS=$'\t' read -r dir spec cfg expect expect_states flags _note; do
     [[ -z "${dir}" || "${dir}" == \#* ]] && continue
     [[ -n "${FORMAL_CHECK_FILTER:-}" && "$dir/$cfg" != *"$FORMAL_CHECK_FILTER"* ]] && continue
+    [[ -n "${FORMAL_CHECK_SKIP:-}" && "$dir/$cfg" == *"$FORMAL_CHECK_SKIP"* ]] && continue
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$dir" "$spec" "$cfg" "$expect" "$expect_states" "$flags"
   done < expected.tsv | sort -t $'\t' -k5,5nr -s
 }

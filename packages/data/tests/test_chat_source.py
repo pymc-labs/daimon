@@ -169,15 +169,6 @@ async def test_only_the_source_saying_a_room_is_gone_deletes_its_windows(world: 
     assert await _epoch(world) > before
 
 
-async def test_a_stale_directory_answer_grants_nothing(world: World) -> None:
-    chat = MadeUpChat()
-    chat.say(WORLD.general, at(5), "alice", "x")
-    await publish(world, chat)
-    await run(world, chat)
-    assert await read_as(world, ALICE) != []
-    assert await read_as(world, ALICE, now=NOW + timedelta(hours=2)) == []
-
-
 async def _set_cursor(world: World, raw: str, version: int) -> None:
     async with world.engine.begin() as conn:
         await scope(conn, world.tenant_id)
@@ -276,8 +267,8 @@ async def test_the_directory_is_walled_by_workspace(world: World, app: AsyncEngi
             await scope(conn, other)
             await conn.execute(
                 text(
-                    "INSERT INTO dir_rooms (tenant_id, room_key, kind, read_at, valid_until) "
-                    "VALUES (:t, 'discord:1:2', 'channel', now(), now())"
+                    "INSERT INTO dir_rooms (tenant_id, room_key, kind) "
+                    "VALUES (:t, 'discord:1:2', 'channel')"
                 ),
                 {"t": world.tenant_id},
             )

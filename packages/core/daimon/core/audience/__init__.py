@@ -14,7 +14,7 @@ from daimon.core.audience.access import (
     person_holder,
     valid_holder,
 )
-from daimon.core.audience.context import AudienceContext, RoomReader, RoomRule
+from daimon.core.audience.context import AudienceContext, Rebuild, RoomReader, RoomRule
 from daimon.core.audience.identity import (
     FamilyBinding,
     IdentityFacts,
@@ -33,6 +33,7 @@ __all__ = [
     "BadAccessExpr",
     "FamilyBinding",
     "IdentityFacts",
+    "Rebuild",
     "RoomReader",
     "RoomRule",
     "decide",

@@ -7,6 +7,7 @@
   "steps": [
     {
       "run": [
+        "daimon",
         "workspace-file",
         "plan",
         "files/first-1.yaml"
@@ -23,6 +24,7 @@
     },
     {
       "run": [
+        "daimon",
         "workspace-file",
         "apply",
         "files/first-1.yaml",
@@ -35,6 +37,7 @@
     },
     {
       "run": [
+        "daimon",
         "addons",
         "bind",
         "notes",
@@ -49,6 +52,7 @@
     },
     {
       "run": [
+        "daimon",
         "identity",
         "link",
         "{first}",
@@ -61,6 +65,7 @@
     },
     {
       "run": [
+        "daimon",
         "identity",
         "link",
         "{first}",
@@ -149,6 +154,7 @@
     },
     {
       "run": [
+        "daimon",
         "workspace-file",
         "plan",
         "files/first-2.yaml"
@@ -162,6 +168,7 @@
     },
     {
       "run": [
+        "daimon",
         "workspace-file",
         "apply",
         "files/first-2.yaml"
@@ -177,6 +184,7 @@
     },
     {
       "run": [
+        "daimon",
         "workspace-file",
         "export",
         "{first}"
@@ -187,6 +195,7 @@
     },
     {
       "run": [
+        "daimon",
         "workspace-file",
         "apply",
         "files/first-2.yaml",
@@ -250,6 +259,7 @@
     },
     {
       "run": [
+        "daimon",
         "identity",
         "unlink",
         "{first}",
@@ -279,6 +289,7 @@
     },
     {
       "run": [
+        "daimon",
         "workspace-file",
         "apply",
         "files/first-3.yaml"
@@ -343,11 +354,12 @@
             "query": "quarterly outlook",
             "limit": 1
           },
+          "note": "No match while search is by words only; once search by meaning reads data.chunk_search_v, this expects the build day the made-up vectors rank first again.",
           "has": [
-            "build 2026-12-05 (day ${build_day})",
-            "offsite budget"
+            "Nothing in the demo chat that the person asking may read here matches that."
           ],
           "lacks": [
+            "build 2026",
             "hello all",
             "private note"
           ]
@@ -377,8 +389,9 @@
           "args": {
             "query": "offsite budget"
           },
+          "note": "No match while search is by words only; once search by meaning reads data.chunk_search_v, this expects the general day (hello all) again.",
           "has": [
-            "hello all"
+            "Nothing in the demo chat that the person asking may read here matches that."
           ],
           "lacks": [
             "offsite budget",
@@ -585,6 +598,7 @@
     },
     {
       "run": [
+        "daimon",
         "workspace-file",
         "plan",
         "files/second-1.yaml"
@@ -599,6 +613,7 @@
     },
     {
       "run": [
+        "daimon",
         "workspace-file",
         "apply",
         "files/second-1.yaml",
@@ -611,6 +626,7 @@
     },
     {
       "run": [
+        "daimon",
         "addons",
         "bindings",
         "{second}"

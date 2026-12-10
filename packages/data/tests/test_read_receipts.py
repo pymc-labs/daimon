@@ -31,7 +31,7 @@ from daimon.data.store import (
     StaleRead,
     commit_with_receipt,
     content_epoch,
-    open_for,
+    read_for,
     reader_role,
     write_read_receipt,
 )
@@ -120,8 +120,8 @@ async def test_a_receipt_after_the_rows_with_the_read_context_still_valid(
     assert (nothing.outcome, nothing.items) == ("nothing", [])
     assert "said in" not in repr([newest, searched]) and "team" not in repr([newest, searched])
 
-    async with world.engine.connect() as conn:  # rolled back: never committed
-        await open_for(conn, alice, now=alice.use_time())
+    # Rolled back: never committed.
+    async with world.engine.connect() as conn, read_for(conn, alice, clock=alice.use_time):
         await write_read_receipt(conn, world.call(), outcome="nothing")
         await conn.execute(text(f'SET LOCAL ROLE "{reader_role()}"'))
         again = await conn.execute(text(f"SELECT count(*) FROM {RECORDS_VIEW}"))

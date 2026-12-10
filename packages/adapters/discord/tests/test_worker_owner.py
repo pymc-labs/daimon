@@ -270,6 +270,7 @@ async def test_sustained_owner_loss_drains_without_cancellation(
     bot = MagicMock()
     bot.runtime.ownership_lost = ownership_lost
     bot._drain_and_close = AsyncMock(side_effect=lambda: stopped.set())
+    bot.data_changes = None  # no data store: no mark writer to close
     watcher = asyncio.create_task(drain_on_owner_loss(bot))
     owner_connection = db_nullpool_engine.connect()
     owner_engine = MagicMock(spec=AsyncEngine)

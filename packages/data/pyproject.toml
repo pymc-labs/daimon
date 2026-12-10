@@ -9,7 +9,12 @@ dependencies = [
     "pydantic>=2",
     "sqlalchemy[asyncio]>=2",
     "asyncpg>=0.29",
+    "httpx>=0.27",
+    "structlog>=24.1",
 ]
+
+[project.scripts]
+daimon-data-worker = "daimon.data.runners:main"
 
 # Run by Alembic's environment after the migrations, on every online run.
 [project.entry-points."daimon.migrate_steps"]

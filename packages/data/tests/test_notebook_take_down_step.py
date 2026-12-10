@@ -157,7 +157,7 @@ async def test_past_the_request_cap_a_later_workspace_is_reached_until_a_restart
     """Eleven workspaces with two open claims each, past the 20 requests of a pass: the next
     pass starts one workspace on and reaches the eleventh. The known limit: a new step, as
     after a restart, starts from the first workspace again."""
-    data = data_db.engine(pooled=True)  # about 300 transactions: one connection each is slow
+    data = data_db.engine(connections=1)  # about 300 transactions: one connection each is slow
     tenants = [world.tenant_id, *[await world.other_workspace() for _ in range(10)]]
     for tenant in tenants:
         for n in range(2):

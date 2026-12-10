@@ -1,22 +1,31 @@
 """The demo chat's tools: read the newest stored days the person asking may read where they
 ask, or those that match words to look for; give one of those days a new title; and undo that.
 
-`CapabilityGateMiddleware` hides and refuses them where `demo_workspace` is Off, and the server
-registers them only with a data store. Who asks and from which room come from the turn origin
-the call's signed session names (`get_session_turn_origin`), never from an argument, and only a
-turn a person started reads or changes anything. The tools decide nothing about who may read: the
-audience they build goes through the data store's read entry, which reads main's per-room rule
-(as a live read of each source room obeys it, `ChannelReadPolicy`) inside the read's own
-transaction and narrows the audience by it. A rename and its undo go through the change runner
-(`daimon.core.changes`), which decides from the tool's declaration, makes the change and
-journals it in one transaction, and lets only the person who made a change undo it. An audience
-that went stale before it was used is built again (`StaleRead`); the person never sees that as
-an error.
+`CapabilityGateMiddleware` hides and refuses them where `demo_workspace` is Off, each build of
+the caller checks it again, and the server registers them only with a data store. Who asks and
+from which room come from the turn origin the call's signed session names
+(`get_session_turn_origin`), never from an argument, and only a turn a person started reads or
+changes anything. The tools decide nothing about who may read: the audience they build goes
+through the data store's read entry, which reads main's per-room rule (as a live read of each
+source room obeys it, `ChannelReadPolicy`) inside the read's own transaction and narrows the
+audience by it, and builds the caller again at the read's release. A rename and its undo go
+through the change runner (`daimon.core.changes`), which decides from the tool's declaration,
+makes the change and journals it in one transaction, and lets only the person who made a change
+undo it. An audience that went stale before it was used is built again (`StaleRead`); the
+person never sees that as an error. While room permissions are changing (the directory does
+not hold main's facts as they stand: `MainMoved`) a call waits up to 3.5 s for them (`Retry`),
+then is refused with one sentence (`REFRESHING`). A read of copied history takes at most 15 s
+(`READ_DEADLINE_S`), building included, and ends in one `demo.read` log line.
 
-Each call leaves one read receipt (`receipted`). The read writes it with its rows, and a
-rename or undo that answers with the day's title writes it in the change's own transaction. A
-call refused for no caller, its input or the change runner leaves a `refused` one; a call whose
-attempts all went stale, or whose day moved under its change, leaves a `stale` one.
+The undo also takes down a notebook its maker published read-only (`undo_notebook`): the
+journal names the tool that made the change, and only a rename goes through the caller here.
+
+Each call of a Demo chat tool leaves one read receipt (`receipted`). The read writes it with
+its rows once the read's last check passed, and a rename or undo that answers with the day's
+title writes it in the change's own transaction. A call refused for no caller, its input or the
+change runner leaves a `refused` one; a call whose builds all went stale, or whose day moved
+under its change, leaves a `stale` one. A notebook's take-down shows no stored company data and
+leaves none.
 """
 
 from __future__ import annotations
@@ -24,13 +33,17 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
+from typing import Literal
 
+import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.middleware.capability_gate import capability_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools._channel_policy import refuse_unreadable
+from daimon.adapters.mcp.tools._channel_policy import executing_agent, refuse_unreadable
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.adapters.mcp.tools._maker import maker_of
 from daimon.adapters.mcp.tools.notebook_undo import undo_notebook
@@ -45,6 +58,7 @@ from daimon.core.changes import (
     UndoRequest,
 )
 from daimon.core.directory import AskedFrom
+from daimon.core.executing_agent import needs_executing_agent
 from daimon.core.ids import (
     AccountId,
     ChangeId,
@@ -58,17 +72,23 @@ from daimon.core.notebooks import take_down
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
-from daimon.data.store import CallReceipt, StaleRead
+from daimon.data.read_tool import COPYING, MAX_QUERY, NOT_COPIED_YET, Period
+from daimon.data.store import CallReceipt, MainMoved, StaleRead
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = [
-    "ATTEMPTS",
     "MOVING",
     "NOTHING",
     "NO_MATCH",
     "NO_SUCH",
+    "NOT_A_PERIOD",
+    "QUERY_SHORTENED",
     "READ_TOOL",
+    "REFRESHING",
+    "RENAME_TOOL",
+    "SEARCH_TOO_WIDE",
     "UNDO_TOOL",
     "Caller",
     "as_caller",
@@ -79,20 +99,42 @@ __all__ = [
     "undo_for_caller",
 ]
 
+READ_TOOL, RENAME_TOOL, UNDO_TOOL = "read_demo_records", "rename_demo_record", "undo_change"
+"""The tools' names, as the server registers them, which Demo chat's switch is checked for
+(`caller_of`) and the calls' receipts name."""
+
 NOTHING = "Nothing in the demo chat is readable for the person asking, here."
 NO_MATCH = "Nothing in the demo chat that the person asking may read here matches that."
 MOVING = "The demo chat was changing while I read it, so nothing was read. Ask again."
+REFRESHING = (
+    "Room permissions are changing, so I can't safely search this history yet; please try "
+    "again after the changes finish."
+)
+"""Every call's answer while the directory does not hold main's room facts as they stand,
+whoever asks, once its wait for them is over."""
+SEARCH_TOO_WIDE = (
+    "That search took too long, so nothing was returned. Ask again for a shorter period, "
+    "for example one month."
+)
+QUERY_SHORTENED = "The request was long, so only its first part was searched."
+NOT_A_PERIOD = (
+    "since or until was not a date like 2026-03-01, or since came after until. Correct the "
+    "argument and call again. If the person's period is unclear (for example 'last spring'), "
+    "ask them which days they mean, in their own words."
+)
+"""The answer to a period the agent wrote wrong: the agent repairs it, and asks the person
+only when the period they named is unclear."""
 NO_SUCH = take_down.NO_SUCH
-"""The undo's one answer for every change it cannot undo, naming no kind of change."""
+"""The undo's one answer for every change it cannot undo, naming no kind of change: one that
+is missing, someone else's or unreadable here, a malformed number and retries that ran out."""
 _NO_SUCH_RENAME = NO_SUCH_CHANGE.format(noun=RENAME_NOUN)
 """How the change runner words a missing rename, which the undo answers with `NO_SUCH`."""
-ATTEMPTS = 3
-"""How many times a call builds its audience again after a stale read before it gives up."""
-READ_TOOL = "read_demo_records"
-"""The read's tool name, as the server registers it and its receipts name it."""
-UNDO_TOOL = "undo_change"
-"""The undo's tool name, as the server registers it and its receipts name it; the rename's
-is its declaration's (`RENAME_DAY`)."""
+
+log = structlog.get_logger(__name__)
+
+Outcome = Literal["passed", "nothing", "refused", "moving", "too_wide", "error"]
+"""How a read ended, in its log line: read, nothing to read here, refused while permissions
+change, the tool's own answer after its retries, past the deadline, or an error."""
 
 
 @dataclass(frozen=True)
@@ -113,7 +155,8 @@ def _room_place(room: RoomKey) -> tuple[str, str | None]:
 
 async def _asked_from(runtime: McpRuntime, origin: TurnOriginRow) -> AskedFrom | None:
     """Where the origin's person asks: their platform user id and the workspace's id there come
-    from their account, the room and thread from the origin."""
+    from their account, the room and thread from the origin, and whether the thread is public
+    from the platform's word recorded on the origin."""
     platform = platform_of(origin.platform)
     async with runtime.session_factory() as session:
         asker = await get_account_with_tenant(session, account_id=origin.account_id)
@@ -127,27 +170,54 @@ async def _asked_from(runtime: McpRuntime, origin: TurnOriginRow) -> AskedFrom |
     in_thread = origin.thread_id != origin.parent_channel_id
     thread = origin.thread_id if in_thread else None
     user = asker.platform_user_id
-    return AskedFrom(platform, asker.external_id, origin.parent_channel_id, thread, user)
+    public = in_thread and origin.public_thread
+    return AskedFrom(platform, asker.external_id, origin.parent_channel_id, thread, user, public)
 
 
-async def caller_of(runtime: McpRuntime, auth: AuthIdentity, call: CallReceipt) -> Caller | None:
+def _supported(asked: AskedFrom) -> bool:
+    """A place the directory publishes: a Discord room or direct chat, or a public thread of
+    a room, which reads as the room. A private thread is its own place, which no room is."""
+    return asked.platform == "discord" and (asked.thread_id is None or asked.public_thread)
+
+
+async def caller_of(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    tool: str,
+    conn: AsyncConnection | None = None,
+    call: CallReceipt | None = None,
+) -> Caller | None:
     """The person and the place come from the turn origin the call's signed session names; the
     rooms they read come from the directory, and main's read rule for this place is attached
-    for the read to apply in its own transaction. None: no live turn, one in another workspace,
-    one its origin does not say a person started (a routine, a key, or no starter recorded), no
-    person, or a place the directory does not know. Only a Discord room or DM is built; every
-    other path reads nothing (``test_each_path_that_is_not_built_reads_nothing``).
+    for the read to apply in its own transaction, with this same build to run again at the
+    read's release. None: no live turn, one in another workspace, one its origin does not say
+    a person started (a routine, a key, or no starter recorded), no person, or a place the
+    directory does not know. Only a Discord room or DM is built, and a public thread, which
+    reads as its room; a private thread, or one its origin does not record as public, reads
+    nothing, and so does every other path
+    (``test_an_origin_recorded_public_reads_as_its_room_and_one_recorded_private_reads_nothing``,
+    ``test_each_origin_that_is_not_built_reads_nothing``). A place the directory supports but
+    has no audience for reads nothing only while the directory holds main's facts as they
+    stand; otherwise it raises ``MainMoved``, as a read would.
 
-    The call's receipt names the origin's account and turn as soon as the origin is verified as
-    this workspace's, so a call refused after that, or one whose audience fails to build, still
-    says who asked; it names the room once the directory gives the audience one."""
+    Demo chat's switch is checked first, as the server checks ``tool`` before the call runs
+    (`capability_refusal`): Off raises its refusal. ``conn`` is the read's own connection at
+    its release, which the directory is read on; None builds on a connection of its own.
+
+    ``call`` is the call's receipt, which the first build fills in: it names the origin's
+    account and turn as soon as the origin is verified as this workspace's, so a call refused
+    after that, or one whose audience fails to build, still says who asked; it names the room
+    once the directory gives the audience one. The build at a release passes none."""
+    if (refused := await capability_refusal(runtime, auth, tool, None)) is not None:
+        raise ToolError(refused)
     engine, ports = runtime.data_engine, runtime.demo
     if engine is None:
         return None
     origin = await ports.session_origin(runtime, auth)
     if origin is None or origin.tenant_id != auth.tenant_id:
         return None
-    call.account_id, call.turn_origin_id = AccountId(origin.account_id), origin.id
+    if call is not None:
+        call.account_id, call.turn_origin_id = AccountId(origin.account_id), origin.id
     if origin.started_by != "person":
         return None
     asked = await _asked_from(runtime, origin)
@@ -155,16 +225,20 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity, call: CallReceipt) 
         return None
     tenant_id = TenantId(origin.tenant_id)
     audience = await ports.build_audience(
-        engine, tenant_id, asked, now=ports.now(), clock=ports.clock
+        engine if conn is None else conn, tenant_id, asked, now=ports.now(), clock=ports.clock
     )
     if audience is None:
+        # At a release the read is refused for it anyway, and its connection is taken.
+        if _supported(asked) and conn is None:
+            await ports.check_directory(engine, tenant_id, clock=ports.now)
         return None
-    call.place = audience.place
+    if call is not None:
+        call.place = audience.place
     # A stored day obeys the rule of the room it came from as a live read does. Who asks and
-    # from where (the verified origin, the executing agent, a hold) is settled here; the rules
-    # themselves are read again by the store's read entry, on the read's own connection inside
-    # its transaction. The directory's answer is not the caller's own live check in this call,
-    # so own-DM reach does not open a stored copy, and there is no reach to latch.
+    # from where (the verified origin, a hold) is settled here; the rules themselves are read
+    # again by the store's read entry, on the read's own connection inside its transaction.
+    # The directory's answer is not the caller's own live check in this call, so own-DM reach
+    # does not open a stored copy, and there is no reach to latch.
     asking = await ports.read_policy(
         runtime, auth, origin_context_id=str(origin.id), resolve_without_seals=True
     )
@@ -172,10 +246,136 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity, call: CallReceipt) 
     async def room_rule(conn: AsyncConnection, now: datetime) -> Callable[[RoomKey], bool]:
         with refuse_unreadable():
             policy = await ports.room_policy(conn, tenant_id, now=now)
-        read = replace(asking, policy=policy)
+        # The agent is looked up only while a rule reads it: one the policy read above did
+        # not need is looked up against the rule this read is judged by.
+        agent = asking.agent
+        if not agent.present:
+            agent = await executing_agent(runtime, auth, policy)
+        if not agent.resolved and needs_executing_agent(policy):
+            # A rule that binds the agent can't be judged without it: no room is readable.
+            return lambda _room: False
+        read = replace(asking, policy=policy, agent=agent)
         return lambda room: read.allows(*_room_place(room))
 
-    return Caller(engine, tenant_id, audience.asker, audience.with_room_rule(room_rule))
+    async def rebuild(conn: AsyncConnection) -> AudienceContext | None:
+        again = await caller_of(runtime, auth, tool, conn)
+        return None if again is None else again.audience
+
+    return Caller(engine, tenant_id, audience.asker, audience.with_rules(room_rule, rebuild))
+
+
+@dataclass
+class _Tally:
+    """What one read did, for its log line."""
+
+    outcome: Outcome = "error"
+    cause: str | None = None
+    builds: int = 0
+    wait_requested_s: float = 0.0
+    wait_measured_s: float = 0.0
+    err_type: str | None = None
+
+
+@dataclass
+class _Builds:
+    """One call's builds of its caller: when it started, its deadline (a read's only), and
+    what it did."""
+
+    ports: DemoPorts
+    tool: str
+    call: CallReceipt
+    start: float
+    deadline: float | None
+    tally: _Tally = field(default_factory=_Tally)
+
+    def late(self, at: float) -> bool:
+        return self.deadline is not None and at >= self.deadline
+
+    def too_wide(self) -> str:
+        self.tally.outcome = "too_wide"
+        return SEARCH_TOO_WIDE
+
+    async def attempt(
+        self,
+        runtime: McpRuntime,
+        auth: AuthIdentity,
+        use: Callable[[Caller], Awaitable[str]],
+        refused: str,
+    ) -> str | None:
+        """One build and its work: the answer, or None when the work met a stale read. No
+        caller: ``refused``, and the receipt says ``refused``. The receipt names the build it
+        is."""
+        if self.late(self.ports.clock()):
+            return self.too_wide()
+        self.tally.builds += 1
+        self.call.attempts = self.tally.builds
+        try:
+            left = None if self.deadline is None else self.deadline - self.ports.clock()
+            async with asyncio.timeout(left):
+                caller = await caller_of(runtime, auth, self.tool, call=self.call)
+                if caller is None:
+                    self.call.outcome = "refused"
+                answer = refused if caller is None else await use(caller)
+        except TimeoutError:
+            if self.deadline is None:
+                raise
+            return self.too_wide()
+        except StaleRead as stale:
+            self.tally.cause = stale.cause if isinstance(stale, MainMoved) else "stale"
+            return None
+        if self.late(self.ports.clock()):
+            return self.too_wide()
+        self.tally.outcome = "nothing" if caller is None else "passed"
+        return answer
+
+    async def waited(self) -> bool:
+        """Wait before the next build; False when none may start: the builds ran out, or the
+        wait would end past the retry's bound or the deadline, or it reached the deadline
+        (a stalled wait is cut off there). The time it took is counted however it ends."""
+        retry, clock = self.ports.retry, self.ports.clock
+        wait = retry.waits[min(self.tally.builds, len(retry.waits)) - 1]
+        now = clock()
+        if (
+            self.tally.builds >= retry.attempts
+            or now + wait - self.start >= retry.bound_s
+            or self.late(now + wait)
+        ):
+            return False
+        self.tally.wait_requested_s += wait
+        try:
+            async with asyncio.timeout(None if self.deadline is None else self.deadline - now):
+                await self.ports.sleep(wait)
+        except TimeoutError:
+            if self.deadline is None:
+                raise
+            return False
+        finally:
+            self.tally.wait_measured_s += clock() - now
+        return clock() - self.start < retry.bound_s and not self.late(clock())
+
+    def ran_out(self, exhausted: str) -> str:
+        """The answer once no build may start: ``REFRESHING`` when main's facts were what
+        moved, else ``exhausted``. Either way the receipt says ``stale``."""
+        self.call.outcome = "stale"
+        if self.tally.cause == "stale":
+            self.tally.outcome = "moving"
+            return exhausted
+        self.tally.outcome = "refused"
+        return REFRESHING
+
+    def log(self, tenant_id: TenantId) -> None:
+        t = self.tally
+        log.info(
+            "demo.read",
+            tenant_id=str(tenant_id),
+            outcome=t.outcome,
+            cause=t.cause,
+            builds=t.builds,
+            wait_requested_s=round(t.wait_requested_s, 3),
+            wait_measured_s=round(t.wait_measured_s, 3),
+            elapsed_s=round(self.ports.clock() - self.start, 3),
+            **({"err_type": t.err_type} if t.err_type else {}),
+        )
 
 
 async def as_caller(
@@ -184,50 +384,107 @@ async def as_caller(
     call: CallReceipt,
     use: Callable[[Caller], Awaitable[str]],
     *,
+    tool: str,
     refused: str = NOTHING,
     exhausted: str = MOVING,
+    reads: bool = False,
 ) -> str:
-    """Run ``use`` for the caller, building the caller again when a read meets a moved content
-    epoch or directory generation, or an expired audience; what the stale read gathered is
-    dropped with its transaction, receipt and all. The receipt names the attempt it is. No
-    caller: ``refused``, and the receipt says ``refused``. When the attempts run out:
-    ``exhausted``, and it says ``stale``. Neither is an error."""
-    for attempt in range(1, ATTEMPTS + 1):
-        call.attempts = attempt
-        caller = await caller_of(runtime, auth, call)
-        if caller is None:
-            call.outcome = "refused"
-            return refused
-        try:
-            return await use(caller)
-        except StaleRead:
-            continue
-    call.outcome = "stale"
-    return exhausted
+    """Run ``use`` for the caller, building the caller again when it meets a moved content
+    epoch, directory generation or main's facts; what the stale read gathered is dropped with
+    its transaction, receipt and all. ``call`` is the call's receipt, which each build fills
+    in (`caller_of`) and which names the build it is. No caller: ``refused``, and the receipt
+    says ``refused``. A build starts only within ``Retry.bound_s`` of
+    the call's start and ``Retry.attempts`` builds, after its wait; once they run out the
+    answer is ``REFRESHING`` when main's facts were what moved, else ``exhausted``, and the
+    receipt says ``stale``.
+
+    ``reads``: a read of copied history, bounded whole by the deadline (``deadline_s``):
+    checked before each build and each wait, enforced around build, work and release (the
+    transaction rolls back) and around each wait, and checked once more before returning. Met
+    in a wait, the answer is as when the builds run out; met anywhere else,
+    ``SEARCH_TOO_WIDE``. A read ends in one ``demo.read`` line, whatever happens. A rename or
+    an undo is never cut off mid-change."""
+    ports = runtime.demo
+    start = ports.clock()
+    builds = _Builds(ports, tool, call, start, start + ports.deadline_s if reads else None)
+    try:
+        while (answer := await builds.attempt(runtime, auth, use, refused)) is None:
+            if not await builds.waited():
+                return builds.ran_out(exhausted)
+        return answer
+    except BaseException as err:
+        builds.tally.err_type = type(err).__name__
+        raise
+    finally:
+        if reads:
+            builds.log(TenantId(auth.tenant_id))
+
+
+def _period(since: str | None, until: str | None) -> Period | None:
+    """The days from ``since`` to ``until``, both included, each a date like 2026-03-01 read
+    as midnight UTC; either may be left out. None when one is not a date or ``since`` comes
+    after ``until``."""
+
+    def day(raw: str | None, after: int) -> datetime | None:
+        if not raw or not raw.strip():
+            return None
+        return datetime.combine(
+            date.fromisoformat(raw.strip()) + timedelta(days=after), time(), UTC
+        )
+
+    try:
+        start, end = day(since, 0), day(until, 1)
+    except (ValueError, OverflowError):
+        return None
+    if start is not None and end is not None and start >= end:
+        return None
+    return Period(start, end)
 
 
 async def read_for_caller(
-    runtime: McpRuntime, auth: AuthIdentity, limit: int = 5, query: str | None = None
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    limit: int = 5,
+    query: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
 ) -> str:
     """What the caller's turn may read: each day's title, then its messages; with a ``query``,
-    the days that match it, each with the part that matched. The call leaves one receipt."""
-    searching = bool(query and query.strip())
+    the days that match it, each with the part that matched; with ``since`` or ``until``, only
+    the days in that period (`_period`). The call leaves one receipt; a period the agent wrote
+    wrong leaves a ``refused`` one."""
+    period = _period(since, until)
+    words = (query or "").strip()
+
+    async def read(caller: Caller, call: CallReceipt, period: Period) -> str:
+        found = await runtime.demo.read(
+            caller.engine,
+            caller.audience,
+            receipt=call,
+            limit=limit,
+            query=words,
+            period=period,
+        )
+        lines = list(found.notice())
+        if len(words) > MAX_QUERY:
+            lines.append(QUERY_SHORTENED)
+        if found.records:
+            body = "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
+            return "\n\n".join([body, "\n".join(lines)]) if lines else body
+        if words:
+            lines.insert(0, NO_MATCH)
+        elif found.coverage.copying:  # the cause first, then that nothing is copied yet
+            lines.insert(lines.index(COPYING) + 1, NOT_COPIED_YET)
+        else:
+            lines.insert(0, NOTHING)
+        return "\n".join(lines)
 
     async def body(call: CallReceipt) -> str:
-        async def read(caller: Caller) -> str:
-            records = await runtime.demo.read_records(
-                caller.engine,
-                caller.audience,
-                receipt=call,
-                limit=limit,
-                query=query,
-                embedder=runtime.data_embedder,
-            )
-            if not records:
-                return NO_MATCH if searching else NOTHING
-            return "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in records)
-
-        return await as_caller(runtime, auth, call, read)
+        if period is None:
+            call.outcome = "refused"
+            return NOT_A_PERIOD
+        use = partial(read, call=call, period=period)
+        return await as_caller(runtime, auth, call, use, tool=READ_TOOL, reads=True)
 
     return await receipted(runtime, auth, READ_TOOL, body)
 
@@ -274,9 +531,9 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
             )  # fmt: skip
             return _said(call, await runtime.demo.run_change(caller.engine, request))
 
-        return await as_caller(runtime, auth, call, rename, exhausted=NOT_FOUND)
+        return await as_caller(runtime, auth, call, rename, tool=RENAME_TOOL, exhausted=NOT_FOUND)
 
-    return await receipted(runtime, auth, RENAME_DAY.name, body)
+    return await receipted(runtime, auth, RENAME_TOOL, body)
 
 
 async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) -> str:
@@ -313,7 +570,9 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
             said = _said(call, await runtime.demo.undo_change(caller.engine, request))
             return NO_SUCH if said == _NO_SUCH_RENAME else said
 
-        return await as_caller(runtime, auth, call, undo, refused=NO_SUCH, exhausted=NO_SUCH)
+        return await as_caller(
+            runtime, auth, call, undo, tool=UNDO_TOOL, refused=NO_SUCH, exhausted=NO_SUCH
+        )
 
     return await receipted(runtime, auth, UNDO_TOOL, body)
 
@@ -324,20 +583,35 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     if runtime.data_engine is None:
         return
 
-    async def read_demo_records(ctx: Context, limit: int = 5, query: str | None = None) -> str:
+    async def read_demo_records(
+        ctx: Context,
+        limit: int = 5,
+        query: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
         """Read saved days of the demo chat that the person asking may read here.
 
         With `query` (words to look for, such as "the launch budget"), returns the days
         that match best, best first, each as a title line and the part that matched.
-        Without it, returns the newest days, each as a title line and its messages. At
-        most `limit` days (up to 20). Each title line ends with the day's number in
-        brackets, for `rename_demo_record`: speak of a day by its title, never by its
-        number. In a room it shows only what everyone in the room may read; in the
-        person's own direct messages with Daimon, all they may read. If nothing comes back,
-        say that nothing they may read here matches, or that nothing in the demo chat is
-        readable for them here.
+        A match may be another form of the word ("deploy" finds "deployed"), and a name
+        that is also a word can match the word. Without it, returns the newest days, each
+        as a title line and its messages. At most `limit` days (up to 20). Each title line
+        ends with the day's number in brackets, for `rename_demo_record`: speak of a day by
+        its title, never by its number. In a room it shows only what everyone in the room
+        may read; in the person's own direct messages with Daimon, all they may read. Lines
+        after the days say what part of the history is missing here, for example that part
+        is still being copied: say them in your answer. If nothing comes back, say that
+        nothing they may read here matches, or that nothing in the demo chat is readable
+        for them here.
+
+        If the person names a period (a month, "since March", "last week"), pass its
+        first and last day as `since` and `until`, dates like 2026-03-01; both days are
+        included. Do not invent a period they did not name. If the answer says the search
+        took too long, ask which period matters.
         """
-        return await read_for_caller(runtime, await caller_auth(ctx), limit, query)
+        auth = await caller_auth(ctx)
+        return await read_for_caller(runtime, auth, limit, query, since, until)
 
     async def rename_demo_record(ctx: Context, day: str, title: str) -> str:
         """Give a saved day of the demo chat a new title, for the person asking.
@@ -365,6 +639,6 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """
         return await undo_for_caller(runtime, await caller_auth(ctx), change)
 
-    mcp.tool(read_demo_records)
-    mcp.tool(rename_demo_record)
-    mcp.tool(undo_change)
+    mcp.tool(read_demo_records, name=READ_TOOL)
+    mcp.tool(rename_demo_record, name=RENAME_TOOL)
+    mcp.tool(undo_change, name=UNDO_TOOL)

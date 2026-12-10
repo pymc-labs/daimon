@@ -98,8 +98,11 @@ executionEnvironments = [
     { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/directory", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/workspace_file", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/core/daimon/core/data_store", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/core/daimon/core/limits", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/data/daimon/data", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/demo", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/testing/daimon/testing/discord_standin", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/sources", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/world", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -188,19 +191,42 @@ name = "The data package sits above core"
 type = "layers"
 layers = ["daimon.data", "daimon.core"]
 
-# The store's inner modules are imported through `daimon.data.store` alone.
+# The store's inner modules are imported through `daimon.data.store` alone. The one
+# exception is the test world's `open_bound`, which opens a Discord read from holder keys a
+# test works out, bound to main's facts as the read entry binds one.
 [[tool.importlinter.contracts]]
 name = "Only the data store imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.install", "daimon.data.store.roles", "daimon.data.store.policy", "daimon.data.store.search", "daimon.data.store.search_setup", "daimon.data.store.embeddings", "daimon.data.store.receipts"]
+protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.policy", "daimon.data.store.search", "daimon.data.store.search_setup", "daimon.data.store.embeddings", "daimon.data.store.receipts"]
 allowed_importers = ["daimon.data.store"]
+ignore_imports = ["daimon.testing.data_world -> daimon.data.store.read"]
 
 # The directory's inner modules are imported through `daimon.core.directory` alone.
 [[tool.importlinter.contracts]]
 name = "Only the directory imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.core.directory.audience", "daimon.core.directory.publish", "daimon.core.directory.read"]
+protected_modules = ["daimon.core.directory.audience", "daimon.core.directory.discord", "daimon.core.directory.marks", "daimon.core.directory.publish", "daimon.core.directory.read"]
 allowed_importers = ["daimon.core.directory"]
+
+# Chat neither draws on the background clients' rate budgets nor writes to them, so the
+# Discord process runs no statement of theirs and opens no connection for them. Importing a
+# module runs its package's `__init__`, and the copy's and the connectors' load the budgets
+# (grimp does not see that edge; `test_the_entrypoint_loads_no_rate_budget` runs the import).
+[[tool.importlinter.contracts]]
+name = "Chat does not touch the rate budgets"
+type = "forbidden"
+source_modules = ["daimon.adapters.discord"]
+forbidden_modules = ["daimon.core.limits", "daimon.data.copy", "daimon.data.connectors"]
+
+# Of the data package chat imports the mark writer alone, directly or through any other
+# module. The edge into the writer is let through, so what the writer imports is its own
+# contract's below. Another adapter that writes marks gets its own entry.
+[[tool.importlinter.contracts]]
+name = "Chat imports only the mark writer of the data package"
+type = "forbidden"
+source_modules = ["daimon.adapters.discord"]
+forbidden_modules = ["daimon.data"]
+ignore_imports = ["daimon.adapters.discord.** -> daimon.data.marks"]
 
 # A provider is reached through mux, never from the data package.
 [[tool.importlinter.contracts]]
@@ -208,6 +234,24 @@ name = "The data package imports no provider SDK"
 type = "forbidden"
 source_modules = ["daimon.data"]
 forbidden_modules = ["anthropic", "openai", "google", "mux.drivers"]
+# The copy's worker and the mark writer read the deployment's settings and main's rule for
+# Demo chat (`daimon.data.demo_chat`); the Discord connector reads Discord's fixed address;
+# the source commands read the settings. Those core modules reach provider SDK types for
+# main's own use; the copy calls no provider. Only these edges are let through: the rest is
+# checked whole.
+ignore_imports = [
+    "daimon.data.connectors.discord.* -> daimon.core.platform_groups",
+    "daimon.data.sources.* -> daimon.core.config",
+    "daimon.data.copy.* -> daimon.core.config",
+    "daimon.data.copy.* -> daimon.core.data_store.open",
+    "daimon.data.copy.* -> daimon.core.db",
+    "daimon.data.demo_chat -> daimon.core.config",
+    "daimon.data.demo_chat -> daimon.core.features.narrow",
+    "daimon.data.demo_chat -> daimon.core.features.registry",
+    "daimon.data.demo_chat -> daimon.core.features.snapshot",
+    "daimon.data.marks -> daimon.core.config",
+    "daimon.data.copy.* -> daimon.core.logging_setup",
+]
 
 # An adapter calls the data package, never the other way round.
 [[tool.importlinter.contracts]]
@@ -226,7 +270,7 @@ layers = ["daimon.testing.demo", "daimon.testing.world"]
 [[tool.importlinter.contracts]]
 name = "Only daimon.testing.demo imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.testing.demo.checks", "daimon.testing.demo.driver", "daimon.testing.demo.model", "daimon.testing.demo.operator_steps", "daimon.testing.demo.seeding"]
+protected_modules = ["daimon.testing.demo.checks", "daimon.testing.demo.copy_side", "daimon.testing.demo.driver", "daimon.testing.demo.model", "daimon.testing.demo.operator_steps", "daimon.testing.demo.seeding"]
 allowed_importers = ["daimon.testing.demo"]
 
 [[tool.importlinter.contracts]]

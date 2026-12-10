@@ -15,16 +15,23 @@ from datetime import datetime
 from typing import Literal, get_args
 
 from daimon.core.audience import AccessExpr, scope
+from daimon.core.data_store.query import first_row
+from daimon.core.db_transient import sqlstate
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId, SourceId, TenantId
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from sqlalchemy import BigInteger, DateTime, LargeBinary, Text, Uuid, literal_column, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 RecordKind = Literal["chat.window"]
 """What a record is. The store holds one kind so far: a chat room's messages for one day."""
-Publication = Literal["shadow", "published", "retired"]
-"""Whether a source's records may be read: only a published one's are."""
+Publication = Literal["started", "shadow", "published", "retired", "purging", "purged"]
+"""Whether a source's records may be read: only a published one's are. A source starts
+`started`, copied and read by nobody; `shadow` is the same state's older name, kept while a
+release that writes it may still run. An operator retires a source (nobody reads it and it
+stops copying), resumes a retired one (`started` again) or purges it: `purging` while its
+stored days are deleted, then `purged`, and neither ever changes again."""
 SourceStatus = Literal["active", "disabled"]
 """Whether a source runs: only an active one's records may be read."""
 
@@ -32,7 +39,9 @@ CHAT_WINDOW: RecordKind = "chat.window"
 RECORD_KINDS: frozenset[str] = frozenset(get_args(RecordKind))
 
 
-RefusalCode = Literal["kind_not_held", "expr_not_storable", "expr_gone", "record_gone"]
+RefusalCode = Literal[
+    "kind_not_held", "expr_not_storable", "expr_gone", "record_gone", "not_placed"
+]
 
 
 class StoreRefused(DaimonError, ValueError):
@@ -62,22 +71,6 @@ class _Id(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: int
-
-
-async def first_row[M: BaseModel](
-    conn: AsyncConnection, model: type[M], sql: str, params: Mapping[str, object]
-) -> M | None:
-    """The first row ``sql`` returns, parsed into ``model`` by column name, or None."""
-    row = (await conn.execute(text(sql), dict(params))).first()
-    return None if row is None else model.model_validate(row, from_attributes=True)
-
-
-async def all_rows[M: BaseModel](
-    conn: AsyncConnection, model: type[M], sql: str, params: Mapping[str, object]
-) -> list[M]:
-    """Every row ``sql`` returns, each parsed into ``model`` by column name."""
-    result = await conn.execute(text(sql), dict(params))
-    return [model.model_validate(row, from_attributes=True) for row in result]
 
 
 _INTERN = (
@@ -112,16 +105,6 @@ async def intern(
     return found.id
 
 
-async def _interned(conn: AsyncConnection, record: RecordIn) -> int:
-    """Refuse a kind the store does not hold, and intern the record's access expression: the
-    expression's id."""
-    if record.kind not in RECORD_KINDS:
-        raise StoreRefused(
-            "kind_not_held", f"the store holds {CHAT_WINDOW} records so far, not {record.kind}"
-        )
-    return await intern(conn, record.tenant_id, record.source_id, record.expr)
-
-
 def _columns(record: RecordIn, acl: int) -> Mapping[str, object]:
     """The record's own columns, bound as its insert and its replacement write them."""
     return {
@@ -137,28 +120,67 @@ def _columns(record: RecordIn, acl: int) -> Mapping[str, object]:
     }
 
 
+#: The SQLSTATE the records table's trigger raises for a day of a source read room by room that
+#: does not name its room, that room's channel and a day written YYYY-MM-DD
+#: (`data.day_placed`, migration `day_placement`).
+_NOT_PLACED = "DAY01"
+
+
+async def _admitted(conn: AsyncConnection, record: RecordIn) -> tuple[int, Mapping[str, object]]:
+    """Refuse a kind the store does not hold, intern the record's access expression and bind
+    its columns: the expression's id and the columns its insert and its replacement write."""
+    if record.kind not in RECORD_KINDS:
+        raise StoreRefused(
+            "kind_not_held", f"the store holds {CHAT_WINDOW} records so far, not {record.kind}"
+        )
+    acl = await intern(conn, record.tenant_id, record.source_id, record.expr)
+    return acl, _columns(record, acl)
+
+
+async def _write_row(
+    conn: AsyncConnection, statement: str, record: RecordIn, columns: Mapping[str, object]
+) -> int:
+    """The record's insert or update, with the trigger's refusal of a day that does not name
+    its place raised as `not_placed`; the refusal fails the transaction, so nothing is kept.
+    Returns how many rows it wrote."""
+    try:
+        return (await conn.execute(text(statement), columns)).rowcount
+    except DBAPIError as error:
+        if sqlstate(error) == _NOT_PLACED:
+            raise StoreRefused(
+                "not_placed",
+                f"record {record.id}: a source read room by room stores a day only with its "
+                "room, that room's channel and a day written YYYY-MM-DD",
+            ) from error
+        raise
+
+
 async def write_record(conn: AsyncConnection, record: RecordIn) -> int:
     """Store one record and its chunks; returns the id of its access expression."""
-    acl = await _interned(conn, record)
-    await conn.execute(
-        text(
-            "INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, "
-            "payload, body) VALUES (:i, :t, :s, :k, :a, :o, :n, CAST(:p AS jsonb), "
-            "CAST(:b AS jsonb))"
-        ),
-        _columns(record, acl),
+    acl, columns = await _admitted(conn, record)
+    await _write_row(
+        conn,
+        "INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, "
+        "payload, body) VALUES (:i, :t, :s, :k, :a, :o, :n, CAST(:p AS jsonb), "
+        "CAST(:b AS jsonb))",
+        record,
+        columns,
     )
     await _write_chunks(conn, record, acl)
     return acl
 
 
 async def _write_chunks(conn: AsyncConnection, record: RecordIn, acl: int) -> None:
-    """Each chunk carries its record's workspace, source, kind, expression and time."""
+    """Each chunk carries its record's workspace, source, kind, expression and time, and the
+    word handling its source names, which its stored words are built by. The source's row is
+    held shared until the write commits, so a change of the handling waits for it and then
+    finds its chunks (`daimon.data.sources.word_handling`)."""
     for ord_, chunk in enumerate(record.chunks):
         await conn.execute(
             text(
                 "INSERT INTO data.chunks (id, record_id, tenant_id, source_id, kind, acl, "
-                "occurred_at, ord, text) VALUES (:i, :r, :t, :s, :k, :a, :o, :d, :x)"
+                "occurred_at, ord, text, word_handling) SELECT :i, :r, :t, s.id, :k, :a, :o, "
+                ":d, :x, s.word_handling FROM data.sources s WHERE s.id = :s FOR SHARE"
             ),
             {
                 "i": uuid.uuid5(record.id, str(ord_)),
@@ -225,24 +247,21 @@ class StoredRecord:
         return self == StoredRecord.of(record)
 
 
-_STORED = (
-    select(
-        literal_column("r.id", Uuid(as_uuid=True)),
-        literal_column("r.payload::text", Text),
-        literal_column("r.body::text", Text),
-        literal_column("r.title", Text),
-        literal_column("a.key_hash", LargeBinary),
-        literal_column("r.occurred_at", DateTime(timezone=True)),
+_STORED_ROW = select(
+    literal_column("r.id", Uuid(as_uuid=True)),
+    literal_column("r.payload::text", Text),
+    literal_column("r.body::text", Text),
+    literal_column("r.title", Text),
+    literal_column("a.key_hash", LargeBinary),
+    literal_column("r.occurred_at", DateTime(timezone=True)),
+).select_from(
+    text(
+        "data.records r JOIN data.access_exprs a "
+        "ON a.id = r.acl AND a.tenant_id = r.tenant_id AND a.source_id = r.source_id"
     )
-    .select_from(
-        text(
-            "data.records r JOIN data.access_exprs a "
-            "ON a.id = r.acl AND a.tenant_id = r.tenant_id AND a.source_id = r.source_id"
-        )
-    )
-    .where(text("r.tenant_id = :t AND r.source_id = :s"))
-    .order_by(text("r.id"))
 )
+_STORED = _STORED_ROW.where(text("r.tenant_id = :t AND r.source_id = :s")).order_by(text("r.id"))
+_STORED_ONE = _STORED_ROW.where(text("r.tenant_id = :t AND r.id = :i"))
 
 
 async def stored_records(
@@ -264,26 +283,39 @@ async def stored_records(
     ]
 
 
+async def stored_record(
+    conn: AsyncConnection, tenant_id: TenantId, record_id: RecordId
+) -> StoredRecord | None:
+    """One record as the store holds it, or None when it is not stored."""
+    await scope(conn, tenant_id)
+    row = (await conn.execute(_STORED_ONE, {"t": tenant_id, "i": record_id})).tuples().first()
+    if row is None:
+        return None
+    i, payload, body, title, key, at = row
+    return StoredRecord(
+        RecordId(i), _PAYLOAD.validate_json(payload), _BODY.validate_json(body), title, key, at
+    )
+
+
 async def replace_record(conn: AsyncConnection, record: RecordIn) -> int:
     """Replace a stored record's source fields and chunks in place: the title a person set on
     it (``title_override``) and that title's version stay. Only a change of its access
     expression moves the workspace's content epoch. Returns its access expression's id."""
-    acl = await _interned(conn, record)
     # Bound before anything is deleted: a record that cannot be serialized writes nothing.
-    columns = _columns(record, acl)
+    acl, columns = await _admitted(conn, record)
     await conn.execute(
         text("DELETE FROM data.chunks WHERE tenant_id = :t AND record_id = :i"),
         {"t": record.tenant_id, "i": record.id},
     )
-    done = await conn.execute(
-        text(
-            "UPDATE data.records SET kind = :k, acl = :a, occurred_at = :o, title = :n, "
-            "payload = CAST(:p AS jsonb), body = CAST(:b AS jsonb) "
-            "WHERE id = :i AND tenant_id = :t AND source_id = :s"
-        ),
+    written = await _write_row(
+        conn,
+        "UPDATE data.records SET kind = :k, acl = :a, occurred_at = :o, title = :n, "
+        "payload = CAST(:p AS jsonb), body = CAST(:b AS jsonb) "
+        "WHERE id = :i AND tenant_id = :t AND source_id = :s",
+        record,
         columns,
     )
-    if done.rowcount != 1:
+    if written != 1:
         raise StoreRefused("record_gone", f"record {record.id} is not stored to replace")
     await _write_chunks(conn, record, acl)
     return acl

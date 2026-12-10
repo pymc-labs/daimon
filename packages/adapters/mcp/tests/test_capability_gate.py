@@ -82,9 +82,8 @@ def _set_up() -> Settings:
     )
 
 
-async def _store_ready(main: async_sessionmaker[AsyncSession], data_engine: AsyncEngine) -> bool:
+async def _store_ready(main: async_sessionmaker[AsyncSession], data_engine: AsyncEngine) -> None:
     """The data store's check at start, passed: these tests read no store."""
-    return False
 
 
 async def _app(

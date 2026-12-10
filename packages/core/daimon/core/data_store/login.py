@@ -1,4 +1,5 @@
-"""What installing the store asks of the operator: the login it connects as.
+"""What installing the store asks of the operator: the login it connects as, checked by every
+process that opens it.
 
 The store's migrations create the group roles and grant only on their own objects. The
 operator makes the login the store connects as: LOGIN and no other power, a member of its
@@ -15,9 +16,9 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
+from daimon.core.data_store.query import all_rows, first_row
+from daimon.core.data_store.roles import app_role, reader_role, writer_role
 from daimon.core.errors import DaimonError
-from daimon.data.store.roles import app_role, reader_role, writer_role
-from daimon.data.store.write import all_rows, first_row
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -32,6 +33,15 @@ type LoginProblem = Literal[
     "no_group",
 ]
 type Membership = Literal["USAGE", "SET"]
+
+
+__all__ = [
+    "DataLoginError",
+    "LoginProblem",
+    "audit_read_role",
+    "check_data_login",
+    "check_same_database",
+]
 
 
 class DataLoginError(DaimonError, RuntimeError):

@@ -1,14 +1,16 @@
 """The store at its narrowest: one record kind, one write entry, one read entry.
 
 Writes go through ``write_record`` as the store's login, under the write group's row rule
-for the workspace the transaction names. Reads go through ``open_read``, which writes the
-transaction's read context and switches to the read role, so Postgres itself hides every
-row whose access expression the context does not list.
+for the workspace the transaction names. Reads go through ``read_for`` (a Discord source,
+under main's facts) or ``open_generic``, which write the transaction's read context and switch
+to the read role, so Postgres itself hides every row whose access expression the context does
+not list.
 
-A search ranks only what a read would show: ``rank_text`` by words, and ``rank_vectors`` by
-meaning where the migrate step added it (``install_optional``, ``has_vector_search``), each in a
-transaction whose read context is open. Embeddings are written after a record is stored
-(``embed_pending``).
+A search ranks only what a read would show: ``rank_text`` by words, through the one protected
+relation, in a transaction whose read context is open; it refuses a request the store will not
+run (``SearchRefused``). No search is by meaning: the migrate step makes the previous
+release's answer nothing (``install_optional``). Embeddings are written after a record is
+stored (``embed_pending``).
 
 Each call of a Demo chat tool leaves one read receipt (``CallReceipt``): a read writes it in
 its own transaction, after its rows and before its commit (``write_read_receipt``,
@@ -20,27 +22,33 @@ transaction names. They stop a query that forgot its filter; they are not a wall
 process that holds the store's login, which can name any workspace.
 """
 
+from daimon.core.data_store.login import DataLoginError, check_data_login, check_same_database
+from daimon.core.data_store.roles import reader_role, use_role_prefix
 from daimon.data.store.embeddings import embed_pending
-from daimon.data.store.install import (
-    DataLoginError,
-    check_data_login,
-    check_same_database,
-    check_store,
-)
 from daimon.data.store.policy import FeatureRow, ResolveMode, hold_room_rule, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
     MAIN_VIEWS,
     RECORDS_VIEW,
+    RELEASE_INPUTS,
+    Coverage,
+    DirectoryMark,
     Epochs,
+    MainMoved,
+    MainState,
     StaleRead,
     Visible,
+    check_directory,
     check_read_context,
+    check_release,
+    coverage,
     current_epochs,
+    fence,
     hold_readers,
     is_stale,
-    open_for,
-    open_read,
+    main_set,
+    open_generic,
+    read_for,
     sql_state,
     stale_reads,
     visible_to,
@@ -55,12 +63,11 @@ from daimon.data.store.receipts import (
     write_read_receipt,
     write_unwritten_receipt,
 )
-from daimon.data.store.roles import reader_role, use_role_prefix
 from daimon.data.store.search import (
+    MAX_QUERY,
     Hit,
-    has_vector_search,
+    SearchRefused,
     rank_text,
-    rank_vectors,
 )
 from daimon.data.store.search_setup import SearchSetupError, install_optional, migrate_step
 from daimon.data.store.write import (
@@ -75,6 +82,7 @@ from daimon.data.store.write import (
     delete_records,
     intern,
     replace_record,
+    stored_record,
     stored_records,
     write_record,
 )
@@ -83,12 +91,18 @@ __all__ = [
     "CHAT_WINDOW",
     "CHUNKS_VIEW",
     "MAIN_VIEWS",
+    "MAX_QUERY",
     "RECORDS_VIEW",
+    "RELEASE_INPUTS",
     "CallReceipt",
     "DataLoginError",
+    "Coverage",
+    "DirectoryMark",
     "Epochs",
     "FeatureRow",
     "Hit",
+    "MainMoved",
+    "MainState",
     "Outcome",
     "Publication",
     "ReceiptItem",
@@ -96,6 +110,7 @@ __all__ = [
     "RecordIn",
     "RecordKind",
     "ResolveMode",
+    "SearchRefused",
     "SearchSetupError",
     "SourceStatus",
     "StaleRead",
@@ -104,30 +119,33 @@ __all__ = [
     "Visible",
     "Why",
     "check_data_login",
+    "check_directory",
     "check_read_context",
+    "check_release",
     "check_same_database",
-    "check_store",
     "commit_with_receipt",
     "content_epoch",
+    "coverage",
     "current_epochs",
     "delete_records",
     "embed_pending",
-    "has_vector_search",
+    "fence",
     "hold_readers",
     "hold_room_rule",
     "install_optional",
     "intern",
     "is_stale",
     "load_room_policy",
+    "main_set",
     "migrate_step",
-    "open_for",
-    "open_read",
+    "open_generic",
     "rank_text",
-    "rank_vectors",
+    "read_for",
     "reader_role",
     "replace_record",
     "sql_state",
     "stale_reads",
+    "stored_record",
     "stored_records",
     "use_role_prefix",
     "visible_to",

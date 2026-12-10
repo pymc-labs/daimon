@@ -12,7 +12,6 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
 
 import anyio
 import anyio.lowlevel
@@ -479,7 +478,6 @@ def _example_facts(case: LabelCase) -> tuple[IdentityFacts, AudienceContext]:
         place=WORLD.room("5000"),
         held=frozenset(),
         at=NOW,
-        valid_until=NOW + timedelta(minutes=1),
         generation=1,
         room_readers=(RoomReader(asker, frozenset()),),
         in_dm=True,

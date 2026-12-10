@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -12,25 +11,24 @@ import pytest
 from daimon.adapters.mcp.data_store import prepare_data_store
 from daimon.core._models import Base
 from daimon.core.audience import AccessExpr, scope
+from daimon.core.data_store.login import audit_read_role
 from daimon.core.ids import TenantId
 from daimon.data.store import (
     MAIN_VIEWS,
     DataLoginError,
     check_data_login,
     check_same_database,
-    has_vector_search,
     install_optional,
     reader_role,
 )
-from daimon.data.store.install import audit_read_role
+from daimon.data.store.search import VECTOR_SEARCH
 from daimon.testing.data_template import (
     DataTemplate,
     MigrateAction,
-    build_template,
     clone_database,
     drop_database,
-    drop_template,
     migrate,
+    own_template,
     superuser,
 )
 from daimon.testing.data_world import DataDb, World, add_workspace
@@ -52,6 +50,8 @@ from sqlalchemy.pool import NullPool
 STORE = load_migration("data_store")
 DIRECTORY = load_migration("data_source_and_directory")
 FACTS = load_migration("identity_fact_views")
+BUDGET = load_migration("discord_rate_budget")
+COPY = load_migration("copy_work")
 GROUPS: tuple[str, ...] = STORE.GROUPS
 #: Each view of a table of main's, and that table, from the migrations that make them: the
 #: store's (main's per-room rules) and the identity facts'.
@@ -60,8 +60,12 @@ VIEWS_OF: dict[str, str] = {
     for made_by in (STORE, FACTS)
     for view, table in zip(made_by.MAIN_VIEWS, made_by.MAIN_READS, strict=True)
 }
+#: Each view with the columns it shows at the head: `data_store`'s, then each later
+#: migration's that made or changed a view, in the chain's order.
 VIEW_COLUMNS: dict[str, tuple[str, ...]] = {
     **STORE.MAIN_VIEW_COLUMNS,
+    **load_migration("discord_audience_changes").MAIN_VIEW_COLUMNS,
+    **load_migration("directory_fence").MAIN_VIEW_COLUMNS,
     **FACTS.MAIN_VIEW_COLUMNS,
 }
 #: The tables in `public` the store's own migrations create: the only ones in main's schema its
@@ -129,6 +133,7 @@ async def test_the_owner_reads_and_writes_no_row_under_force(data_db: DataDb, wo
     tables = (
         *(f"data.{table}" for table in STORE.TABLES),
         *DIRECTORY.SOURCE_TABLES,
+        *(f"data.{table}" for table in COPY.TABLES),
         *(f"public.{table}" for table in DIRECTORY.DIRECTORY_TABLES),
     )
     owner = data_db.engine(data_db.template.migrate_role)
@@ -237,6 +242,42 @@ async def test_the_store_login_reaches_mains_tables_only_through_their_workspace
                 await conn.execute(text(f"SELECT count(*) FROM public.{table}"))
 
 
+async def test_the_store_login_runs_the_discord_budget_only_through_its_functions(
+    app: AsyncEngine, data_template: DataTemplate
+) -> None:
+    """The store's login may run the three budget functions, through its write group, and
+    holds no right on the budget's tables. PUBLIC may run none of them; each runs as main's
+    login, which owns the tables."""
+    p = data_template.prefix
+    roles = (data_template.app_role, *(f"{p}{g}" for g in GROUPS))
+    async with app.connect() as conn:
+        held = await conn.execute(
+            text(
+                "SELECT r.who, t.name, x.priv FROM unnest(CAST(:roles AS text[])) AS r(who), "
+                "unnest(CAST(:tables AS text[])) AS t(name), "
+                "unnest(CAST(:rights AS text[])) AS x(priv) "
+                "WHERE has_table_privilege(r.who, 'public.' || t.name, x.priv)"
+            ),
+            {"roles": list(roles), "tables": list(BUDGET.TABLES), "rights": list(TABLE_RIGHTS)},
+        )
+        assert held.all() == []
+        functions = await conn.execute(
+            text(
+                "SELECT f.sig, has_function_privilege(current_user, f.sig, 'EXECUTE'), "
+                "has_function_privilege(:write, f.sig, 'EXECUTE'), p.prosecdef, "
+                "pg_get_userbyid(p.proowner), coalesce(p.proacl::text[], '{}') "
+                "FROM unnest(CAST(:f AS text[])) AS f(sig) "
+                "JOIN pg_proc p ON p.oid = to_regprocedure(f.sig)"
+            ),
+            {"f": list(BUDGET.FUNCTIONS), "write": f"{p}daimon_data_write"},
+        )
+        rows = functions.tuples().all()
+    assert len(rows) == len(BUDGET.FUNCTIONS) == 3
+    for sig, mine, write, definer, owner, acl in rows:
+        assert (mine, write, definer, owner) == (True, True, True, data_template.migrate_role), sig
+        assert not any(grant.startswith("=") for grant in acl), f"PUBLIC may run {sig}"
+
+
 async def _main_rows(owner: AsyncEngine, tenant_id: TenantId) -> None:
     """A row of the workspace in each of main's tables that a view shows, and the account
     they name, written by main's own login. Every workspace has the same platform id, link
@@ -283,6 +324,45 @@ async def test_a_workspace_view_shows_only_the_workspace_the_transaction_names(
                 assert got == (set() if named is None else {named}), f"{view} as {named}"
 
 
+async def test_mains_change_counter_never_goes_back(app: AsyncEngine, owner: AsyncEngine) -> None:
+    """Main's change counter only goes up, even on main's own login: a value set back would
+    let a directory published under the lower mark match again. Raising it, and main's own
+    writes that do not name it, still run; the store's login sees it through its view."""
+    workspace, other = await add_workspace(owner), await add_workspace(owner)
+    await _main_rows(owner, workspace)
+    async with owner.begin() as conn:
+        await conn.execute(
+            text("UPDATE discord_audience_state SET changes = changes + 2 WHERE tenant_id = :t"),
+            {"t": workspace},
+        )
+    for sql, refused in (
+        ("UPDATE discord_audience_state SET changes = 1 WHERE tenant_id = :t", "never goes back"),
+        ("UPDATE discord_audience_state SET changes = 0 WHERE tenant_id = :t", "never goes back"),
+        (
+            "INSERT INTO discord_audience_state (tenant_id, complete, changes) "
+            "VALUES (:o, false, -1)",
+            "ck_discord_audience_state_changes",
+        ),
+    ):
+        with pytest.raises(DBAPIError, match=refused):
+            async with owner.begin() as conn:
+                await conn.execute(text(sql), {"t": workspace, "o": other})
+    async with owner.begin() as conn:  # a publish names the generation, not the counter
+        await conn.execute(
+            text(
+                "UPDATE discord_audience_state SET generation = generation + 1, complete = true "
+                "WHERE tenant_id = :t"
+            ),
+            {"t": workspace},
+        )
+    async with app.begin() as conn:
+        await scope(conn, workspace)
+        mark = await conn.execute(
+            text("SELECT generation, changes FROM data.ws_discord_audience_state")
+        )
+        assert tuple(mark.one()) == (1, 2)
+
+
 @asynccontextmanager
 async def _throwaway_roles(t: DataTemplate, *names: str) -> AsyncIterator[AsyncConnection]:
     """The superuser, with roles of this run's prefix that are dropped afterwards."""
@@ -314,14 +394,12 @@ async def test_the_store_must_be_in_mains_own_database(
         await drop_database(t, copy)
 
 
-@pytest.mark.usefixtures("view_owner_lent")
 async def test_the_server_only_checks_the_store_at_start(
     data_template: DataTemplate, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
     """At start the server checks the store's login, its read role and its database, and
-    makes nothing. A database the migrate step gave no search by meaning stays without it: the
-    check passes and says so. A store outside main's database stops the start, naming the
-    setting."""
+    makes nothing: a database without the previous release's search by meaning stays without
+    it. A store outside main's database stops the start, naming the setting."""
     main = async_sessionmaker(owner)
     elsewhere = create_async_engine(
         data_template.url(data_template.app_role, data_template.template), poolclass=NullPool
@@ -329,17 +407,17 @@ async def test_the_server_only_checks_the_store_at_start(
     async with owner.begin() as conn:
         await conn.execute(text("DROP FUNCTION IF EXISTS data.search_vectors(text, integer)"))
     try:
-        assert await prepare_data_store(main, app) is False
+        await prepare_data_store(main, app)
         async with app.connect() as conn:
-            assert not await has_vector_search(conn), "the server added nothing"
+            made = await conn.execute(text(f"SELECT to_regprocedure('{VECTOR_SEARCH}')"))
+            assert made.scalar() is None, "the server added nothing"
         with pytest.raises(DataLoginError, match="DAIMON_DATA_STORE__URL") as refused:
             await prepare_data_store(async_sessionmaker(elsewhere), app)
         assert refused.value.code == "another_database"
     finally:
         await elsewhere.dispose()
         async with owner.begin() as conn:
-            offered = await conn.run_sync(install_optional)
-    assert await prepare_data_store(main, app) is offered
+            await conn.run_sync(install_optional)
 
 
 async def test_a_data_login_without_its_groups_is_refused_with_the_step_to_take(
@@ -646,6 +724,21 @@ async def _directory(su: AsyncEngine) -> int | None:
 EVERY = len(DIRECTORY.SOURCE_TABLES) + len(OWN_PUBLIC_TABLES) + len(DIRECTORY_FUNCTIONS)
 
 
+@asynccontextmanager
+async def _own_template(
+    shared: DataTemplate,
+) -> AsyncIterator[tuple[DataTemplate, AsyncEngine, AsyncEngine]]:
+    """``own_template``'s template, as the superuser and as its migration login."""
+    async with own_template(shared) as t:
+        su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=t.template))
+        migrator = create_async_engine(t.url(t.migrate_role, t.template), poolclass=NullPool)
+        try:
+            yield t, su, migrator
+        finally:
+            await migrator.dispose()
+            await su.dispose()
+
+
 async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
     data_template: DataTemplate,
 ) -> None:
@@ -656,14 +749,11 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
     from another grantor (the ADMIN the login holds on the groups it created) is a grant of
     its own, never touched. One step down drops only the source and directory tables and
     their functions, and one up makes them again, each leaving every grant as it was."""
-    t = data_template
-    name = await clone_database(t, f"d{secrets.token_hex(4)}")
-    su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=name))
-    migrator = create_async_engine(t.url(t.migrate_role, name), poolclass=NullPool)
-    me = t.migrate_role
-    own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
-    down = str(STORE.down_revision)
-    try:
+    async with _own_template(data_template) as (t, su, migrator):
+        name = t.template
+        me = t.migrate_role
+        own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
+        down = str(STORE.down_revision)
         assert await _directory(su) == EVERY
         held = await _grants(su, me)
         one_step: tuple[tuple[MigrateAction, str, int], ...] = (
@@ -701,10 +791,6 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
         await migrate(t, name, "downgrade", down)
         assert await _grants(su, me) == made_again
         await _run_as(migrator, [f"REVOKE {given} FROM {me}"])
-    finally:
-        await migrator.dispose()
-        await su.dispose()
-        await drop_database(t, name)
 
 
 async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_without(
@@ -713,20 +799,12 @@ async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_withou
     """A grant of a group the migration login made itself before the upgrade is never changed:
     with SET the upgrade uses it as it is and records nothing, so the downgrade leaves it;
     without SET the upgrade refuses, naming the statement that gives it SET, and changes
-    nothing. Once that statement is run, the upgrade uses the grant.
-
-    It runs on a template and roles of its own: the grants it makes are new memberships, which
-    no copy of this run's template would know as the ones its upgrade made, and memberships
-    are the server's, so a copy of a database cannot keep them apart."""
-    prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + secrets.token_hex(3) + "_"
-    t = await build_template(data_template.server, prefix, data_template.revision)
-    name = t.template
-    su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=name))
-    migrator = create_async_engine(t.url(t.migrate_role, name), poolclass=NullPool)
-    me = t.migrate_role
-    own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
-    down = str(STORE.down_revision)
-    try:
+    nothing. Once that statement is run, the upgrade uses the grant."""
+    async with _own_template(data_template) as (t, su, migrator):
+        name = t.template
+        me = t.migrate_role
+        own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
+        down = str(STORE.down_revision)
         await migrate(t, name, "downgrade", down)
         assert _lent(await _grants(su, me), me) == set()
         await _run_as(
@@ -750,10 +828,6 @@ async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_withou
         assert await _recorded(su) == 0
         await migrate(t, name, "downgrade", down)
         assert await _grants(su, me) == found
-    finally:
-        await migrator.dispose()
-        await su.dispose()
-        await drop_template(t)
 
 
 async def test_a_downgrade_by_another_login_is_refused_before_it_changes_anything(

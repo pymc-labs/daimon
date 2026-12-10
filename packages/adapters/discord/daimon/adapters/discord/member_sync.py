@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 from daimon.adapters.discord.checks import is_member_guild_admin
-from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.ma_identity import discord_workspace
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.tenants import get_tenant
@@ -40,10 +40,6 @@ CHUNK_TIMEOUT_S = 300.0
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
-
-
-def tenant_of(guild_id: int) -> uuid.UUID:
-    return derive_tenant_uuid(platform="discord", workspace_id=str(guild_id))
 
 
 def member_state(guild: discord.Guild, member: discord.Member) -> MemberState:
@@ -77,7 +73,7 @@ class MemberSync:
 
     async def reload(self, guild: discord.Guild) -> None:
         """Replace the server's list with its full member list, for a live install."""
-        tenant_id = tenant_of(guild.id)
+        tenant_id = discord_workspace(guild.id)
         if self._audience is not None:
             # The server was joined or came back: its room facts come from a REST read,
             # asked for now so a slow member chunk never holds it up.
@@ -134,7 +130,7 @@ class MemberSync:
         """A member joined, or changed roles: listed, with their admin flag and roles."""
         if member.bot:
             return
-        tenant_id = tenant_of(member.guild.id)
+        tenant_id = discord_workspace(member.guild.id)
         state = member_state(member.guild, member)
         self._changes.note(tenant_id, str(member.id), state)
         async with self._sessionmaker.begin() as session:
@@ -149,7 +145,7 @@ class MemberSync:
 
     async def left(self, guild_id: int, user_id: int) -> None:
         """A member left, was kicked or banned."""
-        tenant_id = tenant_of(guild_id)
+        tenant_id = discord_workspace(guild_id)
         self._changes.note(tenant_id, str(user_id), None)
         async with self._sessionmaker.begin() as session:
             await members_store.delete_member(
@@ -161,7 +157,7 @@ class MemberSync:
         states = member_states(guild, members)
         if not states:
             return
-        tenant_id = tenant_of(guild.id)
+        tenant_id = discord_workspace(guild.id)
         for user_id, state in states.items():
             self._changes.note(tenant_id, user_id, state)
         async with self._sessionmaker.begin() as session:
@@ -172,4 +168,4 @@ class MemberSync:
     async def removed(self, guild_id: int) -> None:
         """The bot left the server: forget its list."""
         async with self._sessionmaker.begin() as session:
-            await members_store.clear_members(session, tenant_id=tenant_of(guild_id))
+            await members_store.clear_members(session, tenant_id=discord_workspace(guild_id))

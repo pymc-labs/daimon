@@ -1,0 +1,221 @@
+{
+  "steps": [
+    {"action": "kill", "note": "The copy starts with the worker stopped: start only enqueues."},
+    {"control": {"reset_log": true}},
+    {
+      "run": ["python", "-m", "daimon.testing.discord_standin.launcher", "{store}", "{standin}", "--start", "700"],
+      "has": ["#finance  (private)", "#staffonly  (private, the bot cannot read it)", "Copying now. Nobody can read the copy until you publish it."],
+      "note": "What daimon sources start does, through the launcher's transport to the stand-in."
+    },
+    {"control": {}, "lacks": ["\"messages:"], "note": "Starting reads the server's rooms and no message."},
+    {"run": ["daimon", "sources", "status", "--guild", "700"], "has": ["Server 700: copying, not yet readable. The first copy is running."]},
+    {"run": ["daimon", "sources", "publish", "--guild", "700"], "has": ["Server 700 is published. People can read each room once its copy has ended"]},
+
+    {"action": "reconcile", "note": "Main reads the server; the copy's directory is written from that read."},
+    {
+      "person": "bob", "place": "dm", "workspace": "copy",
+      "calls": [
+        {
+          "tool": "read_demo_records", "args": {"limit": 20},
+          "has": ["Part of this history is still being copied, so results may be missing."],
+          "lacks": ["ZEBRAQUARTZ"],
+          "note": "Published, but no room's own copy has ended: each room waits for its own."
+        }
+      ]
+    },
+    {"action": "start"},
+    {"action": "wait_idle", "matches": true, "note": "Every room the bot reads is stored, and no day of staffonly."},
+    {
+      "person": "bob", "place": "dm", "workspace": "copy",
+      "calls": [
+        {
+          "tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"},
+          "has": ["finance 2026-11-30", "ZEBRAQUARTZ"],
+          "lacks": ["Part of this history is still being copied"]
+        }
+      ]
+    },
+    {"run": ["daimon", "sources", "status", "--guild", "700"], "has": ["Server 700: up to date."]},
+
+    {"action": "kill", "note": "A delete of an old day's first message in build, while the worker is stopped."},
+    {
+      "person": "alice", "place": "dm", "workspace": "copy",
+      "calls": [
+        {"tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"}, "has": ["build 2026-11-28", "203-0-0 "]}
+      ]
+    },
+    {"control": {"delete": {"channel": "203", "day": "2026-11-28"}}, "has": ["203-0-0 "], "save": {"old_build": "\"deleted\":\"(\\d+)\""}},
+    {"event": "MESSAGE_DELETE", "data": [{"id": "${old_build}", "channel_id": "203"}]},
+    {
+      "person": "alice", "place": "dm", "workspace": "copy",
+      "calls": [
+        {
+          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"},
+          "has": ["Some history here is hidden for now.", "general 2026-11-28"],
+          "lacks": ["build 2026-11-28", "203-0-0 "],
+          "note": "The marked day is hidden from the mark's commit; the other rooms' days still read."
+        }
+      ]
+    },
+    {"run": ["daimon", "sources", "status", "--guild", "700"], "has": ["1 day is hidden until read again."]},
+    {"action": "start"},
+    {"action": "wait_idle", "matches": true},
+    {
+      "person": "alice", "place": "dm", "workspace": "copy",
+      "calls": [
+        {
+          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-28", "until": "2026-11-28"},
+          "has": ["build 2026-11-28"],
+          "lacks": ["203-0-0 ", "Some history here is hidden for now."]
+        }
+      ]
+    },
+    {"run": ["daimon", "sources", "status", "--guild", "700"], "has": ["Server 700: up to date."]},
+
+    {
+      "control": {"delete": {"channel": "202", "day": "2026-11-29"}, "delay": {"202": 2.0}},
+      "save": {"slow_general": "\"deleted\":\"(\\d+)\""},
+      "note": "general answers slowly, so its day is read again while the worker is killed."
+    },
+    {"event": "MESSAGE_DELETE", "data": [{"id": "${slow_general}", "channel_id": "202"}]},
+    {"action": "kill", "mid_run": true},
+    {"action": "start"},
+    {"action": "wait_idle", "matches": true, "note": "After the killed worker's lease lapses, the store is what a fresh copy would be."},
+    {"control": {"delay": {"202": 0.0}}},
+
+    {"control": {"delete": {"channel": "206", "day": "2026-11-30"}}, "save": {"announce": "\"deleted\":\"(\\d+)\""}},
+    {"control": {"global_429_for": 3.0, "reset_log": true}, "note": "One global 429 for three seconds."},
+    {"event": "MESSAGE_DELETE", "data": [{"id": "${announce}", "channel_id": "206"}]},
+    {"action": "wait_idle", "matches": true},
+    {"control": {}, "times": {",429]": 1}, "note": "The worker waited the cooldown out: no request reached the stand-in during it."},
+
+    {"action": "kill"},
+    {"control": {"delete": {"channel": "202", "day": "2026-11-28"}}, "save": {"g1": "\"deleted\":\"(\\d+)\""}},
+    {"control": {"delete": {"channel": "202", "day": "2026-11-29"}}, "save": {"g2": "\"deleted\":\"(\\d+)\""}},
+    {"control": {"delete": {"channel": "202", "day": "2026-11-30"}}, "save": {"g3": "\"deleted\":\"(\\d+)\""}},
+    {
+      "event": "MESSAGE_DELETE", "limit": 2,
+      "data": [{"id": "${g1}", "channel_id": "202"}, {"id": "${g2}", "channel_id": "202"}, {"id": "${g3}", "channel_id": "202"}],
+      "note": "Past the writer's bound of two days, the three deletes become one whole-room delete."
+    },
+    {
+      "person": "alice", "place": "general", "workspace": "copy",
+      "calls": [
+        {"tool": "read_demo_records", "args": {"limit": 20}, "lacks": ["general 2026"]},
+        {"tool": "read_demo_records", "args": {"query": "deploy staging budget invoice", "limit": 20}, "lacks": ["general 2026"]}
+      ]
+    },
+    {
+      "person": "alice", "place": "general", "thread": "302", "public_thread": true, "workspace": "copy",
+      "calls": [{"tool": "read_demo_records", "args": {"limit": 20}, "lacks": ["general 2026"]}]
+    },
+    {"action": "start"},
+    {"action": "wait_idle", "matches": true},
+    {
+      "person": "alice", "place": "general", "workspace": "copy",
+      "calls": [
+        {"tool": "read_demo_records", "args": {"limit": 20}, "has": ["general 2026-11-30"], "save": {"general_day": "(general 2026-11-30 \\(day [0-9a-f-]{36}\\))"}}
+      ]
+    },
+
+    {
+      "person": "alice", "place": "dm", "workspace": "copy",
+      "calls": [
+        {"tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"}, "has": ["acme-client 2026-11-29", "tailspin-supplier 2026-11-29", "old-thread 2026-11-29"]}
+      ]
+    },
+    {"control": {"delete": {"channel": "208", "day": "2026-11-30"}}, "save": {"tailspin": "\"deleted\":\"(\\d+)\""}},
+    {
+      "control": {"delete_channel": "205", "hide": {"208": "missing_access"}, "answers": {"302": "generic_403"}},
+      "note": "acme-client is deleted; the bot loses tailspin-supplier; the archived thread of general is announced deleted, and Discord refuses to confirm it."
+    },
+    {"event": "CHANNEL_DELETE", "data": [{"id": "205"}]},
+    {"event": "MESSAGE_DELETE", "data": [{"id": "${tailspin}", "channel_id": "208"}]},
+    {"event": "THREAD_DELETE", "data": [{"id": "302"}]},
+    {"action": "wait_idle"},
+    {
+      "person": "alice", "place": "dm", "workspace": "copy",
+      "calls": [
+        {
+          "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"},
+          "has": ["general 2026-11-29"],
+          "lacks": ["acme-client 2026", "tailspin-supplier 2026", "old-thread 2026"],
+          "note": "acme-client's days are gone; tailspin-supplier's stay stored and hidden; the thread's stay hidden."
+        }
+      ]
+    },
+    {
+      "run": ["daimon", "sources", "status", "--guild", "700"],
+      "has": ["#tailspin-supplier: the bot cannot see this channel", "Discord refused to say whether this deleted thread is gone."],
+      "lacks": ["acme-client", "Server 700: up to date."]
+    },
+
+    {
+      "word": "ZEBRAQUARTZ", "asked_by": ["alice", "carol", "otto"], "workspace": "copy",
+      "where": [
+        {"place": "dm"},
+        {"place": "general"},
+        {"place": "general", "thread": "302", "public_thread": true},
+        {"place": "team", "thread": "303"}
+      ]
+    },
+    {
+      "person": "bob", "place": "dm", "workspace": "copy",
+      "calls": [{"tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"}, "has": ["ZEBRAQUARTZ"]}]
+    },
+
+    {
+      "person": "alice", "place": "general", "thread": "302", "public_thread": true, "workspace": "copy",
+      "calls": [
+        {
+          "tool": "read_demo_records", "args": {"limit": 20}, "has": ["${general_day}"], "lacks": ["build 2026", "finance 2026"],
+          "note": "A public reply thread of general reads as general."
+        }
+      ]
+    },
+    {
+      "person": "alice", "place": "team", "thread": "303", "workspace": "copy",
+      "calls": [
+        {
+          "tool": "read_demo_records", "has": ["Nothing in the demo chat is readable for the person asking, here."],
+          "note": "A private thread is its own place, which no room is."
+        }
+      ]
+    },
+
+    {"control": {"remove_role": {"login": "bob", "role": "906"}}, "note": "bob loses the Finance role."},
+    {"action": "change", "member": "bob", "held": true, "note": "Main folds the change in; the directory's writes are held."},
+    {
+      "person": "bob", "place": "dm", "workspace": "copy",
+      "calls": [
+        {
+          "tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"},
+          "has": ["Room permissions are changing, so I can't safely search this history yet"],
+          "lacks": ["ZEBRAQUARTZ"],
+          "note": "Checked after main's commit, with no directory written since: nothing is read."
+        }
+      ]
+    },
+    {"action": "reconcile"},
+    {
+      "person": "bob", "place": "dm", "workspace": "copy",
+      "calls": [
+        {"tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"}, "lacks": ["ZEBRAQUARTZ", "finance 2026"]},
+        {"tool": "read_demo_records", "args": {"limit": 20}, "has": ["general 2026"], "lacks": ["ZEBRAQUARTZ", "finance 2026"]}
+      ]
+    },
+
+    {"control": {"reset_log": true}, "note": "A second server whose workspace has Demo chat off."},
+    {"run": ["python", "-m", "daimon.testing.discord_standin.launcher", "{store}", "{standin}", "--start", "800"], "has": ["Demo chat is off for this server."]},
+    {"run": ["daimon", "sources", "publish", "--guild", "800"], "has": ["Demo chat is off for this server."]},
+    {"run": ["daimon", "sources", "status", "--guild", "800"], "has": ["Server 800: not copying."]},
+    {
+      "person": "alice", "place": "general", "workspace": "demo_off",
+      "calls": [
+        {"tool": "search_tools", "args": {"query": "read demo chat days"}, "lacks": ["read_demo_records"]},
+        {"tool": "read_demo_records", "refused": true}
+      ]
+    },
+    {"control": {}, "lacks": ["\"800\""], "note": "No request named the second server."}
+  ]
+}

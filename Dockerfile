@@ -104,6 +104,7 @@ RUN --mount=type=bind,source=scripts,target=/app/scripts \
     --mount=type=bind,source=apps,target=/app/apps \
     --mount=type=bind,source=mkdocs.yml,target=/app/mkdocs.yml \
     --mount=type=bind,source=architecture.toml,target=/app/architecture.toml \
+    --mount=type=bind,source=formal,target=/app/formal \
     python scripts/generate_config_reference.py \
     && python scripts/generate_feature_reference.py \
     && python scripts/generate_architecture.py \

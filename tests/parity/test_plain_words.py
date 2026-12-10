@@ -129,6 +129,11 @@ _OPERATOR_CALLS = frozenset({"alert_ops", "platform_scope"})
 _NOT_TEXT = ("/alembic/", "/tests/")
 
 
+#: Scanned for plain words only, outside the packages above: every line `daimon sources`
+#: prints (Discord's own commands, so not in the foreign-platform scan).
+_ALSO_SCANNED = ("packages/data/daimon/data/sources/words.py",)
+
+
 def _scanned_files() -> list[Path]:
     return [
         path
@@ -136,7 +141,7 @@ def _scanned_files() -> list[Path]:
         for path in sorted((_REPO / root).rglob("*.py"))
         if not any(part in path.as_posix() for part in _NOT_TEXT)
         and not path.as_posix().endswith(_SKIPPED_FILES)
-    ]
+    ] + [_REPO / rel for rel in _ALSO_SCANNED]
 
 
 def _call_name(call: ast.Call) -> str:

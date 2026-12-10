@@ -2,12 +2,12 @@
 
 Every id has its own type here, so a signature says which id it holds: `TenantId` (a
 workspace), `AccountId`, `SourceId`, `AgentId` against `ProviderAgentId`, `SessionId`,
-`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `ReceiptId`, `ChangeId`, `HolderKey`,
-`IdentityRef` and `PlatformKey` (an install or a person by the platform's own id). A raw
-`str`, `int` or `UUID` id exists only where input is parsed, and is wrapped there. An
-existing id never changes; new
-code adds its own id to this file (`scripts/ratchet.py` checks both, and reads each
-`NewType` here as the type of the parameter named after it: `tenant_id: TenantId`).
+`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `ReceiptId`, `ChangeId`, `BotId`,
+`HolderKey`, `IdentityRef` and `PlatformKey` (an install or a person by the platform's own
+id). A raw `str`, `int` or `UUID` id exists only where input is parsed, and is wrapped there.
+An existing id never changes; new code adds its own id to this file (`scripts/ratchet.py`
+checks both, and reads each `NewType` here as the type of the parameter named after it:
+`tenant_id: TenantId`).
 
 `generate_request_id` is core's own correlation id for logs and Sentry: the scheduler binds
 one per fire, and cannot import the Discord adapter's ULID-based generator (adapters are not
@@ -51,6 +51,9 @@ ReceiptId = NewType("ReceiptId", uuid.UUID)
 ChangeId = NewType("ChangeId", uuid.UUID)
 """A change in the change journal (`change_journal.id`): one change a tool made on a person's
 behalf, or the undo of one."""
+BotId = NewType("BotId", str)
+"""A chat app bot's own user id (a Discord snowflake), which keys the bot's rate budget; never
+its token."""
 HolderKey = str
 """One holder in an access expression (`daimon.core.audience.access`): `public`, `g:<group>`,
 `p:<identity key>`, `r:<room key>` or `in:<room key>`. A plain string, so stored rows and the

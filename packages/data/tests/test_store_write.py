@@ -17,12 +17,13 @@ from daimon.data.store import (
     StoreRefused,
     content_epoch,
     intern,
-    open_read,
+    open_generic,
     replace_record,
     write_record,
 )
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb, World, make_world
+from daimon.testing.migrations import load_migration
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -166,6 +167,8 @@ async def test_the_app_login_cannot_read_through_the_views_or_change_a_table_it_
                 await conn.execute(text(sql))
 
 
+#: The copy's own tables: what a source's copy still owes, its lease and its marks.
+COPY_TABLES: tuple[str, ...] = load_migration("copy_work").TABLES
 #: Each store table and the column that names its workspace.
 STORE_TABLES = (
     "sources",
@@ -174,7 +177,27 @@ STORE_TABLES = (
     "records",
     "chunks",
     "read_contexts",
+    *COPY_TABLES,
 )
+
+
+async def _owe_something(w: World) -> None:
+    """A work row and a mark for the world's source, so each copy table holds a row of it."""
+    async with w.engine.begin() as conn:
+        await scope(conn, w.tenant_id)
+        args = {"s": w.source_id, "t": w.tenant_id}
+        for sql in (
+            "INSERT INTO data.source_work (source_id, tenant_id) VALUES (:s, :t)",
+            "INSERT INTO data.parent_listings (source_id, tenant_id, parent_id) "
+            "VALUES (:s, :t, '1')",
+            "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id) "
+            "VALUES (:s, :t, 'discord:1:1', '1')",
+            "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name) "
+            "VALUES (:s, :t, '2', '1', 'a thread')",
+            "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
+            "VALUES (:s, :t, '1', DATE '2026-12-01', 'delete')",
+        ):
+            await conn.execute(text(sql), args)
 
 
 async def _rows_by_table(data_db: DataDb, tenant_id: TenantId) -> dict[str, int]:
@@ -208,8 +231,9 @@ async def test_a_workspace_deleted_takes_its_store_rows_with_it(
     for w in (moved, still, kept):
         await w.write(AccessExpr.of(["public"]))
         await w.write(AccessExpr.of([ROOM]))
+        await _owe_something(w)
         async with w.engine.begin() as conn:  # a read context the backend leaves behind
-            await open_read(conn, tenant_id=w.tenant_id, visible=[], epochs=Epochs(1))
+            await open_generic(conn, tenant_id=w.tenant_id, visible=[], epochs=Epochs(1))
     async with moved.engine.begin() as conn:  # moves the epoch: its row now exists
         await scope(conn, moved.tenant_id)
         await conn.execute(
@@ -233,7 +257,14 @@ async def test_a_workspace_deleted_takes_its_store_rows_with_it(
     for gone in (moved, still):
         assert set((await _rows_by_table(data_db, gone.tenant_id)).values()) == {0}
     left = await _rows_by_table(data_db, kept.tenant_id)
-    assert left == {**left, "sources": 1, "access_exprs": 2, "records": 2, "chunks": 2}
+    assert left == {
+        **left,
+        "sources": 1,
+        "access_exprs": 2,
+        "records": 2,
+        "chunks": 2,
+        **dict.fromkeys(COPY_TABLES, 1),
+    }
 
 
 #: Deleting every workspace whole, as a superuser: main's own tables' triggers are off (one
@@ -254,11 +285,13 @@ async def test_no_one_truncates_the_stores_tables(world: World, data_db: DataDb)
     every store table: by the tables' owner, and when a cascade from main's `tenants` reaches
     one."""
     await world.write(AccessExpr.of(["public"]))
+    await _owe_something(world)
     rows = await _rows_by_table(data_db, world.tenant_id)
     moves = "delete its rows, which moves the content epoch"
     instead = dict.fromkeys(STORE_TABLES, moves) | {
         "workspace_content_epochs": "its rows go only with their workspace",
         "read_contexts": "delete its rows",
+        **dict.fromkeys(COPY_TABLES, "delete its rows"),
     }
     for table in STORE_TABLES:
         message = f"data.{table} is never truncated: {instead[table]}"

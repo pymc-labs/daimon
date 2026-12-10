@@ -80,7 +80,8 @@ def _midnight(day: date) -> datetime:
     return datetime.combine(day, time.min, UTC)
 
 
-def _chunks(lines: Sequence[str]) -> tuple[str, ...]:
+def chunk_lines(lines: Sequence[str]) -> tuple[str, ...]:
+    """A day's lines as chunks of about `CHUNK_CHARS`, cut at line ends."""
     out: list[str] = []
     buf = ""
     for line in lines:
@@ -99,7 +100,7 @@ def _window(room: SourceRoom, day: date, messages: Sequence[ChatMessage]) -> Win
         day=day,
         title=f"{room.name} {day.isoformat()}",
         payload={"room": room.key, "day": day.isoformat(), "messages": len(messages)},
-        chunks=_chunks(lines),
+        chunks=chunk_lines(lines),
         expr=window_expr(room.key),
         occurred_at=_midnight(day),
     )

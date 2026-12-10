@@ -15,14 +15,22 @@ The data store: records a source read, kept under Postgres row rules so a reader
 ## Where to start a change
 
 - What a record holds and how it is written: `packages/data/daimon/data/store/write.py`
-- What a reader may see: the read context, the views and their row rules: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`
-- How a read applies an audience and main's per-room rule (`open_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
+- What a reader may see: the read context, the views, their row rules and which copied rooms read: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`, `packages/core/alembic/versions/0262_room_readiness.py`
+- How a read applies an audience, main's facts and main's per-room rule (`read_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
+- A copy's schedule, lease, positions, marks and what it owes: `packages/data/daimon/data/copy/state.py`, `packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/days.py`, `packages/data/daimon/data/copy/publication.py`, `packages/core/alembic/versions/0259_copy_work.py`, `formal/data_copy/README.md`
+- The chat process's marks: what is written, on which sources, and its lock: `packages/data/daimon/data/marks.py`, `packages/adapters/discord/daimon/adapters/discord/data_changes.py`, `formal/data_copy/MarkFlush.tla`
+- The copy worker, its run's deadline and its loop: `packages/data/daimon/data/copy/worker.py`, `packages/data/daimon/data/copy/deadline.py`, `packages/data/daimon/data/runners.py`
+- The order of work every copy runner keeps: `packages/data/daimon/data/copy/order.py`
+- How the Discord copy asks Discord and reads a server: `packages/data/daimon/data/connectors/discord/client.py`, `packages/data/daimon/data/connectors/discord/run.py`, `packages/data/daimon/data/connectors/discord/rooms.py`
+- How a copied Discord day reads: `packages/data/daimon/data/connectors/discord/days.py`
+- What `daimon sources` does and prints: `packages/data/daimon/data/sources/commands.py`, `packages/data/daimon/data/sources/words.py`, `packages/data/daimon/data/sources/status.py`, `packages/adapters/cli/daimon/adapters/cli/commands/sources.py`
+- How a server's words are matched, and its change in batches: `packages/data/daimon/data/sources/word_handling.py`, `packages/core/alembic/versions/0268_data_search_barrier.py`
+- How an operator retires, resumes and purges a copy: `packages/data/daimon/data/sources/lifecycle.py`, `packages/core/alembic/versions/0263_data_lifecycle.py`, `formal/data_lifecycle/README.md`
 - The demo chat's rename of a day: its title, its locks and its undo: `packages/data/daimon/data/demo_edit.py`
-- The store's login and the check of it at start: `packages/data/daimon/data/store/install.py`
-- How a search ranks the days a reader may read, by words and by meaning: `packages/data/daimon/data/store/search.py`, `packages/core/alembic/versions/0256_data_search.py`, `packages/data/daimon/data/read_tool.py`
+- How a search ranks the days a reader may read, and keeps to a period: `packages/data/daimon/data/store/search.py`, `packages/core/alembic/versions/0268_data_search_barrier.py`, `packages/data/daimon/data/read_tool.py`
 - An add-on's live read: fetched, decided after the fetch, recorded, then let out: `packages/data/daimon/data/live_read.py`
 - The read receipt each call of a Demo chat tool leaves: written, kept and erased: `packages/data/daimon/data/store/receipts.py`, `packages/adapters/mcp/daimon/adapters/mcp/tools/receipted.py`, `packages/core/daimon/core/stores/read_receipts.py`
-- What the migrate step adds where pgvector is installed, and embeddings: `packages/data/daimon/data/store/search_setup.py`, `packages/data/daimon/data/store/embeddings.py`, `packages/data/daimon/data/embed.py`
+- What the migrate step does where pgvector is installed, and embeddings: `packages/data/daimon/data/store/search_setup.py`, `packages/data/daimon/data/store/embeddings.py`, `packages/data/daimon/data/embed.py`
 - What a connector yields and its cursor: `packages/data/daimon/data/contract.py`
 - How the chat connector turns a room's messages into day windows: `packages/data/daimon/data/connectors/chat.py`
 - How a run flushes, deletes and saves its cursor: `packages/data/daimon/data/engine/run.py`, `packages/data/daimon/data/engine/flush.py`
@@ -30,10 +38,13 @@ The data store: records a source read, kept under Postgres row rules so a reader
 ## Rules
 
 - Imports no adapter and no provider SDK; it sits above core. Other code writes and reads records only through `daimon.data.store`; a source is run through `daimon.data.engine.run`.
-- A write runs as the store's login under the workspace its transaction names; a read goes through `open_read` and the views, never a table. A search runs both arms (by words, and by meaning where pgvector is installed) under one read context, in one transaction, with the caller's rights.
-- The search by meaning is no migration's: the migrate step Alembic's environment runs after every online run (`install_optional`, the `daimon.migrate_steps` entry point) adds it where pgvector is installed. The server only checks for it.
+- A write runs as the store's login under the workspace its transaction names; a read goes through `read_for` (a Discord source, under main's facts) or `open_generic` and the views, never a table. A search reads only the protected relation `data.chunk_search_v`, through `data.search_words`, under one read context, with the caller's rights; `packages/data/tests/test_search_relation.py` checks that no step that depends on the query runs before a condition that hides a day.
+- The migrate step Alembic's environment runs after every online run (`install_optional`, the `daimon.migrate_steps` entry point) adds the embeddings' column where pgvector is installed, makes the previous release's search by meaning answer nothing and takes away the read role's grant on its view. No search is by meaning until it reads the protected relation.
+- A migration sets a function's rights (`REVOKE ALL ... FROM PUBLIC`, then its `GRANT EXECUTE`) while its login still owns the function, and only then hands it to a group: the login holds the store's groups without INHERIT, so its REVOKE and GRANT after the hand-over change nothing. `DECLARED` in `packages/data/tests/test_migrate_group_owned.py` names each function's owner and callers, and the test checks every function in `data`, and each the store's migrations add to `public`, against it after every migration step.
 - The workspace's content epoch moves when the store's login deletes a record, changes a record's id, source or expression, or updates or deletes an expression or a source; a change of a record's words or title does not, and neither does a write by the tables' owner, a member of it or a superuser.
 - Main's tables are read only through the workspace views in `MAIN_VIEWS`, never by a grant on a table. The views stop a query that forgot its filter; they are not a wall against a process that holds the store's login.
+- A copy writes only under its source's numbered lease: every write of a run starts with `Store.fence` in its own transaction. What a source owes is read only by `debts`, and only `publish` makes it readable.
+- A fresh mark is written only by `daimon.data.marks.write_marks`, which holds the sources' work rows FOR KEY SHARE (`hold_work`) first and never upgrades them; `publish` takes them FOR UPDATE. The chat process imports that module and nothing of `daimon.data.copy` or `daimon.data.connectors`.
 - Follow the [rules for new code](../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../architecture.toml).
 

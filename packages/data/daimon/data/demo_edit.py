@@ -7,8 +7,8 @@ the journal and the undo are the core's (`daimon.core.changes`). `RenameDay` ask
 read entry under the person's audience whether they may read the day, before anything is
 locked; then its capture holds main's per-room rule (`hold_room_rule`), locks the day, holds
 what says who may read it (`hold_readers`) and asks again, in the change's own transaction, and
-so does an undo's. The write asks once more after it is made, so it stands only while the
-audience is fresh: one that expired meanwhile rolls the whole change back.
+so does an undo's. The write asks once more after it is made: a change of who reads what that
+main recorded before that last check rolls the whole change back.
 
 A person's title is the record's `title_override`, which the source's next read never
 touches. Every write of it takes a new `title_version`, and a rename or its undo writes only
@@ -45,7 +45,7 @@ from daimon.data.store import (
     commit_with_receipt,
     hold_readers,
     hold_room_rule,
-    open_for,
+    read_for,
     stale_reads,
     write_read_receipt,
 )
@@ -226,18 +226,17 @@ class RenameDay:
 
     async def _shown(self, conn: AsyncConnection, tenant_id: TenantId, day: RecordId) -> str | None:
         """The day's title through the store's read entry under the audience, or None; ends
-        with the connection back at the login's own role. A day it finds is the act's latest
-        read decision, which the call's receipt records."""
+        with the connection back at the login's own role, as the read entry leaves it. A day it
+        finds is the act's latest read decision, which the call's receipt records."""
         if tenant_id != self._audience.tenant_id:
             return None
-        async with stale_reads():
-            facts, epochs = await open_for(conn, self._audience, now=self._audience.use_time())
+        read = read_for(conn, self._audience, clock=self._audience.use_time)
+        async with stale_reads(), read as opened:
             found = (await conn.execute(_SHOWN, {"i": day})).first()
-        await conn.execute(text("RESET ROLE"))
         if found is None:
             return None
         shown = _Shown.model_validate(found, from_attributes=True)
-        self._seen = _Seen(day, shown.acl, epochs, facts.revision)
+        self._seen = _Seen(day, shown.acl, opened.epochs, opened.facts.revision)
         return shown.title
 
     async def record_and_commit(self, conn: AsyncConnection, call: CallReceipt) -> None:

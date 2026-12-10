@@ -15,8 +15,9 @@ DEMO = REPO / "packages/testing/daimon/testing/demo"
 LAYERS = "The demo sits above the test world"
 PROTECTED = "Only daimon.testing.demo imports its inner modules"
 
-#: Shaped like the repo: the driver imports the script, its checks, the operator's steps and the
-#: seed, the seed the script and the test world, and a test imports the package.
+#: Shaped like the repo: the driver imports the script, its checks, the operator's steps, the
+#: seed and the copy's side, the seed the script and the test world, and a test imports the
+#: package.
 TREE = {
     "daimon/testing/world/__init__.py": "",
     "daimon/testing/demo/__init__.py": "from daimon.testing.demo.driver import converse\n",
@@ -24,11 +25,14 @@ TREE = {
     "daimon/testing/demo/checks.py": "",
     "daimon/testing/demo/operator_steps.py": (
         "import daimon.testing.demo.checks\nimport daimon.testing.demo.model\n"
+        "import daimon.testing.demo.seeding\n"
     ),
     "daimon/testing/demo/seeding.py": "import daimon.testing.demo.model\nimport daimon.testing.world\n",
+    "daimon/testing/demo/copy_side.py": "",
     "daimon/testing/demo/driver.py": (
         "import daimon.testing.demo.checks\nimport daimon.testing.demo.model\n"
         "import daimon.testing.demo.operator_steps\nimport daimon.testing.demo.seeding\n"
+        "import daimon.testing.demo.copy_side\n"
     ),
     "daimon/testing/check.py": "from daimon.testing.demo import converse\n",
 }

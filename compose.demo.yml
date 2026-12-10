@@ -9,11 +9,22 @@
 # proof against them: the operator's `daimon` commands (the workspace's file, the add-on's
 # binding, links at the notes tool), each person's reads of their own and their groups' notes,
 # the read receipts read back, the second workspace that binds nothing, and the second server.
+#
+# The copy of a Discord server, proved end to end: with `--profile data-worker` the stack also
+# runs a stand-in Discord server (made-up server 700, nothing real is contacted) and the copy
+# worker reading it, started through the stand-in's launcher. Then, on the host, from the repo:
+#   uv run python -m daimon.testing.demo prove
+# starts the copy, publishes it and checks what each person may read room by room, while it
+# kills and starts the worker and has the stand-in delete, refuse, slow down and rate-limit.
+# There is no running bot: main's read of the server, the directory step and the mark writer
+# run in the driver's process on the host.
+#
 # Every port is bound to 127.0.0.1; DEMO_PREFIX (set it with -p too), DEMO_PG_PORT,
-# DEMO_MCP_PORT, DEMO_MCP_OFF_PORT and DEMO_POSTGRES_IMAGE move the names, ports and database
-# image. The passwords, secret and key below are for this throwaway stack only.
+# DEMO_MCP_PORT, DEMO_MCP_OFF_PORT, DEMO_STANDIN_PORT and DEMO_POSTGRES_IMAGE move the names,
+# ports and database image. The passwords, secret and key below are for this throwaway stack
+# only.
 # Daimon's default agents are not applied: they need a model provider's key, and the demo has none.
-# Tear down: `docker compose -f compose.demo.yml --profile script down -v --rmi local`.
+# Tear down: `docker compose -f compose.demo.yml --profile script --profile data-worker down -v --rmi local`.
 name: ${DEMO_PREFIX:-daimon-demo}
 
 x-demo-env: &demo-env
@@ -36,7 +47,7 @@ x-server: &server
     init:
       condition: service_completed_successfully
   entrypoint: ["uvicorn"]
-  command: ["daimon.adapters.mcp.demo_app:create_demo_app", "--factory", "--host", "0.0.0.0", "--port", "8765"]
+  command: ["daimon.adapters.mcp.server:create_mcp_app", "--factory", "--host", "0.0.0.0", "--port", "8765"]
   healthcheck:
     test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8765/healthz')\""]
     interval: 5s
@@ -67,8 +78,8 @@ services:
     build: .
     scale: 0
 
-  # The migrations (their last step adds the search by meaning), then the seed. It builds the
-  # demo's image, which the servers and the conversation run.
+  # The migrations (their last step adds the embeddings' column), then the seed. It builds the
+  # demo's image, which the servers, the conversation, the stand-in and the copy worker run.
   init:
     build:
       context: addons/notes
@@ -117,4 +128,48 @@ services:
       DAIMON_DEMO__MCP_URL: http://mcp:8765/mcp
       DAIMON_DEMO__MCP_OFF_URL: http://mcp-off:8765/mcp
     entrypoint: ["python", "-m", "daimon.testing.demo", "converse"]
+    restart: "no"
+
+  # A made-up Discord server for the copy to read: three days of four messages in each room.
+  discord-standin:
+    image: ${DEMO_PREFIX:-daimon-demo}-init
+    pull_policy: never
+    container_name: ${DEMO_PREFIX:-daimon-demo}-discord-standin
+    profiles: ["data-worker"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      PYTHONPATH: /app/packages/testing
+    ports:
+      - "127.0.0.1:${DEMO_STANDIN_PORT:-8780}:8780"
+    entrypoint: ["python", "-m", "daimon.testing.discord_standin"]
+    command: ["8780", "--host", "0.0.0.0", "--guild", "700", "--days", "3", "--per-day", "4"]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen(urllib.request.Request('http://localhost:8780/control', b'{}', {'Content-Type': 'application/json'}))\""]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  # The copy worker, through the stand-in's launcher: it reads only the stand-in. A short lease,
+  # so a worker the proof kills mid-room frees its source in seconds.
+  data-worker:
+    image: ${DEMO_PREFIX:-daimon-demo}-init
+    pull_policy: never
+    container_name: ${DEMO_PREFIX:-daimon-demo}-data-worker
+    profiles: ["data-worker"]
+    depends_on:
+      discord-standin:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app/packages/testing
+    entrypoint: ["python", "-m", "daimon.testing.discord_standin.launcher"]
+    command:
+      - postgresql+asyncpg://daimon_app_login:demo-app-pass@postgres:5432/daimon
+      - http://discord-standin:8780
+      - --every
+      - "0.5"
+      - --lease
+      - "5"
     restart: "no"

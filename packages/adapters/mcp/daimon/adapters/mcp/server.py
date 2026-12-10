@@ -162,7 +162,6 @@ from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
 from daimon.core.workflows.agent_step import running_step_tools
-from daimon.data.embed import Embedder
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import TokenVerifier
 from fastmcp.server.transforms import Visibility
@@ -308,7 +307,6 @@ async def _serving(
     health_interval_s: float,
     main: async_sessionmaker[AsyncSession],
     store: DataStore | None,
-    embedder: Embedder | None,
 ) -> AsyncIterator[None]:
     """What runs for the server's life: the health heartbeat on an engine the server built
     itself, and the data store's check before the first call (its pool closed at the end)."""
@@ -316,7 +314,7 @@ async def _serving(
         runtime_health("mcp", engine, health_interval_s, current_turn_counts)
         if engine is not None
         else nullcontext(),
-        data_store_ready(main, store, embedder),
+        data_store_ready(main, store),
     ):
         yield
 
@@ -362,7 +360,6 @@ def create_mcp_app(
     billing_config: BillingConfig | None = None,
     stripe_http_client: StripeHTTPClient | None = None,
     data_store: DataStore | None = None,
-    data_embedder: Embedder | None = None,
 ) -> Starlette:
     """ASGI app factory.
 
@@ -400,7 +397,7 @@ def create_mcp_app(
 
     effective_sessionmaker = sessionmaker
     engine = None
-    store = data_store_from(effective_settings.data_store, data_store)
+    store = data_store_from(effective_settings, data_store)
     if effective_sessionmaker is None:
         engine = build_engine(
             str(effective_settings.database.url),
@@ -524,7 +521,7 @@ def create_mcp_app(
     async def audit_lifespan(_server: FastMCP) -> AsyncIterator[None]:
         try:
             interval_s = effective_settings.observability.health_interval_s
-            async with _serving(engine, interval_s, effective_sessionmaker, store, data_embedder):
+            async with _serving(engine, interval_s, effective_sessionmaker, store):
                 yield
         finally:
             mark_shutting_down()
@@ -619,7 +616,6 @@ def create_mcp_app(
         microsoft=microsoft,
         identity_key=node_identity_key(effective_settings),
         data_engine=None if store is None else store.engine,
-        data_embedder=data_embedder,
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 

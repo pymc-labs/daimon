@@ -44,7 +44,7 @@ NARROW_TEAM_THRESHOLD = 3
 _CATEGORY = 4
 _PRIVATE_THREAD = 12
 _THREADS = frozenset({10, 11, 12})
-_ROOMS = frozenset({0, 2, 5, 13, 15, 16})
+ROOM_TYPES = frozenset({0, 2, 5, 13, 15, 16})
 """Text, voice, announcement, stage, forum and media rooms: each has its own overwrites."""
 TEAM_ROOM_TYPES = frozenset({0})
 """The rooms an admin can mark as a team room: text rooms."""
@@ -147,13 +147,13 @@ def compute_room_facts(
         )
 
     for channel in channels:
-        if channel.type in _ROOMS:
+        if channel.type in ROOM_TYPES:
             own[channel.id] = room_facts(channel)
     facts: dict[str, RoomFacts] = {}
     for channel in channels:
         if channel.type == _CATEGORY:
             continue
-        if channel.type in _ROOMS:
+        if channel.type in ROOM_TYPES:
             facts[channel.id] = own[channel.id]
         elif channel.type in _THREADS:
             parent = own.get(channel.parent_id or "")

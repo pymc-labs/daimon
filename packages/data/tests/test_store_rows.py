@@ -1,6 +1,7 @@
 """The store under row rules, as the app's test login (not a superuser, not an owner).
 
-Every read goes through ``open_read``: a reader gets only the rows its context allows.
+Every read goes through the read entry (``open_generic``): a reader gets only the rows its
+context allows.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from daimon.data.store import (
     Visible,
     content_epoch,
     intern,
-    open_read,
+    open_generic,
     reader_role,
     stale_reads,
 )
@@ -57,7 +58,7 @@ async def read_ids(world: World, held: Set[HolderKey], view: str = RECORDS_VIEW)
     visible = await world.visible_to(held)
     epoch = await _epoch(world)
     async with world.engine.begin() as conn:
-        await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(epoch))
+        await open_generic(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(epoch))
         rows = await conn.execute(text(f"SELECT id FROM {view}"))
         return {r[0] for r in rows.all()}
 
@@ -71,7 +72,7 @@ async def test_a_reader_gets_only_the_rows_its_context_allows(world: World) -> N
         # A row carries its own expression id, so a reader learns only the ids of rows it reads.
         visible = await world.visible_to(held)
         async with world.engine.begin() as conn:
-            await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
+            await open_generic(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
             rows = await conn.execute(text(f"SELECT id, acl FROM {RECORDS_VIEW}"))
             got = {r[0]: r[1] for r in rows.all()}
         assert got == {w.id: w.acl for w in written.values() if w.id in want}
@@ -97,7 +98,7 @@ async def test_chunks_follow_their_record(world: World) -> None:
 async def test_no_context_reads_nothing_and_the_reader_holds_no_table(world: World) -> None:
     await world.write(EXPRS["public"])
     async with world.engine.begin() as conn:
-        await open_read(conn, tenant_id=world.tenant_id, visible=[], epochs=Epochs(1))
+        await open_generic(conn, tenant_id=world.tenant_id, visible=[], epochs=Epochs(1))
         assert (await conn.execute(text(f"SELECT count(*) FROM {RECORDS_VIEW}"))).scalar() == 0
     async with world.engine.connect() as conn:
         await conn.execute(text(f'SET ROLE "{reader_role()}"'))
@@ -105,7 +106,7 @@ async def test_no_context_reads_nothing_and_the_reader_holds_no_table(world: Wor
         await conn.rollback()
     with pytest.raises(ProgrammingError, match="permission denied"):
         async with world.engine.begin() as conn:
-            await open_read(conn, tenant_id=world.tenant_id, visible=[], epochs=Epochs(1))
+            await open_generic(conn, tenant_id=world.tenant_id, visible=[], epochs=Epochs(1))
             await conn.execute(text("SELECT count(*) FROM data.records"))
 
 
@@ -116,7 +117,7 @@ async def test_a_context_for_another_workspace_reads_nothing(
     visible = await world.visible_to(set())
     other = await world.other_workspace()
     async with app.begin() as conn:
-        await open_read(conn, tenant_id=other, visible=visible, epochs=Epochs(1))
+        await open_generic(conn, tenant_id=other, visible=visible, epochs=Epochs(1))
         assert (await conn.execute(text(f"SELECT count(*) FROM {RECORDS_VIEW}"))).scalar() == 0
 
 
@@ -159,7 +160,7 @@ async def test_a_context_names_each_expression_with_the_source_that_holds_it(
     visible = [Visible(kept.acl, world.source_id), Visible(hidden.acl, named)]
     epoch = await _epoch(world)
     async with world.engine.begin() as conn:
-        await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(epoch))
+        await open_generic(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(epoch))
         records = (await conn.execute(text(f"SELECT id FROM {RECORDS_VIEW}"))).scalars().all()
         chunks = (await conn.execute(text(f"SELECT record_id FROM {CHUNKS_VIEW}"))).scalars()
         assert set(records) == {kept.id}, wrong
@@ -170,7 +171,7 @@ async def test_the_context_is_good_for_one_transaction_only(world: World) -> Non
     await world.write(EXPRS["public"])
     visible = await world.visible_to(set())
     async with world.engine.connect() as conn:
-        await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
+        await open_generic(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
         assert (await conn.execute(text(f"SELECT count(*) FROM {RECORDS_VIEW}"))).scalar() == 1
         await conn.commit()
         await conn.execute(text(f'SET ROLE "{reader_role()}"'))
@@ -181,7 +182,7 @@ async def test_the_context_is_good_for_one_transaction_only(world: World) -> Non
 async def test_a_pooled_connection_serves_one_workspace_after_another(
     world: World, data_db: DataDb
 ) -> None:
-    engine = data_db.engine(pooled=True)
+    engine = data_db.engine(connections=1)
     try:
         other = World(engine, world.owner, await world.other_workspace(), SourceId(uuid.uuid4()))
         other = World(engine, world.owner, other.tenant_id, await other.add_source())
@@ -191,7 +192,7 @@ async def test_a_pooled_connection_serves_one_workspace_after_another(
             for owner, mine, theirs in ((world, a, b), (other, b, a)):
                 visible = await owner.visible_to(set())
                 async with engine.begin() as conn:
-                    await open_read(
+                    await open_generic(
                         conn, tenant_id=owner.tenant_id, visible=visible, epochs=Epochs(1)
                     )
                     got = {
@@ -213,7 +214,7 @@ async def test_a_change_to_a_record_or_source_makes_an_open_context_stale(world:
     assert await _epoch(world) == 1
     stale = await _open(world)
     async with world.engine.connect() as reader:
-        await open_read(reader, tenant_id=world.tenant_id, visible=stale[0], epochs=Epochs(1))
+        await open_generic(reader, tenant_id=world.tenant_id, visible=stale[0], epochs=Epochs(1))
         assert (await reader.execute(text(f"SELECT count(*) FROM {RECORDS_VIEW}"))).scalar() == 2
         # A writer moves a record to another list: contexts built before it must not read.
         async with world.engine.begin() as conn:
@@ -292,14 +293,14 @@ async def _open(world: World) -> tuple[list[Visible], int]:
 async def _read_with(world: World, built: tuple[Sequence[Visible], int]) -> None:
     visible, epoch = built
     async with world.engine.begin() as conn:
-        await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(epoch))
+        await open_generic(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(epoch))
         await conn.execute(text(f"SELECT count(*) FROM {RECORDS_VIEW}"))
 
 
 async def _ids_read_with(world: World, built: tuple[Sequence[Visible], int]) -> set[uuid.UUID]:
     visible, epoch = built
     async with world.engine.begin() as conn:
-        await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(epoch))
+        await open_generic(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(epoch))
         return set((await conn.execute(text(f"SELECT id FROM {RECORDS_VIEW}"))).scalars().all())
 
 
@@ -376,5 +377,7 @@ async def test_a_read_needs_read_committed(world: World) -> None:
         async with world.engine.connect() as conn:
             conn = await conn.execution_options(isolation_level="REPEATABLE READ")
             async with conn.begin():
-                await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
+                await open_generic(
+                    conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1)
+                )
                 await conn.execute(text(f"SELECT count(*) FROM {RECORDS_VIEW}"))
