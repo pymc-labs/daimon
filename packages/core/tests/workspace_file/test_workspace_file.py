@@ -576,12 +576,14 @@ async def test_an_erased_revision_keeps_its_number_chains_plans_and_changes_no_o
             assert what not in others, f"{what} was stored in place"
 
 
-async def test_with_demo_chat_off_the_commands_say_nothing_reads_the_file_yet(
+async def test_with_both_readers_off_the_commands_say_nothing_reads_the_file_yet(
     main: Main,
 ) -> None:
     async with main.sessions() as session:
         off = await unread_line(session, bare_settings(), WORKSPACE)
         on = await unread_line(session, _demo_on(), WORKSPACE)
         elsewhere = await unread_line(session, bare_settings(), PlatformKey("discord", "404"))
-    assert off == "Server history is off for discord:100: nothing reads this file yet."
+    assert off == (
+        "Server history and Add-on tools are off for discord:100: nothing reads this file yet."
+    )
     assert on is None and elsewhere is None
