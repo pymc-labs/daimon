@@ -77,7 +77,14 @@ from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, 
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
-from daimon.data.read_tool import COPYING, MAX_QUERY, NOT_COPIED_YET, TIMES_IN_UTC, Period
+from daimon.data.read_tool import (
+    COPYING,
+    MAX_QUERY,
+    NOT_COPIED_YET,
+    TIMES_IN_UTC,
+    DemoRecord,
+    Period,
+)
 from daimon.data.store import MainMoved, StaleRead
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -470,7 +477,7 @@ async def read_for_caller(
         if caller.audience.reads_more_alone:  # the asker's rooms, never what was found
             lines.append(ALONE)
         if found.records:
-            days = (f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
+            days = (f"{_title_line(r)}\n{r.text}".rstrip() for r in found.records)
             body = "\n\n".join([TIMES_IN_UTC, *days])
             return "\n\n".join([body, "\n".join(lines)]) if lines else body
         if found.copy != "kept":
@@ -488,6 +495,12 @@ async def read_for_caller(
         return Answer("\n".join(lines), reason)
 
     return await _as_caller(runtime, auth, read, tool=READ_TOOL, reads=True)
+
+
+def _title_line(day: DemoRecord) -> str:
+    """A day's title, its number in brackets, then its link in Discord where it has one."""
+    line = f"{day.title} (day {day.id})"
+    return f"{line} {day.link}" if day.link else line
 
 
 def _number(raw: str) -> uuid.UUID | None:
@@ -565,14 +578,15 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         A match may be another form of the word ("deploy" finds "deployed"), and a name
         that is also a word can match the word. Without it, returns the newest days, each
         as a title line and its messages. At most `limit` days (up to 20). Each title line
-        ends with the day's number in brackets, for `rename_demo_record`: speak of a day by
-        its title, never by its number. In a room it shows only what everyone in the room
-        may read; in the person's own direct messages with Daimon, all they may read. Lines
-        after the days say what part of the history is missing here, for example that part
-        is still being copied: say them in your answer. A line may say the person may read
-        more in a direct message: tell them only when little or nothing was found, or when
-        they ask for more. If nothing comes back, say that nothing they may read here
-        matches, or that nothing in the demo chat is readable for them here.
+        gives the day's number in brackets, for `rename_demo_record`, then, where the day has
+        one, a link that opens it where it was written: speak of a day by its title, never by
+        its number. In a room it shows only what everyone in the room may read; in the person's
+        own direct messages with Daimon, all they may read. Lines after the days say what
+        part of the history is missing here, for example that part is still being copied:
+        say them in your answer. A line may say the person may read more in a direct
+        message: tell them only when little or nothing was found, or when they ask for more.
+        If nothing comes back, say that nothing they may read here matches, or that nothing
+        in the demo chat is readable for them here.
 
         If the person names a period (a month, "since March", "last week"), pass its
         first and last day as `since` and `until`, dates like 2026-03-01; both days are

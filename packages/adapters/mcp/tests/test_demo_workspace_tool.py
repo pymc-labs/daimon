@@ -188,12 +188,14 @@ DAYS = {
         (ALICES_DM, "alice-dm", "09:30 Ann UTC+8:"),
     )
 }
+#: Team's day as the store gives it with its link in Discord, to its first message.
+TEAM_DAY = replace(DAYS[TEAM], link=f"https://discord.com/channels/{GUILD}/{TEAM}/7001")
 #: The channels each person reads, as the directory would say, by their user id.
 HELD = {"1001": (TEAM, GENERAL, ALICES_DM), "1002": (GENERAL,)}
 #: The rooms the directory holds: no thread, as Discord's directory holds none.
 ROOMS = frozenset(discord_room(GUILD, channel) for channel in DAYS)
-#: A day's title line: its title, then its number in brackets.
-TITLE_LINE = re.compile(r"^(.+) \(day ([0-9a-f-]{36})\)$", re.MULTILINE)
+#: A day's title line: its title, then its number in brackets, then its link where it has one.
+TITLE_LINE = re.compile(r"^(.+) \(day ([0-9a-f-]{36})\)(?: https://\S+)?$", re.MULTILINE)
 #: The builds a call makes at most while the directory moves under it.
 ATTEMPTS = Retry().attempts
 
@@ -227,7 +229,8 @@ class FakeStore:
     ``refusal`` is main's refusal of every read. ``apps`` are the user ids the directory says are apps; ``copy`` is where
     the copy stands, said when a read finds nothing. ``directory`` is what
     `check_directory` raises for a place the directory holds no audience for (None: it is
-    current). The call's clock is ``t``, which only a wait or a test moves."""
+    current). The call's clock is ``t``, which only a wait or a test moves. ``days`` are the
+    days it holds, by channel."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
     stale: list[str | None] = field(default_factory=list[str | None])
@@ -243,6 +246,7 @@ class FakeStore:
     periods: list[Period] = field(default_factory=list[Period])
     t: float = 0.0
     slept: list[float] = field(default_factory=list[float])
+    days: dict[str, DemoRecord] = field(default_factory=lambda: dict(DAYS))
 
     def clock(self) -> float:
         return self.t
@@ -325,7 +329,7 @@ class FakeStore:
                 rule = await audience.room_rule(conn, audience.use_time())
             audience = audience.narrowed(rule)
         channels = [check_room(h.removeprefix("r:")).rsplit(":", 1)[1] for h in audience.held]
-        days = sorted((DAYS[c] for c in channels if c in DAYS), key=lambda d: d.title)
+        days = sorted((self.days[c] for c in channels if c in self.days), key=lambda d: d.title)
         words = (query or "").split()
         return [d for d in days if all(w in d.text for w in words)][:limit]
 
@@ -497,6 +501,23 @@ async def test_an_answer_says_once_that_the_times_of_its_days_are_in_utc(
     assert TIMES_IN_UTC not in none
 
 
+async def test_each_title_line_ends_with_the_days_link_in_discord(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """The link the read gives a day (`day_links`) is plain text after its number on its title
+    line, as the tool's description says; a day with none keeps its title line as it was."""
+    ws, store = await workspace(db_session), FakeStore(days={**DAYS, TEAM: TEAM_DAY})
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "alice", TEAM, "s-alice"):
+        answer = await read_for_caller(rt, ws.auth("alice", "s-alice"))
+    assert f"\nteam 2026-12-05 (day {TEAM_DAY.id}) {TEAM_DAY.link}\n10:00 UTC" in answer
+    assert f"\ngeneral 2026-12-05 (day {DAYS[GENERAL].id})\n" in answer
+    doc = " ".join(read_tool_doc().split())
+    assert "then, where the day has one, a link that opens it where it was written" in doc
+
+
 async def test_the_tool_says_what_is_missing_after_what_it_found(
     db_session: AsyncSession,
     sessionmaker: async_sessionmaker[AsyncSession],
@@ -566,13 +587,19 @@ READ_CLAIMS: dict[str, tuple[str, ...]] = {
 }
 
 
-async def test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests() -> None:
+def read_tool_doc() -> str:
+    """The read tool's description, as its source writes it."""
     source = Path(cast(str, demo_workspace.__file__)).read_text()
     [doc] = [
         ast.get_docstring(node) or ""
         for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "read_demo_records"
     ]
+    return doc
+
+
+async def test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests() -> None:
+    doc = read_tool_doc()
     sentences = re.split(r"(?<=[.!?])\s+", " ".join(doc.split()))
     claims = [s for s in sentences if re.search(r"\bsay\b", s)]
     unmapped = [claim for claim in claims if not any(key in claim for key in READ_CLAIMS)]
@@ -1297,8 +1324,8 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
         await store.dispose()
     assert [s for s in sent if re.search("search_vectors|chunk_vectors_v", s)] == []
     team = (
-        f"{TIMES_IN_UTC}\n\nteam 2026-12-05 (day {numbers['team 2026-12-05']})\n"
-        "10:00 UTC alice: in team"
+        f"{TIMES_IN_UTC}\n\nteam 2026-12-05 (day {numbers['team 2026-12-05']}) "
+        f"https://discord.com/channels/{GUILD}/{TEAM}\n10:00 UTC alice: in team"
     )
     assert answers["alice in team"] == team
     assert answers["alice nothing says this"] == NO_MATCH

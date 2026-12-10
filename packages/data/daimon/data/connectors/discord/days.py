@@ -3,10 +3,10 @@
 A line per kept message, `HH:MM UTC name: text` (`day_line`), a user mention as `@name`, an
 attachment as `[file: name]` with its message's link, never the file's address. A scrubbed person
 (`daimon.data.sources.scrub`) reads `name removed`, as the author and as a mention, and a
-message that names one carries no link. The record
-is held by the room's holder (a thread's parent) and lists who the day names, by key, from the
-messages as read: the author of each and each person it mentions, never a scrubbed one. The
-one place a day is rendered.
+message that names one carries no link. The record is held by the room's holder (a thread's
+parent) and lists who the day names, by key, from the messages as read: the author of each and
+each person it mentions, never a scrubbed one. Its payload names its room, day and channel, and
+its first message (`first_message`), which a read links to. The one place a day is rendered.
 """
 
 from __future__ import annotations
@@ -19,15 +19,13 @@ from datetime import UTC, date, datetime, time
 from typing import Final
 
 from daimon.core.audience import AccessExpr, room_holder
-from daimon.core.ids import SourceId, TenantId, person_identity, room_workspace
+from daimon.core.ids import SourceId, TenantId, discord_link, person_identity, room_workspace
 from daimon.data.connectors.chat import chunk_lines, day_line
 from daimon.data.connectors.discord.rooms import Room
 from daimon.data.connectors.discord.wire import Message
 from daimon.data.copy import day_id
 from daimon.data.store import CHAT_WINDOW, PersonRef, PersonRole, RecordIn, Tombstones
 
-#: Where a message's link points: Discord's own app, never an attachment's address.
-_MESSAGE_LINK: Final = "https://discord.com/channels"
 #: How a scrubbed person reads in a day: the name was taken out, whether or not they are
 #: still a member.
 NEUTRAL: Final = "name removed"
@@ -58,7 +56,7 @@ def message_line(
     text = _MENTION.sub(mention, message.content)
     files = [f"[file: {a.filename}]" for a in message.attachments]
     if files and not names_removed(message, guild, scrubbed):
-        files.append(f"{_MESSAGE_LINK}/{guild}/{channel}/{message.id}")
+        files.append(discord_link(guild, channel, message.id))  # never the attachment's address
     if files:
         text = " ".join([text, *files]) if text else " ".join(files)
     author = message.author
@@ -120,6 +118,7 @@ def day_record(at: DayOf, messages: Sequence[Message], gate: Tombstones) -> Reco
             "day": at.day.isoformat(),
             "messages": len(lines),
             "channel": room.channel_id,
+            "first_message": messages[0].id,
         },
         chunks=chunk_lines(lines),
         occurred_at=datetime.combine(at.day, time.min, UTC),

@@ -157,6 +157,25 @@ def discord_room(guild: str, channel: str, thread: str | None = None) -> RoomKey
     return RoomKey(f"discord:{guild}:{channel}" + (f"/{thread}" if thread else ""))
 
 
+def discord_link(guild: str, channel: str, message: str | None = None) -> str:
+    """Discord's own link to a channel of ``guild`` (a thread's channel is the thread), or with
+    ``message`` to that message in it.
+
+    It joins the parts and checks nothing."""
+    return f"https://discord.com/channels/{guild}/{channel}" + (f"/{message}" if message else "")
+
+
+def discord_room_link(key: RoomKey, message: str | None = None) -> str | None:
+    """`discord_link` of the room ``key`` names, from the key alone (`check_room`'s shape): a
+    thread's link goes into the thread. A ``message`` that is not a numeric id is left out.
+    None for a key of any other shape."""
+    if not _DISCORD_ROOM.fullmatch(key):
+        return None
+    _, guild, room = key.split(":", 2)
+    parent, _, thread = room.partition("/")
+    return discord_link(guild, thread or parent, message if message and message.isdigit() else None)
+
+
 def slack_room(team: str, channel: str) -> RoomKey:
     """`slack:<team>:<channel>`. A Slack thread is not a room: the channel reads all of it.
 

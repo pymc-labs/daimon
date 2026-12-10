@@ -145,6 +145,30 @@ async def test_a_person_reads_alone_in_their_dm_and_with_every_reader_in_a_room(
     ]
 
 
+async def test_each_day_links_to_its_first_message_else_to_its_room(world: World) -> None:
+    """A day that names its first message links to that message in Discord; a day stored
+    before days named it links to its room; a thread's day links into the thread."""
+    await stored(world)
+    audience = await audience_of(world, "alice", WORLD.team)
+
+    async def links() -> dict[str, str | None]:
+        return {r.title: r.link for r in await read_demo_records(world.engine, audience)}
+
+    room = "https://discord.com/channels/100/201"
+    assert (await links())["team 2026-12-05"] == room, "a day stored before"
+    assert (await links())["plan-thread 2026-12-05"] == "https://discord.com/channels/100/301"
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        await conn.execute(
+            text(
+                'UPDATE data.records SET payload = payload || \'{"first_message": "7001"}\' '
+                "WHERE source_id = :s AND payload->>'room' = :k"
+            ),
+            {"s": world.source_id, "k": WORLD.team},
+        )
+    assert (await links())["team 2026-12-05"] == f"{room}/7001"
+
+
 async def test_a_late_joiner_stays_in_the_rooms_audience(world: World) -> None:
     """carol joined late-joiners on 6 December: she reads none of its stored history, and
     because she reads the room, nobody asking there is shown it either."""

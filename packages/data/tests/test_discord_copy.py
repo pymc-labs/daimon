@@ -87,7 +87,8 @@ def room_is(suffix: str) -> Callable[[Mapping[str, object]], bool]:
 
 
 async def test_a_clean_copy_equals_the_stand_in(env: DiscordEnv) -> None:
-    """Mentions by name, files by name and link, and only kept message types."""
+    """Mentions by name, files by name and link, and only kept message types. Each day names
+    its first message, which a read links to."""
     at = END - timedelta(hours=5)
     env.server.add_message(
         ROOM, at, "see <@1002>", extra=Extra(mentions=("bob",), files=("plan.pdf",))
@@ -99,6 +100,9 @@ async def test_a_clean_copy_equals_the_stand_in(env: DiscordEnv) -> None:
     day = stored[f"{discord_room(GUILD, ROOM)}@{at.date().isoformat()}"]
     assert f"{at:%H:%M} UTC alice: see @bob [file: plan.pdf] https://discord.com/channels/" in day
     assert "joined" not in day and "cdn.discordapp.com" not in day
+    first = min((m.id for m in env.server.messages[ROOM] if day_of_id(m.id) == at.date()), key=int)
+    named = "SELECT payload->>'first_message' FROM data.records WHERE source_id = :s AND title = :t"
+    assert await env.value(named, t=f"team {at.date().isoformat()}") == first
     assert (await env.debts()).none()
 
 
