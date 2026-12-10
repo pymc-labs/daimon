@@ -1,14 +1,17 @@
 """The copy of a provider's rooms into the data store: its state, its deadline and its worker.
 
-`state` holds the values and the decisions made from them; `Store` holds the numbered lease and
-every write of a run, each fenced, with a day's write in `days`; `debts` and `publish`
-(`publication`) say what a source owes and make it readable once it owes nothing; `Worker` runs
-due sources one at a time until each run's deadline, each by its provider's runner
-(`daimon.data.runners.RUNNERS`). `choose` is the order of work every runner keeps.
+`state` holds the values and the decisions made from them; `Store` holds the numbered lease
+(`lease`), every write of a run, each fenced (`outcomes`, with a day's write in `days`), and
+what to do next (`next_work`); `debts` and `publish` (`publication`) say what a source owes and
+make it readable once it owes nothing; `Worker` runs due sources one at a time until each run's
+deadline, each by its provider's runner (`daimon.data.runners.RUNNERS`). `choose` is the order
+of work every runner keeps.
 """
 
 from daimon.data.copy.days import day_id, delete_room_rows
 from daimon.data.copy.deadline import RUN_BUDGET, ContinueAt, ContinueWhy, Deadline
+from daimon.data.copy.lease import Unstamped
+from daimon.data.copy.next_work import runnable
 from daimon.data.copy.order import (
     RunView,
     Step,
@@ -57,7 +60,7 @@ from daimon.data.copy.state import (
     Work,
     WrongDay,
 )
-from daimon.data.copy.store import Store, Unstamped, reset_progress, runnable
+from daimon.data.copy.store import Store, reset_progress
 from daimon.data.copy.worker import (
     NO_RUNNERS,
     NoStore,

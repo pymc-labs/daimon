@@ -653,10 +653,19 @@ def _sql_constants(tree: ast.Module) -> dict[str, str]:
     return out
 
 
+#: `Store` and the classes it is made of, each in its own module of the copy.
+STORE_PARTS = [c for c in Store.__mro__ if c.__module__.startswith("daimon.data.copy.")]
+
+
 def _store_methods() -> dict[str, ast.AsyncFunctionDef]:
-    tree = ast.parse((COPY / "store.py").read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Store")
-    return {f.name: f for f in cls.body if isinstance(f, ast.AsyncFunctionDef)}
+    methods: dict[str, ast.AsyncFunctionDef] = {}
+    for part in STORE_PARTS:
+        tree = ast.parse(Path(inspect.getfile(part)).read_text())
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == part.__name__)
+        for f in cls.body:
+            if isinstance(f, ast.AsyncFunctionDef):
+                methods.setdefault(f.name, f)
+    return methods
 
 
 def _opens(fn: ast.AST) -> list[str]:
@@ -725,13 +734,15 @@ def test_resolve_narrow_is_called_only_from_listed_places() -> None:
 
 
 def test_every_debt_writer_holds_the_work_row() -> None:
-    """Every SQL constant of `store.py` or `days.py` that writes a debt table (marks, pending
-    threads, listing rows, the work row, positions) is used only by a Store method that opens
-    `_fenced` (or `take` and `release`, whose own statement holds the work row), by `_stamp`,
-    which only fenced methods call, or by a `days.py` function, which only fenced methods (and
-    `delete_room` alone of them for `delete_room_rows`) call. It does not check SQL run
-    outside these two modules."""
-    store_sql = _sql_constants(ast.parse((COPY / "store.py").read_text()))
+    """Every SQL constant of the store's modules (`STORE_PARTS`) or `days.py` that writes a debt
+    table (marks, pending threads, listing rows, the work row, positions) is used only by a
+    Store method that opens `_fenced` (or `take` and `release`, whose own statement holds the
+    work row), by `_stamp`, which only fenced methods call, or by a `days.py` function, which
+    only fenced methods (and `delete_room` alone of them for `delete_room_rows`) call. It does
+    not check SQL run outside these modules."""
+    store_sql: dict[str, str] = {}
+    for part in STORE_PARTS:
+        store_sql |= _sql_constants(ast.parse(Path(inspect.getfile(part)).read_text()))
     days = ast.parse((COPY / "days.py").read_text())
     debt = (
         "data.day_marks",
