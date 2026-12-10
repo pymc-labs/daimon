@@ -4,7 +4,8 @@ stands, with no API key, and the steps an operator and Discord take between them
 A script is JSON (`Script`): steps, in order. A `Turn` is a person of the test world asking in a
 place of a workspace, with the calls the model makes for them. A call names one of the server's
 tools and its arguments (the server checks them), the words its answer must hold (`has`) and
-must not hold (`lacks`), how often a text is in it exactly (`times`), the words the server
+must not hold (`lacks`), how often a text is in it exactly (`times`), the whole answer
+(`equals`), the words the server
 refuses it with (`refused`: the whole answer), and what to keep from the answer (`save`: a name
 and a pattern whose first group is kept), and a `note` for whoever reads the script, which the
 run ignores. A later step's arguments and checks may use `${name}`. Nothing is decided here:
@@ -87,6 +88,7 @@ class Call(_Shape):
     has: tuple[str, ...] = ()
     lacks: tuple[str, ...] = ()
     times: Mapping[str, int] = Field(default_factory=dict[str, int])
+    equals: str | None = None
     refused: str | None = None
     save: Mapping[str, str] = Field(default_factory=dict[str, str])
     note: str = ""
@@ -100,6 +102,7 @@ class Call(_Shape):
                 },
                 "has": tuple(fill(words, saved) for words in self.has),
                 "lacks": tuple(fill(words, saved) for words in self.lacks),
+                "equals": None if self.equals is None else fill(self.equals, saved),
             }
         )
 
@@ -157,26 +160,32 @@ class Standin(_Shape):
 
 class CopyRun(_Shape):
     """The copy worker: ``kill`` it, ``start`` it, ``wait_idle`` until it has nothing left
-    to do, or make the copy's later work ``due`` now, as time passing makes it (its next pass
-    for new messages, and a run held back after a refusal); with ``matches``, the store then
-    holds exactly what the stand-in shows the bot."""
+    to do, or let fifteen minutes pass for the copy's deadlines (``due``): its next pass for
+    new messages, and, with ``continuing``, a run held back after a refusal, each checked to
+    be due within that time first. With ``matches``, the store then holds exactly what the
+    stand-in shows the bot."""
 
     action: Literal["kill", "start", "wait_idle", "due"]
+    continuing: bool = False
     matches: bool = False
     note: str = ""
 
 
 class Stored(_Shape):
     """What the store holds of the copy of ``stored`` (a server id), read as the store's
-    login: ``days``, how many days it holds of each channel or thread, by its id; ``keep``,
-    a footprint of every row of the server's workspace (its sources and their work,
-    positions, marks and records), kept under that name; ``same_as``, the footprint kept
-    under that name, unchanged."""
+    login: ``days``, how many days it holds of each channel or thread, by its id;
+    ``copied``, whether each one's own copy has ended; ``keep``, a footprint of every row of
+    the server's workspace (its sources and their work, positions, marks and records), kept
+    under that name; ``same_as``, the footprint kept under that name, unchanged. With
+    ``rooms`` (ids), the footprint is of those channels' and threads' stored days only: each
+    day's body and its chunks."""
 
     stored: str
     days: Mapping[str, int] = Field(default_factory=dict[str, int])
+    copied: Mapping[str, bool] = Field(default_factory=dict[str, bool])
     keep: str | None = None
     same_as: str | None = None
+    rooms: tuple[str, ...] = ()
     note: str = ""
 
 

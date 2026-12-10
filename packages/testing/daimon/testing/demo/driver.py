@@ -166,6 +166,8 @@ def _checked(
     for words, count in times.items():
         if (seen := answer.count(words)) != count:
             raise CallFailed(f"{where}: {words!r} {seen} times, not {count}, in:\n{answer}")
+    if isinstance(step, Call) and step.equals is not None and answer != step.equals:
+        raise CallFailed(f"{where}: expected exactly:\n{step.equals}\nnot:\n{answer}")
     for name, pattern in save.items():
         found = re.search(pattern, answer)
         if found is None:
@@ -298,7 +300,7 @@ async def _copy_run(step: CopyRun, side: CopySide) -> str:
         case "wait_idle":
             await side.wait_idle()
         case "due":
-            await side.due()
+            await side.due(continuing=step.continuing)
     if step.matches:
         await side.matches()
     return f"ok  worker: {step.action}"
@@ -311,10 +313,15 @@ async def _stored(step: Stored, side: CopySide) -> str:
         got = {channel: held.get(channel, 0) for channel in step.days}
         if got != step.days:
             raise CallFailed(f"{where}: days stored {got}, not {dict(step.days)}")
+    if step.copied:
+        ended = await side.copied(step.stored)
+        copied = {room: ended.get(room) for room in step.copied}
+        if copied != step.copied:
+            raise CallFailed(f"{where}: copies ended {copied}, not {dict(step.copied)}")
     if step.same_as is not None:
-        await side.same_as(step.stored, step.same_as)
+        await side.same_as(step.stored, step.same_as, step.rooms)
     if step.keep is not None:
-        await side.keep(step.stored, step.keep)
+        await side.keep(step.stored, step.keep, step.rooms)
     return f"ok  {where}"
 
 
