@@ -379,13 +379,17 @@ def delete_scope_lines(
 # platform's panel (`PurgePreview.copied_history`).
 def copied_history_lines(display_name: str) -> tuple[str, str, str]:
     """Before Delete: what happens to the person in copied Discord history, what stays, and
-    what is kept so the name never comes back."""
+    what is kept so the name is never shown again. The same as the operator's scrub says
+    (`daimon.data.sources.words.SCRUB_COVERS`): the name as a message's author and as a mention
+    goes; a name typed in a message, a file name or a title stays."""
     return (
-        "Your name and Discord account will be taken out of copied Discord history. "
-        "Your messages stay, shown without your name.",
-        "These stay: your name where other people typed it, titles someone set by hand, "
-        f"room and thread names, and answers {display_name} already gave.",
-        f"{display_name} keeps your Discord id on a list so your name is never copied back.",
+        "Your name and Discord account will be taken out of copied Discord history, where "
+        "you wrote a message and where someone mentioned you. Your messages stay, shown "
+        "without your name.",
+        "These stay: a name typed inside any message, yours too, file names, titles, room "
+        f"and thread names, and answers {display_name} already gave.",
+        f"{display_name} keeps your Discord id on a list of people never to show, so your name "
+        "is not copied back.",
     )
 
 
