@@ -14,12 +14,16 @@ the receipts' fence is on the insert, ordered by the purge's own lock:
   receipt's locks never cross another holder's.
 - `data.receipt_account()`: before each receipt or item is inserted, holds the account it
   names (the asker's `account_id`, an item's `owner_account_id`), then, in a statement of its
-  own and so with a snapshot taken after the wait, stores null for an account that no longer
-  exists, as the purge's clearing writes. A purge that committed first is seen; one still
-  running waits for the receipt's transaction and then clears what it committed.
+  own and so with a snapshot taken after the wait, stores null for an account that is not in
+  the row's own workspace (its `tenant_id`, which the row rules hold to the receipt's), as the
+  purge's clearing writes. A purge that committed first is seen; one still running waits for
+  the receipt's transaction and then clears what it committed. A receipt never keeps an id
+  of another workspace's account, so what it stores says no more than the workspace's own
+  views (`data.ws_principals`) do.
 
 The functions are owned by the store's definer group, as `data.journal_maker` is. The definer
-reads `accounts` by its id alone, a column grant: whether an account exists, nothing else.
+reads `accounts` by its id and workspace alone, a column grant: whether an account is in a
+workspace, nothing else.
 The triggers exist with the receipts' tables, so nowhere the store's schema is absent.
 
 It only adds, but a trigger on tables the previous release writes is a contract change by the
@@ -61,8 +65,9 @@ BEGIN
     PERFORM pg_advisory_xact_lock_shared(public.account_erasure_lock(who));
   END LOOP;
 END $$"""
-#: The existence check is a statement after the wait: in a VOLATILE function each statement
-#: takes its own snapshot, so it sees a purge that committed while the lock was waited for.
+#: The existence check, in the row's own workspace, is a statement after the wait: in a
+#: VOLATILE function each statement takes its own snapshot, so it sees a purge that committed
+#: while the lock was waited for.
 _RECEIPT = """CREATE FUNCTION data.receipt_account() RETURNS trigger
   LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE who uuid;
@@ -76,7 +81,9 @@ BEGIN
     RETURN NEW;
   END IF;
   PERFORM data.hold_accounts(ARRAY[who]);
-  IF NOT EXISTS (SELECT 1 FROM public.accounts a WHERE a.id = who) THEN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.accounts a WHERE a.id = who AND a.tenant_id = NEW.tenant_id
+  ) THEN
     IF TG_TABLE_NAME = 'read_receipts' THEN
       NEW.account_id := NULL;
     ELSE
@@ -108,7 +115,7 @@ def upgrade() -> None:
     for function in (LOCK, HOLD, RECEIPT):
         op.execute(f"REVOKE ALL ON FUNCTION {function} FROM PUBLIC")
     op.execute(f"GRANT EXECUTE ON FUNCTION {LOCK} TO {definer}")
-    op.execute(f"GRANT SELECT (id) ON public.accounts TO {definer}")
+    op.execute(f"GRANT SELECT (id, tenant_id) ON public.accounts TO {definer}")
     op.execute(f"GRANT CREATE ON SCHEMA data TO {definer}")
     for function in (HOLD, RECEIPT):
         op.execute(f"ALTER FUNCTION {function} OWNER TO {definer}")
@@ -125,5 +132,5 @@ def downgrade() -> None:
         op.execute(f"DROP TRIGGER {TRIGGER} ON data.{table}")
     op.execute(f"DROP FUNCTION {RECEIPT}")
     op.execute(f"DROP FUNCTION {HOLD}")
-    op.execute(f"REVOKE SELECT (id) ON public.accounts FROM {definer}")
+    op.execute(f"REVOKE SELECT (id, tenant_id) ON public.accounts FROM {definer}")
     op.execute(f"DROP FUNCTION {LOCK}")

@@ -169,8 +169,8 @@ async def test_the_store_migrations_change_no_grant_on_mains_tables_and_no_defau
 ) -> None:
     """The store's migrations grant and revoke only on objects they create: no role of the
     store's holds any grant on a table of main's, and no default privilege names one. The
-    one column grant, the definer's read of an account's id, is checked with the receipts'
-    fence that needs it."""
+    one column grant, the definer's read of an account's id and workspace, is checked with the
+    receipts' fence that needs it."""
     like = {"p": data_template.prefix.replace("_", "\\_") + "daimon\\_%"}
     async with app.connect() as conn:
         granted = await conn.execute(
@@ -293,8 +293,9 @@ async def test_the_receipts_fence_reads_only_whether_an_account_exists(
 ) -> None:
     """The receipts' fence runs as the definer group, which owns its two functions: the
     write group may run the hold, and nobody runs the trigger's function but its trigger. The
-    store's one right on a table of main's is the definer's read of `accounts.id`, and no other
-    column; the store's login and its other groups read none of `accounts`. The lock's key is
+    store's one right on a table of main's is the definer's read of `accounts.id` and
+    `accounts.tenant_id`, whether an account is in a workspace, and no other column; the
+    store's login and its other groups read none of `accounts`. The lock's key is
     main's own function, which only the definer may run besides main's login."""
     p = data_template.prefix
     definer, write = f"{p}daimon_data_definer", f"{p}daimon_data_write"
@@ -310,7 +311,10 @@ async def test_the_receipts_fence_reads_only_whether_an_account_exists(
             ),
             {"roles": roles},
         )
-        assert granted.tuples().all() == [(definer, "accounts", "id", "SELECT")]
+        assert sorted(granted.tuples().all()) == [
+            (definer, "accounts", "id", "SELECT"),
+            (definer, "accounts", "tenant_id", "SELECT"),
+        ]
         readable = await conn.execute(
             text(
                 "SELECT r.who, a.attname FROM pg_attribute a, unnest(CAST(:roles AS text[])) "
@@ -320,7 +324,7 @@ async def test_the_receipts_fence_reads_only_whether_an_account_exists(
             ),
             {"roles": roles},
         )
-        assert readable.tuples().all() == [(definer, "id")]
+        assert sorted(readable.tuples().all()) == [(definer, "id"), (definer, "tenant_id")]
         functions = await conn.execute(
             text(
                 "SELECT f.sig, pg_get_userbyid(p.proowner), p.prosecdef, "

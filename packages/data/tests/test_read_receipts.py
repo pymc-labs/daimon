@@ -41,7 +41,7 @@ from daimon.data.store import (
     reader_role,
     write_read_receipt,
 )
-from daimon.testing.data_world import StoredItem, World, stored_receipts
+from daimon.testing.data_world import StoredItem, World, add_workspace, stored_receipts
 from daimon.testing.factories import make_account
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
@@ -345,6 +345,22 @@ async def test_a_purge_waits_for_a_receipt_written_first_and_then_clears_it(
         assert not purge.done()
         await commit_with_receipt(conn, call)
     await purge
+    [stored] = await stored_receipts(owner, world.tenant_id)
+    assert (stored.account_id, [i.owner_account_id for i in stored.items]) == (None, [None])
+
+
+async def test_a_receipt_keeps_no_id_of_an_account_of_another_workspace(
+    world: World, owner: AsyncEngine
+) -> None:
+    """A receipt naming, as the asker and as an item's owner, an account that exists only in
+    another workspace keeps neither id: a receipt holds ids of its own workspace's accounts
+    alone, so what it stores says nothing about any other workspace."""
+    elsewhere = await add_workspace(owner)
+    async with async_sessionmaker(owner, expire_on_commit=False).begin() as session:
+        tenant = TenantRow.model_validate(await session.get(Tenant, elsewhere))
+        stranger = AccountId((await make_account(session, tenant=tenant)).id)
+    items = [ReceiptItem("n-1", "owner", owner_account_id=stranger)]
+    await _receipt(world, _call(world, stranger), items)
     [stored] = await stored_receipts(owner, world.tenant_id)
     assert (stored.account_id, [i.owner_account_id for i in stored.items]) == (None, [None])
 
