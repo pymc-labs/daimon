@@ -1623,18 +1623,21 @@ async def test_a_call_whose_clock_passes_its_deadline_before_its_commit_lets_not
 async def test_a_rename_committed_in_time_answers_with_its_number_however_slow_its_reply(
     store_db: DataDb,
 ) -> None:
-    """Everything real, with a deadline of 0.3 s: the rename commits at once, then its reply
-    takes 0.6 s. The deadline was checked before the commit, so the answer still says what was
-    renamed and gives the rename's number, and the receipt says ``released``."""
+    """Everything real but the clock: the rename commits while the call's clock stands still,
+    then the clock moves far past the deadline before its reply comes back, so the reply is
+    late by any measure. The deadline was checked before the commit, so the answer still says
+    what was renamed and gives the rename's number, and the receipt says ``released``. The
+    clock only moves by hand, so how fast the database is changes nothing."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
-    ports = DemoPorts(now=lambda: NOW, call_deadline_s=0.3)
+    now = [0.0]
+    ports = DemoPorts(now=lambda: NOW, clock=lambda: now[0])
     real = ports.run_change
 
     async def slow_reply(*args: Any, **kwargs: Any) -> Any:
         done = await real(*args, **kwargs)
-        await asyncio.sleep(0.6)
+        now[0] += 1000.0
         return done
 
     try:
