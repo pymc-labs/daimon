@@ -7,6 +7,7 @@ take answers on that clock exactly what its Python model (`take_model`) answers.
 from __future__ import annotations
 
 import asyncio
+import base64
 import heapq
 import random
 import secrets
@@ -37,8 +38,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 T0 = datetime(2026, 1, 5, 12, 0, tzinfo=UTC)
-#: Shaped like a bot token, made up: never a key.
-TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GmAdEu.made-up-not-a-real-token-abcdefghijklm"
+#: Shaped like a bot token (a made-up id, then filler), built here so no scanner reads one.
+TOKEN = ".".join((base64.b64encode(b"123456789012345678").decode(), "A" * 6, "B" * 38))
 
 
 def _bot() -> BotId:

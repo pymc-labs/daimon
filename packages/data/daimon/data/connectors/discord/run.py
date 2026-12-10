@@ -336,7 +336,7 @@ class DiscordRun:
         that does not move past the last one is refused. With `backfill`, a page from before
         the daily re-check's window draws from the first copy's share."""
         after = snowflake_at(datetime.combine(start, datetime.min.time(), UTC)) - 1
-        recent = self.deps.today - timedelta(days=REWALK_DAYS)
+        recent = self.deps.run_day - timedelta(days=REWALK_DAYS)
         newest: str | None = None
         day: date | None = None
         lines: list[str] = []

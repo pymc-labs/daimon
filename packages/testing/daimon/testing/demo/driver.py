@@ -303,6 +303,8 @@ async def _call(
         raise CallFailed(f"{where}: refused otherwise than as {call.turned_off} Off:\n{answer}")
     checked(call.has, call.lacks, call.save, where, answer, run.saved)
     counted(call.times, where, answer)
+    if call.equals is not None and answer != call.equals:
+        raise CallFailed(f"{where}: expected exactly:\n{call.equals}\nnot:\n{answer}")
     # The server's own tool search reads nothing of the store, so it leaves no receipt.
     receipted = not call.refused and call.tool not in _LISTED
     own = await _left(run, where, turn, token, before, 1 if receipted else 0)
@@ -409,7 +411,7 @@ async def _copy_run(step: CopyRun, side: CopySide) -> str:
         case "wait_idle":
             await side.wait_idle()
         case "due":
-            await side.due()
+            await side.due(continuing=step.continuing)
     if step.matches:
         await side.matches()
     return f"ok  worker: {step.action}"
@@ -422,10 +424,15 @@ async def _stored(step: Stored, side: CopySide) -> str:
         got = {channel: held.get(channel, 0) for channel in step.days}
         if got != step.days:
             raise CallFailed(f"{where}: days stored {got}, not {dict(step.days)}")
+    if step.copied:
+        ended = await side.copied(step.stored)
+        copied = {room: ended.get(room) for room in step.copied}
+        if copied != step.copied:
+            raise CallFailed(f"{where}: copies ended {copied}, not {dict(step.copied)}")
     if step.same_as is not None:
-        await side.same_as(step.stored, step.same_as)
+        await side.same_as(step.stored, step.same_as, step.rooms)
     if step.keep is not None:
-        await side.keep(step.stored, step.keep)
+        await side.keep(step.stored, step.keep, step.rooms)
     return f"ok  {where}"
 
 

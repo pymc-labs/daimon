@@ -25,23 +25,27 @@
     },
     {
       "control": {"hold": {"212": 3}},
-      "note": "late-joiners answers three requests and holds its fourth, which reads its last day. The copy takes its rooms a day at a time in turn, so every room before it, finance too, has ended by then."
+      "note": "late-joiners answers three requests and holds its fourth, which reads its last day."
     },
     {"action": "start"},
     {"control": {}, "wait_for": "212"},
+    {
+      "stored": "700", "days": {"212": 3}, "copied": {"204": true, "212": false},
+      "note": "finance's copy has ended; late-joiners' has three days stored and has not."
+    },
     {
       "person": "bob", "place": "dm", "workspace": "copy",
       "calls": [
         {
           "tool": "read_demo_records", "args": {"query": "ZEBRAQUARTZ"},
           "has": ["finance 2026-11-30", "ZEBRAQUARTZ", "Part of this history is still being copied"],
-          "note": "finance's copy has ended, so it reads while the server's first copy runs."
+          "note": "finance reads while the server's first copy runs."
         },
         {
           "tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-30"},
           "has": ["finance 2026-11-30", "general 2026-11-29"],
           "lacks": ["late-joiners 2026"],
-          "note": "late-joiners' copy has not ended: none of its three stored days reads."
+          "note": "None of late-joiners' three stored days reads."
         }
       ]
     },
@@ -161,6 +165,7 @@
         {"tool": "read_demo_records", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"}, "has": ["acme-client 2026-11-29", "tailspin-supplier 2026-11-29", "old-thread 2026-11-29"]}
       ]
     },
+    {"stored": "700", "keep": "readable", "rooms": ["208", "302"]},
     {"control": {"delete": {"channel": "208", "day": "2026-11-30"}}, "save": {"tailspin": "\"deleted\":\"(\\d+)\""}},
     {
       "control": {"delete_channel": "205", "hide": {"208": "missing_access"}, "answers": {"302": "generic_403"}},
@@ -181,8 +186,8 @@
       ]
     },
     {
-      "stored": "700", "days": {"205": 0, "208": 4, "302": 4},
-      "note": "acme-client's days are gone; tailspin-supplier's and the thread's stay stored, hidden."
+      "stored": "700", "days": {"205": 0, "208": 4, "302": 4}, "same_as": "readable", "rooms": ["208", "302"],
+      "note": "acme-client's days are gone; tailspin-supplier's and the thread's stay stored as they were, hidden: every body and chunk."
     },
     {
       "run": ["daimon", "sources", "status", "--guild", "700"],
@@ -190,7 +195,10 @@
       "lacks": ["acme-client", "Server 700: up to date."]
     },
     {"control": {"show": ["208"], "clear_answers": ["302"]}, "note": "The bot sees tailspin-supplier again, and Discord answers for the thread: it is there."},
-    {"action": "due", "note": "Fifteen minutes on, the copy reads again what it could not."},
+    {
+      "action": "due", "continuing": true,
+      "note": "Fifteen minutes on, the run the refusals held back is due again, and the copy reads again what it could not."
+    },
     {"action": "wait_idle", "matches": true},
     {
       "person": "alice", "place": "dm", "workspace": "copy",
@@ -223,7 +231,7 @@
       "calls": [
         {
           "tool": "read_demo_records", "args": {"limit": 20}, "times": {"general 2026-": 4, "old-thread 2026-": 4},
-          "save": {"in_general": "(?s)(.+)"},
+          "lacks": ["build 2026", "finance 2026"], "save": {"in_general": "(?s)(.+)"},
           "note": "Every day of general and of its thread, read in general."
         }
       ]
@@ -232,7 +240,7 @@
       "person": "alice", "place": "general", "thread": "302", "public_thread": true, "workspace": "copy",
       "calls": [
         {
-          "tool": "read_demo_records", "args": {"limit": 20}, "has": ["${in_general}"], "lacks": ["build 2026", "finance 2026"],
+          "tool": "read_demo_records", "args": {"limit": 20}, "equals": "${in_general}",
           "note": "A public reply thread of general reads as general: the whole answer, day for day."
         }
       ]

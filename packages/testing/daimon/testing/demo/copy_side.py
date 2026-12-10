@@ -36,19 +36,30 @@ from daimon.adapters.discord.data_changes import (
 )
 from daimon.adapters.discord.directory_store import StoreDirectory, StoreWriter
 from daimon.core.audience import scope
+from daimon.core.data_store.query import first_row
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.directory import Outcome
 from daimon.core.errors import DaimonError
 from daimon.core.ids import SourceId, TenantId
 from daimon.core.ma_identity import discord_workspace
 from daimon.core.platform_groups import DISCORD_API
+from daimon.data.copy import NEW_EVERY
 from daimon.data.sources.status import find_source
 from daimon.data.store import stored_records
 from daimon.testing.discord_standin import BOT
 from daimon.testing.discord_standin.app import ControlOut
 from daimon.testing.discord_standin.launcher import STANDIN_TOKEN, ToStandIn, standin_settings
-from pydantic import JsonValue, SecretStr, TypeAdapter
-from sqlalchemy import BigInteger, Text, literal, literal_column, select, text, union_all
+from pydantic import BaseModel, JsonValue, SecretStr, TypeAdapter
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Text,
+    literal,
+    literal_column,
+    select,
+    text,
+    union_all,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 __all__ = ["ComposeWorker", "CopySide", "CopySideFailed", "WorkerControl", "open_copy_side"]
@@ -65,14 +76,47 @@ _BUSY = (
     f"SELECT {_HELD} OR EXISTS (SELECT 1 FROM "
     "data.due_sources(CAST(:soon AS timestamptz)) d WHERE d.source_id = :s)"
 )
-#: What fifteen minutes passing makes due (`NEW_EVERY`): the pass for new messages, and a run
-#: held back after a refusal. The worker's own clock is the database's.
-_DUE_NOW = "UPDATE data.source_work SET new_due_at = now(), continue_at = NULL WHERE source_id = :s"
+#: The deadlines fifteen minutes passing (`NEW_EVERY`) reaches, as the product wrote them
+#: (`_Deadlines`). The worker's clock is the database's.
+_DEADLINES = (
+    "SELECT new_due_at, continue_at, now() AS now FROM data.source_work WHERE source_id = :s"
+)
+_AGE = (
+    "UPDATE data.source_work SET new_due_at = new_due_at - CAST(:by AS interval), "
+    "continue_at = continue_at - CAST(:by AS interval) WHERE source_id = :s"
+)
 _COUNT = literal_column("count(*)", BigInteger)
 _DAYS = (
     select(literal_column("payload->>'channel'", Text), _COUNT)
     .select_from(text("data.records"))
     .where(text("tenant_id = :t"))
+    .group_by(text("1"))
+)
+#: A room's id in its key: a channel's, or a thread's after its channel's.
+_ROOM_ID = "substring(room_key from '[^:/]+$')"
+_COPIED = (
+    select(literal_column(_ROOM_ID, Text), literal_column("state = 'scanned'", Boolean))
+    .select_from(text("data.copy_positions"))
+    .where(text("tenant_id = :t"))
+)
+#: Each stored day of some channels and threads (`:rooms`), by room: how many, a digest of their
+#: bodies, how many chunks, and a digest of the chunks' text, each in the days' order.
+_ROOM_DAYS = (
+    select(
+        literal_column("r.payload->>'channel'", Text),
+        _COUNT,
+        literal_column("md5(string_agg(CAST(r.body AS text), '|' ORDER BY r.occurred_at))", Text),
+        literal_column("CAST(sum(c.n) AS bigint)", BigInteger),
+        literal_column("md5(string_agg(c.texts, '|' ORDER BY r.occurred_at))", Text),
+    )
+    .select_from(
+        text(
+            "data.records r CROSS JOIN LATERAL (SELECT count(*) AS n, "
+            "coalesce(string_agg(k.text, '|' ORDER BY k.ord), '') AS texts "
+            "FROM data.chunks k WHERE k.record_id = r.id) c"
+        )
+    )
+    .where(text("r.tenant_id = :t AND r.payload->>'channel' = ANY(CAST(:rooms AS text[]))"))
     .group_by(text("1"))
 )
 #: Every table of a copy, each with the workspace's rows: a footprint is each one's count and
@@ -105,12 +149,29 @@ _FOOTPRINT = union_all(
 _EXPECTED: TypeAdapter[dict[str, str]] = TypeAdapter(dict[str, str])
 
 type Footprint = dict[str, tuple[int, str]]
-"""Each table's rows of a workspace: how many, and a digest of them."""
+"""Each table's rows of a workspace, or each part of some rooms' stored days: how many, and a
+digest of them."""
 
 
 def _rooms(days: list[str]) -> list[str]:
     """The rooms of ``room@day`` keys, each once: a mismatch's size without its words."""
     return sorted({day.partition("@")[0] for day in days})
+
+
+class _Deadlines(BaseModel):
+    """The next pass for new messages, when a held run continues (None: none is held), and
+    the database's clock."""
+
+    new_due_at: datetime | None
+    continue_at: datetime | None
+    now: datetime
+
+
+def _within(now: datetime, what: str, at: datetime | None) -> None:
+    """``at`` is set and no more than `NEW_EVERY` after ``now``. One already past is fine: a
+    slow machine reaches this check after a deadline the product set correctly."""
+    if at is None or at > now + NEW_EVERY:
+        raise CopySideFailed(f"{what} is at {at}, not within {NEW_EVERY} after {now}")
 
 
 class CopySideFailed(DaimonError, AssertionError):
@@ -243,14 +304,33 @@ class CopySide:
                 f"{len(differ)} differ {_rooms(differ)}"
             )
 
-    async def due(self) -> None:
-        """The copy's later work is due now, as time passing makes it (`_DUE_NOW`)."""
+    async def due(self, *, continuing: bool) -> None:
+        """Fifteen minutes on (`NEW_EVERY`). First the deadlines the product wrote: the next
+        pass for new messages, and, when ``continuing``, a held run's continuation, each
+        within that time; with no run held, no continuation. Then each moves that much
+        earlier, and the product's own rules decide what is due."""
         source = await self._source()
         if source is None:
             raise CopySideFailed(f"server {self.guild} has no copy")
         async with self.store.begin() as conn:
             await scope(conn, self.tenant)
-            _ = await conn.execute(text(_DUE_NOW), {"s": source})
+            at = await first_row(conn, _Deadlines, _DEADLINES, {"s": source})
+            if at is None:
+                raise CopySideFailed(f"server {self.guild}'s copy has no work row")
+            _within(at.now, "the next pass for new messages", at.new_due_at)
+            if continuing:
+                _within(at.now, "the held run's continuation", at.continue_at)
+            elif at.continue_at is not None:
+                raise CopySideFailed(f"no run is held, yet the copy continues at {at.continue_at}")
+            _ = await conn.execute(text(_AGE), {"s": source, "by": NEW_EVERY})
+
+    async def copied(self, guild: str) -> dict[str, bool]:
+        """Whether each room's own copy has ended (its position is `scanned`), by its id."""
+        tenant = discord_workspace(guild)
+        async with self.store.begin() as conn:
+            await scope(conn, tenant)
+            rows = await conn.execute(_COPIED, {"t": tenant})
+            return {str(room): ended for room, ended in rows.tuples()}
 
     async def waiting(self, channel: str) -> None:
         """Until a request of ``channel`` waits on the stand-in's hold."""
@@ -268,23 +348,37 @@ class CopySide:
             rows = await conn.execute(_DAYS, {"t": tenant})
             return {str(channel): days for channel, days in rows.tuples()}
 
-    async def keep(self, guild: str, name: str) -> None:
-        self.kept[name] = await self._footprint(guild)
+    async def keep(self, guild: str, name: str, rooms: Sequence[str]) -> None:
+        self.kept[name] = await self._footprint(guild, rooms)
 
-    async def same_as(self, guild: str, name: str) -> None:
+    async def same_as(self, guild: str, name: str, rooms: Sequence[str]) -> None:
         """The workspace of ``guild`` holds what it held when its footprint was kept as
-        ``name``: no row written, changed or removed."""
-        before, now = self.kept[name], await self._footprint(guild)
+        ``name``: no row written, changed or removed; with ``rooms``, no stored day of those
+        channels or threads, nor its chunks."""
+        before, now = self.kept[name], await self._footprint(guild, rooms)
         if now != before:
-            changed = {t: (before[t][0], now[t][0]) for t in _TABLES if before[t] != now[t]}
+            changed = {
+                part: (before.get(part, (0, ""))[0], now.get(part, (0, ""))[0])
+                for part in sorted(before.keys() | now.keys())
+                if before.get(part) != now.get(part)
+            }
             raise CopySideFailed(f"server {guild}'s rows changed since {name!r}: {changed}")
 
-    async def _footprint(self, guild: str) -> Footprint:
+    async def _footprint(self, guild: str, rooms: Sequence[str]) -> Footprint:
+        """Every table's rows of the workspace; with ``rooms``, those rooms' days (each
+        room's ``days``: how many, and a digest of their bodies) and their ``chunks``."""
         tenant = discord_workspace(guild)
         async with self.store.begin() as conn:
             await scope(conn, tenant)
-            rows = await conn.execute(_FOOTPRINT, {"t": tenant})
-            return {table: (n, digest) for table, n, digest in rows.tuples()}
+            if not rooms:
+                rows = await conn.execute(_FOOTPRINT, {"t": tenant})
+                return {table: (n, digest) for table, n, digest in rows.tuples()}
+            found = await conn.execute(_ROOM_DAYS, {"t": tenant, "rooms": list(rooms)})
+            out: Footprint = {}
+            for room, days, bodies, chunks, chunk_text in found.tuples():
+                out[f"{room} days"] = (days, bodies)
+                out[f"{room} chunks"] = (chunks, chunk_text)
+            return out
 
     async def _until(self, done: _Check, why: str) -> None:
         loop = asyncio.get_running_loop()
