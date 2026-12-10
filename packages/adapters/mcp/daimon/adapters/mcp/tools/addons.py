@@ -7,17 +7,20 @@ declaration. `FamilyGateMiddleware` offers a family's tools only where it is on,
 
 A call is one read receipt (`receipted`). Who asks and from where come from the call's verified
 turn origin (`as_caller`), as for the demo chat's read; every path but a person's Discord room
-or DM reads nothing and leaves a `refused` receipt. Then the call checks again that the family
-is on here, builds its binding from the workspace's file and the operator's settings, learns
-who asks at that tool, and hands the rest to the live read (`DemoPorts.live_read`), which
-decides after the outside call and commits the receipt before anything is let out. Every
-answer is a line for the agent, which tells the person in its own words.
+or DM reads nothing and leaves a `refused` receipt. Then the call is admitted (`admitted`): the
+family is on here, and its binding is built from the workspace's file and the operator's
+settings. It learns who asks at that tool and hands the rest to the live read
+(`DemoPorts.live_read`), which decides after the outside call and commits the receipt before
+anything is let out. The live read's release runs the same admission again before its own
+last check: refused there, the call is refused as the gate refuses it; admitted otherwise
+than at the call, what was fetched is dropped and the call builds again, as for any stale
+read. Every answer is a line for the agent, which tells the person in its own words.
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -28,6 +31,7 @@ from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransfo
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.adapters.mcp.tools.demo_workspace import Built, Caller, as_caller
 from daimon.adapters.mcp.tools.receipted import receipted
+from daimon.core.audience import AudienceContext
 from daimon.core.extend import BaseModel, Binding, FamilyDecl, Item, Loaded, ReadTool
 from daimon.core.features.addon_catalogue import accepted
 from daimon.core.ids import TenantId
@@ -40,11 +44,13 @@ from fastmcp.exceptions import FastMCPError, ToolError
 from fastmcp.server.dependencies import get_context
 from fastmcp.tools.base import Tool, ToolResult
 from pydantic import Field, ValidationError
+from sqlalchemy.ext.asyncio import AsyncConnection
 from structlog.stdlib import BoundLogger, get_logger
 
 from mcp.types import ToolAnnotations
 
 __all__ = [
+    "ADMISSION_INPUTS",
     "CHANGED",
     "FAILED",
     "NOTHING_HERE",
@@ -62,6 +68,16 @@ CHANGED: Final = (
     "Who can read this changed while I was reading it, so nothing was shared. Ask again."
 )
 FAILED: Final = "The {title} tool couldn't answer just now. Nothing from it was shared."
+
+#: Each input of an add-on call's admission (`admitted`), which its live read's release runs
+#: again: a change of any of them committed during the fetch lets nothing out. A test changes
+#: each one there (``test_a_change_of_any_admission_input_during_the_fetch_lets_nothing_out``).
+ADMISSION_INPUTS: Final[tuple[str, ...]] = (
+    "demo_workspace",
+    "file_families",
+    "operator_binding",
+    "binding_family",
+)
 
 
 class AddonTool(Tool):
@@ -155,23 +171,56 @@ async def read_addon(
     return await receipted(runtime, auth, tool.name, body)
 
 
+@dataclass(frozen=True, slots=True)
+class Admitted:
+    """What lets one add-on call read: the workspace's line for its family (where the file
+    sends it, and the operator's binding of that connection: its family and settings), and
+    the binding the product builds from them. Two admissions are the same when the line is."""
+
+    line: FamilyOn
+    binding: Binding = field(compare=False)
+
+
+async def admitted(request: _AddonCall) -> Admitted:
+    """The call's admission, the one check that lets an add-on call read, at the call and
+    again at its live read's release: the family is offered here (`offered_line`: not a native
+    turn, Demo chat's switch as the gates decide it for the tool, the family on in the
+    workspace), and the operator's settings for its connection are ones the family's model
+    takes. Anywhere else the call is refused as not offered."""
+    family, tool = request.family, request.tool
+    origin = request.arguments.get("origin_context_id")
+    line = await offered_line(request.runtime, request.auth, family.key, tool.name, origin)
+    return Admitted(line, _binding(TenantId(request.auth.tenant_id), family, tool, line))
+
+
+def _admitted_again(
+    audience: AudienceContext, request: _AddonCall, admission: Admitted
+) -> AudienceContext:
+    """``audience``, whose rebuild at the live read's release admits the call again first:
+    an admission refused there refuses the call, and one that is not ``admission`` builds
+    nothing, which the release refuses as stale."""
+    first = audience.rebuild
+
+    async def rebuild(conn: AsyncConnection) -> AudienceContext | None:
+        if await admitted(request) != admission:
+            return None
+        return audience if first is None else await first(conn)
+
+    return replace(audience, rebuild=rebuild)
+
+
 async def _read(request: _AddonCall, caller: Caller, call: CallReceipt) -> str:
-    runtime, family, tool, arguments = (
-        request.runtime,
-        request.family,
-        request.tool,
-        request.arguments,
-    )
-    origin = arguments.get("origin_context_id")
+    runtime, family, tool = request.runtime, request.family, request.tool
     try:
-        line = await offered_line(runtime, request.auth, family.key, tool.name, origin)
-        binding = _binding(caller.tenant_id, family, tool, line)
-        args = _arguments(family, tool, arguments, call)
+        admission = await admitted(request)
+        binding = admission.binding
+        args = _arguments(family, tool, request.arguments, call)
         asker = await asker_at(caller.engine, caller.audience, family, binding)
         if asker is None:
             log.warning("addon_unkeyable", family=family.key, tool=tool.name)
             raise AddonFailed
-        live = LiveRead(caller.audience, family, tool.name, args, binding, asker, call)
+        audience = _admitted_again(caller.audience, request, admission)
+        live = LiveRead(audience, family, tool.name, args, binding, asker, call)
         shown = await runtime.demo.live_read(caller.engine, live)
     except FastMCPError:  # a refusal: not offered here, or arguments the tool can't take
         call.outcome = "refused"

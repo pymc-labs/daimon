@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -34,6 +34,7 @@ from daimon.adapters.mcp.middleware.not_offered import (
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportUnknownVariableType]
 from daimon.adapters.mcp.tools.addons import (
+    ADMISSION_INPUTS,
     CHANGED,
     FAILED,
     NOT_LINKED,
@@ -59,8 +60,9 @@ from daimon.core.features.tool_gate import GATED_KEYS, gated_tools, server_gate_
 from daimon.core.ids import AccountId, IdentityRef, TenantId
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import account_identities as links
-from daimon.core.stores.addon_bindings import OperatorBinding, set_binding
-from daimon.core.stores.domain import TurnStarter
+from daimon.core.stores.addon_bindings import OperatorBinding, remove_binding, set_binding
+from daimon.core.stores.domain import FeatureTarget, TurnStarter
+from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.data.live_read import LiveRead, Shown, live_call
 from daimon.data.store import StaleRead
@@ -168,6 +170,25 @@ class Notes:
         async with self.main.begin() as db:
             await set_binding(db, bound, set_by="test")
 
+    async def unbind(self) -> None:
+        """The operator removes the connection's binding."""
+        async with self.main.begin() as db:
+            assert await remove_binding(db, self.tenant_id, "notes-demo")
+
+    async def feature(self, value: str | None) -> None:
+        """Set Demo chat's switch at the workspace, or clear it there (None) so it inherits."""
+        target, tenant_id = FeatureTarget("workspace"), self.ws.tenant.id
+        async with self.main.begin() as db:
+            if value is None:
+                await clear_feature_value(
+                    db, tenant_id=tenant_id, target=target, key="demo_workspace"
+                )
+            else:
+                await set_feature_value(
+                    db, tenant_id=tenant_id, target=target, key="demo_workspace", value=value,
+                    set_by=None, surface="chat",
+                )  # fmt: skip
+
     async def link(self, name: str) -> None:
         async with self.main.begin() as db:
             made = await links.link_account(
@@ -186,10 +207,12 @@ class Notes:
             demo=ports or DemoPorts(now=lambda: NOW),
         )
 
-    async def ask(self, name: str, place: str, *, found: Loaded | None = None) -> str:
+    async def ask(
+        self, name: str, place: str, *, found: Loaded | None = None, settings: Settings = ON
+    ) -> str:
         """``name`` calls the notes tool from ``place`` in a turn they started."""
         session = f"s-{uuid.uuid4().hex[:8]}"
-        server = addon_server(self.runtime(), self.ws.auth(name, session), found)
+        server = addon_server(self.runtime(settings), self.ws.auth(name, session), found)
         async with asking(self.main, self.ws, name, place, session), Client(server) as client:
             return tool_text(await client.call_tool(TOOL, {"query": ""}))
 
@@ -739,6 +762,109 @@ async def test_a_moving_directory_is_answered_with_the_changed_line(workspace: N
         )
     assert answer == CHANGED
     assert [r.outcome for r in await w.receipts()] == ["stale"]
+
+
+@dataclass(frozen=True)
+class Midway:
+    """A change committed while the outside tool fetches: ``deployment_on`` whether the
+    deployment turns Demo chat On, ``before`` set up before the call. ``refused``: the call is refused as not offered;
+    otherwise it builds again and reads through the binding as it now stands."""
+
+    commit: Callable[[Notes], Awaitable[None]]
+    deployment_on: bool = True
+    before: Callable[[Notes], Awaitable[None]] | None = None
+    refused: bool = True
+
+
+async def _on_here(w: Notes) -> None:
+    await w.feature("on")
+
+
+#: Each input of ``ADMISSION_INPUTS``, by how a case changes it during the fetch. A new input
+#: fails at collection until it has a case here.
+MIDWAY: Mapping[str, Mapping[str, Midway]] = {
+    "demo_workspace": {
+        "the workspace's On set Off": Midway(
+            lambda w: w.feature("off"), deployment_on=False, before=_on_here
+        ),
+        "no workspace value, then Off": Midway(lambda w: w.feature("off")),
+        "the workspace's On cleared to the deployment's Off": Midway(
+            lambda w: w.feature(None), deployment_on=False, before=_on_here
+        ),
+    },
+    "file_families": {"notes dropped from the file": Midway(lambda w: w.apply(families=[]))},
+    "operator_binding": {
+        "the connection unbound": Midway(lambda w: w.unbind()),
+        "the connection's settings changed": Midway(
+            lambda w: w.bind(endpoint="notes://demo-2"), refused=False
+        ),
+    },
+    "binding_family": {
+        "the connection bound to another family": Midway(lambda w: w.bind(family="other"))
+    },
+}
+MIDWAY_CASES = [(name, case) for name in ADMISSION_INPUTS for case in MIDWAY[name]]
+
+
+@pytest.mark.parametrize(
+    ("name", "case"),
+    [*MIDWAY_CASES, ("", "nothing")],
+    ids=[*map("/".join, MIDWAY_CASES), "nothing"],
+)
+async def test_a_change_of_any_admission_input_during_the_fetch_lets_nothing_out(
+    workspace: Notes, name: str, case: str
+) -> None:
+    """Through the server's own call, alice asks for her notes in her DM, and each input of
+    the call's admission is changed while the outside tool fetches, once. Demo chat switched
+    Off at any tier, the family dropped from the file, its connection unbound or bound to
+    another family: the call is refused as the gate refuses it, with one ``refused`` receipt
+    and nothing let out. The operator's settings changed: what was fetched is dropped and the
+    call reads again through the new binding. With nothing changed she reads her notes."""
+    midway = MIDWAY[name][case] if name else None
+    w = await turned_on(workspace, "alice")
+    if midway is not None and midway.before is not None:
+        await midway.before(w)
+    pending = [midway] if midway is not None else []
+
+    class ChangedMidway:
+        def __init__(self, binding: Binding) -> None:
+            self._inner = notes.NotesAdapter(binding)
+
+        async def read(self, tool: str, call: ReadCall) -> list[Item]:
+            fetched = await self._inner.read(tool, call)
+            while pending:
+                await pending.pop().commit(w)
+            return fetched
+
+    built = Built()
+    found = recorded(built, replace(notes.FAMILY, make_adapter=ChangedMidway))
+    settings = ON if midway is None or midway.deployment_on else OFF
+    if midway is not None and midway.refused:
+        with pytest.raises(ToolError, match=re.escape(NOT_OFFERED)):
+            await w.ask("alice", ALICES_DM, found=found, settings=settings)
+        assert [(r.outcome, r.items) for r in await w.receipts()] == [("refused", [])]
+        return
+    answer = await w.ask("alice", ALICES_DM, found=found, settings=settings)
+    [receipt] = await w.receipts()
+    endpoints = [
+        b.settings.endpoint for b in built.bindings if isinstance(b.settings, notes.NotesSettings)
+    ]
+    if midway is None:
+        assert [item.split("\n")[0] for item in answer.split("\n\n")] == [
+            "draft plan",
+            "deal sheet",
+        ]
+        assert (receipt.outcome, receipt.attempts, endpoints) == ("released", 1, ["notes://demo"])
+    else:
+        assert [item.split("\n")[0] for item in answer.split("\n\n")] == [
+            "draft budget",
+            "price list",
+        ]
+        assert (receipt.outcome, receipt.attempts, endpoints) == (
+            "released",
+            2,
+            ["notes://demo", "notes://demo-2"],
+        )
 
 
 def _planted(*names: str) -> Loaded:

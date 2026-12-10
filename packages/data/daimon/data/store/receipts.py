@@ -9,7 +9,8 @@ failure there raises ``ReceiptNotWritten``, and the transaction rolls back with 
 A call that ends without one (refused, stale after every attempt, failed or cancelled) gets
 its receipt from ``write_unwritten_receipt`` in a transaction of its own. Both insert by the
 call's id and do nothing on a second insert, so a commit whose answer was lost never gets a
-second receipt.
+second receipt. A receipt records the release decision, not delivery: the answer it stands for
+can still be lost after the commit (a lost acknowledgement, a cancellation, a deadline).
 
 The store's login may insert and read receipts, never change or delete them (the migration
 ``read_receipts``); main's login runs retention and erasure (``daimon.core.stores.read_receipts``).

@@ -130,7 +130,9 @@ class IdentityFacts:
         """Whether ``other`` grants all these facts grant: each person resolves to the same
         account and holds each key they held (their links, command-line principals and
         groups), each reader line reaches each group it reached, and each add-on family is
-        bound where it was. A head revision that changes nothing of these grants as much."""
+        bound where it was. A head revision that changes nothing of these grants as much.
+        Every reader line and family of the file is compared, ones the read did not use too, so
+        narrowing any of them during a read refuses it: safe, rare, and simple on purpose."""
         return (
             all(other.accounts.get(who) == account for who, account in self.accounts.items())
             and all(held <= other.of(who) for who, held in self.keys.items())

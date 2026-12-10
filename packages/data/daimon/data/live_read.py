@@ -23,6 +23,10 @@ fetched, a binding whose namespace or label groups cannot be written as holder k
    transaction;
 4. returns what it let out (``Shown``). Nothing fetched is returned before the commit.
 
+The add-on receives the call's arguments, the asker's account at the tool, whether the room is
+a direct chat and the binding's settings before the read opens: the release holds back what
+comes in, and is no barrier on what the agent itself sends out.
+
 ``add_on_code`` is the one boundary around everything that runs an add-on's code or steps
 over what it returned: its settings and argument models (their validators are its code), the
 fetch, the shape check, counting, building keys and deciding. A failure inside it, whatever it
