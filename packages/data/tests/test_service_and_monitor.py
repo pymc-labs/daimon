@@ -38,6 +38,7 @@ from daimon.data.service import (
     Mode,
     SideContext,
     SideTask,
+    Timing,
     check,
     run_service,
     self_check,
@@ -131,7 +132,8 @@ def start(
     engine: AsyncEngine, worker: Worker, side_tasks: Sequence[SideTask] = (), **kw: float
 ) -> Running:
     stop = asyncio.Event()
-    run = run_service(engine, worker, stop, side_tasks=side_tasks, **{"beat_every": TICK, **kw})
+    timing = Timing(**{"beat_every": TICK, **kw})
+    run = run_service(engine, worker, stop, side_tasks=side_tasks, timing=timing)
     return Running(stop, asyncio.create_task(run))
 
 

@@ -197,21 +197,31 @@ async def open_store(settings: Settings) -> AsyncEngine:
     return engine
 
 
+@dataclass(frozen=True, slots=True)
+class Timing:
+    """The service's periods and waits, in seconds; a test shortens them."""
+
+    beat_every: float = BEAT_EVERY
+    side_retry: float = SIDE_RETRY
+    stop_wait: float = STOP_WAIT
+    cleanup_wait: float = CLEANUP_WAIT
+
+
 async def run_service(
     engine: AsyncEngine,
     worker: Worker,
     stop: asyncio.Event,
     *,
     side_tasks: Sequence[SideTask] = (),
-    beat_every: float = BEAT_EVERY,
-    side_retry: float = SIDE_RETRY,
-    stop_wait: float = STOP_WAIT,
-    cleanup_wait: float = CLEANUP_WAIT,
+    timing: Timing | None = None,
 ) -> None:
     """Run the worker's loop, its heartbeat and `side_tasks` until `stop`; then end the run in
     flight, give it and the side tasks `stop_wait` seconds to finish, cancel what is left, give
     back a lease the store still holds and write a last beat, each within `cleanup_wait`."""
     release = current_release()
+    timing = timing or Timing()
+    beat_every, side_retry = timing.beat_every, timing.side_retry
+    stop_wait, cleanup_wait = timing.stop_wait, timing.cleanup_wait
 
     async def report() -> None:
         units, failed = worker.store.progress, worker.failed_steps
