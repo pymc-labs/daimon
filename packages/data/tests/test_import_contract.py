@@ -26,14 +26,24 @@ CHAT = "Chat imports only the mark writer of the data package"
 INNER = tuple(sorted(p.stem for p in (REPO / "packages/data/daimon/data/store").glob("[!_]*.py")))
 #: The core modules the copy may import though they reach a provider SDK for main's own use:
 #: the provider contract's `ignore_imports`, each edge from the copy only.
-COPY_REACHES = ("config", "data_store.open", "db", "logging_setup")
-#: The same for Demo chat's rule (the settings and main's feature rule), the mark writer, the
-#: Discord connector (Discord's fixed address) and the source commands (the settings).
+COPY_REACHES = ("config",)
+#: The same for the worker's process (it opens the store and watches its event loop), Demo
+#: chat's rule (the settings and main's feature rule), the mark writer, the Discord connector
+#: (Discord's fixed address), and the source commands, the status and the worker's command
+#: line (the settings).
+SERVICE_REACHES = ("config", "data_store.open", "db", "runtime_health")
 DEMO_CHAT_REACHES = ("config", "features.narrow", "features.registry", "features.snapshot")
 MARKS_REACHES = ("config",)
 DISCORD_REACHES = ("platform_groups",)
 SOURCES_REACHES = ("config",)
-REACHES = {*COPY_REACHES, *DEMO_CHAT_REACHES, *MARKS_REACHES, *DISCORD_REACHES, *SOURCES_REACHES}
+REACHES = {
+    *COPY_REACHES,
+    *SERVICE_REACHES,
+    *DEMO_CHAT_REACHES,
+    *MARKS_REACHES,
+    *DISCORD_REACHES,
+    *SOURCES_REACHES,
+}
 
 
 def _imports(reaches: tuple[str, ...]) -> str:
@@ -46,6 +56,9 @@ def _imports(reaches: tuple[str, ...]) -> str:
 #: read module does, the store contract's one `ignore_imports`.
 TREE = {
     "daimon/data/copy/store.py": _imports(COPY_REACHES),
+    "daimon/data/service.py": _imports(SERVICE_REACHES),
+    "daimon/data/status.py": _imports(SOURCES_REACHES),
+    "daimon/data/runners.py": _imports(SOURCES_REACHES),
     "daimon/data/demo_chat.py": _imports(DEMO_CHAT_REACHES),
     "daimon/data/marks.py": _imports(MARKS_REACHES),
     "daimon/data/connectors/discord/client.py": _imports(DISCORD_REACHES),

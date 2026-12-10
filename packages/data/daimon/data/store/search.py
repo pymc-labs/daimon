@@ -20,10 +20,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
 
+from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.query import all_rows
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId
-from daimon.data.store.read import RECORDS_VIEW, sql_state
+from daimon.data.store.read import RECORDS_VIEW
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -57,14 +58,17 @@ class SearchRefused(DaimonError, ValueError):
 @dataclass(frozen=True, slots=True)
 class Hit:
     """One readable day that matched: its id and title, the part of it that matched best (one
-    of its chunks), that part's score (higher is better), and the id of the day's access
-    expression (``acl``), which says why it was readable."""
+    of its chunks), that part's score (higher is better), the id of the day's access
+    expression (``acl``), which says why it was readable, and the day's revision: a later
+    read of the day with another revision reads other words (a scrub, or the day read again).
+    No revision only on a database migrated to before days had one (`data_scrub`)."""
 
     id: RecordId
     title: str
     text: str
     score: float
     acl: int
+    revision: int | None
 
 
 class _HitRow(BaseModel):
@@ -75,9 +79,12 @@ class _HitRow(BaseModel):
     chunk_text: str
     score: float
     acl: int
+    revision: int | None
 
     def hit(self) -> Hit:
-        return Hit(self.record_id, self.title, self.chunk_text, self.score, self.acl)
+        return Hit(
+            self.record_id, self.title, self.chunk_text, self.score, self.acl, self.revision
+        )
 
 
 def _checked(query: str, limit: int, since: datetime | None, until: datetime | None) -> None:
@@ -124,7 +131,7 @@ async def rank_text(
             _HitRow,
             # Each hit's record's expression id, read from the records' view in the same
             # statement, after the search has ranked only what the context shows.
-            "SELECT s.record_id, s.title, s.chunk_text, s.score, r.acl "
+            "SELECT s.record_id, s.title, s.chunk_text, s.score, r.acl, s.revision "
             "FROM data.search_words(:q, :n, :s, :u) WITH ORDINALITY "
             "AS s(record_id, title, chunk_text, score, revision, n) "
             f"JOIN {RECORDS_VIEW} r ON r.id = s.record_id ORDER BY s.n",

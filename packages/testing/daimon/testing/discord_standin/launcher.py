@@ -12,6 +12,11 @@ but Discord's or one carrying any other credential.
     python -m daimon.testing.discord_standin.launcher <store url> <stand-in url>
         --start GUILD [--exclude ROOM ...]
 
+Without `--once` the worker runs as the service does (`daimon.data.service.run_service`): it
+reports a heartbeat, idles `--every` seconds when nothing is due, and on SIGINT or SIGTERM
+stops as the service stops, giving its lease back. `--once` is a single pass: runs until
+nothing is due, each run's end printed.
+
 `--lease` shortens the lease each run takes and renews, so a worker killed mid-room frees its
 source within seconds instead of the product's ten minutes. `--start` does what `daimon
 sources start --guild GUILD` does, through the same transport, and prints its lines: it reads
@@ -23,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import signal
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import Final, Literal
@@ -30,10 +36,12 @@ from typing import Final, Literal
 import httpx
 from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
+from daimon.core.logging_setup import configure_logging
 from daimon.core.ma_identity import discord_workspace
 from daimon.core.platform_groups import DISCORD_API
 from daimon.data.copy import LEASE, ProviderKind, Runner, Store, Worker
 from daimon.data.runners import RUNNERS
+from daimon.data.service import run_service
 from daimon.data.sources.commands import Place, start
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -104,18 +112,23 @@ def standin_worker(
 async def serve(
     store_url: str, standin: str, *, every: float, once: bool, lease_for: timedelta = LEASE
 ) -> None:
-    """Run the worker until nothing is due (`once`), or for good, idle `every` seconds."""
+    """Run the worker until nothing is due (`once`), or as the service, idling `every` seconds,
+    until SIGINT or SIGTERM."""
     engine = create_async_engine(store_url)
     settings = standin_settings(store_url)
     worker = standin_worker(engine, standin, settings=settings, lease_for=lease_for)
+    worker.idle = every
     try:
-        while True:
-            end = await worker.once()
+        if once:
+            while (end := await worker.once()) != "idle":
+                print(end, flush=True)
             print(end, flush=True)
-            if end == "idle":
-                if once:
-                    return
-                await asyncio.sleep(every)
+            return
+        configure_logging("INFO")
+        stop = asyncio.Event()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+        await run_service(engine, worker, stop)
     finally:
         await engine.dispose()
 

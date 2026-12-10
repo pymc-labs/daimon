@@ -14,12 +14,14 @@ generation; otherwise a newer command set it since, and this one stops without w
 only the newest finishes. Search is right
 throughout, since each chunk is matched by the handling it carries, and the same command run
 again finishes one that stopped part way. It changes no word, so it takes no lease and needs
-no copy to stop, and it never reads Demo chat.
+no copy to stop, and it never reads Demo chat. While chunks are left to rewrite, `status`
+says so (`SearchPart`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
 
@@ -28,7 +30,9 @@ from daimon.core.data_store.query import first_row
 from daimon.core.errors import DaimonError
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.sources import words
+from daimon.data.sources.batches import BatchStopped, deadlock_retried
 from daimon.data.sources.status import find_source
+from daimon.data.status import Context, Line, Slot
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -63,8 +67,17 @@ _STILL = (
     "SELECT word_handling = :h AND word_handling_gen = :g AS still FROM data.sources "
     "WHERE id = :s FOR SHARE"
 )
+#: The source's handling and how many of its chunks carry another: a change still under way.
+_CHANGING = (
+    "SELECT s.word_handling AS handling, count(*) AS n FROM data.sources s "
+    "JOIN data.chunks c ON c.source_id = s.id AND c.word_handling <> s.word_handling "
+    "WHERE s.id = :s GROUP BY s.word_handling"
+)
+#: A batch locks its chunks in id order, as a scrub's batch does (`clear_named`), so the two
+#: never wait on each other in a circle.
 _BATCH = """UPDATE data.chunks SET word_handling = :h WHERE id IN (
-  SELECT id FROM data.chunks WHERE source_id = :s AND word_handling <> :h ORDER BY id LIMIT :n)"""
+  SELECT id FROM data.chunks WHERE source_id = :s AND word_handling <> :h
+   ORDER BY id LIMIT :n FOR NO KEY UPDATE)"""
 
 
 class WordHandlingStopped(DaimonError):
@@ -81,6 +94,13 @@ class _Gen(BaseModel):
 class _Left(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    n: int
+
+
+class _Changing(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    handling: WordHandling
     n: int
 
 
@@ -103,7 +123,9 @@ async def rewrite_words(
     hook: Hook = _no_hook,
 ) -> int | None:
     """Set the source's handling, tell ``told`` how many chunks it will rewrite, and rewrite
-    them; how many were rewritten, or None when a newer command took over first."""
+    them; how many were rewritten, or None when a newer command took over first. Each batch
+    is one transaction, tried again when Postgres aborts it as a deadlock (`deadlock_retried`):
+    an aborted one rolls back whole, so running the command again continues the rewrite."""
     async with store.begin() as conn:
         await scope(conn, tenant)
         await conn.execute(text(_HOLD_WORK), {"s": source})
@@ -113,19 +135,27 @@ async def rewrite_words(
         raise LookupError(f"source {source} is gone")
     told(left.n)
     await hook("word_handling:set")
-    rewritten = 0
-    while True:
+    args = {"s": source, "h": handling.value, "g": made.gen}
+
+    async def batch() -> int | None:
+        """One batch, one transaction: how many chunks it rewrote, or None when a newer
+        command took over."""
         async with store.begin() as conn:
             await scope(conn, tenant)
-            args = {"s": source, "h": handling.value, "g": made.gen}
             await conn.execute(text(_HOLD_WORK), args)
             held = await first_row(conn, _Still, _STILL, args)
             if held is None or not held.still:
                 return None
-            done = await conn.execute(text(_BATCH), {**args, "n": BATCH})
-        if done.rowcount == 0:
+            return (await conn.execute(text(_BATCH), {**args, "n": BATCH})).rowcount
+
+    rewritten = 0
+    while True:
+        done = await deadlock_retried(batch)
+        if done is None:
+            return None
+        if done == 0:
             return rewritten
-        rewritten += done.rowcount
+        rewritten += done
         await hook("word_handling:batch")
 
 
@@ -148,7 +178,25 @@ async def change_word_handling(
     def told(left: int) -> None:
         say(words.word_handling_will(guild, handling, left))
 
-    rewritten = await rewrite_words(store, tenant, found.id, handling, told, hook)
+    try:
+        rewritten = await rewrite_words(store, tenant, found.id, handling, told, hook)
+    except BatchStopped as stopped:
+        raise WordHandlingStopped(words.word_handling_clashed(guild, handling)) from stopped
     if rewritten is None:
         raise WordHandlingStopped(words.word_handling_stopped(guild))
     return words.word_handling_done(guild, handling, rewritten)
+
+
+@dataclass(frozen=True, slots=True)
+class SearchPart:
+    """A change of word handling under way: how many chunks are left to rewrite
+    (`search.word_handling`)."""
+
+    slot: Slot = "search"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        left = await first_row(at.conn, _Changing, _CHANGING, {"s": at.source})
+        if left is None:
+            return ()
+        text = words.word_handling_left(left.handling, left.n)
+        return (Line("search.word_handling", "waiting", text),)

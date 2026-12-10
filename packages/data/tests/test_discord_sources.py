@@ -26,14 +26,14 @@ from daimon.adapters.cli.commands import sources as sources_cli
 from daimon.adapters.discord.data_changes import store_writer
 from daimon.core import ma_identity
 from daimon.core.config import DiscordSettings
-from daimon.core.ids import SourceId, TenantId, discord_room
+from daimon.core.ids import TenantId, discord_room
 from daimon.core.ma_identity import discord_workspace
+from daimon.data.beats import beat
 from daimon.data.copy import Debts, Mark, ParentListing, Store, Worker
 from daimon.data.marks import MarkIn
 from daimon.data.sources import (
     HeldRoom,
     SourceState,
-    SourceStatus,
     commands,
     lifecycle,
     state_of,
@@ -95,6 +95,8 @@ def place(env: DiscordEnv) -> Place:
 
 
 async def say_status(env: DiscordEnv) -> list[str]:
+    """`status`, with a copy worker reporting as one runs beside these commands."""
+    await beat(env.app, "worker-beside", 0, failed_steps=0, release="test")
     p = place(env)
     return commands.status_text(p, await commands.status(ON, p, env.app))
 
@@ -309,8 +311,8 @@ WHAT_WAS = "What was copied from it stays hidden until the bot can read it again
             [
                 STOPPED,
                 f"  {NO_ROOM}",
-                "  #team: Discord refused the list of its archived threads.",
                 f"  #team: the bot cannot see this channel, so it is not copied. {WHAT_WAS}",
+                "  #team: Discord refused the list of its archived threads.",
             ],
             [
                 f"{NOT_YET} t{NO_ROOM[1:]}",
@@ -434,17 +436,17 @@ async def test_status_says_what_may_be_read_now_what_waits_and_what_is_late(
     assert isinstance(due, datetime)
     began = (now - timedelta(days=2)).date()
     assert (await say_status(env))[-4:] == [
-        "  1 change to read now.",
         "  1 change Discord refused waits before the next try.",
         f"  The pass for new messages was due {due:%d %b %H:%M} UTC.",
         f"  The daily re-check began {began:%d %b} and is not finished.",
+        "  1 change to read now.",
     ]
     await env.sql(
         "UPDATE data.source_work SET rewalk_room = NULL, rewalk_since = NULL, "
         "rewalk_due_at = :a WHERE source_id = :s",
         a=now - timedelta(minutes=30),
     )
-    assert (await say_status(env))[-1] == (
+    assert (await say_status(env))[-2] == (
         f"  The daily re-check was due {now - timedelta(minutes=30):%d %b %H:%M} UTC."
     )
 
@@ -512,58 +514,34 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
         "published until it is upgraded."
     )
 
-    base = SourceStatus(
-        SourceId(uuid.UUID(int=0)), GUILD, "up_to_date", True, 1, 1, 0, 0, (), 0, 0, None
-    )
-
-    def lines(
-        state: SourceState,
-        readable: bool,
-        *,
-        held: tuple[HeldRoom, ...] = (),
-        continue_at: datetime | None = None,
-        hidden_days: int = 0,
-        hidden_rooms: int = 0,
-    ) -> list[str]:
-        return words.status_lines(
-            replace(
-                base,
-                state=state,
-                readable=readable,
-                held=held,
-                continue_at=continue_at,
-                hidden_days=hidden_days,
-                hidden_rooms=hidden_rooms,
-            )
-        )
+    def head(
+        state: SourceState, readable: bool, *, held: bool = False, at: datetime | None = None
+    ) -> str:
+        return words.head(GUILD, state, readable, held=held, continue_at=at)
 
     room = HeldRoom("#general", "refused")
-    assert lines("first_copy", False, held=(room,), continue_at=_NOW) == [
+    assert head("first_copy", False, held=True, at=_NOW) == (
         f"Server {GUILD}: copying, not yet readable. The first copy is running. Part of it is "
-        "waiting on Discord. Tried again at 00:00 UTC.",
-        "  #general: Discord refused the list of its archived threads.",
-    ]
-    assert lines("waiting", True, held=(room,)) == [
-        f"Server {GUILD}: not up to date. Part of it is waiting on Discord.",
-        "  #general: Discord refused the list of its archived threads.",
-    ]
-    assert lines("catching_up", True, hidden_days=12, hidden_rooms=2) == [
-        f"Server {GUILD}: catching up with recent changes.",
-        "  12 days and 2 whole rooms are hidden until read again.",
-    ]
-    assert lines("up_to_date", True) == UP
-    assert lines("up_to_date", False) == READY
+        "waiting on Discord. Tried again at 00:00 UTC."
+    )
+    assert head("waiting", True, held=True) == (
+        f"Server {GUILD}: not up to date. Part of it is waiting on Discord."
+    )
+    assert words.held_line(room) == "#general: Discord refused the list of its archived threads."
+    assert head("catching_up", True) == f"Server {GUILD}: catching up with recent changes."
+    assert words.hidden(12, 2) == "12 days and 2 whole rooms are hidden until read again."
+    assert words.hidden(0, 0) is None
+    assert [head("up_to_date", True)] == UP
+    assert [head("up_to_date", False)] == READY
     for state in ("first_copy", "waiting", "catching_up"):
-        assert lines(state, False)[0].startswith(f"Server {GUILD}: copying, not yet readable. "), (
-            state
-        )
-    assert lines("off", False) == [
+        assert head(state, False).startswith(f"Server {GUILD}: copying, not yet readable. "), state
+    assert head("off", False) == (
         f"Server {GUILD}: {words.OFF} Turn it on: daimon features set demo_workspace on "
         f"--guild {GUILD}"
-    ]
-    assert lines("not_started", False) == [
+    )
+    assert head("not_started", False) == (
         f"Server {GUILD}: not copying. Start it: daimon sources start --guild {GUILD}"
-    ]
+    )
 
 
 # --- the bot's token ---------------------------------------------------------------------
@@ -717,8 +695,14 @@ async def test_start_publish_and_status_name_a_retired_or_purging_source(
     env: DiscordEnv, state: str
 ) -> None:
     """A server whose source an operator stopped is told so, with the next step, by `start`,
-    `publish` and `status`; `start` makes no second source beside it and publish opens
+    `publish` and `status`, in that one line: what it still owes, a stop and every channel
+    left out are not listed. `start` makes no second source beside it and publish opens
     nothing."""
+    await env.mark(ROOM, "delete", date(2026, 1, 1))
+    await env.sql(
+        "UPDATE data.source_work SET server_cannot_read = 'missing_access', all_excluded = true "
+        "WHERE source_id = :s"
+    )
     await env.sql("UPDATE data.sources SET publication = :p WHERE id = :s", p=state)
     for said in (await say_start(env), await say_publish(env), await say_status(env)):
         assert said == [CLOSED_LINES[state]]
@@ -760,7 +744,7 @@ def _commands_with_guild_and_tenant() -> list[str]:
 
 
 #: What a command needs besides its options.
-_ARGUMENTS: dict[str, list[str]] = {"word-handling": ["plain"]}
+_ARGUMENTS: dict[str, list[str]] = {"word-handling": ["plain"], "scrub": ["--user", "1"]}
 
 
 class _Opened(Exception):

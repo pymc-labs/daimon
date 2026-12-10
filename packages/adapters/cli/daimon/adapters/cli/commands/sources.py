@@ -1,14 +1,15 @@
-"""`daimon sources start | publish | status | retire | resume | purge | word-handling`: copy a
-Discord server for Demo chat.
+"""`daimon sources start | publish | status | retire | resume | purge | word-handling | scrub`:
+copy a Discord server for Demo chat.
 
 `start` reads the server's rooms through Discord's own address with the deployment's bot
 token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` makes it readable
 at once, each room from the end of its own copy; `status` says where each source stands, with
 no request to Discord. `retire` stops a copy, `resume` copies a retired one again from the
 start, and `purge --confirm <number>` deletes a retired one for good; `word-handling` changes
-how the copy's words are matched by a search. None of these four asks Discord or reads Demo
-chat. Every line printed lives in `daimon.data.sources.words`. A server's
-copy lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
+how the copy's words are matched by a search; `scrub --user <id>` takes a person's name and
+account out of the copied days and keeps their messages. None of these five asks Discord or
+reads Demo chat. Every line printed lives in `daimon.data.sources.words`. A server's copy
+lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
 workspace, and a `--tenant` naming another is refused before anything is opened. Without
 `--guild`, `status` takes `--tenant`'s workspace.
 """
@@ -39,13 +40,14 @@ from daimon.data.sources.commands import (
     status_json,
     status_text,
 )
+from daimon.data.sources.scrub import scrub
 from daimon.data.sources.word_handling import WordHandling, change_word_handling
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 sources_app = typer.Typer(
     help="Copy a Discord server for Demo chat: start, publish, status, retire, resume, purge, "
-    "word-handling.",
+    "word-handling, scrub.",
     cls=TenantLast,
 )
 console = Console(highlight=False, soft_wrap=True)
@@ -54,6 +56,7 @@ _EXCLUDE = typer.Option(
     "--exclude", help="A room to leave out, by name or id. Repeat for more rooms."
 )
 _GUILD_NEEDED = typer.Option(..., "--guild", help="The Discord server's id.")
+_USER = typer.Option(..., "--user", help="The Discord user id of the person to scrub.")
 _CONFIRM = typer.Option(
     "--confirm", help="The number `purge` showed for this server, to purge it for good."
 )
@@ -247,5 +250,20 @@ def word_handling_command(
             guild,
             lambda store, ws: change_word_handling(store, ws, guild, handling, say=_say_now),
         ),
+        console=console,
+    )
+
+
+@sources_app.command("scrub")
+def scrub_command(
+    guild: Annotated[str, _GUILD_NEEDED],
+    user: Annotated[str, _USER],
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+) -> None:
+    """Take a person's name and account out of the server's copied days, for good; their
+    messages stay. Those days are hidden at once and read again with the person shown as
+    "name removed"."""
+    run_cli(
+        run_lifecycle(tenant, guild, lambda store, ws: scrub(store, ws, guild, user)),
         console=console,
     )

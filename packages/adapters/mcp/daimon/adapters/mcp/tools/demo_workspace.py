@@ -48,6 +48,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
     executing_agent,
     refuse_unreadable,
 )
+from daimon.adapters.mcp.tools._copied_content import copied_content_tool
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.adapters.mcp.tools._maker import maker_of
 from daimon.adapters.mcp.tools.notebook_undo import undo_notebook
@@ -662,6 +663,7 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """
         return await undo_for_caller(runtime, await caller_auth(ctx), change)
 
-    mcp.tool(read_demo_records, name=READ_TOOL)
-    mcp.tool(rename_demo_record, name=RENAME_TOOL)
-    mcp.tool(undo_change, name=UNDO_TOOL)
+    # They read copied content: what they raise reaches FastMCP as fixed words alone.
+    mcp.tool(copied_content_tool(read_demo_records), name=READ_TOOL)
+    mcp.tool(copied_content_tool(rename_demo_record), name=RENAME_TOOL)
+    mcp.tool(copied_content_tool(undo_change), name=UNDO_TOOL)

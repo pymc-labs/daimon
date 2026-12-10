@@ -1,0 +1,1 @@
+- **Purge, word handling and scrub finish through a database clash.** When Postgres stops one of their steps to settle a clash with other work, `daimon sources purge`, `word-handling` and `scrub` try that step again. If it keeps happening they stop with one line that says to run the same command again, which continues where they stopped.

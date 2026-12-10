@@ -8,7 +8,7 @@ import functools
 import io
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -38,7 +38,7 @@ from daimon.adapters.discord.context import (
     forwarded_lines,
 )
 from daimon.adapters.discord.continuation_dispatch import dispatch_pending_continuations
-from daimon.adapters.discord.data_changes import DataChanges, watch_data_changes
+from daimon.adapters.discord.data_changes import DataChanges, Parser, watch_data_changes
 from daimon.adapters.discord.document_versions import (
     DocumentVersions,
     SweepOwner,
@@ -924,18 +924,8 @@ class DaimonBot(commands.Bot):
         # cleanup DB await while the completed turn still owns its thread.
         self._committed_message_ids: set[str] = set()
         self._orphans_retired: bool = False
-        self._audience_sync = AudienceSync(
-            self.runtime.sessionmaker,
-            reader=reader_from_settings(self.runtime.settings),
-            directory=directory,
-        )
-        # Room-fact withdrawals, and edits and deletes for the data copy, come from the raw
-        # gateway events, before discord.py's cache and before any handler (see
-        # `watch_gateway` and `data_changes`).
         parsers = self._connection.parsers  # pyright: ignore[reportPrivateUsage]
-        watch_gateway(parsers, self._audience_event)
-        self.data_changes = data_changes
-        watch_data_changes(parsers, data_changes)
+        self._audience_sync = self._watch_rooms(parsers, data_changes, directory)
         self._audience_renewal: asyncio.Task[None] | None = None
         self._member_sync = MemberSync(self.runtime.sessionmaker, audience=self._audience_sync)
         self._member_reload: asyncio.Task[None] | None = None
@@ -5466,6 +5456,25 @@ class DaimonBot(commands.Bot):
         # published. At startup on_ready's full reload covers every server.
         if self.is_ready() and self.intents.members and self._allows_guild(guild.id):
             self._spawn(self._member_sync.reload_all([guild]))
+
+    def _watch_rooms(
+        self,
+        parsers: MutableMapping[str, Parser],
+        data_changes: DataChanges | None,
+        directory: DirectoryHook | None,
+    ) -> AudienceSync:
+        """Main's room facts, kept by an `AudienceSync`. Their withdrawals, and edits and
+        deletes for the data copy, come from the raw gateway events, before discord.py's
+        cache and before any handler (see `watch_gateway` and `data_changes`)."""
+        sync = AudienceSync(
+            self.runtime.sessionmaker,
+            reader=reader_from_settings(self.runtime.settings),
+            directory=directory,
+        )
+        watch_gateway(parsers, self._audience_event)
+        self.data_changes = data_changes
+        watch_data_changes(parsers, data_changes)
+        return sync
 
     def _audience_event(self, event: str, guild_id: int, data: Mapping[str, Any]) -> None:
         if self._allows_guild(guild_id):

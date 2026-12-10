@@ -3,10 +3,10 @@ retire, resume or purge it.
 
 `plan_source` reads the server's rooms by name through the planning client; `start_discord_
 source` writes a started source and its work row (nobody reads it until it is published);
-`source_status` works out where each source stands from what it owes (`state_of`, one fixed
-order); `publish_source` makes a copy readable at the copy's boundary; `lifecycle` retires,
-resumes and purges a source. `words` holds every line `daimon sources` prints, and `commands`
-what each command does.
+`source_reports` works out where each source stands from what it owes (`state_of`, one fixed
+order) and reads its status lines; `publish_source` makes a copy readable at the copy's
+boundary; `lifecycle` retires, resumes and purges a source. `words` holds every line
+`daimon sources` prints, and `commands` what each command does.
 """
 
 from daimon.data.sources import words
@@ -19,18 +19,15 @@ from daimon.data.sources.plan import (
     start_discord_source,
 )
 from daimon.data.sources.status import (
-    CLOSED,
-    Closed,
     HeldRoom,
     HeldWhat,
     ServerSource,
-    SourceState,
     SourceStatus,
     find_source,
     publish_source,
-    source_status,
-    state_of,
+    source_reports,
 )
+from daimon.data.status import CLOSED, Closed, SourceState, state_of
 
 __all__ = [
     "CLOSED",
@@ -47,7 +44,7 @@ __all__ = [
     "find_source",
     "plan_source",
     "publish_source",
-    "source_status",
+    "source_reports",
     "start_discord_source",
     "state_of",
     "words",

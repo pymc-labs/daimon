@@ -130,8 +130,12 @@ _NOT_TEXT = ("/alembic/", "/tests/")
 
 
 #: Scanned for plain words only, outside the packages above: every line `daimon sources`
-#: prints (Discord's own commands, so not in the foreign-platform scan).
-_ALSO_SCANNED = ("packages/data/daimon/data/sources/words.py",)
+#: prints (Discord's own commands, so not in the foreign-platform scan), and the status's
+#: line for a part that failed.
+_ALSO_SCANNED = (
+    "packages/data/daimon/data/sources/words.py",
+    "packages/data/daimon/data/status.py",
+)
 
 
 def _scanned_files() -> list[Path]:

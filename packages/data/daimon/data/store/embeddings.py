@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Sequence
 
 from daimon.core.audience import scope
+from daimon.core.data_store.failures import log_failure
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import TenantId
 from daimon.data.embed import Embedder, checked_embedding
@@ -76,7 +77,7 @@ async def _vectors(embedder: Embedder, pending: Sequence[_Pending]) -> list[str]
             raise ValueError(f"{len(vectors)} vectors for {len(pending)} chunks")
         return [vector_literal(vector) for vector in vectors]
     except Exception as exc:  # the embedder's own failure, whatever it is: logged, never raised
-        log.warning("embedding_failed", chunks=len(pending), error=type(exc).__name__)
+        log_failure(log, "embedding_failed", exc, level="warning", chunks=len(pending))
         return None
 
 
@@ -101,7 +102,9 @@ async def embed_pending(
     filled = 0
     async with engine.begin() as conn:
         await scope(conn, tenant_id)
-        for chunk, literal in zip(pending, literals, strict=True):
+        # Chunk rows in id order, as a scrub's batch and word handling's take them.
+        vectors = sorted(zip(pending, literals, strict=True), key=lambda p: p[0].id)
+        for chunk, literal in vectors:
             done = await conn.execute(
                 text(
                     f"UPDATE data.chunks SET embedding = CAST(CAST(:v AS text) AS {vector}) "

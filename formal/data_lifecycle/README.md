@@ -25,8 +25,8 @@ FORMAL_CHECK_FILTER=data_lifecycle TLA2TOOLS_JAR=~/.cache/daimon/tla/tla2tools.j
 | Model action | Code |
 | --- | --- |
 | `Retire` (`RetireInvalidatesLease`) | `retire` (`packages/data/daimon/data/sources/lifecycle.py`): the work row FOR UPDATE, then the state, `retired`, the lifecycle number and the lease's number, in one transaction |
-| `Take` (`TakeChecksLife`), `Expire` | `Store.take` (`packages/data/daimon/data/copy/store.py`): the lease's UPDATE, then the state in a statement of its own; not live rolls the take back |
-| `Write`, `Lost` (`FenceChecksLife`) | `Store.fence` (`packages/data/daimon/data/copy/store.py`): the lease's number, then the state; either failing is `LeaseLost` |
+| `Take` (`TakeChecksLife`), `Expire` | `Store.take` (`packages/data/daimon/data/copy/lease.py`): the lease's UPDATE, then the state in a statement of its own; not live rolls the take back |
+| `Write`, `Lost` (`FenceChecksLife`) | `Store.fence` (`packages/data/daimon/data/copy/lease.py`): the lease's number, then the state; either failing is `LeaseLost` |
 | `Resume` | `resume` (`packages/data/daimon/data/sources/lifecycle.py`) only from `retired`, and `reset_progress` (`packages/data/daimon/data/copy/store.py`): the copy starts again from nothing |
 | `Confirm`, `PurgeStart` | `purge` without and with `--confirm` (`packages/data/daimon/data/sources/lifecycle.py`): the number shown is the lifecycle number, which a trigger never lets go back (`packages/core/alembic/versions/*_data_lifecycle.py`) |
 | `PurgeBatch`, `PurgeDone` | `purge`'s batches through `delete_days` (`packages/data/daimon/data/copy/days.py`), then `_finish` (`packages/data/daimon/data/sources/lifecycle.py`) |

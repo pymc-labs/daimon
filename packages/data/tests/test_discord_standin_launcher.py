@@ -1,12 +1,15 @@
 """The booted demo's path, as processes: the stand-in served by `python -m
 daimon.testing.discord_standin`, and the launcher copying it into the store with its made-up
-credential while a deployment token is set in its environment; and the launcher's short
-lease, which frees a killed worker's source in a fraction of a second."""
+credential while a deployment token is set in its environment; its long-running mode, which
+is the service's; and the launcher's short lease, which frees a killed worker's source in a
+fraction of a second."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import signal
 import socket
 import sys
 from datetime import timedelta
@@ -104,6 +107,44 @@ async def test_the_stand_in_launcher_sends_only_its_made_up_credential(
             ):
                 with pytest.raises(NotForStandIn):
                     _ = await client.get(url, headers={"Authorization": f"Bot {credential}"})
+
+
+async def _started(launcher: asyncio.subprocess.Process) -> str:
+    """The worker's name, from the line the service logs as it starts."""
+    assert launcher.stdout is not None
+    while line := await launcher.stdout.readline():
+        if line.startswith(b"{") and (got := json.loads(line))["event"] == "data.worker.started":
+            return str(got["name"])
+    raise AssertionError("the launcher ended before its worker started")
+
+
+async def test_the_launcher_runs_the_worker_as_the_service_does(data_db: DataDb) -> None:
+    """Without `--once` the launcher's worker is the service: it reports its heartbeat, and
+    SIGTERM stops it as the service stops. The stand-in is not there; that is not tested."""
+    async with discord_env(data_db, days=1, per_day=1, rooms=[ROOM]) as env:
+        store_url = env.app.url.render_as_string(hide_password=False)
+        nobody = f"http://127.0.0.1:{_free_port()}"
+        launcher = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "daimon.testing.discord_standin.launcher", store_url, nobody,
+            "--every", "0.2", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )  # fmt: skip
+        try:
+            name = await asyncio.wait_for(_started(launcher), 30)
+            beats = "SELECT count(*) FROM data.worker_beats WHERE worker = :w"
+            for _ in range(100):
+                if await env.value(beats, w=name):
+                    break
+                await asyncio.sleep(0.05)
+            else:
+                raise AssertionError("the launcher's worker never reported")
+            launcher.send_signal(signal.SIGTERM)
+            out, _ = await asyncio.wait_for(launcher.communicate(), 30)
+        finally:
+            if launcher.returncode is None:
+                launcher.kill()
+                _ = await launcher.wait()
+        assert launcher.returncode == 0, out.decode()
+        assert b'"event": "data.worker.stopped"' in out
 
 
 async def test_a_short_lease_frees_a_killed_workers_source_within_it(data_db: DataDb) -> None:

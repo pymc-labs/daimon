@@ -647,6 +647,7 @@ async def test_more_than_a_page_archived_at_one_instant_stops_without_moving_the
         assert said == [
             f"Server {GUILD}: copying, not yet readable. The first copy is running. Part of it "
             "is waiting on Discord.",
+            "  No copy worker has reported. Check that it is running.",
             "  #general: more than 100 of its threads were archived at the same moment, and "
             "Discord's paging cannot get past them. Its older archived threads are not copied.",
         ]

@@ -23,14 +23,18 @@ from sqlalchemy.pool import NullPool
 
 STORE = load_migration("data_store")
 FAIR = load_migration("fair_order")
+#: The migrations the walk takes down and up again on its way, each compared with the schema
+#: below it: the fair order, and the scrub's, which replaces two views in place.
+ROUND_TRIPS = (FAIR, load_migration("data_scrub"))
 SCRIPT = ScriptDirectory(str(Path(__file__).resolve().parents[3] / "packages/core/alembic"))
 #: Tables that exist only while the store's migration is applied, only while the directory's
-#: is, and only while the change journal's is; the function the migrate step adds where
-#: pgvector is installed.
+#: is, and only while the change journal's is; the function and the vectors' table the migrate
+#: step adds a column to where pgvector is installed.
 STORE_TABLE = "data.records"
 DIRECTORY_TABLE = "public.dir_generations"
 JOURNAL_TABLE: str = load_migration("change_journal").TABLE
 BY_MEANING = "data.search_vectors(text, integer)"
+VECTORS = "data.chunk_embeddings"
 
 #: The owner the migrations give a function they do not hand to a group.
 LOGIN = "migration login"
@@ -81,6 +85,8 @@ DECLARED: dict[str, Declared] = {
         "daimon_data_definer", True, ("daimon_data_write",)
     ),
     "data.still_copying(uuid)": Declared("daimon_data_definer", True, ("daimon_data_write",)),
+    "data.embedding_due()": Declared("daimon_data_definer", True, ("daimon_data_write",)),
+    "data.schema_head()": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
     "timestamp with time zone)": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_cool(text, text, double precision, timestamp with time zone)": (
@@ -138,11 +144,16 @@ async def _functions(
 
 
 #: The store's schema as the catalog gives it: each relation, column (type, default, null
-#: rule), constraint, index, trigger and policy, and each function whole, with its owner and
-#: rights. Two copies compare equal only when nothing in ``data`` differs.
+#: rule), constraint, index, trigger and policy, each view's query, owner and rights, and each
+#: function whole, with its owner and rights. Two copies compare equal only when nothing in
+#: ``data`` differs.
 _SCHEMA = """SELECT d FROM (
   SELECT format('%s %s', c.relkind, c.oid::regclass) AS d
     FROM pg_class c WHERE c.relnamespace = 'data'::regnamespace
+  UNION ALL SELECT format('%s %s %s %s', c.oid::regclass, pg_get_userbyid(c.relowner),
+                         (SELECT string_agg(a::text, ',' ORDER BY a::text) FROM unnest(c.relacl) a),
+                         pg_get_viewdef(c.oid))
+    FROM pg_class c WHERE c.relnamespace = 'data'::regnamespace AND c.relkind = 'v'
   UNION ALL SELECT format('%s.%s %s %s %s', a.attrelid::regclass, a.attname,
                          format_type(a.atttypid, a.atttypmod), a.attnotnull,
                          pg_get_expr(f.adbin, f.adrelid))
@@ -176,22 +187,25 @@ async def _schema(su: AsyncConnection) -> list[str]:
     return list((await su.execute(text(_SCHEMA))).scalars())
 
 
-async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool, bool]:
+async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool, bool, bool]:
     row = await su.execute(
         text(
             "SELECT (SELECT version_num FROM alembic_version), "
             "to_regclass(:store) IS NOT NULL, to_regclass(:directory) IS NOT NULL, "
-            "to_regclass(:journal) IS NOT NULL, to_regprocedure(:meaning) IS NOT NULL"
+            "to_regclass(:journal) IS NOT NULL, to_regprocedure(:meaning) IS NOT NULL, "
+            "EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass(:vectors) "
+            "AND attname = 'vec' AND NOT attisdropped)"
         ),
         {
             "store": STORE_TABLE,
             "directory": DIRECTORY_TABLE,
             "journal": JOURNAL_TABLE,
             "meaning": BY_MEANING,
+            "vectors": VECTORS,
         },
     )
-    version, store, directory, journal, meaning = row.one()
-    return version, store, directory, journal, meaning
+    version, store, directory, journal, meaning, vectors = row.one()
+    return version, store, directory, journal, meaning, vectors
 
 
 async def test_the_migrations_run_where_the_login_owns_the_database_through_a_group(
@@ -203,7 +217,8 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
     at the top, every declared one exists with its settings. Where pgvector is installed, the upgrade's migrate step adds the search by
     meaning. The fair order is also taken down and up again on the way: down, the store's
     schema is again what it was below it, the functions it replaced whole, and `coverage()`
-    runs. The template and its roles are the test's own: a downgrade past the store's
+    runs; so is the scrub's, whose downgrade puts its two views back with their owner and
+    rights. The template and its roles are the test's own: a downgrade past the store's
     migration takes back the grants its upgrade lent the migration login, server-wide."""
     async with own_template(data_template) as t:
         await _walk(t)
@@ -257,15 +272,17 @@ async def _walk(t: DataTemplate) -> None:
                     *(("upgrade", revision) for revision in up),
                     ("downgrade", down),
                 ]
-                at = steps.index(("upgrade", FAIR.revision)) + 1
-                steps[at:at] = [("downgrade", FAIR.down_revision), ("upgrade", FAIR.revision)]
-                below_fair: list[str] = []
+                for trip in ROUND_TRIPS:
+                    at = steps.index(("upgrade", trip.revision)) + 1
+                    steps[at:at] = [("downgrade", trip.down_revision), ("upgrade", trip.revision)]
+                below = {str(trip.down_revision): trip.revision for trip in ROUND_TRIPS}
+                schemas: dict[str, list[str]] = {}
                 for action, revision in steps:
                     await migrate(t, name, action, revision)
-                    if (action, revision) == ("upgrade", FAIR.down_revision):
-                        below_fair = await _schema(su)
-                    if (action, revision) == ("downgrade", FAIR.down_revision):
-                        assert await _schema(su) == below_fair, "the fair order's downgrade"
+                    if action == "upgrade" and revision in below:
+                        schemas[revision] = await _schema(su)
+                    if action == "downgrade" and revision in below:
+                        assert await _schema(su) == schemas[revision], f"{below[revision]} down"
                         await su.execute(text(_COVERAGE_RUNS))
                     found = await _functions(su, t, before)
                     rights = {s: f[:3] for s, f in found.items()}
@@ -276,8 +293,8 @@ async def _walk(t: DataTemplate) -> None:
                         assert found == {
                             s: d for s, d in DECLARED.items() if offered or s != BY_MEANING
                         }
-                        assert await _state(su) == (revision, True, True, True, offered)
-                assert await _state(su) == (down, False, False, False, False)
+                        assert await _state(su) == (revision, True, True, True, offered, offered)
+                assert await _state(su) == (down, False, False, False, False, False)
             finally:
                 await su.execute(text(f"ALTER DATABASE {name} OWNER TO {t.migrate_role}"))
                 await su.execute(text(f"DROP ROLE {group}"))

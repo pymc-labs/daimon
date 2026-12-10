@@ -52,6 +52,7 @@ DIRECTORY = load_migration("data_source_and_directory")
 FACTS = load_migration("identity_fact_views")
 BUDGET = load_migration("discord_rate_budget")
 COPY = load_migration("copy_work")
+SCRUB = load_migration("data_scrub")
 GROUPS: tuple[str, ...] = STORE.GROUPS
 #: Each view of a table of main's, and that table, from the migrations that make them: the
 #: store's (main's per-room rules) and the identity facts'.
@@ -134,6 +135,7 @@ async def test_the_owner_reads_and_writes_no_row_under_force(data_db: DataDb, wo
         *(f"data.{table}" for table in STORE.TABLES),
         *DIRECTORY.SOURCE_TABLES,
         *(f"data.{table}" for table in COPY.TABLES),
+        *(f"data.{table}" for table in SCRUB.TABLES),
         *(f"public.{table}" for table in DIRECTORY.DIRECTORY_TABLES),
     )
     owner = data_db.engine(data_db.template.migrate_role)

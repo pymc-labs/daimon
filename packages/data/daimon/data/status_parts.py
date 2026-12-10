@@ -1,0 +1,22 @@
+"""Every part of a source's status, in the order of `daimon.data.status.SLOTS`: the one list
+`daimon sources status` reads. A new kind of line is a `Part` in its owner's module and one
+entry here, in its slot's place.
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+from daimon.data.beats import WorkerPart
+from daimon.data.sources.parts import HeadPart, HiddenPart, LatePart, RefusedPart
+from daimon.data.sources.word_handling import SearchPart
+from daimon.data.status import Part
+
+PARTS: Final[tuple[Part, ...]] = (
+    HeadPart(),
+    HiddenPart(),
+    RefusedPart(),
+    LatePart(),
+    WorkerPart(),
+    SearchPart(),
+)

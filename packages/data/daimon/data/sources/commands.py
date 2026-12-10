@@ -4,16 +4,15 @@ store. The command line only finds the workspace, opens the store and prints the
 `start` checks Demo chat before any request, then reads the server's rooms through the
 planning client with the deployment's bot token; nothing is written when the server cannot be
 read or an `--exclude` names no room. `publish` makes the copy readable at the copy's boundary.
-`status` makes no request. `start` and `publish` refuse a source that is retired, purging or
-purged, before anything else, with the step that comes next; `lifecycle` has the commands that
-move a source between those states.
+`status` makes no request: it prints each source's report from the status parts
+(`daimon.data.status_parts.PARTS`), or the same as JSON. `start` and `publish` refuse a source
+that is retired, purging or purged, before anything else, with the step that comes next;
+`lifecycle` has the commands that move a source between those states.
 """
 
 from __future__ import annotations
 
-import json
-import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 
 import httpx
@@ -24,14 +23,13 @@ from daimon.data.connectors.discord import Gone, Refused, Sleep, planning_client
 from daimon.data.copy import ContinueAt, FeatureOff, NotStarted, Store
 from daimon.data.sources import words
 from daimon.data.sources.plan import UnknownRooms, demo_chat, plan_source, start_discord_source
-from daimon.data.sources.status import (
-    CLOSED,
-    SourceStatus,
-    find_source,
-    publish_source,
-    source_status,
-)
+from daimon.data.sources.status import SourceStatus, find_source, publish_source, source_reports
+from daimon.data.status import CLOSED, StatusReport
+from daimon.data.status_parts import PARTS
+from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncEngine
+
+_REPORTS: TypeAdapter[tuple[StatusReport, ...]] = TypeAdapter(tuple[StatusReport, ...])
 
 
 class NoBotToken(DaimonError):
@@ -130,25 +128,19 @@ async def _closed(store: AsyncEngine, place: Place) -> list[str] | None:
     return words.closed(guild, found.publication)
 
 
-async def status(settings: Settings, place: Place, store: AsyncEngine) -> tuple[SourceStatus, ...]:
+async def status(settings: Settings, place: Place, store: AsyncEngine) -> tuple[StatusReport, ...]:
     """Each source of the workspace, or the one of `--guild`."""
-    found = await source_status(store, settings, place.tenant, now=place.now)
-    return tuple(s for s in found if place.guild is None or s.guild_id == place.guild)
+    found = await source_reports(store, settings, place.tenant, PARTS, now=place.now)
+    return tuple(s for s in found if place.guild is None or s.guild == place.guild)
 
 
-def _plain(value: object) -> str:
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, uuid.UUID):
-        return str(value)
-    return str(value)
+def status_json(found: tuple[StatusReport, ...]) -> str:
+    """The reports as a JSON list: each source's id, server, state, whether it is readable,
+    its head and its lines (key, severity, text)."""
+    return _REPORTS.dump_json(found, indent=2).decode()
 
 
-def status_json(found: tuple[SourceStatus, ...]) -> str:
-    return json.dumps([asdict(s) for s in found], default=_plain, indent=2)
-
-
-def status_text(place: Place, found: tuple[SourceStatus, ...]) -> list[str]:
+def status_text(place: Place, found: tuple[StatusReport, ...]) -> list[str]:
     if not found:
         return words.not_copying(place.guild) if place.guild else [words.NOTHING_COPIED]
-    return [line for s in found for line in words.status_lines(s)]
+    return [line for s in found for line in s.render()]

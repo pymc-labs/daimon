@@ -1,41 +1,85 @@
 """How a copied Discord day reads: one record per room and day.
 
 A line per kept message, `HH:MM name: text`, a user mention as `@name`, an attachment as
-`[file: name]` with its message's link, never the file's address. The record is held by the
-room's holder (a thread's parent). The one place a day is rendered.
+`[file: name]` with its message's link, never the file's address. A scrubbed person
+(`daimon.data.sources.scrub`) reads `name removed`, as the author and as a mention. The record
+is held by the room's holder (a thread's parent) and lists who the day names, by key, from the
+messages as read: the author of each and each person it mentions, never a scrubbed one. The
+one place a day is rendered.
 """
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from typing import Final
 
 from daimon.core.audience import AccessExpr, room_holder
-from daimon.core.ids import SourceId, TenantId
+from daimon.core.ids import SourceId, TenantId, person_identity, room_workspace
 from daimon.data.connectors.chat import chunk_lines
 from daimon.data.connectors.discord.rooms import Room
 from daimon.data.connectors.discord.wire import Message
 from daimon.data.copy import day_id
-from daimon.data.store import CHAT_WINDOW, RecordIn
+from daimon.data.store import CHAT_WINDOW, PersonRef, PersonRole, RecordIn, Tombstones
 
 #: Where a message's link points: Discord's own app, never an attachment's address.
 _MESSAGE_LINK: Final = "https://discord.com/channels"
+#: How a scrubbed person reads in a day: the name was taken out, whether or not they are
+#: still a member.
+NEUTRAL: Final = "name removed"
+#: A user mention as Discord writes it in a message's text.
+_MENTION: Final = re.compile(r"<@!?(\d+)>")
 
 
-def message_line(message: Message, guild: str, channel: str) -> str:
-    """One kept message as a line of its day."""
-    text = message.content
-    for user in message.mentions:
-        for form in (f"<@{user.id}>", f"<@!{user.id}>"):
-            text = text.replace(form, f"@{user.name}")
+def person_key(guild: str, user_id: str) -> str:
+    """A Discord person's key: one key in every server (`person_identity`)."""
+    return person_identity("discord", guild, user_id).key()
+
+
+def message_line(
+    message: Message, guild: str, channel: str, scrubbed: frozenset[str] = frozenset()
+) -> str:
+    """One kept message as a line of its day; a person whose key is in ``scrubbed`` reads
+    ``NEUTRAL``."""
+    names = {user.id: user.name for user in message.mentions}
+
+    def mention(found: re.Match[str]) -> str:
+        user = found.group(1)
+        if person_key(guild, user) in scrubbed:
+            return NEUTRAL
+        name = names.get(user)
+        return found.group(0) if name is None else f"@{name}"
+
+    text = _MENTION.sub(mention, message.content)
     files = [f"[file: {a.filename}]" for a in message.attachments]
     if files:
         link = f"{_MESSAGE_LINK}/{guild}/{channel}/{message.id}"
         text = " ".join([text, *files, link]) if text else " ".join([*files, link])
     at = message.timestamp.astimezone(UTC)
-    return f"{at:%H:%M} {message.author.name}: {text}"
+    author = message.author
+    name = NEUTRAL if person_key(guild, author.id) in scrubbed else author.name
+    return f"{at:%H:%M} {name}: {text}"
+
+
+def _named(message: Message, guild: str) -> list[tuple[str, PersonRole]]:
+    """Who a message names: its author, and each person it mentions, once."""
+    mentioned = {user.id for user in message.mentions} | set(_MENTION.findall(message.content))
+    return [
+        (person_key(guild, message.author.id), "author"),
+        *((person_key(guild, user), "mention") for user in sorted(mentioned)),
+    ]
+
+
+def day_people(
+    messages: Sequence[Message], guild: str, scrubbed: frozenset[str]
+) -> tuple[PersonRef, ...]:
+    """Who a day's messages name, each with how many times in each role; never a scrubbed
+    person."""
+    counts = Counter(n for m in messages for n in _named(m, guild) if n[0] not in scrubbed)
+    return tuple(sorted(PersonRef(key, role, n) for (key, role), n in counts.items()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,11 +92,14 @@ class DayOf:
     day: date
 
 
-def day_record(at: DayOf, lines: Sequence[str]) -> RecordIn | None:
-    """A room's day as its record, held by the room's holder; None when it holds nothing."""
-    if not lines:
+def day_record(at: DayOf, messages: Sequence[Message], gate: Tombstones) -> RecordIn | None:
+    """A room's kept messages of a day as its record, rendered under the scrub gate's
+    tombstones, held by the room's holder; None when it holds nothing."""
+    if not messages:
         return None
     room = at.room
+    guild = room_workspace(room.key)
+    lines = [message_line(m, guild, room.channel_id, gate.keys) for m in messages]
     return RecordIn(
         id=day_id(at.source, room.key, at.day),
         tenant_id=at.tenant,
@@ -68,4 +115,6 @@ def day_record(at: DayOf, lines: Sequence[str]) -> RecordIn | None:
         },
         chunks=chunk_lines(lines),
         occurred_at=datetime.combine(at.day, time.min, UTC),
+        people=day_people(messages, guild, gate.keys),
+        rendered_under=gate.generation,
     )

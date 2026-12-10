@@ -46,6 +46,7 @@ from typing import Final
 
 import structlog
 from daimon.core.config import Settings
+from daimon.core.data_store.failures import log_failure
 from daimon.core.directory import MarkKind
 from daimon.core.ma_identity import discord_workspace
 from daimon.data.marks import MARK_LOCK_WAIT_MS, MarkIn, day_of, write_marks
@@ -340,10 +341,7 @@ class DataChanges:
                     server.waiting.merge(server.writing)
                     server.writing = None
                 server.failures += 1
-                error_type = type(err).__name__
-                log.exception(
-                    "discord.marks.run_failed", guild_id=str(guild_id), error_type=error_type
-                )
+                log_failure(log, "discord.marks.run_failed", err, guild_id=str(guild_id))
                 # The injected wait may be what broke, and it may break before it yields: the
                 # loop's own clock keeps a broken writer from holding chat's event loop.
                 await asyncio.sleep(self._delay(server))
@@ -361,11 +359,13 @@ class DataChanges:
             self._bound(guild_id, server)
             server.failures += 1
             if server.failures == 1:
-                log.warning(
+                log_failure(
+                    log,
                     "discord.marks.write_failed",
+                    err,
+                    level="warning",
                     guild_id=str(guild_id),
                     keys=len(server.waiting),
-                    error_type=type(err).__name__,
                 )
             return False
         server.writing = None
@@ -461,11 +461,7 @@ def watch_data_changes(parsers: MutableMapping[str, Parser], changes: DataChange
                 elif (raw := data.get("guild_id")) is not None:
                     changes.observe(event, int(str(raw)), data)
             except Exception as err:
-                log.exception(
-                    "discord.marks.observe_failed",
-                    gateway_event=event,
-                    error_type=type(err).__name__,
-                )
+                log_failure(log, "discord.marks.observe_failed", err, gateway_event=event)
             parse(data)
 
         parsers[event] = watched

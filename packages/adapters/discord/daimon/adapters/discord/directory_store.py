@@ -28,6 +28,7 @@ from typing import Final, Protocol
 import structlog
 from daimon.adapters.discord.audience_directory import MainPublication
 from daimon.core.config import Settings
+from daimon.core.data_store.failures import log_failure
 from daimon.core.directory import (
     DirectMessage,
     Outcome,
@@ -175,10 +176,12 @@ class StoreDirectory:
             async with asyncio.timeout(self._write_timeout_s):
                 on = await self._writer.copies(tenant_id)
         except Exception as err:  # the next set asks again
-            log.warning(
+            log_failure(
+                log,
                 "discord.directory.switch_unread",
+                err,
+                level="warning",
                 tenant_id=str(tenant_id),
-                err_type=type(err).__name__,
             )
             return
         if on and tenant_id not in self._counting:

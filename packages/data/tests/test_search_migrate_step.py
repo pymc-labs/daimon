@@ -30,6 +30,7 @@ from daimon.data.read_tool import read_demo_records
 from daimon.data.store import (
     SearchSetupError,
     install_optional,
+    migrate_step,
     reader_role,
     search_setup,
     use_role_prefix,
@@ -351,6 +352,27 @@ async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothin
         await put_back(t, name)
 
 
+async def test_a_migrate_step_that_fails_logs_none_of_what_its_statement_held(
+    data_template: DataTemplate,
+    owner: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    production_log: Callable[[], str],
+) -> None:
+    """A statement of the step that fails, the error quoting what it was given: the error goes
+    up to the deploy's migrate step, and no log line holds those words."""
+    planted = "planted private words"
+
+    def quotes(conn: Connection) -> str:
+        conn.execute(text("SELECT CAST(:t AS integer)"), {"t": planted})
+        return "0"
+
+    monkeypatch.setattr(search_setup, "_bound_lock_wait", quotes)
+    with pytest.raises(DBAPIError):
+        async with owner.begin() as conn:
+            await conn.run_sync(migrate_step, {"role_prefix": data_template.prefix})
+    assert planted not in production_log()
+
+
 # --- The search's objects keep their siblings' rules -------------------------------------------
 
 _FUNCTIONS = f"""SELECT p.oid::regprocedure::text AS name, p.prosecdef, p.provolatile::text,
@@ -389,8 +411,8 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
     and only the read role may run it. The protected relation belongs to the view owner, is a
     security barrier and only the read role reads it. The read role reaches what a plain read
     does, the relation and the searches: never the table or its embedding column, nor the
-    previous release's view of it. The table still refuses TRUNCATE, and the writer still
-    writes only its workspace's chunks."""
+    previous release's view of it. The table still refuses TRUNCATE, also with the vectors
+    that reference it, and the writer still writes only its workspace's chunks."""
     vectors = await has_vectors(app)
     reader = data_template.group("daimon_data_read")
     async with owner.connect() as conn:
@@ -411,6 +433,7 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         "data.coverage()",
         "data.ctx_main_fresh_until()",
         "data.chunk_search_v",
+        "data.embedding_pin_v",
         "data.search_text(text,integer)",
         words,
         *(("data.search_vectors(text,integer)",) if vectors else ()),
@@ -422,9 +445,9 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         f"{reader}=SELECT",
         False if vectors else None,
     )
-    with pytest.raises(DBAPIError, match="never truncated"):
+    with pytest.raises(DBAPIError, match=r"data\.chunks is never truncated"):
         async with owner.begin() as conn:
-            await conn.execute(text("TRUNCATE data.chunks"))
+            await conn.execute(text("TRUNCATE data.chunks CASCADE"))
     day = await world.write(PUBLIC, chunks=("alpha",))
     elsewhere = await world.other_workspace()
     async with app.begin() as conn:

@@ -610,12 +610,17 @@ def _create_schema_objects(p: str) -> None:
         op.execute(statement)
     for statement in _TRIGGERS:
         op.execute(statement)
-    for table in ("sources", "access_exprs", "records", "chunks"):
+    # Deleting a source, an expression or a record moves the content epoch; a chunk's does not.
+    for table in ("sources", "access_exprs", "records"):
         op.execute(
             f"CREATE TRIGGER {table}_truncate BEFORE TRUNCATE ON data.{table} "
             "FOR EACH STATEMENT EXECUTE FUNCTION "
             "data.refuse_truncate('delete its rows, which moves the content epoch')"
         )
+    op.execute(
+        "CREATE TRIGGER chunks_truncate BEFORE TRUNCATE ON data.chunks "
+        "FOR EACH STATEMENT EXECUTE FUNCTION data.refuse_truncate('delete its rows')"
+    )
     for statement in _CONTEXT:
         op.execute(statement)
     for statement in _VIEWS:

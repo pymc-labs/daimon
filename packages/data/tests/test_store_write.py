@@ -169,6 +169,9 @@ async def test_the_app_login_cannot_read_through_the_views_or_change_a_table_it_
 
 #: The copy's own tables: what a source's copy still owes, its lease and its marks.
 COPY_TABLES: tuple[str, ...] = load_migration("copy_work").TABLES
+#: The scrub's tables: the gate, the tombstones and who each day names.
+SCRUB = load_migration("data_scrub")
+SCRUB_TABLES: tuple[str, ...] = SCRUB.TABLES
 #: Each store table and the column that names its workspace.
 STORE_TABLES = (
     "sources",
@@ -178,11 +181,13 @@ STORE_TABLES = (
     "chunks",
     "read_contexts",
     *COPY_TABLES,
+    *SCRUB_TABLES,
 )
 
 
 async def _owe_something(w: World) -> None:
-    """A work row and a mark for the world's source, so each copy table holds a row of it."""
+    """A work row and a mark for the world's source, so each copy table holds a row of it, and
+    a person scrubbed and named by a stored day, so each scrub table holds one too."""
     async with w.engine.begin() as conn:
         await scope(conn, w.tenant_id)
         args = {"s": w.source_id, "t": w.tenant_id}
@@ -196,6 +201,12 @@ async def _owe_something(w: World) -> None:
             "VALUES (:s, :t, '2', '1', 'a thread')",
             "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
             "VALUES (:s, :t, '1', DATE '2026-12-01', 'delete')",
+            "INSERT INTO data.scrub_state (tenant_id, generation) VALUES (:t, 1)",
+            "INSERT INTO data.tombstones (tenant_id, person_key, generation) "
+            "VALUES (:t, 'person-1', 1)",
+            "INSERT INTO data.record_people (record_id, tenant_id, source_id, revision, "
+            "person_key, role, n) SELECT id, tenant_id, source_id, revision, 'person-2', "
+            "'author', 1 FROM data.records WHERE tenant_id = :t ORDER BY id LIMIT 1",
         ):
             await conn.execute(text(sql), args)
 
@@ -264,6 +275,7 @@ async def test_a_workspace_deleted_takes_its_store_rows_with_it(
         "records": 2,
         "chunks": 2,
         **dict.fromkeys(COPY_TABLES, 1),
+        **dict.fromkeys(SCRUB_TABLES, 1),
     }
 
 
@@ -291,7 +303,9 @@ async def test_no_one_truncates_the_stores_tables(world: World, data_db: DataDb)
     instead = dict.fromkeys(STORE_TABLES, moves) | {
         "workspace_content_epochs": "its rows go only with their workspace",
         "read_contexts": "delete its rows",
+        "chunks": "delete its rows",
         **dict.fromkeys(COPY_TABLES, "delete its rows"),
+        **SCRUB.INSTEAD,
     }
     for table in STORE_TABLES:
         message = f"data.{table} is never truncated: {instead[table]}"
@@ -305,14 +319,16 @@ async def test_no_one_truncates_the_stores_tables(world: World, data_db: DataDb)
 
 async def test_the_stores_login_cannot_reset_an_id_sequence(world: World, app: AsyncEngine) -> None:
     """An expression's id comes from its table's identity, which only the tables' owner may
-    alter; the write group holds USAGE on the title versions' sequence, which draws the next
-    value and sets none."""
+    alter; the write group holds USAGE on the title versions' sequence and on the days'
+    revisions', which draws the next value and sets none: a revision is never drawn twice."""
     await world.write(AccessExpr.of(["public"]))
     for sql in (
         "SELECT setval(pg_get_serial_sequence('data.access_exprs', 'id'), 1)",
         "ALTER TABLE data.access_exprs ALTER COLUMN id RESTART WITH 1",
         "SELECT setval('data.record_versions', 1)",
         "ALTER SEQUENCE data.record_versions RESTART",
+        "SELECT setval('data.content_rev_seq', 1)",
+        "ALTER SEQUENCE data.content_rev_seq RESTART",
     ):
         with pytest.raises(ProgrammingError, match="permission denied|must be owner"):
             async with app.begin() as conn:

@@ -53,8 +53,9 @@ publish it.
 daimon sources start --guild <server id> --exclude random
 ```
 
-2. See how far it got, what Discord holds back or refused, what the bot cannot read, and what
-   is overdue, in UTC:
+2. See how far it got, what Discord holds back or refused, what the bot cannot read, what is
+   overdue in UTC, and whether the copy worker is running. Problems come first, then what
+   waits, then notes. Add `--json` for a list with each line's key and severity:
 
 ```bash
 daimon sources status --guild <server id>
@@ -94,6 +95,27 @@ daimon sources purge --guild <server id> --confirm <number>
 A purge that stops part way finishes when you run `purge` again. A purged server cannot be
 copied again.
 
+## Remove a person from a copy
+
+Scrub a person to take their name and account out of a server's copied days, for good. Their
+messages stay, shown under "name removed":
+
+```bash
+daimon sources scrub --guild <server id> --user <Discord user id>
+```
+
+Each day that names them, as the author of a message or as a mention, is hidden at once. The
+copy then reads it from Discord again and stores it with "name removed" in place of the
+person, also in days it copies later. A day Discord will not give again stays hidden.
+
+A scrub does not reach a name typed as plain text, titles people set by hand, room names, file
+names, the member directory, answers already given, logs or backups. Postgres keeps old
+versions of changed rows until vacuum removes them, which autovacuum does on its own schedule.
+A backup keeps the name until your backup retention deletes that backup.
+
+When days were copied before this release, or a purge stopped part way, the scrub refuses and
+prints the commands that fix it.
+
 ## Run the copy worker
 
 The copy worker keeps the copy current: it copies each started server, then reads new messages
@@ -101,7 +123,13 @@ every 15 minutes and the last 7 days again once a day. Run it beside the Discord
 same settings.
 
 1. Set `DAIMON_DATA_STORE__URL` and the Discord bot's token, as for the bot.
-2. Start the worker:
+2. Check that it can run. It prints `ready`, or one line for each problem and exits with 1:
+
+```bash
+daimon-data-worker --check
+```
+
+3. Start the worker:
 
 ```bash
 daimon-data-worker
@@ -113,6 +141,16 @@ On a preview lane, start it with its profile:
 docker compose --profile data-worker up -d data-worker
 ```
 
-Each run logs one `data.copy.run` line with how it ended. Turning Demo chat off stops a copy at
-its next request to Discord. Any number of workers may run; each server is copied by one at a
-time.
+Each run logs one `data.copy.run` line with how it ended. The worker reports every 30 seconds,
+and `status` says when no worker has reported for 2 minutes, when it has done no work for 30
+minutes while a server has work due, or when its steps fail.
+
+A worker starts no copy pass while the database is at another migration than the one it was
+built for. It logs one `data.copy.wrong_database_version` line with both and waits, so finish
+the deploy or the migration. A migration may land during the pass in flight, which expand and
+contract keep safe; the check stops the out-of-date worker's next pass.
+
+Stopping the worker ends the run in flight and frees the server for another worker. A worker
+killed before it frees the server holds it for at most 10 minutes; nothing it wrote is lost or
+doubled. Turning Demo chat off stops a copy at its next request to Discord. Any number of
+workers may run; each server is copied by one at a time.

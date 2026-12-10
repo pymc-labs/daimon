@@ -73,6 +73,12 @@ class Deadline:
     def left(self) -> float:
         return self.end - self.clock()
 
+    def end_now(self) -> None:
+        """Stop at the next boundary, as a deadline passed after the first unit does; a new
+        request waits for its answer no longer than `_HTTP_MIN`."""
+        self.first_unit = False
+        self.end = self.clock()
+
     def unit_done(self) -> None:
         """A unit committed: the run is past its first unit."""
         self.first_unit = False

@@ -48,6 +48,7 @@ from daimon.adapters.mcp.tools import notebook as notebook_tools
 from daimon.adapters.mcp.tools import publish as publish_tools
 from daimon.adapters.mcp.tools import receipted as receipted_module
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
+from daimon.adapters.mcp.tools._copied_content import BOUNDED, FAILED
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
     MOVING,
@@ -84,6 +85,7 @@ from daimon.core.audience import (
     scope,
 )
 from daimon.core.audience_facts import RoomFacts
+from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.changes import (
     ALREADY_UNDONE,
     CHANGED_MEANWHILE,
@@ -97,6 +99,7 @@ from daimon.core.changes import (
 from daimon.core.config import McpSettings, Settings
 from daimon.core.directory import AskedFrom
 from daimon.core.features.model_input import SessionToolset
+from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.features.tool_gate import gated_tools, server_gate_key
 from daimon.core.ids import (
@@ -188,6 +191,7 @@ from daimon.testing.world import WORLD
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import FunctionTool
 from fastmcp.tools.base import ToolResult
 from mcp import types as mt
 from mux.contracts.ids import ModelRef, Scope
@@ -838,21 +842,24 @@ async def test_a_read_that_fails_unexpectedly_still_ends_in_one_line(
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
     error: type[BaseException],
+    production_log: Callable[[], str],
 ) -> None:
     """An error the tool does not expect, or the call cancelled, goes up as it is, after the
-    read's one log line, which names the error's type and never its message."""
+    read's one log line, which names the error's type: production's log holds nothing of its
+    message or its cause."""
     ws, store = await workspace(db_session), FakeStore()
 
     async def fails(*args: object, **kwargs: object) -> AudienceContext | None:
-        raise error("a private detail")
+        raise error("a private detail") from ValueError("a private detail")
 
     rt = runtime(sessionmaker, data_engine, replace(store.ports(), build_audience=fails))
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
-        with capture_logs() as logs, pytest.raises(error):
+        with pytest.raises(error):
             await read_for_caller(rt, ws.auth("bob", "s-bob"))
-    [line] = [e for e in logs if e["event"] == "demo.read"]
+    out = production_log()
+    assert "a private detail" not in out
+    [line] = [json.loads(x) for x in out.splitlines() if '"event": "demo.read"' in x]
     assert (line["outcome"], line["err_type"], line["builds"]) == ("error", error.__name__, 1)
-    assert "a private detail" not in str(line)
 
 
 #: A room rule: team may be read only by a conversation inside it.
@@ -1783,9 +1790,12 @@ async def _stored_world(
         for name in ("alice", "bob"):
             members[name] = await make_account(session, tenant=tenant)
             await make_platform_principal(
-                session, platform="discord", external_id=WORLD.people[name].discord_id,
-                tenant=tenant, account=members[name],
-            )  # fmt: skip
+                session,
+                platform="discord",
+                external_id=WORLD.people[name].discord_id,
+                tenant=tenant,
+                account=members[name],
+            )
     chat = chat or MadeUpChat()
     direct = {WORLD.room(channel): name for name, channel in dms.items()}
     for key, name in direct.items():
@@ -2689,3 +2699,63 @@ async def test_a_session_begun_before_undo_publishes_and_undoes_after_its_next_m
         assert await w.upload(minted, w.harness.J) == 200
         said = await in_session("undo_change", change=minted["change"])
         assert said == take_down.WORDS["removed"] and w.host.source(minted["slug"]) is None
+
+
+def copied_content_tools() -> set[str]:
+    """The tools of every feature that needs the data store: what reads copied content."""
+    return {
+        tool
+        for key, spec in FEATURES.items()
+        if "data_store" in spec.requires
+        for tool in CAPABILITY_TOOLS.get(key, frozenset())
+    }
+
+
+async def test_each_tool_that_reads_copied_content_is_bounded(
+    sessionmaker: async_sessionmaker[AsyncSession], data_engine: AsyncEngine
+) -> None:
+    """Every tool of a feature that needs the data store, found from the feature registry, is
+    registered through the boundary that keeps its errors from the MCP library."""
+    mcp = FastMCP("demo")
+    register_demo_workspace_tools(mcp, runtime(sessionmaker, data_engine, FakeStore().ports()))
+    names = copied_content_tools()
+    assert names, "the registry names the demo chat's tools"
+    for name in sorted(names):
+        tool = await mcp.get_tool(name)
+        assert isinstance(tool, FunctionTool), name
+        assert tool.fn in BOUNDED, f"{name} is not registered through copied_content_tool"
+
+
+async def test_a_tool_that_fails_reaches_the_library_as_fixed_words_alone(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    production_log: Callable[[], str],
+) -> None:
+    """Each demo chat tool, called through MCP, failing with copied words in the error and its
+    cause: the agent gets fixed words, and production's log, FastMCP's lines included, holds
+    the error's type and never the words."""
+    planted = "planted private words"
+    ws, store = await workspace(db_session), FakeStore()
+
+    async def fails(*args: object, **kwargs: object) -> AudienceContext | None:
+        raise RuntimeError(planted) from ValueError(planted)
+
+    mcp = FastMCP("demo")
+    rt = runtime(sessionmaker, data_engine, replace(store.ports(), build_audience=fails))
+    register_demo_workspace_tools(mcp, rt)
+    mcp.add_middleware(_SeedAuth(ws.auth("bob", "s-bob")))
+    calls = {
+        "read_demo_records": {"limit": 5},
+        "rename_demo_record": {"day": str(uuid.uuid4()), "title": "Mine"},
+        "undo_change": {"change": str(uuid.uuid4())},
+    }
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"), Client(mcp) as client:
+        for name, arguments in calls.items():
+            with pytest.raises(ToolError) as said:
+                await client.call_tool(name, arguments)
+            assert str(said.value) == FAILED, name
+    out = production_log()
+    assert planted not in out
+    assert out.count('"event": "mcp.copied_content_tool_failed"') == len(calls)
+    assert "Error calling tool" in out, "FastMCP's own line is in what was read"

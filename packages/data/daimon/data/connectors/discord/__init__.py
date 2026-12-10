@@ -22,7 +22,7 @@ from daimon.data.connectors.discord.client import (
     refusal,
     wall_sleep,
 )
-from daimon.data.connectors.discord.days import message_line
+from daimon.data.connectors.discord.days import NEUTRAL, message_line, person_key
 from daimon.data.connectors.discord.rooms import (
     KEPT_MESSAGES,
     PUBLIC_THREADS,
@@ -57,6 +57,7 @@ __all__ = [
     "PUBLIC_THREADS",
     "TEXT_ROOMS",
     "THREAD_PARENTS",
+    "NEUTRAL",
     "UNKNOWN_CHANNEL",
     "BotIds",
     "Channel",
@@ -79,6 +80,7 @@ __all__ = [
     "day_of",
     "member_reads",
     "message_line",
+    "person_key",
     "Sleep",
     "parsed",
     "planning_client",

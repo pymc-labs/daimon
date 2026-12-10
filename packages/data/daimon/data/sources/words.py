@@ -1,33 +1,28 @@
 """Every line `daimon sources` prints, in one place: the plan `start` shows, the status of a
-source, `publish`'s answer, and what `retire`, `resume`, `purge` and `word-handling` say.
+source, `publish`'s answer, and what `retire`, `resume`, `purge`, `word-handling` and `scrub`
+say.
 
 A status is one block per source. Its first line says where the source stands (the state, the
 first that holds in `state_of`'s order); a retired, purging or purged source has that line
 alone (`closed`), which `start` and `publish` print too. A source not yet readable says
 "Copying, not yet readable." first, and "Nothing is owed. Publish it" where a readable one says
-"Up to date.".
-Below it: why the whole source waits, if it does, or that the operator left out every channel;
-how many days and whole rooms the marks owed hide; one line per room Discord holds back, with
-why; one per room the bot cannot read; then how many changes it may read now and how many
-wait after Discord refused them, and work that is overdue, with its time in UTC.
+"Up to date.". The lines below it are the status parts' (`daimon.data.status_parts`), each
+from one of the functions here: why the whole source waits, the days and rooms the marks owed
+hide, each room Discord holds back or the bot cannot read, what the copy may read now and what
+is overdue, how the copy worker is doing, and a change of word handling under way.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import date, datetime
 from typing import Final
 
 from daimon.data.sources.plan import FORUM, MEDIA, Channel, SourcePlan
-from daimon.data.sources.status import (
-    CLOSED,
-    Closed,
-    HeldRoom,
-    HeldWhat,
-    Late,
-    SourceState,
-    SourceStatus,
-)
+from daimon.data.sources.status import HeldRoom, HeldWhat, SourceStatus
+from daimon.data.status import CLOSED, Closed, SourceState
+from daimon.data.store import Unready
 
 OFF: Final = "Demo chat is off for this server."
 ALL_EXCLUDED: Final = "Every channel is excluded, so nothing will be copied."
@@ -84,80 +79,103 @@ def _first_lower(sentence: str) -> str:
 def held_line(held: HeldRoom) -> str:
     """One room Discord holds back, and why."""
     if held.what == "day" and held.day is not None:
-        return f"  {held.name}: Discord refused to read {held.day:%d %b %Y} again."
-    return f"  {held.name}: {_PARENT[held.what]}"
+        return f"{held.name}: Discord refused to read {held.day:%d %b %Y} again."
+    return f"{held.name}: {_PARENT[held.what]}"
 
 
-def _hidden(status: SourceStatus) -> list[str]:
+def hidden(days: int, rooms: int) -> str | None:
+    """How many days and whole rooms the marks owed hide; None when none."""
     parts = [
         f"{n} {what}{'' if n == 1 else 's'}"
-        for n, what in ((status.hidden_days, "day"), (status.hidden_rooms, "whole room"))
+        for n, what in ((days, "day"), (rooms, "whole room"))
         if n
     ]
     if not parts:
-        return []
-    verb = "is" if status.hidden_days + status.hidden_rooms == 1 else "are"
-    return [f"  {' and '.join(parts)} {verb} hidden until read again."]
+        return None
+    verb = "is" if days + rooms == 1 else "are"
+    return f"{' and '.join(parts)} {verb} hidden until read again."
 
 
-def late_lines(late: Late | None) -> list[str]:
-    """What the copy may read now, what waits after Discord refused it, and what is late."""
-    if late is None:
-        return []
+def changes_now(n: int) -> str:
+    return f"{n} change{'' if n == 1 else 's'} to read now."
+
+
+def changes_waiting(n: int) -> str:
+    """Changes Discord refused, waiting before the next try."""
+    verb = "waits" if n == 1 else "wait"
+    return f"{n} change{'' if n == 1 else 's'} Discord refused {verb} before the next try."
+
+
+def new_overdue(due_at: datetime) -> str:
+    return f"The pass for new messages was due {due_at:%d %b %H:%M} UTC."
+
+
+def recheck_unfinished(began: date) -> str:
+    return f"The daily re-check began {began:%d %b} and is not finished."
+
+
+def recheck_overdue(due_at: datetime) -> str:
+    return f"The daily re-check was due {due_at:%d %b %H:%M} UTC."
+
+
+def worker_silent(last: datetime | None) -> str:
+    """No copy worker has reported lately."""
+    if last is None:
+        return "No copy worker has reported. Check that it is running."
+    return (
+        f"The copy worker has not reported since {last:%d %b %H:%M} UTC. Check that it is running."
+    )
+
+
+def worker_stalled(since: datetime) -> str:
+    """The copy worker reports, and has done no work while there is work to do."""
+    return (
+        f"The copy worker has done no work since {since:%d %b %H:%M} UTC. Look at its log, "
+        "then restart it."
+    )
+
+
+def worker_failing(steps: int) -> str:
+    """The copy worker's steps that failed in a row."""
+    if steps == 1:
+        return "The copy worker's last step failed. Look at its log."
+    return f"The copy worker's last {steps} steps failed. Look at its log."
+
+
+def word_handling_left(handling: str, chunks: int) -> str:
+    """A change of word handling under way, and how much of it is left."""
+    return f"Word handling is changing to {handling}: {chunks} chunks are left to rewrite."
+
+
+def head(
+    guild: str,
+    state: SourceState,
+    readable: bool,
+    *,
+    held: bool,
+    continue_at: datetime | None,
+) -> str:
+    """A source's first line: where it stands. A source an operator stopped says that alone
+    (`closed`)."""
+    if state in CLOSED:
+        return _CLOSED[state].format(g=guild)
     out: list[str] = []
-    if late.marks_now:
-        n = late.marks_now
-        out.append(f"  {n} change{'' if n == 1 else 's'} to read now.")
-    if late.marks_waiting:
-        n = late.marks_waiting
-        verb = "waits" if n == 1 else "wait"
-        out.append(
-            f"  {n} change{'' if n == 1 else 's'} Discord refused {verb} before the next try."
-        )
-    if late.new_due_at is not None:
-        out.append(f"  The pass for new messages was due {late.new_due_at:%d %b %H:%M} UTC.")
-    if late.recheck_began is not None:
-        out.append(f"  The daily re-check began {late.recheck_began:%d %b} and is not finished.")
-    if late.recheck_due_at is not None:
-        out.append(f"  The daily re-check was due {late.recheck_due_at:%d %b %H:%M} UTC.")
-    return out
-
-
-def _sentences(status: SourceStatus) -> list[str]:
-    g = status.guild_id
-    state = status.state
-    out: list[str] = []
-    if not status.readable and state not in ("off", "not_started"):
+    if not readable and state not in ("off", "not_started"):
         out.append("Copying, not yet readable.")
-    if state == "up_to_date" and not status.readable:
-        out.append(f"Nothing is owed. Publish it: daimon sources publish --guild {g}")
-        return out
-    out.append(_STATE[state])
-    if state == "off":
-        out.append(turn_on(g))
-    if state == "not_started":
-        out.append(f"Start it: {_command('start', g)}")
-    if status.held and state in ("first_copy", "waiting", "catching_up"):
-        out.append("Part of it is waiting on Discord.")
-        if status.continue_at is not None:
-            out.append(f"Tried again at {status.continue_at:%H:%M} UTC.")
-    return out
-
-
-def status_lines(status: SourceStatus) -> list[str]:
-    """A source's block: where it stands, what the marks hide, each room held back; for a
-    retired, purging or purged source, that alone."""
-    if status.state in CLOSED:
-        return closed(status.guild_id, status.state)
-    first, *rest = _sentences(status)
-    head = " ".join([_first_lower(first), *rest])
-    held = [held_line(h) for h in status.held]
-    stop = [f"  {status.stop}"] if status.stop else []
-    if status.all_excluded:
-        stop.append(f"  {ALL_EXCLUDED}")
-    cannot = [f"  {line}" for line in status.cannot_read]
-    late = late_lines(status.late) if status.state not in ("off", "not_started") else []
-    return [f"Server {status.guild_id}: {head}", *stop, *_hidden(status), *held, *cannot, *late]
+    if state == "up_to_date" and not readable:
+        out.append(f"Nothing is owed. Publish it: daimon sources publish --guild {guild}")
+    else:
+        out.append(_STATE[state])
+        if state == "off":
+            out.append(turn_on(guild))
+        if state == "not_started":
+            out.append(f"Start it: {_command('start', guild)}")
+        if held and state in ("first_copy", "waiting", "catching_up"):
+            out.append("Part of it is waiting on Discord.")
+            if continue_at is not None:
+                out.append(f"Tried again at {continue_at:%H:%M} UTC.")
+    first, *rest = out
+    return f"Server {guild}: {' '.join([_first_lower(first), *rest])}"
 
 
 def not_copying(guild: str) -> list[str]:
@@ -265,6 +283,96 @@ def word_handling_stopped(guild: str) -> str:
     )
 
 
+#: What a scrub covers, and what it does not: printed with every scrub.
+SCRUB_COVERS: Final = (
+    "Covered: the person's name and account wherever a copied day shows them as the author of a "
+    "message or as a mention."
+)
+SCRUB_NOT_COVERED: Final = (
+    "Not covered: a name typed as plain text in anyone's message (the copy knows only who "
+    "wrote a message and whom it mentions), titles a person set by hand, room and thread names, "
+    "attachment names, the directory of current members and the chat's name cache, answers "
+    "Daimon already gave, logs, caches and backups."
+)
+
+
+def _days(n: int) -> str:
+    return f"{n} day{'' if n == 1 else 's'}"
+
+
+def _scrub_command(guild: str, user: str) -> str:
+    return f"{_command('scrub', guild)} --user {user}"
+
+
+def scrubbed(user: str, named: int, removed: int) -> list[str]:
+    """What `scrub` did: the days that named the person, each hidden, and what it covers."""
+    return [
+        f"Took Discord user {user}'s name and account out of the copied days, for good. "
+        'Their messages stay, shown under "name removed".',
+        f"{_days(named)} named the person. Each is hidden until the copy reads it from Discord "
+        f'again and stores it with "name removed". This run took the name out of {removed}.',
+        SCRUB_COVERS,
+        SCRUB_NOT_COVERED,
+        "A day Discord will not give again stays hidden.",
+    ]
+
+
+def scrub_refused(guild: str, user: str, sources: Sequence[Unready]) -> list[str]:
+    """`scrub` found stored days copied before the copy kept who each day names: for each
+    server, the exact commands that rebuild or delete them, then the scrub again."""
+    days = sum(s.days for s in sources)
+    lines = [
+        f"Nothing was scrubbed: {_days(days)} were copied before the copy kept who each day "
+        "names, so the person cannot be found in them."
+    ]
+    for s in sources:
+        server = s.connection
+        if s.purging:
+            lines.append(
+                f"Server {server} has {_days(s.days)} of a purge that stopped part way. "
+                f"Finish the purge: {_command('purge', server)}"
+            )
+        else:
+            lines.append(
+                f"Server {server} has {_days(s.days)} to copy again. Run "
+                f"{_command('retire', server)}, then {_command('resume', server)}, "
+                "and let the copy finish."
+            )
+    lines.append(f"Then run the scrub again: {_scrub_command(guild, user)}")
+    return lines
+
+
+def scrub_busy(guild: str, user: str) -> list[str]:
+    """`scrub` met a new copy each time it began, and wrote nothing."""
+    return [
+        "Nothing was scrubbed: new copies kept starting while the scrub began.",
+        f"Run the scrub again: {_scrub_command(guild, user)}",
+    ]
+
+
+def batch_stopped(what: str, command: str) -> str:
+    """What a command that works in batches says when Postgres kept aborting one of them."""
+    return (
+        f"The {what} stopped: Postgres kept stopping one of its steps to settle a clash with other "
+        "work. Each step is saved whole or not at all, and the ones before it are kept. Run the "
+        f"same command again: {command}"
+    )
+
+
+def purge_stopped(guild: str) -> str:
+    return batch_stopped("purge", _command("purge", guild))
+
+
+def word_handling_clashed(guild: str, handling: str) -> str:
+    return batch_stopped(
+        "word handling change", f"daimon sources word-handling {handling} --guild {guild}"
+    )
+
+
+def scrub_stopped(guild: str, user: str) -> str:
+    return batch_stopped("scrub", _scrub_command(guild, user))
+
+
 def off_lines(guild: str) -> list[str]:
     return [OFF, turn_on(guild)]
 
@@ -346,7 +454,7 @@ def not_published(status: SourceStatus) -> list[str]:
         case "waiting":
             return [
                 f"{head} part of it is waiting on Discord.",
-                *(held_line(h) for h in status.held),
+                *(f"  {held_line(h)}" for h in status.held),
                 "Publish once Discord answers, or leave those rooms out first: "
                 f"{_command('start', g)} --exclude <room>",
             ]

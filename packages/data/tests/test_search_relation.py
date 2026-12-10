@@ -69,7 +69,7 @@ async def found(
 # --- The catalog ------------------------------------------------------------------------------
 
 #: The words a function that reads stored words or vectors names in its source.
-_CONTENT_WORDS = r"to_tsvector|\mtsv\M|ts_rank|<=>|\mvec\M|embedding"
+_CONTENT_WORDS = r"to_tsvector|\mtsv\M|ts_rank|<=>|\mvec\M|\membedding\M|chunk_embeddings"
 _FUNCTIONS = f"""SELECT p.proname, p.prosrc FROM pg_proc p
   JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE n.nspname = 'data' AND (p.prosrc ~ '{_CONTENT_WORDS}'

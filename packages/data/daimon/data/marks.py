@@ -5,8 +5,8 @@ bulk, or a thread or channel was deleted (`daimon.adapters.discord.data_changes`
 a row of `data.day_marks` on every source that copies the server, in one transaction per
 server. From that commit the reading policy hides a delete, a whole-room delete and a removed
 thread; an edit leaves the old words readable until the copy reads the day again
-(`daimon.data.copy`). `write_marks` is the one writer of a fresh mark; the copy writes only a
-refused one.
+(`daimon.data.copy`). `write_marks` is the chat process's writer of a fresh mark and
+`hide_named_days` a scrub's (`daimon.data.sources.scrub`); the copy writes only a refused one.
 
 What the copy's scheduler is handed, whole: a new row has `seq = nextval('data.change_seq')`,
 `refusals` 0 from the column's default, and NULL `refused_at`, `walk_seq` and `walked_through`;
@@ -28,6 +28,10 @@ in `source_id` order, before any other row of the store, and the writer never up
   two can deadlock on two marks of one day: Postgres aborts one. For that case the writer's
   caller keeps its batch and tries again; the worker tries its write once more, and after a
   second abort refuses the unit (its mark counts a refusal) and skips the room for the run.
+
+A scrub holds the work rows of every source of the workspace (`hold_workspace_work`), retired
+ones too, in the same mode and order, then the scrub gate, and writes a `delete` mark on each
+stored day that names the person, in one statement.
 
 The chat process imports this module, so it imports nothing of `daimon.data.copy` or
 `daimon.data.connectors`: their packages load the rate budgets that chat never touches.
@@ -80,6 +84,21 @@ _HOLD_WORK_FOR_MARK = (
     "WHERE s.kind = 'discord' AND s.connection = :g "
     "AND s.publication IN ('started', 'shadow', 'published') "
     "ORDER BY w.source_id FOR KEY SHARE OF w"
+)
+#: Every source of the workspace with a work row, whatever its publication: a purged one has
+#: none left.
+_WORKSPACE_WORK = "SELECT source_id FROM data.source_work WHERE tenant_id = :t ORDER BY source_id"
+_HOLD_WORKSPACE_WORK = f"{_WORKSPACE_WORK} FOR KEY SHARE"
+#: A `delete` mark on each stored day that names the person, in key order as `_UPSERT` takes
+#: them; the days marked come back. A purge's last step deletes those of its source.
+_HIDE_NAMED = (
+    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
+    "SELECT DISTINCT r.source_id, r.tenant_id, r.payload->>'channel', "
+    "CAST(r.payload->>'day' AS date), 'delete' FROM data.record_people p "
+    "JOIN data.records r ON r.id = p.record_id "
+    "WHERE p.tenant_id = :t AND p.person_key = :k ORDER BY 1, 3, 4 "
+    "ON CONFLICT (source_id, channel_id, kind, day) DO UPDATE SET seq = nextval('data.change_seq') "
+    "RETURNING source_id"
 )
 _FEATURE = f"SELECT {DEMO_CHAT_ROWS} AS rows"
 _UPSERT = (
@@ -151,3 +170,30 @@ async def write_marks(
             }
             written += (await conn.execute(text(_UPSERT), args)).rowcount
     return written
+
+
+async def hold_workspace_work(conn: AsyncConnection, tenant: TenantId) -> list[SourceId]:
+    """The work rows of every source of the workspace that has one, retired ones too, held
+    FOR KEY SHARE until the caller's transaction ends, in `source_id` order, with no lock
+    wait of its own: the first lock of a scrub. A row deleted while it waited (a purge's last
+    step) is not held."""
+    await scope(conn, tenant)
+    return [r.source_id for r in await all_rows(conn, _Held, _HOLD_WORKSPACE_WORK, {"t": tenant})]
+
+
+async def started_since(
+    conn: AsyncConnection, tenant: TenantId, held: list[SourceId]
+) -> list[SourceId]:
+    """The workspace's work rows, read now and not locked, that are not among ``held``: the
+    sources started since ``held`` was taken, which a scrub must hold before it marks."""
+    rows = await all_rows(conn, _Held, _WORKSPACE_WORK, {"t": tenant})
+    return [r.source_id for r in rows if r.source_id not in held]
+
+
+async def hide_named_days(conn: AsyncConnection, tenant: TenantId, person_key: str) -> int:
+    """A `delete` mark on every stored day of the workspace that names `person_key`, in one
+    statement, so the reading policy hides each from this commit. The caller holds every
+    work row (`hold_workspace_work`) and the scrub gate. Written whatever Demo chat says,
+    unlike `write_marks`: it only hides, and a copy that is off reads nothing again until it
+    is on. Returns how many days it marked."""
+    return len(await all_rows(conn, _Held, _HIDE_NAMED, {"t": tenant, "k": person_key}))
