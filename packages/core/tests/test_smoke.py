@@ -740,7 +740,9 @@ async def test_run_smoke_check_raises_timeout_error_when_turn_exceeds_timeout(
             defaults_root=tmp_path,
             resolver_cache=new_resolver_cache(),
             topup_key="timeout-case",
-            timeout_s=0.05,
+            # The turn hangs, so this is the test's whole wait. Turn start takes about 15ms
+            # here; 0.05s left a loaded CI runner cancelling it before its turn I/O was built.
+            timeout_s=0.25,
             on_stage=lambda msg: None,
         )
     turn_io_used.assert_ran()
