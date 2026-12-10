@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.audience import AudienceContext
+    from daimon.core.audience import AudienceContext, Rebuild
     from daimon.core.changes import ChangeRequest, Receipt, UndoRequest
     from daimon.core.directory import AskedFrom
     from daimon.core.ids import TenantId
@@ -90,6 +90,7 @@ class BuildAudience(Protocol):
         asked: AskedFrom,
         *,
         now: datetime,
+        rebuild: Rebuild,
         clock: Callable[[], float] = time.monotonic,
     ) -> AudienceContext | None: ...
 

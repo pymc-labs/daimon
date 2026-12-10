@@ -26,9 +26,10 @@ RoomRule = Callable[["AsyncConnection", datetime], Awaitable[Callable[[RoomKey],
 """Reads main's per-room read rule on the read's own connection, inside its transaction, at
 the time of use, and answers whether the asker may read a room from the place they ask in."""
 
-Rebuild = Callable[["AsyncConnection"], Awaitable["AudienceContext | None"]]
-"""Works out the audience again the way it was first built, with the store's reads on the
-given connection: the read's own, at its release. None: it would read nothing now."""
+Rebuild = Callable[["AsyncConnection", "AudienceContext"], Awaitable["AudienceContext | None"]]
+"""Works out the audience being released (the second argument) again, the way it was first
+built, with the store's reads on the given connection: the read's own, at its release. None:
+it would read nothing now. ``as_given`` is the one for an audience nothing builds again."""
 
 _ROOM = "r:"
 
@@ -55,10 +56,11 @@ class AudienceContext:
     too; () is no room rule, None reads nothing. ``in_dm`` is True when the directory knows
     the room as a direct chat. ``clock`` is the monotonic clock ``built`` was read on when
     ``at`` was taken, so the audience counts its own age. ``room_rule`` is main's per-room
-    rule, read by the store's read entry inside the read's transaction (None: none applies);
-    ``rebuild`` builds the audience again for the read entry's release (None: nothing to build
-    again). ``with_rules`` sets the two together. ``app``: the directory says the asker is an
-    app (a bot account), which never reads copied history, whatever room it asks in.
+    rule, read by the store's read entry inside the read's transaction (None: none applies,
+    set by ``with_room_rule``); ``rebuild`` builds the audience again for the read entry's
+    release, and every audience names one (``as_given`` where nothing builds it again).
+    ``app``: the directory says the asker is an app (a bot account), which never reads copied
+    history, whatever room it asks in.
     """
 
     tenant_id: TenantId
@@ -72,8 +74,8 @@ class AudienceContext:
     clock: Callable[[], float] = field(default=time.monotonic, compare=False, repr=False)
     built: float = field(default=0.0, compare=False, repr=False)
     room_rule: RoomRule | None = field(default=None, compare=False, repr=False)
-    rebuild: Rebuild | None = field(default=None, compare=False, repr=False)
     app: bool = False
+    rebuild: Rebuild = field(compare=False, repr=False, kw_only=True)
 
     def people(self) -> list[IdentityRef]:
         """The asker, then each reader of the room who is a person: whose whole identity a
@@ -85,12 +87,11 @@ class AudienceContext:
         """Now, on the audience's own clock: ``at`` plus the time since ``at`` was taken."""
         return self.at + timedelta(seconds=self.clock() - self.built)
 
-    def with_rules(self, rule: RoomRule, rebuild: Rebuild) -> AudienceContext:
-        """The same audience, read under main's per-room rule and worked out again before what
-        it read is released: the store's read entry asks ``rule`` inside the read's
-        transaction, just before the rows, and narrows the audience by its answer
-        (``narrowed``); at the release it calls ``rebuild`` and narrows that by its own rule."""
-        return replace(self, room_rule=rule, rebuild=rebuild)
+    def with_room_rule(self, rule: RoomRule) -> AudienceContext:
+        """The same audience, read under main's per-room rule: the store's read entry asks
+        ``rule`` inside the read's transaction, just before the rows, and narrows the audience
+        by its answer (``narrowed``); at the release it narrows the rebuild by its own rule."""
+        return replace(self, room_rule=rule)
 
     def readable_rooms(self) -> frozenset[RoomKey]:
         """The rooms this conversation's audience may read: each room the asker holds that
@@ -131,3 +132,10 @@ class AudienceContext:
             h for h in self.held if not h.startswith(_ROOM) or reads_room(check_room(h[2:]))
         )
         return replace(self, held=held)
+
+
+async def as_given(conn: AsyncConnection, audience: AudienceContext) -> AudienceContext:
+    """The rebuild of an audience nothing builds again: the audience being released, as it
+    is. A caller that names it says its audience is fixed for the read."""
+    del conn
+    return audience

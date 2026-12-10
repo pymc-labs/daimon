@@ -88,6 +88,7 @@ from daimon.core.access_policy import (
 from daimon.core.audience import (
     AccessExpr,
     AudienceContext,
+    Rebuild,
     group_holder,
     person_holder,
     room_holder,
@@ -332,6 +333,7 @@ class FakeStore:
         asked: AskedFrom,
         *,
         now: datetime,
+        rebuild: Rebuild,
         clock: Callable[[], float] = time.monotonic,
     ) -> AudienceContext | None:
         self.asked.append(asked)
@@ -348,6 +350,7 @@ class FakeStore:
             clock=clock,
             built=clock(),
             app=asked.user_id in self.apps,
+            rebuild=rebuild,
         )
 
     async def room_policy(
@@ -399,8 +402,7 @@ class FakeStore:
         channels = [check_room(h.removeprefix("r:")).rsplit(":", 1)[1] for h in audience.held]
         days = sorted((DAYS[c] for c in channels if c in DAYS), key=lambda d: d.title)
         words = (query or "").split()
-        if receipt.deadline is not None:
-            receipt.deadline.last_check()
+        receipt.deadline.last_check()
         receipt.written = True
         return [d for d in days if all(w in d.text for w in words)][:limit]
 
@@ -1928,14 +1930,7 @@ CALLS: dict[str, tuple[Ask, Left | None]] = {
 }
 
 
-async def _directory_down(
-    engine: AsyncEngine,
-    tenant_id: TenantId,
-    asked: AskedFrom,
-    *,
-    now: datetime,
-    clock: Callable[[], float] = time.monotonic,
-) -> AudienceContext | None:
+async def _directory_down(*_: object, **__: object) -> AudienceContext | None:
     raise ConnectionError("the directory cannot be reached")
 
 

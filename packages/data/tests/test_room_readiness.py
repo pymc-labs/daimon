@@ -22,7 +22,7 @@ from typing import cast
 
 import pytest
 import pytest_asyncio
-from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
+from daimon.core.audience import AccessExpr, AudienceContext, as_given, room_holder, scope
 from daimon.core.directory import (
     NO_DAY,
     AskedFrom,
@@ -217,7 +217,9 @@ async def test_a_direct_chat_with_the_bot_is_never_missing_from_the_copy(env: Co
         notices: dict[RoomKey, tuple[str, ...]] = {}
         for place in (dm, a.holder):
             asked = AskedFrom("discord", GUILD, place.rsplit(":", 1)[1], None, "1")
-            audience = await build_audience(env.app, env.tenant, asked, now=datetime.now(UTC))
+            audience = await build_audience(
+                env.app, env.tenant, asked, now=datetime.now(UTC), rebuild=as_given
+            )
             read = await read_tool.read_demo(
                 env.app, receipt=call_receipt(env.tenant), audience=audience
             )
@@ -1198,6 +1200,7 @@ def audience_of(env: CopyEnv, rooms: Sequence[RoomKey]) -> AudienceContext:
         generation=1,  # the directory's first generation: this workspace has no publication
         room_readers=(),
         built=time.monotonic(),
+        rebuild=as_given,
     )
 
 

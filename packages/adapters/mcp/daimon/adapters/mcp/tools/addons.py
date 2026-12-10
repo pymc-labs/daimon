@@ -224,10 +224,10 @@ def _admitted_again(
     nothing, which the release refuses as stale."""
     first = audience.rebuild
 
-    async def rebuild(conn: AsyncConnection) -> AudienceContext | None:
+    async def rebuild(conn: AsyncConnection, released: AudienceContext) -> AudienceContext | None:
         if await admitted(request) != admission:
             return None
-        return audience if first is None else await first(conn)
+        return await first(conn, released)
 
     return replace(audience, rebuild=rebuild)
 

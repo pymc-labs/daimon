@@ -28,7 +28,7 @@ from daimon.adapters.discord.privacy_panel.cascade import build_cascade_preview_
 from daimon.adapters.discord.privacy_panel.modal import DeleteConfirmModal
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import purge as purge_module
-from daimon.core.audience import AudienceContext, room_holder, scope
+from daimon.core.audience import AudienceContext, as_given, room_holder, scope
 from daimon.core.changes import ERASED_MAKER
 from daimon.core.changes.journal import Entry, record
 from daimon.core.data_store import erasure as copy_erasure
@@ -456,6 +456,7 @@ async def read(env: DiscordEnv, query: str | None = None) -> DemoRead:
         at=datetime.now(UTC),
         generation=int(cast(int, generation)),
         built=monotonic(),
+        rebuild=as_given,
     )
     return await read_demo(env.app, audience, receipt=call_receipt(env.tenant), query=query)
 

@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from functools import partial
 
 import pytest
-from daimon.core.audience import PUBLIC_EXPR, AudienceContext, scope
+from daimon.core.audience import PUBLIC_EXPR, AudienceContext, as_given, scope
 from daimon.core.changes import (
     ALREADY_UNDONE,
     CHANGED_SINCE,
@@ -42,7 +42,7 @@ from daimon.core.changes import (
 )
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.extend import ToolDecl
-from daimon.core.ids import ChangeId, ReceiptId, RecordId, RoomKey, TenantId
+from daimon.core.ids import ChangeId, RecordId, RoomKey, TenantId
 from daimon.data.demo_edit import (
     MAX_TITLE,
     RENAME_DAY,
@@ -54,8 +54,8 @@ from daimon.data.demo_edit import (
     clean_title,
 )
 from daimon.data.read_tool import DemoRecord
-from daimon.data.store import CallReceipt, MainMoved, StaleRead, content_epoch
-from daimon.testing.data_world import FRESH_UNTIL, DataDb, World
+from daimon.data.store import MainMoved, StaleRead, content_epoch
+from daimon.testing.data_world import FRESH_UNTIL, DataDb, World, call_receipt
 from daimon.testing.sources.chat_world import (
     NOW,
     Publication,
@@ -143,7 +143,11 @@ class Demo:
 
     async def audience(self, login: str, place: RoomKey | None = None) -> AudienceContext:
         got = await build_audience(
-            self.engine, self.world.tenant_id, asked(login, place or HOME[login]), now=NOW
+            self.engine,
+            self.world.tenant_id,
+            asked(login, place or HOME[login]),
+            now=NOW,
+            rebuild=as_given,
         )
         assert got is not None
         return got
@@ -161,7 +165,7 @@ class Demo:
 
     def recorded(self, act: RenameDay, tool: ToolDecl) -> RecordAndCommit:
         """How ``act``'s change records its call and commits: one call of ``tool``'s own."""
-        call = CallReceipt(ReceiptId(uuid.uuid4()), self.world.tenant_id, None, tool.name)
+        call = call_receipt(self.world.tenant_id, tool.name)
         return partial(act.record_and_commit, call=call)
 
     async def rename(

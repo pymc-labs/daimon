@@ -17,7 +17,7 @@ from datetime import timedelta
 
 import pytest
 from daimon.core._models import Tenant
-from daimon.core.audience import AudienceContext, scope
+from daimon.core.audience import AudienceContext, as_given, scope
 from daimon.core.config import Settings
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import AccountId
@@ -68,7 +68,7 @@ async def stored(world: World) -> MadeUpChat:
 
 async def alice_in_her_dm(world: World) -> AudienceContext:
     asked = AskedFrom("discord", WORLD.guild, "5000", None, WORLD.people["alice"].discord_id)
-    audience = await build_audience(world.engine, world.tenant_id, asked, now=NOW)
+    audience = await build_audience(world.engine, world.tenant_id, asked, now=NOW, rebuild=as_given)
     assert audience is not None
     return audience
 

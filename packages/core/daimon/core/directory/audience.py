@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
-from daimon.core.audience import AudienceContext, RoomReader, room_holder
+from daimon.core.audience import AudienceContext, Rebuild, RoomReader, room_holder
 from daimon.core.directory.read import directory_generation, reaches, room_facts
 from daimon.core.ids import (
     Platform,
@@ -77,6 +77,7 @@ async def build_audience(
     asked: AskedFrom,
     *,
     now: datetime,
+    rebuild: Rebuild,
     clock: Callable[[], float] = time.monotonic,
 ) -> AudienceContext | None:
     """The audience of a person asking in a place, or None where the platform, the place, the
@@ -91,7 +92,8 @@ async def build_audience(
     ``now`` is taken by the caller just before the call; the audience's own clock starts here,
     before any read, so its time of use never lags the time it was built at. ``bind`` is an
     engine, read in a transaction of its own, or a connection, read in the caller's
-    transaction: a read's own at its release, which takes no second connection from the pool."""
+    transaction: a read's own at its release, which takes no second connection from the pool.
+    ``rebuild`` is how the read's release builds it again (`AudienceContext.rebuild`)."""
     built = clock()
     if not _discord_ids(asked):
         return None
@@ -123,4 +125,5 @@ async def build_audience(
         clock=clock,
         built=built,
         app=each[asker].app,
+        rebuild=rebuild,
     )

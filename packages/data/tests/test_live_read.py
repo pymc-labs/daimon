@@ -23,6 +23,7 @@ from daimon.core.audience import (
     AudienceContext,
     IdentityFacts,
     RoomReader,
+    as_given,
     group_holder,
     person_holder,
 )
@@ -40,7 +41,7 @@ from daimon.core.extend import (
     ReadTool,
 )
 from daimon.core.extend.conformance import EXAMPLE_LABELS, EXAMPLES, LabelCase
-from daimon.core.ids import ReceiptId, RoomKey, TenantId, person_identity
+from daimon.core.ids import RoomKey, TenantId, person_identity
 from daimon.core.stores import account_identities as links
 from daimon.data import live_read
 from daimon.data.live_read import (
@@ -52,8 +53,8 @@ from daimon.data.live_read import (
     live_call,
     readable,
 )
-from daimon.data.store import CallReceipt, Opened, ReceiptNotWritten, StaleRead
-from daimon.testing.data_world import StoredReceipt, World, stored_receipts
+from daimon.data.store import Opened, ReceiptNotWritten, StaleRead
+from daimon.testing.data_world import StoredReceipt, World, call_receipt, stored_receipts
 from daimon.testing.sources.chat_world import NOW
 from daimon.testing.world import WORLD
 from pydantic import JsonValue
@@ -153,7 +154,7 @@ async def read(
     decl = family or outside_tool.family()
     asker = await asker_at(world.engine, audience, decl, binding)
     assert asker is not None
-    call = CallReceipt(ReceiptId(uuid.uuid4()), world.tenant_id, None, TOOL)
+    call = call_receipt(world.tenant_id, TOOL)
     request = LiveRead(audience, decl, TOOL, Search(), binding, asker, call, seconds)
     shown = await live_call(world.engine, request)
     return Read(shown, await stored_receipts(world.owner, world.tenant_id))
@@ -523,6 +524,7 @@ def _example_facts(case: LabelCase) -> tuple[IdentityFacts, AudienceContext]:
         generation=1,
         room_readers=(RoomReader(asker, frozenset()),),
         in_dm=True,
+        rebuild=as_given,
     )
     return facts, audience
 

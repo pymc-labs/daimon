@@ -20,6 +20,7 @@ from daimon.data.read_tool import MAX_RECORDS, DemoRecord, read_demo_records
 from daimon.data.store import (
     CHAT_WINDOW,
     CallReceipt,
+    Deadline,
     Epochs,
     Publication,
     RecordIn,
@@ -179,9 +180,12 @@ class World:
         )
 
 
-def call_receipt(tenant_id: TenantId) -> CallReceipt:
-    """One call of server history's read in workspace ``tenant_id``, as its receipt starts."""
-    return CallReceipt(ReceiptId(uuid.uuid4()), tenant_id, None, "search_server_history")
+def call_receipt(tenant_id: TenantId, tool: str = "search_server_history") -> CallReceipt:
+    """One call of ``tool`` (server history's read) in workspace ``tenant_id``, as its receipt
+    starts, with a deadline a minute away."""
+    return CallReceipt(
+        ReceiptId(uuid.uuid4()), tenant_id, None, tool, deadline=Deadline.after(60.0)
+    )
 
 
 def on_clock(audience: AudienceContext, now: Callable[[], datetime]) -> AudienceContext:

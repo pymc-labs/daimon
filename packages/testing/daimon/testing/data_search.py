@@ -12,7 +12,7 @@ import os
 from collections.abc import Iterable, Sequence
 
 import pytest
-from daimon.core.audience import AudienceContext
+from daimon.core.audience import AudienceContext, as_given
 from daimon.core.data_store.roles import reader_role, view_owner_role
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import HolderKey, RoomKey, TenantId
@@ -114,7 +114,7 @@ async def audience_or_none(world: World, login: str, place: RoomKey) -> Audience
     channel = place.rsplit(":", 1)[1]
     user = WORLD.people[login].discord_id if login in WORLD.people else login
     asked = AskedFrom("discord", WORLD.guild, channel, None, user)
-    return await build_audience(world.engine, world.tenant_id, asked, now=NOW)
+    return await build_audience(world.engine, world.tenant_id, asked, now=NOW, rebuild=as_given)
 
 
 async def audience(world: World, login: str, place: RoomKey) -> AudienceContext:

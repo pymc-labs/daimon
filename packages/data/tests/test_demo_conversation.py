@@ -31,7 +31,7 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
-from daimon.core.audience import scope
+from daimon.core.audience import as_given, scope
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import TenantId
 from daimon.data.copy import Store, Worker
@@ -468,7 +468,7 @@ async def test_the_seeded_demo_reads_as_a_finished_copy(
     try:
         dm = WORKSPACES["first"].direct_chats["alice"].rsplit(":", 1)[1]
         asked = AskedFrom("discord", GUILD, dm, None, discord_id("alice"))
-        audience = await build_audience(app, seeded.tenant_id, asked, now=now)
+        audience = await build_audience(app, seeded.tenant_id, asked, now=now, rebuild=as_given)
         assert audience is not None
         found = await read_demo(app, audience, receipt=call_receipt(seeded.tenant_id))
         empty = await read_demo(

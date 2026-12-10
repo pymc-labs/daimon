@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
-from daimon.core.audience import AudienceContext, RoomRule, scope
+from daimon.core.audience import AudienceContext, RoomRule, as_given, scope
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.channel_audience import mode_from_rows
 from daimon.core.directory import (
@@ -115,7 +115,7 @@ async def audience_of(
     clock: Callable[[], float] = time.monotonic,
 ) -> AudienceContext | None:
     return await build_audience(
-        world.engine, world.tenant_id, asked(login, place), now=now, clock=clock
+        world.engine, world.tenant_id, asked(login, place), now=now, rebuild=as_given, clock=clock
     )
 
 
@@ -240,7 +240,10 @@ async def test_a_place_the_directory_does_not_know_gives_no_audience(world: Worl
         asked("alice", WORLD.team, guild="200"),
         asked("4242", WORLD.team),
     ):
-        assert await build_audience(world.engine, world.tenant_id, where, now=NOW) is None, where
+        assert (
+            await build_audience(world.engine, world.tenant_id, where, now=NOW, rebuild=as_given)
+            is None
+        ), where
     assert await read_demo_records(world.engine, None, receipt=world.call()) == []
 
 
@@ -254,7 +257,9 @@ async def test_a_place_on_another_platform_gives_no_audience(
     )
     for engine in (world.engine, nowhere):
         where = asked("alice", WORLD.team, platform=platform)
-        assert await build_audience(engine, world.tenant_id, where, now=NOW) is None
+        assert (
+            await build_audience(engine, world.tenant_id, where, now=NOW, rebuild=as_given) is None
+        )
     await nowhere.dispose()
 
 
@@ -393,9 +398,9 @@ async def test_a_public_thread_reads_as_its_room_for_every_member(
     for login in WORLD.people:
         for room, thread in public_threads():
             here = replace(thread, user_id=WORLD.people[login].discord_id)
-            got = await build_audience(pooled, world.tenant_id, here, now=NOW)
+            got = await build_audience(pooled, world.tenant_id, here, now=NOW, rebuild=as_given)
             in_room = replace(here, thread_id=None, public_thread=False)
-            want = await build_audience(pooled, world.tenant_id, in_room, now=NOW)
+            want = await build_audience(pooled, world.tenant_id, in_room, now=NOW, rebuild=as_given)
             assert got == want and (want is None or want.place == room), (login, here)
             mine = [
                 (r.id, r.text) for r in await read_demo_records(pooled, got, receipt=world.call())
@@ -407,7 +412,7 @@ async def test_a_public_thread_reads_as_its_room_for_every_member(
             read_something += bool(mine)
     assert read_something > len(WORLD.people), "most members read something in most rooms"
     team = in_thread("alice", WORLD.team, NEW_THREAD, public=True)
-    audience = await build_audience(world.engine, world.tenant_id, team, now=NOW)
+    audience = await build_audience(world.engine, world.tenant_id, team, now=NOW, rebuild=as_given)
     shown = sorted(
         r.title for r in await read_demo_records(world.engine, audience, receipt=world.call())
     )
@@ -423,11 +428,19 @@ async def test_a_private_thread_reads_nothing(world: World, pooled: AsyncEngine)
     for login in WORLD.people:
         for _, thread in public_threads()[:-1]:
             here = replace(thread, user_id=WORLD.people[login].discord_id, public_thread=False)
-            assert await build_audience(pooled, world.tenant_id, here, now=NOW) is None
+            assert (
+                await build_audience(pooled, world.tenant_id, here, now=NOW, rebuild=as_given)
+                is None
+            )
     team = in_thread("alice", WORLD.team, NEW_THREAD, public=False)
-    assert await build_audience(world.engine, world.tenant_id, team, now=NOW) is None
+    assert (
+        await build_audience(world.engine, world.tenant_id, team, now=NOW, rebuild=as_given) is None
+    )
     public = replace(team, public_thread=True)
-    assert await build_audience(world.engine, world.tenant_id, public, now=NOW) is not None
+    assert (
+        await build_audience(world.engine, world.tenant_id, public, now=NOW, rebuild=as_given)
+        is not None
+    )
 
 
 async def test_a_public_thread_of_a_room_the_directory_does_not_know_reads_nothing(
@@ -442,7 +455,10 @@ async def test_a_public_thread_of_a_room_the_directory_does_not_know_reads_nothi
         replace(in_thread("alice", WORLD.team, NEW_THREAD, public=True), guild="200"),
         in_thread("4242", WORLD.team, NEW_THREAD, public=True),
     ):
-        assert await build_audience(world.engine, world.tenant_id, where, now=NOW) is None, where
+        assert (
+            await build_audience(world.engine, world.tenant_id, where, now=NOW, rebuild=as_given)
+            is None
+        ), where
 
 
 async def test_a_member_removed_from_the_parent_reads_nothing_in_its_thread(
@@ -454,7 +470,7 @@ async def test_a_member_removed_from_the_parent_reads_nothing_in_its_thread(
     exactly as the same question in team."""
     chat = await stored(world)
     thread = in_thread("bob", WORLD.team, NEW_THREAD, public=True)
-    before = await build_audience(world.engine, world.tenant_id, thread, now=NOW)
+    before = await build_audience(world.engine, world.tenant_id, thread, now=NOW, rebuild=as_given)
     assert before is not None
     shown = {r.title for r in await read_demo_records(world.engine, before, receipt=world.call())}
     assert {"team 2026-12-05", "plan-thread 2026-12-05"} <= shown
@@ -462,7 +478,7 @@ async def test_a_member_removed_from_the_parent_reads_nothing_in_its_thread(
     await publish_rooms(world, chat, replace(HOW, readers=readers))
     with pytest.raises(StaleRead):
         await read_demo_records(world.engine, before, receipt=world.call())
-    after = await build_audience(world.engine, world.tenant_id, thread, now=NOW)
+    after = await build_audience(world.engine, world.tenant_id, thread, now=NOW, rebuild=as_given)
     shown = {r.title for r in await read_demo_records(world.engine, after, receipt=world.call())}
     assert not shown & {"team 2026-12-05", "plan-thread 2026-12-05"}
     assert after == await audience_of(world, "bob", WORLD.team)
@@ -483,7 +499,7 @@ async def test_another_workspace_reads_nothing_of_this_one(world: World) -> None
     await stored(world)
     other = await world.other_workspace()
     where = asked("alice", DM["alice"])
-    assert await build_audience(world.engine, other, where, now=NOW) is None
+    assert await build_audience(world.engine, other, where, now=NOW, rebuild=as_given) is None
     mine = await audience_of(world, "alice", DM["alice"])
     assert mine is not None
     with pytest.raises(StaleRead):
@@ -527,9 +543,13 @@ async def ruled(
     again on the read's own connection at its release, as the tools build it."""
     rule = mains_rule(world, place, read_in)
 
-    async def build(bind: AsyncEngine | AsyncConnection) -> AudienceContext | None:
-        built = await build_audience(bind, world.tenant_id, asked(login, place), now=NOW)
-        return None if built is None else built.with_rules(rule, build)
+    async def build(
+        bind: AsyncEngine | AsyncConnection, _: object = None
+    ) -> AudienceContext | None:
+        built = await build_audience(
+            bind, world.tenant_id, asked(login, place), now=NOW, rebuild=build
+        )
+        return None if built is None else built.with_room_rule(rule)
 
     audience = await build(world.engine)
     assert audience is not None

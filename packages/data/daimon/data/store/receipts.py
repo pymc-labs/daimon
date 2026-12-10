@@ -156,7 +156,7 @@ class CallReceipt:
     attempts: int = 1
     outcome: Outcome = "failed"
     written: bool = False
-    deadline: Deadline | None = None
+    deadline: Deadline = field(kw_only=True)
     """The call's one deadline (``Deadline``), checked by ``commit_with_receipt``."""
 
 
@@ -245,8 +245,7 @@ async def commit_with_receipt(conn: AsyncConnection, call: CallReceipt) -> None:
     written. First the call's deadline is checked (``Deadline.last_check``): past it, this
     raises ``CallLate`` and the transaction rolls back with everything in it. Raises
     ``ReceiptNotWritten`` when the commit fails: nothing of it is kept."""
-    if call.deadline is not None:
-        call.deadline.last_check()
+    call.deadline.last_check()
     await _commit(conn, call)
 
 

@@ -553,7 +553,7 @@ async def read_for(
     last check runs after the block's last statement, ``return`` included: main's facts
     (``check_release``), then, back at the login's own role, the whole decision again, by the
     function that made it at the open (``_decided``): the audience's ``rebuild``, the way its
-    caller first built it (the audience as given when it has none), narrowed by its own
+    caller first built it (``as_given`` for one that is fixed), narrowed by its own
     per-room rule read on this connection, with the identity facts of everyone it decides for.
     It raises ``StaleRead`` unless that may read all the read was let in to
     (``AudienceContext.reads_within``, ``IdentityFacts.grants_within``), and then unless the
@@ -620,7 +620,7 @@ async def read_for(
     yield Opened(facts, epochs)
     await check_release(conn, clock=clock)
     await conn.execute(text("RESET ROLE"))
-    again = audience if audience.rebuild is None else await audience.rebuild(conn)
+    again = await audience.rebuild(conn, audience)
     if again is None or not decision.reads_within(await _decided(conn, again, clock)):
         raise StaleRead("worked out again, the audience no longer reads all the read was let in to")
     if await _erasures(conn, audience.tenant_id) != erasures:

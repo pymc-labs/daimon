@@ -15,7 +15,7 @@ from typing import get_args
 
 import pytest
 from daimon.core.access_policy import AccessPolicyUnreadable
-from daimon.core.audience import AudienceContext, scope
+from daimon.core.audience import AudienceContext, as_given, scope
 from daimon.core.directory import AskedFrom, build_audience, claim_publication, record_main_set
 from daimon.core.ids import RoomKey, SourceId
 from daimon.core.stores.audience_facts import mark_unknown
@@ -116,7 +116,7 @@ async def said(world: World) -> AudienceContext:
     await publish(world, chat)
     await run(world, chat)
     audience = await build_audience(
-        world.engine, world.tenant_id, asked("alice", WORLD.general), now=NOW
+        world.engine, world.tenant_id, asked("alice", WORLD.general), now=NOW, rebuild=as_given
     )
     assert audience is not None
     return audience
@@ -361,7 +361,9 @@ async def test_a_read_that_finds_nothing_says_where_only_the_askers_server_copy_
     await run(world, chat)
     asking: list[AudienceContext] = []
     for place in (WORLD.general, dm):
-        found = await build_audience(world.engine, world.tenant_id, asked("alice", place), now=NOW)
+        found = await build_audience(
+            world.engine, world.tenant_id, asked("alice", place), now=NOW, rebuild=as_given
+        )
         assert found is not None
         asking.append(found)
 

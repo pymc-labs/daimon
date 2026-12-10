@@ -20,6 +20,7 @@ from daimon.core.audience import (
     AudienceContext,
     FamilyBinding,
     IdentityFacts,
+    as_given,
     decide,
     group_holder,
     load_identity_facts,
@@ -188,7 +189,9 @@ def asked(login: str, place: RoomKey) -> AskedFrom:
 
 
 async def audience_of(world: World, login: str, place: RoomKey) -> AudienceContext:
-    got = await build_audience(world.engine, world.tenant_id, asked(login, place), now=NOW)
+    got = await build_audience(
+        world.engine, world.tenant_id, asked(login, place), now=NOW, rebuild=as_given
+    )
     assert got is not None, (login, place)
     return got
 
@@ -446,7 +449,9 @@ async def test_the_audience_and_the_read_cost_the_same_for_2_listed_readers_as_f
         room, asker = await _room_of(world, size, channel)
         where = AskedFrom("discord", WORLD.guild, channel, None, asker.subject)
         with recorded(world.engine) as ran:
-            audience = await build_audience(world.engine, world.tenant_id, where, now=NOW)
+            audience = await build_audience(
+                world.engine, world.tenant_id, where, now=NOW, rebuild=as_given
+            )
             built = len(ran)
             assert audience is not None and len(audience.room_readers or ()) == size, room
             await world.read(audience)
@@ -505,7 +510,9 @@ async def test_the_stored_read_and_the_live_predicate_agree_for_every_person_pla
         for login in WORLD.with_person:
             for place in (*WORLD.rooms, DM[login]):
                 where = asked(login, place)
-                audience = await build_audience(store, world.tenant_id, where, now=NOW)
+                audience = await build_audience(
+                    store, world.tenant_id, where, now=NOW, rebuild=as_given
+                )
                 if audience is None:
                     continue
                 async with store.begin() as conn:

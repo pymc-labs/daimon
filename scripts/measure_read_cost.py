@@ -58,7 +58,7 @@ from itertools import accumulate
 
 from daimon.adapters.mcp.demo_ports import main_room_policy
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
-from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
+from daimon.core.audience import AccessExpr, AudienceContext, as_given, room_holder, scope
 from daimon.core.audience_facts import AudienceChannel, AudienceMember
 from daimon.core.authz import Subject
 from daimon.core.channel_visibility import (
@@ -89,7 +89,7 @@ from daimon.testing.data_template import (
     run_prefix,
     superuser,
 )
-from daimon.testing.data_world import add_workspace, main_writes
+from daimon.testing.data_world import add_workspace, call_receipt, main_writes
 from sqlalchemy import URL, Connection, event, make_url, text
 from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.exc import DBAPIError
@@ -533,14 +533,16 @@ async def product_read(
         )
         return lambda room: read.allows(*_place(room))
 
-    async def build(bind: AsyncEngine | AsyncConnection) -> AudienceContext | None:
-        found = await build_audience(bind, tenant, asked, now=datetime.now(UTC))
-        return None if found is None else found.with_rules(room_rule, build)
+    async def build(
+        bind: AsyncEngine | AsyncConnection, _released: AudienceContext | None = None
+    ) -> AudienceContext | None:
+        found = await build_audience(bind, tenant, asked, now=datetime.now(UTC), rebuild=build)
+        return None if found is None else found.with_room_rule(room_rule)
 
     audience = await build(app)
     if audience is None:
         raise SystemExit(f"{asked.user_id} in {asked.channel_id} has no audience")
-    return await read_demo(app, audience, query=query)
+    return await read_demo(app, audience, query=query, receipt=call_receipt(tenant))
 
 
 async def measure(
@@ -565,7 +567,7 @@ async def measure(
             lines.append(timing_line(label, samples, gate))
     lines.append(await _sweep(app, settings, seeded, runs))
     busy = _asked(READERS["widest"], channel_id(BUSY))
-    found = await build_audience(app, tenant, busy, now=datetime.now(UTC))
+    found = await build_audience(app, tenant, busy, now=datetime.now(UTC), rebuild=as_given)
     listed = None if found is None or found.room_readers is None else len(found.room_readers)
     if listed != size.listed:
         raise SystemExit(f"the busy room lists {listed} readers, not {size.listed}")

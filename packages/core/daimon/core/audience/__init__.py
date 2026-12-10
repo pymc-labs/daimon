@@ -14,7 +14,13 @@ from daimon.core.audience.access import (
     person_holder,
     valid_holder,
 )
-from daimon.core.audience.context import AudienceContext, Rebuild, RoomReader, RoomRule
+from daimon.core.audience.context import (
+    AudienceContext,
+    Rebuild,
+    RoomReader,
+    RoomRule,
+    as_given,
+)
 from daimon.core.audience.identity import (
     FamilyBinding,
     IdentityFacts,
@@ -36,6 +42,7 @@ __all__ = [
     "Rebuild",
     "RoomReader",
     "RoomRule",
+    "as_given",
     "decide",
     "group_holder",
     "load_identity_facts",

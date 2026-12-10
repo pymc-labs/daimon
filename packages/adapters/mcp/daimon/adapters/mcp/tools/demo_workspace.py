@@ -263,9 +263,15 @@ async def caller_of(
     if asked is None:
         return None
     tenant_id = TenantId(origin.tenant_id)
+
+    async def rebuild(conn: AsyncConnection, _released: AudienceContext) -> AudienceContext | None:
+        again = await caller_of(runtime, auth, tool, conn)
+        return None if again is None else again.audience
+
     audience = await ports.build_audience(
-        engine if conn is None else conn, tenant_id, asked, now=ports.now(), clock=ports.clock
-    )
+        engine if conn is None else conn, tenant_id, asked, now=ports.now(), rebuild=rebuild,
+        clock=ports.clock,
+    )  # fmt: skip
     if audience is None:
         # At a release the read is refused for it anyway, and its connection is taken.
         if _supported(asked) and conn is None:
@@ -282,12 +288,7 @@ async def caller_of(
         runtime, facts, origin_context_id=str(origin.id), resolve_without_seals=True
     )
     room_rule = _room_rule(runtime, facts, tenant_id, asking)
-
-    async def rebuild(conn: AsyncConnection) -> AudienceContext | None:
-        again = await caller_of(runtime, auth, tool, conn)
-        return None if again is None else again.audience
-
-    return Caller(engine, tenant_id, audience.asker, audience.with_rules(room_rule, rebuild))
+    return Caller(engine, tenant_id, audience.asker, audience.with_room_rule(room_rule))
 
 
 def _room_rule(
@@ -499,9 +500,7 @@ async def as_caller(
     and lifts the cut-off once it passes, so an answer committed in time is returned whole.
     Met in a wait, the answer is as when the builds run out; met anywhere else, ``late``. A
     read ends in one ``demo.read`` line, whatever happens."""
-    deadline = call.deadline
-    assert deadline is not None  # `receipted` gives every call one
-    builds = _Builds(runtime.demo, built, call, deadline)
+    builds = _Builds(runtime.demo, built, call, call.deadline)
     try:
         while (answer := await builds.attempt(runtime, auth, use)) is None:
             if not await builds.waited():
@@ -632,7 +631,6 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
                 call.outcome = "refused"
                 return str(refused)
             act, deadline = RenameDay(caller.audience), call.deadline
-            assert deadline is not None  # `receipted` gives every call one
             request = ChangeRequest(
                 RENAME_DAY, CallActor(caller.person), caller.tenant_id, RecordId(target), intent,
                 act, runtime.demo.now(), partial(act.record_and_commit, call=call),
@@ -659,7 +657,6 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
 
     async def body(call: CallReceipt) -> str | Kept:
         deadline = call.deadline
-        assert deadline is not None  # `receipted` gives every call one
         if number is not None:
             try:
                 async with deadline.bound():
