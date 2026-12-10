@@ -725,8 +725,10 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
 ) -> None:
     """team's readers are limited to conversations inside it, so the live channel tool reads
     team only from a turn in team. Its stored days follow the same rule, read by the store in
-    the read's transaction: alice reads them in team and not from her DM. A rule that cannot
-    be read refuses the call for now, the same words for everyone."""
+    the read's transaction: alice reads them in team and not from her DM. Where an agent rule
+    keeps the agent the call executes as to another room, an agent the lookup cannot find
+    reads nothing, as the agent found would. A rule that cannot be read refuses the call for
+    now, the same words for everyone."""
     ws, store = await workspace(db_session), FakeStore(policy=TEAM_INSIDE)
     rt = runtime(sessionmaker, data_engine, store.ports())
     answers: dict[str, str] = {}
@@ -735,6 +737,16 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
             answers[place] = await read_for_caller(rt, ws.auth("alice", f"s-{place}"))
     assert "team 2026-12-05" in titles(answers[TEAM])
     assert titles(answers[ALICES_DM]) == ["alice-dm 2026-12-05", "general 2026-12-05"]
+
+    kept_elsewhere = TenantAccessPolicy(
+        channel_rules={"299": ChannelRule(readers="own", writers="own")},
+        agent_rules={AGENT: AgentRule(runs_in=("299",))},
+    )
+    rt = runtime(sessionmaker, data_engine, FakeStore(policy=kept_elsewhere).ports())
+    async with asking(sessionmaker, ws, "alice", ALICES_DM, "s-not-found"):
+        # No such self-hosted agent, and the provider is not asked.
+        unfound = ws.auth("alice", "s-not-found", anthropic_disabled=True)
+        assert await read_for_caller(rt, unfound) == NOTHING
 
     async def unreadable(
         conn: AsyncConnection, tenant_id: TenantId, *, now: datetime
@@ -881,6 +893,19 @@ class Change:
     place: str = ALICES_DM
 
 
+async def _agent_made_another_rooms_own(rig: Rig, *, found: bool = True) -> None:
+    """The agent's rule runs it only in room 299, whose readers are its own agents; not
+    ``found``, it is archived too, so the lookup of the agent the call executes as fails."""
+    await rig.policy(
+        TenantAccessPolicy(
+            channel_rules={"299": ChannelRule(readers="own", writers="own")},
+            agent_rules={rig.agent: AgentRule(runs_in=("299",))},
+        )
+    )
+    if not found:
+        await rig.main_state("UPDATE selfhosted_agents SET archived_at = now()")
+
+
 async def _team_removed(rig: Rig) -> None:
     """The directory's own login removes team, on a connection of its own."""
     async with rig.directory.begin() as conn:
@@ -920,14 +945,10 @@ RELEASE_CHANGES: dict[str, dict[str, Change]] = {
         )
     },
     "agent_rules": {
-        "the agent made another room's own": Change(
-            lambda rig: rig.policy(
-                TenantAccessPolicy(
-                    channel_rules={"299": ChannelRule(readers="own", writers="own")},
-                    agent_rules={rig.agent: AgentRule(runs_in=("299",))},
-                )
-            )
-        )
+        "the agent made another room's own": Change(_agent_made_another_rooms_own),
+        "the agent made another room's own, and not found": Change(
+            lambda rig: _agent_made_another_rooms_own(rig, found=False)
+        ),
     },
     "audience_hold": {
         "turned on": Change(lambda rig: rig.feature("audience_hold", "on"), before=_team_narrow)

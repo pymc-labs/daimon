@@ -44,6 +44,7 @@ from daimon.core.changes import (
     UndoRequest,
 )
 from daimon.core.directory import AskedFrom
+from daimon.core.executing_agent import needs_executing_agent
 from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, TenantId
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
@@ -203,6 +204,9 @@ async def caller_of(
         agent = asking.agent
         if not agent.present:
             agent = await executing_agent(runtime, auth, policy)
+        if not agent.resolved and needs_executing_agent(policy):
+            # A rule that binds the agent can't be judged without it: no room is readable.
+            return lambda _room: False
         read = replace(asking, policy=policy, agent=agent)
         return lambda room: read.allows(*_room_place(room))
 

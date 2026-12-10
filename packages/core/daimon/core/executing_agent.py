@@ -20,6 +20,12 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
+def needs_executing_agent(policy: TenantAccessPolicy) -> bool:
+    """Whether `policy` judges a call by the agent it executes as: some agent rule, or some
+    channel kept to its own agents."""
+    return any_agent_rules(policy) or any_own_readers(policy)
+
+
 async def executing_agent_ref(
     client: AsyncAnthropic,
     cache: ResolverCache,
@@ -34,7 +40,7 @@ async def executing_agent_ref(
     which no rule binds; with no agent rule or own-readers rule nothing is looked up. An
     agent that can't be resolved is `AgentRef.unresolved`, which fails closed while agent
     rules exist."""
-    if agent_id is None or not (any_agent_rules(policy) or any_own_readers(policy)):
+    if agent_id is None or not needs_executing_agent(policy):
         return AgentRef.none()
     if self_hosted or anthropic_disabled():
         record = await SelfHostedAgents(sessions).find_by_derived_uuid(
