@@ -16,8 +16,8 @@ A workspace's own file: its groups of people and who reads each add-on's shared 
 
 - What a file may say, and the sentence that refuses a line: `packages/core/daimon/core/workspace_file/lines.py`
 - How a plan resolves names, counts gains and losses, and makes its digest: `packages/core/daimon/core/workspace_file/plan.py`, `packages/core/daimon/core/stores/platform_names.py`
-- How apply checks the digest and writes a revision: `packages/core/daimon/core/workspace_file/apply.py`, `packages/core/daimon/core/stores/workspace_file_revisions.py`, `packages/core/alembic/versions/0258_workspace_file_revisions.py`
-- What an erasure may change in a saved revision: `packages/core/daimon/core/stores/workspace_file_revisions.py`, `packages/core/daimon/core/_workspace_file_guard.py`, `packages/core/alembic/versions/0258_workspace_file_revisions.py`
+- How apply checks the digest and writes a revision: `packages/core/daimon/core/workspace_file/apply.py`, `packages/core/daimon/core/stores/workspace_file_revisions.py`, `packages/core/alembic/versions/0269_workspace_file_revisions.py`
+- What an erasure may change in a saved revision: `packages/core/daimon/core/stores/workspace_file_revisions.py`, `packages/core/daimon/core/_workspace_file_guard.py`, `packages/core/alembic/versions/0269_workspace_file_revisions.py`
 
 ## Rules
 
