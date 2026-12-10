@@ -105,8 +105,8 @@ class Size:
         """Why this size cannot be built, or None."""
         if self.rooms < 2:
             return "--rooms must be at least 2"
-        if self.people < max(3, self.listed):
-            return "--people must be at least 3 and at least --listed"
+        if self.people <= max(2, self.listed):
+            return "--people must be over 2 and over --listed, or the busy room is everyone's"
         if not self.rooms <= self.days <= self.chunks:
             return "need --rooms <= --days <= --chunks: every room a day, every day a chunk"
         return None
@@ -426,6 +426,10 @@ async def measure(
             lines.append(timing_line(f"{kind}, {name} reader", samples, gate))
     lines.append(await _sweep(app, settings, seeded, runs))
     busy = _asked(READERS["widest"], channel_id(BUSY))
+    found = await build_audience(app, tenant, busy, now=datetime.now(UTC))
+    listed = None if found is None or found.room_readers is None else len(found.room_readers)
+    if listed != size.listed:
+        raise SystemExit(f"the busy room lists {listed} readers, not {size.listed}")
 
     async def both_builds() -> None:
         for _ in range(2):

@@ -27,6 +27,7 @@ def test_the_set_holds_the_size_asked_and_the_readers_and_gates_it_promises() ->
     size = measure.Size(rooms=7, people=70, days=52, chunks=97, listed=64)
     assert size.problem() is None
     assert measure.Size(7, 70, 6, 97, 64).problem() is not None, "a room with no day"
+    assert measure.Size(7, 64, 52, 97, 64).problem() is not None, "the busy room is everyone's"
     assert sum(size.days_of(r) for r in range(size.rooms)) == size.days
     assert sum(size.chunks_of(n) for n in range(size.days)) == size.chunks
 
