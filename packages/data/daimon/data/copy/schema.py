@@ -1,11 +1,14 @@
-"""A copy worker runs only against the database version it was built for.
+"""A copy worker starts a pass only against the database version it was built for.
 
 The version it was built for is the head of the migrations shipped with its code:
 `packages/core/alembic/head.txt`, which CI keeps equal to the chain's one head and the image
 copies with `packages/`. The database's version is `alembic_version`, which the store's login,
 reading no table of main's, reads through `data.schema_head()` (migration `data_scrub`); a
 database from before that function reads as no version. `schema_heads` compares the two, for
-the worker before each pass (`Worker.once`) and for a check run by an operator.
+the worker before each pass (`Worker.once`) and for a check run by an operator. The check
+bounds an out-of-date worker to the pass already in flight: a migration may land during that
+pass, the expand and contract rule for migrations makes that safe, and the check stops the
+next pass.
 """
 
 from __future__ import annotations

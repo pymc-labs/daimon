@@ -20,8 +20,8 @@ This migration gives it what it finds and guards:
 - `data.tombstones`: each scrubbed person's key, with the generation that wrote it, kept for
   good: never changed, never deleted.
 - `data.schema_head()`: the database's migration head, from `alembic_version`, for the store's
-  login, which reads no table of main's: a copy worker runs only against the version it was
-  built for (`daimon.data.copy.schema`). It runs as the migration login, which owns that
+  login, which reads no table of main's: a copy worker starts a pass only against the version
+  it was built for (`daimon.data.copy.schema`). It runs as the migration login, which owns that
   table, and only the write group may call it.
 - `chunk_embeddings_revision_fk`: a vector belongs to its day's revision, so a vector worked
   out from a day's earlier words is refused once the day was rewritten or scrubbed. Nothing
