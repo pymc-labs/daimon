@@ -14,12 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import cast
 
 from daimon.core.audience import room_holder, scope
 from daimon.core.directory.publish import PlatformOrigin, Population, RoomKind
 from daimon.core.ids import HolderKey, IdentityRef, RoomKey, TenantId, check_room
-from sqlalchemy import BigInteger, Text, literal_column, select, text
+from sqlalchemy import BigInteger, Boolean, Text, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 
@@ -35,9 +34,13 @@ class Reach:
 # Each person asked whom the directory knows, once for each room they read: one they are listed
 # in without a history start, or (for a person of the workspace) one open to the whole
 # workspace; never a room where their history starts late, and none for an app. A person who
-# reads no room is one row with no room.
+# reads no room is one row with no room, its third column false.
 _REACH = (
-    select(literal_column("p.identity_key", Text), literal_column("r.room_key", Text))
+    select(
+        literal_column("p.identity_key", Text),
+        literal_column("r.room_key", Text),
+        literal_column("r.room_key IS NOT NULL", Boolean),
+    )
     .select_from(
         text(
             "public.dir_people p LEFT JOIN public.dir_rooms r ON r.tenant_id = p.tenant_id "
@@ -85,11 +88,10 @@ async def reaches(
         "home": PlatformOrigin.HOME.value,
     }
     known: dict[str, set[HolderKey]] = {}
-    for key, room in (await conn.execute(_REACH, args)).tuples():
+    for key, room, reads in (await conn.execute(_REACH, args)).tuples():
         held = known.setdefault(key, set())
-        found = cast("str | None", room)  # the LEFT JOIN's NULL: a person who reads no room
-        if found is not None:
-            held.add(room_holder(check_room(found)))
+        if reads:  # not the LEFT JOIN's NULL row of a person who reads no room
+            held.add(room_holder(check_room(room)))
     return {
         identity: Reach(frozenset(known.get(key, ())), key in known)
         for key, identity in asked.items()

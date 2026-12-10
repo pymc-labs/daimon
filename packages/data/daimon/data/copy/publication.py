@@ -13,7 +13,7 @@ are the run's reads too (`Store.work`), so a run and `debts` agree on what waits
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Final, cast
+from typing import Final
 
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.directory import DAY_KINDS, ROOM_KINDS
@@ -85,7 +85,7 @@ async def read_marks(
     """The one read of a source's mark rows: those of the kinds this copy settles, and the
     other kinds found, each once, which it cannot settle."""
     rows = (await conn.execute(text(_MARKS), {"s": source})).mappings().all()
-    kinds = [cast("str", r["kind"]) for r in rows]
+    kinds: list[str] = [r["kind"] for r in rows]
     known = tuple(
         Mark.model_validate(dict(r)) for r, k in zip(rows, kinds, strict=True) if k in KNOWN_KINDS
     )
