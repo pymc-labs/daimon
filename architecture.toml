@@ -180,7 +180,7 @@ start_at = [
     { change = "The store's login and the check of it at start", files = ["packages/core/daimon/core/data_store/login.py", "packages/core/daimon/core/data_store/open.py"] },
     { change = "Reading a query's rows into a model", files = ["packages/core/daimon/core/data_store/query.py"] },
     { change = "The roles the store's migrations make", files = ["packages/core/daimon/core/data_store/roles.py"] },
-    { change = "An account purge's request to take a person out of copied Discord history", files = ["packages/core/daimon/core/data_store/erasure.py", "packages/core/alembic/versions/0272_erased_accounts.py"] },
+    { change = "An account purge's request to take a person out of copied Discord history", files = ["packages/core/daimon/core/data_store/erasure.py", "packages/core/alembic/versions/0274_erased_accounts.py"] },
 ]
 
 [area."daimon.core.mcp_oauth"]

@@ -19,7 +19,7 @@ VERSIONS = REPO / "packages/core/alembic/versions"
 #: Each trigger on the change journal, by the migration that makes it.
 TRIGGERS = {
     "change_journal_truncate": "0257_change_journal",
-    "change_journal_maker": "0272_erased_accounts",
+    "change_journal_maker": "0274_erased_accounts",
 }
 _ON_JOURNAL = re.compile(r"CREATE TRIGGER (\w+)\s[^;]*?\bON (?:public\.)?change_journal\b", re.S)
 _THERE = (

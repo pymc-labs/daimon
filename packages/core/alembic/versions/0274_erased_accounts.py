@@ -76,8 +76,8 @@ import re
 
 from alembic import context, op
 
-revision: str = "0272_erased_accounts"
-down_revision: str | None = "0271_data_scrub"
+revision: str = "0274_erased_accounts"
+down_revision: str | None = "0273_main_facts_age"
 branch_labels: str | None = None
 depends_on: str | None = None
 
