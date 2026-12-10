@@ -291,6 +291,12 @@ def any_agent_rules(policy: TenantAccessPolicy) -> bool:
     return bool(policy.agent_rules)
 
 
+def needs_executing_agent(policy: TenantAccessPolicy) -> bool:
+    """Whether `policy` judges a call by the agent it executes as: some agent rule, or some
+    channel kept to its own agents."""
+    return any_agent_rules(policy) or any_own_readers(policy)
+
+
 def any_writers_none(policy: TenantAccessPolicy, *, categories_only: bool = False) -> bool:
     """Whether some channel or Discord category (only categories: `categories_only`)
     has writers none."""

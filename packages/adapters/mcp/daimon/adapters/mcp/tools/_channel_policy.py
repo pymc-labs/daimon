@@ -47,6 +47,7 @@ from daimon.core.authz import (
     authorize,
     build_agent_ref,
     home_hold,
+    unresolved_reader,
 )
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.config import env_admits
@@ -110,6 +111,10 @@ _HELD_READ_MSG = (
 _OWN_AGENTS_MSG = (
     "this channel is kept to its own agents: only they read it, so nothing was read. "
     "Tell the caller. Do not retry."
+)
+_UNRESOLVED_READ_MSG = (
+    "this conversation's agent could not be found, so daimon can't tell which channels it "
+    "may read, and nothing was read. Tell the caller. Do not retry."
 )
 _HELD_OUTSIDE_MSG = (
     "this conversation is held to the channel it runs in, so nothing is read, posted or sent "
@@ -725,8 +730,12 @@ class ChannelReadPolicy:
     def withholds_hits(self) -> bool:
         """Whether search hits may be withheld, so a total or page size taken from
         the platform could count hits the caller may not see: some channel's
-        readers are limited, or the call is held to one channel."""
-        return self.hold is not None or any_readers_limited(self.policy)
+        readers are limited, the call is held to one channel, or its agent can't be found."""
+        return (
+            self.hold is not None
+            or any_readers_limited(self.policy)
+            or unresolved_reader(self.policy, self.agent)
+        )
 
     def allows(
         self,
@@ -742,7 +751,10 @@ class ChannelReadPolicy:
     def lists(self, channel_id: str, parent_channel_id: str | None = None) -> bool:
         """Whether a channel list may name this channel: a call held to a channel
         kept to its own agents names only it. Limited readers hide messages, not
-        the name. A held credential names only the channel it is held to."""
+        the name. A held credential names only the channel it is held to, and an agent
+        that can't be found names none (`unresolved_reader`)."""
+        if unresolved_reader(self.policy, self.agent):
+            return False
         if self.hold is not None and not self.hold.contains(channel_id, parent_channel_id):
             return False
         held = home_hold(self.policy, self.agent, self.origin_place)
@@ -765,6 +777,9 @@ class ChannelReadPolicy:
         if decision.reason in _HELD_REASONS:
             record_authz_denial(Action.READ_CHANNEL, decision.reason)
             raise ChannelReadRefused(_HELD_OUTSIDE_MSG)
+        if decision.reason == "agent_unresolved":
+            record_authz_denial(Action.READ_CHANNEL, decision.reason)
+            raise ChannelReadRefused(_UNRESOLVED_READ_MSG)
         if not self.lists(channel_id, parent_channel_id):
             raise ChannelReadRefused(_HELD_READ_MSG)
         if decision.reason == "own_agents_only":
@@ -858,6 +873,8 @@ async def require_within_hold(
 ) -> None:
     """Refuse a target outside the channel the call is held to, as a read is."""
     read = await load_read_policy(runtime, auth, origin_context_id=origin_context_id)
+    if unresolved_reader(read.policy, read.agent):
+        raise ToolError(_UNRESOLVED_READ_MSG)
     if not read.lists(channel_id, parent_channel_id):
         raise ToolError(_HELD_READ_MSG)
 

@@ -32,6 +32,7 @@ from daimon.core.permissions import (
     crosses_home,
     held_to,
     limited_under,
+    needs_executing_agent,
     outside_runs_in,
     post_refusal,
     readable_from,
@@ -599,6 +600,15 @@ def _held_to(agent: AgentRef, origin: Place | None) -> str | None:
     return held_to(agent.permissions, origin.permissions if origin is not None else None)
 
 
+def unresolved_reader(policy: TenantAccessPolicy, agent: AgentRef) -> bool:
+    """Whether a call executes as an agent that can't be found while the policy judges calls
+    by their agent: it may be a channel's own, held there, so it reads nothing. Pure.
+
+    `READ_CHANNEL` and `READ_SESSION` refuse it; a channel list names nothing for it.
+    """
+    return agent.present and not agent.resolved and needs_executing_agent(policy)
+
+
 def holds_limited_readers(policy: TenantAccessPolicy, channel: str, *places: Place | None) -> bool:
     """Whether `channel`, or a thread under it, has limited readers: a Slack
     ``channel:ts`` by its id, a Discord thread only when one of `places` names it."""
@@ -948,7 +958,7 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
         # Wherever a post outside the channel is refused, admins included, the
         # requester's own approval is needed: a link is read by whoever holds
         # it, never only the acting admin.
-        if not agent.resolved and (any_agent_rules(policy) or any_own_readers(policy)):
+        if not agent.resolved and needs_executing_agent(policy):
             return _deny("agent_unresolved")
         if agent.permissions.publishes(_origin_permissions(req)) or req.approved:
             return ALLOW
@@ -972,6 +982,9 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
         return ALLOW
 
     if req.action is Action.READ_CHANNEL:
+        # An agent that can't be found may be C's own, whose hold is lost with its rule.
+        if unresolved_reader(policy, agent):
+            return _deny("agent_unresolved")
         # Held to C, a read stays in C as a post does: nothing read elsewhere,
         # a prompt injected in C included, can be carried back into C.
         held = _held_to(agent, req.origin) if agent.present else None
@@ -1037,6 +1050,8 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
     lies_in = session_homes(
         policy, channel=facts.channel, thread=facts.thread, seal_ids=facts.seal_ids
     )
+    if unresolved_reader(policy, agent):
+        return _deny("agent_unresolved")
     # Held to C, only a session that ran in C is read, as for READ_CHANNEL.
     held = _held_to(agent, req.origin) if agent.present else None
     if held is not None and held not in lies_in:
