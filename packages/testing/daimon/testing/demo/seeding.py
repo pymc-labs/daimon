@@ -1,5 +1,5 @@
 """The demo's seed: the test world's workspace, two of its people on main's side, and a little of
-its chat in the data store, ready to search by words and by meaning.
+its chat in the data store, ready to search by words.
 
 Run as the database's owner after the migrations: ``python -m daimon.testing.demo seed``. It
 takes the operator's step (the store's own login, which is not a superuser and joins the groups
