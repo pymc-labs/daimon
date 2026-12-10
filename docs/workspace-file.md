@@ -8,8 +8,9 @@ revision in Daimon's database is the authority, not the file on your disk.
 Only an operator changes the file, with the `daimon workspace-file` commands. Nothing in a
 chat app changes it.
 
-While [Demo chat](features-capabilities.md#demo-chat) is off for a workspace, nothing reads
-its file, and each command says so in one line. The commands work either way, so you can
+While [Demo chat](features-capabilities.md#demo-chat) and
+[Add-on tools](features-capabilities.md#add-on-tools) are both off for a workspace, nothing
+reads its file, and each command says so in one line. The commands work either way, so you can
 prepare a file first.
 
 ## What the file holds

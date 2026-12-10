@@ -57,6 +57,8 @@ ON: dict[str, object] = OFF | {
     "features": {"demo_workspace": "on"},
     "data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"},
 }
+#: The same with Add-on tools on in place of Demo chat: either reads links.
+ADDONS_ON: dict[str, object] = ON | {"features": {"addon_tools": "on"}}
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -311,8 +313,8 @@ async def test_each_command_says_when_demo_chat_is_off(
     owner: AsyncEngine, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
     ws = await workspace(owner, "alice")
-    line = f"Demo chat is off for discord:{ws.tenant_id}, so nothing reads links yet."
-    for settings, said in ((OFF, True), (ON, False)):
+    line = f"Demo chat and Add-on tools are off for discord:{ws.tenant_id}, so nothing reads links yet."
+    for settings, said in ((OFF, True), (ON, False), (ADDONS_ON, False)):
         rt, out = runtime(sessions, settings), console()
         await identity_link(rt, out, ws.cli, "alice", "notes::u-alice")
         await identity_list(rt, out, ws.cli)

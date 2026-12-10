@@ -49,7 +49,7 @@ ON = Settings.model_validate(
     {
         "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
         "data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"},
-        "features": {"demo_workspace": "on"},
+        "features": {"addon_tools": "on"},
     }
 )
 

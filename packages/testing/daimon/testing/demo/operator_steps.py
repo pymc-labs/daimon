@@ -29,6 +29,7 @@ OPERATOR_SETTINGS: Final = (
     "DAIMON_DATA_STORE__URL",
     "DAIMON_CRYPTO__KEYS",
     "DAIMON_FEATURES__DEMO_WORKSPACE",
+    "DAIMON_FEATURES__ADDON_TOOLS",
     PREFIX_ENV,
 )
 #: The longest an operator's command may run.

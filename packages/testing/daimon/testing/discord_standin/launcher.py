@@ -88,7 +88,7 @@ def standin_settings(store_url: str) -> Settings:
             "database": {"url": store_url},
             "data_store": {"url": store_url},
             "discord": {"bot_token": STANDIN_TOKEN},
-            "features": {"demo_workspace": "on"},
+            "features": {"demo_workspace": "on", "addon_tools": "on"},
         }
     )
 

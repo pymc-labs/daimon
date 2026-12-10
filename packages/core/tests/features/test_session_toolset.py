@@ -114,7 +114,7 @@ def _dicts(tools: Any) -> list[Any]:
 
 
 #: The capabilities Off until a server admin turns them on, which a web place offers.
-_OFF_BY_DEFAULT = ("compute", "demo_workspace", "long_jobs")
+_OFF_BY_DEFAULT = ("compute", "demo_workspace", "addon_tools", "long_jobs")
 
 
 def _snapshot(*, plain: bool = False, **values: str) -> FeatureSnapshot:
@@ -388,8 +388,9 @@ async def test_a_worker_without_the_mcp_servers_setup_keeps_its_tools_in_the_ses
     keeps their tools for the MCP server to judge, a session that server starts itself (agent
     chat) judges its own settings, and an Off still hides them."""
     tenant = await make_tenant(db_session)
-    # Cloud computers and the demo chat are Off until a server admin turns them on, as here.
-    for key in ("compute", "demo_workspace"):
+    # Cloud computers, the demo chat and add-on tools are Off until a server admin turns them
+    # on, as here.
+    for key in ("compute", "demo_workspace", "addon_tools"):
         await set_feature_value(
             db_session,
             tenant_id=tenant.id,

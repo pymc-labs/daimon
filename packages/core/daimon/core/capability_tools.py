@@ -25,6 +25,7 @@ CAPABILITY_KEYS: Final[tuple[str, ...]] = (
     "long_jobs",
     "compute",
     "demo_workspace",
+    "addon_tools",
     "notebooks",
     "report_publish",
     "secret_sharing",
@@ -36,8 +37,10 @@ CAPABILITY_KEYS: Final[tuple[str, ...]] = (
 """The capability features, in the order they are listed."""
 
 CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
-    key: FEATURE_TOOLS[key] for key in CAPABILITY_KEYS
+    key: FEATURE_TOOLS.get(key, frozenset()) for key in CAPABILITY_KEYS
 }
 """Feature key to the tools it switches, computed from each tool's description
 (`daimon.core.described`). Every one binds to the session, so a tier's Off takes the tools
-from the next message on; a test keeps these names equal to what the server registers."""
+from the next message on; a test keeps these names equal to what the server registers.
+`addon_tools` has none of Daimon's own: its tools are the add-ons' accepted catalogue
+(`daimon.core.features.tool_gate.ADDON_FEATURE`)."""

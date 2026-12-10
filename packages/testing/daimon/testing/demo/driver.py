@@ -509,6 +509,7 @@ def _host_stack(env: Mapping[str, str]) -> Stack:
         "DAIMON_DATA_STORE__URL": f"postgresql+asyncpg://daimon_app_login:demo-app-pass@{pg}/daimon",
         "DAIMON_CRYPTO__KEYS": "ZGVtby1vbmx5LWtleS1kZW1vLW9ubHkta2V5LTAxMjM=",
         "DAIMON_FEATURES__DEMO_WORKSPACE": "on",
+        "DAIMON_FEATURES__ADDON_TOOLS": "on",
     }
     copy = CopyStack(
         settings["DAIMON_DATA_STORE__URL"],

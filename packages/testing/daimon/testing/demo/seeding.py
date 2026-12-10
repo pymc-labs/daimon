@@ -258,10 +258,11 @@ async def _people(owner: AsyncEngine, ws: DemoWorkspace) -> Seeded:
             policy = TenantAccessPolicy(internal_role_ids=internal)
             await set_access_policy(session, tenant_id=ws.tenant_id, policy=policy)
         if not ws.demo_chat:
-            await set_feature_value(
-                session, tenant_id=ws.tenant_id, target=FeatureTarget("workspace"),
-                key="demo_workspace", value="off", set_by=None, surface="cli",
-            )  # fmt: skip
+            for key in ("demo_workspace", "addon_tools"):
+                await set_feature_value(
+                    session, tenant_id=ws.tenant_id, target=FeatureTarget("workspace"),
+                    key=key, value="off", set_by=None, surface="cli",
+                )  # fmt: skip
     return Seeded(ws.tenant_id, MappingProxyType(accounts), created)
 
 

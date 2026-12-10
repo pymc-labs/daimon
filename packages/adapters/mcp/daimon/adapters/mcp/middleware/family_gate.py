@@ -6,7 +6,7 @@ every call:
 - the call is not a native turn's (`AuthIdentity.native_turn`). Such a turn checks the tools it
   is listed against the ones it was set up with, so a family turned on or off mid-run would
   stop it; it is offered none (`tests/parity/test_addon_deliberate_gaps.py`);
-- Demo chat is on where the call may run (`turned_off_here`);
+- Add-on tools is on where the call may run (`turned_off_here`);
 - the family is on in the workspace: its applied file names it and the operator bound that
   line's connection to it (`families_on`).
 

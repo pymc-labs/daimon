@@ -158,9 +158,9 @@ connection again replaces its binding. Deleting a workspace deletes its bindings
 
 ### Turn a family on in a workspace
 
-A family's tools are offered in Demo chat, in a workspace, once all of these hold:
+A family's tools are offered in a workspace once all of these hold:
 
-1. [Demo chat](features-capabilities.md#demo-chat) is on there.
+1. [Add-on tools](features-capabilities.md#add-on-tools) is on there.
 2. The workspace's file has a `tool_families` line for the family
    ([the workspace's file](workspace-file.md)).
 3. The connection that line names is bound to the family, as above.

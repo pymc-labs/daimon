@@ -1,9 +1,10 @@
-"""Add-on tools in Demo chat: each accepted family's read tools, registered after Daimon's own.
+"""Add-on tools: each accepted family's read tools, registered after Daimon's own.
 
 The server registers its own tools first, then the accepted catalogue (`accepted`, from the
 names it registered), each tool as one `AddonTool`: read-only, with the argument schema of its
 declaration. `FamilyGateMiddleware` offers a family's tools only where it is on, and
-`CapabilityGateMiddleware` counts them as Demo chat's.
+`CapabilityGateMiddleware` counts them as Add-on tools' (`ADDON_FEATURE`), a switch of
+their own: the copied history's switch neither offers nor refuses them.
 
 A call is one read receipt (`receipted`). Who asks and from where come from the call's verified
 turn origin (`as_caller`), as for the demo chat's read; every path but a person's Discord room
@@ -14,7 +15,7 @@ settings. It learns who asks at that tool and hands the rest to the live read
 anything is let out. The live read's release runs the same admission again before its own
 last check: refused there, the call is refused as the gate refuses it; admitted otherwise
 than at the call, what was fetched is dropped and the call builds again, as for any stale
-read. Demo chat's switch is checked for an add-on's tool there alone: the caller's build does
+read. Add-on tools' switch is checked for an add-on's tool there alone: the caller's build does
 not check it again (`Built.gated`). A call's one deadline is 25 s from its receipt, the
 outside call's 10 s included (`CALL_DEADLINE_S`); one whose last check has not passed by then
 shares nothing and says the tool could not answer. Every answer is a line for the agent,
@@ -77,7 +78,7 @@ FAILED: Final = "The {title} tool couldn't answer just now. Nothing from it was 
 #: again: a change of any of them committed during the fetch lets nothing out. A test changes
 #: each one there (``test_a_change_of_any_admission_input_during_the_fetch_lets_nothing_out``).
 ADMISSION_INPUTS: Final[tuple[str, ...]] = (
-    "demo_workspace",
+    "addon_tools",
     "file_families",
     "operator_binding",
     "binding_family",
@@ -173,7 +174,7 @@ async def read_addon(
             refused=NOTHING_HERE,
             exhausted=CHANGED,
             late=FAILED.format(title=family.title),
-            gated=False,  # its admission checks Demo chat's switch (`admitted`)
+            gated=False,  # its admission checks Add-on tools' switch (`admitted`)
         )
         return await as_caller(runtime, auth, call, use, built)
 
@@ -193,7 +194,7 @@ class Admitted:
 async def admitted(request: _AddonCall) -> Admitted:
     """The call's admission, the one check that lets an add-on call read, at the call and
     again at its live read's release: the family is offered here (`offered_line`: not a native
-    turn, Demo chat's switch as the gates decide it for the tool, the family on in the
+    turn, Add-on tools' switch as the gates decide it for the tool, the family on in the
     workspace), and the operator's settings for its connection are ones the family's model
     takes. Anywhere else the call is refused as not offered."""
     family, tool = request.family, request.tool

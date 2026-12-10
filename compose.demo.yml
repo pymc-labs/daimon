@@ -36,6 +36,7 @@ x-demo-env: &demo-env
   DAIMON_CRYPTO__KEYS: ZGVtby1vbmx5LWtleS1kZW1vLW9ubHkta2V5LTAxMjM=
   DAIMON_MCP__PUBLIC_URL: http://127.0.0.1:${DEMO_MCP_PORT:-8765}
   DAIMON_FEATURES__DEMO_WORKSPACE: "on"
+  DAIMON_FEATURES__ADDON_TOOLS: "on"
   # The seed and the driver live in the testing package, which the image carries as source.
   PYTHONPATH: /app/packages/testing
 
@@ -101,8 +102,8 @@ services:
     ports:
       - "127.0.0.1:${DEMO_MCP_PORT:-8765}:8765"
 
-  # The same image and database with Demo chat off: it offers neither Demo chat's tools nor the
-  # add-on's, and leaves no receipt.
+  # The same image and database with Demo chat and Add-on tools off: it offers neither Demo
+  # chat's tools nor the add-on's, and leaves no receipt.
   mcp-off:
     <<: *server
     container_name: ${DEMO_PREFIX:-daimon-demo}-mcp-off
@@ -110,6 +111,7 @@ services:
       <<: *demo-env
       DAIMON_MCP__PUBLIC_URL: http://127.0.0.1:${DEMO_MCP_OFF_PORT:-8766}
       DAIMON_FEATURES__DEMO_WORKSPACE: "off"
+      DAIMON_FEATURES__ADDON_TOOLS: "off"
     ports:
       - "127.0.0.1:${DEMO_MCP_OFF_PORT:-8766}:8765"
 

@@ -1,4 +1,4 @@
-"""Add-on tools in Demo chat, through the server's own registration, gates and tool.
+"""Add-on tools, through the server's own registration, gates and tool.
 
 Everything below the server is real: main's rows (the workspace, accounts, links, the file's
 revisions and the operator's binding), the store's directory and its receipts, and the made-up
@@ -102,15 +102,18 @@ pytestmark = pytest.mark.asyncio
 
 BOBS_DM = "5002"
 TOOL = "find_notes"
-#: Demo chat on, with a data store.
+#: Add-on tools on, with a data store. Demo chat stays off: add-ons have a switch of their own,
+#: so every case here also shows them working with the copied history's switch off.
 ON = Settings.model_validate(
     {
         "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
         "data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"},
-        "features": {"demo_workspace": "on"},
+        "features": {"addon_tools": "on"},
     }
 )
 OFF = ON.model_copy(update={"features": {}})
+#: Demo chat on and Add-on tools off: the copied history answers, and no add-on is offered.
+HISTORY_ONLY = ON.model_copy(update={"features": {"demo_workspace": "on"}})
 LINE: JsonValue = {"key": "notes", "connection": "notes-demo"}
 DEALS_READ_BY_FINANCE: Mapping[str, Sequence[str]] = {"notes:deals": ["finance"]}
 
@@ -179,16 +182,14 @@ class Notes:
             assert await remove_binding(db, self.tenant_id, "notes-demo")
 
     async def feature(self, value: str | None) -> None:
-        """Set Demo chat's switch at the workspace, or clear it there (None) so it inherits."""
+        """Set Add-on tools' switch at the workspace, or clear it there (None) so it inherits."""
         target, tenant_id = FeatureTarget("workspace"), self.ws.tenant.id
         async with self.main.begin() as db:
             if value is None:
-                await clear_feature_value(
-                    db, tenant_id=tenant_id, target=target, key="demo_workspace"
-                )
+                await clear_feature_value(db, tenant_id=tenant_id, target=target, key="addon_tools")
             else:
                 await set_feature_value(
-                    db, tenant_id=tenant_id, target=target, key="demo_workspace", value=value,
+                    db, tenant_id=tenant_id, target=target, key="addon_tools", value=value,
                     set_by=None, surface="chat",
                 )  # fmt: skip
 
@@ -373,7 +374,8 @@ class _RemovedAfterTheGate(Middleware):
 #: How the notes tool comes to be not offered to alice: the settings it is read under, and
 #: whether the family is removed after the family gate passed the call.
 HIDDEN: Mapping[str, tuple[Settings, bool]] = {
-    "demo chat is off": (OFF, False),
+    "add-on tools and demo chat are off": (OFF, False),
+    "add-on tools are off, demo chat is on": (HISTORY_ONLY, False),
     "removed between the gate and the binding recheck": (ON, True),
 }
 
@@ -389,7 +391,8 @@ async def test_a_hidden_add_on_tool_answers_exactly_as_a_tool_that_does_not_exis
     the gate refuses the call, and when the family is removed after the gate passed it and
     the tool's own recheck refuses it (its receipt says ``refused``). With Demo chat off,
     Daimon's own Demo chat tool keeps its own turned-off line: Daimon's tools are public, and
-    that line tells the person what to ask for."""
+    that line tells the person what to ask for. With Demo chat on and Add-on tools off, that
+    tool answers while the add-on stays hidden: the two switches are apart."""
     settings, removed = HIDDEN[how]
     w = await turned_on(workspace, "alice")
     session = f"s-{uuid.uuid4().hex[:8]}"
@@ -411,7 +414,8 @@ async def test_a_hidden_add_on_tool_answers_exactly_as_a_tool_that_does_not_exis
         assert [r.outcome for r in await w.receipts()] == ["refused"]
         return
     daimons = answers["read_demo_records"]
-    assert daimons.isError and "is turned off here" in tool_text(daimons)
+    turned_off = daimons.isError and "is turned off here" in tool_text(daimons)
+    assert turned_off == (settings is OFF), tool_text(daimons)
 
 
 class _TakesNoSettings:
@@ -439,7 +443,8 @@ UNOFFERED: Mapping[str, Mapping[str, Any]] = {
     "the file does not name it": {"families": []},
     "no operator binding for its connection": {"bound": None},
     "its connection is bound to another family": {"bound": "other"},
-    "demo chat is off": {"settings": OFF},
+    "add-on tools are off, demo chat is on": {"settings": HISTORY_ONLY},
+    "add-on tools and demo chat are off": {"settings": OFF},
     "a provider turn": {"auth": {"no_confirmation_surface": True}},
     "a self-hosted turn": {"auth": {"anthropic_disabled": True}},
 }
@@ -448,7 +453,9 @@ UNOFFERED: Mapping[str, Mapping[str, Any]] = {
 @pytest.mark.parametrize("case", [*OFFERED, *UNOFFERED])
 async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: str) -> None:
     """The family is listed and runs where the file names it, its connection is bound to it,
-    Demo chat is on and the turn is not native, whether or not the family takes settings.
+    Add-on tools is on and the turn is not native, whether or not the family takes settings.
+    Demo chat's switch plays no part: it is off where the family runs, and on alone it offers
+    nothing.
     Anywhere else it is not listed, and a call by
     its name is refused in plain words before any adapter is built. The tool itself, called
     past the gate, decides the same and raises the same refusal, whichever leaves the family
@@ -471,6 +478,8 @@ async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: s
         listed = {tool.name for tool in await client.list_tools()}
         if case in OFFERED:
             assert TOOL in listed
+            daimons = await client.call_tool_mcp("read_demo_records", {})
+            assert "is turned off here" in tool_text(daimons), "Demo chat is off"
             assert "draft plan" in tool_text(await client.call_tool(TOOL, {"query": ""}))
             assert len(built.bindings) == 1
             return
@@ -776,7 +785,7 @@ async def test_a_moving_directory_is_answered_with_the_changed_line(workspace: N
 @dataclass(frozen=True)
 class Midway:
     """A change committed while the outside tool fetches: ``deployment_on`` whether the
-    deployment turns Demo chat On, ``before`` set up before the call. ``refused``: the call is refused as not offered;
+    deployment turns Add-on tools On, ``before`` set up before the call. ``refused``: the call is refused as not offered;
     otherwise it builds again and reads through the binding as it now stands."""
 
     commit: Callable[[Notes], Awaitable[None]]
@@ -792,7 +801,7 @@ async def _on_here(w: Notes) -> None:
 #: Each input of ``ADMISSION_INPUTS``, by how a case changes it during the fetch. A new input
 #: fails at collection until it has a case here.
 MIDWAY: Mapping[str, Mapping[str, Midway]] = {
-    "demo_workspace": {
+    "addon_tools": {
         "the workspace's On set Off": Midway(
             lambda w: w.feature("off"), deployment_on=False, before=_on_here
         ),
@@ -824,7 +833,7 @@ async def test_a_change_of_any_admission_input_during_the_fetch_lets_nothing_out
     workspace: Notes, name: str, case: str
 ) -> None:
     """Through the server's own call, alice asks for her notes in her DM, and each input of
-    the call's admission is changed while the outside tool fetches, once. Demo chat switched
+    the call's admission is changed while the outside tool fetches, once. Add-on tools switched
     Off at any tier, the family dropped from the file, its connection unbound or bound to
     another family: the call is refused as the gate refuses it, with one ``refused`` receipt
     and nothing let out. The operator's settings changed: what was fetched is dropped and the
@@ -1018,7 +1027,7 @@ async def test_a_planted_family_claiming_a_product_tools_name_is_not_accepted(
     assert catalogue.families == () and dict(catalogue.owners) == {}
     for name in claimed:
         assert server_gate_key(name, catalogue) == server_gate_key(name)
-    assert gated_tools(["demo_workspace"], catalogue) == gated_tools(["demo_workspace"])
+    assert gated_tools(["addon_tools"], catalogue) == gated_tools(["addon_tools"])
     nowhere = create_async_engine("postgresql+asyncpg://nobody@127.0.0.1:1/none")
     rt = McpRuntime(
         session_factory=async_sessionmaker(),
@@ -1037,10 +1046,10 @@ async def test_a_planted_family_claiming_a_product_tools_name_is_not_accepted(
 
 def test_every_add_on_tool_is_derived_where_a_product_tool_is_listed(server: Any) -> None:
     """Each installed add-on tool, from `installed()`: the server registered it from the
-    accepted catalogue, whose tools the gate classes as Demo chat's; the sealed-settings sweep
+    accepted catalogue, whose tools the gate classes as Add-on tools'; the sealed-settings sweep
     classes it as a read; the schema snapshot leaves it to its own package. A session's hidden
     tools carry no add-on tool: the process that builds them registers none, so the server's
-    family gate takes it off the list where Demo chat is off
+    family gate takes it off the list where Add-on tools is off
     (`test_a_family_is_offered_only_where_it_is_on`)."""
     catalogue: Loaded = server.state.addons
     snapshots = Path(__file__).parent / "__snapshots__" / "test_tool_schema_snapshot"
@@ -1048,8 +1057,8 @@ def test_every_add_on_tool_is_derived_where_a_product_tool_is_listed(server: Any
         for tool in family.tools:
             name = tool.name
             assert catalogue.owners.get(name) == family.key
-            assert server_gate_key(name, catalogue) == "demo_workspace"
-            assert name in gated_tools(["demo_workspace"], catalogue)
+            assert server_gate_key(name, catalogue) == "addon_tools"
+            assert name in gated_tools(["addon_tools"], catalogue)
             assert name not in gated_tools(GATED_KEYS)
             assert ADDON_EXEMPT[name]
             assert not (

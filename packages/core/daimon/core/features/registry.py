@@ -1413,11 +1413,21 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "demo_workspace",
         "Demo chat",
-        "Reads and renames the demo chat, and uses the add-on tools an admin turns on. Needs "
-        "the data store; an admin turns it on.",
+        "Reads and renames the demo chat. Needs the data store; an admin turns it on.",
         tiers=("deployment", "workspace"),
         requires=("data_store",),
         page="demo-chat.md#turn-it-on",
+        default="off",
+        authority=_SERVER_ADMIN,
+    ),
+    _capability(
+        "addon_tools",
+        "Add-on tools",
+        "The agent can use the add-on tools an admin sets up, showing each person only what "
+        "they may read. Needs the data store; an admin turns it on.",
+        tiers=("deployment", "workspace"),
+        requires=("data_store",),
+        page="addons.md#turn-a-family-on-in-a-workspace",
         default="off",
         authority=_SERVER_ADMIN,
     ),

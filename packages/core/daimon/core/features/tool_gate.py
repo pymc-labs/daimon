@@ -1,6 +1,6 @@
 """Which Daimon tools a capability feature turns off, for session toolsets and the server.
 
-Daimon's own tools are mapped here by name. An add-on's tools are Demo chat's
+Daimon's own tools are mapped here by name. An add-on's tools are Add-on tools'
 (`ADDON_FEATURE`), taken from the accepted catalogue the caller passes in
 (`daimon.core.features.addon_catalogue.accepted`), which never holds a name mapped here or
 registered by Daimon. A caller with no catalogue gates no add-on tool.
@@ -50,8 +50,8 @@ session must stay stoppable from chat. Long jobs have no such exception; their t
 _TOOLS: Final[dict[str, frozenset[str]]] = dict(FEATURE_TOOLS)
 _FEATURE_OF: Final[dict[str, str]] = {tool: key for key, tools in _TOOLS.items() for tool in tools}
 
-ADDON_FEATURE: Final = "demo_workspace"
-"""The feature every add-on tool belongs to: Demo chat."""
+ADDON_FEATURE: Final = "addon_tools"
+"""The feature every add-on tool belongs to: Add-on tools. It has none of Daimon's own."""
 NO_ADDONS: Final = Loaded()
 """The catalogue of a process that registers no tools: no add-on tool is gated."""
 
@@ -80,17 +80,17 @@ GATE_NAMES: Final = frozenset(_FEATURE_OF) | STOP_TOOLS | frozenset(MERGED_TOOL_
 
 def gated_tools(keys: Iterable[str], addons: Loaded = NO_ADDONS) -> frozenset[str]:
     """The Daimon tools a session loses when `keys` (from `GATED_KEYS`) are Off, with the
-    accepted add-on tools of `addons` when Demo chat is among them."""
+    accepted add-on tools of `addons` when Add-on tools is among them."""
     off = frozenset(keys)
     merged = {tool for tool, parts in MERGED_TOOL_FEATURES.items() if parts <= off}
-    own = frozenset[str]().union(*(_TOOLS[key] for key in off)) | merged
+    own = frozenset[str]().union(*(_TOOLS.get(key, frozenset[str]()) for key in off)) | merged
     added = frozenset(addons.owners) if ADDON_FEATURE in off else frozenset[str]()
     return (own | added) - SESSION_KEPT_TOOLS
 
 
 def server_gate_key(tool: str, addons: Loaded = NO_ADDONS) -> str | None:
     """The feature whose Off makes the server refuse `tool`; None when nothing gates it. An
-    accepted add-on tool of `addons` is Demo chat's."""
+    accepted add-on tool of `addons` is Add-on tools'."""
     if tool in STOP_TOOLS:
         return None
     return _FEATURE_OF.get(tool) or (ADDON_FEATURE if tool in addons.owners else None)

@@ -14,7 +14,7 @@ A tool whose setup this server lacks (`SERVER_SETUP`) leaves every list, that cr
 and its call is refused as not set up: a worker can't judge that setup, and the server's
 settings, so that catalogue, stay fixed while it runs.
 
-An add-on's tools are Demo chat's, from the accepted catalogue the server registered
+An add-on's tools are Add-on tools', from the accepted catalogue the server registered
 (`addons`). Whether one is offered here at all is `FamilyGateMiddleware`'s to decide.
 """
 
@@ -368,7 +368,7 @@ async def capability_refusal(
 
 class CapabilityGateMiddleware(Middleware):
     """Refuses a call to a tool whose capability is Off at the caller's place or not set up.
-    ``addons`` is the accepted catalogue the server registered, whose tools are Demo chat's."""
+    ``addons`` is the accepted catalogue the server registered, whose tools are Add-on tools'."""
 
     def __init__(self, runtime: McpRuntime, addons: Loaded = NO_ADDONS) -> None:
         self._runtime = runtime

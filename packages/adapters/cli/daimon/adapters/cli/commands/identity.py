@@ -45,11 +45,12 @@ identity_app = typer.Typer(
         "Who a person is at an outside tool. A link says that a person's account here is "
         "also <provider>:<namespace>:<subject> at that tool, such as notes::u-alice. An "
         "outside account belongs to one person in a workspace, and a person has one account "
-        "per provider and namespace. Add-ons read links only where Demo chat is on."
+        "per provider and namespace. Links are read only where Demo chat or Add-on tools is on."
     )
 )
 
-_DEMO_CHAT = "demo_workspace"
+_READERS = ("demo_workspace", "addon_tools")
+"""The features that read links: the copied history's read and the add-ons'."""
 _PLATFORM = Annotated[str, typer.Argument(help="The workspace's platform: discord, slack, ...")]
 _WORKSPACE = Annotated[
     str, typer.Argument(help="The platform's own id for the workspace, such as a server's id.")
@@ -170,11 +171,14 @@ async def _names(
 
 
 async def _demo_chat_off(session: AsyncSession, rt: CliRuntime, ws: _Found) -> str | None:
-    """The line saying that nothing reads links here yet, while Demo chat is off."""
+    """The line saying that nothing reads links here yet, while every feature that reads them
+    (`_READERS`) is off."""
     place = FeaturePlace(ws.tenant_id, ws.platform)
-    if (await feature_in(session, rt.settings, place, _DEMO_CHAT)).on:
-        return None
-    return f"{FEATURES[_DEMO_CHAT].name} is off for {ws.written}, so nothing reads links yet."
+    for key in _READERS:
+        if (await feature_in(session, rt.settings, place, key)).on:
+            return None
+    names = " and ".join(FEATURES[key].name for key in _READERS)
+    return f"{names} are off for {ws.written}, so nothing reads links yet."
 
 
 def _refusal(refused: LinkRefused, identity: IdentityRef, holder: str) -> str:
