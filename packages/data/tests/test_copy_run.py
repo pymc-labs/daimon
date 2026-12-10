@@ -89,9 +89,8 @@ async def test_a_clean_copy_equals_the_provider(env: CopyEnv) -> None:
     assert await env.stored() == env.world.expected()
     assert (await env.debts()).none() and ends[-1] == "idle"
     assert [e["event"] for e in logs] == [TOOK, "data.copy.run"], "one at the take, one at the end"
-    assert [(e["source"], e["guild"], e["state"]) for e in logs if e["event"] == TOOK] == [
-        (str(env.source), GUILD, "first_copy")
-    ]
+    took = [(e["source"], e["guild"], e["state"], e["worker"]) for e in logs if e["event"] == TOOK]
+    assert took == [(str(env.source), GUILD, "first_copy", "w1")]
     env.clock.advance(NEW_EVERY)
     with capture_logs() as later:
         assert await env.settle() == ["done", "idle"]
