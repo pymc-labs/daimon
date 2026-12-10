@@ -526,3 +526,14 @@ data_copy	ReadReady	ReadReadyNoFirstCopyNotice	violates:NoticeWhileFirstCopy	305
 data_copy	ReadReady	ReadReadySourceFlagStuck	violates:HealthyOpens	~512	-	readiness from the source flag: a finished room never opens beside a stuck one
 data_copy	ReadReady	ReadReadyPostNeedsParent	violates:PostOpens	~2080	-	a post waits for its forum's scan position, which a forum never has
 data_copy	ReadReady	ReadReadyForumClearedByFailure	violates:NoChildOfUnreadable	9937	-	an ordinary failure of the forum's listing clears its no-access fact: the posts read again with no proof
+data_copy	DeleteReview	DeleteReview	clean	505394	-	the rule: hidden at once, the limit survives runs, restarts and lease owners (2 takes), an approval bound to what was shown, a held day never shows again by itself
+data_copy	DeleteReview	DeleteReviewRestage	clean	4995636	-	the same with a day staged twice (1 take): an approval of the first staging never covers the second
+data_copy	DeleteReview	DeleteReviewDirect	violates:LimitSurvivesContinuation	37	-	evidence deletes at once
+data_copy	DeleteReview	DeleteReviewPerRun	violates:LimitSurvivesContinuation	21107	-	the baseline taken at each run: two runs empty the source
+data_copy	DeleteReview	DeleteReviewQuietResets	violates:LimitSurvivesContinuation	17286	-	the baseline taken again after a quiet window: each window halves the copy
+data_copy	DeleteReview	DeleteReviewOrdinaryMark	violates:ReviewNeverReopens	87	-	a hold consumed at a run start like an edit mark: a deleted room reads again
+data_copy	DeleteReview	DeleteReviewByCount	violates:ApprovalOnlyWhatShown	2381	-	an approval by count applies to days the operator never saw
+data_copy	DeleteReview	DeleteReviewByDay	violates:ApprovalOnlyWhatShown	11630	-	an approval by day: a day restored and staged again goes under the old approval
+data_copy	DeleteReview	DeleteReviewNoReconfirm	violates:WrongDeletesBounded	1423	-	an approval without a fresh read deletes days Discord still has
+data_copy	DeleteReview	DeleteReviewBigCap	violates:LimitSurvivesContinuation	464	-	a limit of 200 or a tenth alone: a source under 200 days loses everything
+data_copy	DeleteReview	DeleteReviewNoFence	violates:LimitSurvivesContinuation	55930	-	a stale worker's plan commits after a lease change

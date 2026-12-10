@@ -20,7 +20,8 @@
 # row compares the verdict and a nonzero count; N is the count of a run alone.
 #
 # Verdicts: clean | violates:<Invariant> | violates:<Property> | deadlock | error.
-# TLC reports a temporal violation without naming the property, so the name is
+# TLC names a violated action property ([][A]_v); it reports a temporal violation
+# without naming the property, so the name is
 # taken from the config's PROPERTY/PROPERTIES list, which must then hold exactly
 # one property; otherwise the verdict is violates:temporal(<p1>|<p2>...).
 # One TLC worker per config keeps the state counts reproducible, which is what
@@ -126,6 +127,8 @@ check_row() {
     got=clean
   elif [[ $code -eq 12 ]] && inv=$(grep -oE "Invariant [A-Za-z0-9_]+ is violated" <<<"$out" | head -1) && [[ -n "$inv" ]]; then
     got="violates:$(awk '{print $2}' <<<"$inv")"
+  elif [[ $code -eq 13 ]] && act=$(grep -oE "Action property [A-Za-z0-9_]+ is violated" <<<"$out" | head -1) && [[ -n "$act" ]]; then
+    got="violates:$(awk '{print $3}' <<<"$act")"
   elif [[ $code -eq 13 ]] && grep -q "Temporal properties were violated" <<<"$out"; then
     mapfile -t props < <(properties "$dir/$cfg.cfg")
     if [[ ${#props[@]} -eq 1 ]]; then
