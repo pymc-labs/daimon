@@ -414,7 +414,10 @@ SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p
 _VIEW = """SELECT pg_get_userbyid(c.relowner), array_to_string(c.reloptions, ','),
   (SELECT string_agg(pg_get_userbyid(a.grantee) || '=' || a.privilege_type, ',')
      FROM aclexplode(c.relacl) a WHERE a.grantee <> c.relowner),
-  has_column_privilege(CAST(:r AS name), 'data.chunks'::regclass, 'embedding', 'SELECT')
+  CASE WHEN EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'data.chunks'::regclass
+                      AND attname = 'embedding' AND NOT attisdropped)
+       THEN has_column_privilege(CAST(:r AS name), 'data.chunks'::regclass, 'embedding', 'SELECT')
+  END
   FROM pg_class c WHERE c.oid = to_regclass('data.chunk_search_v')"""
 
 
