@@ -362,7 +362,8 @@ async def test_old_claims_that_never_settle_do_not_starve_a_newer_one(world: Wor
 async def test_no_row_starts_once_the_budget_is_spent(world: World) -> None:
     """Of two claims due, a pass capped at one request sends one. A pass whose budget runs
     out after its first row settles never starts the second; a send cut short settles
-    nothing."""
+    nothing. Each deadline leaves the pass a second for its reads, and the clock or the send
+    then blocks until it has passed: no pass depends on how fast the database answers."""
     pubs = [await publish(world, f"j{i}", f"s{i}") for i in range(3)]
     for i, pub in enumerate(pubs):
         await press(world, pub, Host(), at=timedelta(seconds=i))
@@ -390,7 +391,16 @@ async def test_no_row_starts_once_the_budget_is_spent(world: World) -> None:
     assert (await claim_of(world, pubs[2])).state == "intended"
 
     slow = Host("removed", delay=0.2)
-    done = await redrive(world, slow, td.LEASE * 4, td.Bounds(budget=0.1))
+    cut = loop.time() + 1  # room for the pass's reads before the send, under load
+
+    async def past_the_deadline(slug: str, link: str) -> HostAnswer:
+        time.sleep(max(0.0, cut - loop.time()) + 0.01)  # the send outlasts the pass
+        return await slow(slug, link)
+
+    io = td.Io(past_the_deadline, Told())
+    done = await td.redrive(
+        world.engine, [world.tenant_id], now=lambda: NOW + td.LEASE * 4, io=io, deadline=cut
+    )
     assert slow.sent == ["s2"] and slow.answered == 0 and done.settled == 0
 
 
