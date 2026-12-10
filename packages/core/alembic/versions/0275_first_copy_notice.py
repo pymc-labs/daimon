@@ -1,17 +1,25 @@
 """first_copy_notice: a read says part of its history is still being copied only while the first
-copy of a source it reads has not reached its end.
+copy of a source it reads has not reached its end, and a parent's first listing is part of it.
 
-`data.coverage()` answers `copying` from one fact, `data.still_copying(source)`, the one the
-operator's status reads for its first copy: the source has had no inventory yet, or a recorded
-room or thread is `scanning` (its first scan has not reached `scanned`, the state a room reads
-in) or holds a no-access answer not yet confirmed. A room of the audience in its first scan,
-or a thread under it, is such a room. What the copy does after that is catch-up and is not
-told: a thread found and not yet read, a parent's archived listing, a pass for new messages, a
-daily re-check. A thread found that the bot cannot read is `cannot`, by its own position. The
-other three answers are as before.
+`data.still_copying(source)` is the one fact that a source's first copy has not reached its
+end, read by the operator's status, the order of work and the read's notice alike. It holds
+while the source has had no inventory yet; while a recorded room or thread is `scanning` (its
+first scan has not reached `scanned`, the state a room reads in) or holds a no-access answer
+not yet confirmed; and while a parent's first archived listing is running (`FIRST_LISTING`:
+not yet complete, not held, no access fact), which also covers the threads that listing has
+found and not yet recorded. A listing that cannot complete for now (held for a refusal, a
+page Discord cannot page past, or the bot's want of access) does not keep it true: the read
+tells it by its cause (`cannot` for no access, else `absent`), and the status names it on its
+own line.
 
-It is a contract change: it replaces a function the previous release runs, with the same
-signature and answers. The downgrade puts back the function as `fair_order` made it.
+`data.coverage()` answers `copying` from that fact alone. What the copy does after the first
+copy is catch-up and is not told: a thread found and not yet read, a listing paged again, a
+pass for new messages, a daily re-check. A thread found that the bot cannot read is `cannot`,
+by its own position.
+
+It is a contract change: it replaces two functions the previous release runs, with the same
+signatures; the previous release's order of work reads the wider fact too. The downgrade puts
+back both functions as `fair_order` made them.
 
 Role names take the optional prefix of `data_store` (`alembic -x role_prefix=<p>`).
 
@@ -32,14 +40,38 @@ down_revision: str | None = "0274_erased_accounts"
 branch_labels: str | None = None
 depends_on: str | None = None
 
+#: A parent `l`'s first archived listing is running: not yet complete, not held for any
+#: reason, no no-access answer (`data.parent_state.listing` is the same test), and no
+#: whole-room delete of it that Discord refused twice or more, which holds the listing until
+#: it may be tried again (`fair_order`'s `_DELETE_WAITS`, without its clock). Any other
+#: incomplete listing cannot complete for now and waits: one with a no-access answer is told
+#: as `cannot`, one held for another reason (a refusal, a page Discord cannot page past) as
+#: `absent`, each with its own status line, and a refused delete by its mark.
+FIRST_LISTING = (
+    "NOT l.full_listed AND l.held_reason IS NULL AND l.access IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = l.source_id "
+    "AND m.channel_id = l.parent_id AND m.kind = 'room_delete' AND m.refusals >= 2 "
+    "AND m.refused_at IS NOT NULL)"
+)
+
+_STILL_COPYING = f"""CREATE FUNCTION data.still_copying(_s uuid) RETURNS boolean
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT coalesce((SELECT w.new_due_at IS NULL FROM data.source_work w
+                    WHERE w.source_id = _s), true)
+      OR EXISTS (SELECT 1 FROM data.copy_positions c WHERE c.source_id = _s
+                  AND (c.state = 'scanning' OR c.unconfirmed))
+      OR EXISTS (SELECT 1 FROM data.parent_listings l WHERE l.source_id = _s
+                  AND {FIRST_LISTING})
+$$"""
+
 #: What the audience's rooms of each published, active `rooms` source owe, as four answers,
 #: each decided room by room before they are put together, so one room's cause never hides
 #: another's. `copying`: the source's first copy has not reached its end
 #: (`data.still_copying`). A refused room, a parent with no access, and the threads under it
 #: are `cannot` (and not also `hidden`); a scanned room or day a mark or its parent's mark
 #: hides is `hidden`. A room of the audience with no position and no listing is not in the
-#: copy (`absent`), and so is a parent held by a refusal that is not no-access, or a found
-#: thread Discord refused: the copy has no answer for it yet.
+#: copy (`absent`), and so are the threads of a parent whose listing is held for another
+#: reason and a found thread Discord refused: the copy has no answer for them yet.
 _COVERAGE = """CREATE FUNCTION data.coverage(OUT copying boolean, OUT cannot boolean,
     OUT hidden boolean, OUT absent boolean) LANGUAGE plpgsql STABLE SECURITY DEFINER
   SET search_path = pg_catalog, pg_temp AS $$
@@ -76,6 +108,7 @@ BEGIN
 END $$"""
 
 _COVERAGE_FN = "data.coverage()"
+_STILL = "data.still_copying(uuid)"
 
 
 def _prefix() -> str:
@@ -98,26 +131,30 @@ def _earlier(name: str, sql: str) -> str:
     return found
 
 
-def _make(sql: str) -> None:
-    """The function made again (the login cannot replace one the definer owns, but may drop it
+def _make(signature: str, sql: str, caller: str) -> None:
+    """A function made again (the login cannot replace one the definer owns, but may drop it
     from the schema it owns) and handed to the definer. Who may run it is set while the login
     owns it: the login holds the definer group without INHERIT, so after the hand-over its
     REVOKE and GRANT would change nothing."""
-    p = _prefix()
-    read, definer = f"{p}daimon_data_read", f"{p}daimon_data_definer"
-    op.execute("SET LOCAL lock_timeout = '5s'")
-    op.execute(f"DROP FUNCTION IF EXISTS {_COVERAGE_FN}")
+    definer = f"{_prefix()}daimon_data_definer"
+    op.execute(f"DROP FUNCTION IF EXISTS {signature}")
     op.execute(sql)
-    op.execute(f"REVOKE ALL ON FUNCTION {_COVERAGE_FN} FROM PUBLIC")
-    op.execute(f"GRANT EXECUTE ON FUNCTION {_COVERAGE_FN} TO {read}")
+    op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
+    op.execute(f"GRANT EXECUTE ON FUNCTION {signature} TO {caller}")
     op.execute(f"GRANT CREATE ON SCHEMA data TO {definer}")
-    op.execute(f"ALTER FUNCTION {_COVERAGE_FN} OWNER TO {definer}")
+    op.execute(f"ALTER FUNCTION {signature} OWNER TO {definer}")
     op.execute(f"REVOKE CREATE ON SCHEMA data FROM {definer}")
 
 
 def upgrade() -> None:
-    _make(_COVERAGE)
+    op.execute("SET LOCAL lock_timeout = '5s'")
+    p = _prefix()
+    _make(_STILL, _STILL_COPYING, f"{p}daimon_data_write")
+    _make(_COVERAGE_FN, _COVERAGE, f"{p}daimon_data_read")
 
 
 def downgrade() -> None:
-    _make(_earlier("0266_fair_order", "_COVERAGE"))
+    op.execute("SET LOCAL lock_timeout = '5s'")
+    p = _prefix()
+    _make(_STILL, _earlier("0266_fair_order", "_STILL_COPYING"), f"{p}daimon_data_write")
+    _make(_COVERAGE_FN, _earlier("0266_fair_order", "_COVERAGE"), f"{p}daimon_data_read")
