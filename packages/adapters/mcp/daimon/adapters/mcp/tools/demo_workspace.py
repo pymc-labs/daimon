@@ -43,12 +43,16 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.middleware.capability_gate import capability_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools._channel_policy import executing_agent, refuse_unreadable
+from daimon.adapters.mcp.tools._channel_policy import (
+    ChannelReadPolicy,
+    executing_agent,
+    refuse_unreadable,
+)
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.adapters.mcp.tools._maker import maker_of
 from daimon.adapters.mcp.tools.notebook_undo import undo_notebook
 from daimon.adapters.mcp.tools.receipted import receipted
-from daimon.core.audience import AudienceContext
+from daimon.core.audience import AudienceContext, RoomRule
 from daimon.core.changes import (
     NO_SUCH_CHANGE,
     NOT_FOUND,
@@ -242,10 +246,24 @@ async def caller_of(
     asking = await ports.read_policy(
         runtime, auth, origin_context_id=str(origin.id), resolve_without_seals=True
     )
+    room_rule = _room_rule(runtime, auth, tenant_id, asking)
+
+    async def rebuild(conn: AsyncConnection) -> AudienceContext | None:
+        again = await caller_of(runtime, auth, tool, conn)
+        return None if again is None else again.audience
+
+    return Caller(engine, tenant_id, audience.asker, audience.with_rules(room_rule, rebuild))
+
+
+def _room_rule(
+    runtime: McpRuntime, auth: AuthIdentity, tenant_id: TenantId, asking: ChannelReadPolicy
+) -> RoomRule:
+    """Main's per-room rule for who asks and from where (``asking``), read at the time of use
+    on the read's own connection."""
 
     async def room_rule(conn: AsyncConnection, now: datetime) -> Callable[[RoomKey], bool]:
         with refuse_unreadable():
-            policy = await ports.room_policy(conn, tenant_id, now=now)
+            policy = await runtime.demo.room_policy(conn, tenant_id, now=now)
         # The agent is looked up only while a rule reads it: one the policy read above did
         # not need is looked up against the rule this read is judged by.
         agent = asking.agent
@@ -257,11 +275,7 @@ async def caller_of(
         read = replace(asking, policy=policy, agent=agent)
         return lambda room: read.allows(*_room_place(room))
 
-    async def rebuild(conn: AsyncConnection) -> AudienceContext | None:
-        again = await caller_of(runtime, auth, tool, conn)
-        return None if again is None else again.audience
-
-    return Caller(engine, tenant_id, audience.asker, audience.with_rules(room_rule, rebuild))
+    return room_rule
 
 
 @dataclass
@@ -378,16 +392,24 @@ class _Builds:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class Built:
+    """How ``as_caller`` builds the caller for one call of ``tool`` and answers when it cannot:
+    ``refused`` with no caller, ``exhausted`` once the builds run out; ``reads`` for a read of
+    copied history."""
+
+    tool: str
+    refused: str = NOTHING
+    exhausted: str = MOVING
+    reads: bool = False
+
+
 async def as_caller(
     runtime: McpRuntime,
     auth: AuthIdentity,
     call: CallReceipt,
     use: Callable[[Caller], Awaitable[str]],
-    *,
-    tool: str,
-    refused: str = NOTHING,
-    exhausted: str = MOVING,
-    reads: bool = False,
+    built: Built,
 ) -> str:
     """Run ``use`` for the caller, building the caller again when it meets a moved content
     epoch, directory generation or main's facts; what the stale read gathered is dropped with
@@ -404,6 +426,7 @@ async def as_caller(
     in a wait, the answer is as when the builds run out; met anywhere else,
     ``SEARCH_TOO_WIDE``. A read ends in one ``demo.read`` line, whatever happens. A rename or
     an undo is never cut off mid-change."""
+    tool, refused, exhausted, reads = built.tool, built.refused, built.exhausted, built.reads
     ports = runtime.demo
     start = ports.clock()
     builds = _Builds(ports, tool, call, start, start + ports.deadline_s if reads else None)
@@ -484,7 +507,7 @@ async def read_for_caller(
             call.outcome = "refused"
             return NOT_A_PERIOD
         use = partial(read, call=call, period=period)
-        return await as_caller(runtime, auth, call, use, tool=READ_TOOL, reads=True)
+        return await as_caller(runtime, auth, call, use, Built(READ_TOOL, reads=True))
 
     return await receipted(runtime, auth, READ_TOOL, body)
 
@@ -531,7 +554,7 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
             )  # fmt: skip
             return _said(call, await runtime.demo.run_change(caller.engine, request))
 
-        return await as_caller(runtime, auth, call, rename, tool=RENAME_TOOL, exhausted=NOT_FOUND)
+        return await as_caller(runtime, auth, call, rename, Built(RENAME_TOOL, exhausted=NOT_FOUND))
 
     return await receipted(runtime, auth, RENAME_TOOL, body)
 
@@ -571,7 +594,7 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
             return NO_SUCH if said == _NO_SUCH_RENAME else said
 
         return await as_caller(
-            runtime, auth, call, undo, tool=UNDO_TOOL, refused=NO_SUCH, exhausted=NO_SUCH
+            runtime, auth, call, undo, Built(UNDO_TOOL, refused=NO_SUCH, exhausted=NO_SUCH)
         )
 
     return await receipted(runtime, auth, UNDO_TOOL, body)

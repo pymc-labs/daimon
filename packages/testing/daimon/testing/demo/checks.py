@@ -9,7 +9,7 @@ from typing import Literal
 
 from daimon.core.errors import DaimonError
 
-__all__ = ["CallFailed", "checked"]
+__all__ = ["CallFailed", "checked", "counted"]
 
 
 class CallFailed(DaimonError, AssertionError):
@@ -26,22 +26,24 @@ def checked(
     where: str,
     text: str,
     saved: dict[str, str],
-    times: Mapping[str, int] | None = None,
 ) -> None:
-    """Raise ``CallFailed`` when ``text`` lacks words of ``has``, holds words of ``lacks``, or
-    holds a text of ``times`` other than its count; keep the first group of each ``save``
-    pattern in ``saved``."""
+    """Raise ``CallFailed`` when ``text`` lacks words of ``has`` or holds words of ``lacks``;
+    keep the first group of each ``save`` pattern in ``saved``."""
     for words in has:
         if words not in text:
             raise CallFailed(f"{where}: expected {words!r} in:\n{text}")
     for words in lacks:
         if words in text:
             raise CallFailed(f"{where}: {words!r} must not be in:\n{text}")
-    for words, count in (times or {}).items():
-        if (seen := text.count(words)) != count:
-            raise CallFailed(f"{where}: {words!r} {seen} times, not {count}, in:\n{text}")
     for name, pattern in save.items():
         found = re.search(pattern, text)
         if found is None:
             raise CallFailed(f"{where}: nothing to save as {name!r} in:\n{text}")
         saved[name] = found[1]
+
+
+def counted(times: Mapping[str, int], where: str, text: str) -> None:
+    """Raise ``CallFailed`` unless ``text`` holds each text of ``times`` exactly that often."""
+    for words, count in times.items():
+        if (seen := text.count(words)) != count:
+            raise CallFailed(f"{where}: {words!r} {seen} times, not {count}, in:\n{text}")

@@ -26,7 +26,7 @@ from daimon.adapters.mcp.middleware.not_offered import not_offered
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools._ctx import caller_auth
-from daimon.adapters.mcp.tools.demo_workspace import Caller, as_caller
+from daimon.adapters.mcp.tools.demo_workspace import Built, Caller, as_caller
 from daimon.adapters.mcp.tools.receipted import receipted
 from daimon.core.extend import BaseModel, Binding, FamilyDecl, Item, Loaded, ReadTool
 from daimon.core.features.addon_catalogue import accepted
@@ -149,7 +149,7 @@ async def read_addon(
             return await _read(request, caller, call)
 
         return await as_caller(
-            runtime, auth, call, use, tool=tool.name, refused=NOTHING_HERE, exhausted=CHANGED
+            runtime, auth, call, use, Built(tool.name, refused=NOTHING_HERE, exhausted=CHANGED)
         )
 
     return await receipted(runtime, auth, tool.name, body)

@@ -51,7 +51,7 @@ from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.data_world import StoredReceipt, stored_receipts
-from daimon.testing.demo.checks import CallFailed, checked
+from daimon.testing.demo.checks import CallFailed, checked, counted
 from daimon.testing.demo.copy_side import (
     ComposeWorker,
     CopySide,
@@ -227,11 +227,15 @@ async def _offered(client: Client[StreamableHttpTransport], offered: Offered, wh
 
 
 async def _ask(
-    run: _Run, client: Client[StreamableHttpTransport], turn: Turn, tool: str, args: object
+    run: _Run,
+    client: Client[StreamableHttpTransport],
+    turn: Turn,
+    tool: str,
+    args: Mapping[str, object],
 ) -> CallToolResult:
     """Call ``tool`` as the model does, through the server's `call_tool`; note a refusal."""
     if tool in _LISTED:
-        result = await client.call_tool_mcp(tool, args)  # type: ignore[arg-type]
+        result = await client.call_tool_mcp(tool, dict(args))
     else:
         result = await client.call_tool_mcp("call_tool", {"name": tool, "arguments": args})
     if result.isError:
@@ -286,7 +290,7 @@ async def _call(
     said = ", ".join(f"{name}={value!r}" for name, value in call.args.items())
     where = f"{_where(turn)}: {call.tool}({said})"
     before = await _receipts(run)
-    result = await _ask(run, client, turn, call.tool, dict(call.args))
+    result = await _ask(run, client, turn, call.tool, call.args)
     answer = _text(result)
     if result.isError != bool(call.refused):
         did = "did not refuse" if call.refused else "refused"
@@ -297,7 +301,8 @@ async def _call(
         raise CallFailed(f"{where}: refused otherwise than a tool it does not have:\n{answer}")
     if call.turned_off is not None and not _as_turned_off(result, call.tool, call.turned_off):
         raise CallFailed(f"{where}: refused otherwise than as {call.turned_off} Off:\n{answer}")
-    checked(call.has, call.lacks, call.save, where, answer, run.saved, call.times)
+    checked(call.has, call.lacks, call.save, where, answer, run.saved)
+    counted(call.times, where, answer)
     # The server's own tool search reads nothing of the store, so it leaves no receipt.
     receipted = not call.refused and call.tool not in _LISTED
     own = await _left(run, where, turn, token, before, 1 if receipted else 0)
