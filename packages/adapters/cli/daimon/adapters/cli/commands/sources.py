@@ -1,12 +1,13 @@
-"""`daimon sources start | publish | status | retire | resume | purge`: copy a Discord server
-for Demo chat.
+"""`daimon sources start | publish | status | retire | resume | purge | word-handling`: copy a
+Discord server for Demo chat.
 
 `start` reads the server's rooms through Discord's own address with the deployment's bot
 token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` makes it readable
 at once, each room from the end of its own copy; `status` says where each source stands, with
 no request to Discord. `retire` stops a copy, `resume` copies a retired one again from the
-start, and `purge --confirm <number>` deletes a retired one for good; none of the three asks
-Discord or reads Demo chat. Every line printed lives in `daimon.data.sources.words`. A server's
+start, and `purge --confirm <number>` deletes a retired one for good; `word-handling` changes
+how the copy's words are matched by a search. None of these four asks Discord or reads Demo
+chat. Every line printed lives in `daimon.data.sources.words`. A server's
 copy lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
 workspace, and a `--tenant` naming another is refused before anything is opened. Without
 `--guild`, `status` takes `--tenant`'s workspace.
@@ -38,11 +39,13 @@ from daimon.data.sources.commands import (
     status_json,
     status_text,
 )
+from daimon.data.sources.word_handling import WordHandling, change_word_handling
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 sources_app = typer.Typer(
-    help="Copy a Discord server for Demo chat: start, publish, status, retire, resume, purge.",
+    help="Copy a Discord server for Demo chat: start, publish, status, retire, resume, purge, "
+    "word-handling.",
     cls=TenantLast,
 )
 console = Console(highlight=False, soft_wrap=True)
@@ -225,6 +228,24 @@ def purge_command(
             tenant,
             guild,
             lambda store, ws: lifecycle.purge(store, ws, guild, say=_say_now, confirm=confirm),
+        ),
+        console=console,
+    )
+
+
+@sources_app.command("word-handling")
+def word_handling_command(
+    handling: Annotated[WordHandling, typer.Argument(help="stemmed (the default) or plain.")],
+    guild: Annotated[str, _GUILD_NEEDED],
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+) -> None:
+    """How a search matches the server's words: stemmed finds other forms of a word, plain
+    only the word as written."""
+    run_cli(
+        run_lifecycle(
+            tenant,
+            guild,
+            lambda store, ws: change_word_handling(store, ws, guild, handling, say=_say_now),
         ),
         console=console,
     )

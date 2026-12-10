@@ -23,6 +23,7 @@ from daimon.core.ids import SourceId, TenantId
 from daimon.data.copy import LIVE, Lease, LeaseLost, NotStarted, Store
 from daimon.data.sources import CLOSED, lifecycle
 from daimon.data.sources.plan import SourcePlan, start_discord_source
+from daimon.data.sources.word_handling import WordHandling, change_word_handling
 from daimon.data.store import Publication
 from daimon.testing.copy_env import SETTINGS, Clock, CopyEnv, Hold, Killed, make_copy_env
 from daimon.testing.copy_world import GUILD
@@ -271,7 +272,8 @@ def source_row_statements() -> set[str]:
 async def test_every_writer_of_a_source_takes_its_work_row_first(env: CopyEnv) -> None:
     """One lock order, so no two commands deadlock: each transaction that writes or locks a
     source's row has taken the source's work row before it. Every such statement in the code
-    is run here: start leaving a room out, publish, retire, resume and purge."""
+    is run here: start leaving a room out, publish, a change of word handling, retire, resume
+    and purge."""
     await copied(env)
     transactions: list[list[str]] = []
     current: dict[int, list[str]] = {}
@@ -290,6 +292,7 @@ async def test_every_writer_of_a_source_takes_its_work_row_first(env: CopyEnv) -
         plan = SourcePlan(GUILD, "a server", (), frozenset({"1"}), members_listed=True)
         await start_discord_source(env.app, SETTINGS, env.tenant, plan)
         await env.store().publish(env.tenant, env.source)
+        await change_word_handling(env.app, env.tenant, GUILD, WordHandling.PLAIN, say=ignore)
         await retire(env)
         await lifecycle.resume(env.app, env.tenant, GUILD, say=ignore)
         await retire(env)

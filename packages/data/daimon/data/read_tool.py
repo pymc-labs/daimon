@@ -11,11 +11,12 @@ the caller builds it again. Main's facts are checked again after the last query
 With words to look for it searches instead: the query is embedded first, outside any
 transaction, then one transaction under one read context ranks the readable days by their
 words and, where the database searches by meaning and the query was embedded, by meaning too.
+A period (``since``, ``until``) bounds either read by the days' time.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -24,6 +25,7 @@ from daimon.core.ids import RecordId
 from daimon.data.embed import BadEmbedding, Embedder, checked_embedding
 from daimon.data.store import (
     CHUNKS_VIEW,
+    MAX_QUERY,
     RECORDS_VIEW,
     Coverage,
     Hit,
@@ -44,6 +46,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from structlog.stdlib import BoundLogger, get_logger
 
 __all__ = [
+    "ANY_TIME",
     "COPYING",
     "HIDDEN",
     "MAX_QUERY",
@@ -53,6 +56,7 @@ __all__ = [
     "UNREADABLE",
     "DemoRead",
     "DemoRecord",
+    "Period",
     "notice_lines",
     "read_demo",
     "read_demo_records",
@@ -62,21 +66,22 @@ log: BoundLogger = get_logger(__name__)
 
 MAX_RECORDS = 20
 """The most records one read returns."""
-MAX_QUERY = 500
-"""The most characters of a query a search reads; the rest is left out."""
 
-#: The newest readable records, then each one's readable chunks, both through the views, so the
-#: records and the chunks policies each still decide. A record with no readable chunk is passed
-#: over. The records are sorted on their own and their chunks fetched one record at a time in
-#: that order, so the LIMIT stops the read after the first `n` records with a chunk, instead of
-#: joining and grouping every readable chunk first. The inner sort is by time alone, a cheap key
-#: (a day is stamped with its midnight, so every room's record of a day shares one); the outer
-#: one by title and id within each time, which the LIMIT stops after the first few times. A
-#: subquery with ORDER BY is not pulled up, so both sorts stay below the join and the final
-#: ORDER BY adds none.
+#: The newest readable records in the period, then each one's readable chunks, both through
+#: the views, so the records and the chunks policies each still decide. A record with no
+#: readable chunk is passed over; an open end of the period bounds nothing. The records are
+#: sorted on their own and their chunks fetched one record at a time in that order, so the
+#: LIMIT stops the read after the first `n` records with a chunk, instead of joining and
+#: grouping every readable chunk first. The inner sort is by time alone, a cheap key (a day is
+#: stamped with its midnight, so every room's record of a day shares one); the outer one by
+#: title and id within each time, which the LIMIT stops after the first few times. A subquery
+#: with ORDER BY is not pulled up, so both sorts stay below the join and the final ORDER BY
+#: adds none.
 NEWEST = (
     "SELECT r.id, r.title, c.text FROM (SELECT id, title, occurred_at FROM ("
-    f"SELECT id, title, occurred_at FROM {RECORDS_VIEW} ORDER BY occurred_at DESC) t "
+    f"SELECT id, title, occurred_at FROM {RECORDS_VIEW} "
+    "WHERE occurred_at >= coalesce(:since, '-infinity'::timestamptz) "
+    "AND occurred_at < coalesce(:until, 'infinity'::timestamptz) ORDER BY occurred_at DESC) t "
     "ORDER BY occurred_at DESC, title, id) r CROSS JOIN LATERAL ("
     f"SELECT string_agg(text, '' ORDER BY ord) AS text FROM {CHUNKS_VIEW} "
     "WHERE record_id = r.id HAVING count(*) > 0) c "
@@ -106,6 +111,19 @@ def notice_lines(found: Coverage) -> tuple[str, ...]:
         )
         if owed
     )
+
+
+@dataclass(frozen=True, slots=True)
+class Period:
+    """The days a read keeps to, by their time: from ``since`` (included) to ``until`` (not
+    included); either may be open. Both carry a time zone, and ``since`` comes first."""
+
+    since: datetime | None = None
+    until: datetime | None = None
+
+
+ANY_TIME = Period()
+"""Every day, whatever its time."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,19 +161,19 @@ async def read_demo(
     *,
     limit: int = MAX_RECORDS,
     query: str | None = None,
+    period: Period = ANY_TIME,
     embedder: Embedder | None = None,
-    clock: Callable[[], datetime] | None = None,
 ) -> DemoRead:
     """The records the asker may read from where they ask, at most ``limit`` (1 to
     ``MAX_RECORDS``), and what the copy still owes the rooms the conversation's audience may
     read, in one transaction under one read context, on every branch. With no ``query`` (or a
-    blank one), the newest, with their text. With one, the days that match it best, each with
-    the part that matched: the matches by words first, then the matches by meaning not already
-    there, where the database searches by meaning and ``embedder`` embedded the query. A query
-    that cannot be embedded, or a search by meaning the database fails, is logged and the
-    matches by words returned. ``clock`` tells the time at each check of main's facts
-    (default: the audience's own clock). With no audience nothing is read and nothing is said
-    about the copy."""
+    blank one), the newest, with their text. With one (its first ``MAX_QUERY`` characters), the
+    days that match it best, each with the part that matched: the matches by words first, then
+    the matches by meaning not already there, where the database searches by meaning and
+    ``embedder`` embedded the query. A query that cannot be embedded, or a search by meaning
+    the database fails, is logged and the matches by words returned. Either read keeps to the
+    days in ``period``. Main's facts are checked at the audience's own time (``use_time``).
+    With no audience nothing is read and nothing is said about the copy."""
     if audience is None:
         return DemoRead([], Coverage())
     limit = max(1, min(limit, MAX_RECORDS))
@@ -163,26 +181,31 @@ async def read_demo(
     embedding = await _embedded(embedder, words) if words else None
     async with stale_reads(), engine.begin() as conn:
         by_meaning = embedding is not None and await has_vector_search(conn)
-        async with read_for(conn, audience, clock=clock or audience.use_time):
-            return await _read(conn, limit, words, embedding if by_meaning else None)
+        async with read_for(conn, audience, clock=audience.use_time):
+            return await _read(conn, limit, words, period, embedding if by_meaning else None)
 
 
 async def _read(
-    conn: AsyncConnection, limit: int, words: str, embedding: Sequence[float] | None
+    conn: AsyncConnection,
+    limit: int,
+    words: str,
+    period: Period,
+    embedding: Sequence[float] | None,
 ) -> DemoRead:
     """The read itself, under the open context: the newest days, or the matches of ``words``,
     then what the copy still owes, asked before and after the content."""
     before = await coverage(conn)  # kept: a room may open between the queries below
     if not words:
-        # As the two searches run (`data.search_text`): at a few hundred thousand days the
+        # As the searches run (`data.search_words`): at a few hundred thousand days the
         # planner prices this read past jit_above_cost, and compiling it costs more than it
         # saves. For this transaction only; the pooled connection keeps its default.
         await conn.execute(text("SET LOCAL jit = off"))
-        result = await conn.execute(text(NEWEST), {"n": limit})
+        bounds = {"since": period.since, "until": period.until}
+        result = await conn.execute(text(NEWEST), {"n": limit, **bounds})
         rows = [_Row.model_validate(row, from_attributes=True) for row in result]
         records = [DemoRecord(row.id, row.title, row.text) for row in rows]
         return DemoRead(records, before.with_(await coverage(conn)))
-    hits = await rank_text(conn, words, limit=limit)
+    hits = await rank_text(conn, words, limit=limit, since=period.since, until=period.until)
     if embedding is not None:
         hits = _merged(hits, await _by_meaning(conn, embedding, limit), limit)
     found = before.with_(await coverage(conn))
@@ -195,12 +218,12 @@ async def read_demo_records(
     *,
     limit: int = MAX_RECORDS,
     query: str | None = None,
+    period: Period = ANY_TIME,
     embedder: Embedder | None = None,
-    clock: Callable[[], datetime] | None = None,
 ) -> list[DemoRecord]:
     """The records of `read_demo`, without what the copy still owes."""
     read = await read_demo(
-        engine, audience, limit=limit, query=query, embedder=embedder, clock=clock
+        engine, audience, limit=limit, query=query, period=period, embedder=embedder
     )
     return read.records
 

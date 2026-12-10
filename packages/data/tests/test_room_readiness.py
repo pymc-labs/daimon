@@ -41,11 +41,8 @@ from daimon.data.store import (
     StoreRefused,
     coverage,
     current_epochs,
-    embed_pending,
-    has_vector_search,
     open_generic,
     rank_text,
-    rank_vectors,
     read_for,
     reader_role,
     replace_record,
@@ -54,7 +51,6 @@ from daimon.data.store import (
     visible_to,
     write_record,
 )
-from daimon.data.store.search import VECTOR_SEARCH, vector_literal
 from daimon.testing.copy_env import CopyEnv, Hold, make_copy_env
 from daimon.testing.copy_world import GUILD, Room
 from daimon.testing.data_template import (
@@ -67,7 +63,6 @@ from daimon.testing.data_template import (
     superuser,
 )
 from daimon.testing.data_world import FRESH_UNTIL, DataDb, main_publishes, open_bound
-from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.migrations import load_migration
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -744,16 +739,23 @@ def plain(env: CopyEnv, name: str, payload: Mapping[str, object], room: RoomKey)
 #: The relations of `data` the reader role may select that are not content: main's rows,
 #: each filtered to the workspace. Every other one is a content reader, read below directly.
 WORKSPACE = {m.removeprefix("data.") for m in MAIN_VIEWS}
-#: The functions the reader role may run, by signature: the context's, and the two searches,
-#: each read below through its product entry. A new one, or a new overload, fails until it is
-#: declared here and read.
+#: The functions the reader role may run, by signature: the context's, and the searches, each
+#: read below (the search by words through its product entry). A new one, or a new overload,
+#: fails until it is declared here and read.
 CONTEXT = {
     "data.ctx_workspace()",
     "data.ctx_acls()",
     "data.coverage()",
     "data.ctx_main_fresh_until()",
 }
-SEARCH = {"data.search_text(text,integer)", "data.search_vectors(text,integer)"}
+SEARCH = {
+    "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)",
+    "data.search_text(text,integer)",
+    "data.search_vectors(text,integer)",
+}
+#: The previous release's search by meaning, where the migrate step made it: it reads no
+#: relation and answers no row, so it neither shows a day nor needs a read context to refuse.
+READS_NOTHING = "data.search_vectors(text,integer)"
 SHARED = "a lantern was lit"
 
 
@@ -795,21 +797,19 @@ async def test_every_reader_is_found_from_the_catalog(env: CopyEnv) -> None:
     """The contract over every reader. What the reader role may select or run in `data` is read
     from the catalog (functions by signature); every relation but main's workspace views is a
     content reader and is read directly for the records it shows, the chunk views by their own
-    record ids. Seven days hold the same words and are embedded; each reader and both searches
-    answer with exactly the two that are open, and with none once the source is retired: not a
+    record ids. Seven days hold the same words; each reader and each search answers with
+    exactly the two that are open, and with none once the source is retired: not a
     room still being copied, a deleted day, a day whose delete Discord refused to check, a room
     the bot cannot read, or a thread of it. Every function that reads the read context finds
     it by the backend's pid, so none may run in a parallel worker. `read_demo` says what is
-    missing."""
+    missing. The previous release's search by meaning, where there is one, answers nothing
+    (``READS_NOTHING``)."""
     a, b = channel(env, "a", D1, words=SHARED), channel(env, "b", D1, words=SHARED)
     c = channel(env, "c", D1, D2, D3, words=SHARED)
     parent = channel(env, "p", D1, words=SHARED)
     side = thread(env, parent, "t", D1, words=SHARED)
     await env.settle()
     await publish(env)
-    vectors = await has_vector_search_in(env)
-    if vectors:
-        assert await embed_pending(env.app, MadeUpEmbedder(), env.tenant, limit=100) > 0
     async with env.app.begin() as conn:
         names = {r.id: r.title for r in await stored_records(conn, env.tenant, env.source)}
     relations, functions, parallel = await readers(env)
@@ -820,12 +820,11 @@ async def test_every_reader_is_found_from_the_catalog(env: CopyEnv) -> None:
     content = {r: column for r, column in relations.items() if r not in WORKSPACE}
     assert {"records_v", "chunks_v"} <= set(content)
     rooms = [a, b, c, parent]
-    query = (await MadeUpEmbedder().embed([SHARED]))[0]
     every = {title(r, d) for r, d in ((a, D1), (b, D1), (c, D1), (c, D2), (c, D3))} | {
         title(parent, D1),
         title(side, D1),
     }
-    answers = await content_answers(env, rooms, content, query, vectors, names)
+    answers = await content_answers(env, rooms, content, functions, names)
     assert answers == dict.fromkeys(answers, every)
     await env.sql(
         "UPDATE data.copy_positions SET state = 'scanning' WHERE channel_id = :c", c=b.channel_id
@@ -834,13 +833,13 @@ async def test_every_reader_is_found_from_the_catalog(env: CopyEnv) -> None:
     await mark(env, "delete", c.channel_id, D2, refused=True)
     await cannot_read(env, parent)
     open_days = {title(a, D1), title(c, D3)}
-    answers = await content_answers(env, rooms, content, query, vectors, names)
+    answers = await content_answers(env, rooms, content, functions, names)
     assert answers == dict.fromkeys(answers, open_days)
     read = await read_tool.read_demo(env.app, audience_of(env, [r.holder for r in rooms]))
     assert {r.title for r in read.records} == open_days
     assert read.notice() == (COPYING, UNREADABLE, HIDDEN)
     await env.sql("UPDATE data.sources SET publication = 'retired' WHERE id = :s")
-    answers = await content_answers(env, rooms, content, query, vectors, names)
+    answers = await content_answers(env, rooms, content, functions, names)
     assert answers == dict.fromkeys(answers, set[str]())
 
 
@@ -902,14 +901,17 @@ async def test_every_reader_refuses_a_read_main_has_left(env: CopyEnv, left: str
     await env.settle()
     await publish(env)
     relations, functions, _ = await readers(env)
-    query = vector_literal((await MadeUpEmbedder().embed([SHARED]))[0])
+    query = "lantern"
     calls = {
         "data.coverage()": "SELECT * FROM data.coverage()",
         "data.ctx_workspace()": "SELECT data.ctx_workspace()",
         "data.ctx_acls()": "SELECT data.ctx_acls()",
         "data.ctx_main_fresh_until()": "SELECT * FROM data.ctx_main_fresh_until()",
-        "data.search_text(text,integer)": "SELECT * FROM data.search_text('lantern', 5)",
-        "data.search_vectors(text,integer)": "SELECT * FROM data.search_vectors(:q, 5)",
+        "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)": (
+            "SELECT * FROM data.search_words(:q, 5)"
+        ),
+        "data.search_text(text,integer)": "SELECT * FROM data.search_text(:q, 5)",
+        READS_NOTHING: "SELECT * FROM data.search_vectors(:q, 5)",
     }
     assert functions <= set(calls), f"a reader function no case calls: {functions - set(calls)}"
     statements = {
@@ -944,27 +946,24 @@ async def test_every_reader_refuses_a_read_main_has_left(env: CopyEnv, left: str
 
     want = {"held": None, "moved": "DA003", "lapsed": "DA003", "unbound": "DA001"}
     got = {reader: await answer(sql) for reader, sql in statements.items()}
-    assert got == dict.fromkeys(statements, (want | THROUGH_READ_FOR)[left])
+    refused = (want | THROUGH_READ_FOR)[left]
+    expected = {r: None if r == READS_NOTHING and left in want else refused for r in statements}
+    assert got == expected
     opened = list(statements.values()) if left == "expired while reading" else []
     assert started == opened, "a statement of a read refused at its open started"
-
-
-async def has_vector_search_in(env: CopyEnv) -> bool:
-    async with env.app.connect() as conn:
-        return await has_vector_search(conn)
 
 
 async def content_answers(
     env: CopyEnv,
     rooms: Sequence[Room],
     content: dict[str, str],
-    query: Sequence[float],
-    vectors: bool,
+    functions: set[str],
     names: dict[RecordId, str],
 ) -> dict[str, set[str]]:
     """The titles of the records each content relation and each search answers with, for a
     reader who holds `rooms`, in one read context: a relation by the record ids it shows
-    itself. The search by meaning only where the database has it."""
+    itself, the search by words through its product entry and the previous release's by its
+    own name; the one that reads nothing answers nothing."""
     held = {room_holder(r.holder) for r in rooms}
     async with env.app.begin() as conn:
         epochs = await current_epochs(conn, env.tenant)
@@ -975,9 +974,12 @@ async def content_answers(
             got[relation] = (
                 await conn.execute(text(f"SELECT {column} FROM data.{relation}"))
             ).scalars()
-        got["search_text"] = [h.id for h in await rank_text(conn, "lantern", limit=20)]
-        if vectors:
-            got["search_vectors"] = [h.id for h in await rank_vectors(conn, query, limit=20)]
+        got["search_words"] = [h.id for h in await rank_text(conn, "lantern", limit=20)]
+        old = await conn.execute(text("SELECT record_id FROM data.search_text('lantern', 20)"))
+        got["search_text"] = old.scalars()
+        if READS_NOTHING in functions:
+            nothing = await conn.execute(text("SELECT * FROM data.search_vectors('', 20)"))
+            assert nothing.all() == [], "the previous release's search by meaning answers nothing"
         return {reader: {names[RecordId(i)] for i in ids} for reader, ids in got.items()}
 
 
@@ -998,52 +1000,32 @@ c AS (
   SELECT gen_random_uuid(), id, tenant_id, source_id, kind, acl, occurred_at, 0, 'seeded' FROM r)
 INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind)
 SELECT source_id, tenant_id, payload->>'channel', CAST(payload->>'day' AS date), 'edit' FROM r"""
-_EMBED_SEEDED = """UPDATE data.chunks SET embedding = (SELECT embedding FROM data.chunks
-  WHERE source_id = :s AND embedding IS NOT NULL LIMIT 1) WHERE source_id = :s AND embedding IS NULL"""
 
 
 async def test_the_reads_price_the_room_rule_once_not_once_per_day(env: CopyEnv) -> None:
-    """As planned, the newest read and the search by meaning, as the reader role over a few
-    thousand days, stay under the cost at which Postgres compiles a query. The rule is a key
-    `IN` an uncorrelated subquery, priced once; written as a correlated `EXISTS` it is priced
-    once per record, which takes both reads past that cost. As run, the newest read reads the
-    chunks of the days it returns and no others (one chunk a day here), and it runs with JIT
-    off, as the searches do, since a larger store prices it past that cost all the same."""
+    """As planned, the newest read, as the reader role over a few thousand days, stays under the
+    cost at which Postgres compiles a query. The rule is a key `IN` an uncorrelated subquery,
+    priced once; written as a correlated `EXISTS` it is priced once per record, which takes the
+    read past that cost. As run, it reads the chunks of the days it returns and no others (one
+    chunk a day here), and it runs with JIT off, as the searches do, since a larger store
+    prices it past that cost all the same."""
     rooms = [channel(env, name, D1, D2, D3) for name in ("a", "b", "c")]
     await env.settle()
     await publish(env)
-    vectors = await has_vector_search_in(env)
-    if vectors:
-        assert await embed_pending(env.app, MadeUpEmbedder(), env.tenant, limit=100) > 0
     await env.sql(_SEED, n=COPIES)
-    if vectors:
-        await env.sql(_EMBED_SEEDED)
     async with env.owner.begin() as conn:
         for table in ("records", "chunks", "day_marks", "copy_positions"):
             await conn.execute(text(f"ANALYZE data.{table}"))
-    reads: dict[str, tuple[str, dict[str, object]]] = {
-        "newest": (read_tool.NEWEST, {"n": read_tool.MAX_RECORDS})
-    }
+    newest, args = read_tool.NEWEST, {"n": read_tool.MAX_RECORDS, **ANY_TIME}
     held = {room_holder(r.holder) for r in rooms}
     async with env.app.begin() as conn:
-        if vectors:
-            body = await conn.execute(
-                text("SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure(:f)"),
-                {"f": VECTOR_SEARCH},
-            )
-            search = body.scalar_one().replace("search_vectors.q", "CAST(:q AS text)")
-            search = search.replace("greatest(lim, 0)", "greatest(:n, 0)")
-            query = vector_literal((await MadeUpEmbedder().embed([SHARED]))[0])
-            reads["meaning"] = (search, {"q": query, "n": read_tool.MAX_RECORDS})
         epochs = await current_epochs(conn, env.tenant)
         visible = await visible_to(conn, env.tenant, held)
         await open_bound(conn, env.tenant, visible, epochs)
         jit = float((await conn.execute(text("SELECT current_setting('jit_above_cost')"))).scalar())
-        for name, (sql, args) in reads.items():
-            plan = (await conn.execute(text(f"EXPLAIN (FORMAT JSON) {sql}"), args)).scalar()
-            assert plan[0]["Plan"]["Total Cost"] < jit, f"the {name} read is priced past JIT"
-        sql, args = reads["newest"]
-        plan = (await conn.execute(text(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}"), args)).scalar()
+        plan = (await conn.execute(text(f"EXPLAIN (FORMAT JSON) {newest}"), args)).scalar()
+        assert plan[0]["Plan"]["Total Cost"] < jit, "the newest read is priced past JIT"
+        plan = (await conn.execute(text(f"EXPLAIN (ANALYZE, FORMAT JSON) {newest}"), args)).scalar()
         assert chunks_read(plan[0]["Plan"]) <= read_tool.MAX_RECORDS, "it read every day's chunks"
     asked = audience_of(env, [r.holder for r in rooms])
     with pytest.MonkeyPatch.context() as patch:
@@ -1065,6 +1047,8 @@ def chunks_read(node: Mapping[str, object]) -> float:
     return own + sum(chunks_read(n) for n in below)
 
 
+#: The newest read's period, left open.
+ANY_TIME = {"since": None, "until": None}
 #: The newest read as one join: every readable chunk joined to its readable day and grouped.
 JOINED_NEWEST = (
     "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text "
@@ -1106,7 +1090,7 @@ async def test_the_newest_read_answers_as_one_join_of_every_readable_chunk(env: 
             await open_bound(conn, env.tenant, visible, epochs)
             for n in (2, read_tool.MAX_RECORDS):
                 newest, joined = [
-                    [tuple(row) for row in await conn.execute(text(sql), {"n": n})]
+                    [tuple(row) for row in await conn.execute(text(sql), {"n": n, **ANY_TIME})]
                     for sql in (read_tool.NEWEST, JOINED_NEWEST)
                 ]
                 assert newest == joined, ([r.key for r in held], n)

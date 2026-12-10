@@ -6,10 +6,11 @@ under main's facts) or ``open_generic``, which write the transaction's read cont
 to the read role, so Postgres itself hides every row whose access expression the context does
 not list.
 
-A search ranks only what a read would show: ``rank_text`` by words, and ``rank_vectors`` by
-meaning where the migrate step added it (``install_optional``, ``has_vector_search``), each in a
-transaction whose read context is open. Embeddings are written after a record is stored
-(``embed_pending``).
+A search ranks only what a read would show: ``rank_text`` by words, through the one protected
+relation, in a transaction whose read context is open; it refuses a request the store will not
+run (``SearchRefused``). The previous release's search by meaning (``rank_vectors``) answers
+nothing where that relation is migrated (``install_optional``, ``has_vector_search``).
+Embeddings are written after a record is stored (``embed_pending``).
 
 Main's tables that a read's rules need are read through views in `data` (``MAIN_VIEWS``),
 each named on its own and showing only the columns those rules read, for the workspace the
@@ -49,7 +50,9 @@ from daimon.data.store.read import (
     visible_to,
 )
 from daimon.data.store.search import (
+    MAX_QUERY,
     Hit,
+    SearchRefused,
     has_vector_search,
     rank_text,
     rank_vectors,
@@ -76,6 +79,7 @@ __all__ = [
     "CHAT_WINDOW",
     "CHUNKS_VIEW",
     "MAIN_VIEWS",
+    "MAX_QUERY",
     "RECORDS_VIEW",
     "RELEASE_INPUTS",
     "DataLoginError",
@@ -90,6 +94,7 @@ __all__ = [
     "RecordIn",
     "RecordKind",
     "ResolveMode",
+    "SearchRefused",
     "SearchSetupError",
     "SourceStatus",
     "StaleRead",

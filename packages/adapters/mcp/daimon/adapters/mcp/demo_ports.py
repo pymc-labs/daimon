@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.data.demo_edit import NewTitle, TitleState
     from daimon.data.embed import Embedder
-    from daimon.data.read_tool import DemoRead
+    from daimon.data.read_tool import DemoRead, Period
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = ["READ_DEADLINE_S", "DemoPorts", "Retry"]
@@ -93,8 +93,8 @@ class RoomPolicy(Protocol):
 
 
 class ReadDemo(Protocol):
-    """The stored days an audience reads, or those that match a query, and what the copy still
-    owes it (`read_demo`)."""
+    """The stored days an audience reads, or those that match a query, in a period, and what
+    the copy still owes it (`read_demo`)."""
 
     async def __call__(
         self,
@@ -103,8 +103,8 @@ class ReadDemo(Protocol):
         *,
         limit: int = 20,
         query: str | None = None,
+        period: Period = ...,
         embedder: Embedder | None = None,
-        clock: Callable[[], datetime] | None = None,
     ) -> DemoRead: ...
 
 

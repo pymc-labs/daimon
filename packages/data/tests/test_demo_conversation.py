@@ -149,10 +149,9 @@ def _errors(log: Path) -> list[str]:
 async def test_the_scripted_conversation_holds_against_a_booted_server(booted: Booted) -> None:
     """Each path is proved by an answer only it gives. A search for "budget", one day, gives
     the day the word is in: the made-up vectors alone rank another day first, and a plain read
-    lists another first. A search for "quarterly outlook", whose words are in no day, gives the
-    day the made-up vectors rank first, which is neither a plain read's first nor nothing: so
-    the vector ranking ran. The made-up embedder ranks by a hash of the text, not by meaning.
-    bob cannot undo alice's rename of a day he reads, asked where she made it; she then can."""
+    lists another first. A search for "quarterly outlook", whose words are in no day, finds
+    nothing, though the server has an embedder: a search is by words only. bob cannot undo
+    alice's rename of a day he reads, asked where she made it; she then can."""
     held = await converse(
         Script.load(), database_url=booted.owner_url, secret=SECRET, url=booted.mcp_url
     )

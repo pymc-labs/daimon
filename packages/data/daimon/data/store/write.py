@@ -171,12 +171,16 @@ async def write_record(conn: AsyncConnection, record: RecordIn) -> int:
 
 
 async def _write_chunks(conn: AsyncConnection, record: RecordIn, acl: int) -> None:
-    """Each chunk carries its record's workspace, source, kind, expression and time."""
+    """Each chunk carries its record's workspace, source, kind, expression and time, and the
+    word handling its source names, which its stored words are built by. The source's row is
+    held shared until the write commits, so a change of the handling waits for it and then
+    finds its chunks (`daimon.data.sources.word_handling`)."""
     for ord_, chunk in enumerate(record.chunks):
         await conn.execute(
             text(
                 "INSERT INTO data.chunks (id, record_id, tenant_id, source_id, kind, acl, "
-                "occurred_at, ord, text) VALUES (:i, :r, :t, :s, :k, :a, :o, :d, :x)"
+                "occurred_at, ord, text, word_handling) SELECT :i, :r, :t, s.id, :k, :a, :o, "
+                ":d, :x, s.word_handling FROM data.sources s WHERE s.id = :s FOR SHARE"
             ),
             {
                 "i": uuid.uuid5(record.id, str(ord_)),

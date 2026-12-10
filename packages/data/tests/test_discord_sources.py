@@ -758,6 +758,10 @@ def _commands_with_guild_and_tenant() -> list[str]:
     return found
 
 
+#: What a command needs besides its options.
+_ARGUMENTS: dict[str, list[str]] = {"word-handling": ["plain"]}
+
+
 class _Opened(Exception):
     """The command went on to read the deployment's settings."""
 
@@ -776,12 +780,12 @@ def test_a_sources_command_refuses_a_workspace_that_is_not_the_servers_own(
     server's own."""
     monkeypatch.setattr(sources_cli, "load_settings", _opened)
     own, other = discord_workspace(GUILD), uuid.uuid4()
-    run = CliRunner().invoke
-    refused = run(sources_cli.sources_app, [name, "--guild", GUILD, "--tenant", str(other)])
+    run, given = CliRunner().invoke, [name, *_ARGUMENTS.get(name, [])]
+    refused = run(sources_cli.sources_app, [*given, "--guild", GUILD, "--tenant", str(other)])
     assert refused.exit_code == 1
     assert refused.output == (
         f"✗ Server {GUILD} is copied only into its own team, {own}, not {other}. "
         "Leave out --tenant to use the server's own team.\n"
     )
-    taken = run(sources_cli.sources_app, [name, "--guild", GUILD, "--tenant", str(own).upper()])
+    taken = run(sources_cli.sources_app, [*given, "--guild", GUILD, "--tenant", str(own).upper()])
     assert isinstance(taken.exception, _Opened)

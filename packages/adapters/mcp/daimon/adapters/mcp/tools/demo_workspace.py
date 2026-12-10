@@ -24,7 +24,7 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 
 import structlog
@@ -49,7 +49,7 @@ from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, 
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
-from daimon.data.read_tool import COPYING, NOT_COPIED_YET
+from daimon.data.read_tool import COPYING, MAX_QUERY, NOT_COPIED_YET, Period
 from daimon.data.store import MainMoved, StaleRead
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -60,6 +60,8 @@ __all__ = [
     "NOTHING",
     "NO_MATCH",
     "NO_SUCH_RENAME",
+    "NOT_A_PERIOD",
+    "QUERY_SHORTENED",
     "REFRESHING",
     "SEARCH_TOO_WIDE",
     "Caller",
@@ -86,6 +88,14 @@ SEARCH_TOO_WIDE = (
     "That search took too long, so nothing was returned. Ask again for a shorter period, "
     "for example one month."
 )
+QUERY_SHORTENED = "The request was long, so only its first part was searched."
+NOT_A_PERIOD = (
+    "since or until was not a date like 2026-03-01, or since came after until. Correct the "
+    "argument and call again. If the person's period is unclear (for example 'last spring'), "
+    "ask them which days they mean, in their own words."
+)
+"""The answer to a period the agent wrote wrong: the agent repairs it, and asks the person
+only when the period they named is unclear."""
 NO_SUCH_RENAME = NO_SUCH_CHANGE.format(noun=RENAME_NOUN)
 """The undo's one answer for a rename that is missing, someone else's or unreadable here, for
 a malformed number and for retries that ran out, as the change runner words it."""
@@ -357,26 +367,59 @@ async def _as_caller(
             builds.log(TenantId(auth.tenant_id))
 
 
+def _period(since: str | None, until: str | None) -> Period | None:
+    """The days from ``since`` to ``until``, both included, each a date like 2026-03-01 read
+    as midnight UTC; either may be left out. None when one is not a date or ``since`` comes
+    after ``until``."""
+
+    def day(raw: str | None, after: int) -> datetime | None:
+        if not raw or not raw.strip():
+            return None
+        return datetime.combine(
+            date.fromisoformat(raw.strip()) + timedelta(days=after), time(), UTC
+        )
+
+    try:
+        start, end = day(since, 0), day(until, 1)
+    except (ValueError, OverflowError):
+        return None
+    if start is not None and end is not None and start >= end:
+        return None
+    return Period(start, end)
+
+
 async def read_for_caller(
-    runtime: McpRuntime, auth: AuthIdentity, limit: int = 5, query: str | None = None
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    limit: int = 5,
+    query: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
 ) -> str:
     """What the caller's turn may read: each day's title, then its messages; with a ``query``,
-    the days that match it, each with the part that matched."""
-    searching = bool(query and query.strip())
+    the days that match it, each with the part that matched; with ``since`` or ``until``, only
+    the days in that period (`_period`)."""
+    period = _period(since, until)
+    if period is None:
+        return NOT_A_PERIOD
+    words = (query or "").strip()
 
     async def read(caller: Caller) -> str:
         found = await runtime.demo.read(
             caller.engine,
             caller.audience,
             limit=limit,
-            query=query,
+            query=words,
+            period=period,
             embedder=runtime.data_embedder,
         )
         lines = list(found.notice())
+        if len(words) > MAX_QUERY:
+            lines.append(QUERY_SHORTENED)
         if found.records:
             body = "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
             return "\n\n".join([body, "\n".join(lines)]) if lines else body
-        if searching:
+        if words:
             lines.insert(0, NO_MATCH)
         elif found.coverage.copying:  # the cause first, then that nothing is copied yet
             lines.insert(lines.index(COPYING) + 1, NOT_COPIED_YET)
@@ -448,21 +491,35 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     if runtime.data_engine is None:
         return
 
-    async def read_demo_records(ctx: Context, limit: int = 5, query: str | None = None) -> str:
+    async def read_demo_records(
+        ctx: Context,
+        limit: int = 5,
+        query: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> str:
         """Read saved days of the demo chat that the person asking may read here.
 
         With `query` (words to look for, such as "the launch budget"), returns the days
         that match best, best first, each as a title line and the part that matched.
-        Without it, returns the newest days, each as a title line and its messages. At
-        most `limit` days (up to 20). Each title line ends with the day's number in
-        brackets, for `rename_demo_record`: speak of a day by its title, never by its
-        number. In a room it shows only what everyone in the room may read; in the
-        person's own direct messages with Daimon, all they may read. Lines after the days
-        say what part of the history is missing here, for example that part is still being
-        copied: say them in your answer. If nothing comes back, say that nothing they may
-        read here matches, or that nothing in the demo chat is readable for them here.
+        A match may be another form of the word ("deploy" finds "deployed"), and a name
+        that is also a word can match the word. Without it, returns the newest days, each
+        as a title line and its messages. At most `limit` days (up to 20). Each title line
+        ends with the day's number in brackets, for `rename_demo_record`: speak of a day by
+        its title, never by its number. In a room it shows only what everyone in the room
+        may read; in the person's own direct messages with Daimon, all they may read. Lines
+        after the days say what part of the history is missing here, for example that part
+        is still being copied: say them in your answer. If nothing comes back, say that
+        nothing they may read here matches, or that nothing in the demo chat is readable
+        for them here.
+
+        If the person names a period (a month, "since March", "last week"), pass its
+        first and last day as `since` and `until`, dates like 2026-03-01; both days are
+        included. Do not invent a period they did not name. If the answer says the search
+        took too long, ask which period matters.
         """
-        return await read_for_caller(runtime, await caller_auth(ctx), limit, query)
+        auth = await caller_auth(ctx)
+        return await read_for_caller(runtime, auth, limit, query, since, until)
 
     async def rename_demo_record(ctx: Context, day: str, title: str) -> str:
         """Give a saved day of the demo chat a new title, for the person asking.

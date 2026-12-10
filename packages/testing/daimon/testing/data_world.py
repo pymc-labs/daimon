@@ -6,12 +6,12 @@ imported here for its type alone."""
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection, Mapping, Sequence, Set
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from daimon.core.audience import PUBLIC, AccessExpr, scope
+from daimon.core.audience import PUBLIC, AccessExpr, AudienceContext, scope
 from daimon.core.directory import claim_publication, record_main_set
 from daimon.core.ids import HolderKey, RecordId, SourceId, TenantId
 from daimon.data.store import (
@@ -60,6 +60,8 @@ class Written:
 
 #: Main's room facts are fresh past every test's clock unless a test says otherwise.
 FRESH_UNTIL = datetime(2100, 1, 1, tzinfo=UTC)
+#: The day a written record is of, unless a test says otherwise.
+DAY = datetime(2026, 12, 1, tzinfo=UTC)
 
 _MAIN_PUBLISHES = (
     "INSERT INTO discord_audience_state (tenant_id, complete, generation, fresh_until, "
@@ -127,6 +129,7 @@ class World:
         source_id: SourceId | None = None,
         title: str = "day",
         chunks: tuple[str, ...] = ("hello",),
+        occurred_at: datetime = DAY,
     ) -> Written:
         record = RecordIn(
             id=RecordId(uuid.uuid4()),
@@ -137,7 +140,7 @@ class World:
             title=title,
             payload={"room": "general"},
             chunks=chunks,
-            occurred_at=datetime(2026, 12, 1, tzinfo=UTC),
+            occurred_at=occurred_at,
         )
         async with self.engine.begin() as conn:
             acl = await write_record(conn, record)
@@ -147,6 +150,13 @@ class World:
         """The expressions a reader holding ``held`` may see, as the store works them out."""
         async with self.engine.begin() as conn:
             return await visible_to(conn, self.tenant_id, held)
+
+
+def on_clock(audience: AudienceContext, now: Callable[[], datetime]) -> AudienceContext:
+    """``audience`` whose own time (``use_time``, which a read checks main's facts at) is
+    ``now()``."""
+    start = audience.at
+    return replace(audience, clock=lambda: (now() - start).total_seconds(), built=0.0)
 
 
 def reads(expr: AccessExpr, held: Set[HolderKey]) -> bool:

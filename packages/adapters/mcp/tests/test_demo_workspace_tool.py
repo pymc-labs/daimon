@@ -21,7 +21,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast, get_args
 
@@ -37,7 +37,9 @@ from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
     MOVING,
     NO_MATCH,
+    NOT_A_PERIOD,
     NOTHING,
+    QUERY_SHORTENED,
     READ_TOOL,
     REFRESHING,
     SEARCH_TOO_WIDE,
@@ -101,6 +103,7 @@ from daimon.data import read_tool
 from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.embed import Embedder
 from daimon.data.read_tool import (
+    ANY_TIME,
     COPYING,
     HIDDEN,
     NOT_COPIED_YET,
@@ -108,18 +111,19 @@ from daimon.data.read_tool import (
     UNREADABLE,
     DemoRead,
     DemoRecord,
+    Period,
 )
 from daimon.data.store import (
+    MAX_QUERY,
     RELEASE_INPUTS,
     Coverage,
     MainMoved,
     StaleRead,
     embed_pending,
-    has_vector_search,
     reader_role,
     use_role_prefix,
 )
-from daimon.testing.data_template import build_template, drop_template
+from daimon.testing.data_template import build_template, drop_template, superuser
 from daimon.testing.data_world import DataDb, World, make_world
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.embedder import MadeUpEmbedder
@@ -206,6 +210,7 @@ class FakeStore:
     policy_reads: int = 0
     coverage: Coverage = field(default_factory=Coverage)
     reads: list[AudienceContext] = field(default_factory=list[AudienceContext])
+    periods: list[Period] = field(default_factory=list[Period])
     t: float = 0.0
     slept: list[float] = field(default_factory=list[float])
 
@@ -260,9 +265,10 @@ class FakeStore:
         *,
         limit: int = 20,
         query: str | None = None,
+        period: Period = ANY_TIME,
         embedder: Embedder | None = None,
-        clock: Callable[[], datetime] | None = None,
     ) -> DemoRead:
+        self.periods.append(period)
         records = await self.read_records(engine, audience, limit=limit, query=query)
         return DemoRead(records, self.coverage)
 
@@ -630,6 +636,70 @@ async def test_a_place_missing_reads_nothing_and_a_directory_behind_is_refused(
                             len(store.checked)))  # fmt: skip
         assert store.reads == []
     assert answers == [(NOTHING, 1), (REFRESHING, ATTEMPTS)]
+
+
+def _march(day: int) -> datetime:
+    return datetime(2026, 3, day, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("since", "until", "read"),
+    [
+        ("2026-03-01", "2026-03-31", Period(_march(1), datetime(2026, 4, 1, tzinfo=UTC))),
+        ("2026-03-05", "2026-03-05", Period(_march(5), _march(6))),
+        (None, " 2026-03-05 ", Period(None, _march(6))),
+        ("", None, ANY_TIME),
+        ("last spring", None, None),
+        ("2026-03-06", "2026-03-05", None),
+        ("2026-02-30", None, None),
+        (None, "9999-12-31", None),
+    ],
+    ids=[
+        "a month",
+        "one day",
+        "until alone",
+        "blank",
+        "words",
+        "reversed",
+        "no such day",
+        "past the calendar",
+    ],
+)
+async def test_a_period_is_read_by_whole_days_and_one_that_is_not_a_date_is_sent_back(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    since: str | None,
+    until: str | None,
+    read: Period | None,
+) -> None:
+    """``since`` and ``until`` are dates, both days included. Anything else is sent back to
+    the agent before any read, with what to correct; it asks the person only when their
+    period is unclear."""
+    ws, store = await workspace(db_session), FakeStore()
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        answer = await read_for_caller(rt, ws.auth("bob", "s-bob"), since=since, until=until)
+    assert store.periods == ([] if read is None else [read])
+    assert (answer == NOT_A_PERIOD) is (read is None)
+    if read is None:
+        assert store.asked == []
+
+
+async def test_a_long_query_says_only_its_first_part_was_searched(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """A query longer than a search takes is searched by its first part (`read_demo`), and the
+    answer says so after what was found; a query of that length says nothing."""
+    ws = await workspace(db_session)
+    answers: list[str] = []
+    for query in ("x" * MAX_QUERY, "x" * (MAX_QUERY + 1)):
+        rt = runtime(sessionmaker, data_engine, FakeStore().ports())
+        async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{len(query)}"):
+            answers.append(await read_for_caller(rt, ws.auth("bob", f"s-{len(query)}"), 5, query))
+    assert answers == [NO_MATCH, f"{NO_MATCH}\n{QUERY_SHORTENED}"]
 
 
 async def test_a_read_of_copied_history_is_bounded_whole_by_its_deadline(
@@ -1032,15 +1102,13 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
 async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     """Everything real, with the made-up embedder. The words to look for are the only thing
     the caller adds: who asks and from where still come from the turn origin. alice, in her
-    DM, is shown the day whose words match first, then the rest she may read by meaning; bob,
-    in general, never gets alice's DM or team's day, whatever he looks for."""
+    DM, is shown the day whose words match; bob, in general, never gets alice's DM or team's
+    day, whatever he looks for. The search is by words: the embedder adds nothing."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws, _ = await _stored_world(main, store, owner)
-        async with store.connect() as conn:
-            by_meaning = await has_vector_search(conn)
         async with asking(main, ws, "alice", ALICES_DM, "s-alice-numbers"):
             plain = runtime(main, store, DemoPorts(now=lambda: NOW))
             numbers = days_by_title(
@@ -1063,22 +1131,50 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     assert answers["alice nothing says this by words"] == NO_MATCH
     for query in ("in team", "alice-dm", "nothing says this"):
         assert answers[f"bob {query} by words"] == NO_MATCH
-    if not by_meaning:  # where the database cannot search by meaning, the embedder adds nothing
-        words = {k: v for k, v in answers.items() if k.endswith("by words")}
-        assert words == {
-            k[: -len("by meaning")] + "by words": v
-            for k, v in answers.items()
-            if k.endswith("by meaning")
-        }
-        return
-    assert answers["alice in team by meaning"].startswith(team + "\n\n")
-    assert titles(answers["alice in team by meaning"]) == [
-        "alice-dm 2026-12-05",
-        "general 2026-12-05",
-        "team 2026-12-05",
-    ]
-    for query in ("in team", "alice-dm", "nothing says this"):
-        assert titles(answers[f"bob {query} by meaning"]) == ["general 2026-12-05"]
+    words = {k: v for k, v in answers.items() if k.endswith("by words")}
+    assert words == {
+        k[: -len("by meaning")] + "by words": v
+        for k, v in answers.items()
+        if k.endswith("by meaning")
+    }
+
+
+#: In place of the newest read, a statement that runs far past any read's deadline, named so
+#: the server's list of running statements can find it.
+_SLOW_READ = "SELECT gen_random_uuid() AS id, 'slow' AS title, pg_sleep(60)::text AS text"
+
+
+async def test_a_read_cut_off_by_its_deadline_leaves_no_statement_running(
+    store_db: DataDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Everything real, with a deadline of 0.5 s and a store whose read sleeps for a minute:
+    the person is told the read took too long, and the database stops the statement at once;
+    it is not left running for its minute."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    monkeypatch.setattr(read_tool, "NEWEST", _SLOW_READ)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW, deadline_s=0.5))
+        async with asking(main, ws, "alice", ALICES_DM, "s-slow"):
+            answer = await read_for_caller(rt, ws.auth("alice", "s-slow"))
+        assert answer == SEARCH_TOO_WIDE
+        running = 1
+        async with superuser(store_db.template.server, store_db.name) as su:
+            for _ in range(20):  # at most a second, at once where the statement is stopped
+                running = (await su.execute(text(_STILL_RUNNING), {"q": "pg_sleep(60)"})).scalar()
+                if not running:
+                    break
+                await asyncio.sleep(0.05)
+        assert running == 0, "the cut-off read still runs in the database"
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+_STILL_RUNNING = """SELECT count(*) FROM pg_stat_activity
+ WHERE state = 'active' AND pid <> pg_backend_pid() AND position(:q IN query) > 0"""
 
 
 async def _stored_world(
@@ -1604,14 +1700,15 @@ async def test_the_model_cannot_name_who_asks_or_where(
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
 ) -> None:
-    """The read takes only how many days to show and the words to look for, the rename only the
-    day and its title, the undo only the change's number: an argument that names a person, a
-    room, a workspace or a change's maker is refused, and each call is the asker's own."""
+    """The read takes only how many days to show, the words to look for and the period, the
+    rename only the day and its title, the undo only the change's number: an argument that
+    names a person, a room, a workspace or a change's maker is refused, and each call is the
+    asker's own."""
     ws, store = await workspace(db_session), FakeStore()
     mcp = FastMCP("demo")
     register_demo_workspace_tools(mcp, runtime(sessionmaker, data_engine, store.ports()))
     takes = {
-        "read_demo_records": {"limit": 5, "query": "team"},
+        "read_demo_records": {"limit": 5, "query": "team", "since": None, "until": None},
         "rename_demo_record": {"day": str(uuid.uuid4()), "title": "Mine"},
         "undo_change": {"change": str(uuid.uuid4())},
     }

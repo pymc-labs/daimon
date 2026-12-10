@@ -22,6 +22,22 @@ question that takes more than 15 seconds returns nothing and asks for a shorter 
 
 A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
 
+## Search the copy
+
+The agent searches the copy for the words the person gives. A word also finds its other forms,
+so "deploy" finds "deployed". The agent can keep to a period, from a first day to a last day,
+both included. It asks the person which days they mean when the period is unclear.
+
+A server whose people write in another language may match only words as written:
+
+```bash
+daimon sources word-handling plain --guild <server id>
+```
+
+The days already copied change in batches, and search keeps working meanwhile. Run it again to
+finish a change that stopped part way. `stemmed` puts back the default. When a second
+`word-handling` command starts, the first one stops and the second one finishes.
+
 ## Copy a Discord server
 
 An operator starts the copy, checks it, then publishes it. Nobody can read the copy until you

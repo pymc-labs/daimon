@@ -1,9 +1,10 @@
 """Search over the stored chat days: it applies the read rule before it ranks.
 
 Everything runs as the app's test login (not a superuser, owns nothing); the search functions
-run as the read role, under the same read context and row policy as a plain read. The search
-by meaning needs pgvector: the template installs it where the server offers it, and the migrate
-step adds the search by meaning after the upgrade. Its parts skip where the server lacks it.
+run as the read role, under the same read context and row policy as a plain read. A search is
+by words: the previous release's search by meaning answers nothing, and the embeddings'
+column (pgvector's, where the server offers it) is only written. The read tool's fallback from
+a failing search by meaning to the matches by words is exercised as if the database had one.
 """
 
 from __future__ import annotations
@@ -16,11 +17,14 @@ from datetime import timedelta
 import pytest
 from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.ids import HolderKey, RecordId, RoomKey
+from daimon.data import read_tool
 from daimon.data.embed import BadEmbedding, Embedder
 from daimon.data.read_tool import read_demo_records
+from daimon.data.sources.word_handling import WordHandling, rewrite_words
 from daimon.data.store import (
     Hit,
     MainMoved,
+    SearchRefused,
     StaleRead,
     content_epoch,
     delete_records,
@@ -30,21 +34,18 @@ from daimon.data.store import search as search_module
 from daimon.testing.data_search import (
     DM,
     audience,
-    embed_all,
     has_vectors,
     said,
     search_text,
-    search_vectors,
     titles,
 )
-from daimon.testing.data_world import FRESH_UNTIL, World, make_world, reads
-from daimon.testing.embedder import WIDTH, MadeUpEmbedder, made_up_vector
+from daimon.testing.data_world import FRESH_UNTIL, World, make_world, on_clock, reads
+from daimon.testing.embedder import WIDTH, MadeUpEmbedder
 from daimon.testing.sources.chat_world import Publication, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from sqlalchemy.util import await_only
 from structlog.testing import capture_logs
@@ -68,22 +69,6 @@ async def text_hits(
         return await text_hits(world, held, query, limit, on=conn)
 
 
-async def vector_hits(
-    world: World,
-    held: Held,
-    embedding: Sequence[float],
-    limit: int = LIMIT,
-    *,
-    on: AsyncConnection | None = None,
-) -> list[Hit]:
-    """``search_vectors`` as ``text_hits`` runs ``search_text``."""
-    if on is not None:
-        async with on.begin():
-            return await search_vectors(on, world.tenant_id, held, embedding, limit=limit)
-    async with world.engine.connect() as conn:
-        return await vector_hits(world, held, embedding, limit, on=conn)
-
-
 def ids(hits: Sequence[Hit]) -> list[RecordId]:
     return [hit.id for hit in hits]
 
@@ -91,7 +76,8 @@ def ids(hits: Sequence[Hit]) -> list[RecordId]:
 # --- A day that may not be read changes nothing ------------------------------------------------
 
 #: Words and the search operators a person may type: a phrase, a negation, an OR, operators
-#: alone, nothing, a query of thousands of words, and one word too long to be indexed.
+#: alone, nothing, a query of thousands of words, and one word too long to be indexed (both
+#: refused before the database, past `MAX_QUERY`).
 QUERIES = (
     "launch",
     "launch budget",
@@ -109,13 +95,8 @@ HELD: tuple[Held, ...] = (
     frozenset({CREW}),
     frozenset({OPEN, CREW}),
 )
-#: A readable chunk's own words, the query's, and words no chunk has: a hidden chunk with the
-#: same words is at distance 0, so it would come first.
-PROBE_TEXTS = ("the launch plan is set", "launch", "words of a hidden day")
-#: What a hidden day says: every query's words, many times, and each probe's words.
-HIDDEN_CHUNKS = ("launch launch launch launch budget plan board party", *PROBE_TEXTS)
-#: More than to_tsvector takes in one text: matching it by words raises an error.
-TOO_LONG = " ".join(f"w{i:07d}" for i in range(130_000))
+#: What a hidden day says: every query's words, many times, and a readable chunk's own words.
+HIDDEN_CHUNKS = ("launch launch launch launch budget plan board party", "the launch plan is set")
 
 type Seen = tuple[tuple[RecordId, str, str, float], ...] | str
 
@@ -124,12 +105,12 @@ type Search = Callable[[AsyncConnection], Awaitable[list[Hit]]]
 
 
 async def seen(conn: AsyncConnection, search: Search) -> Seen:
-    """Each hit in full, or the error the search raised, from a transaction of its own."""
+    """Each hit in full, or why the search refused, from a transaction of its own."""
     try:
         async with conn.begin():
             hits = await search(conn)
-    except DBAPIError as exc:
-        return f"error {type(exc.orig).__name__}"
+    except SearchRefused as refused:
+        return f"refused {refused.code}"
     return tuple((h.id, h.title, h.text, h.score) for h in hits)
 
 
@@ -137,19 +118,13 @@ def by_words(world: World, held: Held, query: str, limit: int) -> Search:
     return lambda conn: search_text(conn, world.tenant_id, held, query, limit=limit)
 
 
-def by_meaning(world: World, held: Held, probe: Sequence[float], limit: int) -> Search:
-    return lambda conn: search_vectors(conn, world.tenant_id, held, probe, limit=limit)
-
-
-async def observe(world: World, vectors: bool) -> list[Seen]:
-    """Everything a reader holding each of ``HELD`` is told by each arm, at each limit."""
-    probes = [made_up_vector(t) for t in PROBE_TEXTS] if vectors else []
+async def observe(world: World) -> list[Seen]:
+    """Everything a reader holding each of ``HELD`` is told by each query, at each limit."""
     found: list[Seen] = []
     async with world.engine.connect() as conn:
         for held in HELD:
             for limit in (1, 2, LIMIT):
                 found += [await seen(conn, by_words(world, held, q, limit)) for q in QUERIES]
-                found += [await seen(conn, by_meaning(world, held, p, limit)) for p in probes]
     return found
 
 
@@ -157,38 +132,31 @@ async def test_a_match_the_asker_may_not_read_never_ranks(
     world: World, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
     """Days the readers may read, then days that match every query better that they may not
-    (another room's, two rooms' together, nobody's, one whose words make matching raise, and
-    a public day of another workspace): no reader sees any change in either arm, not in the
-    hits, their order, their scores, their matched parts, the limit's cut or an error."""
-    vectors = await has_vectors(app)
+    (another room's, two rooms' together, nobody's, and a public day of another workspace): no
+    reader sees any change, not in the hits, their order, their scores, their matched parts,
+    the limit's cut or a refusal."""
     mine = await world.write(
         AccessExpr.of([OPEN]), title="open", chunks=("the launch plan is set", "lunch")
     )
     await world.write(AccessExpr.of([OPEN]), title="second", chunks=("a launch budget review",))
     await world.write(AccessExpr.of([CREW]), title="crew", chunks=("crew launch", "budget board"))
     await world.write(PUBLIC, title="party", chunks=("launch party",))
-    await embed_all(world)
-    before = await observe(world, vectors)
+    before = await observe(world)
 
     board = await world.write(AccessExpr.of([BOARD]), title="aaa board", chunks=HIDDEN_CHUNKS)
     await world.write(AccessExpr.of([OPEN], [BOARD]), title="aab both", chunks=HIDDEN_CHUNKS)
-    await world.write(NOBODY, title="aac nobody", chunks=(*HIDDEN_CHUNKS, TOO_LONG))
+    await world.write(NOBODY, title="aac nobody", chunks=HIDDEN_CHUNKS)
     elsewhere = await make_world(app, owner=owner)
     await elsewhere.write(PUBLIC, title="aad elsewhere", chunks=HIDDEN_CHUNKS)
-    await embed_all(world)
-    await embed_all(elsewhere)
-    assert await observe(world, vectors) == before
+    assert await observe(world) == before
 
     # The hidden days do match better: a reader who may read them is shown them first.
     assert ids(await text_hits(world, frozenset({OPEN}), "launch", limit=1)) == [mine.id]
     assert ids(await text_hits(world, frozenset({BOARD}), "launch", limit=1)) == [board.id]
     assert ids(await text_hits(elsewhere, frozenset(), "launch", limit=1)) != []
-    if vectors:
-        probe = made_up_vector("launch")
-        assert ids(await vector_hits(world, frozenset({BOARD}), probe, limit=1)) == [board.id]
 
 
-# --- Each arm agrees with a plain scan ---------------------------------------------------------
+# --- The search agrees with a plain scan ------------------------------------------------------
 
 PLAN: tuple[tuple[AccessExpr, tuple[str, ...]], ...] = (
     (AccessExpr.of([OPEN]), ("the launch plan", "lunch is at noon")),
@@ -209,7 +177,10 @@ EVERY_HELD: tuple[Held, ...] = (
 
 
 async def planned(world: World) -> dict[RecordId, tuple[AccessExpr, str, tuple[str, ...]]]:
-    """``PLAN``'s days; each id with its expression, title and chunks."""
+    """``PLAN``'s days, matched by their words as written (``plain``); each id with its
+    expression, title and chunks."""
+    plain = WordHandling.PLAIN
+    await rewrite_words(world.engine, world.tenant_id, world.source_id, plain, lambda _: None)
     stored: dict[RecordId, tuple[AccessExpr, str, tuple[str, ...]]] = {}
     for n, (expr, chunks) in enumerate(PLAN):
         title = f"day {n}"
@@ -221,7 +192,7 @@ def words(text_: str) -> list[str]:
     return re.findall(r"\w+", text_.lower())
 
 
-async def test_the_text_arm_agrees_with_a_plain_scan(world: World) -> None:
+async def test_the_search_by_words_agrees_with_a_plain_scan(world: World) -> None:
     """For each reader and word: the days they may read with a chunk holding it, each shown by
     the chunk that holds it most (the earlier on a tie), ordered by how often, then title, then
     id; a query of two words needs one chunk holding both."""
@@ -253,32 +224,6 @@ async def _agrees_by_words(
         if reads(expr, held) and any({"launch", "budget"} <= set(words(c)) for c in chunks)
     }
     assert set(ids(await text_hits(world, held, "launch budget", on=conn))) == both, held
-
-
-def cosine(a: Sequence[float], b: Sequence[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
-
-
-async def test_the_vector_arm_agrees_with_a_plain_scan(world: World, app: AsyncEngine) -> None:
-    """For each reader: every day they may read, each shown by its chunk nearest the probe (the
-    earlier on a tie), nearest first, scored 1 - cosine distance; and the limit's cut."""
-    if not await has_vectors(app):
-        pytest.skip("this server does not offer pgvector")
-    stored = await planned(world)
-    assert await embed_all(world) == sum(len(c) for _, c in PLAN)
-    probe = made_up_vector("a probe unlike any chunk")
-    for held in EVERY_HELD:
-        best: list[tuple[float, str, RecordId, str]] = []
-        for rid, (expr, title, chunks) in stored.items():
-            if reads(expr, held):
-                scores = [cosine(probe, made_up_vector(c)) for c in chunks]
-                best.append((-max(scores), title, rid, chunks[scores.index(max(scores))]))
-        best.sort()
-        got = await vector_hits(world, held, probe)
-        assert [(h.id, h.text) for h in got] == [(rid, chunk) for _, _, rid, chunk in best], held
-        assert all(abs(h.score + s) <= 1e-5 for h, (s, *_) in zip(got, best, strict=True))
-        assert ids(await vector_hits(world, held, probe, limit=2)) == [r for _, _, r, _ in best][:2]
 
 
 # --- Embeddings come after the write -----------------------------------------------------------
@@ -357,23 +302,32 @@ async def test_embeddings_are_written_after_the_write(world: World, app: AsyncEn
     assert await embed_pending(app, MadeUpEmbedder(), world.tenant_id, limit=10) == 0
     async with app.begin() as conn:
         assert await content_epoch(conn, world.tenant_id) == epoch
-    found = await vector_hits(world, frozenset({OPEN}), made_up_vector("gamma"))
-    assert [(h.id, h.text, round(h.score, 4)) for h in found] == [(day.id, "gamma", 1.0)]
+    assert ids(await text_hits(world, frozenset({OPEN}), "gamma")) == [day.id]
 
 
 # --- The read tool -----------------------------------------------------------------------------
 
 
+def by_meaning_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The read tool as it runs where the database searches by meaning: none does while the
+    protected relation holds no vector, so its arm and fallback are run as if one did."""
+
+    async def present(conn: AsyncConnection) -> bool:
+        del conn
+        return True
+
+    monkeypatch.setattr(read_tool, "has_vector_search", present)
+
+
 async def test_both_arms_of_a_search_rest_on_one_read_decision(
-    world: World, app: AsyncEngine
+    world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The query is embedded first, then both arms run in one transaction under one read
     context. build's day goes while the query is embedded: no arm shows it, though the words
     arm would have ranked it under a context opened before. Then a day goes between the two
     arms: the context is stale, and the call returns no hit at all, not the words arm's."""
-    vectors = await has_vectors(app)
+    by_meaning_too(monkeypatch)
     await said(world)
-    await embed_all(world)
     asker = await audience(world, "alice", DM)
     every = await read_demo_records(world.engine, asker, query="launch", embedder=MadeUpEmbedder())
     assert sorted(titles(every)) == [
@@ -394,11 +348,9 @@ async def test_both_arms_of_a_search_rest_on_one_read_decision(
 
     got = await read_demo_records(world.engine, asker, query="launch", embedder=DeletesMeanwhile())
     assert sorted(titles(got)) == ["alice-dm 2026-12-05", "general 2026-12-05"]
-    if not vectors:
-        return
 
     def between_the_arms(conn: Connection, cursor: object, statement: str, *_: object) -> None:
-        if "data.search_text" in statement:
+        if "data.search_words" in statement:
             await_only(delete("general 2026-12-05"))
 
     event.listen(world.engine.sync_engine, "after_cursor_execute", between_the_arms)
@@ -416,7 +368,6 @@ async def test_a_query_that_cannot_be_embedded_returns_the_word_matches(
     """An embedder that fails, or answers a vector pgvector cannot keep or compare, is logged
     by its kind alone, without the query's words, and the matches by words come back."""
     await said(world)
-    await embed_all(world)
     asker = await audience(world, "alice", DM)
     by_words_only = await read_demo_records(world.engine, asker, query="budget")
     assert titles(by_words_only) == ["alice-dm 2026-12-05"]
@@ -439,15 +390,13 @@ def fail_by_meaning(
 
 @pytest.mark.parametrize("failure", ["database_error", "embedding_refused"])
 async def test_a_search_by_meaning_that_fails_keeps_the_word_matches(
-    world: World, app: AsyncEngine, monkeypatch: pytest.MonkeyPatch, failure: str
+    world: World, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     """Whatever the database raises in the search by meaning, short of a stale read context
     (which voids both arms, as above), or an embedding it refuses there, the matches by words
     come back, and the failure is logged by its kind alone."""
-    if not await has_vectors(app):
-        pytest.skip("this server does not offer pgvector")
+    by_meaning_too(monkeypatch)
     await said(world)
-    await embed_all(world)
     asker = await audience(world, "alice", DM)
     by_words_only = await read_demo_records(world.engine, asker, query="budget")
     if failure == "embedding_refused":
@@ -475,16 +424,14 @@ async def test_a_search_by_meaning_that_fails_keeps_the_word_matches(
 
 
 async def test_a_search_by_meaning_that_fails_still_refuses_a_stale_context(
-    world: World, app: AsyncEngine
+    world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The matched day goes between the two arms, then the search by meaning fails before the
     database checks the read context: the call raises StaleRead, as it does when nothing
     fails, and never returns the words arm's hit. The words' own context is checked as it
     stands; none is opened again around hits already found."""
-    if not await has_vectors(app):
-        pytest.skip("this server does not offer pgvector")
+    by_meaning_too(monkeypatch)
     await said(world)
-    await embed_all(world)
     asker = await audience(world, "alice", DM)
     [day] = await read_demo_records(world.engine, asker, query="budget")
 
@@ -493,7 +440,7 @@ async def test_a_search_by_meaning_that_fails_still_refuses_a_stale_context(
             await delete_records(conn, world.tenant_id, [day.id])
 
     def between_the_arms(conn: Connection, cursor: object, statement: str, *_: object) -> None:
-        if "FROM data.search_text(" in statement:
+        if "FROM data.search_words(" in statement:
             await_only(delete())
 
     engine = world.engine.sync_engine
@@ -527,7 +474,6 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
     nothing, and a search once main's room facts have lapsed is refused. Each day comes with the part that matched,
     by either arm."""
     await said(world)
-    await embed_all(world)
     asks = {
         "alice in her dm": ("alice", DM),
         "alice in build": ("alice", WORLD.build),
@@ -558,42 +504,30 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
     )
     lapsed = FRESH_UNTIL + timedelta(seconds=1)
     with pytest.raises(MainMoved, match="lapsed"):
-        await read_demo_records(world.engine, asker, query="launch", clock=lambda: lapsed)
+        await read_demo_records(world.engine, on_clock(asker, lambda: lapsed), query="launch")
 
 
 async def test_search_in_a_room_never_ranks_what_the_room_may_not_read(world: World) -> None:
     """alice asks in general, where everyone in general may read what she is shown: her own
-    direct chat says the words she looks for, general does not. By words she is shown nothing,
-    by meaning only general's day, and exactly the same as before her direct chat said
-    anything. In her direct chat she is shown it first."""
+    direct chat says the words she looks for, general does not. She is shown nothing, exactly
+    as before her direct chat said anything. In her direct chat she is shown it."""
     chat = MadeUpChat()
     chat.say(WORLD.general, at(5), "alice", "hello all, the offsite is soon")
     await publish(world, chat)
     await run(world, chat)
-    await embed_all(world)
-    by_meaning = await has_vectors(world.engine)
-    shown: dict[str, list[list[tuple[str, str]]]] = {}
+    shown: dict[str, list[tuple[str, str]]] = {}
 
-    async def ask(place: RoomKey) -> list[list[tuple[str, str]]]:
+    async def ask(place: RoomKey) -> list[tuple[str, str]]:
         asker = await audience(world, "alice", place)
-        got: list[list[tuple[str, str]]] = []
-        for embedder in (None, MadeUpEmbedder()):
-            records = await read_demo_records(
-                world.engine, asker, query="offsite budget", embedder=embedder
-            )
-            got.append([(r.title, r.text) for r in records])
-        return got
+        records = await read_demo_records(world.engine, asker, query="offsite budget")
+        return [(r.title, r.text) for r in records]
 
     shown["before"] = await ask(WORLD.general)
     chat.add_room(DM, "alice-dm", kind="dm")
     chat.say(DM, at(5), "alice", "private note: offsite budget")
     await publish(world, chat, Publication(readers={DM: ("alice",)}))
     await run(world, chat)
-    await embed_all(world)
     shown["after"] = await ask(WORLD.general)
-    general = [("general 2026-12-05", "10:00 alice: hello all, the offsite is soon\n")]
-    meant = general if by_meaning else []
-    assert shown["before"] == shown["after"] == [[], meant]
+    assert shown["before"] == shown["after"] == []
     in_dm = await ask(DM)
-    assert in_dm[0] == [("alice-dm 2026-12-05", "10:00 alice: private note: offsite budget\n")]
-    assert in_dm[1] == [*in_dm[0], *meant]
+    assert in_dm == [("alice-dm 2026-12-05", "10:00 alice: private note: offsite budget\n")]

@@ -1,5 +1,5 @@
 """Every line `daimon sources` prints, in one place: the plan `start` shows, the status of a
-source, `publish`'s answer, and what `retire`, `resume` and `purge` say.
+source, `publish`'s answer, and what `retire`, `resume`, `purge` and `word-handling` say.
 
 A status is one block per source. Its first line says where the source stands (the state, the
 first that holds in `state_of`'s order); a retired, purging or purged source has that line
@@ -236,6 +236,33 @@ def purged(guild: str, removed: int) -> list[str]:
 
 def already_purged(guild: str) -> list[str]:
     return [f"Server {guild} was purged. Nothing is left to delete."]
+
+
+#: What each word handling does to a search, in the operator's words.
+_HANDLING: Final[Mapping[str, str]] = {
+    "stemmed": "other forms of a word match it",
+    "plain": "only the word as written matches",
+}
+
+
+def word_handling_will(guild: str, handling: str, chunks: int) -> str:
+    """What `word-handling` says before it rewrites anything."""
+    return (
+        f"Server {guild} now matches words {handling}: {_HANDLING[handling]}. Rewriting "
+        f"{chunks} stored chunks; search keeps working meanwhile."
+    )
+
+
+def word_handling_done(guild: str, handling: str, rewritten: int) -> list[str]:
+    return [f"Server {guild} matches words {handling}: {rewritten} stored chunks rewritten."]
+
+
+def word_handling_stopped(guild: str) -> str:
+    """What `word-handling` says when a newer one took over while it ran."""
+    return (
+        f"Word handling for server {guild} was changed again by another command, so this one "
+        "stopped. The newer choice is being applied."
+    )
 
 
 def off_lines(guild: str) -> list[str]:

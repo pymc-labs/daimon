@@ -395,8 +395,8 @@ async def test_the_server_only_checks_the_store_at_start(
     finally:
         await elsewhere.dispose()
         async with owner.begin() as conn:
-            offered = await conn.run_sync(install_optional)
-    assert await prepare_data_store(main, app) is offered
+            await conn.run_sync(install_optional)
+    assert await prepare_data_store(main, app) is False, "no search by meaning yet"
 
 
 async def test_a_data_login_without_its_groups_is_refused_with_the_step_to_take(

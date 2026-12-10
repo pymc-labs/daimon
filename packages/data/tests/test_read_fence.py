@@ -18,7 +18,7 @@ from daimon.core.ids import RoomKey
 from daimon.data import read_tool
 from daimon.data.read_tool import DemoRead, read_demo
 from daimon.data.store import DirectoryMark, MainMoved, MainState, fence
-from daimon.testing.data_world import FRESH_UNTIL, World
+from daimon.testing.data_world import FRESH_UNTIL, World, on_clock
 from daimon.testing.sources.chat_world import NOW, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
@@ -149,7 +149,7 @@ async def test_a_read_whose_release_finds_main_lapsed_returns_nothing(
 
     monkeypatch.setattr(read_tool, "_read", then_lapse)
     with pytest.raises(MainMoved, match="lapsed"):
-        await read_demo(world.engine, audience, clock=clock)
+        await read_demo(world.engine, on_clock(audience, clock))
 
 
 @pytest.fixture
@@ -173,7 +173,7 @@ async def test_time_passing_during_the_release_statement_counts(
     counts, so facts that lapse while it runs refuse the read."""
     audience = await said(world)
     with pytest.raises(MainMoved, match="lapsed"):
-        await read_demo(world.engine, audience, clock=lapses_during_release)
+        await read_demo(world.engine, on_clock(audience, lapses_during_release))
 
 
 async def test_a_quiet_server_main_renews_reads_past_its_first_fresh_until(world: World) -> None:
@@ -184,12 +184,12 @@ async def test_a_quiet_server_main_renews_reads_past_its_first_fresh_until(world
     await world.main_publishes(fresh_until=first)
     later = first + timedelta(minutes=1)
     with pytest.raises(MainMoved, match="lapsed"):
-        await read_demo(world.engine, audience, clock=lambda: later)
+        await read_demo(world.engine, on_clock(audience, lambda: later))
     await world.as_owner(
         "UPDATE discord_audience_state SET fresh_until = :f WHERE tenant_id = :t",
         {"f": later + timedelta(minutes=3), "t": world.tenant_id},
     )
-    read = await read_demo(world.engine, audience, clock=lambda: later)
+    read = await read_demo(world.engine, on_clock(audience, lambda: later))
     assert [r.title for r in read.records] == ["general 2026-12-05"]
 
 

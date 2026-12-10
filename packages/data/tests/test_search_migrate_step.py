@@ -16,7 +16,7 @@ import re
 import sys
 import time
 from argparse import Namespace
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from pathlib import Path
 
@@ -33,10 +33,11 @@ from daimon.data.store import (
     SearchSetupError,
     has_vector_search,
     install_optional,
+    reader_role,
     search_setup,
     use_role_prefix,
 )
-from daimon.data.store.search import embedding_type
+from daimon.data.store.search import WORDS_SEARCH, embedding_type
 from daimon.testing.data_search import DM, audience, embed_all, has_vectors, said, titles
 from daimon.testing.data_template import (
     DataTemplate,
@@ -61,9 +62,10 @@ from structlog.testing import capture_logs
 
 PUBLIC = AccessExpr.of(["public"])
 REPO = Path(__file__).resolve().parents[3]
-#: The search's migration, which the migrate step's tests take down and up again.
-ROOM_READINESS = load_migration("room_readiness")
+#: The search's first migration, which the migrate step's tests take down and up again, and
+#: the one that puts every search behind the protected relation.
 SEARCH = load_migration("data_search")
+BARRIER = load_migration("data_search_barrier")
 
 
 async def alembic(t: DataTemplate, database: str, *args: str) -> str:
@@ -91,38 +93,56 @@ async def started(
     return ready["search_by_meaning"]
 
 
-#: What the migrate step adds, as it is: the column's type and number (a column dropped and
-#: added again takes a new one), the view's and the function's identity, and the table's file
-#: (a rewrite would change it).
+#: What the migrate step keeps, as it is: the column's type and number (a column dropped and
+#: added again takes a new one), whether the read role may read the previous release's view of
+#: the embeddings, the function's identity, whether the search by words is migrated, and the
+#: table's file (a rewrite would change it).
 _ARM = """SELECT
   (SELECT format_type(atttypid, atttypmod) || ' #' || attnum FROM pg_attribute
     WHERE attrelid = 'data.chunks'::regclass AND attname = 'embedding' AND NOT attisdropped),
-  (SELECT oid FROM pg_class WHERE oid = to_regclass('data.chunk_vectors_v')),
+  (SELECT has_table_privilege(:r, c.oid, 'SELECT') FROM pg_class c
+    WHERE c.oid = to_regclass('data.chunk_vectors_v')),
   (SELECT oid || ':' || xmin FROM pg_proc
     WHERE oid = to_regprocedure('data.search_vectors(text, integer)')),
   to_regprocedure('data.search_text(text, integer)') IS NOT NULL,
   (SELECT relfilenode FROM pg_class WHERE oid = 'data.chunks'::regclass)"""
 
-type Arm = tuple[str | None, int | None, str | None, bool, int]
+type Arm = tuple[str | None, bool | None, str | None, bool, int]
 
 
 async def arm(engine: AsyncEngine) -> Arm:
     async with engine.connect() as conn:
-        row = (await conn.execute(text(_ARM))).one()
+        row = (await conn.execute(text(_ARM), {"r": reader_role()})).one()
     return (row[0], row[1], row[2], row[3], row[4])
 
 
-async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
+#: The previous release's search by meaning as its migrate step left it: a view of the
+#: embeddings for the read role, owned by the view owner, and a function that reads it.
+_PREVIOUS = (
+    "DROP FUNCTION data.search_vectors(text, integer)",
+    "CREATE VIEW data.chunk_vectors_v WITH (security_barrier) AS "
+    "SELECT id, record_id, embedding FROM data.chunks",
+    "GRANT SELECT ON data.chunk_vectors_v TO {reader}",
+    "GRANT CREATE ON SCHEMA data TO {owner}",
+    "ALTER VIEW data.chunk_vectors_v OWNER TO {owner}",
+    "REVOKE CREATE ON SCHEMA data FROM {owner}",
+    "CREATE FUNCTION data.search_vectors(q text, lim integer) RETURNS TABLE (record_id uuid, "
+    "title text, chunk_text text, score real) LANGUAGE sql STABLE AS "
+    "'SELECT record_id, NULL, NULL, CAST(0 AS real) FROM data.chunk_vectors_v LIMIT lim'",
+    "GRANT EXECUTE ON FUNCTION data.search_vectors(text, integer) TO {reader}",
+)
+
+
+async def test_the_migrate_step_closes_the_previous_search_by_meaning(
     data_template: DataTemplate, app: AsyncEngine
 ) -> None:
-    """A migration head plus the installed extensions decide the schema. Down past the
-    search's migration, nothing of either arm is left. Up again, as a deploy's migrate step
-    runs it, by a migration login that no longer holds the view owner: the upgrade succeeds,
-    the step changes nothing and prints one warning line naming the grant to run, and the
-    server starts searching by words only. With that grant, the next run adds the search by
-    meaning; run again, it changes nothing. Neither adding the column nor running again
-    rewrites the table. The server then searches by meaning when it has an embedder, which the
-    default server has not.
+    """A database the previous release's migrate step gave a search by meaning outside the
+    protected relation. Run by a migration login that no longer holds the view owner, the step
+    changes nothing and logs one warning naming the grant to run. With that grant it takes the
+    read role's grant on the view away and makes the function answer nothing; run again, it
+    changes nothing. Nothing rewrites the table, and the server searches by words. Below the
+    protected relation's migration the step leaves the function as it is: the previous
+    release's own step makes it again.
 
     It runs on a template and roles of its own: the grant taken back and made again is a new
     membership, which no other copy of this run's template would know as the one its upgrade
@@ -134,51 +154,54 @@ async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
         owner, store = db.engine(t.migrate_role), db.engine()
         use_role_prefix(t.prefix)
         try:
-            await _vector_arm_after_the_upgrade(t, owner, store)
+            await _previous_arm_closed(t, owner, store)
         finally:
             use_role_prefix(data_template.prefix)
             await owner.dispose()
             await store.dispose()
 
 
-async def _vector_arm_after_the_upgrade(
-    t: DataTemplate, owner: AsyncEngine, store: AsyncEngine
-) -> None:
-    name, main = t.template, async_sessionmaker(owner)
+async def _step(owner: AsyncEngine) -> tuple[list[str], list[Mapping[str, object]]]:
+    """The migrate step on ``owner``'s connection: what it changed, and what it logged."""
+    with capture_logs() as logs:
+        async with owner.begin() as conn:
+            made = await conn.run_sync(install_optional)
+    return made, [e for e in logs if str(e["event"]).startswith("search_by_meaning")]
+
+
+async def _previous_arm_closed(t: DataTemplate, owner: AsyncEngine, store: AsyncEngine) -> None:
+    main = async_sessionmaker(owner)
     me, role = t.migrate_role, t.group("daimon_data_view_owner")
     grant = f"GRANT {role} TO {me} WITH INHERIT FALSE, SET TRUE"
-    table_file = (await arm(owner))[4]
-    await migrate(t, name, "downgrade", str(SEARCH.down_revision))
-    assert (await arm(owner))[:4] == (None, None, None, False)
+    names = {"reader": reader_role(), "owner": role}
+    async with owner.begin() as conn:
+        for statement in _PREVIOUS:
+            await conn.execute(text(statement.format(**names)))
+    previous = await arm(owner)
+    assert previous[1] is True, "the read role reads the previous release's view"
     async with owner.begin() as conn:
         await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))
-    # Up to where the view owner is still not needed: `room_readiness` hands its views to it.
-    printed = await alembic(t, name, "upgrade", str(ROOM_READINESS.down_revision))
-    lines = [line for line in printed.splitlines() if "search_by_meaning" in line]
-    assert len(lines) == 1, printed
-    assert "warning" in lines[0] and "search_by_meaning_unavailable" in lines[0]
-    assert f"as a superuser or an admin of {role}, run {grant}; then migrate again" in lines[0]
-    assert (await arm(owner))[:4] == (None, None, None, True), "the step changed nothing"
-    assert await started(main, store, MadeUpEmbedder()) is False
+    made, logged = await _step(owner)
+    assert made == []
+    [line] = logged
+    assert (line["event"], line["log_level"]) == ("search_by_meaning_unavailable", "warning")
+    assert line["hint"] == f"as a superuser or an admin of {role}, run {grant}; then migrate again"
+    assert await arm(owner) == previous, "the step changed nothing"
     async with owner.begin() as conn:
         await conn.execute(text(grant))
-    with capture_logs() as logs:
-        await migrate(t, name, "upgrade", "head")
-    made = [
-        (e["event"], sorted(e.get("made", ())))
-        for e in logs
-        if str(e["event"]).startswith("search_by_meaning")
-    ]
-    assert made == [("search_by_meaning_ready", ["column", "function", "view"])], made
-    added = await arm(owner)
-    assert str(added[0]).startswith(f"vector({WIDTH}) #")
-    assert added[1] and added[2] and added[3]
-    assert added[4] == table_file, "adding the column did not rewrite the table"
-    async with owner.begin() as conn:
-        assert await conn.run_sync(install_optional) is True
-    assert await arm(owner) == added, "a second run changes nothing"
-    assert await started(main, store, MadeUpEmbedder()) is True
-    assert await started(main, store, None) is False, "no embedder: by words only"
+    made, _ = await _step(owner)
+    assert sorted(made) == ["function", "view"]
+    closed = await arm(owner)
+    assert closed[0] == previous[0] and closed[1] is False and closed[4] == previous[4]
+    assert (await _step(owner))[0] == [], "a second run changes nothing"
+    assert await arm(owner) == closed
+    assert await started(main, store, MadeUpEmbedder()) is False, "by words only"
+    async with owner.connect() as conn:
+        found = await conn.execute(text("SELECT * FROM data.search_vectors('', 5)"))
+        assert found.all() == []
+    await migrate(t, t.template, "downgrade", str(BARRIER.down_revision))
+    assert (await arm(owner))[2] == closed[2], "below the relation the step leaves it"
+    await migrate(t, t.template, "upgrade", "head")
 
 
 async def alembic_here(t: DataTemplate, name: str, run: Callable[[Config], None]) -> None:
@@ -209,13 +232,13 @@ async def test_only_a_run_that_moves_or_stamps_the_version_runs_the_migrate_step
     data_template: DataTemplate, data_db: DataDb, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
     """``current`` and ``check`` only read, and ``upgrade --sql`` writes SQL without a
-    database: none runs the step, so the view it makes stays away. ``stamp`` sets the version,
-    so it runs the step, which makes the view again."""
+    database: none runs the step, so the function it makes stays away. ``stamp`` sets the
+    version, so it runs the step, which makes the function again."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
     t, name = data_template, data_db.name
     async with owner.begin() as conn:
-        await conn.execute(text("DROP VIEW data.chunk_vectors_v"))
+        await conn.execute(text("DROP FUNCTION data.search_vectors(text, integer)"))
     try:
         await alembic_here(t, name, command.current)
         await alembic_here(t, name, check_only)
@@ -223,12 +246,12 @@ async def test_only_a_run_that_moves_or_stamps_the_version_runs_the_migrate_step
         offline = Config(str(REPO / "alembic.ini"), output_buffer=printed)
         offline.set_main_option("script_location", str(REPO / "packages/core/alembic"))
         offline.set_main_option("sqlalchemy.url", "postgresql://nobody@nowhere/none")
-        command.upgrade(offline, f"{SEARCH.down_revision}:{SEARCH.revision}", sql=True)
-        assert "data.search_text" in printed.getvalue()
-        assert "chunk_vectors_v" not in printed.getvalue(), "the step is no migration's SQL"
-        assert (await arm(owner))[1] is None, "current, check and --sql ran no step"
+        command.upgrade(offline, f"{BARRIER.down_revision}:{BARRIER.revision}", sql=True)
+        assert "data.search_words" in printed.getvalue()
+        assert "search_vectors" not in printed.getvalue(), "the step is no migration's SQL"
+        assert (await arm(owner))[2] is None, "current, check and --sql ran no step"
         await alembic_here(t, name, lambda config: command.stamp(config, "head"))
-        assert (await arm(owner))[1] is not None, "stamp ran the step"
+        assert (await arm(owner))[2] is not None, "stamp ran the step"
     finally:
         await migrate(t, name, "upgrade", "head")
 
@@ -296,8 +319,8 @@ async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
 ) -> None:
     """pgvector is installed in a schema of its own, owned by someone else: the step refuses,
     names the grant to run and leaves nothing half made. With that grant, the next migrate run
-    adds the search by meaning, naming that schema wherever it is used, so the store's login
-    searches by meaning without it on its path."""
+    adds the embeddings' column, naming that schema, so the store's login keeps embeddings
+    without it on its path; a search is by words."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
     t, name = data_template, data_db.name
@@ -314,25 +337,19 @@ async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
         assert (await arm(owner))[:3] == (None, None, None), "nothing half made"
         grant = re.search(r"GRANT USAGE ON SCHEMA vec TO [^;]+", str(refused.value))
         assert grant is not None
-        assert grant[0].endswith(
-            f"TO {t.migrate_role}, {t.group('daimon_data_read')}, {t.group('daimon_data_write')}"
-        )
+        assert grant[0].endswith(f"TO {t.migrate_role}, {t.group('daimon_data_write')}")
         async with superuser(t.server, name) as su:
             await su.execute(text(grant[0]))
         await alembic(t, name, "upgrade", "head")
         async with app.connect() as conn:
-            assert await has_vector_search(conn)
+            assert not await has_vector_search(conn)
             assert await embedding_type(conn) == f"vec.vector({WIDTH})"
             path = await conn.execute(text("SHOW search_path"))
             assert "vec" not in str(path.scalar())
         assert await embed_all(world) == 3
         asker = await audience(world, "alice", DM)
         got = await read_demo_records(app, asker, query="budget", embedder=MadeUpEmbedder())
-        assert sorted(titles(got)) == [
-            "alice-dm 2026-12-05",
-            "build 2026-12-05",
-            "general 2026-12-05",
-        ]
+        assert titles(got) == ["alice-dm 2026-12-05"], "by words only"
     finally:
         await put_back(t, name)
 
@@ -345,9 +362,9 @@ async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothin
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The migration login has no lock timeout of its own here; another session holds a lock
-    the step needs after it has made the column and the view. The step gives up after its own
-    short wait with a clear message, its transaction undone: no column, no view. Once the lock
-    is gone, the next run adds them."""
+    the step needs after it has made the function. The step gives up after its own short wait
+    with a clear message, its transaction undone: no function, no column. Once the lock is
+    gone, the next run makes them."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
     t, name = data_template, data_db.name
@@ -355,12 +372,11 @@ async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothin
     try:
         async with owner.begin() as conn:
             await conn.execute(text("DROP FUNCTION data.search_vectors(text, integer)"))
-            await conn.execute(text("DROP VIEW data.chunk_vectors_v"))
             await conn.execute(text("ALTER TABLE data.chunks DROP COLUMN embedding"))
         async with superuser(t.server, name) as su:
             await su.execute(text("BEGIN"))
-            # A change of nothing that holds the view's strongest lock until it rolls back.
-            await su.execute(text("ALTER VIEW data.records_v SET (security_barrier = true)"))
+            # A read that holds the table, which adding the column waits for, until it ends.
+            await su.execute(text("SELECT 1 FROM data.chunks LIMIT 0"))
             started = time.monotonic()
             with pytest.raises(SearchSetupError, match="Nothing was changed") as refused:
                 await migrate(t, name, "upgrade", "head")
@@ -376,14 +392,15 @@ async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothin
 
 # --- The search's objects keep their siblings' rules -------------------------------------------
 
-_FUNCTIONS = """SELECT p.oid::regprocedure::text AS name, p.prosecdef, p.provolatile::text,
+_FUNCTIONS = f"""SELECT p.oid::regprocedure::text AS name, p.prosecdef, p.provolatile::text,
   array_to_string(p.proconfig, ';') AS config,
   (SELECT string_agg(CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END
      || '=' || a.privilege_type, ',' ORDER BY 1)
      FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
     WHERE a.grantee <> p.proowner) AS grants
   FROM pg_proc p WHERE p.oid IN (to_regprocedure('data.search_text(text, integer)'),
-                                 to_regprocedure('data.search_vectors(text, integer)'))
+                                 to_regprocedure('data.search_vectors(text, integer)'),
+                                 to_regprocedure('{WORDS_SEARCH}'))
  ORDER BY 1"""
 _READER_REACHES = """SELECT c.oid::regclass::text FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace, (SELECT CAST(:r AS name) AS r) me
@@ -398,17 +415,18 @@ _VIEW = """SELECT pg_get_userbyid(c.relowner), array_to_string(c.reloptions, ','
   (SELECT string_agg(pg_get_userbyid(a.grantee) || '=' || a.privilege_type, ',')
      FROM aclexplode(c.relacl) a WHERE a.grantee <> c.relowner),
   has_column_privilege(CAST(:r AS name), 'data.chunks'::regclass, 'embedding', 'SELECT')
-  FROM pg_class c WHERE c.oid = to_regclass('data.chunk_vectors_v')"""
+  FROM pg_class c WHERE c.oid = to_regclass('data.chunk_search_v')"""
 
 
 async def test_the_search_objects_keep_the_rules_of_their_siblings(
     data_template: DataTemplate, world: World, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
-    """Both search functions run with their caller's rights on a fixed search path without
-    JIT, and only the read role may run them. The view of the embeddings belongs to the view
-    owner, is a security barrier and only the read role reads it. The read role reaches what a
-    plain read does and the two searches: never the table or its embedding column. The table
-    still refuses TRUNCATE, and the writer still writes only its workspace's chunks."""
+    """Every search function runs with its caller's rights on a fixed search path without JIT,
+    and only the read role may run it. The protected relation belongs to the view owner, is a
+    security barrier and only the read role reads it. The read role reaches what a plain read
+    does, the relation and the searches: never the table or its embedding column, nor the
+    previous release's view of it. The table still refuses TRUNCATE, and the writer still
+    writes only its workspace's chunks."""
     vectors = await has_vectors(app)
     reader = data_template.group("daimon_data_read")
     async with owner.connect() as conn:
@@ -416,7 +434,8 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         reaches = set((await conn.execute(text(_READER_REACHES), {"r": reader})).scalars())
         view = (await conn.execute(text(_VIEW), {"r": reader})).one_or_none()
     rule = (False, "s", "search_path=pg_catalog, pg_temp;jit=off", f"{reader}=EXECUTE")
-    want = {"data.search_text(text,integer)": rule}
+    words = "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)"
+    want = {"data.search_text(text,integer)": rule, words: rule}
     if vectors:
         want["data.search_vectors(text,integer)"] = rule
     assert {f[0]: tuple(f[1:]) for f in functions} == want
@@ -427,17 +446,18 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         "data.ctx_acls()",
         "data.coverage()",
         "data.ctx_main_fresh_until()",
+        "data.chunk_search_v",
         "data.search_text(text,integer)",
-        *(("data.chunk_vectors_v", "data.search_vectors(text,integer)") if vectors else ()),
+        words,
+        *(("data.search_vectors(text,integer)",) if vectors else ()),
     }
-    if vectors:
-        assert view is not None
-        assert tuple(view) == (
-            data_template.group("daimon_data_view_owner"),
-            "security_barrier=true",
-            f"{reader}=SELECT",
-            False,
-        )
+    assert view is not None
+    assert tuple(view) == (
+        data_template.group("daimon_data_view_owner"),
+        "security_barrier=true",
+        f"{reader}=SELECT",
+        False if vectors else None,
+    )
     with pytest.raises(DBAPIError, match="never truncated"):
         async with owner.begin() as conn:
             await conn.execute(text("TRUNCATE data.chunks"))

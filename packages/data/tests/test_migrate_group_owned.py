@@ -36,7 +36,7 @@ BY_MEANING = "data.search_vectors(text, integer)"
 LOGIN = "migration login"
 #: The settings every function in scope runs with: a search path nobody can put a table on.
 PINNED = ("search_path=pg_catalog, pg_temp",)
-#: The two searches also run without JIT: the planner overestimates the chunks joined to their
+#: The searches also run without JIT: the planner overestimates the chunks joined to their
 #: records through the reading policies, so a few thousand days price a search past
 #: `jit_above_cost` and every call would pay to compile it.
 UNCOMPILED = (*PINNED, "jit=off")
@@ -73,6 +73,9 @@ DECLARED: dict[str, Declared] = {
     "data.ctx_main_fresh_until()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
     "data.day_placed(jsonb)": Declared(LOGIN, False, ("daimon_data_write",), INLINED),
     "data.search_text(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
+    "data.search_words(text, integer, timestamp with time zone, timestamp with time zone)": (
+        Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED)
+    ),
     "data.search_vectors(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
     "data.due_sources(timestamp with time zone)": Declared(
         "daimon_data_definer", True, ("daimon_data_write",)
