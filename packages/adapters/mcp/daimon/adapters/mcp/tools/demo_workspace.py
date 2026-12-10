@@ -25,6 +25,9 @@ just before the commit that carries the receipt, rolls a late call back; a read 
 
 The undo also takes down a notebook its maker published read-only (`undo_notebook`): the
 journal names the tool that made the change, and only a rename goes through the caller here.
+The deadline covers finding that change and the wait for the host, not the take-down: it
+commits its claim itself and may finish after the call, its receipt best effort (`Kept`), a
+stated exception listed in `test_deadline_commits`.
 
 Each call of a Demo chat tool leaves one read receipt (`receipted`). The read writes it with
 its rows once the read's last check passed, and a rename or undo that answers with the day's
@@ -59,7 +62,7 @@ from daimon.adapters.mcp.tools._copied_content import copied_content_tool
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.adapters.mcp.tools._maker import Maker, maker_of
 from daimon.adapters.mcp.tools.notebook_undo import undo_notebook
-from daimon.adapters.mcp.tools.receipted import receipted
+from daimon.adapters.mcp.tools.receipted import Kept, receipted
 from daimon.core.audience import AudienceContext, RoomRule
 from daimon.core.changes import (
     NO_SUCH_CHANGE,
@@ -571,14 +574,15 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
 async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) -> str:
     """Undo the caller's own change: the journal names the tool that made it. A notebook's
     take-down is undone for its maker, and its receipt says ``nothing``, since it shows no
-    stored company data. Anything else is a rename, put back only where the caller can read
-    the day now. Either way the call leaves one receipt and has one deadline, which covers
-    finding the change. A change that is missing, someone else's or unreadable here, a
-    malformed number, retries that ran out and a call past its deadline all get the one answer
-    for a change not found (`NO_SUCH`)."""
+    stored company data; that receipt is best effort, so a take-down that happened, or was
+    accepted and is not confirmed yet, keeps its own answer (`Kept`). Anything else is a
+    rename, put back only where the caller can read the day now. Either way the call leaves
+    one receipt and has one deadline, which covers finding the change. A change that is
+    missing, someone else's or unreadable here, a malformed number, retries that ran out and a
+    call past its deadline all get the one answer for a change not found (`NO_SUCH`)."""
     number = _number(change)
 
-    async def body(call: CallReceipt) -> str:
+    async def body(call: CallReceipt) -> str | Kept:
         deadline = call.deadline
         assert deadline is not None  # `receipted` gives every call one
         if number is not None:
@@ -590,7 +594,7 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
             if maker is not None and tool == take_down.TOOL:
                 call.outcome = "nothing"
                 ends = asyncio.get_running_loop().time() + deadline.at - deadline.clock()
-                return await undo_notebook(runtime, maker, ChangeId(number), ends)
+                return Kept(await undo_notebook(runtime, maker, ChangeId(number), ends))
 
         async def undo(caller: Caller) -> str:
             if number is None:

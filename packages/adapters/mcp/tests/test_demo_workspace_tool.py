@@ -2841,6 +2841,43 @@ async def test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_cha
         assert take_down.WORDS["removed"] in work
 
 
+async def test_a_take_down_keeps_its_own_answer_when_its_receipt_cannot_be_written(
+    store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A notebook's take-down shows no stored content, so its receipt is best effort. With
+    every receipt failing, bob's Undo that took his notebook down says so, and one made while
+    the host is out says it is not confirmed yet; neither says nothing was recorded. Each
+    receipt that failed is logged by its type, and none is kept."""
+    async with on_host(store_db, tmp_path, monkeypatch) as w:
+        done = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
+        assert await w.upload(done, w.harness.J) == 200
+        held = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="out")
+        assert await w.upload(held, w.harness.K) == 200
+        owner, tenant_id = w.main.kw["bind"], TenantId(w.ws.tenant.id)
+        kept = len(await stored_receipts(owner, tenant_id))
+
+        def out(_: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("the host is out")
+
+        async with receipts_fail(owner):
+            with capture_logs() as logs:
+                removed = await w.call("bob", "s-bob", "undo_change", change=done["change"])
+                monkeypatch.setattr(
+                    notebook_undo, "httpx", SimpleNamespace(AsyncClient=lambda: _MockClient(out))
+                )
+                unconfirmed = await w.call("bob", "s-bob", "undo_change", change=held["change"])
+        left = (await stored_receipts(owner, tenant_id))[kept:]
+    assert removed == take_down.WORDS["removed"] and w.host.source(done["slug"]) is None
+    assert unconfirmed == take_down.UNRESOLVED_IN_CHAT
+    assert w.host.source(held["slug"]) is not None
+    failed = [
+        (line["tool"], line["error_type"], line["log_level"])
+        for line in logs
+        if line["event"] == "read_receipt_not_written"
+    ]
+    assert failed == [(UNDO_TOOL, "ReceiptNotWritten", "warning")] * 2 and left == []
+
+
 async def test_a_session_begun_before_undo_publishes_and_undoes_after_its_next_message(
     store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

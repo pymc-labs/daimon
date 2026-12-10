@@ -17,6 +17,12 @@ call's id and do nothing on a second insert, so a commit whose answer was lost n
 second receipt. A receipt records the release decision, not delivery: the answer it stands for
 can still be lost after the commit (a lost acknowledgement, a cancellation, a deadline).
 
+The deadline covers every answer that shows stored content and every change to it. The
+commits a call makes without its check are stated exceptions, each listed with its reason in
+the MCP adapter's ``test_deadline_commits``: ``write_unwritten_receipt`` (a receipt alone,
+with no item), the change runner's note of a failed attempt, and a notebook's take-down, which
+may finish after the call.
+
 The store's login may insert and read receipts, never change or delete them (the migration
 ``read_receipts``); main's login runs retention and erasure (``daimon.core.stores.read_receipts``).
 """

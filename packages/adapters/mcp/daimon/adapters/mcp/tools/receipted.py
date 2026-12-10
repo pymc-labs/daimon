@@ -14,21 +14,29 @@ time), released nothing; the agent is told so in one line (``NOT_RECORDED``), in
 body's answer, and says it in its own words. A call the capability gate refuses (Demo chat
 Off) never reaches its body and leaves no receipt. A process or database that dies mid-call
 leaves none either, and releases nothing.
+
+One kind of call is the exception: a body that answers ``Kept`` (a notebook's take-down) shows
+no stored content, and what it did, or the claim it left for the scheduler, stands whatever
+its receipt does. Its receipt is best effort: one that cannot be written is logged
+(``log_failure``) and the body's own answer is kept, "not confirmed yet" included, since
+``NOT_RECORDED`` would tell the person a take-down that happened did not.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 import anyio
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.core.data_store.failures import log_failure
 from daimon.core.ids import ReceiptId, TenantId
 from daimon.data.store import CallReceipt, Deadline, ReceiptNotWritten
 from structlog.stdlib import BoundLogger, get_logger
 
-__all__ = ["NOT_RECORDED", "SETTLE_SECONDS", "receipted"]
+__all__ = ["NOT_RECORDED", "SETTLE_SECONDS", "Kept", "receipted"]
 
 log: BoundLogger = get_logger(__name__)
 
@@ -37,18 +45,27 @@ SETTLE_SECONDS = 2.0
 """How long the receipt of a call that ended without one may hold off a cancellation."""
 
 
+@dataclass(frozen=True, slots=True)
+class Kept:
+    """A body's answer that stands whether or not the call's receipt is written: the call
+    showed no stored content, and what it did happened outside the receipt's transaction (a
+    notebook's take-down, which may finish after the call)."""
+
+    answer: str
+
+
 async def receipted(
     runtime: McpRuntime,
     auth: AuthIdentity,
     tool: str,
-    body: Callable[[CallReceipt], Awaitable[str]],
+    body: Callable[[CallReceipt], Awaitable[str | Kept]],
     *,
     seconds: float,
 ) -> str:
     """Run ``body`` for this call with its receipt and its one deadline, ``seconds`` from now
     on the demo chat's clock, and leave exactly one receipt behind: the body's answer once the
-    receipt is written, else ``NOT_RECORDED``. An error or a cancellation goes on after the
-    receipt."""
+    receipt is written, else ``NOT_RECORDED``. A ``Kept`` answer is given either way, its
+    receipt best effort. An error or a cancellation goes on after the receipt."""
     deadline = Deadline.after(seconds, runtime.demo.clock)
     call = CallReceipt(
         ReceiptId(uuid.uuid4()), TenantId(auth.tenant_id), auth.token_jti, tool, deadline=deadline
@@ -60,21 +77,31 @@ async def receipted(
     except BaseException:
         await _settle(runtime, call)
         raise
-    return answer if await _settle(runtime, call) else NOT_RECORDED
+    written = await _settle(runtime, call)
+    if isinstance(answer, Kept):
+        return answer.answer
+    return answer if written else NOT_RECORDED
 
 
 async def _settle(runtime: McpRuntime, call: CallReceipt) -> bool:
     """Write the receipt of a call that ended without one; whether the call has its receipt.
     This is the tool's entry point: a receipt that cannot be written here is logged by the
-    error's kind, or as ``timeout``."""
+    error's type (``log_failure``), a ``TimeoutError`` when it was not written in time."""
     engine = runtime.data_engine
     if call.written or engine is None:
         return call.written
     with anyio.move_on_after(SETTLE_SECONDS, shield=True) as waited:
         try:
             await runtime.demo.settle_receipt(engine, call)
-        except Exception as exc:  # the database or the connection to it: logged by its kind
-            log.warning("read_receipt_not_written", receipt=str(call.id), error=type(exc).__name__)
+        except Exception as exc:  # the database or the connection to it: logged by its type
+            _not_written(call, exc)
     if waited.cancelled_caught:
-        log.warning("read_receipt_not_written", receipt=str(call.id), error="timeout")
+        _not_written(call, TimeoutError())
     return call.written
+
+
+def _not_written(call: CallReceipt, error: BaseException) -> None:
+    log_failure(
+        log, "read_receipt_not_written", error, level="warning", receipt=str(call.id),
+        tool=call.tool,
+    )  # fmt: skip
