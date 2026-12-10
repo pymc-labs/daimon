@@ -7,7 +7,9 @@ of the rooms in its data store, and an agent reads the copy as the person asking
 
 Demo chat needs the data store, which an operator sets up once with
 [`DAIMON_DATA_STORE__URL`](configuration.md). Then a server admin turns Demo chat on for the
-workspace. With it off, nothing is copied for that workspace and no agent reads the copy.
+workspace and names the server's [internal roles](permissions.md#warn-about-outsiders). Until
+they are named, nobody can read the copy, and turning Demo chat on says so. With it off,
+nothing is copied for that workspace and no agent reads the copy.
 
 The address names a database login that Demo chat reads and writes copied history as. Make it
 once, after the migrations, as a superuser or the migration login. Use the name and password
