@@ -78,7 +78,8 @@ MAX_RECORDS = 20
 #: with ORDER BY is not pulled up, so both sorts stay below the join and the final ORDER BY
 #: adds none. A room (``:room``, None for every room) keeps the read to its days and its
 #: threads' (a key that continues with `/`), and a thread named by its own id to that thread's
-#: (the key that ends with `/` and the id), beside the period, before both sorts and the LIMIT.
+#: (the key of the same platform and workspace that ends with `/` and the id), beside the
+#: period, before both sorts and the LIMIT.
 NEWEST = (
     "SELECT r.id, r.title, c.text FROM (SELECT id, title, occurred_at FROM ("
     f"SELECT id, title, occurred_at FROM {RECORDS_VIEW} "
@@ -86,8 +87,9 @@ NEWEST = (
     "AND occurred_at < coalesce(:until, 'infinity'::timestamptz) "
     "AND (CAST(:room AS text) IS NULL OR payload->>'room' = CAST(:room AS text) "
     "OR starts_with(payload->>'room', CAST(:room AS text) || '/') "
-    "OR right(payload->>'room', length('/' || split_part(CAST(:room AS text), ':', 3))) "
-    "= '/' || split_part(CAST(:room AS text), ':', 3)) "
+    "OR (starts_with(payload->>'room', regexp_replace(CAST(:room AS text), '[^:]*$', '')) "
+    "AND right(payload->>'room', length('/' || split_part(CAST(:room AS text), ':', 3))) "
+    "= '/' || split_part(CAST(:room AS text), ':', 3))) "
     "ORDER BY occurred_at DESC) t "
     "ORDER BY occurred_at DESC, title, id) r CROSS JOIN LATERAL ("
     f"SELECT string_agg(text, '' ORDER BY ord) AS text FROM {CHUNKS_VIEW} "
@@ -284,12 +286,12 @@ async def read_demo(
     blank one), the newest, with their text. With one (its first ``MAX_QUERY`` characters), the
     days whose words match it best, each with the part that matched. Either read keeps to the
     days in ``period`` and, with a ``room``, to the days of that room and of its threads (a key
-    that continues with `/`), or, for a thread's own id, of that thread (a key that ends with
-    `/` and the id), inside the protected read, before sorting, ranking and the limit. Main's
-    facts are checked at the audience's own time (``use_time``). Nothing returned, where the
-    copy of the asker's server stands (``asker_server``) is read after the release, in the
-    same transaction. With no audience nothing is read and nothing is said
-    about the copy.
+    that continues with `/`), or, for a thread's own id, of that thread (a key of the same
+    platform and workspace that ends with `/` and the id), inside the protected read, before
+    sorting, ranking and the limit. Main's facts are checked at the audience's own time
+    (``use_time``). Nothing returned, where the copy of the asker's server stands
+    (``asker_server``) is read after the release, in the same transaction. With no audience
+    nothing is read and nothing is said about the copy.
 
     A ``room`` only narrows: each day still passes the same permission check, and what the
     copy still owes is the audience's, whatever the room. A room that does not exist, is not

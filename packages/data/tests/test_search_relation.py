@@ -173,6 +173,7 @@ _ARGUMENTS: Final = {
     **{"plain": "$1", "stemmed": "$2", "lo": "$3", "hi": "$4", "lim": "$5", "room": "$6"},
     **{"since": "$3", "until": "$4", "threads": "($6 || '/')"},
     "thread": "('/' || split_part($6, ':', 3))",
+    "home": "regexp_replace($6, '[^:]*$', '')",
 }
 _PREPARE = "PREPARE search(tsquery, tsquery, timestamptz, timestamptz, integer, text) AS "
 #: How the search runs it: EXECUTE takes no bound parameters, so the shapes go in as literals.
@@ -337,7 +338,7 @@ def statement(source: str) -> str:
     """The query `search_words` returns, from its source, its variables as parameters."""
     body = source[source.index("RETURN QUERY") + len("RETURN QUERY") : source.rindex(";")]
     found = re.sub(
-        r"(?<!['.])\b(plain|stemmed|lo|hi|since|until|lim|room|threads|thread)\b(?!')",
+        r"(?<!['.])\b(plain|stemmed|lo|hi|since|until|lim|room|threads|thread|home)\b(?!')",
         lambda m: _ARGUMENTS[m[1]],
         body,
     )

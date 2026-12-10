@@ -32,7 +32,7 @@ from daimon.core.directory import (
     publish_people,
     publish_room,
 )
-from daimon.core.ids import Platform, RoomKey, person_identity
+from daimon.core.ids import Platform, RoomKey, discord_room, person_identity
 from daimon.data.read_tool import ANY_TIME, MAX_RECORDS, Period, read_demo_records
 from daimon.data.store import StaleRead, load_room_policy
 from daimon.testing.data_world import DataDb, World
@@ -369,6 +369,8 @@ async def test_a_thread_is_its_own_room(world: World) -> None:
 GENERAL_THREAD, PRIVATE_THREAD = WORLD.room("202", "302"), WORLD.room("202", "303")
 ANNEX = WORLD.room("2021")
 TEAM_THREAD = WORLD.room("201", "1302")
+#: A thread of the same id as general's, in another server's room of general's id.
+ELSEWHERE_THREAD = discord_room("900", "202", "302")
 #: Each room a day says "lantern" in, by its key: its name, its readers and the days.
 LANTERN_DAYS: Mapping[RoomKey, tuple[str, tuple[str, ...], tuple[int, ...]]] = {
     WORLD.general: ("general", WORLD.rooms[WORLD.general].readers, (1, 2)),
@@ -377,6 +379,7 @@ LANTERN_DAYS: Mapping[RoomKey, tuple[str, tuple[str, ...], tuple[int, ...]]] = {
     ANNEX: ("general-annex", WORLD.rooms[WORLD.general].readers, (4,)),
     WORLD.team: ("team", WORLD.rooms[WORLD.team].readers, (6, 7)),
     TEAM_THREAD: ("team-thread", WORLD.rooms[WORLD.team].readers, (6,)),
+    ELSEWHERE_THREAD: ("elsewhere-thread", WORLD.rooms[WORLD.general].readers, (5,)),
 }
 
 
@@ -499,6 +502,21 @@ async def test_a_threads_own_id_selects_that_thread_alone(world: World) -> None:
         for login, place in (("alice", alice), ("bob", bob)):
             shown = await in_room(world, login, place, private, query=query)
             assert shown == ["general-private 2026-12-04"], (login, query)
+
+
+async def test_a_threads_id_selects_no_thread_of_another_server(world: World) -> None:
+    """A thread's id is keyed in the asker's server: another server's thread with the same id,
+    stored in the same copy and readable, is not read by it, newest or by words, and is read
+    by its own server's key."""
+    await stored_rooms(world)
+    alice = DM["alice"]
+    elsewhere = "elsewhere-thread 2026-12-05"
+    assert elsewhere in await titles(world, "alice", alice), "the other server's day is readable"
+    for query in (None, "lantern"):
+        thread = await in_room(world, "alice", alice, WORLD.room("302"), query=query)
+        assert thread == ["general-thread 2026-12-03"], query
+        own = await in_room(world, "alice", alice, discord_room("900", "302"), query=query)
+        assert own == [elsewhere], query
 
 
 #: A thread id the directory holds no room for in any channel, as Discord's directory holds
