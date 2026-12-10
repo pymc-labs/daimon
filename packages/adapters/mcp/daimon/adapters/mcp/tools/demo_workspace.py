@@ -175,9 +175,6 @@ class Caller:
     tenant_id: TenantId
     person: IdentityRef
     audience: AudienceContext
-    wait_s: float | None = None
-    """How long a change in this call may wait for locks, in seconds: what is left of the
-    call's `Retry.bound_s` when the caller was built."""
 
 
 def _room_place(room: RoomKey) -> tuple[str, str | None]:
@@ -615,10 +612,12 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
             except TitleRefused as refused:
                 call.outcome = "refused"
                 return str(refused)
-            act = RenameDay(caller.audience)
+            act, deadline = RenameDay(caller.audience), call.deadline
+            assert deadline is not None  # `receipted` gives every call one
             request = ChangeRequest(
                 RENAME_DAY, CallActor(caller.person), caller.tenant_id, RecordId(target), intent,
                 act, runtime.demo.now(), partial(act.record_and_commit, call=call),
+                wait_s=deadline.left(),
             )  # fmt: skip
             return _said(call, await runtime.demo.run_change(caller.engine, request))
 
@@ -661,6 +660,7 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
             request = UndoRequest(
                 RENAME_DAY, CallActor(caller.person), caller.tenant_id, ChangeId(number),
                 act, runtime.demo.now(), partial(act.record_and_commit, call=call),
+                wait_s=deadline.left(),
             )  # fmt: skip
             said = _said(call, await runtime.demo.undo_change(caller.engine, request))
             return NO_SUCH if said == _NO_SUCH_RENAME else said

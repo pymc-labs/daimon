@@ -79,20 +79,24 @@ COMMITS: dict[str, tuple[tuple[Kind, str], ...]] = {
             "lets nothing out and changes nothing, late or not",
         ),
     ),
-    "daimon.core.changes.run:run_change": (
+    "daimon.core.changes.run:_run": (
         (
             "exception",
-            "a rename commits inside it through `record_and_commit`, after the check; at its "
-            "end a day that moved meanwhile commits only the failed attempt's journal note (no "
-            "title changed, nothing let out), and a refusal a transaction that wrote nothing",
+            "`run_change`'s transaction: a rename commits inside it through "
+            "`record_and_commit`, after the check; at its end a day that moved meanwhile "
+            "commits only the failed attempt's journal note (no title changed, nothing let "
+            "out), and a refusal a transaction that wrote nothing. Its lock waits end with the "
+            "call's time (`wait_s`, the deadline's `left`); one that ends rolls it all back",
         ),
     ),
-    "daimon.core.changes.run:undo_change": (
+    "daimon.core.changes.run:_undo": (
         (
             "exception",
-            "a restore commits inside it through `record_and_commit`, after the check; at its "
-            "end a day changed since commits only the failed attempt's journal note (no title "
-            "changed, nothing let out), and a refusal a transaction that wrote nothing",
+            "`undo_change`'s transaction: a restore commits inside it through "
+            "`record_and_commit`, after the check; at its end a day changed since commits only "
+            "the failed attempt's journal note (no title changed, nothing let out), and a "
+            "refusal a transaction that wrote nothing. Its lock waits end with the call's time "
+            "(`wait_s`, the deadline's `left`); one that ends rolls it all back",
         ),
     ),
     "daimon.core.notebooks.take_down:press": (
@@ -123,6 +127,14 @@ COMMITS: dict[str, tuple[tuple[Kind, str], ...]] = {
             "reads",
             "an add-on read loads the asker's identity facts; its release commits through "
             "`commit_with_receipt`",
+        ),
+    ),
+    "daimon.data.read_tool:read_demo": (
+        (
+            "reads",
+            "after the receipt's commit, a read that found nothing reads where the asker's "
+            "server's copy stands, to say why; it lets out no stored words, and reading it "
+            "there keeps the release, the clock and the commit with nothing between",
         ),
     ),
     "daimon.data.store.read:check_directory": (
@@ -307,8 +319,8 @@ def test_a_commit_without_the_check_is_one_of_the_stated_exceptions() -> None:
     }
     assert exceptions == {
         "daimon.data.store.receipts:write_unwritten_receipt #1",
-        "daimon.core.changes.run:run_change #1",
-        "daimon.core.changes.run:undo_change #1",
+        "daimon.core.changes.run:_run #1",
+        "daimon.core.changes.run:_undo #1",
         "daimon.core.notebooks.take_down:press #1",
         "daimon.core.notebooks.take_down:settle_and_deliver #1",
         "daimon.core.notebooks.take_down:settle_and_deliver #2",

@@ -108,6 +108,10 @@ class Deadline:
         """Whether the deadline has come by ``at`` (now when None)."""
         return (self.clock() if at is None else at) >= self.at
 
+    def left(self) -> float:
+        """The seconds left before the deadline, on ``clock``'s scale; none left is 0."""
+        return max(0.0, self.at - self.clock())
+
     @asynccontextmanager
     async def bound(self) -> AsyncGenerator[None]:
         """Cancel the block at the deadline, unless ``last_check`` passed first; a block cut

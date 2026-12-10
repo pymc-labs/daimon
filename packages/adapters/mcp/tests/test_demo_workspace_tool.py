@@ -2654,8 +2654,31 @@ async def test_main_cannot_limit_a_room_while_a_rename_or_its_undo_holds_its_rul
 _ERASURE_LOCK = text("SELECT pg_advisory_xact_lock(data.erasure_lock(:t))")
 _DAY_LOCK = text("SELECT 1 FROM data.records WHERE tenant_id = :t AND id = :i FOR UPDATE")
 _JOURNALED = text("SELECT count(*) FROM public.change_journal WHERE tenant_id = :t")
-#: The time a call gives its change here: what is left of this budget when its caller is built.
-SHORT = Retry(bound_s=0.5)
+
+
+@dataclass
+class _LateBuild:
+    """A call's clock that moves only by hand: it stands at 0 when a call starts, so the call's
+    one deadline is its full `CALL_DEADLINE_S` (25 s) and the bound around its work is that
+    long, and building the caller's audience moves it to ``left_s`` before that deadline. A
+    rename or an undo then starts its change with ``left_s`` of the call's time left, and
+    any lock wait it has is real time against that. ``again`` sets it back for a new call."""
+
+    left_s: float
+    now: float = 0.0
+
+    def ports(self, ports: DemoPorts) -> DemoPorts:
+        build = ports.build_audience
+
+        async def late(*args: Any, **kwargs: Any) -> Any:
+            built = await build(*args, **kwargs)
+            self.now = ports.call_deadline_s - self.left_s
+            return built
+
+        return replace(ports, build_audience=late, clock=lambda: self.now)
+
+    def again(self) -> None:
+        self.now = 0.0
 
 
 async def _journaled(store_db: DataDb, tenant: uuid.UUID) -> object:
@@ -2669,17 +2692,18 @@ async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_it
 ) -> None:
     """Everything real. The copy worker holds the workspace's erasure lock, as it does while it
     puts "an erased account" in place of a person in the change journal, for longer than
-    alice's call has left (0.5 s here). Her rename of team's day, or her undo of that rename,
-    waits for it no longer than that: its transaction rolls back, she is told it took too
-    long, the day keeps its title and nothing is journaled. Once the lock is let go, the same
-    call, with the same time, goes through."""
+    alice's call has left (0.5 s of its 25 here, by a clock moved by hand). Her rename of
+    team's day, or her undo of that rename, waits for it no longer than that: its transaction
+    rolls back, she is told it took too long, the day keeps its title and nothing is
+    journaled. Once the lock is let go, the same call, with the same time, goes through."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine()
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws, _ = await _stored_world(main, store, owner)
         plain = runtime(main, store, DemoPorts(now=lambda: NOW))
-        short = runtime(main, store, DemoPorts(now=lambda: NOW, retry=SHORT))
+        hand = _LateBuild(left_s=0.5)
+        short = runtime(main, store, hand.ports(DemoPorts(now=lambda: NOW)))
         async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
             alice = ws.auth("alice", "s-alice")
             day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
@@ -2691,6 +2715,7 @@ async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_it
                 title, done = "Plan", 'Put the title back to "team 2026-12-05".'
 
             async def call() -> str:
+                hand.again()
                 if change is None:
                     return await rename_for_caller(short, alice, day, "Plan")
                 return await undo_for_caller(short, alice, change[2])
@@ -2715,18 +2740,21 @@ async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_it
 async def test_a_rename_that_waits_on_two_locks_in_turn_has_one_time_for_both(
     store_db: DataDb,
 ) -> None:
-    """Everything real. alice's call has 1 s left for her rename of team's day. The copy holds
-    the day's row for 0.6 s, then the worker holds the workspace's erasure lock for 0.6 s
-    more, which her change's journal row waits for: each a little under her time, both well
-    over it. The rename is refused as too long, and it rolls back whole: the title is the
-    day's own and nothing is journaled."""
+    """Everything real but the call's clock, which moves by hand: alice's rename of team's
+    day starts its change 24 s into the call's 25 (`CALL_DEADLINE_S`), so 1 s is left of its
+    one deadline. The copy holds the day's row for 0.6 s, then the worker holds the
+    workspace's erasure lock for 0.6 s more, which her change's journal row waits for: each a
+    little under her time, both over it. The rename is refused as too long at the deadline,
+    not after a time per lock (twice it) or the retry's 3.5 s (`Retry.bound_s`), either of
+    which would let it through; it rolls back whole: the title is the day's own and nothing
+    is journaled."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine()
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws, _ = await _stored_world(main, store, owner)
         plain = runtime(main, store, DemoPorts(now=lambda: NOW))
-        timed = runtime(main, store, DemoPorts(now=lambda: NOW, retry=Retry(bound_s=1.0)))
+        timed = runtime(main, store, _LateBuild(left_s=1.0).ports(DemoPorts(now=lambda: NOW)))
         async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
             alice = ws.auth("alice", "s-alice")
             day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
@@ -2757,7 +2785,8 @@ async def test_a_rename_that_waits_on_two_locks_in_turn_has_one_time_for_both(
 async def test_a_rename_whose_time_runs_out_between_statements_writes_nothing(
     store_db: DataDb,
 ) -> None:
-    """Everything real. alice's rename has 0.5 s and waits for no lock, but its act takes
+    """Everything real but the call's clock, which moves by hand: alice's rename has 0.5 s of
+    its call's time left when its change starts and waits for no lock, but its act takes
     0.6 s before it writes: the write is never sent, the rename is refused as too long, and
     the day keeps its title."""
     owner = store_db.engine(store_db.template.migrate_role)
@@ -2765,7 +2794,7 @@ async def test_a_rename_whose_time_runs_out_between_statements_writes_nothing(
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws, _ = await _stored_world(main, store, owner)
-        real = DemoPorts(now=lambda: NOW, retry=SHORT)
+        real = _LateBuild(left_s=0.5).ports(DemoPorts(now=lambda: NOW))
 
         async def slow_rename(
             engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
