@@ -102,6 +102,198 @@ def test_a_servers_read_maps_to_who_reads_each_room() -> None:
                for r in ("11", "12"))  # fmt: skip
 
 
+NAMES = {"1": "ann", "2": "bo", "3": "cy"}
+BOT_ID, OUTSIDER = "9", "99"
+STAFF, ADMINS = "77", "88"
+#: A room every person of the server reads whole: the population, never a list.
+EVERYONE = None
+
+
+def _person(user: str, *roles: str, owner: bool = False, timed_out: bool = False) -> AudienceMember:
+    return AudienceMember(user, frozenset(roles), is_owner=owner, timed_out=timed_out)
+
+
+@dataclass(frozen=True)
+class Case:
+    """One hand-written fixture of the permissions oracle: the server's own permissions
+    (`@everyone`'s and other roles'), one room's overwrites, the members and the bot's direct
+    chats; and, written by hand, who reads the room (by name, with the start of the history
+    of one who may view but not read it), or `EVERYONE`, and each direct chat published
+    with its one reader."""
+
+    reads: Mapping[str, datetime | None] | None
+    overwrites: tuple[DiscordOverwrite, ...] = (_deny(GUILD, READ),)
+    base: int = READ
+    roles: Mapping[str, int] = field(default_factory=dict[str, int])
+    members: tuple[AudienceMember, ...] = (_person("1"), _person("2"), _person("3"))
+    chats: tuple[DirectMessage, ...] = ()
+    chats_read: Mapping[str, str] = field(default_factory=dict[str, str])
+
+
+ORACLE = [
+    pytest.param(Case(EVERYONE, overwrites=()), id="everyone base role"),
+    pytest.param(
+        Case(
+            {"bo": None, "cy": None},
+            overwrites=(
+                _deny(GUILD, DISCORD_VIEW_CHANNEL),
+                _allow(STAFF, READ),
+                _allow("3", READ, 1),
+            ),
+            members=(_person("1"), _person("2", STAFF), _person("3")),
+        ),
+        id="everyone overwrite denies",
+    ),
+    pytest.param(
+        Case(
+            {"ann": None},
+            overwrites=(
+                _deny(GUILD, READ),
+                _allow(STAFF, READ),
+                _deny(ADMINS, DISCORD_VIEW_CHANNEL),
+            ),
+            members=(_person("1", STAFF, ADMINS), _person("2", ADMINS), _person("3")),
+        ),
+        id="role allow and deny together: the allow wins",
+    ),
+    pytest.param(
+        Case(
+            {"ann": None},
+            overwrites=(
+                _deny(GUILD, READ),
+                _allow(STAFF, READ),
+                _deny("2", DISCORD_VIEW_CHANNEL, 1),
+            ),
+            members=(_person("1", STAFF), _person("2", STAFF), _person("3")),
+        ),
+        id="member overwrite denies one of the role",
+    ),
+    pytest.param(
+        Case({"ann": None}, members=(_person("1", owner=True), _person("2"), _person("3"))),
+        id="owner",
+    ),
+    pytest.param(
+        Case(
+            {"bo": None},
+            roles={ADMINS: DISCORD_ADMINISTRATOR},
+            members=(_person("1"), _person("2", ADMINS), _person("3")),
+        ),
+        id="administrator",
+    ),
+    pytest.param(
+        Case(
+            {"ann": None},
+            overwrites=(_deny(GUILD, READ), _allow(STAFF, READ)),
+            members=(_person("1", STAFF, timed_out=True), _person("2"), _person("3")),
+        ),
+        id="timed out keeps View and History",
+    ),
+    pytest.param(
+        Case(
+            {"ann": None},
+            overwrites=(
+                _deny(GUILD, READ),
+                _allow(STAFF, DISCORD_VIEW_CHANNEL),
+                _allow("1", DISCORD_READ_HISTORY, 1),
+            ),
+            members=(_person("1", STAFF, timed_out=True), _person("2"), _person("3")),
+        ),
+        id="timed out with History by a member overwrite only",
+    ),
+    pytest.param(
+        Case(
+            {"bo": None, "cy": None},
+            overwrites=(_allow(BOT_ID, READ, 1), _deny("1", DISCORD_VIEW_CHANNEL, 1)),
+            members=(
+                *(_person(u) for u in NAMES),
+                AudienceMember(BOT_ID, frozenset(), is_bot=True),
+            ),
+        ),
+        id="bot allowed, a person denied",
+    ),
+    # The directory lists ann; the copy never stores a room its bot cannot read, so her read
+    # finds nothing there (`test_discord_copy.py`, #staffonly).
+    pytest.param(
+        Case(
+            {"ann": None},
+            overwrites=(_deny(GUILD, READ), _deny(BOT_ID, READ, 1), _allow("1", READ, 1)),
+            members=(
+                *(_person(u) for u in NAMES),
+                AudienceMember(BOT_ID, frozenset(), is_bot=True),
+            ),
+        ),
+        id="person allowed, bot denied",
+    ),
+    pytest.param(
+        Case(
+            {"cy": READ_AT}, overwrites=(_deny(GUILD, READ), _allow("3", DISCORD_VIEW_CHANNEL, 1))
+        ),
+        id="view without history",
+    ),
+    pytest.param(
+        Case(
+            {"bo": None},
+            overwrites=(_deny(GUILD, READ), _allow(STAFF, READ), _allow(OUTSIDER, READ, 1)),
+            members=(_person("1"), _person("2", STAFF), _person("3")),
+            chats=(DirectMessage("50", OUTSIDER),),
+        ),
+        id="outsider",
+    ),
+    pytest.param(
+        Case(
+            {"ann": None},
+            overwrites=(_deny(GUILD, READ), _allow(STAFF, READ), _allow("2", READ, 1)),
+            members=(_person("1", STAFF), _person("3")),
+            chats=(DirectMessage("50", "1"), DirectMessage("51", "2")),
+            chats_read={"50": "ann"},
+        ),
+        id="a removed member's direct chat",
+    ),
+    pytest.param(
+        Case(
+            EVERYONE,
+            overwrites=(_deny(GUILD, READ), _allow(STAFF, READ)),
+            members=tuple(_person(u, STAFF) for u in NAMES),
+        ),
+        id="all members, each by a role",
+    ),
+]
+
+
+@pytest.mark.parametrize("case", ORACLE)
+def test_the_directory_gives_each_room_the_readers_written_by_hand(case: Case) -> None:
+    """The permissions oracle: each fixture's readers are written by hand, never worked out by
+    main's rule, and the directory built from main's read of the fixture must equal them.
+    A population is decided when a person reads, never by a list that a later member would
+    be missing from."""
+    directory = discord_directory(
+        guild_id=GUILD,
+        role_permissions={GUILD: case.base, **case.roles},
+        channels=(AudienceChannel("10", 0, "room", overwrites=case.overwrites),),
+        members=case.members,
+        direct_messages=case.chats,
+        read_at=READ_AT,
+    )
+    name = {person_identity("discord", GUILD, u).key(): n for u, n in NAMES.items()}
+    rooms = {r.room_key: r for r in directory.rooms}
+    room = rooms.pop(discord_room(GUILD, "10"))
+    if case.reads is EVERYONE:
+        assert (room.readers, room.unlisted) == (
+            frozenset(),
+            frozenset({Population.WORKSPACE_FULL_MEMBERS}),
+        )
+    else:
+        assert room.unlisted == frozenset()
+        assert {name[r.identity.key()]: r.history_from for r in room.readers} == case.reads
+    chats = {
+        key.rsplit(":", 1)[1]: name[reader.identity.key()]
+        for key, chat in rooms.items()
+        for reader in chat.readers
+    }
+    assert chats == case.chats_read
+    assert all(chat.kind == "dm" and len(chat.readers) == 1 for chat in rooms.values())
+
+
 def test_the_directory_never_publishes_a_room_for_a_thread() -> None:
     """Every channel type Discord has: a thread of any kind, and any other type that is not a
     room, is never a room; a public thread reads as its parent."""
