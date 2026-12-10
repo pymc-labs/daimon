@@ -5,10 +5,11 @@
 callback that blocks the event loop is logged with its stack. On stop it ends the run in flight
 at its next boundary, which gives the lease back (`Worker.stop_now`), and gives the run and the
 side tasks `STOP_WAIT` seconds to finish; a request waits at most 30 seconds, so a run ends
-within that wait. What is still running then is cancelled, a lease the store still holds is
-given back, and a last beat is written, each within `CLEANUP_WAIT`, so all of it ends inside
-`STOP_GRACE`, the time Compose waits before it kills the process. The stop's log line says
-whether every lease was given back, as the database answered.
+within that wait. Then, all within one deadline `CLEANUP_WAIT` later: what is still running
+is cancelled, each side task's process is ended (killed if it will not end), every lease the
+store still holds is given back and a last beat is written, so the stop ends inside
+`STOP_GRACE`, the time Compose waits before it kills the process, however many leases there
+are. The stop's log line says whether every lease was given back, as the database answered.
 
 A side task (`SideTask`) is the one way work runs beside the copy loop, never inside it: slow
 work there would freeze the heartbeat and the lease's renewals. It does its blocking work
@@ -56,8 +57,11 @@ log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 STOP_GRACE: Final = 45.0
 #: Of those, the seconds the run in flight and the side tasks get to end by themselves.
 STOP_WAIT: Final = 35.0
-#: The most each step after that takes: cancelling, giving a lease back, the last beat.
-CLEANUP_WAIT: Final = 3.0
+#: The most all the steps after that take together: cancelling, ending the side tasks'
+#: processes, giving the leases back, the last beat.
+CLEANUP_WAIT: Final = 8.0
+#: The share of `CLEANUP_WAIT` kept for the last beat, after the leases.
+_BEAT_SHARE: Final = 0.25
 #: The most items a side task's batch holds.
 SIDE_BATCH: Final = 8
 #: Seconds before a side task that raised starts again, doubling each time, up to the most.
@@ -101,11 +105,23 @@ class SideContext:
             self._pool.apply_async(fn, args, callback=answer.ok, error_callback=answer.failed)
             return await answer.done
 
-    def close(self) -> None:
-        """End the side task's process, a call in it or not; a thread's call is left to end
+    async def close(self, deadline: float) -> None:
+        """End the side task's process, a call in it or not, by the event loop's `deadline`:
+        terminated off the loop (its joins do not end on their own), then killed if it has not
+        ended. Only side tasks start processes in the worker, so what is killed is every one
+        still running: by the deadline the stop ends them all. A thread's call is left to end
         by itself."""
-        if self._pool is not None:
-            self._pool.terminate()
+        pool, self._pool = self._pool, None
+        if pool is None:
+            return
+        ended = _Answer[None](asyncio.get_running_loop())
+        threading.Thread(target=ended.call, args=(pool.terminate,), daemon=True).start()
+        try:
+            async with asyncio.timeout_at(deadline):
+                await ended.done
+        except TimeoutError:
+            for process in multiprocessing.active_children():
+                process.kill()
 
 
 _FORK_SERVER = multiprocessing.get_context("forkserver")
@@ -240,22 +256,26 @@ async def run_service(
     async with stall_watch():
         loop = asyncio.create_task(worker.loop(stop))
         heart = asyncio.create_task(beating())
+        contexts = [SideContext(engine, stop, SIDE_BATCH, t.mode) for t in side_tasks]
         sides = [
-            asyncio.create_task(
-                _keep_running(t, SideContext(engine, stop, SIDE_BATCH, t.mode), side_retry)
-            )
-            for t in side_tasks
+            asyncio.create_task(_keep_running(t, ctx, side_retry))
+            for t, ctx in zip(side_tasks, contexts, strict=True)
         ]
         await stop.wait()
         log.info("data.worker.stopping", name=worker.name)
         worker.stop_now()
         _, late = await asyncio.wait({loop, *sides}, timeout=stop_wait)
+        deadline = asyncio.get_running_loop().time() + cleanup_wait
         for task in (*late, heart):
             task.cancel()
         await asyncio.wait({*late, heart}, timeout=cleanup_wait)
-        given_back = await _give_back(worker.store, cleanup_wait)
+        for ctx in contexts:
+            await ctx.close(deadline)
+        # The leases first, as they free servers for other workers, leaving the last beat its
+        # share of the deadline.
+        given_back = await _give_back(worker.store, deadline - cleanup_wait * _BEAT_SHARE)
         try:
-            async with asyncio.timeout(cleanup_wait):
+            async with asyncio.timeout_at(deadline):
                 await report()
         except Exception as err:
             log_failure(log, "data.worker.beat_failed", err, name=worker.name)
@@ -267,34 +287,31 @@ async def run_service(
     )
 
 
-async def _give_back(store: Store, wait: float) -> bool:
-    """Give back each lease `store` still holds, within `wait` each: whether all are."""
-    for lease in list(store.holding.values()):
-        try:
-            async with asyncio.timeout(wait):
+async def _give_back(store: Store, deadline: float) -> bool:
+    """Give back each lease `store` still holds, all by the event loop's `deadline`: whether
+    all are."""
+    try:
+        async with asyncio.timeout_at(deadline):
+            for lease in list(store.holding.values()):
                 await store.release(lease)
-        except TimeoutError as err:
-            log_failure(log, "data.copy.release_failed", err, source=str(lease.source))
+    except TimeoutError as err:
+        log_failure(log, "data.copy.release_failed", err, leases_left=len(store.holding))
     return not store.holding
 
 
 async def _keep_running(task: SideTask, ctx: SideContext, retry: float) -> None:
-    """Run `task` until it returns or the worker stops, starting it again after it raises."""
+    """Run `task` until it returns or the worker stops, starting it again after it raises;
+    the service ends its process (`SideContext.close`)."""
     wait = retry
-    try:
-        while not ctx.stop.is_set():
-            try:
-                await task.run(ctx)
-                return
-            except Exception as err:
-                log_failure(
-                    log, "data.worker.side_task_failed", err, task=task.name, retry_in_s=wait
-                )
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(ctx.stop.wait(), timeout=wait)
-            wait = min(wait * 2, SIDE_RETRY_MAX)
-    finally:
-        ctx.close()
+    while not ctx.stop.is_set():
+        try:
+            await task.run(ctx)
+            return
+        except Exception as err:
+            log_failure(log, "data.worker.side_task_failed", err, task=task.name, retry_in_s=wait)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(ctx.stop.wait(), timeout=wait)
+        wait = min(wait * 2, SIDE_RETRY_MAX)
 
 
 async def serve(

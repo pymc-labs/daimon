@@ -15,12 +15,14 @@ import json
 import os
 import re
 import secrets
+import signal
 import threading
 import time
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -263,13 +265,84 @@ async def test_a_lease_whose_take_was_cancelled_after_its_commit_is_given_back(
     assert stopped["lease_given_back"] is True
 
 
+@dataclass
+class _ReleaseHangs(Store):
+    """A store whose release never answers, as a statement behind another session's lock."""
+
+    async def release(
+        self, lease: Lease, *, continue_at: datetime | None = None, wait: bool = False
+    ) -> bool:
+        await asyncio.Event().wait()
+        return True
+
+
+async def test_the_stop_ends_by_one_deadline_however_many_leases_it_holds(
+    bare: DiscordEnv,
+) -> None:
+    """Five leases whose release never answers: the stop gives up on all of them, and the last
+    beat, by one deadline, and says they were not given back."""
+    store = _ReleaseHangs(bare.app, SETTINGS, now=bare.clock.now)
+    for n in range(5):
+        source = SourceId(uuid.uuid4())
+        store.holding[source] = Lease(bare.tenant, source, n, "w")
+    with capture_logs() as logs:
+        running = start(bare.app, quick(Worker(store, TOKEN, "w")), cleanup_wait=0.3)
+        await asyncio.sleep(TICK)
+        began = time.monotonic()
+        running.stop.set()
+        await asyncio.wait_for(running.task, 10)
+    assert time.monotonic() - began < 0.3 + 0.25
+    [stopped] = [e for e in logs if e["event"] == "data.worker.stopped"]
+    assert stopped["lease_given_back"] is False
+
+
+def _ignores_the_stop(where: str) -> None:
+    """A side call in a process that will not end when asked to: it ignores SIGTERM."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path(where).write_text(str(os.getpid()))
+    time.sleep(30)
+
+
+async def test_a_side_process_that_ignores_the_stop_is_killed_by_the_deadline(
+    bare: DiscordEnv, tmp_path: Path
+) -> None:
+    """A side task's process that ignores the request to end does not hold the stop past its
+    deadline: it is killed, off the event loop's way."""
+    where = tmp_path / "pid"
+
+    async def run(ctx: SideContext) -> None:
+        await ctx.off_loop(_ignores_the_stop, str(where))
+
+    async def called() -> bool:
+        return where.exists() and bool(where.read_text())
+
+    side = [SideTask("stubborn", run, "process")]
+    running = start(bare.app, quick(bare.worker()), side, stop_wait=0.1, cleanup_wait=0.5)
+    await until(called, "the side call started")
+    began = time.monotonic()
+    running.stop.set()
+    await asyncio.wait_for(running.task, 10)
+    assert time.monotonic() - began < 0.1 + 0.5 + 0.4
+    pid = int(where.read_text())
+
+    async def ended() -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    await until(ended, "the side process was killed")
+
+
 def test_the_stop_ends_inside_the_time_compose_gives_it() -> None:
-    """The run's wait, then cancelling, giving a lease back and the last beat, each at most
-    `CLEANUP_WAIT`, end before Compose kills the worker, and Compose waits `STOP_GRACE`."""
+    """The run's wait, then cancelling, ending side processes, giving the leases back and the
+    last beat, all within one `CLEANUP_WAIT`, end before Compose kills the worker, and Compose
+    waits `STOP_GRACE`."""
     lane = yaml.safe_load((REPO / "deploy" / "lanes" / "compose.lane.yml").read_text())
     grace = lane["services"]["data-worker"]["stop_grace_period"]
     assert grace == f"{service.STOP_GRACE:.0f}s"
-    assert service.STOP_WAIT + 3 * service.CLEANUP_WAIT < service.STOP_GRACE
+    assert service.STOP_WAIT + service.CLEANUP_WAIT < service.STOP_GRACE
 
 
 async def test_the_check_says_ready_or_names_the_token_and_the_store(env: DiscordEnv) -> None:
