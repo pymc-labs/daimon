@@ -44,6 +44,7 @@ from daimon.data.copy.deadline import (
     ContinueAt,
     Deadline,
 )
+from daimon.data.copy.schema import SchemaHeads, built_head, schema_heads
 from daimon.data.copy.state import (
     NEW_EVERY,
     FeatureOff,
@@ -145,6 +146,9 @@ class Worker:
     """The loop's steps that raised in a row; a step that returns sets it back to 0."""
     stopping: bool = field(default=False, init=False)
     """Set by `stop_now`: no run goes past its first boundary."""
+    built_for: str = field(default_factory=built_head)
+    """The database version this worker's code was built for (`daimon.data.copy.schema`)."""
+    _said: SchemaHeads | None = field(default=None, init=False, repr=False)
 
     @classmethod
     def for_deployment(
@@ -163,8 +167,22 @@ class Worker:
             self.store.deadline.end_now()
 
     async def once(self) -> RunEnd | Literal["idle"]:
-        """One pass: the first due source this worker can lease, run; `idle` when none or
-        when it is stopping."""
+        """One pass: the first due source this worker can lease, run; `idle` when none, when
+        it is stopping, or when the database is not at the version this worker was built
+        for. That is said once, by both versions, and the worker goes on waiting for a deploy
+        to match them."""
+        heads = await schema_heads(self.store.engine, self.built_for)
+        if not heads.match:
+            if heads != self._said:
+                log.warning(
+                    "data.copy.wrong_database_version",
+                    worker=self.name,
+                    built_for=heads.built_for,
+                    database=heads.database,
+                )
+            self._said = heads
+            return "idle"
+        self._said = None
         for tenant, source in await self.store.due():
             if self.stopping:
                 break

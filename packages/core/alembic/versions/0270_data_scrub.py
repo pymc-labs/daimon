@@ -19,6 +19,10 @@ This migration gives it what it finds and guards:
   `generation` only goes up.
 - `data.tombstones`: each scrubbed person's key, with the generation that wrote it, kept for
   good: never changed, never deleted.
+- `data.schema_head()`: the database's migration head, from `alembic_version`, for the store's
+  login, which reads no table of main's: a copy worker runs only against the version it was
+  built for (`daimon.data.copy.schema`). It runs as the migration login, which owns that
+  table, and only the write group may call it.
 - `chunk_embeddings_revision_fk`: a vector belongs to its day's revision, so a vector worked
   out from a day's earlier words is refused once the day was rewritten or scrubbed. Nothing
   writes that table before this release, so the key is added valid over no rows.
@@ -40,7 +44,7 @@ foreign key on `data.chunk_embeddings`, a table this file does not create, are n
 the expand list holds. The previous release's copy worker writes days outside the gate and
 without who they name, so it must not run against this schema; that is safe here because the
 copy runs only with Demo chat on, which is off by default, and no real server has been copied
-yet.
+yet. Workers from this release on check the version before each pass (`data.schema_head()`).
 
 The downgrade drops what this adds, with every tombstone and who-appears row, and puts the
 two views back as `data_store` and `data_search_barrier` made them.
@@ -152,6 +156,11 @@ END $$""",
   FOR EACH ROW EXECUTE FUNCTION data.tombstone_stays()""",
 )
 
+SCHEMA_HEAD = "data.schema_head()"
+_SCHEMA_HEAD = f"""CREATE FUNCTION {SCHEMA_HEAD} RETURNS text LANGUAGE sql STABLE SECURITY DEFINER
+  SET search_path = pg_catalog, pg_temp AS $$
+  SELECT string_agg(version_num, ' ' ORDER BY version_num) FROM public.alembic_version $$"""
+
 #: The vectors' table (`data_embeddings`) holds each vector's day and revision; the key binds
 #: them to a revision the day still has. The index serves the key's checks on a day's delete
 #: and rewrite.
@@ -239,6 +248,9 @@ def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     p = _prefix()
     _tables(p)
+    op.execute(_SCHEMA_HEAD)
+    op.execute(f"REVOKE ALL ON FUNCTION {SCHEMA_HEAD} FROM PUBLIC")
+    op.execute(f"GRANT EXECUTE ON FUNCTION {SCHEMA_HEAD} TO {p}daimon_data_write")
     for statement in _BOUND_KEY:
         op.execute(statement)
     _as_view_owner(p, (_RECORDS_V, _CHUNK_SEARCH_V))
@@ -258,6 +270,7 @@ def downgrade() -> None:
     _as_view_owner(p, (_RECORDS_V_BEFORE, _CHUNK_SEARCH_V_BEFORE, restore))
     for table in reversed(TABLES):
         op.execute(f"DROP TABLE data.{table}")
+    op.execute(f"DROP FUNCTION {SCHEMA_HEAD}")
     op.execute("DROP FUNCTION data.tombstone_stays()")
     op.execute("DROP FUNCTION data.scrub_generation_up()")
     op.execute("ALTER TABLE data.records DROP CONSTRAINT records_scope_revision")

@@ -1,0 +1,1 @@
+- **The copy worker waits for its database version.** `daimon-data-worker` copies nothing while the database is at another migration than the one it was built for. It logs one `data.copy.wrong_database_version` line naming both, and starts copying once a deploy or a migration brings them together.

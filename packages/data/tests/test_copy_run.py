@@ -28,18 +28,23 @@ from daimon.data.copy import (
     PausePoint,
     Store,
 )
+from daimon.data.copy.schema import built_head
 from daimon.data.marks import MarkIn, write_marks
 from daimon.testing.copy_env import SETTINGS, Clock, CopyEnv, Hold, Killed, make_copy_env
 from daimon.testing.copy_runner import WorldRun
 from daimon.testing.copy_world import GUILD, Provider, Room
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb
+from daimon.testing.migrations import load_migration
 from sqlalchemy import event, text
 from sqlalchemy.engine import ExceptionContext
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from structlog.testing import capture_logs
 
 TODAY = Clock().now().date()
+#: What a worker logs when the database is not at the version it was built for.
+WRONG = "data.copy.wrong_database_version"
 D1, D2, D3, D4 = (TODAY - timedelta(days=n) for n in (5, 4, 3, 2))
 
 
@@ -439,6 +444,23 @@ async def test_the_feature_on_in_one_workspace_only_copies_that_one(
     await off.settle()
     assert await on.stored() == on.world.expected() and await off.stored() == {}
     assert off.world.requests == [] and await off.lease_epoch() == 0
+
+
+async def test_a_worker_built_for_another_database_version_does_no_work_and_says_why(
+    env: CopyEnv,
+) -> None:
+    """A worker built for the version before the database's: each pass takes no source and asks
+    the provider nothing, and it says once which version it was built for and which the
+    database is at, then goes on waiting for a deploy to bring them together."""
+    general(env.world, D1)
+    worker = env.worker()
+    worker.built_for = str(load_migration("data_scrub").down_revision)
+    with capture_logs() as logs:
+        assert await worker.once() == "idle"
+        assert await worker.once() == "idle"
+    assert env.world.requests == [] and await env.lease_epoch() == 0
+    said = [(e["log_level"], e["built_for"], e["database"]) for e in logs if e["event"] == WRONG]
+    assert said == [("warning", worker.built_for, built_head())]
 
 
 async def test_switching_the_feature_off_stops_a_copy_at_the_next_request(env: CopyEnv) -> None:

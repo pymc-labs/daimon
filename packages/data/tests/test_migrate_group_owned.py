@@ -86,6 +86,7 @@ DECLARED: dict[str, Declared] = {
     ),
     "data.still_copying(uuid)": Declared("daimon_data_definer", True, ("daimon_data_write",)),
     "data.embedding_due()": Declared("daimon_data_definer", True, ("daimon_data_write",)),
+    "data.schema_head()": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
     "timestamp with time zone)": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_cool(text, text, double precision, timestamp with time zone)": (

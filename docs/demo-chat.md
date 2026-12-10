@@ -144,6 +144,9 @@ docker compose --profile data-worker up -d data-worker
 Each run logs one `data.copy.run` line with how it ended. The worker reports every 30 seconds,
 and `status` says when no worker has reported for 2 minutes, when it has done no work for 30
 minutes while a server has work due, or when its steps fail.
+A worker copies nothing while the database is at another migration than the one it was
+built for: it logs one `data.copy.wrong_database_version` line with both and waits, so
+finish the deploy or the migration.
 
 Stopping the worker ends the run in flight
 and frees the server for another worker. A worker killed before it frees the server holds it
