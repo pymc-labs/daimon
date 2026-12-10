@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal, TypeAliasType, get_args, get_origin
 
 import pytest
-from daimon.adapters.mcp.middleware.capability_gate import _UNREADABLE, _refusal, _unset_refusal
+from daimon.adapters.mcp.middleware import capability_gate as gate
 from daimon.adapters.mcp.tools import demo_refusals, demo_workspace
 from daimon.adapters.mcp.tools._copied_content import FAILED
 from daimon.adapters.mcp.tools.demo_refusals import CLASSES, WORDS, Reason, refused
@@ -21,9 +21,9 @@ from daimon.data.store.write import Publication
 
 #: The capability gate's answers for Demo chat's switch, worded where they are decided.
 GATE: dict[Reason, str] = {
-    "switch_unreadable": _UNREADABLE,
-    "switch_off": _refusal(READ_TOOL, "demo_workspace"),
-    "not_set_up": _unset_refusal(READ_TOOL, "demo_workspace"),
+    "switch_unreadable": gate._UNREADABLE,  # pyright: ignore[reportPrivateUsage]
+    "switch_off": gate._refusal(READ_TOOL, "demo_workspace"),  # pyright: ignore[reportPrivateUsage]
+    "not_set_up": gate._unset_refusal(READ_TOOL, "demo_workspace"),  # pyright: ignore[reportPrivateUsage]
     "failed": FAILED,
 }
 TRY_AGAIN = re.compile(r"\b(try|retry|again)\b", re.IGNORECASE)
@@ -40,15 +40,15 @@ def _flat(kind: object) -> set[str]:
 def _said_by_the_tool() -> set[str]:
     """The reasons the read tool gives an answer: each ``Answer``'s and each cause it logs."""
     tree = ast.parse(Path(str(demo_workspace.__file__)).read_text())
-    found: set[str] = set()
+    found: list[ast.AST] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "Answer":
-            found |= {a.value for a in node.args[1:] if isinstance(a, ast.Constant)}
+            found += node.args[1:]
         if isinstance(node, ast.Assign) and any(
             ast.unparse(t) == "self.tally.cause" for t in node.targets
         ):
-            found |= {c.value for c in ast.walk(node.value) if isinstance(c, ast.Constant)}
-    return {str(reason) for reason in found if isinstance(reason, str)}
+            found += ast.walk(node.value)
+    return {c.value for c in found if isinstance(c, ast.Constant) and isinstance(c.value, str)}
 
 
 def _notices() -> dict[str, str]:

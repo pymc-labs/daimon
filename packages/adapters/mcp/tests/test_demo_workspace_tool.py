@@ -213,14 +213,15 @@ def shown(channel: str) -> str:
 class FakeStore:
     """The data side: the directory's answer for each asker, main's policy as the store reads
     it in the read's transaction, and the reads that go stale before one is not, each by its
-    cause (None: the directory or the content moved, else how main's facts moved, or main's
-    refusal itself). ``apps`` are the user ids the directory says are apps; ``copy`` is where
+    cause (None: the directory or the content moved, else how main's facts moved);
+    ``refusal`` is main's refusal of every read. ``apps`` are the user ids the directory says are apps; ``copy`` is where
     the copy stands, said when a read finds nothing. ``directory`` is what
     `check_directory` raises for a place the directory holds no audience for (None: it is
     current). The call's clock is ``t``, which only a wait or a test moves."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
-    stale: list[str | MainMoved | None] = field(default_factory=list[str | MainMoved | None])
+    stale: list[str | None] = field(default_factory=list[str | None])
+    refusal: MainMoved | None = None
     apps: frozenset[str] = frozenset()
     copy: CopyState = "kept"
     directory: str | None = None
@@ -304,10 +305,10 @@ class FakeStore:
         if audience is None:
             return []
         self.reads.append(audience)
+        if self.refusal is not None:
+            raise self.refusal
         if self.stale:
             cause = self.stale.pop(0)
-            if isinstance(cause, MainMoved):
-                raise cause
             raise StaleRead("the directory moved") if cause is None else MainMoved(cause)  # type: ignore[arg-type]
         if audience.room_rule is not None:
             async with engine.connect() as conn:
@@ -677,7 +678,7 @@ async def test_a_refusal_no_wait_will_change_names_who_must_act_at_once(
 ) -> None:
     """Main's facts unusable past the limit, or a server with no internal roles named: the
     answer says who must act, after one build and no wait, and its log line the reason."""
-    ws, store = await workspace(db_session), FakeStore(stale=[refusal])
+    ws, store = await workspace(db_session), FakeStore(refusal=refusal)
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
         with capture_logs() as logs:
@@ -1235,10 +1236,10 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
 
 
 async def _searches(
-    store_db: DataDb, asks: tuple[tuple[str, str, str], ...], **claims: object
+    store_db: DataDb, asks: tuple[tuple[str, str, str], ...], hold: TurnHold | None = None
 ) -> dict[str, str]:
     """Each of ``asks`` (who, where, what words; none reads the newest) through the tool on the
-    stored world, everything real, each call's identity with ``claims``; by its index."""
+    stored world, everything real, each call's turn held by ``hold``; by its index."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
@@ -1248,7 +1249,7 @@ async def _searches(
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         for i, (name, place, query) in enumerate(asks):
             async with asking(main, ws, name, place, f"s-{i}"):
-                auth = ws.auth(name, f"s-{i}", **claims)
+                auth = ws.auth(name, f"s-{i}", hold=hold)
                 answers[str(i)] = await read_for_caller(rt, auth, 5, query or None)
     finally:
         await owner.dispose()
