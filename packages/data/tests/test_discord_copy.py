@@ -27,10 +27,11 @@ from daimon.data.connectors.discord import (
     Missing,
     NoAccess,
     Refused,
+    message_line,
     parsed,
     refusal,
 )
-from daimon.data.connectors.discord.wire import Message
+from daimon.data.connectors.discord.wire import Message, User
 from daimon.data.copy import NEW_EVERY, REWALK_DAYS
 from daimon.data.sources import commands
 from daimon.data.sources.commands import Place
@@ -96,9 +97,18 @@ async def test_a_clean_copy_equals_the_stand_in(env: DiscordEnv) -> None:
     stored = await env.stored()
     assert stored == env.server.expected()
     day = stored[f"{discord_room(GUILD, ROOM)}@{at.date().isoformat()}"]
-    assert "see @bob [file: plan.pdf] https://discord.com/channels/" in day
+    assert f"{at:%H:%M} UTC alice: see @bob [file: plan.pdf] https://discord.com/channels/" in day
     assert "joined" not in day and "cdn.discordapp.com" not in day
     assert (await env.debts()).none()
+
+
+def test_a_line_says_its_time_is_utc_before_a_name_that_holds_a_zone() -> None:
+    """A person whose name ends in a time zone: the line says UTC beside the time, before the
+    name, so the name's zone is never read as the time's."""
+    at = datetime(2026, 12, 5, 9, 30, tzinfo=UTC)
+    author = User(id="1009", username="ann", global_name="Ann UTC+8")
+    message = Message(id="1", timestamp=at, author=author, content="lunch?")
+    assert message_line(message, GUILD, ROOM) == "09:30 UTC Ann UTC+8: lunch?"
 
 
 async def test_found_threads_survive_a_kill_around_the_listing_mark(env: DiscordEnv) -> None:

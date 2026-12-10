@@ -80,6 +80,13 @@ def _midnight(day: date) -> datetime:
     return datetime.combine(day, time.min, UTC)
 
 
+def day_line(at: datetime, author: str, text: str) -> str:
+    """One message as a line of its day, `HH:MM UTC name: text`: the time in UTC, said beside
+    it, so a name that holds a time zone ("Ann UTC+8") is never read as the time's. Every
+    connector that renders a day writes its lines here."""
+    return f"{at.astimezone(UTC):%H:%M} UTC {author}: {text}"
+
+
 def chunk_lines(lines: Sequence[str]) -> tuple[str, ...]:
     """A day's lines as chunks of about `CHUNK_CHARS`, cut at line ends."""
     out: list[str] = []
@@ -93,7 +100,7 @@ def chunk_lines(lines: Sequence[str]) -> tuple[str, ...]:
 
 
 def _window(room: SourceRoom, day: date, messages: Sequence[ChatMessage]) -> WindowOut:
-    lines = [f"{m.at.astimezone(UTC):%H:%M} {m.author}: {m.text}" for m in messages]
+    lines = [day_line(m.at, m.author, m.text) for m in messages]
     return WindowOut(
         ext_id=f"{room.key}@{day.isoformat()}",
         room_key=room.key,

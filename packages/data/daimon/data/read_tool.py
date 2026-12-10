@@ -47,6 +47,7 @@ __all__ = [
     "MAX_QUERY",
     "MAX_RECORDS",
     "NOT_COPIED_YET",
+    "TIMES_IN_UTC",
     "UNAVAILABLE",
     "UNREADABLE",
     "CopyState",
@@ -94,6 +95,9 @@ UNREADABLE = "Some history here could not be copied because Daimon cannot access
 HIDDEN = "Some history here is hidden for now."
 UNAVAILABLE = "Some history here is not available in this copy."
 NOT_COPIED_YET = "No copied history is available to search here yet."
+#: Said once above the days a read returns: every time in them is in UTC, whether the day was
+#: stored before its lines said so beside each time or after (`connectors.chat.day_line`).
+TIMES_IN_UTC = "Times are in UTC."
 
 
 def notice_lines(found: Coverage) -> tuple[str, ...]:

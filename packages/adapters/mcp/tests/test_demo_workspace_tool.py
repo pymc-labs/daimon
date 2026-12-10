@@ -122,6 +122,7 @@ from daimon.data.read_tool import (
     COPYING,
     HIDDEN,
     NOT_COPIED_YET,
+    TIMES_IN_UTC,
     UNAVAILABLE,
     UNREADABLE,
     CopyState,
@@ -177,10 +178,15 @@ AGENT = "agt_daimon"
 GUILD = "100"
 PEOPLE = {"alice": "1001", "bob": "1002"}
 TEAM, GENERAL, ALICES_DM = "201", "202", "5001"
-#: Each day the fake store holds, by its channel.
+#: Each day the fake store holds, by its channel. Alice's direct chat's day was stored before a
+#: line said UTC beside its time, by a person whose name ends in a time zone.
 DAYS = {
-    channel: DemoRecord(RecordId(uuid.uuid4()), f"{name} 2026-12-05", f"10:00 alice: in {name}\n")
-    for channel, name in ((TEAM, "team"), (GENERAL, "general"), (ALICES_DM, "alice-dm"))
+    channel: DemoRecord(RecordId(uuid.uuid4()), f"{name} 2026-12-05", f"{line} in {name}\n")
+    for channel, name, line in (
+        (TEAM, "team", "10:00 UTC alice:"),
+        (GENERAL, "general", "10:00 UTC alice:"),
+        (ALICES_DM, "alice-dm", "09:30 Ann UTC+8:"),
+    )
 }
 #: The channels each person reads, as the directory would say, by their user id.
 HELD = {"1001": (TEAM, GENERAL, ALICES_DM), "1002": (GENERAL,)}
@@ -208,9 +214,9 @@ def days_by_title(answer: str) -> dict[str, str]:
 
 
 def shown(channel: str) -> str:
-    """How a read shows the fake store's day of ``channel``."""
+    """How a read that finds the fake store's day of ``channel`` alone answers."""
     day = DAYS[channel]
-    return f"{day.title} (day {day.id})\n{day.text}".rstrip()
+    return f"{TIMES_IN_UTC}\n\n{day.title} (day {day.id})\n{day.text}".rstrip()
 
 
 @dataclass
@@ -471,6 +477,24 @@ async def test_the_tool_reads_for_the_asker_the_turn_origin_names(
     assert answers["bob-None"] == shown(GENERAL)
     assert await read_for_caller(rt, ws.auth("bob", "no-such-session")) == NOTHING
     assert len(store.asked) == 3, "no live turn: nothing is built"
+
+
+async def test_an_answer_says_once_that_the_times_of_its_days_are_in_utc(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """Every time the tool prints is in UTC, and its answer says so once, above the days: a day
+    stored before its lines said UTC beside each time, by a person whose name ends in a time
+    zone, reads as UTC too. An answer with no day does not say it."""
+    ws, store = await workspace(db_session), FakeStore()
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "alice", TEAM, "s-alice"):
+        answer = await read_for_caller(rt, ws.auth("alice", "s-alice"))
+        none = await read_for_caller(rt, ws.auth("alice", "s-alice"), query="nobody said")
+    assert len(titles(answer)) == 3 and "09:30 Ann UTC+8: in alice-dm" in answer
+    assert answer.startswith(f"{TIMES_IN_UTC}\n\n") and answer.count(TIMES_IN_UTC) == 1
+    assert TIMES_IN_UTC not in none
 
 
 async def test_the_tool_says_what_is_missing_after_what_it_found(
@@ -1270,7 +1294,10 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
         await owner.dispose()
         await store.dispose()
     assert [s for s in sent if re.search("search_vectors|chunk_vectors_v", s)] == []
-    team = f"team 2026-12-05 (day {numbers['team 2026-12-05']})\n10:00 alice: in team"
+    team = (
+        f"{TIMES_IN_UTC}\n\nteam 2026-12-05 (day {numbers['team 2026-12-05']})\n"
+        "10:00 UTC alice: in team"
+    )
     assert answers["alice in team"] == team
     assert answers["alice nothing says this"] == NO_MATCH
     for query in ("in team", "alice-dm", "nothing says this"):

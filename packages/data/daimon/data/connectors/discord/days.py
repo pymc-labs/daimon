@@ -1,7 +1,7 @@
 """How a copied Discord day reads: one record per room and day.
 
-A line per kept message, `HH:MM name: text`, a user mention as `@name`, an attachment as
-`[file: name]` with its message's link, never the file's address. A scrubbed person
+A line per kept message, `HH:MM UTC name: text` (`day_line`), a user mention as `@name`, an
+attachment as `[file: name]` with its message's link, never the file's address. A scrubbed person
 (`daimon.data.sources.scrub`) reads `name removed`, as the author and as a mention. The record
 is held by the room's holder (a thread's parent) and lists who the day names, by key, from the
 messages as read: the author of each and each person it mentions, never a scrubbed one. The
@@ -19,7 +19,7 @@ from typing import Final
 
 from daimon.core.audience import AccessExpr, room_holder
 from daimon.core.ids import SourceId, TenantId, person_identity, room_workspace
-from daimon.data.connectors.chat import chunk_lines
+from daimon.data.connectors.chat import chunk_lines, day_line
 from daimon.data.connectors.discord.rooms import Room
 from daimon.data.connectors.discord.wire import Message
 from daimon.data.copy import day_id
@@ -58,10 +58,9 @@ def message_line(
     if files:
         link = f"{_MESSAGE_LINK}/{guild}/{channel}/{message.id}"
         text = " ".join([text, *files, link]) if text else " ".join([*files, link])
-    at = message.timestamp.astimezone(UTC)
     author = message.author
     name = NEUTRAL if person_key(guild, author.id) in scrubbed else author.name
-    return f"{at:%H:%M} {name}: {text}"
+    return day_line(message.timestamp, name, text)
 
 
 def _named(message: Message, guild: str) -> list[tuple[str, PersonRole]]:

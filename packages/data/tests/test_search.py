@@ -374,7 +374,7 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
     budget = await read_demo_records(world.engine, asker, query="budget")
     assert [(r.title, r.text) for r in budget][0] == (
         "alice-dm 2026-12-05",
-        "10:00 alice: private note: launch budget\n",
+        "10:00 UTC alice: private note: launch budget\n",
     )
     lapsed = FRESH_UNTIL + timedelta(seconds=1)
     with pytest.raises(MainMoved, match="lapsed"):
@@ -404,4 +404,4 @@ async def test_search_in_a_room_never_ranks_what_the_room_may_not_read(world: Wo
     shown["after"] = await ask(WORLD.general)
     assert shown["before"] == shown["after"] == []
     in_dm = await ask(DM)
-    assert in_dm == [("alice-dm 2026-12-05", "10:00 alice: private note: offsite budget\n")]
+    assert in_dm == [("alice-dm 2026-12-05", "10:00 UTC alice: private note: offsite budget\n")]

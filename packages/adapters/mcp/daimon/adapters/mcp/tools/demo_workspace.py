@@ -77,7 +77,7 @@ from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, 
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
-from daimon.data.read_tool import COPYING, MAX_QUERY, NOT_COPIED_YET, Period
+from daimon.data.read_tool import COPYING, MAX_QUERY, NOT_COPIED_YET, TIMES_IN_UTC, Period
 from daimon.data.store import MainMoved, StaleRead
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -444,9 +444,10 @@ async def read_for_caller(
     since: str | None = None,
     until: str | None = None,
 ) -> str:
-    """What the caller's turn may read: each day's title, then its messages; with a ``query``,
-    the days that match it, each with the part that matched; with ``since`` or ``until``, only
-    the days in that period (`_period`). After them, what part is missing, then, when the
+    """What the caller's turn may read: one line that its times are in UTC (`TIMES_IN_UTC`),
+    then each day's title, then its messages; with a ``query``, the days that match it, each
+    with the part that matched; with ``since`` or ``until``, only the days in that period
+    (`_period`). After them, what part is missing, then, when the
     asker holds a room this room's audience may not read, that they may read more in a direct
     message (`ALONE`). Nothing found where the copy is not readable at all says why instead,
     still being set up or no longer kept, and still that a direct message may read more."""
@@ -469,7 +470,8 @@ async def read_for_caller(
         if caller.audience.reads_more_alone:  # the asker's rooms, never what was found
             lines.append(ALONE)
         if found.records:
-            body = "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
+            days = (f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
+            body = "\n\n".join([TIMES_IN_UTC, *days])
             return "\n\n".join([body, "\n".join(lines)]) if lines else body
         if found.copy != "kept":
             told = SETTING_UP if found.copy == "setting_up" else NOT_KEPT

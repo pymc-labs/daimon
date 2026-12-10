@@ -461,7 +461,7 @@ class WorldServer:
         self, excluded: Iterable[str] = (), scrubbed: Iterable[str] = ()
     ) -> dict[str, str]:
         """What a reader of every room the bot may read sees now, by room key and day, in the
-        copy's words: `HH:MM name: text`, mentions by name, files by name and message link;
+        copy's words: `HH:MM UTC name: text`, mentions by name, files by name and message link;
         each login in `scrubbed` reads `name removed`, as author and as mention."""
         left = set(excluded)
         gone = {WORLD.people[login].discord_id for login in scrubbed}
@@ -502,4 +502,4 @@ class WorldServer:
             text = " ".join([*([text] if text else []), *parts, link])
         at = datetime.fromisoformat(m.timestamp).astimezone(UTC)
         author = _REMOVED if m.author.id in gone else m.author.username
-        return f"{at:%H:%M} {author}: {text}"
+        return f"{at:%H:%M} UTC {author}: {text}"

@@ -58,8 +58,8 @@ async def test_messages_go_in_as_day_windows_and_the_right_reader_reads_them(wor
     assert counts.written == 2, "one window per room-day; the room not public is never read"
     assert WORLD.finance not in chat.asked
     assert await read_as(world, ALICE) == [
-        ("general 2026-12-05", "10:00 alice: morning\n11:00 bob: hi alice\n"),
-        ("general 2026-12-06", "10:00 alice: next day\n"),
+        ("general 2026-12-05", "10:00 UTC alice: morning\n11:00 UTC bob: hi alice\n"),
+        ("general 2026-12-06", "10:00 UTC alice: next day\n"),
     ]
     assert await read_as(world, ERIN) == [], "general does not list erin"
     assert await read_as(world, NOBODY) == []
@@ -101,7 +101,7 @@ async def test_a_new_message_replaces_its_day_whole(world: World) -> None:
     counts = await run(world, chat, LATER)
     assert (counts.written, counts.replaced) == (0, 1)
     assert await read_as(world, ALICE) == [
-        ("general 2026-12-07", "10:00 alice: one\n15:00 bob: two\n")
+        ("general 2026-12-07", "10:00 UTC alice: one\n15:00 UTC bob: two\n")
     ]
     assert await _epoch(world) == before, "new words are no change of who may read"
 
@@ -312,7 +312,7 @@ async def test_a_day_whose_room_was_renamed_takes_the_new_title(world: World) ->
 async def test_a_day_whose_readers_changed_is_written_again(world: World) -> None:
     """The same words under another access expression are a change, and move the content
     epoch."""
-    first = day_window(WORLD.general, 7, "10:00 alice: one\n")
+    first = day_window(WORLD.general, 7, "10:00 UTC alice: one\n")
     wider = replace(
         first, expr=AccessExpr.of([room_holder(WORLD.general), room_holder(WORLD.lobby)])
     )
@@ -368,7 +368,8 @@ async def test_a_day_is_deleted_only_inside_the_range_the_source_confirmed_compl
     counts = await run_source(world.engine, world.tenant_id, world.source_id, paged, now=LATER)
     assert (counts.deleted, counts.replaced) == (0, 0)
     assert await read_as(world, ALICE) == [
-        (f"general 2026-12-0{d}", f"10:00 alice: day {d}\n12:00 bob: more {d}\n") for d in (5, 6, 7)
+        (f"general 2026-12-0{d}", f"10:00 UTC alice: day {d}\n12:00 UTC bob: more {d}\n")
+        for d in (5, 6, 7)
     ]
 
 
@@ -426,7 +427,7 @@ async def test_runs_side_by_side_on_a_full_pool_all_finish(world: World, data_db
         pool_timeout=0.2,
     )
     everyone = asyncio.Barrier(len(sources))
-    window = day_window(WORLD.general, 7, "10:00 alice: side by side\n")
+    window = day_window(WORLD.general, 7, "10:00 UTC alice: side by side\n")
     try:
         ended = await asyncio.gather(
             *(
@@ -446,7 +447,7 @@ async def test_runs_side_by_side_on_a_full_pool_all_finish(world: World, data_db
 
 async def test_the_same_item_twice_in_a_run_is_written_once(world: World) -> None:
     """The engine copes with a connector that yields an item twice."""
-    window = day_window(WORLD.general, 7, "10:00 alice: one\n")
+    window = day_window(WORLD.general, 7, "10:00 UTC alice: one\n")
     counts = await run_source(
         world.engine, world.tenant_id, world.source_id, Items((window, window)), now=NOW
     )
@@ -494,15 +495,15 @@ async def test_a_run_that_lost_its_source_writes_nothing_more(world: World) -> N
     it. A second run then takes the source; the first raises on its next write and writes
     neither its day nor its cursor over the second's."""
     waiting, answer = asyncio.Event(), asyncio.Event()
-    fresh = day_window(WORLD.general, 6, "10:00 alice: fresh\n")
+    fresh = day_window(WORLD.general, 6, "10:00 UTC alice: fresh\n")
 
     class SlowSource:
         async def run(self, ctx: RunCtx) -> AsyncIterator[Item]:
-            yield day_window(WORLD.general, 5, "10:00 alice: first\n")
-            yield day_window(WORLD.general, 6, "10:00 alice: first\n")
+            yield day_window(WORLD.general, 5, "10:00 UTC alice: first\n")
+            yield day_window(WORLD.general, 6, "10:00 UTC alice: first\n")
             waiting.set()
             await answer.wait()  # the source answers after the session is gone
-            yield day_window(WORLD.general, 6, "10:00 alice: stale\n")
+            yield day_window(WORLD.general, 6, "10:00 UTC alice: stale\n")
             yield Checkpoint(ctx.cursor.with_day(WORLD.general, at(7).date()))
 
     first = asyncio.create_task(
@@ -518,8 +519,8 @@ async def test_a_run_that_lost_its_source_writes_nothing_more(world: World) -> N
         await first
     assert lost.value.connection_invalidated, "it raised on its lost session, not elsewhere"
     assert await _stored_days(world) == [
-        (WORLD.general, "2026-12-05", '["10:00 alice: first\\n"]'),
-        (WORLD.general, "2026-12-06", '["10:00 alice: fresh\\n"]'),
+        (WORLD.general, "2026-12-05", '["10:00 UTC alice: first\\n"]'),
+        (WORLD.general, "2026-12-06", '["10:00 UTC alice: fresh\\n"]'),
         ("cursor", "", f'{{"days": {{"{WORLD.general}": "2026-12-06"}}}}'),
     ]
     async with world.engine.begin() as conn:
@@ -556,7 +557,9 @@ async def test_a_run_stopped_between_its_days_and_its_cursor_is_made_whole_by_th
     crash = StopsAtItsFirstCursor(ChatWindows(chat))
     with pytest.raises(RuntimeError, match="the process stopped"):
         await run_source(world.engine, world.tenant_id, world.source_id, crash, now=NOW)
-    general = [(WORLD.general, f"2026-12-0{d}", f'["10:00 alice: day {d}\\n"]') for d in (5, 6, 7)]
+    general = [
+        (WORLD.general, f"2026-12-0{d}", f'["10:00 UTC alice: day {d}\\n"]') for d in (5, 6, 7)
+    ]
     assert await _stored_days(world) == [*general, ("cursor", "", "")], (
         "the first room's days are written, its cursor is not, the next room is not read"
     )
@@ -564,7 +567,7 @@ async def test_a_run_stopped_between_its_days_and_its_cursor_is_made_whole_by_th
     assert (again.written, again.unchanged, again.replaced) == (1, 3, 0)
     assert await _stored_days(world) == [
         *general,
-        (WORLD.build, "2026-12-06", '["10:00 carol: build day\\n"]'),
+        (WORLD.build, "2026-12-06", '["10:00 UTC carol: build day\\n"]'),
         (
             "cursor",
             "",

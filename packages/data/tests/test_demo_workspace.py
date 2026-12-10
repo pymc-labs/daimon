@@ -140,7 +140,9 @@ async def test_a_person_reads_alone_in_their_dm_and_with_every_reader_in_a_room(
     assert await titles(world, "erin", DM["erin"]) == days("erin-dm"), "a guest of the server"
     audience = await audience_of(world, "alice", WORLD.team)
     got = await read_demo_records(world.engine, audience)
-    assert [r.text for r in got if r.title == "team 2026-12-05"] == ["10:00 alice: said in team\n"]
+    assert [r.text for r in got if r.title == "team 2026-12-05"] == [
+        "10:00 UTC alice: said in team\n"
+    ]
 
 
 async def test_a_late_joiner_stays_in_the_rooms_audience(world: World) -> None:
