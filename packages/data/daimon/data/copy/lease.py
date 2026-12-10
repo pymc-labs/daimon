@@ -23,6 +23,11 @@ retire holds the work row to its commit, and an UPDATE that waited for it re-rea
 it updates, so the state is never joined into the lease's UPDATE
 (`formal/data_lifecycle/Lifecycle.tla`).
 
+Giving the lease back (`release`) is one row's update that decides whether the source waits
+`LEASE` for its next run, so it gets the first unit's floor (`STATEMENT_FLOOR`) however late it
+runs, not the little left of the deadline: a run that stops at its budget ends within its budget
+plus that floor.
+
 The transaction that writes a unit's outcome also stamps it (`_stamp`): the unit's kind goes to
 the back of the line and the kind's position moves past the item. `_fenced` refuses to commit a
 write made while a unit runs unless it stamped or names why it does not (`exempt`).
@@ -176,12 +181,15 @@ class Leased:
     """The leases taken and not yet given back."""
 
     @asynccontextmanager
-    async def _begin(self, tenant: TenantId) -> AsyncGenerator[AsyncConnection]:
-        """A transaction in the source's workspace, bounded to what the run has left."""
+    async def _begin(
+        self, tenant: TenantId, *, floored: bool = False
+    ) -> AsyncGenerator[AsyncConnection]:
+        """A transaction in the source's workspace, bounded to what the run has left; when
+        `floored`, at least the run's floor however late (`Deadline.statement_ms`)."""
         async with self.engine.begin() as conn:
             await scope(conn, tenant)
             if self.deadline is not None:
-                ms = self.deadline.statement_ms()
+                ms = self.deadline.statement_ms(floored=floored)
                 await conn.execute(text(f"SET LOCAL statement_timeout = {ms}"))
             yield conn
 
@@ -310,12 +318,12 @@ class Leased:
         """Give the lease back, and when to continue; `wait`: that time is Discord's or the
         budget's, which a fresh mark does not cut short (`data.due_sources`). The run's end is
         stamped with the database's clock: the source waits behind those whose last run ended
-        earlier (`run_ended_at`). Bounded like any statement: when it cannot run, the lease
-        lapses at its own time and the next take continues. Whether the lease is no longer
-        this run's: given back now, or already taken over."""
+        earlier (`run_ended_at`). Given the run's floor however late: when it still cannot
+        run, the lease lapses at its own time and the next take continues. Whether the lease is
+        no longer this run's: given back now, or already taken over."""
         args = {"c": continue_at, "w": wait, "s": lease.source, "e": lease.epoch}
         try:
-            async with self._begin(lease.tenant) as conn:
+            async with self._begin(lease.tenant, floored=True) as conn:
                 await conn.execute(text(_RELEASE), args)
         except DBAPIError as err:
             log_failure(

@@ -9,6 +9,7 @@ clock, so the daily re-check covers them.
 from __future__ import annotations
 
 import asyncio
+import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 
@@ -17,6 +18,7 @@ import pytest_asyncio
 from daimon.core.audience import scope
 from daimon.core.directory import NO_DAY
 from daimon.core.ids import RoomKey, SourceId, TenantId
+from daimon.core.limits.discord_budget import bot_id
 from daimon.data.copy import (
     MARK_WAIT_MAX,
     NEW_EVERY,
@@ -28,6 +30,7 @@ from daimon.data.copy import (
     PausePoint,
     Store,
 )
+from daimon.data.copy.deadline import Deadline
 from daimon.data.copy.schema import built_head
 from daimon.data.marks import MarkIn, write_marks
 from daimon.testing.copy_env import SETTINGS, Clock, CopyEnv, Hold, Killed, make_copy_env
@@ -422,6 +425,82 @@ async def test_a_blocked_statement_ends_the_run_with_continue_at(env: CopyEnv) -
         hold.release()
         assert await asyncio.wait_for(task, 5) == "continue"
     assert await env.stored() == {}
+
+
+#: How long a held-back release waits inside the database: past the 100 ms a statement has
+#: once the run's deadline is gone.
+RELEASE_HELD = 0.15
+
+
+def held_releases(env: CopyEnv, monkeypatch: pytest.MonkeyPatch, *nth: int) -> list[bool]:
+    """Every release of a lease from now on, by count from 1: the `nth` ones wait
+    `RELEASE_HELD` seconds inside the database for the work row, which another transaction holds
+    meanwhile, as on a loaded server. Returns what each release answered."""
+    release, answers = Store.release, list[bool]()
+
+    async def held(
+        store: Store, lease: Lease, *, continue_at: datetime | None = None, wait: bool = False
+    ) -> bool:
+        give_back = release(store, lease, continue_at=continue_at, wait=wait)
+        if len(answers) + 1 not in nth:
+            answers.append(await give_back)
+            return answers[-1]
+        async with env.app.begin() as conn:
+            await scope(conn, env.tenant)
+            row = "SELECT 1 FROM data.source_work WHERE source_id = :s FOR UPDATE"
+            await conn.execute(text(row), {"s": env.source})
+            task = asyncio.create_task(give_back)
+            await asyncio.sleep(RELEASE_HELD)
+        answers.append(await task)
+        return answers[-1]
+
+    monkeypatch.setattr(Store, "release", held)
+    return answers
+
+
+async def test_a_release_the_database_holds_back_past_the_deadline_still_frees_the_lease(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run stops at its budget, and its release waits longer than the deadline's last 100 ms
+    for the work row: it has the run's floor, so the lease is free when the run ends and the
+    next run takes it at once, not `LEASE` later."""
+    general(env.world, D1, D2, D3)
+    answers = held_releases(env, monkeypatch, 1)
+    assert await env.once(budget=0) == "continue"
+    assert answers == [True]
+    assert await env.value("SELECT lease_holder FROM data.source_work WHERE source_id = :s") is None
+    await continued(env)
+    assert await env.once(budget=0) == "continue"
+
+
+async def test_past_the_deadline_only_the_writes_a_cancel_would_cost_keep_the_floor(
+    env: CopyEnv,
+) -> None:
+    """Past the deadline a statement has 100 ms. Giving the lease back and Discord's limits on
+    the bot, a cooldown and a refusal counted, have the run's floor: a cancel of one would
+    hold the source for `LEASE`, or lose what keeps every taker within Discord's limits."""
+    store = env.store()
+    lease = await store.take(env.tenant, env.source, "w1")
+    assert lease is not None
+    store.deadline = Deadline(0.0, wall=env.clock.now)
+    store.deadline.unit_done()
+    timeouts: list[str] = []
+
+    def seen(conn: object, cursor: object, statement: str, *rest: object) -> None:
+        del conn, cursor, rest
+        if statement.startswith("SET LOCAL statement_timeout"):
+            timeouts.append(statement.rsplit(" ", 1)[1])
+
+    bot = bot_id(str(10**17 + secrets.randbelow(9 * 10**17)))
+    event.listen(env.app.sync_engine, "before_cursor_execute", seen)
+    try:
+        await store.work(lease)
+        await store.cool(env.tenant, bot, on="global", seconds=1.0)
+        await store.refusal(env.tenant, bot, 429)
+        assert await store.release(lease)
+    finally:
+        event.remove(env.app.sync_engine, "before_cursor_execute", seen)
+    assert timeouts == ["100", "5000", "5000", "5000"]
 
 
 async def test_a_worker_with_the_feature_off_everywhere_asks_and_writes_nothing(
@@ -894,12 +973,16 @@ async def test_a_unit_killed_after_its_commit_keeps_its_stamp(env: CopyEnv) -> N
     assert await env.stored() == env.world.expected()
 
 
-async def test_a_fresh_mark_before_every_run_cannot_starve_the_first_copy(env: CopyEnv) -> None:
+async def test_a_fresh_mark_before_every_run_cannot_starve_the_first_copy(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Marks go first, but never more than eight in a row while another kind has work: with a
     fresh mark before each one-unit run, the first copy still ends, and the count of marks in
-    a row reaches eight and no more."""
+    a row reaches eight and no more. The tenth run's release is held back in the database past
+    the deadline's last 100 ms, and the next run still takes the lease."""
     room = general(env.world, D1, D2, D3)
     env.world.page_size = 1
+    answers = held_releases(env, monkeypatch, 10)
     longest = 0
     for _ in range(80):
         await env.mark("edit", room.channel_id, D1)  # a new number: due again
@@ -910,7 +993,7 @@ async def test_a_fresh_mark_before_every_run_cannot_starve_the_first_copy(env: C
         if not (await env.debts()).first_copy:
             break
     assert not (await env.debts()).first_copy, "still copying after 80 runs"
-    assert longest == 8
+    assert longest == 8 and len(answers) > 10 and all(answers)
 
 
 async def test_threads_made_every_run_cannot_starve_the_room_after_them(env: CopyEnv) -> None:

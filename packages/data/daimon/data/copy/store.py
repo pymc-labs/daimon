@@ -165,14 +165,16 @@ class Store(Outcomes, NextWork, Credentials):
 
     async def cool(self, tenant: TenantId, bot: BotId, *, on: str, seconds: float) -> None:
         """A 429's cooldown on the bot's budget, `on` the whole bot (``"global"``) or one
-        route: every taker honours it. Writes no row of the copy."""
-        async with self._begin(tenant) as conn:
+        route: every taker honours it. Writes no row of the copy. Given the run's floor however
+        late: a cooldown lost would send every taker into it."""
+        async with self._begin(tenant, floored=True) as conn:
             await cool(conn, bot, scope=on, seconds=seconds)
 
     async def refusal(self, tenant: TenantId, bot: BotId, status: int) -> None:
         """One refused answer (401, 403 or 429) counted on the bot's budget: past the limit,
-        every take waits. Writes no row of the copy."""
-        async with self._begin(tenant) as conn:
+        every take waits. Writes no row of the copy. Given the run's floor however late: a
+        count lost is a refusal the limit never sees."""
+        async with self._begin(tenant, floored=True) as conn:
             await refused(conn, bot, status=status)
 
     async def next_seq(self) -> int:

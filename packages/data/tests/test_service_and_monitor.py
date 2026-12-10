@@ -235,8 +235,10 @@ class _CutAfterCommit(Store):
     cut: bool = True
 
     @asynccontextmanager
-    async def _begin(self, tenant: TenantId) -> AsyncGenerator[AsyncConnection]:
-        async with super()._begin(tenant) as conn:
+    async def _begin(
+        self, tenant: TenantId, *, floored: bool = False
+    ) -> AsyncGenerator[AsyncConnection]:
+        async with super()._begin(tenant, floored=floored) as conn:
             yield conn
         if self.cut:
             self.cut = False

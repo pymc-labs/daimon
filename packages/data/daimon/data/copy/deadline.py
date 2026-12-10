@@ -3,7 +3,9 @@
 A run works until its deadline and continues later from where it stopped. Before each unit it
 checks the deadline: a unit past it is never started. A wait longer than what is left stops
 the run to continue at the wait's end. Each transaction is bounded to what is left
-(`statement_ms`); a statement that hits it ends the run, to continue now.
+(`statement_ms`); a statement that hits it ends the run, to continue now. A write whose cancel
+costs more than its wait gets the first unit's floor however late it runs: giving the lease
+back, which a cancel would leave held for `LEASE`, and Discord's limits.
 
 The first unit of a run may finish past the deadline, or a day longer than a run would never be
 written: it runs under its lease, renewed at every page. Its waits are bounded twice, one wait
@@ -103,8 +105,9 @@ class Deadline:
         elif seconds > self.left():
             raise ContinueAt(self.wall() + timedelta(seconds=seconds), why)
 
-    def statement_ms(self) -> int:
+    def statement_ms(self, *, floored: bool = False) -> int:
         """The statement timeout of the next transaction: what is left, at least the floor
-        in the first unit."""
-        left = self.left() if not self.first_unit else max(self.left(), self.statement_floor)
+        in the first unit, and at any point of the run when `floored`."""
+        floor = self.first_unit or floored
+        left = max(self.left(), self.statement_floor) if floor else self.left()
         return max(_STATEMENT_MIN_MS, int(left * 1000))
