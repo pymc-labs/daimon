@@ -18,7 +18,9 @@ Each answer is checked once more just before the agent gets it. A change saved b
 check stops the answer: to room permissions, to a
 [channel rule](permissions.md#channel-rules), or turning Demo chat off. A change saved after
 that check does not take back an answer already given. What the copy holds (a message deleted,
-a day hidden, a room the copy lost) is as of the statement that read it.
+a day hidden, a room the copy lost) is as of the statement that read it. How soon Daimon saves
+a change to room permissions is in
+[Rooms with outside people](outside-people.md#contained-and-narrow-rooms).
 
 While permissions are still changing, the agent says to try again in a few seconds. A question
 that takes more than 15 seconds returns nothing and asks for a shorter period.

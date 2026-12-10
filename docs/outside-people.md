@@ -28,9 +28,15 @@ A room is narrow in these cases:
 Admins and owners never count. A person with no internal role is an outsider,
 so a block on that person makes no room narrow. A public thread and a forum
 post follow their parent room, also in the first seconds before the check has
-listed them; a private thread is narrow until then. A change to a role or an overwrite makes Daimon
-check the server again. A change that only makes rooms contained or narrow updates them at once.
-A change that opens a room makes every room of the server unknown until that check.
+listed them; a private thread is narrow until then.
+
+A change to a role or an overwrite makes Daimon check the server again. When a
+room is made private or someone loses it, Daimon stops using its old readers
+once it saves that change, normally within about a second. If saving fails, that
+takes at most 180 seconds; if Daimon misses Discord's event, at most 600
+seconds. A change that only makes rooms contained or narrow takes effect the
+same way. A change that opens a room makes every room of the server unknown until
+that check.
 
 ## Team rooms
 
