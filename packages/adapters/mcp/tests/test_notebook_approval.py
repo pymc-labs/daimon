@@ -730,9 +730,12 @@ async def test_one_wake_for_an_older_card_and_a_notebook_gives_each_its_words(
     cards = {key: await _ask_and_approve(rig, runtime, *asks[key]) for key in order}
     seeds = [seed for _, seed in await _wakes(rig)]
     assert sorted(map(str, seeds)) == sorted([host_calls.WAKE_SEED, NOTEBOOK_AFTER])
+    # Each card's wake by its own words, run in the order pressed: the wakes' rows come back
+    # in no set order, so their place in the list says nothing about which was pressed first.
+    wake_of = {"older": host_calls.WAKE_SEED, "notebook": NOTEBOOK_AFTER}
 
-    first, _ = await _first_message(rig, runtime, seeds[0])
-    second, _ = await _first_message(rig, runtime, seeds[1])
+    first, _ = await _first_message(rig, runtime, wake_of[order[0]])
+    second, _ = await _first_message(rig, runtime, wake_of[order[1]])
 
     notebook = await _framed(rig, cards["notebook"].id)
     other = await _framed(rig, cards["older"].id)
