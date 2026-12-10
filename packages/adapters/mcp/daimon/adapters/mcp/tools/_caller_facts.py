@@ -52,8 +52,10 @@ class IdentityField:
 _SIGNED = "signed claim of the credential"
 _TOOLSET = "the agent's tool set (`agent_daimon_tool_allowlist`), a door's decision"
 _ADMIN = "an admin's standing; a read's subject is never an admin (`mcp_subject`)"
-#: A token row's other columns never change: the only `update(McpToken)` statements write
-#: `revoked_at`, `issued_usd` and `scopes` (`stores/mcp_tokens.py`).
+#: The token row's columns these fields copy never change. The `update(McpToken)` statements
+#: write `revoked_at`, `issued_usd` and `scopes` (`stores/mcp_tokens.py`); an agent's rekey
+#: moves `agent_id` to the agent's new id (`stores/agent_rekey.py`, `REKEYED`). None writes
+#: `kind`, `channel_id` or `surface`.
 _TOKEN_ROW = "`mcp_tokens`, written when the key is minted; no code updates"
 
 IDENTITY_FIELDS: Final[Mapping[str, IdentityField]] = {
