@@ -7,7 +7,8 @@ who asked and from where, and writes the receipt in its own decision's transacti
 decides. When it ends without one, ``receipted`` writes it: the ``outcome`` the body set when
 it refused (``refused``, ``stale``), or ``failed`` when it raised, was cancelled, or its
 receipt could not be written. That write is shielded from a cancellation for at most
-``SETTLE_SECONDS``, then the cancellation goes on.
+``SETTLE_SECONDS``, then the cancellation goes on; past that bound the database stops its
+statement, so nothing of it is left waiting (behind a purge's account lock, say).
 
 A call whose receipt could not be written, by its body or after it (it failed or ran out of
 time), released nothing; the agent is told so in one line (``NOT_RECORDED``), in place of the
@@ -24,6 +25,7 @@ its receipt does. Its receipt is best effort: one that cannot be written is logg
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -86,17 +88,19 @@ async def receipted(
 async def _settle(runtime: McpRuntime, call: CallReceipt) -> bool:
     """Write the receipt of a call that ended without one; whether the call has its receipt.
     This is the tool's entry point: a receipt that cannot be written here is logged by the
-    error's type (``log_failure``), a ``TimeoutError`` when it was not written in time."""
+    error's type (``log_failure``), a ``TimeoutError`` when it was not written in time. The
+    bound cancels the write once, as the call's deadline does, so the driver stops the
+    statement in the database and closes the connection; a cancel scope's bound would cancel
+    that cleanup too, and leave the statement running."""
     engine = runtime.data_engine
     if call.written or engine is None:
         return call.written
-    with anyio.move_on_after(SETTLE_SECONDS, shield=True) as waited:
+    with anyio.CancelScope(shield=True):
         try:
-            await runtime.demo.settle_receipt(engine, call)
-        except Exception as exc:  # the database or the connection to it: logged by its type
+            async with asyncio.timeout(SETTLE_SECONDS):
+                await runtime.demo.settle_receipt(engine, call)
+        except Exception as exc:  # the database, the connection to it, or the bound
             _not_written(call, exc)
-    if waited.cancelled_caught:
-        _not_written(call, TimeoutError())
     return call.written
 
 

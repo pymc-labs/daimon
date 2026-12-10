@@ -163,6 +163,7 @@ from daimon.core.stores.identity import (
     find_platform_principal,
     mark_principal_foreign,
 )
+from daimon.core.stores.privacy_session_deletes import lock_account
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session
@@ -2100,6 +2101,75 @@ async def test_an_account_erased_while_its_read_runs_is_in_none_of_its_receipt(
     assert receipt.account_id is None
     assert all(item.owner_account_id is None for item in receipt.items)
     assert receipt.items or outcome != "released"
+
+
+#: An advisory lock some backend waits for: a receipt's hold, or a purge's account lock.
+_LOCK_WAITED = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+
+
+async def _waited(owner: AsyncEngine, *, waits: bool = True) -> None:
+    """Until a backend waits for an advisory lock (or none does): a state, not a timeout."""
+    async with asyncio.timeout(5):
+        while True:
+            async with owner.connect() as conn:
+                if bool((await conn.execute(text(_LOCK_WAITED))).scalar()) == waits:
+                    return
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("first", ["purge", "receipt"])
+async def test_a_receipt_and_a_purge_wait_for_each_other_only_to_the_calls_deadline(
+    store_db: DataDb, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """Everything real, with a read deadline of 1 s. A purge holding alice's account lock:
+    her read's receipt waits for it until the deadline, and the wrapper's receipt until its
+    own bound; the read rolls back, she is told it couldn't be recorded, and nothing is left
+    waiting. A receipt whose commit stalls after it took her lock: her purge waits for it
+    until the read's deadline ends the read's transaction, then runs, and the wrapper's
+    receipt, written after it, holds no id of hers."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    real_commit = read_tool.commit_with_receipt
+    stalled = asyncio.Event()
+
+    async def stall_then_commit(conn: AsyncConnection, call: CallReceipt) -> None:
+        stalled.set()
+        await asyncio.sleep(60)  # cut off by the read's deadline
+        await real_commit(conn, call)
+
+    if first == "purge":
+        monkeypatch.setattr(receipted_module, "SETTLE_SECONDS", 0.2)
+    else:
+        monkeypatch.setattr(read_tool, "commit_with_receipt", stall_then_commit)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        alice = ws.members["alice"].id
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW, read_deadline_s=1.0))
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            read = asyncio.create_task(read_for_caller(rt, ws.auth("alice", "s-alice")))
+            if first == "purge":
+                async with main.begin() as purge:
+                    await lock_account(purge, account_id=alice)
+                    await _waited(owner)
+                    assert await read == NOT_RECORDED
+                    await _waited(owner, waits=False)
+            else:
+                await stalled.wait()
+                purging = asyncio.create_task(purge_account(sm=main, account_id=alice))
+                await _waited(owner)
+                assert not purging.done()
+                assert await read == SEARCH_TOO_WIDE
+                await purging
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    if first == "purge":
+        assert receipts == []
+    else:
+        [receipt] = receipts
+        assert (receipt.outcome, receipt.account_id, receipt.items) == ("failed", None, [])
 
 
 class _Day(BaseModel):
