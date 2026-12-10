@@ -6,18 +6,19 @@ callback that blocks the event loop is logged with its stack. On stop it ends th
 at its next boundary, which gives the lease back (`Worker.stop_now`), and gives the run and the
 side tasks `STOP_WAIT` seconds to finish; a request waits at most 30 seconds, so a run ends
 within that wait. Then, all within one deadline `CLEANUP_WAIT` later: what is still running
-is cancelled, each side task's process is ended (killed if it will not end), every lease the
-store still holds is given back and a last beat is written, so the stop ends inside
-`STOP_GRACE`, the time Compose waits before it kills the process, however many leases there
-are. The stop's log line says whether every lease was given back, as the database answered.
+is cancelled, every lease the store still holds is given back and a last beat is written, so
+the stop ends inside `STOP_GRACE`, the time Compose waits before it kills the process, however
+many leases there are. The stop's log line says whether every lease was given back, as the
+database answered.
 
 A side task (`SideTask`) is the one way work runs beside the copy loop, never inside it: slow
-work there would freeze the heartbeat and the lease's renewals. It does its blocking work
-through `SideContext.off_loop`, one call at a time, on a thread or in another process as it
-chooses, in batches of at most `SIDE_BATCH`, and checks `SideContext.stop` between calls: a
-stopping worker waits for the call in flight only as long as `STOP_WAIT`. A call still running
-after that is left to its thread, which does not hold the process open, or its process is
-terminated. A side task that raises is logged and started again after `SIDE_RETRY` seconds,
+work there would freeze the heartbeat and the lease's renewals. It runs on the event loop and
+does its blocking work on a thread, through `SideContext.off_loop`, one call at a time, in
+batches of at most `SIDE_BATCH`, and checks `SideContext.stop` between calls: a stopping
+worker waits for the call in flight only as long as `STOP_WAIT`. A call still running after
+that is left to its thread, which does not hold the process open. A side task that needs its
+own process gets that mode with the first such task, which tracks the processes it owns and
+ends only those. A side task that raises is logged and started again after `SIDE_RETRY` seconds,
 doubling up to `SIDE_RETRY_MAX`; it never ends the worker. Its progress is never the copy's:
 the heartbeat counts the copy's committed units only.
 
@@ -29,13 +30,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import multiprocessing
 import signal
 import threading
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from multiprocessing.pool import Pool
-from typing import Final, Literal
+from typing import Final
 
 import structlog
 from daimon.core.config import Settings, load_settings
@@ -57,8 +56,8 @@ log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 STOP_GRACE: Final = 45.0
 #: Of those, the seconds the run in flight and the side tasks get to end by themselves.
 STOP_WAIT: Final = 35.0
-#: The most all the steps after that take together: cancelling, ending the side tasks'
-#: processes, giving the leases back, the last beat.
+#: The most all the steps after that take together: cancelling, giving the leases back, the
+#: last beat.
 CLEANUP_WAIT: Final = 8.0
 #: The share of `CLEANUP_WAIT` kept for the last beat, after the leases.
 _BEAT_SHARE: Final = 0.25
@@ -73,63 +72,29 @@ NO_TOKEN: Final = "the bot's token is missing"
 #: The probe of the store: the heartbeat's own table, which the worker writes.
 _PROBE = "SELECT 1 FROM data.worker_beats LIMIT 1"
 
-type Mode = Literal["thread", "process"]
-"""Where a side task's blocking work runs: a thread suits a runtime that releases the GIL; a
-process keeps its memory apart. A process is started from a fork server, so it holds none of
-the worker's open connections, but it inherits the worker's environment, credentials
-included: it separates memory and crashes, not access."""
-
 
 @dataclass
 class SideContext:
     """What a side task is given: the store's engine, the worker's stop, which it checks
-    between calls, its batch size and where its blocking work runs."""
+    between calls, and its batch size."""
 
     engine: AsyncEngine
     stop: asyncio.Event
     batch: int
-    mode: Mode
     _one: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
-    _pool: Pool | None = field(default=None, init=False, repr=False)
 
     async def off_loop[*Ts, R](self, fn: Callable[[*Ts], R], *args: *Ts) -> R:
-        """`fn(*args)` off the event loop, one call at a time: on a thread of its own that does
-        not hold the process open, or in the side task's one process."""
+        """`fn(*args)` off the event loop, one call at a time, on a thread of its own that does
+        not hold the process open."""
         async with self._one:
             answer = _Answer[R](asyncio.get_running_loop())
-            if self.mode == "thread":
-                threading.Thread(target=answer.call, args=(fn, *args), daemon=True).start()
-                return await answer.done
-            if self._pool is None:  # starting its process blocks: not on the event loop
-                self._pool = await asyncio.to_thread(_FORK_SERVER.Pool, 1)
-            self._pool.apply_async(fn, args, callback=answer.ok, error_callback=answer.failed)
+            threading.Thread(target=answer.call, args=(fn, *args), daemon=True).start()
             return await answer.done
-
-    async def close(self, deadline: float) -> None:
-        """End the side task's process, a call in it or not, by the event loop's `deadline`:
-        terminated off the loop (its joins do not end on their own), then killed if it has not
-        ended. Only side tasks start processes in the worker, so what is killed is every one
-        still running: by the deadline the stop ends them all. A thread's call is left to end
-        by itself."""
-        pool, self._pool = self._pool, None
-        if pool is None:
-            return
-        ended = _Answer[None](asyncio.get_running_loop())
-        threading.Thread(target=ended.call, args=(pool.terminate,), daemon=True).start()
-        try:
-            async with asyncio.timeout_at(deadline):
-                await ended.done
-        except TimeoutError:
-            for process in multiprocessing.active_children():
-                process.kill()
-
-
-_FORK_SERVER = multiprocessing.get_context("forkserver")
 
 
 class _Answer[R]:
-    """A call's answer, settled from another thread onto `loop`; once the loop has closed,
-    nobody waits and it is dropped."""
+    """A call's answer, settled from its thread onto `loop`; once the loop has closed, nobody
+    waits and it is dropped."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
@@ -164,7 +129,6 @@ class SideTask:
 
     name: str
     run: Callable[[SideContext], Awaitable[None]]
-    mode: Mode = "thread"
 
 
 async def self_check(engine: AsyncEngine, token: SecretStr | None) -> list[str]:
@@ -256,10 +220,9 @@ async def run_service(
     async with stall_watch():
         loop = asyncio.create_task(worker.loop(stop))
         heart = asyncio.create_task(beating())
-        contexts = [SideContext(engine, stop, SIDE_BATCH, t.mode) for t in side_tasks]
         sides = [
-            asyncio.create_task(_keep_running(t, ctx, side_retry))
-            for t, ctx in zip(side_tasks, contexts, strict=True)
+            asyncio.create_task(_keep_running(t, SideContext(engine, stop, SIDE_BATCH), side_retry))
+            for t in side_tasks
         ]
         await stop.wait()
         log.info("data.worker.stopping", name=worker.name)
@@ -269,8 +232,6 @@ async def run_service(
         for task in (*late, heart):
             task.cancel()
         await asyncio.wait({*late, heart}, timeout=cleanup_wait)
-        for ctx in contexts:
-            await ctx.close(deadline)
         # The leases first, as they free servers for other workers, leaving the last beat its
         # share of the deadline.
         given_back = await _give_back(worker.store, deadline - cleanup_wait * _BEAT_SHARE)
@@ -300,8 +261,7 @@ async def _give_back(store: Store, deadline: float) -> bool:
 
 
 async def _keep_running(task: SideTask, ctx: SideContext, retry: float) -> None:
-    """Run `task` until it returns or the worker stops, starting it again after it raises;
-    the service ends its process (`SideContext.close`)."""
+    """Run `task` until it returns or the worker stops, starting it again after it raises."""
     wait = retry
     while not ctx.stop.is_set():
         try:

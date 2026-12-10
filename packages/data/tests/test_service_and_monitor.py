@@ -15,7 +15,6 @@ import json
 import os
 import re
 import secrets
-import signal
 import threading
 import time
 import uuid
@@ -38,7 +37,6 @@ from daimon.data.copy import DayWrite, Lease, Store, Worker
 from daimon.data.runners import SIDE_TASKS
 from daimon.data.service import (
     NO_TOKEN,
-    Mode,
     SideContext,
     SideTask,
     Timing,
@@ -296,48 +294,9 @@ async def test_the_stop_ends_by_one_deadline_however_many_leases_it_holds(
     assert stopped["lease_given_back"] is False
 
 
-def _ignores_the_stop(where: str) -> None:
-    """A side call in a process that will not end when asked to: it ignores SIGTERM."""
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    Path(where).write_text(str(os.getpid()))
-    time.sleep(30)
-
-
-async def test_a_side_process_that_ignores_the_stop_is_killed_by_the_deadline(
-    bare: DiscordEnv, tmp_path: Path
-) -> None:
-    """A side task's process that ignores the request to end does not hold the stop past its
-    deadline: it is killed, off the event loop's way."""
-    where = tmp_path / "pid"
-
-    async def run(ctx: SideContext) -> None:
-        await ctx.off_loop(_ignores_the_stop, str(where))
-
-    async def called() -> bool:
-        return where.exists() and bool(where.read_text())
-
-    side = [SideTask("stubborn", run, "process")]
-    running = start(bare.app, quick(bare.worker()), side, stop_wait=0.1, cleanup_wait=0.5)
-    await until(called, "the side call started")
-    began = time.monotonic()
-    running.stop.set()
-    await asyncio.wait_for(running.task, 10)
-    assert time.monotonic() - began < 0.1 + 0.5 + 0.4
-    pid = int(where.read_text())
-
-    async def ended() -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        return False
-
-    await until(ended, "the side process was killed")
-
-
 def test_the_stop_ends_inside_the_time_compose_gives_it() -> None:
-    """The run's wait, then cancelling, ending side processes, giving the leases back and the
-    last beat, all within one `CLEANUP_WAIT`, end before Compose kills the worker, and Compose
+    """The run's wait, then cancelling, giving the leases back and the last beat, all within
+    one `CLEANUP_WAIT`, end before Compose kills the worker, and Compose
     waits `STOP_GRACE`."""
     lane = yaml.safe_load((REPO / "deploy" / "lanes" / "compose.lane.yml").read_text())
     grace = lane["services"]["data-worker"]["stop_grace_period"]
@@ -370,15 +329,14 @@ async def _sleeps_inline(ctx: SideContext) -> None:
     ("task", "frozen"),
     [
         pytest.param(SideTask("sleeper", _sleeps), False, id="thread"),
-        pytest.param(SideTask("sleeper", _sleeps, mode="process"), False, id="process"),
         pytest.param(SideTask("sleeper", _sleeps_inline), True, id="inline"),
     ],
 )
 async def test_a_side_task_off_the_loop_does_not_freeze_the_heartbeat(
     bare: DiscordEnv, monkeypatch: pytest.MonkeyPatch, task: SideTask, frozen: bool
 ) -> None:
-    """A side task that blocks for 0.3 s: on a thread or in another process the heartbeat goes
-    on (no gap of 0.1 s); on the event loop itself it stops for the whole 0.3 s."""
+    """A side task that blocks for 0.3 s: on its thread the heartbeat goes on (no gap of
+    0.1 s); on the event loop itself it stops for the whole 0.3 s."""
     beats_at: list[float] = []
     real = beat
 
@@ -394,7 +352,7 @@ async def test_a_side_task_off_the_loop_does_not_freeze_the_heartbeat(
         done.set()
         await ctx.stop.wait()
 
-    async with start(bare.app, quick(bare.worker()), [SideTask(task.name, run, task.mode)]):
+    async with start(bare.app, quick(bare.worker()), [SideTask(task.name, run)]):
         await asyncio.wait_for(done.wait(), 10)
         await asyncio.sleep(5 * TICK)
     gap = max(b - a for a, b in zip(beats_at, beats_at[1:], strict=False))
@@ -411,13 +369,11 @@ def _blocks(where: str) -> None:
     _LET_GO.wait(30)
 
 
-@pytest.mark.parametrize("mode", ["thread", "process"])
 async def test_a_side_call_running_at_the_stop_does_not_outlive_the_worker(
-    bare: DiscordEnv, tmp_path: Path, mode: Mode
+    bare: DiscordEnv, tmp_path: Path
 ) -> None:
-    """A side call still running when the stop's wait ends: the worker stops anyway. A call on
-    a thread does not hold the process open (a daemon thread); a call in a process is ended
-    with its process."""
+    """A side call still running when the stop's wait ends: the worker stops anyway, and the
+    call's thread does not hold the process open (a daemon thread)."""
     where = tmp_path / "call"
 
     async def run(ctx: SideContext) -> None:
@@ -428,23 +384,11 @@ async def test_a_side_call_running_at_the_stop_does_not_outlive_the_worker(
 
     _LET_GO.clear()
     try:
-        side = [SideTask("stuck", run, mode)]
+        side = [SideTask("stuck", run)]
         async with start(bare.app, quick(bare.worker()), side, stop_wait=0.1, cleanup_wait=0.5):
             await until(called, "the side call started")
         pid, daemon = map(int, where.read_text().split())
-        if mode == "thread":
-            assert (pid, daemon) == (os.getpid(), 1)
-        else:
-            assert pid != os.getpid()
-
-            async def ended() -> bool:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    return True
-                return False
-
-            await until(ended, "the side call's process ended")
+        assert (pid, daemon) == (os.getpid(), 1)
     finally:
         _LET_GO.set()
 
