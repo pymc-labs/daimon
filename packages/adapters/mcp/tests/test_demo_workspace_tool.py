@@ -49,7 +49,6 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     rename_for_caller,
     undo_for_caller,
 )
-from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
     AccessPolicyUnreadable,
     AgentRule,
@@ -97,6 +96,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_origin import turn_origin
 from daimon.data import read_tool
@@ -127,7 +127,7 @@ from daimon.testing.data_template import build_template, drop_template, superuse
 from daimon.testing.data_world import DataDb, World, make_world
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.embedder import MadeUpEmbedder
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
 from daimon.testing.sources.made_up_chat import MadeUpChat, MadeUpRoom
 from daimon.testing.world import WORLD
@@ -373,10 +373,8 @@ async def workspace(
     members: dict[str, AccountRow] = {}
     for name, user in PEOPLE.items():
         account = await make_account(db_session, tenant=tenant)
-        db_session.add(
-            PlatformPrincipal(
-                tenant_id=tenant.id, platform=platform, external_id=user, account_id=account.id
-            )
+        await make_platform_principal(
+            db_session, platform=platform, external_id=user, tenant=tenant, account=account
         )
         members[name] = account
     await db_session.commit()
@@ -1203,16 +1201,16 @@ async def _stored_world(
     )
     members: dict[str, AccountRow] = {}
     async with main.begin() as session:
-        tenant = TenantRow.model_validate(await session.get(Tenant, world.tenant_id))
+        tenant = await get_tenant(session, world.tenant_id)
+        assert tenant is not None
         for name in ("alice", "bob"):
             members[name] = await make_account(session, tenant=tenant)
-            session.add(
-                PlatformPrincipal(
-                    tenant_id=tenant.id,
-                    platform="discord",
-                    external_id=WORLD.people[name].discord_id,
-                    account_id=members[name].id,
-                )  # fmt: skip
+            await make_platform_principal(
+                session,
+                platform="discord",
+                external_id=WORLD.people[name].discord_id,
+                tenant=tenant,
+                account=members[name],
             )
     chat = chat or MadeUpChat()
     dm = WORLD.room(ALICES_DM)

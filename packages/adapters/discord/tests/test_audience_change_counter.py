@@ -242,7 +242,8 @@ def test_audience_sync_writes_mains_facts_only_through_the_store() -> None:
         if isinstance(node, ast.ImportFrom) and node.module == "sqlalchemy":
             assert {a.name for a in node.names} <= {"text"}, ast.unparse(node)
         if isinstance(node, ast.ImportFrom):
-            assert node.module != "daimon.core._models", ast.unparse(node)
+            # The module of main's room facts' tables, named through the store that owns them.
+            assert node.module != store.DiscordAudienceState.__module__, ast.unparse(node)
         if isinstance(node, ast.Name):
             assert node.id not in ("DiscordAudienceState", "DiscordChannelAudience"), node.id
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
