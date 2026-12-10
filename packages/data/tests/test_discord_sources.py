@@ -744,7 +744,7 @@ def _commands_with_guild_and_tenant() -> list[str]:
 
 
 #: What a command needs besides its options.
-_ARGUMENTS: dict[str, list[str]] = {"word-handling": ["plain"]}
+_ARGUMENTS: dict[str, list[str]] = {"word-handling": ["plain"], "scrub": ["--user", "1"]}
 
 
 class _Opened(Exception):

@@ -22,7 +22,7 @@ NO_ADAPTER = "The data package imports no adapter"
 LAYERS = "The data package sits above core"
 PROTECTED = "Only the data store imports its inner modules"
 CHAT = "Chat imports only the mark writer of the data package"
-INNER = ("read", "write", "policy", "search", "search_setup", "embeddings")
+INNER = ("read", "write", "policy", "search", "search_setup", "embeddings", "gate", "people")
 #: The core modules the copy may import though they reach a provider SDK for main's own use:
 #: the provider contract's `ignore_imports`, each edge from the copy only.
 COPY_REACHES = ("config",)

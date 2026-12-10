@@ -141,6 +141,9 @@ BEGIN
   END IF;
   RAISE EXCEPTION 'a tombstone never changes and never goes while its workspace stays';
 END $$""",
+    # A trigger runs its function whatever the caller's rights: nobody else needs them.
+    "REVOKE ALL ON FUNCTION data.scrub_generation_up() FROM PUBLIC",
+    "REVOKE ALL ON FUNCTION data.tombstone_stays() FROM PUBLIC",
     """CREATE TRIGGER scrub_state_up BEFORE UPDATE OR DELETE ON data.scrub_state
   FOR EACH ROW EXECUTE FUNCTION data.scrub_generation_up()""",
     """CREATE TRIGGER tombstones_stay BEFORE UPDATE OR DELETE ON data.tombstones
