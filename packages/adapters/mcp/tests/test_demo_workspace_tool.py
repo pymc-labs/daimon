@@ -1302,8 +1302,8 @@ async def test_a_room_answer_says_the_asker_may_read_more_alone_whatever_matched
     """alice reads team; general's other readers do not all. In general, a search of team's
     words answers as a search that matches nothing, plus that she may read more in a direct
     message; a search that matches general's day carries the same line. In her DM the same
-    search finds team's day, without it. The one ending without the line: her server's copy
-    is no longer kept, where a direct message reads no more."""
+    search finds team's day, without it. Every ending in general carries the line, her
+    server's copy no longer kept or still being set up included: it follows access alone."""
     asks = (
         ("alice", GENERAL, "in team"),
         ("alice", GENERAL, "in general"),
@@ -1314,8 +1314,9 @@ async def test_a_room_answer_says_the_asker_may_read_more_alone_whatever_matched
     assert titles(answers["1"]) == ["general 2026-12-05"]
     assert answers["1"].endswith(f"\n\n{ALONE}")
     assert titles(answers["2"]) == ["team 2026-12-05"] and ALONE not in answers["2"]
-    retired = await _searches(store_db, asks[:1], server_copy="retired")
-    assert retired["0"] == NOT_KEPT
+    for server_copy, told in (("retired", NOT_KEPT), ("started", SETTING_UP)):
+        ending = await _searches(store_db, asks[:1], server_copy=server_copy)
+        assert ending["0"] == f"{told}\n{ALONE}", server_copy
 
 
 async def test_a_turn_held_to_its_room_reads_that_room_alone(store_db: DataDb) -> None:

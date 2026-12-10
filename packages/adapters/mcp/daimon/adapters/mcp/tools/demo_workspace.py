@@ -441,8 +441,8 @@ async def read_for_caller(
     the days that match it, each with the part that matched; with ``since`` or ``until``, only
     the days in that period (`_period`). After them, what part is missing, then, when the
     asker holds a room this room's audience may not read, that they may read more in a direct
-    message (`ALONE`). Nothing found where the copy is not readable at all says why instead:
-    still being set up, or no longer kept."""
+    message (`ALONE`). Nothing found where the copy is not readable at all says why instead,
+    still being set up or no longer kept, and still that a direct message may read more."""
     period = _period(since, until)
     if period is None:
         return NOT_A_PERIOD
@@ -464,8 +464,10 @@ async def read_for_caller(
         if found.records:
             body = "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
             return "\n\n".join([body, "\n".join(lines)]) if lines else body
-        if found.copy != "kept":  # the asker's own server: a direct message reads no more
-            return Answer(SETTING_UP if found.copy == "setting_up" else NOT_KEPT, found.copy)
+        if found.copy != "kept":
+            told = SETTING_UP if found.copy == "setting_up" else NOT_KEPT
+            alone = [ALONE] if caller.audience.reads_more_alone else []
+            return Answer("\n".join([told, *alone]), found.copy)
         # Part still being copied is the reason, search or not: nothing found may be in it.
         reason: Reason = "copying" if found.coverage.copying else "nothing"
         if words:
