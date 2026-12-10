@@ -4,8 +4,9 @@ stands, with no API key.
 A script is JSON (`Script`): turns, each a person of the test world asking in a place, and the
 calls the model makes for them. A call names one of the server's tools and its arguments (the
 server checks them), the words its answer must hold (`has`) and must not hold (`lacks`), and
-what to keep from the answer (`save`: a name and a pattern whose first group is kept). A later
-call's arguments and checks may use `${name}`. Nothing is decided here: each call goes to the
+what to keep from the answer (`save`: a name and a pattern whose first group is kept), and a
+`note` for whoever reads the script, which the run ignores. A later call's arguments and checks
+may use `${name}`. Nothing is decided here: each call goes to the
 real server.
 """
 
@@ -38,6 +39,7 @@ class Call(_Shape):
     has: tuple[str, ...] = ()
     lacks: tuple[str, ...] = ()
     save: Mapping[str, str] = Field(default_factory=dict[str, str])
+    note: str = ""
 
     def filled(self, saved: Mapping[str, str]) -> Call:
         """This call with each ``${name}`` in its arguments and checks replaced by what an
@@ -52,6 +54,7 @@ class Call(_Shape):
             has=tuple(fill(words) for words in self.has),
             lacks=tuple(fill(words) for words in self.lacks),
             save=self.save,
+            note=self.note,
         )
 
 
