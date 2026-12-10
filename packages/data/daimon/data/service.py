@@ -31,6 +31,7 @@ from typing import Final, Literal
 
 import structlog
 from daimon.core.config import Settings, load_settings
+from daimon.core.data_store.failures import log_failure
 from daimon.core.data_store.open import open_data_store
 from daimon.core.db import build_engine
 from daimon.core.logging_setup import configure_logging
@@ -166,8 +167,8 @@ async def run_service(
         while True:
             try:
                 await report()
-            except Exception:
-                log.exception("data.worker.beat_failed", name=worker.name)
+            except Exception as err:
+                log_failure(log, "data.worker.beat_failed", err, name=worker.name)
             await asyncio.sleep(beat_every)
 
     names = [t.name for t in side_tasks]
@@ -204,11 +205,8 @@ async def _keep_running(task: SideTask, ctx: SideContext, retry: float) -> None:
                 await task.run(ctx)
                 return
             except Exception as err:
-                log.exception(
-                    "data.worker.side_task_failed",
-                    task=task.name,
-                    error=type(err).__name__,
-                    retry_in_s=wait,
+                log_failure(
+                    log, "data.worker.side_task_failed", err, task=task.name, retry_in_s=wait
                 )
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(ctx.stop.wait(), timeout=wait)

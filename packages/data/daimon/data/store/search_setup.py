@@ -17,10 +17,10 @@ from contextlib import contextmanager
 from datetime import timedelta
 from typing import Literal
 
+from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.roles import reader_role, role_prefix, view_owner_role, writer_role
 from daimon.core.errors import DaimonError
 from daimon.data.embed import EMBEDDING_WIDTH
-from daimon.data.store.read import sql_state
 from daimon.data.store.search import VECTOR_SEARCH, VECTORS_VIEW
 from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import text

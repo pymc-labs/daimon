@@ -26,6 +26,7 @@ from typing import Final, Literal, Protocol
 
 import structlog
 from daimon.core.config import Settings
+from daimon.core.data_store.failures import log_failure
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.copy import Debts
 from daimon.data.store import Publication
@@ -178,5 +179,5 @@ async def _lines(part: Part, at: Context) -> Sequence[Line]:
         async with at.conn.begin_nested():
             return await part.lines(at)
     except Exception as err:
-        log.exception("data.status.part_failed", slot=part.slot, error=type(err).__name__)
+        log_failure(log, "data.status.part_failed", err, slot=part.slot)
         return (Line(f"{part.slot}.part_failed", "problem", PART_FAILED.format(slot=part.slot)),)

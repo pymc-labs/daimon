@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import os
 import re
 import secrets
@@ -762,21 +763,24 @@ async def test_a_read_that_fails_unexpectedly_still_ends_in_one_line(
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
     error: type[BaseException],
+    production_log: Callable[[], str],
 ) -> None:
     """An error the tool does not expect, or the call cancelled, goes up as it is, after the
-    read's one log line, which names the error's type and never its message."""
+    read's one log line, which names the error's type: production's log holds nothing of its
+    message or its cause."""
     ws, store = await workspace(db_session), FakeStore()
 
     async def fails(*args: object, **kwargs: object) -> AudienceContext | None:
-        raise error("a private detail")
+        raise error("a private detail") from ValueError("a private detail")
 
     rt = runtime(sessionmaker, data_engine, replace(store.ports(), build_audience=fails))
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
-        with capture_logs() as logs, pytest.raises(error):
+        with pytest.raises(error):
             await read_for_caller(rt, ws.auth("bob", "s-bob"))
-    [line] = [e for e in logs if e["event"] == "demo.read"]
+    out = production_log()
+    assert "a private detail" not in out
+    [line] = [json.loads(x) for x in out.splitlines() if '"event": "demo.read"' in x]
     assert (line["outcome"], line["err_type"], line["builds"]) == ("error", error.__name__, 1)
-    assert "a private detail" not in str(line)
 
 
 #: A room rule: team may be read only by a conversation inside it.

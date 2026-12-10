@@ -35,6 +35,7 @@ from typing import Final, Literal, Protocol
 import httpx
 import structlog
 from daimon.core.config import Settings
+from daimon.core.data_store.failures import log_failure
 from daimon.core.errors import DaimonError
 from daimon.data.copy.deadline import (
     MAX_WAITS_IN_FIRST_UNIT,
@@ -236,9 +237,9 @@ class Worker:
             before = self.store.progress
             try:
                 await self.once()
-            except Exception:
+            except Exception as err:
                 self.failed_steps += 1
-                log.exception("data.copy.step_failed", worker=self.name)
+                log_failure(log, "data.copy.step_failed", err, worker=self.name)
             else:
                 self.failed_steps = 0
             if self.store.progress == before:

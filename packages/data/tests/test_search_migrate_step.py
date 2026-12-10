@@ -30,6 +30,7 @@ from daimon.data.read_tool import read_demo_records
 from daimon.data.store import (
     SearchSetupError,
     install_optional,
+    migrate_step,
     reader_role,
     search_setup,
     use_role_prefix,
@@ -349,6 +350,27 @@ async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothin
         assert str((await arm(owner))[0]).startswith(f"vector({WIDTH})")
     finally:
         await put_back(t, name)
+
+
+async def test_a_migrate_step_that_fails_logs_none_of_what_its_statement_held(
+    data_template: DataTemplate,
+    owner: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    production_log: Callable[[], str],
+) -> None:
+    """A statement of the step that fails, the error quoting what it was given: the error goes
+    up to the deploy's migrate step, and no log line holds those words."""
+    planted = "planted private words"
+
+    def quotes(conn: Connection) -> str:
+        conn.execute(text("SELECT CAST(:t AS integer)"), {"t": planted})
+        return "0"
+
+    monkeypatch.setattr(search_setup, "_bound_lock_wait", quotes)
+    with pytest.raises(DBAPIError):
+        async with owner.begin() as conn:
+            await conn.run_sync(migrate_step, {"role_prefix": data_template.prefix})
+    assert planted not in production_log()
 
 
 # --- The search's objects keep their siblings' rules -------------------------------------------

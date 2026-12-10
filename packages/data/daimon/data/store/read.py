@@ -30,6 +30,7 @@ from typing import Literal, NamedTuple
 
 from daimon.core.access_policy import facts_usable
 from daimon.core.audience import AccessExpr, AudienceContext, scope
+from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.data_store.roles import reader_role
 from daimon.core.directory import direct_chats
@@ -512,15 +513,6 @@ async def hold_readers(conn: AsyncConnection, tenant_id: TenantId, *, source_id:
     source = (await conn.execute(_HOLD_SOURCE, {"t": tenant_id, "s": source_id})).first()
     directory = (await conn.execute(_HOLD_DIRECTORY, {"t": tenant_id})).first()
     return source is not None and directory is not None
-
-
-def sql_state(exc: BaseException) -> str | None:
-    """The SQLSTATE the server sent with a database error, which the driver's error carries as
-    its ``sqlstate``; None for any other error."""
-    if not isinstance(exc, DBAPIError) or exc.orig is None:
-        return None
-    state: object = vars(exc.orig).get("sqlstate")
-    return state if isinstance(state, str) else None
 
 
 def is_stale(exc: BaseException) -> bool:

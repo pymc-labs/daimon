@@ -85,6 +85,17 @@ def _restore_structlog_config() -> Iterator[None]:  # pyright: ignore[reportUnus
         yield
 
 
+@pytest.fixture
+def production_log(capsys: pytest.CaptureFixture[str]) -> Callable[[], str]:
+    """Production's log chain (`configure_log_level`), at debug, for this test: what a
+    deployment's log would hold, exceptions rendered. Returns what it printed since the last
+    call."""
+    from daimon.core.logging_setup import configure_log_level
+
+    configure_log_level("DEBUG")
+    return lambda: capsys.readouterr().out
+
+
 @pytest.fixture(autouse=True)
 def _cancel_background_work() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
     """Card edits and agent face renders finish in the background; one test's stalled

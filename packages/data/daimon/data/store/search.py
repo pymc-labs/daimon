@@ -20,10 +20,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
 
+from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.query import all_rows
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId
-from daimon.data.store.read import sql_state
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection

@@ -27,7 +27,7 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.ids import SourceId, TenantId
 from daimon.data import service
 from daimon.data.beats import Limits, WorkerPart, beat
-from daimon.data.copy import Store, Worker
+from daimon.data.copy import DayWrite, Lease, Store, Worker
 from daimon.data.runners import SIDE_TASKS
 from daimon.data.service import NO_TOKEN, SideContext, SideTask, check, run_service, self_check
 from daimon.data.sources import commands
@@ -50,6 +50,17 @@ TEAM, GENERAL = "201", "202"
 TICK = 0.02
 #: How long ago a worker's row says it reported, or last did a unit of work.
 NOW, FIVE_MIN, STALLED = timedelta(seconds=1), timedelta(minutes=5), timedelta(minutes=31)
+#: Words that stand for copied content in an error's message, its cause or a statement's
+#: parameters: no log line may hold them.
+PLANTED = "planted private words"
+#: A statement whose parameter the driver refuses, quoting it in its error.
+QUOTES_ITS_PARAMETER = text("SELECT CAST(:t AS integer)")
+
+
+def logged(out: str) -> dict[str, dict[str, object]]:
+    """Production's log lines, by event: the last of each."""
+    lines = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    return {str(line["event"]): line for line in lines}
 
 
 @pytest_asyncio.fixture
@@ -223,29 +234,30 @@ async def test_a_side_task_off_the_loop_does_not_freeze_the_heartbeat(
 
 
 async def test_a_side_task_that_raises_is_restarted_and_the_worker_goes_on(
-    bare: DiscordEnv,
+    bare: DiscordEnv, production_log: Callable[[], str]
 ) -> None:
-    """A side task that raises is logged and started again after its wait; the worker's start
-    names it, and the heartbeat goes on throughout."""
+    """A side task that raises is logged by its type alone and started again after its wait;
+    the worker's start names it, and the heartbeat goes on throughout."""
     calls: list[int] = []
 
     async def flaky(ctx: SideContext) -> None:
         calls.append(len(calls))
         if len(calls) == 1:
-            raise RuntimeError("the embedding model is missing")
+            raise RuntimeError(f"could not embed {PLANTED}") from ValueError(PLANTED)
         await ctx.stop.wait()
 
     async def restarted() -> bool:
         return len(calls) == 2 and await beat_row(bare, "w") is not None
 
     worker = quick(bare.worker("w"))
-    with capture_logs() as logs:
-        async with start(bare.app, worker, [SideTask("flaky", flaky)], side_retry=TICK) as running:
-            await until(restarted, "the side task started again and the worker beat")
-    events = {e["event"]: e for e in logs}
+    async with start(bare.app, worker, [SideTask("flaky", flaky)], side_retry=TICK) as running:
+        await until(restarted, "the side task started again and the worker beat")
+    out = production_log()
+    assert PLANTED not in out
+    events = logged(out)
     assert events["data.worker.started"]["side_tasks"] == ["flaky"]
     failed = events["data.worker.side_task_failed"]
-    assert (failed["task"], failed["error"], failed["retry_in_s"]) == (
+    assert (failed["task"], failed["error_type"], failed["retry_in_s"]) == (
         "flaky",
         "RuntimeError",
         TICK,
@@ -321,6 +333,32 @@ async def test_failing_steps_are_counted_shown_and_reset_by_a_step_that_returns(
         store.failing = False
         await until(failed(0), "a step that returned was reported")
     assert not [line for line in await report_of(env) if "failed" in line]
+
+
+async def test_a_copy_write_that_fails_is_logged_by_its_type_alone(
+    env: DiscordEnv, production_log: Callable[[], str]
+) -> None:
+    """A day's write that the database refuses, its statement holding what was copied: the
+    failed step is logged and counted, and no line holds the words."""
+
+    @dataclass
+    class Refuses(Store):
+        async def commit_day(self, lease: Lease, write: DayWrite) -> None:
+            async with self.engine.connect() as conn:
+                await conn.execute(QUOTES_ITS_PARAMETER, {"t": f"{PLANTED} {write.day}"})
+
+    store = Refuses(env.app, SETTINGS, now=env.clock.now)
+    worker = quick(Worker(store, TOKEN, "w", transport=env.transport, runners=env.runners))
+
+    async def failed() -> bool:
+        row = await beat_row(env, "w")
+        return row is not None and row[1] >= 1
+
+    async with start(env.app, worker):
+        await until(failed, "a failed write was reported")
+    out = production_log()
+    assert PLANTED not in out
+    assert logged(out)["data.copy.step_failed"]["error_type"] == "DBAPIError"
 
 
 def test_the_copy_module_imports_no_embedder() -> None:
@@ -461,20 +499,37 @@ class _Broken:
         return ()
 
 
-async def test_one_failing_part_does_not_hide_the_others(env: DiscordEnv) -> None:
-    """A part that fails in the database becomes one problem line, the error is logged, and
-    the parts after it still read in the same transaction."""
+@dataclass(frozen=True)
+class _Quotes:
+    slot: Slot = "scrub"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        await at.conn.execute(QUOTES_ITS_PARAMETER, {"t": PLANTED})
+        return ()
+
+
+async def test_one_failing_part_does_not_hide_the_others(
+    env: DiscordEnv, production_log: Callable[[], str]
+) -> None:
+    """A part that fails in the database becomes one problem line, the error is logged by its
+    type alone, and the parts after it still read in the same transaction."""
     await env.mark(TEAM, "delete", date(2026, 1, 1))
-    with capture_logs() as logs:
-        said = await report_of(env, (HeadPart(), HiddenPart(), _Broken(), LatePart()))
+    parts = (HeadPart(), HiddenPart(), _Broken(), LatePart(), _Quotes())
+    said = await report_of(env, parts)
     assert said == [
         f"Server {GUILD}: copying, not yet readable. The first copy is running.",
         "  Part of this status could not be read (review). The log says why.",
+        "  Part of this status could not be read (scrub). The log says why.",
         "  1 day is hidden until read again.",
         "  1 change to read now.",
     ]
-    [failed] = [e for e in logs if e["event"] == "data.status.part_failed"]
-    assert (failed["slot"], failed["error"]) == ("review", "ProgrammingError")
+    out = production_log()
+    assert PLANTED not in out
+    failed = [json.loads(line) for line in out.splitlines() if "data.status.part_failed" in line]
+    assert [(e["slot"], e["error_type"]) for e in failed] == [
+        ("review", "ProgrammingError"),
+        ("scrub", "DBAPIError"),
+    ]
 
 
 @pytest.mark.parametrize(

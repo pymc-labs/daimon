@@ -18,6 +18,7 @@ transaction names. They stop a query that forgot its filter; they are not a wall
 process that holds the store's login, which can name any workspace.
 """
 
+from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.login import DataLoginError, check_data_login, check_same_database
 from daimon.core.data_store.roles import reader_role, use_role_prefix
 from daimon.data.store.embeddings import embed_pending
@@ -45,7 +46,6 @@ from daimon.data.store.read import (
     main_set,
     open_generic,
     read_for,
-    sql_state,
     stale_reads,
     visible_to,
 )

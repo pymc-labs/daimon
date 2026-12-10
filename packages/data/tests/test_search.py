@@ -272,7 +272,7 @@ async def test_an_embedding_the_store_cannot_keep_is_never_written(
     vectors = await has_vectors(app)
     with capture_logs() as logs:
         assert await embed_pending(app, broken, world.tenant_id, limit=10) == 0
-    assert [(e["event"], e["error"]) for e in logs] == (
+    assert [(e["event"], e["error_type"]) for e in logs] == (
         [("embedding_failed", kind)] if vectors else []
     )
     assert "alpha" not in repr(logs), "what the chunks say is not logged"
