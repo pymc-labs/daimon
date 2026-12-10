@@ -342,6 +342,14 @@ def scrub_refused(guild: str, user: str, sources: Sequence[Unready]) -> list[str
     return lines
 
 
+def scrub_busy(guild: str, user: str) -> list[str]:
+    """`scrub` met a new copy each time it began, and wrote nothing."""
+    return [
+        "Nothing was scrubbed: new copies kept starting while the scrub began.",
+        f"Run the scrub again: {_scrub_command(guild, user)}",
+    ]
+
+
 def off_lines(guild: str) -> list[str]:
     return [OFF, turn_on(guild)]
 

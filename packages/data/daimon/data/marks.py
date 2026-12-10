@@ -87,9 +87,8 @@ _HOLD_WORK_FOR_MARK = (
 )
 #: Every source of the workspace with a work row, whatever its publication: a purged one has
 #: none left.
-_HOLD_WORKSPACE_WORK = (
-    "SELECT source_id FROM data.source_work WHERE tenant_id = :t ORDER BY source_id FOR KEY SHARE"
-)
+_WORKSPACE_WORK = "SELECT source_id FROM data.source_work WHERE tenant_id = :t ORDER BY source_id"
+_HOLD_WORKSPACE_WORK = f"{_WORKSPACE_WORK} FOR KEY SHARE"
 #: A `delete` mark on each stored day that names the person, in key order as `_UPSERT` takes
 #: them; the days marked come back. A purge's last step deletes those of its source.
 _HIDE_NAMED = (
@@ -180,6 +179,15 @@ async def hold_workspace_work(conn: AsyncConnection, tenant: TenantId) -> list[S
     step) is not held."""
     await scope(conn, tenant)
     return [r.source_id for r in await all_rows(conn, _Held, _HOLD_WORKSPACE_WORK, {"t": tenant})]
+
+
+async def started_since(
+    conn: AsyncConnection, tenant: TenantId, held: list[SourceId]
+) -> list[SourceId]:
+    """The workspace's work rows, read now and not locked, that are not among ``held``: the
+    sources started since ``held`` was taken, which a scrub must hold before it marks."""
+    rows = await all_rows(conn, _Held, _WORKSPACE_WORK, {"t": tenant})
+    return [r.source_id for r in rows if r.source_id not in held]
 
 
 async def hide_named_days(conn: AsyncConnection, tenant: TenantId, person_key: str) -> int:

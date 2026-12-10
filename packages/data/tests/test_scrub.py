@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -18,11 +19,20 @@ from pathlib import Path
 import daimon.data
 import pytest
 import pytest_asyncio
-from daimon.core.audience import AccessExpr, scope
+from daimon.core.audience import AccessExpr, room_holder, scope
+from daimon.core.ids import RecordId, SourceId, discord_room
 from daimon.data.connectors.discord import NEUTRAL, person_key
+from daimon.data.copy import LOCK_WORK
 from daimon.data.sources import lifecycle, words
-from daimon.data.sources.scrub import scrub, scrub_person
-from daimon.data.store import entomb, take_exclusive
+from daimon.data.sources.scrub import ScrubBusy, scrub, scrub_person
+from daimon.data.store import (
+    CHAT_WINDOW,
+    PersonRef,
+    RecordIn,
+    entomb,
+    take_exclusive,
+    write_record,
+)
 from daimon.testing.copy_env import Killed
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb, World
@@ -342,6 +352,105 @@ async def test_a_scrub_refuses_while_a_stopped_purge_holds_days_stored_before_th
     assert await env.value("SELECT count(*) FROM data.tombstones") == 0
     await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore)
     assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(GUILD, BOB, 0, 0)
+
+
+async def started_with_a_named_day(env: DiscordEnv, publication: str) -> SourceId:
+    """A second source of the server, as `start` writes it, with one stored day naming bob."""
+    source = SourceId(uuid.uuid4())
+    day = first_day(env)
+    room = discord_room(GUILD, ROOM)
+    async with env.app.begin() as conn:
+        await scope(conn, env.tenant)
+        args = {"i": source, "t": env.tenant, "g": GUILD, "p": publication}
+        await conn.execute(
+            text(
+                "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+                "VALUES (:i, :t, 'discord', :g, :p)"
+            ),
+            args,
+        )
+        await conn.execute(
+            text("INSERT INTO data.source_work (source_id, tenant_id) VALUES (:i, :t)"), args
+        )
+        payload = {"room": room, "day": day.isoformat(), "messages": 1, "channel": ROOM}
+        record = RecordIn(
+            id=RecordId(uuid.uuid4()),
+            tenant_id=env.tenant,
+            source_id=source,
+            kind=CHAT_WINDOW,
+            expr=AccessExpr.of([room_holder(room)]),
+            title=f"team {day.isoformat()}",
+            payload=payload,
+            chunks=("12:00 bob: the rollout is at noon",),
+            occurred_at=datetime.combine(day, time.min, UTC),
+            people=(PersonRef(KEY, "author"),),
+        )
+        await write_record(conn, record)
+    return source
+
+
+async def test_a_source_purged_between_the_scrubs_lock_and_its_gate_keeps_no_mark(
+    env: DiscordEnv,
+) -> None:
+    """A source started after the scrub took the work rows, with a day naming bob, is being
+    purged. The scrub lists the work rows again under the gate, finds it and starts over, so
+    it holds that source's work row too: the purge's last step waits for the scrub's marks
+    to commit, then deletes them with the source's other rows."""
+    await env.until_done()
+    points: list[str] = []
+    added: list[SourceId] = []
+    marked, go = asyncio.Event(), asyncio.Event()
+
+    async def hook(point: str) -> None:
+        points.append(point)
+        if point == "scrub:held" and not added:
+            added.append(await started_with_a_named_day(env, "purging"))
+        if point == "scrub:marked" and points.count(point) == 1:
+            marked.set()
+            await go.wait()
+
+    async def last_step() -> None:  # a purge's last step (`lifecycle`), on the new source
+        async with env.app.begin() as conn:
+            await scope(conn, env.tenant)
+            await conn.execute(LOCK_WORK, {"s": added[0]})
+            for table in ("day_marks", "source_work"):
+                sql = f"DELETE FROM data.{table} WHERE source_id = :s"
+                await conn.execute(text(sql), {"s": added[0]})
+            await conn.execute(
+                text("UPDATE data.sources SET publication = 'purged' WHERE id = :s"),
+                {"s": added[0]},
+            )
+
+    task = asyncio.create_task(scrub_person(env.app, env.tenant, KEY, hook=hook))
+    reached = asyncio.create_task(marked.wait())
+    await asyncio.wait({task, reached}, return_when=asyncio.FIRST_COMPLETED)
+    assert marked.is_set(), f"the scrub ended without marking: {points}"
+    purge = asyncio.create_task(last_step())
+    try:
+        await lock_awaited(env)
+    finally:
+        go.set()
+        await task
+        await purge
+    assert "scrub:restart" in points
+    left = "SELECT count(*) FROM data.day_marks WHERE source_id = :n"
+    assert await env.value(left, n=added[0]) == 0
+
+
+async def test_a_scrub_that_keeps_meeting_new_sources_gives_up_without_writing(
+    env: DiscordEnv,
+) -> None:
+    """Each time the scrub takes the work rows, another source is started: after its last
+    try it writes nothing and says so (`ScrubBusy`)."""
+    await env.until_done()
+
+    async def hook(point: str) -> None:
+        if point == "scrub:held":
+            await started_with_a_named_day(env, "started")
+
+    with pytest.raises(ScrubBusy):
+        await scrub_person(env.app, env.tenant, KEY, max_restarts=1, hook=hook)
+    assert await env.value("SELECT count(*) FROM data.tombstones") == 0
 
 
 #: The previous release's two writes of a day's words, as its store made them: the day keeps
