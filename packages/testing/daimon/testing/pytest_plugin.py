@@ -86,14 +86,35 @@ def _restore_structlog_config() -> Iterator[None]:  # pyright: ignore[reportUnus
 
 
 @pytest.fixture
-def production_log(capsys: pytest.CaptureFixture[str]) -> Callable[[], str]:
-    """Production's log chain (`configure_log_level`), at debug, for this test: what a
-    deployment's log would hold, exceptions rendered. Returns what it printed since the last
-    call."""
-    from daimon.core.logging_setup import configure_log_level
+def production_log(capsys: pytest.CaptureFixture[str]) -> Iterator[Callable[[], str]]:
+    """Production's whole logging setup (`configure_logging`, as each service starts it) at
+    debug, for this test: structlog's JSON lines on stdout, and stdlib records (fastmcp's,
+    uvicorn's, a library's warning) through its handlers on stderr, exceptions rendered as a
+    deployment's log holds them. Yields what both streams got since the last call. The
+    handlers it adds are taken away after the test, and pytest's own put back on root."""
+    import logging
 
-    configure_log_level("DEBUG")
-    return lambda: capsys.readouterr().out
+    from daimon.core.logging_setup import configure_logging
+
+    root, fastmcp = logging.getLogger(), logging.getLogger("fastmcp")
+    kept = (list(root.handlers), list(fastmcp.handlers), sys.unraisablehook)
+    for handler in kept[0]:  # production's root has none of pytest's: it adds its own
+        root.removeHandler(handler)
+    try:
+        configure_logging("DEBUG")
+
+        def read() -> str:
+            got = capsys.readouterr()
+            return got.out + got.err
+
+        yield read
+    finally:
+        for logger, handlers in ((root, kept[0]), (fastmcp, kept[1])):
+            for handler in list(logger.handlers):
+                logger.removeHandler(handler)
+            for handler in handlers:
+                logger.addHandler(handler)
+        sys.unraisablehook = kept[2]
 
 
 @pytest.fixture(autouse=True)

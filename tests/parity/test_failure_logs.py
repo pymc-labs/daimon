@@ -28,8 +28,9 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ("packages/data/daimon/data", "packages/core/daimon/core/data_store")
 #: The adapter modules that read or write copied content.
 ADAPTER_MODULES = (
-    # The demo chat's read, rename and undo, and the ports they call.
+    # The demo chat's read, rename and undo, their boundary, and the ports they call.
     "packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py",
+    "packages/adapters/mcp/daimon/adapters/mcp/tools/_copied_content.py",
     "packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py",
     # The MCP server's store: its engine and the check before the first read.
     "packages/adapters/mcp/daimon/adapters/mcp/data_store.py",
