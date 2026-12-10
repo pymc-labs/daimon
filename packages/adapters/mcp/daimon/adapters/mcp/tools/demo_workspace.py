@@ -45,7 +45,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
-from typing import Literal
+from typing import Annotated, Final, Literal
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -91,6 +91,7 @@ from daimon.data.read_tool import COPYING, MAX_QUERY, NOT_COPIED_YET, Period
 from daimon.data.store import CallLate, CallReceipt, Deadline, MainMoved, StaleRead
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import Field
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = [
@@ -631,6 +632,21 @@ async def _made_with(
         return maker, await take_down.tool_of(conn, maker.tenant_id, change, maker.person)
 
 
+READ_INPUTS: Final = {
+    "limit": "At most this many days, up to 20.",
+    "query": (
+        'Words to look for, such as "the launch budget". A word also finds its other forms, '
+        'so "deploy" finds "deployed". Leave it out for the newest days.'
+    ),
+    "since": (
+        "First day of a period the person named, such as a month, since March or last week, "
+        "as a date like 2026-03-01. Do not invent a period they did not name."
+    ),
+    "until": "Last day of that period, as a date like 2026-03-31; it is included.",
+}
+"""What the read tool's arguments say to the model (its tool search reads them too)."""
+
+
 def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     """Register server history's read, rename and undo; with no data store there is nothing to
     register."""
@@ -639,30 +655,25 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     async def search_server_history(
         ctx: Context,
-        limit: int = 5,
-        query: str | None = None,
-        since: str | None = None,
-        until: str | None = None,
+        limit: Annotated[int, Field(description=READ_INPUTS["limit"])] = 5,
+        query: Annotated[str | None, Field(description=READ_INPUTS["query"])] = None,
+        since: Annotated[str | None, Field(description=READ_INPUTS["since"])] = None,
+        until: Annotated[str | None, Field(description=READ_INPUTS["until"])] = None,
     ) -> str:
-        """Read saved days of server history that the person asking may read here.
-
-        With `query` (words to look for, such as "the launch budget"), returns the days
-        that match best, best first, each as a title line and the part that matched.
-        A match may be another form of the word ("deploy" finds "deployed"), and a name
-        that is also a word can match the word. Without it, returns the newest days, each
-        as a title line and its messages. At most `limit` days (up to 20). Each title line
-        ends with the day's number in brackets, for `rename_server_history_day`: speak of a day by
-        its title, never by its number. In a room it shows only what everyone in the room
-        may read; in the person's own direct messages with Daimon, all they may read. Lines
-        after the days say what part of the history is missing here, for example that part
-        is still being copied: say them in your answer. If nothing comes back, say that
-        nothing they may read here matches, or that nothing in server history is readable
-        for them here.
-
-        If the person names a period (a month, "since March", "last week"), pass its
-        first and last day as `since` and `until`, dates like 2026-03-01; both days are
-        included. Do not invent a period they did not name. If the answer says the search
-        took too long, ask which period matters.
+        """Search this Discord server's past messages, from Daimon's copy of its rooms, which
+        can be some minutes behind. Use it for what was discussed over days or weeks, what
+        happened on a date or in a period, and where something was mentioned across rooms. For
+        a room's latest messages, one exact message, or a search by author, mention or
+        attachment, read live with read_channel or search_messages. In a room it shows only
+        what everyone who will see the answer may read; in the person's direct messages with
+        Daimon, all they may read. If the answer says they may read more in a direct message,
+        tell them only when little or nothing was found or they ask for more, and never fetch
+        it here with a live read. Results are days, best match or newest first: speak of a day
+        by its title, never by the number in brackets, which is for rename_server_history_day.
+        Lines after the days say what part of the history is missing here, for example that
+        part is still being copied: say them in your answer, then read live if the person
+        still needs it. If nothing comes back, say that nothing they may read here matches, or
+        that nothing in server history is readable for them here.
         """
         auth = await caller_auth(ctx)
         return await read_for_caller(runtime, auth, limit, query, since, until)

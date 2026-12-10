@@ -35,3 +35,32 @@ def disable_mcp_tools(
         )
         result.append({**tool, "configs": configs})
     return result
+
+
+def name_mcp_tools_on(
+    tools: list[dict[str, Any]], server_names: Iterable[str], names: frozenset[str]
+) -> list[dict[str, Any]]:
+    """`tools` with `names` named on the default-on toolsets of `server_names`, as their
+    default would have them: what the model may call is unchanged. A toolset that is off by
+    default (its tools enabled one by one), or a name it already sets, is left as it is."""
+    servers = frozenset(server_names)
+    result: list[dict[str, Any]] = []
+    for tool in tools:
+        default = cast(dict[str, Any], tool.get("default_config") or {})
+        if (
+            tool.get("type") != "mcp_toolset"
+            or tool.get("mcp_server_name") not in servers
+            or default.get("enabled") is False
+        ):
+            result.append(tool)
+            continue
+        existing = cast(list[dict[str, Any]], tool.get("configs") or [])
+        named = {config.get("name") for config in existing}
+        policy = (
+            {"permission_policy": default["permission_policy"]}
+            if "permission_policy" in default
+            else {}
+        )
+        added = [{"name": name, "enabled": True, **policy} for name in sorted(names - named)]
+        result.append({**tool, "configs": [*existing, *added]} if added else tool)
+    return result

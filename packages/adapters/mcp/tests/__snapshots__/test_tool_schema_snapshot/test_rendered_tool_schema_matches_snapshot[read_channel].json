@@ -12,7 +12,11 @@
     "",
     "A channel the workspace sealed is readable only from a conversation inside",
     "it: pass this turn's origin_context_id when reading one. Private and shared",
-    "channels can need it too; a refusal says so."
+    "channels can need it too; a refusal says so.",
+    "",
+    "On Discord, when Server history is available, use search_server_history for",
+    "what was discussed over days or weeks, on a date or in a period, or across",
+    "rooms, and read here for a room's latest messages or one exact message."
   ],
   "parameters": {
     "additionalProperties": false,

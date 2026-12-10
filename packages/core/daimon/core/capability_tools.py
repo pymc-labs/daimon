@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 from daimon.core.described.views import (
@@ -44,3 +46,18 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
 from the next message on; a test keeps these names equal to what the server registers.
 `addon_tools` has none of Daimon's own: its tools are the add-ons' accepted catalogue
 (`daimon.core.features.tool_gate.ADDON_FEATURE`)."""
+
+LISTED_ON_PLATFORM: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
+    {"discord": frozenset({"search_server_history"})}
+)
+"""Daimon's tools a chat on a platform is shown by name beside the tool search, not only found
+by it. Asked what was said in the server, a model searches for words like "messages" and
+"channel", and Server history's search shares none of them, so it is listed where a copy can
+exist: Discord. Its feature still decides: Off at a place, the session's toolset turns the
+tool off and the server leaves it off a caller's list (`listed_by_name`)."""
+
+
+def listed_by_name(platform: str | None, hidden: frozenset[str] = frozenset()) -> frozenset[str]:
+    """The tools listed by name on `platform` (`LISTED_ON_PLATFORM`) less `hidden`, the tools
+    a place turns off. The server's tool search and a session's toolset both read this."""
+    return LISTED_ON_PLATFORM.get(platform or "", frozenset()) - hidden

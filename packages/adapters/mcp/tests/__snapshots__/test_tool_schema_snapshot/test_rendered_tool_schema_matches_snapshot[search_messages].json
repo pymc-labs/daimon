@@ -14,7 +14,12 @@
     "stopped short. 1:1 private-chat hits are only returned in a private chat",
     "with daimon. Hits in sealed channels are withheld unless origin_context_id",
     "places this turn inside that channel; scoping to one from outside is",
-    "refused."
+    "refused.",
+    "",
+    "On Discord, when Server history is available, use search_server_history to",
+    "find what was discussed over days or weeks, on a date or in a period, and",
+    "search here for the latest messages, one exact message, or a search by",
+    "author, mention or attachment."
   ],
   "parameters": {
     "additionalProperties": false,

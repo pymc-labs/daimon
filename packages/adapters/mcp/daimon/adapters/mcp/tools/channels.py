@@ -518,6 +518,10 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         A channel the workspace sealed is readable only from a conversation inside
         it: pass this turn's origin_context_id when reading one. Private and shared
         channels can need it too; a refusal says so.
+
+        On Discord, when Server history is available, use search_server_history for
+        what was discussed over days or weeks, on a date or in a period, or across
+        rooms, and read here for a room's latest messages or one exact message.
         """
         auth = await _auth(ctx)
         read_policy = await _read_policy(runtime, auth, origin_context_id)
@@ -982,6 +986,11 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         with daimon. Hits in sealed channels are withheld unless origin_context_id
         places this turn inside that channel; scoping to one from outside is
         refused.
+
+        On Discord, when Server history is available, use search_server_history to
+        find what was discussed over days or weeks, on a date or in a period, and
+        search here for the latest messages, one exact message, or a search by
+        author, mention or attachment.
         """
         auth = await _auth(ctx)
         read_policy = await _read_policy(runtime, auth, origin_context_id)

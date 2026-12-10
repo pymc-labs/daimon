@@ -8,7 +8,7 @@ from typing import Any, Final, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
-from daimon.core.capability_tools import CAPABILITY_KEYS
+from daimon.core.capability_tools import CAPABILITY_KEYS, listed_by_name
 from daimon.core.described.asks import (
     NO_OWNER_TOOLS,
     OwnerTools,
@@ -173,6 +173,9 @@ class SessionToolset:
     on its stored card; where it cannot, it refuses them (`described.asks`)."""
     names_conversation: bool = False
     """The session's credential names its conversation, so the server can ask (`for_grant`)."""
+    listed: frozenset[str] = frozenset()
+    """Daimon tools the server shows this place's chat by name (`listed_by_name`). The session
+    names them on, so one begun before a tool was listed updates in place (`session_compat`)."""
 
     @classmethod
     def of(
@@ -198,7 +201,7 @@ class SessionToolset:
         env = features.features.get("agent_env_file")
         web = features.features.get("web_awareness")
         knows = features.features.get("self_knowledge")
-        return cls(
+        toolset = cls(
             daimon_tools=not isolated,
             builtins=builtins,
             repo_memory=memory is None or not hides_tools(memory),
@@ -213,6 +216,10 @@ class SessionToolset:
             ),
             owner=owner_tools_at(features),
         )
+        if isolated:
+            return toolset
+        listed = listed_by_name(features.place.platform, toolset.hidden_daimon_tools)
+        return replace(toolset, listed=listed)
 
     def for_grant(self, chat_session_id: str | None) -> SessionToolset:
         """This toolset for a session whose credential names its conversation

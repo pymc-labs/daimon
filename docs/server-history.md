@@ -37,8 +37,9 @@ A question in a public thread reads the same as in the room. A question in a pri
 
 ## Search server history
 
-The agent searches the copy for the words the person gives. A word also finds its other forms,
-so "deploy" finds "deployed". The agent can keep to a period, from a first day to a last day,
+The agent searches the copy when a person asks what was discussed over days or weeks, on a date
+or in a period, or where something was mentioned. For a room's latest messages, it reads the room
+live. A word also finds its other forms, so "deploy" finds "deployed". The agent can keep to a period, from a first day to a last day,
 both included. It asks the person which days they mean when the period is unclear.
 
 A server whose people write in another language may match only words as written:

@@ -22,6 +22,10 @@ A chat agent whose daimon toolset enables tools one by one (its identity's
 names a toolset enables, so a tool reached only through ``call_tool`` would be
 dropped from such an agent unless the list named the proxy too.
 
+A chat on a platform is also shown the tools `listed_by_name` names there (Server history's
+search on Discord), and search still finds them. A native turn is not: its list was captured
+when it was set up (`AuthIdentity.native_turn`).
+
 Tools that can wait for the person's Approve (`APPROVAL_TOOLS`) stay listed by
 name and refuse the ``call_tool`` proxy. Managed Agents applies a session's
 per-tool ``always_ask`` to the name the model calls; through the proxy that
@@ -54,7 +58,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
-from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS, listed_by_name
 from daimon.core.described.asks import OWNER_RULE_TOOLS
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
@@ -175,6 +179,11 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             # the visibility filter can surface the tools it was narrowed to.
             return tools
         listed = await super().transform_tools(tools)
+        if not auth.native_turn:
+            # Shown by name on its platform (`listed_by_name`); a place's Off takes it off
+            # again: the capability gate for this list, the session's toolset for a chat's.
+            named = listed_by_name(auth.platform) - {tool.name for tool in listed}
+            listed = [*listed, *(tool for tool in tools if tool.name in named)]
         if auth.workflow_run_id is not None:
             listed = [*listed, *(t for t in tools if t.name in WORKFLOW_STEP_TOOLS)]
         return listed

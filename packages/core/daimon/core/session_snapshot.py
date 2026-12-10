@@ -61,7 +61,11 @@ from daimon.core.mcp_server_url import (
     session_mcp_url,
 )
 from daimon.core.model_presets import model_choice_id
-from daimon.core.repo_memory_tools import disable_mcp_tools, suppress_legacy_readers
+from daimon.core.repo_memory_tools import (
+    disable_mcp_tools,
+    name_mcp_tools_on,
+    suppress_legacy_readers,
+)
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     SessionAsks,
@@ -679,6 +683,9 @@ def session_tools(
         payload = suppress_legacy_readers(payload, legacy_memory_servers)
     if hidden_tools:
         payload = disable_mcp_tools(payload, (DAIMON_SERVER_NAME,), hidden_tools)
+    if toolset is not None and toolset.listed:
+        # Names what the server shows by name here, so the tools change where it starts to.
+        payload = name_mcp_tools_on(payload, (DAIMON_SERVER_NAME,), toolset.listed)
     if has_skills:
         from daimon.core.features.model_input import with_read_kept
 
