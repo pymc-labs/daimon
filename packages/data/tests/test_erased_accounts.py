@@ -202,7 +202,9 @@ async def test_an_erasure_from_the_panel_takes_the_name_out_of_its_workspaces_co
         done = await delete_on_discord(env, here)
         event.remove(env.owner.sync_engine, "before_cursor_execute", heard)
         named = {m for s in sent for m in re.findall(r"\bdata\.(\w+)", s)}
-        assert named == {"erase_from_copies", *RECEIPT_TABLES}, "main names the store's one function"
+        assert named == {"erase_from_copies", *RECEIPT_TABLES}, (
+            "main names the store's one function"
+        )
         assert copied_history_done(True)[0] in done
         assert await requests(env) == [KEY]
 
