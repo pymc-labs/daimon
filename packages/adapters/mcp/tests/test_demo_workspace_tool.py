@@ -36,6 +36,14 @@ from daimon.adapters.mcp.tools import demo_workspace
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._copied_content import BOUNDED, FAILED
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
+from daimon.adapters.mcp.tools.demo_refusals import (
+    ALONE,
+    APP,
+    LASTING,
+    NO_ROLES,
+    NOT_KEPT,
+    SETTING_UP,
+)
 from daimon.adapters.mcp.tools.demo_workspace import (
     MOVING,
     NO_MATCH,
@@ -102,6 +110,7 @@ from daimon.core.stores.feature_values import clear_feature_value, set_feature_v
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import turn_origin
 from daimon.data import read_tool
 from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
@@ -112,6 +121,7 @@ from daimon.data.read_tool import (
     NOT_COPIED_YET,
     UNAVAILABLE,
     UNREADABLE,
+    CopyState,
     DemoRead,
     DemoRecord,
     Period,
@@ -203,12 +213,16 @@ def shown(channel: str) -> str:
 class FakeStore:
     """The data side: the directory's answer for each asker, main's policy as the store reads
     it in the read's transaction, and the reads that go stale before one is not, each by its
-    cause (None: the directory or the content moved, else how main's facts moved). ``directory`` is what
+    cause (None: the directory or the content moved, else how main's facts moved, or main's
+    refusal itself). ``apps`` are the user ids the directory says are apps; ``copy`` is where
+    the copy stands, said when a read finds nothing. ``directory`` is what
     `check_directory` raises for a place the directory holds no audience for (None: it is
     current). The call's clock is ``t``, which only a wait or a test moves."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
-    stale: list[str | None] = field(default_factory=list[str | None])
+    stale: list[str | MainMoved | None] = field(default_factory=list[str | MainMoved | None])
+    apps: frozenset[str] = frozenset()
+    copy: CopyState = "kept"
     directory: str | None = None
     asked: list[AskedFrom] = field(default_factory=list[AskedFrom])
     checked: list[TenantId] = field(default_factory=list[TenantId])
@@ -255,6 +269,7 @@ class FakeStore:
             generation=1,
             clock=clock,
             built=clock(),
+            app=asked.user_id in self.apps,
         )
 
     async def room_policy(
@@ -274,7 +289,7 @@ class FakeStore:
     ) -> DemoRead:
         self.periods.append(period)
         records = await self.read_records(engine, audience, limit=limit, query=query)
-        return DemoRead(records, self.coverage)
+        return DemoRead(records, self.coverage, copy="kept" if records else self.copy)
 
     async def read_records(
         self,
@@ -291,6 +306,8 @@ class FakeStore:
         self.reads.append(audience)
         if self.stale:
             cause = self.stale.pop(0)
+            if isinstance(cause, MainMoved):
+                raise cause
             raise StaleRead("the directory moved") if cause is None else MainMoved(cause)  # type: ignore[arg-type]
         if audience.room_rule is not None:
             async with engine.connect() as conn:
@@ -508,6 +525,9 @@ READ_CLAIMS: dict[str, tuple[str, ...]] = {
         f"{_READY}test_a_room_found_later_is_told_to_every_reader_until_it_is_copied",
         f"{_READY}test_a_room_that_opens_between_the_content_and_the_notice_is_still_told_of",
     ),
+    "A line may say the person may read more in a direct message": (
+        f"{_THIS}test_a_room_answer_says_the_asker_may_read_more_alone_whatever_matched",
+    ),
     "If nothing comes back, say that nothing they may read here matches": (
         f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
     ),
@@ -636,6 +656,75 @@ async def test_a_place_missing_reads_nothing_and_a_directory_behind_is_refused(
                             len(store.checked)))  # fmt: skip
         assert store.reads == []
     assert answers == [(NOTHING, 1), (REFRESHING, ATTEMPTS)]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "answer", "cause"),
+    [
+        (MainMoved("no_state", lasting=True), LASTING, "lasting"),
+        (MainMoved("no_roles"), NO_ROLES, "no_roles"),
+        (MainMoved("no_roles", lasting=True), NO_ROLES, "no_roles"),
+    ],
+    ids=["unusable past the limit", "no internal roles", "no internal roles, lasting"],
+)
+async def test_a_refusal_no_wait_will_change_names_who_must_act_at_once(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    refusal: MainMoved,
+    answer: str,
+    cause: str,
+) -> None:
+    """Main's facts unusable past the limit, or a server with no internal roles named: the
+    answer says who must act, after one build and no wait, and its log line the reason."""
+    ws, store = await workspace(db_session), FakeStore(stale=[refusal])
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs:
+            assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == answer
+    assert (len(store.asked), store.slept) == (1, [])
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["cause"]) == ("refused", cause)
+
+
+@pytest.mark.parametrize(
+    ("copy", "answer"),
+    [("setting_up", SETTING_UP), ("not_kept", NOT_KEPT), ("kept", NO_MATCH)],
+)
+async def test_nothing_found_says_when_the_copy_is_still_set_up_or_no_longer_kept(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    copy: CopyState,
+    answer: str,
+) -> None:
+    """A read that finds nothing says why when the copy is not readable at all, and who to
+    ask; a kept copy says nothing matches. Something found is shown whatever the copy."""
+    ws, store = await workspace(db_session), FakeStore(copy=copy)
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs:
+            assert await read_for_caller(rt, ws.auth("bob", "s-bob"), query="nowhere") == answer
+        assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == shown(GENERAL)
+    line = next(e for e in logs if e["event"] == "demo.read")
+    assert (line["outcome"], line["cause"]) == ("nothing", "nothing" if copy == "kept" else copy)
+
+
+async def test_an_app_asking_is_told_copied_history_is_only_for_people(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """The directory says the asker is an app: it reads nothing, wherever it asks, and is told
+    why; its log line names the cause, apart from a person who reads no room here."""
+    ws, store = await workspace(db_session), FakeStore(apps=frozenset({PEOPLE["bob"]}))
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs:
+            assert await read_for_caller(rt, ws.auth("bob", "s-bob"), query="general") == APP
+    assert store.reads == []
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["cause"]) == ("nothing", "app")
 
 
 def _march(day: int) -> datetime:
@@ -1142,7 +1231,64 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     assert answers["alice in team"] == team
     assert answers["alice nothing says this"] == NO_MATCH
     for query in ("in team", "alice-dm", "nothing says this"):
-        assert answers[f"bob {query}"] == NO_MATCH
+        assert answers[f"bob {query}"] == f"{NO_MATCH}\n{ALONE}", "bob reads finance alone"
+
+
+async def _searches(
+    store_db: DataDb, asks: tuple[tuple[str, str, str], ...], **claims: object
+) -> dict[str, str]:
+    """Each of ``asks`` (who, where, what words; none reads the newest) through the tool on the
+    stored world, everything real, each call's identity with ``claims``; by its index."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    answers: dict[str, str] = {}
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        for i, (name, place, query) in enumerate(asks):
+            async with asking(main, ws, name, place, f"s-{i}"):
+                auth = ws.auth(name, f"s-{i}", **claims)
+                answers[str(i)] = await read_for_caller(rt, auth, 5, query or None)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    return answers
+
+
+async def test_a_room_answer_says_the_asker_may_read_more_alone_whatever_matched(
+    store_db: DataDb,
+) -> None:
+    """alice reads team; general's other readers do not all. In general, a search of team's
+    words answers as a search that matches nothing, plus that she may read more in a direct
+    message; a search that matches general's day carries the same line. In her DM the same
+    search finds team's day, without it."""
+    answers = await _searches(
+        store_db,
+        (
+            ("alice", GENERAL, "in team"),
+            ("alice", GENERAL, "in general"),
+            ("alice", ALICES_DM, "in team"),
+        ),
+    )
+    assert answers["0"] == f"{NO_MATCH}\n{ALONE}"
+    assert titles(answers["1"]) == ["general 2026-12-05"]
+    assert answers["1"].endswith(f"\n\n{ALONE}")
+    assert titles(answers["2"]) == ["team 2026-12-05"] and ALONE not in answers["2"]
+
+
+async def test_a_turn_held_to_its_room_reads_that_room_alone(store_db: DataDb) -> None:
+    """Main holds an outsider's turn to its channel. alice, held to team, asks in team: she
+    gets team's day and never general's, which she and team's readers may read in Discord;
+    a search of general's words from there finds nothing, and one of team's finds team's."""
+    hold = TurnHold("discord", TEAM, client=True)
+    asks = (("alice", TEAM, ""), ("alice", TEAM, "in general"), ("alice", TEAM, "in"))
+    held = await _searches(store_db, asks, hold=hold)
+    free = await _searches(store_db, asks[:1])
+    assert titles(free["0"]) == ["general 2026-12-05", "team 2026-12-05"]
+    assert titles(held["0"]) == ["team 2026-12-05"]
+    assert held["1"].startswith(NO_MATCH)
+    assert titles(held["2"]) == ["team 2026-12-05"]
 
 
 #: In place of the newest read, a statement that runs far past any read's deadline, named so
