@@ -53,7 +53,8 @@ class DirectoryWriter(Protocol):
         ...
 
     async def write(self, publication: MainPublication) -> Outcome:
-        """Map the set and write it whole, reading the switch in the write's transaction."""
+        """Map the set and write it whole, reading the switch before mapping and again in the
+        write's transaction."""
         ...
 
 
@@ -78,6 +79,11 @@ class StoreWriter:
         if publication.mark is None:
             raise ValueError("a directory is written only under main's mark")
         tenant_id = publication.tenant_id
+        # Off already: nothing is mapped or written. The read inside the write is the one the
+        # outcome stands on; this one spares a set published while off its mapping and its
+        # rolled-back write.
+        if not await self.copies(tenant_id):
+            return "off"
         async with self._main() as session:
             dms = await list_discord_dms(session, tenant_id=tenant_id)
         snapshot = publication.snapshot

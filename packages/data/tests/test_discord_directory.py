@@ -24,8 +24,8 @@ from daimon.core.channel_visibility import (
     DiscordOverwrite,
 )
 from daimon.core.config import Settings
+from daimon.core.directory import Outcome, publish_discord_directory
 from daimon.core.directory import discord_directory as real_mapping
-from daimon.core.directory import publish_discord_directory
 from daimon.core.ids import TenantId, discord_room, person_identity
 from daimon.core.stores.domain import FeatureTarget, TenantRow
 from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
@@ -129,6 +129,28 @@ async def test_a_set_is_written_whole_with_the_servers_direct_chats(world: World
     assert await recorded(world) == (4, 1)
 
 
+async def test_a_set_published_while_off_is_neither_mapped_nor_written(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With Demo chat off, the writer reads the switch before anything else: the set is not
+    mapped, and no write starts to be rolled back."""
+    await demo_chat(world, "off")
+    started: list[str] = []
+
+    def mapping(**kwargs: object) -> object:
+        started.append("map")
+        return real_mapping(**kwargs)  # type: ignore[arg-type]
+
+    async def write(*args: object, **kwargs: object) -> Outcome:
+        started.append("write")
+        return await publish_discord_directory(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(directory_store, "discord_directory", mapping)
+    monkeypatch.setattr(directory_store, "publish_discord_directory", write)
+    got = await writer(world).write(publication(world, (1, 0), snapshot(STAFF)))
+    assert (got, started) == ("off", [])
+
+
 SwitchOff = Callable[[World, pytest.MonkeyPatch], None]
 
 
@@ -148,7 +170,8 @@ def off_while_writing(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     switch."""
 
     async def switch(conn: AsyncConnection, tenant: object, settings: object) -> bool:
-        await demo_chat(world, "off")
+        if conn.in_nested_transaction():  # the write's own read, not the check before mapping
+            await demo_chat(world, "off")
         return await copies_on(conn, world.tenant_id, SETTINGS)
 
     monkeypatch.setattr(directory_store, "copies_on", switch)
@@ -239,6 +262,8 @@ async def test_a_switch_off_after_the_write_read_the_switch_waits_for_the_write(
 
     async def then_switch(conn: AsyncConnection, tenant: TenantId, s: Settings) -> bool:
         on = await read(conn, tenant, s)
+        if not conn.in_nested_transaction():  # the check before mapping
+            return on
         task = asyncio.create_task(switched(world, key, change, pid))
         landed.append((task, await committed_first(world, task, pid)))
         return on
