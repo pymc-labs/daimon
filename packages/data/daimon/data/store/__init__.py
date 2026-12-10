@@ -62,7 +62,9 @@ from daimon.data.store.read import (
     visible_to,
 )
 from daimon.data.store.receipts import (
+    CallLate,
     CallReceipt,
+    Deadline,
     Outcome,
     ReceiptItem,
     ReceiptNotWritten,
@@ -102,9 +104,11 @@ __all__ = [
     "MAX_QUERY",
     "RECORDS_VIEW",
     "RELEASE_INPUTS",
+    "CallLate",
     "CallReceipt",
     "DataLoginError",
     "Coverage",
+    "Deadline",
     "DirectoryMark",
     "Epochs",
     "FeatureRow",

@@ -21,13 +21,14 @@ change to room permissions or to a [channel rule](permissions.md#channel-rules),
 turned off, or the person found to belong to another organisation.
 
 Whether a caller may use the tool at all (its key, the agent's tool rules, an approval) is
-decided when the call starts, as for every tool; a call that has started finishes, within 25
-seconds. What the copy holds (a message deleted, a day hidden, a room the copy lost) is as of
-the statement that read it. How soon a change to room permissions takes effect is in
-[Permissions](permissions.md#channel-rules).
+decided when the call starts, as for every tool. An answer is given only if its last check
+began before the call's deadline: 15 seconds for a read or a search, 25 for anything else. A
+rename or undo past its deadline is not made. What the copy holds (a message deleted, a day
+hidden, a room the copy lost) is as of the statement that read it. How soon a change to room
+permissions takes effect is in [Permissions](permissions.md#channel-rules).
 
 While permissions are still changing, the agent says to try again in a few seconds. A question
-that takes more than 15 seconds returns nothing and asks for a shorter period.
+that passes its 15 seconds returns nothing and asks for a shorter period.
 
 A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
 

@@ -7,7 +7,12 @@ transaction, after its rows: ``write_read_receipt`` resets the role to the store
 inserts the receipt and its items, and ``commit_with_receipt`` commits the two together. Any
 failure there raises ``ReceiptNotWritten``, and the transaction rolls back with what it read.
 A call that ends without one (refused, stale after every attempt, failed or cancelled) gets
-its receipt from ``write_unwritten_receipt`` in a transaction of its own. Both insert by the
+its receipt from ``write_unwritten_receipt`` in a transaction of its own.
+
+A call has one deadline (``Deadline``), made with its receipt and carried on it. Its one check
+is in ``commit_with_receipt``, just before the commit: a call past it raises ``CallLate`` and
+rolls back, so nothing it read is let out and no change it made is kept; one within it
+commits, and nothing cuts its answer off after that. Both insert by the
 call's id and do nothing on a second insert, so a commit whose answer was lost never gets a
 second receipt. A receipt records the release decision, not delivery: the answer it stands for
 can still be lost after the commit (a lost acknowledgement, a cancellation, a deadline).
@@ -18,9 +23,12 @@ The store's login may insert and read receipts, never change or delete them (the
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Literal
 
 from daimon.core.audience import scope
@@ -32,7 +40,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = [
+    "CallLate",
     "CallReceipt",
+    "Deadline",
     "Outcome",
     "ReceiptItem",
     "ReceiptNotWritten",
@@ -64,6 +74,60 @@ class ReceiptItem:
     owner_account_id: AccountId | None = None
 
 
+class CallLate(DaimonError):
+    """The call's deadline passed before the commit that carries its receipt: the transaction
+    rolls back, so nothing it read is let out and no change it made is kept."""
+
+    code: Literal["call_late"] = "call_late"
+
+
+@dataclass(eq=False, slots=True)
+class Deadline:
+    """One call's one deadline: ``at`` on ``clock``'s scale, from ``start``, when the call's
+    receipt is made. ``bound`` cancels work at it; ``last_check``, just before the commit that
+    carries the receipt, is its one check, and lifts every bound once it passes."""
+
+    start: float
+    at: float
+    clock: Callable[[], float] = time.monotonic
+    _bounds: list[asyncio.Timeout] = field(default_factory=list[asyncio.Timeout])
+
+    @classmethod
+    def after(cls, seconds: float, clock: Callable[[], float] = time.monotonic) -> Deadline:
+        """The deadline ``seconds`` from now on ``clock``."""
+        start = clock()
+        return cls(start, start + seconds, clock)
+
+    def passed(self, at: float | None = None) -> bool:
+        """Whether the deadline has come by ``at`` (now when None)."""
+        return (self.clock() if at is None else at) >= self.at
+
+    @asynccontextmanager
+    async def bound(self) -> AsyncGenerator[None]:
+        """Cancel the block at the deadline, unless ``last_check`` passed first; a block cut
+        off there raises ``CallLate``."""
+        timeout = asyncio.timeout(self.at - self.clock())
+        try:
+            async with timeout:
+                self._bounds.append(timeout)
+                try:
+                    yield
+                finally:
+                    self._bounds.remove(timeout)
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+            raise CallLate("the call's deadline passed") from None
+
+    def last_check(self) -> None:
+        """Raise ``CallLate`` past the deadline; else lift every bound, so the commit and the
+        answer after it are never cut off."""
+        if self.passed() or any(timeout.expired() for timeout in self._bounds):
+            raise CallLate("the call's deadline passed before its commit")
+        for timeout in self._bounds:
+            timeout.reschedule(None)
+
+
 @dataclass(slots=True)
 class CallReceipt:
     """One call of a Demo chat tool, made before its body runs. The tool's wrapper fills the
@@ -82,6 +146,8 @@ class CallReceipt:
     attempts: int = 1
     outcome: Outcome = "failed"
     written: bool = False
+    deadline: Deadline | None = None
+    """The call's one deadline (``Deadline``), checked by ``commit_with_receipt``."""
 
 
 class ReceiptNotWritten(DaimonError):
@@ -159,7 +225,15 @@ async def write_read_receipt(
 
 async def commit_with_receipt(conn: AsyncConnection, call: CallReceipt) -> None:
     """Commit the decision's transaction, which holds ``call``'s receipt, and mark it
-    written. Raises ``ReceiptNotWritten`` when the commit fails: nothing of it is kept."""
+    written. First the call's deadline is checked (``Deadline.last_check``): past it, this
+    raises ``CallLate`` and the transaction rolls back with everything in it. Raises
+    ``ReceiptNotWritten`` when the commit fails: nothing of it is kept."""
+    if call.deadline is not None:
+        call.deadline.last_check()
+    await _commit(conn, call)
+
+
+async def _commit(conn: AsyncConnection, call: CallReceipt) -> None:
     try:
         await conn.commit()
     except DBAPIError as exc:
@@ -174,4 +248,4 @@ async def write_unwritten_receipt(engine: AsyncEngine, call: CallReceipt) -> Non
     async with engine.connect() as conn:
         await scope(conn, call.tenant_id)
         await write_read_receipt(conn, call, outcome=call.outcome)
-        await commit_with_receipt(conn, call)
+        await _commit(conn, call)  # a call's end, late or not: it releases nothing

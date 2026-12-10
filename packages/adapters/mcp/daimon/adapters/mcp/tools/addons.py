@@ -15,9 +15,10 @@ anything is let out. The live read's release runs the same admission again befor
 last check: refused there, the call is refused as the gate refuses it; admitted otherwise
 than at the call, what was fetched is dropped and the call builds again, as for any stale
 read. Demo chat's switch is checked for an add-on's tool there alone: the caller's build does
-not check it again (`Built.gated`). A call ends within 25 s of its start, the outside call's
-10 s included (`ADDON_DEADLINE_S`); one cut off there shares nothing and says the tool could not
-answer. Every answer is a line for the agent, which tells the person in its own words.
+not check it again (`Built.gated`). A call's one deadline is 25 s from its receipt, the
+outside call's 10 s included (`CALL_DEADLINE_S`); one whose last check has not passed by then
+shares nothing and says the tool could not answer. Every answer is a line for the agent,
+which tells the person in its own words.
 """
 
 from __future__ import annotations
@@ -172,12 +173,11 @@ async def read_addon(
             refused=NOTHING_HERE,
             exhausted=CHANGED,
             late=FAILED.format(title=family.title),
-            fetches=True,
             gated=False,  # its admission checks Demo chat's switch (`admitted`)
         )
         return await as_caller(runtime, auth, call, use, built)
 
-    return await receipted(runtime, auth, tool.name, body)
+    return await receipted(runtime, auth, tool.name, body, seconds=runtime.demo.call_deadline_s)
 
 
 @dataclass(frozen=True, slots=True)

@@ -24,8 +24,9 @@ Six models of the copy of a Discord server into the data store:
   Daimon recorded before the last check of an answer begins is honoured. One recorded while
   that check runs, or after it, does not recall that one answer (`ReadFenceRelease`). Whether
   a caller may use the tool at all (its key, the agent's tool rules, an approval) is decided
-  when the call starts, as for every tool; a call that has started finishes, within 25
-  seconds; the model carries neither the tool's doors nor the deadline. What the copy holds
+  when the call starts, as for every tool. An answer is given only if its last check began
+  before the call's deadline: 15 seconds for a read or a search, 25 for anything else. The
+  model carries neither the tool's doors nor the deadline. What the copy holds
   (a message deleted, a day hidden, a room the copy can no longer read) is as of the statement
   that read it. The model does not carry main's
   per-room rule (`channel_rules` and the rest of main's access policy), which `read_for` reads

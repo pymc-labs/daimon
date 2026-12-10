@@ -17,8 +17,10 @@ makes the change and journals it in one transaction, and lets only the person wh
 undo it. An audience that went stale before it was used is built again (`StaleRead`); the
 person never sees that as an error. While room permissions are changing (the directory does
 not hold main's facts as they stand: `MainMoved`) a call waits up to 3.5 s for them (`Retry`),
-then is refused with one sentence (`REFRESHING`). A read of copied history, a rename and an
-undo each take at most 15 s (`READ_DEADLINE_S`), building included; a read ends in one
+then is refused with one sentence (`REFRESHING`). Each call has one deadline from its receipt
+(`receipted`): 15 s for a read of copied history (`READ_DEADLINE_S`), 25 s for a rename or an
+undo (`CALL_DEADLINE_S`). Work still running then is cut off, and the deadline's one check,
+just before the commit that carries the receipt, rolls a late call back; a read ends in one
 `demo.read` log line.
 
 The undo also takes down a notebook its maker published read-only (`undo_notebook`): the
@@ -55,7 +57,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
 )
 from daimon.adapters.mcp.tools._copied_content import copied_content_tool
 from daimon.adapters.mcp.tools._ctx import caller_auth
-from daimon.adapters.mcp.tools._maker import maker_of
+from daimon.adapters.mcp.tools._maker import Maker, maker_of
 from daimon.adapters.mcp.tools.notebook_undo import undo_notebook
 from daimon.adapters.mcp.tools.receipted import receipted
 from daimon.core.audience import AudienceContext, RoomRule
@@ -83,7 +85,7 @@ from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
 from daimon.data.read_tool import COPYING, MAX_QUERY, NOT_COPIED_YET, Period
-from daimon.data.store import CallReceipt, MainMoved, StaleRead
+from daimon.data.store import CallLate, CallReceipt, Deadline, MainMoved, StaleRead
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -305,18 +307,14 @@ class _Tally:
 
 @dataclass
 class _Builds:
-    """One call's builds of its caller: how it builds and answers (``built``), when it started,
-    its deadline, and what it did."""
+    """One call's builds of its caller: how it builds and answers (``built``), its one
+    deadline, and what it did."""
 
     ports: DemoPorts
     built: Built
     call: CallReceipt
-    start: float
-    deadline: float
+    deadline: Deadline
     tally: _Tally = field(default_factory=_Tally)
-
-    def late(self, at: float) -> bool:
-        return at >= self.deadline
 
     def cut_off(self) -> str:
         self.tally.outcome = "too_wide"
@@ -328,29 +326,25 @@ class _Builds:
     ) -> str | None:
         """One build and its work: the answer, or None when the work met a stale read. No
         caller: ``refused``, and the receipt says ``refused``. The receipt names the build it
-        is."""
+        is. None starts past the deadline; one cut off by it, or late at its commit
+        (``CallLate``), answers ``late``."""
         built = self.built
-        if self.late(self.ports.clock()):
+        if self.deadline.passed():
             return self.cut_off()
         self.tally.builds += 1
         self.call.attempts = self.tally.builds
-        bound = asyncio.timeout(self.deadline - self.ports.clock())
         try:
-            async with bound:
+            async with self.deadline.bound():
                 gate = built.tool if built.gated else None
                 caller = await caller_of(runtime, auth, gate, call=self.call)
                 if caller is None:
                     self.call.outcome = "refused"
                 answer = built.refused if caller is None else await use(caller)
-        except TimeoutError:
-            if not bound.expired():
-                raise
+        except CallLate:
             return self.cut_off()
         except StaleRead as stale:
             self.tally.cause = stale.cause if isinstance(stale, MainMoved) else "stale"
             return None
-        if built.reads and self.late(self.ports.clock()):
-            return self.cut_off()
         self.tally.outcome = "nothing" if caller is None else "passed"
         return answer
 
@@ -358,27 +352,24 @@ class _Builds:
         """Wait before the next build; False when none may start: the builds ran out, or the
         wait would end past the retry's bound or the deadline, or it reached the deadline
         (a stalled wait is cut off there). The time it took is counted however it ends."""
-        retry, clock = self.ports.retry, self.ports.clock
+        retry, clock, deadline = self.ports.retry, self.ports.clock, self.deadline
         wait = retry.waits[min(self.tally.builds, len(retry.waits)) - 1]
         now = clock()
         if (
             self.tally.builds >= retry.attempts
-            or now + wait - self.start >= retry.bound_s
-            or self.late(now + wait)
+            or now + wait - deadline.start >= retry.bound_s
+            or deadline.passed(now + wait)
         ):
             return False
         self.tally.wait_requested_s += wait
-        bound = asyncio.timeout(self.deadline - now)
         try:
-            async with bound:
+            async with deadline.bound():
                 await self.ports.sleep(wait)
-        except TimeoutError:
-            if not bound.expired():
-                raise
+        except CallLate:
             return False
         finally:
             self.tally.wait_measured_s += clock() - now
-        return clock() - self.start < retry.bound_s and not self.late(clock())
+        return clock() - deadline.start < retry.bound_s and not deadline.passed()
 
     def ran_out(self, exhausted: str) -> str:
         """The answer once no build may start: ``REFRESHING`` when main's facts were what
@@ -400,7 +391,7 @@ class _Builds:
             builds=t.builds,
             wait_requested_s=round(t.wait_requested_s, 3),
             wait_measured_s=round(t.wait_measured_s, 3),
-            elapsed_s=round(self.ports.clock() - self.start, 3),
+            elapsed_s=round(self.ports.clock() - self.deadline.start, 3),
             **({"err_type": t.err_type} if t.err_type else {}),
         )
 
@@ -410,8 +401,7 @@ class Built:
     """How ``as_caller`` builds the caller for one call of ``tool`` and answers when it cannot:
     ``refused`` with no caller, ``exhausted`` once the builds run out, ``late`` past the call's
     deadline (as when the builds run out where it says none). ``reads`` for a read of copied
-    history; ``fetches`` for an add-on's call, whose outside call has its own time within its
-    deadline; ``gated`` while the build checks Demo chat's switch for ``tool`` itself, which an
+    history; ``gated`` while the build checks Demo chat's switch for ``tool`` itself, which an
     add-on's admission does instead (`admitted`)."""
 
     tool: str
@@ -419,7 +409,6 @@ class Built:
     exhausted: str = MOVING
     late: str | None = None
     reads: bool = False
-    fetches: bool = False
     gated: bool = True
 
 
@@ -439,16 +428,15 @@ async def as_caller(
     answer is ``REFRESHING`` when main's facts were what moved, else ``exhausted``, and the
     receipt says ``stale``.
 
-    Every call is bounded whole by its deadline, from its start: ``DemoPorts.deadline_s``, or
-    ``addon_deadline_s`` for an add-on's call (``fetches``). It is checked before each build
-    and each wait, and enforced around build, work and release (the transaction rolls back, so
-    a change cut off is not made) and around each wait. Met in a wait, the answer is as when
-    the builds run out; met anywhere else, ``late``. A read's answer is checked once more
-    before it is returned, and a read ends in one ``demo.read`` line, whatever happens."""
-    ports = runtime.demo
-    start = ports.clock()
-    allowed = ports.addon_deadline_s if built.fetches else ports.deadline_s
-    builds = _Builds(ports, built, call, start, start + allowed)
+    The call's one deadline is its receipt's (``call.deadline``, `receipted`). No build or
+    wait starts past it, and build, work and each wait are cut off at it; its one check is at
+    the commit that carries the receipt (`commit_with_receipt`), which rolls a late call back
+    and lifts the cut-off once it passes, so an answer committed in time is returned whole.
+    Met in a wait, the answer is as when the builds run out; met anywhere else, ``late``. A
+    read ends in one ``demo.read`` line, whatever happens."""
+    deadline = call.deadline
+    assert deadline is not None  # `receipted` gives every call one
+    builds = _Builds(runtime.demo, built, call, deadline)
     try:
         while (answer := await builds.attempt(runtime, auth, use)) is None:
             if not await builds.waited():
@@ -529,7 +517,7 @@ async def read_for_caller(
         built = Built(READ_TOOL, late=SEARCH_TOO_WIDE, reads=True)
         return await as_caller(runtime, auth, call, use, built)
 
-    return await receipted(runtime, auth, READ_TOOL, body)
+    return await receipted(runtime, auth, READ_TOOL, body, seconds=runtime.demo.read_deadline_s)
 
 
 def _number(raw: str) -> uuid.UUID | None:
@@ -576,31 +564,34 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
 
         return await as_caller(runtime, auth, call, rename, Built(RENAME_TOOL, exhausted=NOT_FOUND))
 
-    return await receipted(runtime, auth, RENAME_TOOL, body)
+    seconds = runtime.demo.call_deadline_s
+    return await receipted(runtime, auth, RENAME_TOOL, body, seconds=seconds)
 
 
 async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) -> str:
     """Undo the caller's own change: the journal names the tool that made it. A notebook's
-    take-down is undone for its maker and leaves no read receipt, since it shows no stored
-    company data. Anything else is a rename, put back only where the caller can read the day
-    now, and the call leaves one receipt. A change that is missing, someone else's or
-    unreadable here, a malformed number and retries that ran out all get the one answer for
-    a change not found (`NO_SUCH`)."""
+    take-down is undone for its maker, and its receipt says ``nothing``, since it shows no
+    stored company data. Anything else is a rename, put back only where the caller can read
+    the day now. Either way the call leaves one receipt and has one deadline, which covers
+    finding the change. A change that is missing, someone else's or unreadable here, a
+    malformed number, retries that ran out and a call past its deadline all get the one answer
+    for a change not found (`NO_SUCH`)."""
     number = _number(change)
-    if number is not None:
-        deadline = asyncio.get_running_loop().time() + take_down.IN_CALL
-        async with asyncio.timeout_at(deadline):
-            maker = await maker_of(runtime, auth)
-            tool = None
-            if maker is not None:
-                async with maker.engine.connect() as conn:
-                    tool = await take_down.tool_of(
-                        conn, maker.tenant_id, ChangeId(number), maker.person
-                    )
-        if maker is not None and tool == take_down.TOOL:
-            return await undo_notebook(runtime, maker, ChangeId(number), deadline)
 
     async def body(call: CallReceipt) -> str:
+        deadline = call.deadline
+        assert deadline is not None  # `receipted` gives every call one
+        if number is not None:
+            try:
+                async with deadline.bound():
+                    maker, tool = await _made_with(runtime, auth, ChangeId(number))
+            except CallLate:
+                return NO_SUCH
+            if maker is not None and tool == take_down.TOOL:
+                call.outcome = "nothing"
+                ends = asyncio.get_running_loop().time() + deadline.at - deadline.clock()
+                return await undo_notebook(runtime, maker, ChangeId(number), ends)
+
         async def undo(caller: Caller) -> str:
             if number is None:
                 call.outcome = "refused"
@@ -617,7 +608,19 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
             runtime, auth, call, undo, Built(UNDO_TOOL, refused=NO_SUCH, exhausted=NO_SUCH)
         )
 
-    return await receipted(runtime, auth, UNDO_TOOL, body)
+    return await receipted(runtime, auth, UNDO_TOOL, body, seconds=runtime.demo.call_deadline_s)
+
+
+async def _made_with(
+    runtime: McpRuntime, auth: AuthIdentity, change: ChangeId
+) -> tuple[Maker | None, str | None]:
+    """The person the call is made for, as a maker, and the tool that made ``change`` for them
+    (None when there is no such person or change)."""
+    maker = await maker_of(runtime, auth)
+    if maker is None:
+        return None, None
+    async with maker.engine.connect() as conn:
+        return maker, await take_down.tool_of(conn, maker.tenant_id, change, maker.person)
 
 
 def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:

@@ -15,9 +15,9 @@ before the tool runs, as for every tool on the server: the key's standing, the o
 deny list, the agent's tool rules, the host gate and its approval card, a workflow step, the
 agent's tools and an operator's scopes. None of it is run again at a release: that would use
 up or refuse an approved card, could post a second card, and counts against limits. `DOORS`
-classifies every door the server registers (`test_every_door_is_classified`). Every admitted
-call ends within its whole-call deadline (`DemoPorts.deadline_s`, `addon_deadline_s`), so a
-door's decision is stale for at most that long.
+classifies every door the server registers (`test_every_door_is_classified`). An admitted
+call answers only if its last check began before its one deadline (`DemoPorts.read_deadline_s`,
+`call_deadline_s`), so a door's decision is stale for at most that long.
 """
 
 from __future__ import annotations

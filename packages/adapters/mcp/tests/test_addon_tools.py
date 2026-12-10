@@ -25,7 +25,7 @@ import pytest
 import pytest_asyncio
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.adapters.mcp.demo_ports import ADDON_DEADLINE_S, READ_DEADLINE_S, DemoPorts, Retry
+from daimon.adapters.mcp.demo_ports import CALL_DEADLINE_S, READ_DEADLINE_S, DemoPorts, Retry
 from daimon.adapters.mcp.middleware.not_offered import (
     NOT_OFFERED,
     NotOffered,
@@ -59,6 +59,7 @@ from daimon.core.extend import (
 from daimon.core.features.addon_catalogue import accepted
 from daimon.core.features.tool_gate import GATED_KEYS, gated_tools, server_gate_key
 from daimon.core.ids import AccountId, IdentityRef, TenantId
+from daimon.core.notebooks import take_down
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import account_identities as links
 from daimon.core.stores.addon_bindings import OperatorBinding, remove_binding, set_binding
@@ -918,12 +919,38 @@ async def test_an_add_on_call_ends_by_its_deadline(workspace: Notes) -> None:
             return []
 
     found = recorded(Built(), replace(notes.FAMILY, make_adapter=Slow))
-    ports = DemoPorts(now=lambda: NOW, addon_deadline_s=0.3)
+    ports = DemoPorts(now=lambda: NOW, call_deadline_s=0.3)
     with anyio.fail_after(5):
         answer = await w.ask("alice", ALICES_DM, found=found, ports=ports)
     assert answer == FAILED.format(title="notes")
     assert [(r.outcome, r.items) for r in await w.receipts()] == [("failed", [])]
-    assert ADDON_DEADLINE_S == CALL_SECONDS + READ_DEADLINE_S == 25, "the 25 s the page says"
+    assert CALL_DEADLINE_S == CALL_SECONDS + READ_DEADLINE_S == 25, "the 25 s the page says"
+    assert take_down.IN_CALL <= CALL_DEADLINE_S, "an undo's notebook take-down fits in its call"
+
+
+async def test_an_add_on_call_whose_clock_passes_its_deadline_before_its_commit_lets_nothing_out(
+    workspace: Notes,
+) -> None:
+    """Through the server's own call, with an outside tool that moves the call's clock far past
+    its deadline and then answers: the fetch finishes with no cancellation delivered, and the
+    deadline's one check, just before the commit that carries the receipt, rolls the call
+    back. Nothing is let out, and its one receipt says ``failed``."""
+    w = await turned_on(workspace, "alice")
+    now = [0.0]
+
+    class Late:
+        def __init__(self, binding: Binding) -> None:
+            self._inner = notes.NotesAdapter(binding)
+
+        async def read(self, tool: str, call: ReadCall) -> list[Item]:
+            now[0] += 1000.0
+            return await self._inner.read(tool, call)
+
+    found = recorded(Built(), replace(notes.FAMILY, make_adapter=Late))
+    ports = DemoPorts(now=lambda: NOW, clock=lambda: now[0], retry=Retry(attempts=1))
+    answer = await w.ask("alice", ALICES_DM, found=found, ports=ports)
+    assert answer == FAILED.format(title="notes")
+    assert [(r.outcome, r.items) for r in await w.receipts()] == [("failed", [])]
 
 
 def _planted(*names: str) -> Loaded:

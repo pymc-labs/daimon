@@ -301,10 +301,11 @@ NoReleaseAfterLapse == ~staleRel
 (* last check of an answer begins is honoured. One recorded while that      *)
 (* check runs, or after it, does not recall that one answer. Whether a      *)
 (* caller may use the tool at all (its key, the agent's tool rules, an      *)
-(* approval) is decided when the call starts, as for every tool; a call     *)
-(* that has started finishes, within 25 seconds (neither is modelled here). *)
-(* What the copy holds (a message deleted, a day hidden, a room the copy    *)
-(* can no longer read) is as of the statement that read it.                 *)
+(* approval) is decided when the call starts, as for every tool. An answer  *)
+(* is given only if its last check began before the call's deadline: 15     *)
+(* seconds for a read or a search, 25 for anything else (neither is         *)
+(* modelled here). What the copy holds (a message deleted, a day hidden, a  *)
+(* room the copy can no longer read) is as of the statement that read it.   *)
 NoReleaseAfterMainHandled == ~late
 
 (* Witness: between Discord's event and main's handling a read can still    *)

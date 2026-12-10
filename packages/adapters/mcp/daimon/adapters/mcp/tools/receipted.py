@@ -1,7 +1,8 @@
 """One read receipt for every call of a Demo chat tool: the wrapper around each tool's body.
 
 ``receipted`` makes the call's ``CallReceipt`` from its token (the workspace, the token's id
-and the tool) before the body runs, so its input checks run inside it too. The body fills in
+and the tool) before the body runs, so its input checks run inside it too, with the call's one
+deadline (``Deadline``), which the receipt carries to the commit that checks it. The body fills in
 who asked and from where, and writes the receipt in its own decision's transaction when it
 decides. When it ends without one, ``receipted`` writes it: the ``outcome`` the body set when
 it refused (``refused``, ``stale``), or ``failed`` when it raised, was cancelled, or its
@@ -24,7 +25,7 @@ import anyio
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.ids import ReceiptId, TenantId
-from daimon.data.store import CallReceipt, ReceiptNotWritten
+from daimon.data.store import CallReceipt, Deadline, ReceiptNotWritten
 from structlog.stdlib import BoundLogger, get_logger
 
 __all__ = ["NOT_RECORDED", "SETTLE_SECONDS", "receipted"]
@@ -41,11 +42,17 @@ async def receipted(
     auth: AuthIdentity,
     tool: str,
     body: Callable[[CallReceipt], Awaitable[str]],
+    *,
+    seconds: float,
 ) -> str:
-    """Run ``body`` for this call with its receipt, and leave exactly one receipt behind: the
-    body's answer once the receipt is written, else ``NOT_RECORDED``. An error or a
-    cancellation goes on after the receipt."""
-    call = CallReceipt(ReceiptId(uuid.uuid4()), TenantId(auth.tenant_id), auth.token_jti, tool)
+    """Run ``body`` for this call with its receipt and its one deadline, ``seconds`` from now
+    on the demo chat's clock, and leave exactly one receipt behind: the body's answer once the
+    receipt is written, else ``NOT_RECORDED``. An error or a cancellation goes on after the
+    receipt."""
+    deadline = Deadline.after(seconds, runtime.demo.clock)
+    call = CallReceipt(
+        ReceiptId(uuid.uuid4()), TenantId(auth.tenant_id), auth.token_jti, tool, deadline=deadline
+    )
     try:
         answer = await body(call)
     except ReceiptNotWritten:

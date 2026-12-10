@@ -362,7 +362,8 @@ class FakeStore:
     ) -> list[DemoRecord]:
         """As the store's read entry: main's rule read on the read's own connection, then the
         days of the rooms left, those whose text holds the query's words when there is one,
-        with the call's receipt taken as committed."""
+        with the call's receipt taken as committed after its deadline's check, as
+        `commit_with_receipt` does."""
         self.reads.append(audience)
         if self.stale:
             cause = self.stale.pop(0)
@@ -374,6 +375,8 @@ class FakeStore:
         channels = [check_room(h.removeprefix("r:")).rsplit(":", 1)[1] for h in audience.held]
         days = sorted((DAYS[c] for c in channels if c in DAYS), key=lambda d: d.title)
         words = (query or "").split()
+        if receipt.deadline is not None:
+            receipt.deadline.last_check()
         receipt.written = True
         return [d for d in days if all(w in d.text for w in words)][:limit]
 
@@ -818,14 +821,16 @@ async def test_a_read_of_copied_history_is_bounded_whole_by_its_deadline(
     for case in ("past", "stuck build", "late work", "late wait", "stalled wait"):
         waits = case in ("late wait", "stalled wait")
         store = FakeStore(stale=["moved"] * ATTEMPTS) if waits else FakeStore()
-        ports = replace(store.ports(), deadline_s={"past": 0.0, "stuck build": 0.05}.get(case, 1.0))
+        ports = replace(
+            store.ports(), read_deadline_s={"past": 0.0, "stuck build": 0.05}.get(case, 1.0)
+        )
         if case == "stuck build":
             ports = replace(ports, build_audience=stuck)
         if case == "late work":
-            ports = replace(ports, read=late_read(store), deadline_s=15.0)
+            ports = replace(ports, read=late_read(store), read_deadline_s=15.0)
         if case == "stalled wait":
             ports = replace(
-                ports, sleep=stalling(store), retry=Retry(waits=(0.01,)), deadline_s=0.05
+                ports, sleep=stalling(store), retry=Retry(waits=(0.01,)), read_deadline_s=0.05
             )
         rt = runtime(sessionmaker, data_engine, ports)
         async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{case}"):
@@ -1440,7 +1445,7 @@ async def test_a_read_cut_off_by_its_deadline_leaves_no_statement_running(
     monkeypatch.setattr(read_tool, "NEWEST", _SLOW_READ)
     try:
         ws, _ = await _stored_world(main, store, owner)
-        rt = runtime(main, store, DemoPorts(now=lambda: NOW, deadline_s=0.5))
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW, read_deadline_s=0.5))
         async with asking(main, ws, "alice", ALICES_DM, "s-slow"):
             answer = await read_for_caller(rt, ws.auth("alice", "s-slow"))
         assert answer == SEARCH_TOO_WIDE
@@ -1470,7 +1475,7 @@ async def test_a_rename_or_undo_ends_by_its_deadline_and_changes_nothing(
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws, _ = await _stored_world(main, store, owner)
-        rt = runtime(main, store, DemoPorts(now=lambda: NOW, deadline_s=0.5))
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW, call_deadline_s=0.5))
         auth = ws.auth("alice", "s-late")
         async with asking(main, ws, "alice", ALICES_DM, "s-late"):
             day = str((await _team_day(store, ws)).id)
@@ -1492,6 +1497,97 @@ async def test_a_rename_or_undo_ends_by_its_deadline_and_changes_nothing(
         await store.dispose()
     assert answer == (NO_SUCH if renamed else NOT_FOUND)
     assert after == before
+
+
+def _moves_the_clock(port: Callable[..., Awaitable[Any]], now: list[float]) -> Any:
+    """``port``, which first moves the call's clock (``now``) far past any deadline: the work
+    still runs whole, and only the clock says the call is late, so no cancellation comes."""
+
+    async def moved(*args: Any, **kwargs: Any) -> Any:
+        now[0] += 1000.0
+        return await port(*args, **kwargs)
+
+    return moved
+
+
+@pytest.mark.parametrize("tool", [READ_TOOL, RENAME_DAY.name, UNDO_TOOL])
+async def test_a_call_whose_clock_passes_its_deadline_before_its_commit_lets_nothing_out(
+    store_db: DataDb, tool: str
+) -> None:
+    """Everything real but the clock: the port that does each call's work moves the clock past
+    the deadline before it starts, so the work finishes with no cancellation delivered. The
+    deadline's one check, just before the commit that carries the receipt, rolls the call
+    back: the answer is the call's late answer, team's day keeps its title, the journal gains
+    no row, and the call's one receipt says ``failed`` and names nothing."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    now = [0.0]
+    ports = DemoPorts(now=lambda: NOW, clock=lambda: now[0], retry=Retry(attempts=1))
+    port = {READ_TOOL: "read", RENAME_DAY.name: "run_change", UNDO_TOOL: "undo_change"}[tool]
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        tenant_id, auth = TenantId(ws.tenant.id), ws.auth("alice", "s-late")
+        late = runtime(
+            main, store, replace(ports, **{port: _moves_the_clock(getattr(ports, port), now)})
+        )
+        async with asking(main, ws, "alice", ALICES_DM, "s-late"):
+            day = str((await _team_day(store, ws)).id)
+            renamed = None
+            if tool == UNDO_TOOL:
+                made = await rename_for_caller(runtime(main, store, ports), auth, day, "Plan")
+                assert (renamed := RENAMED.fullmatch(made)), "the rename the undo undoes"
+            before, kept = await _team_day(store, ws), len(await stored_receipts(owner, tenant_id))
+            if tool == READ_TOOL:
+                answer = await read_for_caller(late, auth)
+            elif renamed is not None:
+                answer = await undo_for_caller(late, auth, renamed[2])
+            else:
+                answer = await rename_for_caller(late, auth, day, "Other")
+        after = await _team_day(store, ws)
+        left = (await stored_receipts(owner, tenant_id))[kept:]
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert (
+        answer == {READ_TOOL: SEARCH_TOO_WIDE, RENAME_DAY.name: NOT_FOUND, UNDO_TOOL: NO_SUCH}[tool]
+    )
+    assert after == before
+    assert [(r.tool, r.outcome, r.items) for r in left] == [(tool, "failed", [])]
+
+
+async def test_a_rename_committed_in_time_answers_with_its_number_however_slow_its_reply(
+    store_db: DataDb,
+) -> None:
+    """Everything real, with a deadline of 0.3 s: the rename commits at once, then its reply
+    takes 0.6 s. The deadline was checked before the commit, so the answer still says what was
+    renamed and gives the rename's number, and the receipt says ``released``."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    ports = DemoPorts(now=lambda: NOW, call_deadline_s=0.3)
+    real = ports.run_change
+
+    async def slow_reply(*args: Any, **kwargs: Any) -> Any:
+        done = await real(*args, **kwargs)
+        await asyncio.sleep(0.6)
+        return done
+
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        rt = runtime(main, store, replace(ports, run_change=slow_reply))
+        async with asking(main, ws, "alice", ALICES_DM, "s-slow-reply"):
+            day = str((await _team_day(store, ws)).id)
+            with anyio.fail_after(5):
+                answer = await rename_for_caller(rt, ws.auth("alice", "s-slow-reply"), day, "Plan")
+        after = await _team_day(store, ws)
+        left = await stored_receipts(owner, TenantId(ws.tenant.id))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert RENAMED.fullmatch(answer), answer
+    assert (after.title_override, after.changes) == ("Plan", 1)
+    assert [r.outcome for r in left] == ["released"]
 
 
 _STILL_RUNNING = """SELECT count(*) FROM pg_stat_activity
@@ -2678,16 +2774,19 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
         w.rt = stored
         assert await w.journal_rows() == rows
 
-        # The call's deadline covers finding the change: a journal that does not answer by
-        # then is an error, not a promise.
-        monkeypatch.setattr(take_down, "IN_CALL", 0.3)
+        # The call's one deadline covers finding the change: a journal that does not answer
+        # by then ends the call with the undo's one answer, and its one receipt says failed.
+        w.rt = replace(w.rt, demo=replace(w.rt.demo, call_deadline_s=0.3))
         again = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="late")
+        owner, tenant_id = w.main.kw["bind"], TenantId(w.ws.tenant.id)
+        kept = len(await stored_receipts(owner, tenant_id))
         async with w.main.begin() as locked:
             await locked.execute(text("LOCK TABLE public.change_journal IN ACCESS EXCLUSIVE MODE"))
-            with pytest.raises(ToolError):
-                await asyncio.wait_for(
-                    w.call("bob", "s-bob", "undo_change", change=again["change"]), 5
-                )
+            with anyio.fail_after(5):
+                late = await w.call("bob", "s-bob", "undo_change", change=again["change"])
+        assert late == NO_SUCH
+        left = (await stored_receipts(owner, tenant_id))[kept:]
+        assert [(r.tool, r.outcome) for r in left] == [(UNDO_TOOL, "failed")]
     # Nothing hides or refuses the Undo tool where the demo chat is off.
     off = gated_tools(("demo_workspace",))
     assert "undo_change" not in off and "rename_demo_record" in off

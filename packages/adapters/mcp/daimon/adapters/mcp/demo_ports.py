@@ -7,7 +7,7 @@ match a query, in a period, with what the copy still owes it, or an add-on's out
 its receipt; a call that ends without one has it written after (`settle_receipt`). Each default
 is imported when the bundle is built, not when this module is, and a test passes fakes in
 instead of patching the tools' module. The clocks, the waits between builds and their bounds
-(`Retry`, `READ_DEADLINE_S`, `ADDON_DEADLINE_S`) are ports too.
+(`Retry`, `READ_DEADLINE_S`, `CALL_DEADLINE_S`) are ports too.
 """
 
 from __future__ import annotations
@@ -37,15 +37,16 @@ if TYPE_CHECKING:
     from daimon.data.store import CallReceipt
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-__all__ = ["ADDON_DEADLINE_S", "READ_DEADLINE_S", "DemoPorts", "Retry"]
+__all__ = ["CALL_DEADLINE_S", "READ_DEADLINE_S", "DemoPorts", "Retry"]
 
 READ_DEADLINE_S = 15.0
-"""The longest one call of a Demo chat tool takes, building included: a read of copied
-history, search or not, past which nothing is returned, and a rename or its undo, past which
-the change is not made."""
-ADDON_DEADLINE_S = CALL_SECONDS + READ_DEADLINE_S
-"""The longest one call of an add-on's tool takes, from its admission to its release: the
-outside call's own time (`CALL_SECONDS`) and a read's. Past it nothing is let out."""
+"""The one deadline of a read of copied history, search or not, from its receipt: one whose
+last check has not passed by then releases nothing (`Deadline`)."""
+CALL_DEADLINE_S = CALL_SECONDS + READ_DEADLINE_S
+"""The one deadline of every other call (an add-on's read, a rename, an undo), from its
+receipt: an outside call's own time (`CALL_SECONDS`) and a read's. One whose last check has
+not passed by then lets nothing out and makes no change. An undo's notebook take-down
+(`take_down.IN_CALL`) fits inside it."""
 
 
 @dataclass(frozen=True)
@@ -242,5 +243,5 @@ class DemoPorts:
     clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     retry: Retry = field(default_factory=Retry)
-    deadline_s: float = READ_DEADLINE_S
-    addon_deadline_s: float = ADDON_DEADLINE_S
+    read_deadline_s: float = READ_DEADLINE_S
+    call_deadline_s: float = CALL_DEADLINE_S
