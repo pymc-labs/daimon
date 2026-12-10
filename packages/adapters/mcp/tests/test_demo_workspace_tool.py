@@ -101,7 +101,6 @@ from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_origin import turn_origin
 from daimon.data import read_tool
 from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
-from daimon.data.embed import Embedder
 from daimon.data.read_tool import (
     ANY_TIME,
     COPYING,
@@ -123,6 +122,7 @@ from daimon.data.store import (
     reader_role,
     use_role_prefix,
 )
+from daimon.testing.data_search import has_vectors, leave_previous_search_by_meaning
 from daimon.testing.data_template import build_template, drop_template, superuser
 from daimon.testing.data_world import DataDb, World, make_world
 from daimon.testing.db import DatabasePreflight
@@ -138,7 +138,7 @@ from fastmcp.tools.base import ToolResult
 from mcp import types as mt
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -266,7 +266,6 @@ class FakeStore:
         limit: int = 20,
         query: str | None = None,
         period: Period = ANY_TIME,
-        embedder: Embedder | None = None,
     ) -> DemoRead:
         self.periods.append(period)
         records = await self.read_records(engine, audience, limit=limit, query=query)
@@ -332,7 +331,6 @@ def runtime(
     sessionmaker: async_sessionmaker[AsyncSession],
     engine: AsyncEngine,
     ports: DemoPorts,
-    embedder: Embedder | None = None,
     settings: Settings = SETTINGS,
 ) -> McpRuntime:
     return McpRuntime(
@@ -341,7 +339,6 @@ def runtime(
         settings=settings,
         deployment_default=DeploymentDefault(),
         data_engine=engine,
-        data_embedder=embedder,
         demo=ports,
     )
 
@@ -1100,43 +1097,46 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
 
 
 async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
-    """Everything real, with the made-up embedder. The words to look for are the only thing
-    the caller adds: who asks and from where still come from the turn origin. alice, in her
-    DM, is shown the day whose words match; bob, in general, never gets alice's DM or team's
-    day, whatever he looks for. The search is by words: the embedder adds nothing."""
+    """Everything real. The words to look for are the only thing the caller adds: who asks and
+    from where still come from the turn origin. alice, in her DM, is shown the day whose words
+    match; bob, in general, never gets alice's DM or team's day, whatever he looks for. The
+    search is by words, on a database that still has the previous release's search by meaning
+    (its migrate step did not run): no statement the store is sent names it."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
+    sent: list[str] = []
+
+    def log(*args: object) -> None:
+        sent.append(str(args[2]))
+
+    event.listen(store.sync_engine, "before_cursor_execute", log)
     try:
         ws, _ = await _stored_world(main, store, owner)
+        if await has_vectors(store):
+            await leave_previous_search_by_meaning(owner)
         async with asking(main, ws, "alice", ALICES_DM, "s-alice-numbers"):
             plain = runtime(main, store, DemoPorts(now=lambda: NOW))
             numbers = days_by_title(
                 await read_for_caller(plain, ws.auth("alice", "s-alice-numbers"), 20)
             )
         answers: dict[str, str] = {}
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         for name, place in (("alice", ALICES_DM), ("bob", GENERAL)):
             for query in ("in team", "alice-dm", "nothing says this"):
-                for embedder in (None, MadeUpEmbedder()):
-                    rt = runtime(main, store, DemoPorts(now=lambda: NOW), embedder)
-                    session = f"s-{name}-{query}-{embedder is None}"
-                    async with asking(main, ws, name, place, session):
-                        answer = await read_for_caller(rt, ws.auth(name, session), 5, query)
-                    answers[f"{name} {query} {'by meaning' if embedder else 'by words'}"] = answer
+                session = f"s-{name}-{query}"
+                async with asking(main, ws, name, place, session):
+                    answer = await read_for_caller(rt, ws.auth(name, session), 5, query)
+                answers[f"{name} {query}"] = answer
     finally:
         await owner.dispose()
         await store.dispose()
+    assert [s for s in sent if re.search("search_vectors|chunk_vectors_v", s)] == []
     team = f"team 2026-12-05 (day {numbers['team 2026-12-05']})\n10:00 alice: in team"
-    assert answers["alice in team by words"] == team
-    assert answers["alice nothing says this by words"] == NO_MATCH
+    assert answers["alice in team"] == team
+    assert answers["alice nothing says this"] == NO_MATCH
     for query in ("in team", "alice-dm", "nothing says this"):
-        assert answers[f"bob {query} by words"] == NO_MATCH
-    words = {k: v for k, v in answers.items() if k.endswith("by words")}
-    assert words == {
-        k[: -len("by meaning")] + "by words": v
-        for k, v in answers.items()
-        if k.endswith("by meaning")
-    }
+        assert answers[f"bob {query}"] == NO_MATCH
 
 
 #: In place of the newest read, a statement that runs far past any read's deadline, named so

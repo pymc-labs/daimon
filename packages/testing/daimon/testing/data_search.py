@@ -13,6 +13,7 @@ from collections.abc import Iterable, Sequence
 
 import pytest
 from daimon.core.audience import AudienceContext
+from daimon.core.data_store.roles import reader_role, view_owner_role
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import HolderKey, RoomKey, TenantId
 from daimon.data.read_tool import DemoRecord
@@ -20,7 +21,6 @@ from daimon.data.store import (
     Hit,
     current_epochs,
     embed_pending,
-    has_vector_search,
     open_generic,
     rank_text,
     visible_to,
@@ -44,8 +44,7 @@ async def has_vectors(app: AsyncEngine) -> bool:
     """Whether the database keeps embeddings (the migrate step's column): always where the
     server offers pgvector, as the template installs it there, so a column that went missing
     fails a test instead of skipping it. With ``DAIMON_REQUIRE_VECTOR=1``, a server without
-    pgvector fails it too. Either way the read role has no search by meaning: a search reads
-    only the protected relation, which holds no vector."""
+    pgvector fails it too."""
     async with app.connect() as conn:
         offered = await conn.execute(
             text("SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'vector')")
@@ -57,11 +56,38 @@ async def has_vectors(app: AsyncEngine) -> bool:
             )
         )
         found = column.scalar()
-        assert not await has_vector_search(conn), "no search by meaning outside the relation"
     assert found == offered.scalar(), "the template keeps embeddings with pgvector"
     if REQUIRE_VECTOR and not found:
         pytest.fail("DAIMON_REQUIRE_VECTOR=1, but this server does not offer pgvector")
     return bool(found)
+
+
+#: The previous release's search by meaning as its migrate step left it: a view of the
+#: embeddings for the read role, owned by the view owner, and a function that reads it. So is
+#: a database at this release's head whose migrate step did not run, or failed.
+_PREVIOUS = (
+    "DROP FUNCTION IF EXISTS data.search_vectors(text, integer)",
+    "CREATE VIEW data.chunk_vectors_v WITH (security_barrier) AS "
+    "SELECT id, record_id, embedding FROM data.chunks",
+    "GRANT SELECT ON data.chunk_vectors_v TO {reader}",
+    "GRANT CREATE ON SCHEMA data TO {owner}",
+    "ALTER VIEW data.chunk_vectors_v OWNER TO {owner}",
+    "REVOKE CREATE ON SCHEMA data FROM {owner}",
+    "CREATE FUNCTION data.search_vectors(q text, lim integer) RETURNS TABLE (record_id uuid, "
+    "title text, chunk_text text, score real) LANGUAGE sql STABLE AS "
+    "'SELECT record_id, ''previous'', ''previous'', CAST(0 AS real) "
+    "FROM data.chunk_vectors_v LIMIT lim'",
+    "GRANT EXECUTE ON FUNCTION data.search_vectors(text, integer) TO {reader}",
+)
+
+
+async def leave_previous_search_by_meaning(owner: AsyncEngine) -> None:
+    """Give the database the previous release's search by meaning (``_PREVIOUS``), as the
+    migration login ``owner``; needs pgvector's column."""
+    names = {"reader": reader_role(), "owner": view_owner_role()}
+    async with owner.begin() as conn:
+        for statement in _PREVIOUS:
+            await conn.execute(text(statement.format(**names)))
 
 
 async def embed_all(world: World) -> int:

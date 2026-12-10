@@ -17,10 +17,10 @@ from daimon.data.store import (
     DataLoginError,
     check_data_login,
     check_same_database,
-    has_vector_search,
     install_optional,
     reader_role,
 )
+from daimon.data.store.search import VECTOR_SEARCH
 from daimon.testing.data_template import (
     DataTemplate,
     MigrateAction,
@@ -376,9 +376,8 @@ async def test_the_server_only_checks_the_store_at_start(
     data_template: DataTemplate, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
     """At start the server checks the store's login, its read role and its database, and
-    makes nothing. A database the migrate step gave no search by meaning stays without it: the
-    check passes and says so. A store outside main's database stops the start, naming the
-    setting."""
+    makes nothing: a database without the previous release's search by meaning stays without
+    it. A store outside main's database stops the start, naming the setting."""
     main = async_sessionmaker(owner)
     elsewhere = create_async_engine(
         data_template.url(data_template.app_role, data_template.template), poolclass=NullPool
@@ -386,9 +385,10 @@ async def test_the_server_only_checks_the_store_at_start(
     async with owner.begin() as conn:
         await conn.execute(text("DROP FUNCTION IF EXISTS data.search_vectors(text, integer)"))
     try:
-        assert await prepare_data_store(main, app) is False
+        await prepare_data_store(main, app)
         async with app.connect() as conn:
-            assert not await has_vector_search(conn), "the server added nothing"
+            made = await conn.execute(text(f"SELECT to_regprocedure('{VECTOR_SEARCH}')"))
+            assert made.scalar() is None, "the server added nothing"
         with pytest.raises(DataLoginError, match="DAIMON_DATA_STORE__URL") as refused:
             await prepare_data_store(async_sessionmaker(elsewhere), app)
         assert refused.value.code == "another_database"
@@ -396,7 +396,6 @@ async def test_the_server_only_checks_the_store_at_start(
         await elsewhere.dispose()
         async with owner.begin() as conn:
             await conn.run_sync(install_optional)
-    assert await prepare_data_store(main, app) is False, "no search by meaning yet"
 
 
 async def test_a_data_login_without_its_groups_is_refused_with_the_step_to_take(

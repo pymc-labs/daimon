@@ -119,7 +119,7 @@ async def test_every_search_reads_only_the_protected_relation(world: World) -> N
     product = {
         str(path.relative_to(ROOT))
         for path in (ROOT / "packages").glob("**/daimon/**/*.py")
-        if "tests" not in path.parts and _names_search(path)
+        if not {"tests", "testing"} & set(path.parts) and _names_search(path)
     }
     assert product == _MAY_NAME
 

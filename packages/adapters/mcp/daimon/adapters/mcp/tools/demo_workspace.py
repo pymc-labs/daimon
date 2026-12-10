@@ -411,7 +411,6 @@ async def read_for_caller(
             limit=limit,
             query=words,
             period=period,
-            embedder=runtime.data_embedder,
         )
         lines = list(found.notice())
         if len(words) > MAX_QUERY:

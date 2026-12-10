@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from daimon.core.ids import TenantId
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.data.demo_edit import NewTitle, TitleState
-    from daimon.data.embed import Embedder
     from daimon.data.read_tool import DemoRead, Period
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -104,7 +103,6 @@ class ReadDemo(Protocol):
         limit: int = 20,
         query: str | None = None,
         period: Period = ...,
-        embedder: Embedder | None = None,
     ) -> DemoRead: ...
 
 

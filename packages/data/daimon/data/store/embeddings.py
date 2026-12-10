@@ -12,13 +12,12 @@ import uuid
 from collections.abc import Sequence
 
 from daimon.core.audience import scope
-from daimon.core.data_store.query import all_rows
+from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import TenantId
-from daimon.data.embed import Embedder
-from daimon.data.store.search import embedding_type, vector_literal
+from daimon.data.embed import Embedder, checked_embedding
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from structlog.stdlib import BoundLogger, get_logger
 
 log: BoundLogger = get_logger(__name__)
@@ -29,6 +28,35 @@ class _Pending(BaseModel):
 
     id: uuid.UUID
     text: str
+
+
+def vector_literal(embedding: Sequence[float]) -> str:
+    """The text pgvector reads, ``[0.1,0.2,...]``; ``BadEmbedding`` (a ``ValueError``) unless
+    ``EMBEDDING_WIDTH`` finite numbers, not all zero."""
+    return "[" + ",".join(repr(x) for x in checked_embedding(embedding)) + "]"
+
+
+class _Type(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+
+
+async def embedding_type(conn: AsyncConnection) -> str | None:
+    """The embedding column's type, named in full with the schema it lives in (``public.
+    vector(384)``), so a cast to it reads the same on any search path; None where the column
+    does not exist."""
+    found = await first_row(
+        conn,
+        _Type,
+        "SELECT format('%I.%I(%s)', n.nspname, t.typname, a.atttypmod) AS name "
+        "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid "
+        "JOIN pg_namespace n ON n.oid = t.typnamespace "
+        "WHERE a.attrelid = to_regclass('data.chunks') AND a.attname = 'embedding' "
+        "AND NOT a.attisdropped",
+        {},
+    )
+    return None if found is None else found.name
 
 
 _PENDING = (

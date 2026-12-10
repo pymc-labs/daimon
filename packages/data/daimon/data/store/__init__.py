@@ -8,9 +8,9 @@ not list.
 
 A search ranks only what a read would show: ``rank_text`` by words, through the one protected
 relation, in a transaction whose read context is open; it refuses a request the store will not
-run (``SearchRefused``). The previous release's search by meaning (``rank_vectors``) answers
-nothing where that relation is migrated (``install_optional``, ``has_vector_search``).
-Embeddings are written after a record is stored (``embed_pending``).
+run (``SearchRefused``). No search is by meaning: the migrate step makes the previous
+release's answer nothing (``install_optional``). Embeddings are written after a record is
+stored (``embed_pending``).
 
 Main's tables that a read's rules need are read through views in `data` (``MAIN_VIEWS``),
 each named on its own and showing only the columns those rules read, for the workspace the
@@ -53,9 +53,7 @@ from daimon.data.store.search import (
     MAX_QUERY,
     Hit,
     SearchRefused,
-    has_vector_search,
     rank_text,
-    rank_vectors,
 )
 from daimon.data.store.search_setup import SearchSetupError, install_optional, migrate_step
 from daimon.data.store.write import (
@@ -112,7 +110,6 @@ __all__ = [
     "delete_records",
     "embed_pending",
     "fence",
-    "has_vector_search",
     "hold_readers",
     "hold_room_rule",
     "install_optional",
@@ -123,7 +120,6 @@ __all__ = [
     "migrate_step",
     "open_generic",
     "rank_text",
-    "rank_vectors",
     "read_for",
     "reader_role",
     "replace_record",

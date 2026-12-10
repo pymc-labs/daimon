@@ -107,7 +107,7 @@ async def booted(
         if not await _offers_vector(data_template, database):
             if REQUIRE_VECTOR:
                 pytest.fail("DAIMON_REQUIRE_VECTOR=1, but this server does not offer pgvector")
-            pytest.skip("the demo searches by meaning, and this server does not offer pgvector")
+            pytest.skip("the demo's database has pgvector, and this server does not offer it")
         await seed(
             owner_url, data_url, PASSWORD, now=datetime.now(UTC), prefix=data_template.prefix
         )
@@ -126,7 +126,7 @@ async def booted(
         log = tmp_path / "server.log"
         with log.open("wb") as out:
             server = subprocess.Popen(
-                [sys.executable, "-m", "uvicorn", "daimon.adapters.mcp.demo_app:create_demo_app",
+                [sys.executable, "-m", "uvicorn", "daimon.adapters.mcp.server:create_mcp_app",
                  "--factory", "--host", "127.0.0.1", "--port", str(port)],
                 env=env, stdout=out, stderr=subprocess.STDOUT,
             )  # fmt: skip
@@ -150,7 +150,7 @@ async def test_the_scripted_conversation_holds_against_a_booted_server(booted: B
     """Each path is proved by an answer only it gives. A search for "budget", one day, gives
     the day the word is in: the made-up vectors alone rank another day first, and a plain read
     lists another first. A search for "quarterly outlook", whose words are in no day, finds
-    nothing, though the server has an embedder: a search is by words only. bob cannot undo
+    nothing: a search is by words only. bob cannot undo
     alice's rename of a day he reads, asked where she made it; she then can."""
     held = await converse(
         Script.load(), database_url=booted.owner_url, secret=SECRET, url=booted.mcp_url

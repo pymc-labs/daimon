@@ -7,8 +7,7 @@ decide the schema. Every search reads through the one protected relation
 pgvector is installed and that relation is migrated, ``install_optional`` keeps the
 embeddings' column, makes ``data.search_vectors``, which the previous release calls, answer
 nothing, and takes the read role's grant on that release's view of the embeddings away;
-elsewhere it changes nothing. The server only checks (``has_vector_search``), and so searches
-by words.
+elsewhere it changes nothing. The server searches by words alone.
 """
 
 from __future__ import annotations

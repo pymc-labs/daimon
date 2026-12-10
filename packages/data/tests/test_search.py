@@ -2,9 +2,7 @@
 
 Everything runs as the app's test login (not a superuser, owns nothing); the search functions
 run as the read role, under the same read context and row policy as a plain read. A search is
-by words: the previous release's search by meaning answers nothing, and the embeddings'
-column (pgvector's, where the server offers it) is only written. The read tool's fallback from
-a failing search by meaning to the matches by words is exercised as if the database had one.
+by words: the embeddings' column (pgvector's, where the server offers it) is only written.
 """
 
 from __future__ import annotations
@@ -17,8 +15,7 @@ from datetime import timedelta
 import pytest
 from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.ids import HolderKey, RecordId, RoomKey
-from daimon.data import read_tool
-from daimon.data.embed import BadEmbedding, Embedder
+from daimon.data.embed import Embedder
 from daimon.data.read_tool import read_demo_records
 from daimon.data.sources.word_handling import WordHandling, rewrite_words
 from daimon.data.store import (
@@ -30,7 +27,6 @@ from daimon.data.store import (
     delete_records,
     embed_pending,
 )
-from daimon.data.store import search as search_module
 from daimon.testing.data_search import (
     DM,
     audience,
@@ -308,171 +304,46 @@ async def test_embeddings_are_written_after_the_write(world: World, app: AsyncEn
 # --- The read tool -----------------------------------------------------------------------------
 
 
-def by_meaning_too(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The read tool as it runs where the database searches by meaning: none does while the
-    protected relation holds no vector, so its arm and fallback are run as if one did."""
-
-    async def present(conn: AsyncConnection) -> bool:
-        del conn
-        return True
-
-    monkeypatch.setattr(read_tool, "has_vector_search", present)
-
-
-async def test_both_arms_of_a_search_rest_on_one_read_decision(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The query is embedded first, then both arms run in one transaction under one read
-    context. build's day goes while the query is embedded: no arm shows it, though the words
-    arm would have ranked it under a context opened before. Then a day goes between the two
-    arms: the context is stale, and the call returns no hit at all, not the words arm's."""
-    by_meaning_too(monkeypatch)
+async def test_a_search_rests_on_one_read_decision(world: World) -> None:
+    """A day goes after the words are matched: the read context is stale, and the call returns
+    no hit at all, not those it matched under the context."""
     await said(world)
     asker = await audience(world, "alice", DM)
-    every = await read_demo_records(world.engine, asker, query="launch", embedder=MadeUpEmbedder())
-    assert sorted(titles(every)) == [
-        "alice-dm 2026-12-05",
-        "build 2026-12-05",
-        "general 2026-12-05",
-    ]
+    every = await read_demo_records(world.engine, asker, query="launch")
     gone = {r.title: r.id for r in every}
-
-    async def delete(title: str) -> None:
-        async with world.engine.begin() as conn:
-            await delete_records(conn, world.tenant_id, [gone[title]])
-
-    class DeletesMeanwhile(MadeUpEmbedder):
-        async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-            await delete("build 2026-12-05")
-            return await super().embed(texts)
-
-    got = await read_demo_records(world.engine, asker, query="launch", embedder=DeletesMeanwhile())
-    assert sorted(titles(got)) == ["alice-dm 2026-12-05", "general 2026-12-05"]
-
-    def between_the_arms(conn: Connection, cursor: object, statement: str, *_: object) -> None:
-        if "data.search_words" in statement:
-            await_only(delete("general 2026-12-05"))
-
-    event.listen(world.engine.sync_engine, "after_cursor_execute", between_the_arms)
-    try:
-        with pytest.raises(StaleRead):
-            await read_demo_records(world.engine, asker, query="launch", embedder=MadeUpEmbedder())
-    finally:
-        event.remove(world.engine.sync_engine, "after_cursor_execute", between_the_arms)
-
-
-@pytest.mark.parametrize(("broken", "kind"), CANNOT_KEEP)
-async def test_a_query_that_cannot_be_embedded_returns_the_word_matches(
-    world: World, broken: Embedder, kind: str
-) -> None:
-    """An embedder that fails, or answers a vector pgvector cannot keep or compare, is logged
-    by its kind alone, without the query's words, and the matches by words come back."""
-    await said(world)
-    asker = await audience(world, "alice", DM)
-    by_words_only = await read_demo_records(world.engine, asker, query="budget")
-    assert titles(by_words_only) == ["alice-dm 2026-12-05"]
-    with capture_logs() as logs:
-        got = await read_demo_records(world.engine, asker, query="budget", embedder=broken)
-    assert got == by_words_only
-    assert [(e["event"], e["error"]) for e in logs] == [("query_embedding_failed", kind)]
-    assert "budget" not in repr(logs), "the query's words are not logged"
-
-
-def fail_by_meaning(
-    conn: Connection, cursor: object, statement: str, parameters: object, *_: object
-) -> tuple[str, object]:
-    """The search by meaning's statement, failing in the database before it reads a row: its
-    arguments, and a division by zero."""
-    if "FROM data.search_vectors(" in statement:
-        statement = "SELECT CAST($1 AS text), CAST($2 AS integer), 1 / (2 - 2)"
-    return statement, parameters
-
-
-@pytest.mark.parametrize("failure", ["database_error", "embedding_refused"])
-async def test_a_search_by_meaning_that_fails_keeps_the_word_matches(
-    world: World, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    """Whatever the database raises in the search by meaning, short of a stale read context
-    (which voids both arms, as above), or an embedding it refuses there, the matches by words
-    come back, and the failure is logged by its kind alone."""
-    by_meaning_too(monkeypatch)
-    await said(world)
-    asker = await audience(world, "alice", DM)
-    by_words_only = await read_demo_records(world.engine, asker, query="budget")
-    if failure == "embedding_refused":
-
-        def refuse(numbers: Sequence[float]) -> tuple[float, ...]:
-            raise BadEmbedding("refused in the search by meaning")
-
-        monkeypatch.setattr(search_module, "checked_embedding", refuse)
-    engine = world.engine.sync_engine
-    event.listen(engine, "before_cursor_execute", fail_by_meaning, retval=True)
-    try:
-        with capture_logs() as logs:
-            got = await read_demo_records(
-                world.engine, asker, query="budget", embedder=MadeUpEmbedder()
-            )
-    finally:
-        event.remove(engine, "before_cursor_execute", fail_by_meaning)
-    assert got == by_words_only
-    state = "22012" if failure == "database_error" else None
-    kind = "DBAPIError" if failure == "database_error" else "BadEmbedding"
-    assert [(e["event"], e["error"], e["state"]) for e in logs] == [
-        ("search_by_meaning_failed", kind, state)
-    ]
-    assert "budget" not in repr(logs), "the query's words are not logged"
-
-
-async def test_a_search_by_meaning_that_fails_still_refuses_a_stale_context(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The matched day goes between the two arms, then the search by meaning fails before the
-    database checks the read context: the call raises StaleRead, as it does when nothing
-    fails, and never returns the words arm's hit. The words' own context is checked as it
-    stands; none is opened again around hits already found."""
-    by_meaning_too(monkeypatch)
-    await said(world)
-    asker = await audience(world, "alice", DM)
-    [day] = await read_demo_records(world.engine, asker, query="budget")
 
     async def delete() -> None:
         async with world.engine.begin() as conn:
-            await delete_records(conn, world.tenant_id, [day.id])
+            await delete_records(conn, world.tenant_id, [gone["general 2026-12-05"]])
 
-    def between_the_arms(conn: Connection, cursor: object, statement: str, *_: object) -> None:
-        if "FROM data.search_words(" in statement:
+    def after_the_match(conn: Connection, cursor: object, statement: str, *_: object) -> None:
+        if "data.search_words" in statement:
             await_only(delete())
 
-    engine = world.engine.sync_engine
-    event.listen(engine, "after_cursor_execute", between_the_arms)
-    event.listen(engine, "before_cursor_execute", fail_by_meaning, retval=True)
+    event.listen(world.engine.sync_engine, "after_cursor_execute", after_the_match)
     try:
         with pytest.raises(StaleRead):
-            await read_demo_records(world.engine, asker, query="budget", embedder=MadeUpEmbedder())
+            await read_demo_records(world.engine, asker, query="launch")
     finally:
-        event.remove(engine, "before_cursor_execute", fail_by_meaning)
-        event.remove(engine, "after_cursor_execute", between_the_arms)
-    assert await read_demo_records(world.engine, asker, query="budget") == []
+        event.remove(world.engine.sync_engine, "after_cursor_execute", after_the_match)
 
 
 async def test_no_query_reads_as_before(world: World) -> None:
-    """No query, or a blank one, with or without an embedder: the newest days, with all their
-    text, as the read did before search."""
+    """No query, or a blank one: the newest days, with all their text, as the read did before
+    search."""
     await said(world)
     asker = await audience(world, "alice", DM)
     before = await read_demo_records(world.engine, asker)
     assert len(before) == 3
     for query in (None, "", "   "):
-        for embedder in (None, MadeUpEmbedder()):
-            got = await read_demo_records(world.engine, asker, query=query, embedder=embedder)
-            assert got == before, (query, embedder)
+        assert await read_demo_records(world.engine, asker, query=query) == before, query
 
 
 async def test_a_query_through_the_read_tool_follows_the_audience(world: World) -> None:
     """The same query from each asker and place: in a room, only what every reader of the room
     may read; in alice's direct chat, all she may; someone the directory does not know reads
-    nothing, and a search once main's room facts have lapsed is refused. Each day comes with the part that matched,
-    by either arm."""
+    nothing, and a search once main's room facts have lapsed is refused. Each day comes with the
+    part that matched."""
     await said(world)
     asks = {
         "alice in her dm": ("alice", DM),
@@ -481,23 +352,21 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
         "bob in general": ("bob", WORLD.general),
         "a stranger in general": ("4242", WORLD.general),
     }
-    found: dict[str, list[list[str]]] = {}
+    found: dict[str, list[str]] = {}
     for name, (login, place) in asks.items():
         asker = await audience(world, login, place)
-        for embedder in (None, MadeUpEmbedder()):
-            got = await read_demo_records(world.engine, asker, query="launch", embedder=embedder)
-            found.setdefault(name, []).append(sorted(titles(got)))
+        found[name] = sorted(titles(await read_demo_records(world.engine, asker, query="launch")))
     every = ["alice-dm 2026-12-05", "build 2026-12-05", "general 2026-12-05"]
     assert found == {
-        "alice in her dm": [every, every],
-        "alice in build": [every[1:], every[1:]],
-        "carol in build": [every[1:], every[1:]],
-        "bob in general": [every[2:], every[2:]],
-        "a stranger in general": [[], []],
+        "alice in her dm": every,
+        "alice in build": every[1:],
+        "carol in build": every[1:],
+        "bob in general": every[2:],
+        "a stranger in general": [],
     }
     asker = await audience(world, "alice", DM)
     assert asker is not None
-    budget = await read_demo_records(world.engine, asker, query="budget", embedder=MadeUpEmbedder())
+    budget = await read_demo_records(world.engine, asker, query="budget")
     assert [(r.title, r.text) for r in budget][0] == (
         "alice-dm 2026-12-05",
         "10:00 alice: private note: launch budget\n",

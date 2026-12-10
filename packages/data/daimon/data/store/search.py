@@ -1,5 +1,4 @@
-"""The store's search: by words through the one protected relation, and the previous
-release's search by meaning, which answers nothing.
+"""The store's search: by words, through the one protected relation.
 
 Every search reads ``data.chunk_search_v``, a security-barrier view of each chunk joined to
 its record through ``data.records_v``, whose owner's row policies keep a row only when the
@@ -9,24 +8,21 @@ the limit. ``rank_text`` asks ``data.search_words`` in a transaction whose read 
 already open (``read_for``), and refuses a request the store will not run (``SearchRefused``)
 before it reaches the database.
 
-The previous release's search by meaning (``data.search_vectors`` over
-``data.chunk_vectors_v``) read its vectors apart from that relation. The migrate step makes it
-answer nothing and takes the read role's grant on the view away (``install_optional``), so
-``has_vector_search`` says no and a search is by words.
+No search is by meaning. The previous release's (``data.search_vectors`` over
+``data.chunk_vectors_v``) read its vectors apart from that relation; nothing here calls it, and
+the migrate step makes it answer nothing and takes the read role's grant on the view away
+(``install_optional``).
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
 
-from daimon.core.data_store.query import all_rows, first_row
-from daimon.core.data_store.roles import reader_role
+from daimon.core.data_store.query import all_rows
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId
-from daimon.data.embed import checked_embedding
 from daimon.data.store.read import sql_state
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import DBAPIError
@@ -131,78 +127,3 @@ async def rank_text(
             raise SearchRefused("refused") from exc
         raise
     return [row.hit() for row in rows]
-
-
-def vector_literal(embedding: Sequence[float]) -> str:
-    """The text pgvector reads, ``[0.1,0.2,...]``; ``BadEmbedding`` (a ``ValueError``) unless
-    ``EMBEDDING_WIDTH`` finite numbers, not all zero."""
-    return "[" + ",".join(repr(x) for x in checked_embedding(embedding)) + "]"
-
-
-async def rank_vectors(
-    conn: AsyncConnection, embedding: Sequence[float], *, limit: int
-) -> list[Hit]:
-    """The days the open read context shows nearest to ``embedding``, best first, at most
-    ``limit``; needs ``has_vector_search``. Cosine distance to each embedded chunk, score
-    ``1 - distance``; chunks with no embedding are left out; ties and order as ``rank_text``."""
-    rows = await all_rows(
-        conn,
-        _HitRow,
-        "SELECT record_id, title, chunk_text, score FROM data.search_vectors(:q, :n)",
-        {"q": vector_literal(embedding), "n": limit},
-    )
-    return [row.hit() for row in rows]
-
-
-class _Present(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    present: bool
-
-
-#: Whether the embedding column is pgvector's type, and the read role may run the search and
-#: read the view, and use the schema the extension lives in.
-_HAS_VECTORS = f"""SELECT coalesce((
-  SELECT has_function_privilege(r.name, f.oid, 'EXECUTE')
-     AND has_table_privilege(r.name, v.oid, 'SELECT')
-     AND has_schema_privilege(r.name, t.typnamespace, 'USAGE')
-    FROM (SELECT CAST(:r AS name) AS name) r,
-         (SELECT to_regprocedure('{VECTOR_SEARCH}') AS oid) f,
-         (SELECT to_regclass('{VECTORS_VIEW}') AS oid) v,
-         pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
-         JOIN pg_extension e ON e.extname = 'vector' AND e.extnamespace = t.typnamespace
-   WHERE a.attrelid = to_regclass('data.chunks') AND a.attname = 'embedding'
-     AND NOT a.attisdropped AND t.typname = 'vector'
-     AND f.oid IS NOT NULL AND v.oid IS NOT NULL), false) AS present"""
-
-
-async def has_vector_search(conn: AsyncConnection) -> bool:
-    """Whether this database searches by meaning: the read role may run the previous
-    release's search by meaning and read its view. Where the protected relation is migrated
-    the migrate step takes that view away from the read role, so this is false and a search
-    is by words only."""
-    found = await first_row(conn, _Present, _HAS_VECTORS, {"r": reader_role()})
-    return found is not None and found.present
-
-
-class _Type(BaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    name: str
-
-
-async def embedding_type(conn: AsyncConnection) -> str | None:
-    """The embedding column's type, named in full with the schema it lives in (``public.
-    vector(384)``), so a cast to it reads the same on any search path; None where the column
-    does not exist."""
-    found = await first_row(
-        conn,
-        _Type,
-        "SELECT format('%I.%I(%s)', n.nspname, t.typname, a.atttypmod) AS name "
-        "FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid "
-        "JOIN pg_namespace n ON n.oid = t.typnamespace "
-        "WHERE a.attrelid = to_regclass('data.chunks') AND a.attname = 'embedding' "
-        "AND NOT a.attisdropped",
-        {},
-    )
-    return None if found is None else found.name

@@ -8,42 +8,31 @@ content moved past raises ``StaleRead`` (``MainMoved`` for main's facts) and ret
 the caller builds it again. Main's facts are checked again after the last query
 (`read_for`), so nothing is returned once they moved or lapsed before that check.
 
-With words to look for it searches instead: the query is embedded first, outside any
-transaction, then one transaction under one read context ranks the readable days by their
-words and, where the database searches by meaning and the query was embedded, by meaning too.
-A period (``since``, ``until``) bounds either read by the days' time.
+With words to look for it searches instead, by their words alone, in the same transaction
+under the same read context. A period (``since``, ``until``) bounds either read by the days'
+time.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
 from daimon.core.audience import AudienceContext
 from daimon.core.ids import RecordId
-from daimon.data.embed import BadEmbedding, Embedder, checked_embedding
 from daimon.data.store import (
     CHUNKS_VIEW,
     MAX_QUERY,
     RECORDS_VIEW,
     Coverage,
-    Hit,
-    check_read_context,
     coverage,
-    has_vector_search,
-    is_stale,
     rank_text,
-    rank_vectors,
     read_for,
-    sql_state,
     stale_reads,
 )
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
-from structlog.stdlib import BoundLogger, get_logger
 
 __all__ = [
     "ANY_TIME",
@@ -61,8 +50,6 @@ __all__ = [
     "read_demo",
     "read_demo_records",
 ]
-
-log: BoundLogger = get_logger(__name__)
 
 MAX_RECORDS = 20
 """The most records one read returns."""
@@ -162,36 +149,27 @@ async def read_demo(
     limit: int = MAX_RECORDS,
     query: str | None = None,
     period: Period = ANY_TIME,
-    embedder: Embedder | None = None,
 ) -> DemoRead:
     """The records the asker may read from where they ask, at most ``limit`` (1 to
     ``MAX_RECORDS``), and what the copy still owes the rooms the conversation's audience may
     read, in one transaction under one read context, on every branch. With no ``query`` (or a
     blank one), the newest, with their text. With one (its first ``MAX_QUERY`` characters), the
-    days that match it best, each with the part that matched: the matches by words first, then
-    the matches by meaning not already there, where the database searches by meaning and
-    ``embedder`` embedded the query. A query that cannot be embedded, or a search by meaning
-    the database fails, is logged and the matches by words returned. Either read keeps to the
+    days whose words match it best, each with the part that matched. Either read keeps to the
     days in ``period``. Main's facts are checked at the audience's own time (``use_time``).
     With no audience nothing is read and nothing is said about the copy."""
     if audience is None:
         return DemoRead([], Coverage())
     limit = max(1, min(limit, MAX_RECORDS))
     words = (query or "").strip()[:MAX_QUERY]
-    embedding = await _embedded(embedder, words) if words else None
-    async with stale_reads(), engine.begin() as conn:
-        by_meaning = embedding is not None and await has_vector_search(conn)
-        async with read_for(conn, audience, clock=audience.use_time):
-            return await _read(conn, limit, words, period, embedding if by_meaning else None)
+    async with (
+        stale_reads(),
+        engine.begin() as conn,
+        read_for(conn, audience, clock=audience.use_time),
+    ):
+        return await _read(conn, limit, words, period)
 
 
-async def _read(
-    conn: AsyncConnection,
-    limit: int,
-    words: str,
-    period: Period,
-    embedding: Sequence[float] | None,
-) -> DemoRead:
+async def _read(conn: AsyncConnection, limit: int, words: str, period: Period) -> DemoRead:
     """The read itself, under the open context: the newest days, or the matches of ``words``,
     then what the copy still owes, asked before and after the content."""
     before = await coverage(conn)  # kept: a room may open between the queries below
@@ -205,9 +183,9 @@ async def _read(
         rows = [_Row.model_validate(row, from_attributes=True) for row in result]
         records = [DemoRecord(row.id, row.title, row.text) for row in rows]
         return DemoRead(records, before.with_(await coverage(conn)))
+    # By words alone: a search by meaning may join these only behind a check that the database
+    # is as the migrate step (`install_optional`) leaves it, built with it.
     hits = await rank_text(conn, words, limit=limit, since=period.since, until=period.until)
-    if embedding is not None:
-        hits = _merged(hits, await _by_meaning(conn, embedding, limit), limit)
     found = before.with_(await coverage(conn))
     return DemoRead([DemoRecord(hit.id, hit.title, hit.text) for hit in hits], found)
 
@@ -219,51 +197,7 @@ async def read_demo_records(
     limit: int = MAX_RECORDS,
     query: str | None = None,
     period: Period = ANY_TIME,
-    embedder: Embedder | None = None,
 ) -> list[DemoRecord]:
     """The records of `read_demo`, without what the copy still owes."""
-    read = await read_demo(
-        engine, audience, limit=limit, query=query, period=period, embedder=embedder
-    )
+    read = await read_demo(engine, audience, limit=limit, query=query, period=period)
     return read.records
-
-
-async def _by_meaning(conn: AsyncConnection, embedding: Sequence[float], limit: int) -> list[Hit]:
-    """The matches by meaning, in a savepoint: they only add to the matches by words. Where
-    they fail (the database raises, short of a stale read context, which voids both, or the
-    embedding is refused), that is logged by its kind alone, since its message may repeat the
-    query's vector, and none are added. The words' read context is then checked as it stands,
-    so a stale one still voids their hits when the failure came before the database checked
-    it."""
-    try:
-        async with conn.begin_nested():
-            return await rank_vectors(conn, embedding, limit=limit)
-    except DBAPIError as exc:
-        if is_stale(exc):
-            raise
-        log.warning("search_by_meaning_failed", error=type(exc).__name__, state=sql_state(exc))
-    except BadEmbedding as exc:
-        log.warning("search_by_meaning_failed", error=type(exc).__name__, state=None)
-    await check_read_context(conn)
-    return []
-
-
-def _merged(by_words: list[Hit], by_meaning: list[Hit], limit: int) -> list[Hit]:
-    """The matches by words, then those by meaning not already there, cut to ``limit``."""
-    seen = {hit.id for hit in by_words}
-    return [*by_words, *(hit for hit in by_meaning if hit.id not in seen)][:limit]
-
-
-async def _embedded(embedder: Embedder | None, words: str) -> Sequence[float] | None:
-    """The query's embedding, or None where there is no embedder or it fails. The embedder is
-    another service: whatever it raises, or a vector the store cannot search with, is logged
-    by its kind alone, since its message may repeat the query's words, and the search goes on
-    by words."""
-    if embedder is None:
-        return None
-    try:
-        [vector] = await embedder.embed([words])
-        return checked_embedding(vector)
-    except Exception as exc:  # the embedder's own failure, whatever it is: logged, never raised
-        log.warning("query_embedding_failed", error=type(exc).__name__)
-        return None
