@@ -21,7 +21,7 @@ from daimon.core._models import DiscordAudienceState, DiscordChannelAudience
 from daimon.core.access_policy import facts_usable
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.ids import TenantId
-from sqlalchemy import and_, delete, literal, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, delete, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,8 +92,18 @@ async def publish_facts(
 
 
 async def mark_unknown(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> None:
-    """Make every room of the server unknown, until the next full publish."""
+    """Make every room of the server unknown, until the next full publish. Facts unknown
+    already keep the time they became so (`_unknown_since`)."""
     await _bump(session, tenant_id, complete=False, fresh_until=None, now=now)
+
+
+def _unknown_since(now: datetime) -> ColumnElement[datetime]:
+    """`updated_at` for marking the server's facts unknown: kept when they are unknown
+    already, so a run of failed publishes never moves the start of the outage, else `now`.
+    The data store dates how long room permissions have been unusable from it
+    (`daimon.data.store.FactsAge`)."""
+    state = DiscordAudienceState
+    return case((state.complete.is_(False), state.updated_at), else_=literal(now))
 
 
 async def _bump(
@@ -118,7 +128,7 @@ async def _bump(
                 "complete": complete,
                 "generation": DiscordAudienceState.generation + 1,
                 "fresh_until": fresh_until,
-                "updated_at": now,
+                "updated_at": now if complete else _unknown_since(now),
             },
         ).returning(DiscordAudienceState.generation)
     )
