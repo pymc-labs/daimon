@@ -10,6 +10,7 @@ from pathlib import Path
 
 from daimon.core.directory import Population
 from daimon.core.ids import discord_room, person_identity
+from daimon.data.connectors.discord.rooms import holder_of
 
 _SPEC = importlib.util.spec_from_file_location(
     "measure_read_cost", Path(__file__).resolve().parents[1] / "scripts" / "measure_read_cost.py"
@@ -21,7 +22,8 @@ _SPEC.loader.exec_module(measure)
 
 
 def test_the_set_holds_the_size_asked_and_the_readers_and_gates_it_promises() -> None:
-    """Days and chunks add up to the size asked; the busy room lists `listed` people, the open
+    """Days and chunks add up to the size asked, threads holding days of their own under their
+    parents' readers; the busy room lists `listed` people, the open
     room none; the widest reader reads every room, the narrow one two, the middle about
     half; each asker has a direct chat. A p95 at a gate's limit is over it."""
     size = measure.Size(rooms=7, people=70, days=52, chunks=97, listed=64)
@@ -30,6 +32,12 @@ def test_the_set_holds_the_size_asked_and_the_readers_and_gates_it_promises() ->
     assert measure.Size(7, 64, 52, 97, 64).problem() is not None, "the busy room is everyone's"
     assert sum(size.days_of(r) for r in range(size.rooms)) == size.days
     assert sum(size.chunks_of(n) for n in range(size.days)) == size.chunks
+    threaded = measure.Size(7, 70, 52, 97, 64, threads=3)
+    assert sum(threaded.days_of(n) for n in range(threaded.places)) == threaded.days
+    assert measure.Size(7, 70, 9, 97, 64, threads=3).problem() is not None, "a thread, no day"
+    keys = [threaded.key(n) for n in range(threaded.places)]
+    assert len(set(keys)) == 10 and all("/" in k for k in keys[7:]), "three threads"
+    assert {holder_of(k) for k in keys} == set(keys[:7]), "a thread's days are its parent's"
 
     directory = measure.server_directory(size, datetime(2026, 12, 1, tzinfo=UTC))
     rooms = {r.room_key: r for r in directory.rooms}

@@ -1,16 +1,17 @@
 """Time the copy's reads at a given size, by hand, and print each against its gate.
 
     uv run python scripts/measure_read_cost.py --rooms N --people N \\
-        [--days N] [--chunks N] [--listed 64] [--runs 20] [--keep]
+        [--threads N] [--days N] [--chunks N] [--listed 64] [--runs 20] [--keep]
 
 The server is the one `DAIMON_DATABASE__TEST_URL` names, with its superuser, as the data
 store's tests use it: a preview lane's own database server, never production's. The script
 makes a database and logins of its own under one prefix (`DAIMON_DATA_TEST_PREFIX`, `dt_` by
 default, and a random part), migrates it, and fills it as the copy fills it for one Discord
-server: `--rooms` rooms and `--people` people, `--days` stored days spread over the rooms and
-`--chunks` chunks of about 1,000 characters of made-up words. For the gate, give the rooms
-and people of the first real server and scale only the days and the chunks: the set stands
-for that server grown over time.
+server: `--rooms` rooms and `--people` people, `--threads` threads spread over the rooms,
+each holding days its parent's readers read, `--days` stored days spread over the rooms and
+threads, and `--chunks` chunks of about 1,000 characters of made-up words. For the gate, give
+the rooms, threads and people of the real server and scale only the days and the chunks: the
+set stands for that server grown over time. Sizes are given each run, never kept here.
 
 Each timing runs `--runs` times after two warm-ups and prints its p50 and p95 in ms:
 
@@ -88,7 +89,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 GUILD = "700000000000000001"
-_ROOM, _PERSON, _CHAT = 710_000, 720_000, 730_000
+_ROOM, _PERSON, _CHAT, _THREAD = 710_000, 720_000, 730_000, 740_000
 _READ = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
 #: The three askers, by person number, and how much of the server each reads.
 READERS = {"widest": 0, "middle": 1, "narrow": 2}
@@ -103,14 +104,33 @@ BUILD_OVER_MS = 100.0
 
 @dataclass(frozen=True, slots=True)
 class Size:
-    """The data set: one server's rooms and people, its stored days and chunks, and how many
-    people the busy room lists."""
+    """The data set: one server's rooms and people, its stored days and chunks, how many
+    people the busy room lists, and its threads. Places are the rooms, then the threads."""
 
     rooms: int
     people: int
     days: int
     chunks: int
     listed: int
+    threads: int = 0
+
+    @property
+    def places(self) -> int:
+        """Rooms and threads: each holds days of its own."""
+        return self.rooms + self.threads
+
+    def parent(self, place: int) -> int:
+        """The room whose readers read the place: a thread's parent, else the room itself."""
+        return place if place < self.rooms else (place - self.rooms) % self.rooms
+
+    def channel(self, place: int) -> str:
+        """The place's own channel id: a room's, or a thread's."""
+        return channel_id(place) if place < self.rooms else str(_THREAD + place - self.rooms)
+
+    def key(self, place: int) -> RoomKey:
+        """The place's room key, as the copy keys it."""
+        parent = channel_id(self.parent(place))
+        return discord_room(GUILD, parent, None if place < self.rooms else self.channel(place))
 
     def problem(self) -> str | None:
         """Why this size cannot be built, or None."""
@@ -118,15 +138,20 @@ class Size:
             return "--rooms must be at least 2"
         if self.people <= max(2, self.listed):
             return "--people must be over 2 and over --listed, or the busy room is everyone's"
-        if not self.rooms <= self.days <= self.chunks:
-            return "need --rooms <= --days <= --chunks: every room a day, every day a chunk"
+        if self.threads < 0:
+            return "--threads cannot be negative"
+        if not self.places <= self.days <= self.chunks:
+            return (
+                "need --rooms + --threads <= --days <= --chunks: every room and thread a day, "
+                "every day a chunk"
+            )
         return None
 
-    def days_of(self, room: int) -> int:
-        """How many stored days room `room` holds: the days spread evenly, the first rooms
-        taking what is left over."""
-        base, extra = divmod(self.days, self.rooms)
-        return base + (room < extra)
+    def days_of(self, place: int) -> int:
+        """How many stored days a room or thread holds: the days spread evenly, the first
+        places taking what is left over."""
+        base, extra = divmod(self.days, self.places)
+        return base + (place < extra)
 
     def chunks_of(self, nth: int) -> int:
         """How many chunks the `nth` stored day holds, counted over every room in turn."""
@@ -303,10 +328,10 @@ class _Batch:
 
 
 def _days(size: Size, last_day: date) -> Iterator[tuple[int, date]]:
-    """Every stored day, room by room, newest first."""
-    for room in range(size.rooms):
-        for back in range(size.days_of(room)):
-            yield room, last_day - timedelta(days=back)
+    """Every stored day, place by place, newest first."""
+    for place in range(size.places):
+        for back in range(size.days_of(place)):
+            yield place, last_day - timedelta(days=back)
 
 
 async def seed(app: AsyncEngine, owner: AsyncEngine, size: Size, rnd: random.Random) -> Seeded:
@@ -317,12 +342,12 @@ async def seed(app: AsyncEngine, owner: AsyncEngine, size: Size, rnd: random.Ran
     last_day = datetime.now(UTC).date() - timedelta(days=1)
     async with owner.begin() as conn:
         await conn.execute(text(_FEATURE), {"t": tenant})
-    rooms = {room: discord_room(GUILD, channel_id(room)) for room in range(size.rooms)}
+    places = {place: size.key(place) for place in range(size.places)}
     async with app.begin() as conn:
         await scope(conn, tenant)
         await conn.execute(text(_SOURCE), {"i": source, "t": tenant, "g": GUILD})
         await conn.execute(text(_WORK), {"i": source, "t": tenant, "n": size.rooms})
-        args = {"k": list(rooms.values()), "c": [channel_id(r) for r in rooms]}
+        args = {"k": list(places.values()), "c": [size.channel(p) for p in places]}
         await conn.execute(text(_POSITIONS), {"s": source, "t": tenant, "d": last_day, **args})
     generation, changes, withdrawals = await main_writes(owner, tenant)
     async with app.begin() as conn:
@@ -341,7 +366,7 @@ async def seed(app: AsyncEngine, owner: AsyncEngine, size: Size, rnd: random.Ran
         if written != "written":
             raise SystemExit(f"the directory was not written: {written}")
     text_of = Text(rnd, vocabulary(rnd))
-    await _write_days(app, tenant, source, size, rooms, last_day, text_of)
+    await _write_days(app, tenant, source, size, last_day, text_of)
     return Seeded(tenant, source, last_day, text_of.searched)
 
 
@@ -350,31 +375,36 @@ async def _write_days(
     tenant: TenantId,
     source: SourceId,
     size: Size,
-    rooms: dict[int, RoomKey],
     last_day: date,
     text_of: Text,
 ) -> None:
+    """Each place's days, held as the copy holds them: a thread's by its parent room."""
     async with app.begin() as conn:
         acl = {
-            room: await intern(conn, tenant, source, AccessExpr.of([room_holder(key)]))
-            for room, key in rooms.items()
+            room: await intern(conn, tenant, source, AccessExpr.of([room_holder(size.key(room))]))
+            for room in range(size.rooms)
         }
     batch, started = _Batch.empty(), time.monotonic()
-    for nth, (room, day) in enumerate(_days(size, last_day)):
-        key = rooms[room]
+    for nth, (place, day) in enumerate(_days(size, last_day)):
+        key, held = size.key(place), acl[size.parent(place)]
         rid = day_id(source, key, day)
         at = datetime.combine(day, midnight.min, UTC)
         parts = [text_of.chunk() for _ in range(size.chunks_of(nth))]
-        payload = {"room": key, "day": day.isoformat(), "messages": 20, "channel": channel_id(room)}
+        payload = {
+            "room": key,
+            "day": day.isoformat(),
+            "messages": 20,
+            "channel": size.channel(place),
+        }
         for column, value in zip(
             "iaonpb",
-            (rid, acl[room], at, f"room-{room} {day}", json.dumps(payload), json.dumps(parts)),
+            (rid, held, at, f"place-{place} {day}", json.dumps(payload), json.dumps(parts)),
             strict=True,
         ):
             batch.records[column].append(value)
         for ord_, part in enumerate(parts):
             for column, value in zip(
-                "iraodx", (uuid.uuid5(rid, str(ord_)), rid, acl[room], at, ord_, part), strict=True
+                "iraodx", (uuid.uuid5(rid, str(ord_)), rid, held, at, ord_, part), strict=True
             ):
                 batch.chunks[column].append(value)
         if len(batch.records["i"]) >= _BATCH:
@@ -501,6 +531,7 @@ class _Args(argparse.Namespace):
 
     rooms: int
     people: int
+    threads: int
     days: int
     chunks: int
     listed: int
@@ -571,7 +602,8 @@ async def _measure_on(t: DataTemplate, size: Size, runs: int) -> None:
             }
         )
         print(
-            f"A server of {size.rooms:,} rooms and {size.people:,} people, grown over time to "
+            f"A server of {size.rooms:,} rooms, {size.threads:,} threads and {size.people:,} "
+            "people, grown over time to "
             f"{size.days:,} stored days and {size.chunks:,} chunks of about {CHUNK_CHARS:,} "
             f"characters; {runs} runs each."
         )
@@ -586,13 +618,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--rooms", type=int, required=True, help="the server's rooms")
     parser.add_argument("--people", type=int, required=True, help="the server's people")
+    parser.add_argument("--threads", type=int, default=0, help="threads that hold days")
     parser.add_argument("--days", type=int, default=3_000, help="stored days in all")
     parser.add_argument("--chunks", type=int, default=6_000, help="chunks in all")
     parser.add_argument("--listed", type=int, default=64, help="people the busy room lists")
     parser.add_argument("--runs", type=int, default=20, help="timed runs of each read")
     parser.add_argument("--keep", action="store_true", help="keep the database afterwards")
     args = parser.parse_args(namespace=_Args())
-    size = Size(args.rooms, args.people, args.days, args.chunks, args.listed)
+    size = Size(args.rooms, args.people, args.days, args.chunks, args.listed, args.threads)
     if (problem := size.problem()) is not None:
         parser.error(problem)
     asyncio.run(run(size, args.runs, keep=args.keep))
