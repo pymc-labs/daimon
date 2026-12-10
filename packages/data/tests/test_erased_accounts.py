@@ -350,7 +350,7 @@ async def resuming(env: DiscordEnv, hook: Hook) -> None:
 
 
 async def scrubbing(env: DiscordEnv, hook: Hook) -> None:
-    await scrub_person(env.app, env.tenant, "discord::another", hook=hook)
+    await scrub_person(env.app, env.tenant, person_key(GUILD, "another"), hook=hook)
 
 
 @pytest.mark.parametrize("step", [retiring, resuming, scrubbing])
