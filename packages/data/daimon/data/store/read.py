@@ -328,9 +328,10 @@ async def check_release(conn: AsyncConnection, *, clock: Callable[[], datetime])
     """Main's facts once more, after the read's last query and before anything it read is
     released: the statement checks the context as every one of the read does, and gives main's
     ``fresh_until``; then the clock. Raises ``MainMoved`` when main's mark moved or its facts
-    lapsed before this check, or the context has no mark of main's. A loss of access that
-    Daimon recorded before the last check of a read is honoured. One recorded while that last
-    check runs, or after it, does not recall that one answer."""
+    lapsed before this check, or the context has no mark of main's. With main's per-room rule
+    read after it (``read_for``), this is the read's last check: a loss of access that Daimon
+    recorded before it is honoured, a ``channel_rules`` change among them. One recorded while
+    that last check runs, or after it, does not recall that one answer."""
     row = await first_row(
         conn, _Release, "SELECT bound, fresh_until FROM data.ctx_main_fresh_until()", {}
     )
@@ -363,13 +364,32 @@ async def read_for(
     per-room rule, when the audience carries one, is read on this connection, just before what
     it may see is worked out, and the context is bound to main's mark and the audience's
     directory generation, so a move of either makes any statement of the read raise. The
-    release check (``check_release``) runs after the block's last statement, ``return``
-    included. A loss of access that Daimon recorded before the last check of a read is
-    honoured. One recorded while that last check runs, or after it, does not recall that one
-    answer."""
+    last check runs after the block's last statement, ``return`` included: main's facts
+    (``check_release``), then, back at the login's own role, where the block ends, main's
+    per-room rule read again, which raises ``StaleRead`` when it now hides a room the read was
+    let in to. A loss of access that Daimon recorded before the last check of a read is
+    honoured, a ``channel_rules`` change among them. One recorded while that last check runs,
+    or after it, does not recall that one answer.
+
+    What decides who reads which room, and what holds it to the read:
+
+    - Discord's rooms, members and permissions, through the directory: a publication moves
+      the directory generation, which every statement checks.
+    - Main's room facts and the role lists behind them: moving them moves main's mark or
+      withdrawal count, which every statement checks; their freshness is checked at the open
+      and at the release.
+    - Main's per-room rule (``channel_rules``, ``category_rules``, ``agent_rules``, the
+      audience hold): a change moves nothing a statement checks, so it is read at the open
+      and again at the release.
+    - The asker, the place and whether a thread is public: the turn's recorded origin, fixed
+      for the turn. A thread made private later has fewer readers, all of whom read its room.
+    - The caller's credential (who it is, a hold, the executing agent): fixed for the call,
+      as for a live read in the same call.
+    - A day hidden by a mark, or a room not yet open: each statement's row policy."""
     state = await main_set(conn, audience.tenant_id, generation=audience.generation, clock=clock)
-    if audience.room_rule is not None:
-        audience = audience.narrowed(await audience.room_rule(conn, clock()))
+    rule = audience.room_rule
+    if rule is not None:
+        audience = audience.narrowed(await rule(conn, clock()))
     content = await content_epoch(conn, audience.tenant_id)
     visible = await visible_to(
         conn, audience.tenant_id, audience.held, with_readers=audience.room_readers
@@ -384,6 +404,9 @@ async def read_for(
     )
     yield
     await check_release(conn, clock=clock)
+    await conn.execute(text("RESET ROLE"))
+    if rule is not None and audience.narrowed(await rule(conn, clock())).held != audience.held:
+        raise StaleRead("main's per-room rule hides a room the read was let in to")
 
 
 _HOLD_SOURCE = text("SELECT 1 FROM data.sources WHERE tenant_id = :t AND id = :s FOR SHARE")

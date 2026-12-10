@@ -206,12 +206,11 @@ class RenameDay:
 
     async def _shown(self, conn: AsyncConnection, tenant_id: TenantId, day: RecordId) -> str | None:
         """The day's title through the store's read entry under the audience, or None; ends
-        with the connection back at the login's own role."""
+        with the connection back at the login's own role, as the read entry leaves it."""
         if tenant_id != self._audience.tenant_id:
             return None
         async with stale_reads(), read_for(conn, self._audience, clock=self._audience.use_time):
             found = (await conn.execute(_SHOWN, {"i": day})).first()
-        await conn.execute(text("RESET ROLE"))
         return None if found is None else _Shown.model_validate(found, from_attributes=True).title
 
     async def readable(self, conn: AsyncConnection, tenant_id: TenantId, target: RecordId) -> bool:
