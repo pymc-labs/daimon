@@ -10,7 +10,7 @@ import re
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, NamedTuple, cast
 
 import pytest
 import pytest_asyncio
@@ -186,6 +186,7 @@ SHAPES: Final[Mapping[str, tuple[str, datetime | None, datetime | None]]] = {
     "two words": ("deployed it", None, None),
     "phrase, or, not": ('"we deployed" or lunch -absent', None, None),
     "since": ("deploy", _LATER, None),
+    "until": ("deploy", None, _LATER),
     "period": ("deploy", DAY, _LATER),
 }
 #: Planner settings that each push the planner to another plan.
@@ -216,17 +217,57 @@ _OWN = (
     "One-Time Filter",
 )
 _CONTENT = re.compile(r"@@|ts_rank|<=>")
-#: The conditions that hide a day, each on the scan of its table, matched in that scan's own
-#: conditions: the workspace and the rooms read on the chunks and on the days, the source's
-#: publication, and the marks.
-HIDING: Final[Mapping[str, tuple[str, str]]] = {
-    "chunks workspace": ("chunks", r"\btenant_id = \(InitPlan \d+\)"),
-    "chunks rooms": ("chunks", r"\bacl = ANY \(\(InitPlan \d+\)"),
-    "days workspace": ("records", r"\btenant_id = \(InitPlan \d+\)"),
-    "days rooms": ("records", r"\bacl = ANY \(\(InitPlan \d+\)"),
-    "publication": ("sources", r"\breadiness = "),
-    "marks": ("day_marks", r"\bkind <> 'edit'"),
+
+
+class Hiding(NamedTuple):
+    """A condition that hides a day, as a scan of ``table`` applies it: ``pattern`` in that
+    scan's own conditions and, where it is a lookup in another table, through a subplan of that
+    scan that reads ``via`` (the subplan's number is the pattern's ``sub`` group)."""
+
+    table: str
+    pattern: str
+    via: str | None = None
+
+
+_SUB = r"\((?:hashed )?SubPlan (?P<sub>\d+)\)"
+#: Each condition of the row rules a search reads through whose removal from its rule would
+#: show a day it hides: the chunks' rule, the days' rule, and the open rooms the days' rule
+#: reads (`data.open_rooms` over `data.room_state`), where a room is open once scanned unless a
+#: mark hides it or its thread's parent is closed or hidden.
+#:
+#: Left out, because no plan shows them or removing them hides more:
+#: - a source's publication and status and an expression's own checks, inside `data.ctx_acls`,
+#:   which a plan shows only as its result; main's facts, which `read_for` checks;
+#: - a lookup's own workspace condition: it is matched on a source id, already the workspace's;
+#: - a condition that picks a lookup's rows (`day` for a room's marks, `kind <> 'edit'`,
+#:   `state = 'cannot_read'`, `access IS NOT NULL`): removing one hides more;
+#: - the mark kinds that hide as any kind but an edit does (`delete`, `thread_gone`,
+#:   `room_delete`): no plan names them, and `test_room_readiness.py` reads each;
+#: - where a day is placed: decided when it is written.
+#:
+#: The catalog cannot count these short of parsing the rules' SQL through two views; the tables
+#: the plans scan are checked against the ones named here instead.
+HIDING: Final[Mapping[str, Hiding]] = {
+    "chunks workspace": Hiding("chunks", r"\btenant_id = \(InitPlan \d+\)"),
+    "chunks rooms": Hiding("chunks", r"\bacl = ANY \(\(InitPlan \d+\)"),
+    "chunks of a readable day": Hiding("chunks", rf"\brecord_id = {_SUB}\.col1", "records"),
+    "days workspace": Hiding("records", r"\btenant_id = \(InitPlan \d+\)"),
+    "days rooms": Hiding("records", r"\bacl = ANY \(\(InitPlan \d+\)"),
+    "source ready at once": Hiding("sources", r"\breadiness = 'atomic'"),
+    "source ready room by room": Hiding("sources", r"\breadiness = 'rooms'"),
+    "day in an open room": Hiding("records", rf"'room'::text\) = {_SUB}\.col2", "copy_positions"),
+    "day's own marks": Hiding("records", rf"'day'::text\) = {_SUB}\.col3", "day_marks"),
+    "room scanned": Hiding("copy_positions", r"\bstate = 'scanned'"),
+    "room's marks": Hiding("copy_positions", rf"\bchannel_id = {_SUB}\.col2", "day_marks"),
+    "parent readable": Hiding("copy_positions", rf"\bparent_key = {_SUB}\.col2", "copy_positions"),
+    "parent listed open": Hiding(
+        "copy_positions", rf"\bparent_channel = {_SUB}\.col2", "parent_listings"
+    ),
+    "parent's marks": Hiding("copy_positions", rf"\bparent_channel = {_SUB}\.col2", "day_marks"),
+    "refused room edit": Hiding("day_marks", r"\brefused_at IS NOT NULL"),
 }
+#: Every table a hiding condition reads.
+_HIDING_TABLES = {t for h in HIDING.values() for t in (h.table, h.via) if t is not None}
 
 
 #: The conditions a scan applies to its own rows.
@@ -248,6 +289,25 @@ def _nodes(node: Plan) -> Iterator[Plan]:
         yield from _nodes(child)
 
 
+def _reads(node: Plan, table: str) -> bool:
+    return any(below.get("Relation Name") == table for below in _nodes(node))
+
+
+def applied(scan: Plan, hiding: Hiding, key: str) -> list[re.Match[str]]:
+    """Where ``scan`` applies ``hiding`` in its condition ``key``: none unless it scans the
+    condition's table, and a lookup only through a subplan of the scan that reads ``via``."""
+    if scan.get("Relation Name") != hiding.table:
+        return []
+    subplans = {
+        str(child.get("Subplan Name")): child for child in cast(list[Plan], scan.get("Plans", []))
+    }
+    return [
+        found
+        for found in re.finditer(hiding.pattern, _text(scan, [key]))
+        if hiding.via is None or _reads(subplans.get(f"SubPlan {found['sub']}", {}), hiding.via)
+    ]
+
+
 def missing(plan: Plan) -> set[str]:
     """The hiding conditions some step that evaluates the query runs without: those with no
     scan below it, or at it, that applies them."""
@@ -255,11 +315,8 @@ def missing(plan: Plan) -> set[str]:
     for node in _nodes(plan):
         if not _CONTENT.search(_text(node, _OWN)):
             continue
-        for name, (table, condition) in HIDING.items():
-            if not any(
-                below.get("Relation Name") == table and re.search(condition, _text(below, _CUTS))
-                for below in _nodes(node)
-            ):
+        for name, hiding in HIDING.items():
+            if not any(applied(below, hiding, key) for below in _nodes(node) for key in _CUTS):
                 lacking.add(name)
     return lacking
 
@@ -328,6 +385,8 @@ def test_no_step_that_depends_on_the_query_runs_before_a_hiding_condition(grid: 
     for held in (ONE, BOTH):
         for case, plan in grid[held].items():
             assert missing(plan) == set(), case
+            scanned = {str(n["Relation Name"]) for n in _nodes(plan) if "Relation Name" in n}
+            assert scanned == _HIDING_TABLES, (case, "a table no hiding condition names")
 
 
 @pytest.mark.parametrize("condition", list(HIDING))
@@ -336,14 +395,14 @@ def test_the_placement_checker_flags_each_missing_hiding_condition(
 ) -> None:
     """Each plan with one hiding condition taken out of its scans: the checker names that
     condition, and no other, in every plan of the grid."""
-    table, pattern = HIDING[condition]
     for case, plan in grid[ONE].items():
         cut = copy.deepcopy(plan)
         for node in _nodes(cut):
-            if node.get("Relation Name") == table:
-                for key in _CUTS:
-                    if key in node:
-                        cast(dict[str, object], node)[key] = re.sub(pattern, "true", str(node[key]))
+            for key in _CUTS:
+                for found in reversed(applied(node, HIDING[condition], key)):
+                    was = _text(node, [key])
+                    changed = was[: found.start()] + "true" + was[found.end() :]
+                    cast(dict[str, object], node)[key] = changed
         assert missing(cut) == {condition}, case
 
 
