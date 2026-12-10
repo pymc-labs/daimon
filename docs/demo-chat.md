@@ -163,6 +163,31 @@ built for. It logs one `data.copy.wrong_database_version` line with both and wai
 the deploy or the migration. A migration may land during the pass in flight, which expand and
 contract keep safe; the check stops the out-of-date worker's next pass.
 
+When a day the copy stored is gone from Discord, the day is hidden at once. The copy removes
+it by itself while the server keeps at least its largest stored size less the delete limit. The
+limit is 10% of that size, at least 200 days, and never more than half. Past it, the days stay
+hidden and kept, and `status` gives the commands to see them and remove them:
+
+```bash
+daimon sources review --guild <server id>
+daimon sources approve-delete --guild <server id> --set <set>
+```
+
+An approval covers only the days `review` showed. The copy reads each again first and keeps any
+day Discord shows again. A day Discord refuses 12 times in a row waits for you, and `status`
+names it with the command to try again:
+
+```bash
+daimon sources retry --guild <server id> --room <room id>
+```
+
+When Discord refuses the bot's token, every copy stops and makes no more requests, also after a
+restart. Put a new token in place, then clear the stop with the fingerprint `status` prints:
+
+```bash
+daimon sources clear-stop --credential <fingerprint>
+```
+
 Stopping the worker ends the run in flight and frees the server for another worker. A worker
 killed before it frees the server holds it for at most 10 minutes; nothing it wrote is lost or
 doubled. Turning Demo chat off stops a copy at its next request to Discord. Any number of

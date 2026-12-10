@@ -17,9 +17,11 @@ from typing import Literal
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.directory import NO_DAY, ROOM_KINDS, MarkKind
 from daimon.core.ids import RoomKey
-from daimon.data.copy.days import Refusal, delete_room_rows, mark_refused, write_day
+from daimon.data.copy import review
+from daimon.data.copy.days import Refusal, forget_room, mark_refused, write_day
 from daimon.data.copy.lease import Leased
 from daimon.data.copy.next_work import NEW_OWED
+from daimon.data.copy.review import SETTLE, ReviewDay
 from daimon.data.copy.state import (
     NEW_EVERY,
     NEW_START,
@@ -37,7 +39,8 @@ from sqlalchemy import text
 
 _CONSUME = (
     "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = :c "
-    "AND (CAST(:d AS date) IS NULL OR day = CAST(:d AS date)) AND kind = ANY(:k) AND seq < :q"
+    "AND (CAST(:d AS date) IS NULL OR day = CAST(:d AS date)) AND kind = ANY(:k) "
+    "AND kind <> 'review' AND seq < :q"
 )
 #: Every room an inventory lists is recorded, `scanning`, unless it has a row: the source is
 #: still copying until it is copied.
@@ -90,7 +93,7 @@ _WALK_RESTART = (
 )
 _WALK_END = (
     "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = :c AND day = :n "
-    "AND kind = ANY(:k) AND seq < :q RETURNING kind"
+    "AND kind = ANY(:k) AND kind <> 'review' AND seq < :q RETURNING kind"
 )
 #: Whether a room under the channel (a forum's post, a channel's thread) holds a stored day:
 #: the channel's whole-room mark hides it (`data.room_state`), and a walk does not read it.
@@ -262,20 +265,41 @@ class Outcomes(Leased):
         self, lease: Lease, channel_id: str, room: RoomKey, *, before: int, seq: int | None = None
     ) -> int:
         """Discord said the room is gone (10003), answering a request made after change number
-        `before`: `delete_room_rows`, fenced (`seq`: only marks older than it go). Returns the
-        days deleted. Refused twice by a deadlock, its debt is the room's whole deletion, a
-        `room_delete` mark older than `before`, which hides the room until it is read again."""
+        `before`: `forget_room`, fenced (`seq`: only marks older than it go), its days held for
+        review. Returns the room's stored days. Refused twice by a deadlock, its debt is the
+        room's whole deletion, a `room_delete` mark older than `before`, which hides the room
+        until it is read again."""
 
         async def body() -> int:
             async with self._fenced(lease) as tx:
-                deleted = await delete_room_rows(
+                days = await forget_room(
                     tx.conn, lease.tenant, lease.source, channel_id, room, seq=seq
                 )
                 await self._stamp(tx, lease)
-            return deleted
+            return len(days)
 
         own = Refusal(channel_id, NO_DAY, "room_delete", before)
         return await self._retried(lease, body, channel_id, own)
+
+    async def review_gone(self, lease: Lease, day: ReviewDay) -> None:
+        """An approved held day read again, and Discord still does not show it: its approval
+        is confirmed, for `review_settle` to remove it."""
+        async with self._fenced(lease) as tx:
+            await review.confirm(tx.conn, lease.source, day)
+            await self._stamp(tx, lease)
+
+    async def review_settle(self, lease: Lease) -> int:
+        """The held days that may go now (`review.settle`), in one fenced write: the days
+        locked in id order, then removed. Refused twice by a deadlock, every day stays held and
+        approved, and the run asks no more of them (`SETTLE`). Returns the days removed."""
+
+        async def body() -> int:
+            async with self._fenced(lease) as tx:
+                removed = await review.settle(tx.conn, lease.tenant, lease.source)
+                await self._stamp(tx, lease)
+            return removed
+
+        return await self._retried(lease, body, SETTLE, None)
 
     async def inventory(
         self,

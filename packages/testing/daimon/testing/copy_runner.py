@@ -29,6 +29,7 @@ from daimon.data.copy import (
     PendingThread,
     Position,
     ProviderKind,
+    ReviewDay,
     RunDeps,
     Runner,
     RunView,
@@ -178,6 +179,8 @@ class WorldRun:
                 await self.scan(room, pos, thread=p.thread_id, listed=p.head)
             case Step(kind="rewalk", position=Position() as pos, day=date() as day):
                 await self.rewalk_day(pos, day)
+            case Step(kind="review_read", held=ReviewDay() as held):
+                await self.read_held(held)
             case _:
                 raise AssertionError(f"a step the runner does not know: {step}")
 
@@ -359,6 +362,28 @@ class WorldRun:
             return
         lines = got[0][1] if got and got[0][0] == mark.day else []
         await self.commit(self.day("mark", room, mark.day, lines, seq))
+
+    async def read_held(self, held: ReviewDay) -> None:
+        """An approved held day read again: found, written back; empty or gone, its approval
+        confirmed; refused, it stays and its room is skipped for the run."""
+        lease = self.deps.lease
+        room = self.world.rooms.get(held.channel_id)
+        seq = await self.store.next_seq()
+        lines: list[str] = []
+        try:
+            if room is not None:
+                got = [x async for x in self.read_days(room, held.day, stop_after=held.day)]
+                lines = got[0][1] if got and got[0][0] == held.day else []
+        except Gone:
+            lines = []
+        except Refused:
+            self.skip.add(held.channel_id)
+            await self.store.ended_unit(lease)
+            return
+        if room is not None and lines:
+            await self.commit(self.day("mark", room, held.day, lines, seq))
+        else:
+            await self.store.review_gone(lease, held)
 
     async def walk(self, mark: Mark) -> None:
         """A whole room's mark: every stored day after `walked_through`, one a unit."""

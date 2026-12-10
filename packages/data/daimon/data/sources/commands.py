@@ -20,7 +20,7 @@ from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
 from daimon.core.ids import TenantId
 from daimon.data.connectors.discord import Gone, Refused, Sleep, planning_client, wall_sleep
-from daimon.data.copy import ContinueAt, FeatureOff, NotStarted, Store
+from daimon.data.copy import ContinueAt, CredentialStopped, FeatureOff, NotStarted, Store
 from daimon.data.sources import words
 from daimon.data.sources.plan import UnknownRooms, demo_chat, plan_source, start_discord_source
 from daimon.data.sources.status import SourceStatus, find_source, publish_source, source_reports
@@ -78,16 +78,19 @@ async def start(
         return words.not_in_server(guild)
     except ContinueAt as err:
         return words.wait_lines(f"{err.at:%H:%M}")
+    except CredentialStopped as err:
+        return [words.credential_refused(err.credential, None)]
     finally:
         await client.aclose()
     try:
-        source = await start_discord_source(store, settings, place.tenant, plan)
+        started = await start_discord_source(store, settings, place.tenant, plan)
     except FeatureOff:
         return words.off_lines(guild)
     except NotStarted:  # stopped while the server was read
         return await _closed(store, place) or words.changed(guild, "start")
     found = await status(settings, place, store)
-    return words.plan_lines(plan, readable=any(s.source == source and s.readable for s in found))
+    readable = any(s.source == started.source and s.readable for s in found)
+    return words.plan_lines(plan, readable=readable, removed=started.removed)
 
 
 async def publish(

@@ -1,5 +1,5 @@
-"""`daimon sources start | publish | status | retire | resume | purge | word-handling | scrub`:
-copy a Discord server for Demo chat.
+"""`daimon sources start | publish | status | retire | resume | purge | word-handling | scrub |
+review | approve-delete | retry | clear-stop`: copy a Discord server for Demo chat.
 
 `start` reads the server's rooms through Discord's own address with the deployment's bot
 token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` makes it readable
@@ -7,7 +7,10 @@ at once, each room from the end of its own copy; `status` says where each source
 no request to Discord. `retire` stops a copy, `resume` copies a retired one again from the
 start, and `purge --confirm <number>` deletes a retired one for good; `word-handling` changes
 how the copy's words are matched by a search; `scrub --user <id>` takes a person's name and
-account out of the copied days and keeps their messages. None of these five asks Discord or
+account out of the copied days and keeps their messages. `review` lists the days the copy
+holds because Discord no longer shows them, `approve-delete --set` removes exactly those,
+`retry --room` asks again for days Discord refused too often, and `clear-stop --credential`
+lets the copy use a bot token again that Discord refused. None of these nine asks Discord or
 reads Demo chat. Every line printed lives in `daimon.data.sources.words`. A server's copy
 lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
 workspace, and a `--tenant` naming another is refused before anything is opened. Without
@@ -40,6 +43,7 @@ from daimon.data.sources.commands import (
     status_json,
     status_text,
 )
+from daimon.data.sources.review import approve, clear, retry, review
 from daimon.data.sources.scrub import scrub
 from daimon.data.sources.word_handling import WordHandling, change_word_handling
 from rich.console import Console
@@ -47,7 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 sources_app = typer.Typer(
     help="Copy a Discord server for Demo chat: start, publish, status, retire, resume, purge, "
-    "word-handling, scrub.",
+    "word-handling, scrub, review, approve-delete, retry, clear-stop.",
     cls=TenantLast,
 )
 console = Console(highlight=False, soft_wrap=True)
@@ -59,6 +63,11 @@ _GUILD_NEEDED = typer.Option(..., "--guild", help="The Discord server's id.")
 _USER = typer.Option(..., "--user", help="The Discord user id of the person to scrub.")
 _CONFIRM = typer.Option(
     "--confirm", help="The number `purge` showed for this server, to purge it for good."
+)
+_SET = typer.Option(..., "--set", help="The code `review` showed for the held days.")
+_ROOM = typer.Option(..., "--room", help="The room's id, as `status` showed it.")
+_CREDENTIAL = typer.Option(
+    ..., "--credential", help="The bot token's 16-character code, as `status` showed it."
 )
 
 
@@ -150,6 +159,14 @@ async def run_lifecycle(tenant: str | None, guild: str, act: Act) -> None:
 
 def _say_now(line: str) -> None:
     console.print(line, markup=False)
+
+
+async def run_clear_stop(credential: str) -> None:
+    """`clear-stop`: on the deployment's store, in no workspace."""
+    settings = load_settings()
+    async with _engines(settings) as (_, store):
+        lines = await clear(store, credential)
+    _say(lines)
 
 
 async def run_status(tenant: str | None, guild: str | None, *, as_json: bool) -> None:
@@ -267,3 +284,47 @@ def scrub_command(
         run_lifecycle(tenant, guild, lambda store, ws: scrub(store, ws, guild, user)),
         console=console,
     )
+
+
+@sources_app.command("review")
+def review_command(
+    guild: Annotated[str, _GUILD_NEEDED],
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+) -> None:
+    """The days the copy hides and keeps because Discord no longer shows them, by room."""
+    run_cli(
+        run_lifecycle(tenant, guild, lambda store, ws: review(store, ws, guild)),
+        console=console,
+    )
+
+
+@sources_app.command("approve-delete")
+def approve_delete_command(
+    guild: Annotated[str, _GUILD_NEEDED],
+    digest: Annotated[str, _SET],
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+) -> None:
+    """Remove the held days `review` showed. Each is read once more first, and kept if found."""
+    run_cli(
+        run_lifecycle(tenant, guild, lambda store, ws: approve(store, ws, guild, digest)),
+        console=console,
+    )
+
+
+@sources_app.command("retry")
+def retry_command(
+    guild: Annotated[str, _GUILD_NEEDED],
+    room: Annotated[str, _ROOM],
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+) -> None:
+    """Ask Discord again for a room's days it refused too many times."""
+    run_cli(
+        run_lifecycle(tenant, guild, lambda store, ws: retry(store, ws, guild, room)),
+        console=console,
+    )
+
+
+@sources_app.command("clear-stop")
+def clear_stop_command(credential: Annotated[str, _CREDENTIAL]) -> None:
+    """Copy again with a bot token Discord refused, once you have put a new one in place."""
+    run_cli(run_clear_stop(credential), console=console)

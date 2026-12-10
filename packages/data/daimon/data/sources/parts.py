@@ -1,5 +1,6 @@
 """The status parts of a copied server: its head, what the marks owed hide, the rooms Discord
-holds back or the bot cannot read, and what the copy may read now or is late with.
+holds back or the bot cannot read, a bot token Discord refused, the days held for review, the
+days Discord refused too often, and what the copy may read now or is late with.
 
 Each reads what the source owes (`Context.owed`) and, where it needs them, the source's work
 row and its rooms' names; the words are `daimon.data.sources.words`'.
@@ -11,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from daimon.data.copy import review_set
 from daimon.data.sources import words
 from daimon.data.sources.status import cannot_read_lines, held_rooms, late, room_names, work
 from daimon.data.status import HEAD, Context, Line, Slot
@@ -76,6 +78,63 @@ class RefusedPart:
             for n, text in enumerate(cannot_read_lines(at.owed, names))
         ]
         return [*held, *cannot]
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialPart:
+    """Discord refused the bot's token (`credential.refused`, a problem): the command that
+    lifts the stop names the token's fingerprint, all 16 digits."""
+
+    slot: Slot = "credential"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        stop = at.credential
+        if stop is None:
+            return ()
+        text = words.credential_refused(stop.credential, stop.stopped_at)
+        return (Line("credential.refused", "problem", text),)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewPart:
+    """The days held for review: beyond the delete limit, what to approve and the command
+    (`review.days`, a problem); within it, that the copy removes them (`review.removing`)."""
+
+    slot: Slot = "review"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        if not at.owed.in_review:
+            return ()
+        held = await review_set(at.conn, at.source)
+        n = len(held.days)
+        if held.within:
+            return (Line("review.removing", "waiting", words.review_removing(n)),)
+        text = words.review_line(at.guild, n, held.limit, held.digest)
+        return (Line("review.days", "problem", text),)
+
+
+@dataclass(frozen=True, slots=True)
+class PlacePart:
+    """Each day Discord refused too many times in a row, which waits for an operator
+    (`place.paused.<n>`, a problem), with the command that lets the copy try it again."""
+
+    slot: Slot = "place"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        paused = at.owed.paused()
+        if not paused:
+            return ()
+        names = await room_names(at.conn, at.source)
+        return [
+            Line(
+                f"place.paused.{n}",
+                "problem",
+                words.paused_line(
+                    at.guild, names.get(m.channel_id, f"#{m.channel_id}"), m.day, m.channel_id
+                ),
+            )
+            for n, m in enumerate(paused)
+        ]
 
 
 @dataclass(frozen=True, slots=True)

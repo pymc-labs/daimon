@@ -14,7 +14,10 @@ A request writes nothing of the copy, so a client needs no lease: a run's client
 planning client of `daimon sources start` are the same code. The base address is
 `DISCORD_API` and no setting changes it; the deployment's bot token goes nowhere else. Tests
 and the stand-in's launcher pass an `httpx` transport, never another address. The bot's own id
-(`GET /users/@me`) is the budget's key, so it is asked outside the budget.
+(`GET /users/@me`) is the budget's key, so it is asked outside the budget, with a stored
+back-off of its own after a failure. A 401 on any request stops the credential for every
+client (`daimon.data.copy.stop`), and every request checks that stop before it is sent:
+`CredentialStopped`.
 """
 
 from __future__ import annotations
@@ -35,9 +38,12 @@ from daimon.data.copy import (
     RUN_BUDGET,
     CannotReadReason,
     ContinueAt,
+    CredentialStopped,
     Deadline,
+    Fingerprint,
     RefusedPage,
     Store,
+    fingerprint,
 )
 from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 from sqlalchemy.exc import DBAPIError
@@ -115,7 +121,12 @@ class DiscordClient:
     bot: BotId | None = None
     transport: httpx.AsyncBaseTransport | None = None
     sleep: Sleep = wall_sleep
+    credential: Fingerprint = field(init=False)
+    """The token's fingerprint, the only name its stop is known by."""
     _http: httpx.AsyncClient | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        self.credential = fingerprint(self.token)
 
     def _client(self) -> httpx.AsyncClient:
         if self._http is None:
@@ -135,18 +146,40 @@ class DiscordClient:
         self._http = None
 
     async def bot_user_id(self) -> BotId:
-        """The bot's own user id, the budget's key: asked outside the budget, once."""
+        """The bot's own user id, the budget's key: asked outside the budget, once. A stopped
+        credential is not asked with; after a failure, nothing is asked until the stored next
+        try, which a restart keeps."""
         if self.bot is None:
-            response = await self._send("/users/@me", None)
+            after = await self.store.bot_id_wait(self.credential)
+            if after is not None:
+                raise ContinueAt(after, "unavailable")
+            response = await self._send_bot_id()
             if response.status_code == 429:
                 # The budget's key is this answer, so no cooldown can be written for it: the
                 # run waits it out itself, continuing when Discord said.
                 wait = timedelta(seconds=_rate_limited(response).retry_after)
                 raise ContinueAt(self.deadline.wall() + wait, "429")
+            if response.status_code == 401:
+                await self._stop(response.status_code)
             if response.status_code != 200:
-                raise ContinueAt(self.deadline.wall() + _LATER, "unavailable")
+                after = await self.store.bot_id_failed(self.credential)
+                raise ContinueAt(after, "unavailable")
             self.bot = bot_id(User.model_validate_json(response.content).id)
+            await self.store.bot_id_ok(self.credential)
         return self.bot
+
+    async def _send_bot_id(self) -> httpx.Response:
+        """`GET /users/@me`; a request that gets no answer counts as a failure of it."""
+        try:
+            return await self._send("/users/@me", None)
+        except ContinueAt as err:
+            after = await self.store.bot_id_failed(self.credential)
+            raise ContinueAt(after, "unavailable") from err
+
+    async def _stop(self, status: int) -> None:
+        """Discord refused the credential: stopped for every client, then `CredentialStopped`."""
+        await self.store.stop(self.credential, status)
+        raise CredentialStopped(self.credential)
 
     async def get(
         self, path: str, params: Mapping[str, str] | None = None, *, draw: DrawClass = "sync"
@@ -193,7 +226,9 @@ class DiscordClient:
         """A token from the budget, waiting as the deadline allows."""
         while True:
             try:
-                drawn = await self.store.draw(self.tenant, bot, draw, route=route)
+                drawn = await self.store.draw(
+                    self.tenant, bot, draw, route=route, credential=self.credential
+                )
             except DBAPIError as err:
                 raise ContinueAt(self.deadline.wall(), "unavailable") from err
             if not isinstance(drawn, Wait):
@@ -226,6 +261,8 @@ class DiscordClient:
             return response.content
         if status in (401, 403):
             await self.store.refusal(self.tenant, bot, status)
+        if status == 401:
+            await self._stop(status)
         error = refusal(path, response)
         if error is not None:
             raise error

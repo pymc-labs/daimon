@@ -22,7 +22,8 @@ import pytest_asyncio
 from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.ids import RecordId, SourceId, discord_room
 from daimon.data.connectors.discord import NEUTRAL, person_key
-from daimon.data.copy import LOCK_WORK
+from daimon.data.copy import LOCK_WORK, day_id
+from daimon.data.copy.review import stage
 from daimon.data.sources import lifecycle, words
 from daimon.data.sources.scrub import ScrubBusy, scrub, scrub_person
 from daimon.data.store import (
@@ -33,7 +34,7 @@ from daimon.data.store import (
     take_exclusive,
     write_record,
 )
-from daimon.testing.copy_env import Killed
+from daimon.testing.copy_env import Killed, shown_records
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb, World
 from daimon.testing.discord_copy import At, DiscordEnv, discord_env
@@ -193,6 +194,26 @@ async def test_a_scrubbed_person_is_gone_from_the_store_and_the_copy_never_bring
     assert await env.stored() == env.server.expected(scrubbed=["bob"])
     assert await naming(env) == []
     assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(BOB, 0, 0)
+
+
+async def test_a_day_held_for_review_comes_back_without_a_scrubbed_name(env: DiscordEnv) -> None:
+    """Bob's day is held for review (Discord answered it empty) and bob is scrubbed while it is
+    held. The read that finds the day again writes it through the copy's one day writer, under
+    the gate: it comes back with "name removed", and its hold ends."""
+    await env.until_done()
+    source = env.lease_source()
+    held = day_id(source, discord_room(GUILD, ROOM), first_day(env))
+    async with env.app.begin() as conn:
+        await scope(conn, env.tenant)
+        await conn.execute(LOCK_WORK, {"s": source})
+        assert await stage(conn, env.tenant, source, [(held, "empty_day")]) == 1
+    async with env.app.begin() as conn:
+        assert held not in {d.id for d in await shown_records(conn, env.tenant, source)}
+    _ = await scrub(env.app, env.tenant, GUILD, BOB)
+    await env.until_done()
+    assert await env.stored() == env.server.expected(scrubbed=["bob"])
+    assert await naming(env) == []
+    assert await env.value("SELECT count(*) FROM data.review_candidates WHERE source_id = :s") == 0
 
 
 async def lock_awaited(env: DiscordEnv) -> None:

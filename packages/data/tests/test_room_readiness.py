@@ -84,8 +84,8 @@ TODAY = date.today()
 D1, D2, D3 = (TODAY - timedelta(days=n) for n in (5, 4, 3))
 BEFORE = str(load_migration("room_readiness").down_revision)
 PLACED = load_migration("day_placement")
-#: The kinds of mark the store accepts (`copy_work`): a test of a later kind widens it.
-MARK_KINDS: str = load_migration("copy_work").MARK_KINDS
+#: The kinds of mark the store accepts (`delete_review`): a test of a later kind widens it.
+MARK_KINDS: str = load_migration("delete_review").MARK_KINDS
 
 
 @pytest_asyncio.fixture
@@ -331,8 +331,13 @@ async def test_a_parent_with_days_keeps_its_own_state_when_its_listing_is_refuse
 
 @pytest.mark.parametrize(
     ("day_kind", "room_kind", "hides"),
-    [("delete", "room_delete", True), ("later", "later", True), ("edit", "room_edit", False)],
-    ids=["deletes", "a-later-kind", "edits"],
+    [
+        ("delete", "room_delete", True),
+        ("review", "review", True),
+        ("later", "later", True),
+        ("edit", "room_edit", False),
+    ],
+    ids=["deletes", "held-for-review", "a-later-kind", "edits"],
 )
 async def test_a_mark_hides_only_its_own_room_or_day(
     env: CopyEnv, day_kind: str, room_kind: str, hides: bool
@@ -340,7 +345,8 @@ async def test_a_mark_hides_only_its_own_room_or_day(
     """A mark hides the day it names in the room it names, and a whole-room mark the room, so a
     thread's deleted day is hidden and the same day of its parent is not, and the reverse. A
     parent's whole-room mark hides its threads too. Only an ordinary edit, and a whole-room
-    edit not refused, hide nothing: a kind a later version writes hides like a delete."""
+    edit not refused, hide nothing: a day held for review, and a kind a later version writes,
+    hide like a delete, in the days, their chunks and the coverage alike."""
     parent = channel(env, "general", D1, D2)
     side = thread(env, parent, "side", D1)
     await env.settle()
@@ -366,9 +372,9 @@ async def test_a_deleted_forum_hides_its_posts_until_their_days_are_gone(
     env: CopyEnv, answer: str
 ) -> None:
     """A forum has no days, so its whole-room delete walk ends at once, and its posts read
-    through it. The walk's end asks for the forum: gone, the posts' days go with the mark;
-    refused, the mark stays and hides them; there, the mark goes and they read. Once the
-    posts' days are gone another way, the mark goes without asking."""
+    through it. The walk's end asks for the forum: gone, the mark goes and the posts' days are
+    held for review, hidden; refused, the mark stays and hides them; there, the mark goes and
+    they read. Once the posts' days are gone another way, the mark goes without asking."""
     forum = env.world.channel("help", holds_threads=True, has_days=False)
     posts = [thread(env, forum, "one", D1), thread(env, forum, "two", D2)]
     await env.settle()
@@ -380,7 +386,7 @@ async def test_a_deleted_forum_hides_its_posts_until_their_days_are_gone(
     for _ in range(2):  # one unit a run: the walk's start, then its end
         await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
         await env.once(budget=0)
-    marks = "SELECT count(*) FROM data.day_marks WHERE source_id = :s"
+    marks = "SELECT count(*) FROM data.day_marks WHERE source_id = :s AND kind <> 'review'"
     titles = (await reads(env, [forum]))[0]
     if answer != "refused":
         assert titles == (everything if answer == "there" else [])

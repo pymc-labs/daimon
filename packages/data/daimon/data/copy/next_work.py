@@ -11,12 +11,16 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from datetime import date, datetime, timedelta
+from typing import Literal
 
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import RoomKey, SourceId, TenantId
+from daimon.data.copy import review
 from daimon.data.copy.lease import Leased
 from daimon.data.copy.publication import KNOWN_KINDS
+from daimon.data.copy.review import SETTLE, ReviewDay
 from daimon.data.copy.state import (
+    FAIL_PAUSE,
     MARK_WAIT,
     MARK_WAIT_MAX,
     REWALK_DAYS,
@@ -68,9 +72,10 @@ _SCHEDULE = (
 )
 #: A mark `m` may be tried at `:now` (`Mark.due`; `data.due_sources` holds the same rule).
 _MARK_WAITED = (
-    "(m.refusals < 2 OR m.refused_at IS NULL OR m.refused_at + make_interval(secs => "
+    f"(m.refusals < {FAIL_PAUSE} AND (m.refusals < 2 OR m.refused_at IS NULL OR "
+    "m.refused_at + make_interval(secs => "
     f"least({MARK_WAIT_MAX.total_seconds()}, {MARK_WAIT.total_seconds()} "
-    "* power(2, m.refusals - 2))) <= :now)"
+    "* power(2, m.refusals - 2))) <= :now))"
 )
 #: A mark of a room the bot can read, of a kind this copy settles, not skipped, and due
 #: (`Mark.due`): deleted threads first, then whole-room deletes, days, whole-room edits.
@@ -283,6 +288,20 @@ class NextWork(Leased):
         async with self._begin(lease.tenant) as conn:
             found = await first_row(conn, _SweepDay, _NEXT_SWEEP, args)
         return None if found is None else (found, found.day)
+
+    async def next_review(
+        self, lease: Lease, skip: Collection[str]
+    ) -> ReviewDay | Literal["settle"] | None:
+        """The held days' next unit, once nothing else is due: an approved day to read again,
+        of a room not skipped, else `settle` when it would remove a day and this run has not
+        skipped it (`SETTLE`); else None."""
+        async with self._begin(lease.tenant) as conn:
+            day = await review.to_confirm(conn, lease.source, sorted(skip))
+            if day is not None:
+                return day
+            if SETTLE in skip:
+                return None
+            return "settle" if await review.settle_due(conn, lease.source) else None
 
     async def next_stored_day(
         self, lease: Lease, channel_id: str, after: date | None

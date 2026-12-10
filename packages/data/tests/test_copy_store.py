@@ -40,7 +40,7 @@ from daimon.data.copy import (
     Worker,
     publish,
 )
-from daimon.data.copy.publication import KNOWN_KINDS
+from daimon.data.copy.publication import HELD_KINDS, KNOWN_KINDS
 from daimon.data.demo_chat import DEMO_CHAT
 from daimon.data.marks import MarkIn, hold_work, write_marks
 from daimon.data.runners import RUNNERS
@@ -100,10 +100,12 @@ async def test_a_mark_of_a_kind_this_copy_does_not_know_is_owed_not_an_error(
 ) -> None:
     """A later version may write a kind of mark this copy does not settle: a run and `debts`
     read past it, it stays owed with its kind named, it does not make the source due, and
-    `publish` refuses. The kinds this copy settles are the migration's, and the chat process
-    writes only those."""
-    kinds = load_migration("copy_work").MARK_KINDS
-    assert {k.strip(" '") for k in kinds.strip("()").split(",")} == KNOWN_KINDS
+    `publish` refuses. Every kind the store takes is in exactly one class: settled by the copy
+    (the only kinds the chat process writes) or set aside (`review`, the copy's own hold);
+    any other is a later version's."""
+    kinds = load_migration("delete_review").MARK_KINDS
+    taken = {k.strip(" '") for k in kinds.strip("()").split(",")}
+    assert KNOWN_KINDS.isdisjoint(HELD_KINDS) and taken == KNOWN_KINDS | HELD_KINDS
     assert set(get_args(MarkKind.__value__)) == KNOWN_KINDS
     await copied(env)
     check = "ALTER TABLE data.day_marks {} CONSTRAINT day_marks_kind_check"
@@ -532,8 +534,8 @@ async def test_a_retired_or_disabled_source_is_never_due(env: CopyEnv) -> None:
 
 
 #: (refusals, minutes since the last refusal): the second refusal waits a minute, each next
-#: one twice as long, never more than fifteen.
-WAKES = ((0, None), (1, 0), (2, 0.5), (2, 1), (3, 1.5), (3, 2), (6, 14.5), (60, 15))
+#: one twice as long, never more than fifteen; the twelfth waits for an operator.
+WAKES = ((0, None), (1, 0), (2, 0.5), (2, 1), (3, 1.5), (3, 2), (6, 14.5), (11, 15), (12, 15))
 
 
 async def test_a_refused_mark_wakes_by_one_rule_in_python_the_choice_and_due_sources(
@@ -636,6 +638,12 @@ UNFENCED = {
     "next_sweep": "reads only",
     "position": "reads only",
     "positions_of": "reads only",
+    "next_review": "reads only",
+    "stopped": "reads the credential's stop, which belongs to no source",
+    "stop": "the credential's stop, in its own table: writes no row of the copy",
+    "bot_id_wait": "reads the credential's stop and back-off, which belong to no source",
+    "bot_id_failed": "the credential's back-off, in its own table: writes no row of the copy",
+    "bot_id_ok": "the credential's back-off, in its own table: writes no row of the copy",
 }
 _WRITE = ("INSERT", "UPDATE", "DELETE")
 
@@ -734,16 +742,17 @@ def test_resolve_narrow_is_called_only_from_listed_places() -> None:
 
 
 def test_every_debt_writer_holds_the_work_row() -> None:
-    """Every SQL constant of the store's modules (`STORE_PARTS`) or `days.py` that writes a debt
-    table (marks, pending threads, listing rows, the work row, positions) is used only by a
-    Store method that opens `_fenced` (or `take` and `release`, whose own statement holds the
-    work row), by `_stamp`, which only fenced methods call, or by a `days.py` function, which
-    only fenced methods (and `delete_room` alone of them for `delete_room_rows`) call. It does
-    not check SQL run outside these modules."""
+    """Every SQL constant of the store's modules (`STORE_PARTS`), `days.py` or `review.py` that
+    writes a debt table (marks, pending threads, listing rows, the work row, positions) is used
+    only by a Store method that opens `_fenced` (or `take` and `release`, whose own statement
+    holds the work row), by `_stamp`, which only fenced methods call, or by a function of
+    `days.py` or `review.py`, which only fenced methods (and `delete_room` alone of them for
+    `forget_room`) call. It does not check SQL run outside these modules."""
     store_sql: dict[str, str] = {}
     for part in STORE_PARTS:
         store_sql |= _sql_constants(ast.parse(Path(inspect.getfile(part)).read_text()))
     days = ast.parse((COPY / "days.py").read_text())
+    review = ast.parse((COPY / "review.py").read_text())
     debt = (
         "data.day_marks",
         "data.pending_threads",
@@ -753,14 +762,27 @@ def test_every_debt_writer_holds_the_work_row() -> None:
     )
     writers = {
         k
-        for k, v in (store_sql | _sql_constants(days)).items()
+        for k, v in (store_sql | _sql_constants(days) | _sql_constants(review)).items()
         if v.lstrip("( ").upper().startswith(_WRITE) and any(t in v for t in debt)
     }
-    day_fns = {n.name for n in days.body if isinstance(n, ast.AsyncFunctionDef)}
     methods = _store_methods()
 
     def names(fn: ast.AST) -> set[str]:
-        return {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+        """The names `fn` reads, and the functions it calls by a module's name."""
+        called = {
+            c.func.attr
+            for c in ast.walk(fn)
+            if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+            if isinstance(c.func.value, ast.Name) and c.func.value.id == "review"
+        }
+        return called | {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+
+    day_fns = {n.name for n in days.body if isinstance(n, ast.AsyncFunctionDef)}
+    review_fns = [n for n in review.body if isinstance(n, ast.AsyncFunctionDef)]
+    while grown := {f.name for f in review_fns if names(f) & (writers | day_fns)} - day_fns:
+        day_fns |= (
+            grown  # the review functions that write a debt table, themselves or through another
+        )
 
     for name, fn in methods.items():
         if name != "_stamp" and names(fn) & (writers | day_fns):
@@ -771,4 +793,8 @@ def test_every_debt_writer_holds_the_work_row() -> None:
         if any(isinstance(c, ast.Attribute) and c.attr == "_stamp" for c in ast.walk(f))
     ]
     assert stampers and all("_fenced" in _opens(methods[c]) for c in stampers), stampers
-    assert [c for c, f in methods.items() if "delete_room_rows" in names(f)] == ["delete_room"]
+    assert [c for c, f in methods.items() if "forget_room" in names(f)] == ["delete_room"]
+    assert {c for c, f in methods.items() if names(f) & {"confirm", "settle"}} == {
+        "review_gone",
+        "review_settle",
+    }

@@ -36,8 +36,8 @@ from daimon.data.copy import (
     no_pause,
 )
 from daimon.data.marks import MarkIn, write_marks
-from daimon.data.store import stored_records, use_role_prefix
-from daimon.testing.copy_env import SETTINGS, TOKEN, Clock, Killed
+from daimon.data.store import use_role_prefix
+from daimon.testing.copy_env import SETTINGS, TOKEN, Clock, Killed, shown_records
 from daimon.testing.data_world import DataDb, add_workspace
 from daimon.testing.discord_standin import BOT, GUILD, WorldServer, make_app
 from pydantic import SecretStr
@@ -270,9 +270,10 @@ class DiscordEnv:
         return None if row is None else ParentListing.model_validate(row, from_attributes=True)
 
     async def stored(self) -> dict[str, str]:
-        """Every day the store holds for the source: `room@day` to its text."""
+        """Every day the store holds for the source but those held for review: `room@day` to
+        its text."""
         async with self.app.begin() as conn:
-            rows = await stored_records(conn, self.tenant, self.lease_source())
+            rows = await shown_records(conn, self.tenant, self.lease_source())
         return {f"{r.payload['room']}@{r.payload['day']}": "".join(r.body) for r in rows}
 
     async def take(self, name: str = "held") -> Lease | None:

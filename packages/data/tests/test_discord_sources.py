@@ -153,16 +153,20 @@ async def test_starting_again_with_a_room_left_out_never_leaves_its_days(
 ) -> None:
     """A copy holds Discord's answer for #team's second day (its first is stored); `start`
     again leaves #team out: the copy commits nothing more and no day of #team stays, then or
-    later, readable yet or not."""
+    later, readable yet or not. The command is its own approval: it says what it removed, and
+    nothing is left held for review."""
     await env.sql("UPDATE data.sources SET publication = :p WHERE id = :s", p=publication_now)
     team = discord_room(GUILD, ROOM)
     hold = At("commit", nth=2, when=lambda i: str(i["room"]).endswith(f":{ROOM}"))
     task = asyncio.create_task(env.once(env.worker("A", pause=hold)))
     await hold.reached.wait()
     assert [k for k in await env.stored() if k.startswith(team + "@")]
+    stored = len([k for k in await env.stored() if k.startswith(team)])
     out = await say_start(env, "team")
     assert "  #team  (private, left out)" in out
+    assert words.removed_line("team", stored) in out
     assert not [k for k in await env.stored() if k.startswith(team)]
+    assert await env.value("SELECT count(*) FROM data.review_candidates WHERE source_id = :s") == 0
     hold.go.set()
     assert await task == "lost"
     await env.until_done()
@@ -488,7 +492,8 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     """Each pair that can hold at once: a source an operator stopped over all, then off, a
     first copy lists its held rooms, waiting over catching up, a running re-check is not up to
     date, a started source says "not yet readable" over each state, and no stored run result
-    changes the answer."""
+    changes the answer. A bot token Discord refused is `stopped` over days held for review,
+    which are `waiting` over what is owed."""
     held = replace(_NONE, parents=(_HELD_PARENT,))
     first = replace(held, first_copy=True)
     never = replace(_NONE, first_copy=None)
@@ -507,6 +512,11 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     assert state_of("started", False, replace(_NONE, pending=1)) == "catching_up"
     assert state_of("started", False, _NONE) == "up_to_date"
     assert state_of("started", False, replace(_NONE, refused_threads=("399",))) == "waiting"
+    in_review = replace(_NONE, marks=(_MARK,), in_review=3)
+    assert state_of("started", False, in_review, credential_stopped=True) == "stopped"
+    assert state_of("started", False, in_review) == "waiting"
+    assert state_of("started", False, replace(in_review, in_review=0)) == "catching_up"
+    assert state_of("started", False, replace(_NONE, in_review=3)) == "waiting"
     unknown = replace(_NONE, unknown_kinds=("held",))
     assert state_of("started", False, unknown) == "stopped" and not unknown.publishable()
     assert unknown.stop_line() == (
@@ -744,7 +754,12 @@ def _commands_with_guild_and_tenant() -> list[str]:
 
 
 #: What a command needs besides its options.
-_ARGUMENTS: dict[str, list[str]] = {"word-handling": ["plain"], "scrub": ["--user", "1"]}
+_ARGUMENTS: dict[str, list[str]] = {
+    "word-handling": ["plain"],
+    "scrub": ["--user", "1"],
+    "approve-delete": ["--set", "0123456789abcdef"],
+    "retry": ["--room", "1"],
+}
 
 
 class _Opened(Exception):

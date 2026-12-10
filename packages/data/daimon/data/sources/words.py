@@ -96,6 +96,100 @@ def hidden(days: int, rooms: int) -> str | None:
     return f"{' and '.join(parts)} {verb} hidden until read again."
 
 
+def credential_refused(credential: str, since: datetime | None) -> str:
+    """Discord refused the bot's token: nothing is copied until an operator replaces it and
+    clears the stop, which names the token by its fingerprint."""
+    when = "" if since is None else f" on {since:%d %b %H:%M} UTC"
+    return (
+        f"Discord refused the bot's token{when}, so no server is copied. Put a new bot token "
+        f"in place, then: daimon sources clear-stop --credential {credential}"
+    )
+
+
+def credential_stopped(credential: str) -> list[str]:
+    """What `clear-stop` says when it lifted the stop."""
+    return [f"The bot's token {credential} is no longer stopped. Copying starts again."]
+
+
+def credential_not_stopped(credential: str) -> list[str]:
+    return [f"The bot's token {credential} is not stopped; nothing changed."]
+
+
+def review_line(guild: str, n: int, limit: int, digest: str) -> str:
+    """Held days beyond the delete limit: what to approve, and the command."""
+    held = _days(n)
+    verb = "is" if n == 1 else "are"
+    return (
+        f"{held} Discord no longer shows {verb} hidden and kept: more than the {limit} the "
+        f"copy removes by itself. See them: {_command('review', guild)} "
+        f"Remove them: {_command('approve-delete', guild)} --set {digest}"
+    )
+
+
+def review_removing(n: int) -> str:
+    """Held days within the delete limit, which the copy removes at its next pass."""
+    verb = "is" if n == 1 else "are"
+    return f"{_days(n)} Discord no longer shows {verb} hidden, and removed at the next pass."
+
+
+def paused_line(guild: str, name: str, day: date, channel_id: str) -> str:
+    """A day Discord refused too many times in a row: it waits for an operator."""
+    return (
+        f"{name}: Discord refused to read {day:%d %b %Y} too many times, so the copy stopped "
+        f"asking. Try again: {_command('retry', guild)} --room {channel_id}"
+    )
+
+
+def review_lines(guild: str, days: Sequence[tuple[str, date, str]], digest: str) -> list[str]:
+    """What `review` shows: each held room with its days, and the command to remove them.
+    `days` is (room name, day, why) per held day."""
+    if not days:
+        return [f"Server {guild} has no days held for review."]
+    out = [f"Server {guild}: {_days(len(days))} Discord no longer shows are hidden and kept."]
+    rooms: dict[str, list[str]] = {}
+    for name, day, why in days:
+        rooms.setdefault(name, []).append(f"{day:%d %b %Y} ({_WHY[why]})")
+    for name, held in rooms.items():
+        out.append(f"  #{name}: {', '.join(held)}")
+    out.append(f"Remove them: {_command('approve-delete', guild)} --set {digest}")
+    out.append("The copy reads each day once more first, and keeps any it finds.")
+    return out
+
+
+def approve_lines(guild: str, done: str) -> list[str]:
+    """What `approve-delete` says, by what it did (`daimon.data.copy.review.Approval`)."""
+    match done:
+        case "approved":
+            return [
+                f"Server {guild}: the held days are removed at the copy's next pass, once it "
+                "reads each again and Discord still does not show it."
+            ]
+        case "changed":
+            return [
+                f"Server {guild}: the held days changed since you looked. Nothing was approved.",
+                f"See them again: {_command('review', guild)}",
+            ]
+        case "nothing":
+            return [f"Server {guild} has no days held for review."]
+        case _:
+            return [f"Server {guild} is being purged or was purged. Nothing was approved."]
+
+
+def retried(guild: str, n: int) -> list[str]:
+    """What `retry` says: how many paused days it lets the copy try again."""
+    if not n:
+        return [f"Server {guild} has no day the copy stopped asking for in that room."]
+    return [f"Server {guild}: the copy tries {_days(n)} again at its next pass."]
+
+
+_WHY: Final[Mapping[str, str]] = {
+    "between": "no messages now",
+    "after_last": "after the room's last message",
+    "empty_day": "no messages now",
+    "room_gone": "the room is gone",
+}
+
+
 def changes_now(n: int) -> str:
     return f"{n} change{'' if n == 1 else 's'} to read now."
 
@@ -392,8 +486,11 @@ def _notes(channel: Channel, excluded: frozenset[str]) -> list[str]:
     return notes
 
 
-def plan_lines(plan: SourcePlan, *, readable: bool) -> list[str]:
-    """What `start` shows: each room, and what happens next."""
+def plan_lines(
+    plan: SourcePlan, *, readable: bool, removed: Mapping[str, int] | None = None
+) -> list[str]:
+    """What `start` shows: each room, what happens next, and the stored days removed from each
+    room newly left out (`removed`, by channel id)."""
     g = plan.guild_id
     name = plan.guild_name or "Server"
     out = [f"{name} ({g}): {len(plan.copied())} of {len(plan.channels)} rooms will be copied"]
@@ -405,12 +502,20 @@ def plan_lines(plan: SourcePlan, *, readable: bool) -> list[str]:
             "People cannot read the copy until the bot has Server Members turned on in the "
             "Discord developer portal."
         )
+    names = {c.id: c.name for c in plan.channels}
+    for channel_id, n in sorted((removed or {}).items()):
+        out.append(removed_line(names.get(channel_id, channel_id), n))
     if readable:
         out.append("People can read the copy as Discord lets each of them read the room.")
     else:
         out.append("Copying now. Nobody can read the copy until you publish it.")
     out.append(f"See how far it got: {_command('status', g)}")
     return out
+
+
+def removed_line(room: str, n: int) -> str:
+    """A room an operator left out, and the stored days that went with it."""
+    return f"Removed {_days(n)} of #{room} from the copy."
 
 
 def unknown_rooms(guild: str, names: Sequence[str]) -> list[str]:
@@ -450,6 +555,11 @@ def not_published(status: SourceStatus) -> list[str]:
             return [
                 f"{head} the first copy is still running.",
                 f"See how far it got: {_command('status', g)}",
+            ]
+        case "waiting" if not status.held:
+            return [
+                f"{head} {_days(status.in_review)} Discord no longer shows are held.",
+                f"See them: {_command('review', g)}",
             ]
         case "waiting":
             return [

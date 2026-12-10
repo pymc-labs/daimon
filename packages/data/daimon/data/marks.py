@@ -5,8 +5,10 @@ bulk, or a thread or channel was deleted (`daimon.adapters.discord.data_changes`
 a row of `data.day_marks` on every source that copies the server, in one transaction per
 server. From that commit the reading policy hides a delete, a whole-room delete and a removed
 thread; an edit leaves the old words readable until the copy reads the day again
-(`daimon.data.copy`). `write_marks` is the chat process's writer of a fresh mark and
-`hide_named_days` a scrub's (`daimon.data.sources.scrub`); the copy writes only a refused one.
+(`daimon.data.copy`). `write_marks` is the chat process's writer of a fresh mark,
+`hide_named_days` a scrub's (`daimon.data.sources.scrub`) and `hold_for_review` the copy's own
+hold on a day it no longer finds (`daimon.data.copy.review`); otherwise the copy writes only a
+refused one.
 
 What the copy's scheduler is handed, whole: a new row has `seq = nextval('data.change_seq')`,
 `refusals` 0 from the column's default, and NULL `refused_at`, `walk_seq` and `walked_through`;
@@ -107,6 +109,12 @@ _UPSERT = (
     "CAST(:k AS text[])) AS m(c, d, k) ORDER BY c, k, d "
     "ON CONFLICT (source_id, channel_id, kind, day) DO UPDATE SET seq = nextval('data.change_seq')"
 )
+#: The copy's hold on each day, in key order; a day already held keeps its mark as it is.
+_HOLD = (
+    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
+    "SELECT :s, :t, c, d, 'review' FROM unnest(CAST(:c AS text[]), CAST(:d AS date[])) "
+    "AS m(c, d) ORDER BY c, d ON CONFLICT (source_id, channel_id, kind, day) DO NOTHING"
+)
 
 
 class _Held(BaseModel):
@@ -197,3 +205,16 @@ async def hide_named_days(conn: AsyncConnection, tenant: TenantId, person_key: s
     unlike `write_marks`: it only hides, and a copy that is off reads nothing again until it
     is on. Returns how many days it marked."""
     return len(await all_rows(conn, _Held, _HIDE_NAMED, {"t": tenant, "k": person_key}))
+
+
+async def hold_for_review(
+    conn: AsyncConnection, tenant: TenantId, source: SourceId, days: Sequence[tuple[str, date]]
+) -> None:
+    """A `review` mark on each day (channel and day) of the source, so the reading policy
+    hides it from this commit: the copy's hold on a stored day Discord no longer shows. The
+    caller holds the source's work row under its lease (or raised the lease's number), and
+    lists the days in `daimon.data.copy.review.stage`."""
+    if not days:
+        return
+    args = {"s": source, "t": tenant, "c": [c for c, _ in days], "d": [d for _, d in days]}
+    await conn.execute(text(_HOLD), args)

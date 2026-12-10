@@ -32,8 +32,9 @@ type Kind = Literal["copy", "new", "daily"]
 """The kinds of work under the marks, which take turns (`source_work.served`): rooms not yet
 copied, parents owing a listing and found threads; rooms whose newest message moved; the
 daily re-check of the last days, and the slow sweep of older stored days."""
-type RunEnd = Literal["done", "held", "continue", "lost", "refused_page", "off"]
-"""How a run ended; logged, never stored."""
+type RunEnd = Literal["done", "held", "continue", "lost", "refused_page", "off", "stopped"]
+"""How a run ended; logged, never stored. `stopped`: Discord refused the bot's credential
+(`daimon.data.copy.stop`)."""
 type HeldReason = Literal["refused", "not_readable", "paging_stuck"]
 """Why a parent's listing of archived threads is still owed."""
 type RoomState = Literal["scanning", "scanned", "cannot_read"]
@@ -70,6 +71,9 @@ MARK_CAP: Final = 8
 #: refusal after, to `MARK_WAIT_MAX`.
 MARK_WAIT: Final = timedelta(minutes=1)
 MARK_WAIT_MAX: Final = timedelta(minutes=15)
+#: A mark Discord refused this many times in a row waits for an operator (`daimon sources
+#: retry`), still owed and still hiding what it hid.
+FAIL_PAUSE: Final = 12
 #: Pages of a parent's archived threads one unit reads; the next unit goes on from there.
 LIST_PAGES: Final = 10
 #: The slow sweep reads one stored day older than the re-check's window after this many of the
@@ -278,12 +282,20 @@ class Mark(_Row):
     def due(self, now: datetime) -> bool:
         """Whether it may be tried now: never refused, refused once (the run that was refused
         skips its room), or past its wait, `MARK_WAIT` from the second refusal, doubling to
-        `MARK_WAIT_MAX` (`data.due_sources` and the store's choice hold the same rule)."""
+        `MARK_WAIT_MAX`, and not `paused` (`data.due_sources` and the store's choice hold the
+        same rule)."""
+        if self.paused:
+            return False
         if self.refusals < 2 or self.refused_at is None:
             return True
         doublings = min(self.refusals - 2, 10)  # 1,024 minutes is past the cap already
         wait = min(MARK_WAIT_MAX, MARK_WAIT * (1 << doublings))
         return self.refused_at + wait <= now
+
+    @property
+    def paused(self) -> bool:
+        """Refused `FAIL_PAUSE` times in a row: tried again only once an operator says so."""
+        return self.refusals >= FAIL_PAUSE
 
     @property
     def whole(self) -> bool:
@@ -340,6 +352,10 @@ class Debts:
     unknown_kinds: tuple[str, ...] = ()
     """Kinds of mark a later version wrote that this copy cannot settle: owed, never cleared
     here, so nothing publishes past them."""
+    in_review: int = 0
+    """Stored days held for review (`data.review_candidates`): hidden, and removed only by the
+    delete limit or an operator's approval (`daimon.data.copy.review`). Not a debt: the copy
+    owes Discord nothing for them, and a held day stays hidden after a publication."""
 
     def none(self) -> bool:
         """Up to date: nothing is owed (the first copy is not a debt)."""
@@ -365,6 +381,10 @@ class Debts:
         if self.unknown_kinds:
             return _UNKNOWN_KINDS
         return _NO_ROOM_READ if self.no_room_read else None
+
+    def paused(self) -> tuple[Mark, ...]:
+        """The marks that wait for an operator (`Mark.paused`)."""
+        return tuple(m for m in self.marks if m.paused)
 
     def held(self) -> bool:
         """Whether something Discord refused or holds back is owed: a parent's listing held

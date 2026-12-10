@@ -1,15 +1,18 @@
 """One run of a Discord source: the order of work every runner keeps, done through
 `DiscordClient`, every write through the copy's `Store`, each fenced.
 
-Only Discord's "channel gone" (10003) removes a room: on a room's messages, on the check of a
-deleted thread, on an owing parent missing from the inventory. Discord's no access (50001 or
-50013) to a server-wide question stops the whole source (`Store.cannot_read_server`); to a
-room, the room is `cannot_read` (`Store.cannot_read`) and nothing else is written for it. Any
-other refusal leaves a debt for exactly what was refused (a day's mark with when, a found
-thread still pending, a mark kept, a parent's listing still owed). Either way the room is
-skipped for the rest of the run, which ends `held`. Absence from a listing is never evidence
-(`formal/data_copy/CopyLease.tla`, `NoDeleteWithoutEvidence`, `ThreadNeverLost`,
-`DeletedThreadHidden`).
+Only Discord's "channel gone" (10003) removes a room, and its days are held for review, never
+deleted at once (`daimon.data.copy.review`): on a room's messages, on the check of a deleted
+thread, on an owing parent missing from the inventory. An approved held day is read again
+before it goes: found, it is written back; gone, its approval is confirmed.
+
+Discord's no access (50001 or 50013) to a server-wide question stops the whole source
+(`Store.cannot_read_server`); to a room, the room is `cannot_read` (`Store.cannot_read`) and
+nothing else is written for it. Any other refusal leaves a debt for exactly what was refused (a
+day's mark with when, a found thread still pending, a mark kept, a parent's listing still owed).
+Either way the room is skipped for the rest of the run, which ends `held`. Absence from a
+listing is never evidence (`formal/data_copy/CopyLease.tla`, `NoDeleteWithoutEvidence`,
+`ThreadNeverLost`, `DeletedThreadHidden`).
 
 Each step is one unit the order of work chooses (`choose`), written with its stamp. A scan
 reads a room the store records `scanning`, listed or not, one day on at a time; its last write
@@ -77,6 +80,7 @@ from daimon.data.copy import (
     ParentListing,
     PendingThread,
     Position,
+    ReviewDay,
     RunDeps,
     RunView,
     Step,
@@ -245,6 +249,8 @@ class DiscordRun:
                 await self._scan(room, pos, thread=found, listed=listed, backfill=step.copying)
             case Step(kind="rewalk", position=Position() as pos, day=date() as day):
                 await self._rewalk_day(pos, day, inv)
+            case Step(kind="review_read", held=ReviewDay() as held):
+                await self._read_held(held)
             case _:
                 raise ValueError(f"a step the order of work does not make: {step.kind}")
 
@@ -579,6 +585,26 @@ class DiscordRun:
             await self._refusal(error, room, partial(self._commit, refused), again=again)
             return
         await self._commit(self._write("rewalk", room, day, messages, seq))
+
+    async def _read_held(self, held: ReviewDay) -> None:
+        """An approved held day read again: found, it is written back by the one day writer,
+        which ends its hold; empty or gone (10003), its approval is confirmed; refused, it stays
+        held and approved and its room is skipped for the rest of the run."""
+        lease = self.deps.lease
+        room = Room(held.room, holder_of(held.room), held.channel_id, held.room, None)
+        seq = await self.store.next_seq()
+        try:
+            messages = await self._one_day(room, held.day)
+        except Gone:
+            messages = ()
+        except Refused:
+            self.skip.add(held.channel_id)
+            await self.store.ended_unit(lease)
+            return
+        if messages:
+            await self._commit(self._write("mark", room, held.day, messages, seq))
+        else:
+            await self.store.review_gone(lease, held)
 
     # --- threads -----------------------------------------------------------------------
 

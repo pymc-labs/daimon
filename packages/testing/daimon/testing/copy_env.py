@@ -19,18 +19,35 @@ from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.ids import RoomKey, SourceId, TenantId
 from daimon.data.copy import Debts, PausePoint, RunEnd, Store, Worker, debts
 from daimon.data.marks import MarkIn, write_marks
-from daimon.data.store import stored_records
+from daimon.data.store import StoredRecord, stored_records
 from daimon.testing.copy_runner import runner_for
 from daimon.testing.copy_world import GUILD, Provider
 from daimon.testing.data_world import add_workspace, main_publishes
 from pydantic import SecretStr
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 _DB = {"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}}
 _STORE = {"data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"}}
 #: A deployment with a data store and Demo chat set nowhere: each workspace's own row decides.
 SETTINGS = Settings.model_validate(_DB | _STORE)
+_HELD = (
+    "SELECT r.payload->>'room', c.day FROM data.review_candidates c "
+    "JOIN data.records r ON r.id = c.record_id WHERE c.source_id = :s"
+)
+_HELD_IDS = "SELECT record_id FROM data.review_candidates WHERE source_id = :s"
+
+
+async def shown_records(
+    conn: AsyncConnection, tenant: TenantId, source: SourceId
+) -> list[StoredRecord]:
+    """Every record the source stores but those held for review, in the caller's
+    transaction."""
+    rows = await stored_records(conn, tenant, source)
+    held = set((await conn.execute(text(_HELD_IDS), {"s": source})).scalars())
+    return [r for r in rows if r.id not in held]
+
+
 #: A made-up bot token: no request leaves the process.
 TOKEN = SecretStr("not-a-real-token")
 
@@ -105,9 +122,11 @@ class CopyEnv:
     source: SourceId
     world: Provider = field(default_factory=Provider)
     clock: Clock = field(default_factory=Clock)
+    store_type: type[Store] = Store
+    """The store every worker of this source uses: a test's unsafe variant replaces it."""
 
     def store(self, *, now: bool = True) -> Store:
-        return Store(self.app, SETTINGS, now=self.clock.now if now else None)
+        return self.store_type(self.app, SETTINGS, now=self.clock.now if now else None)
 
     def worker(
         self, name: str = "w1", *, budget: float = 600.0, hold: Hold | None = None
@@ -182,15 +201,24 @@ class CopyEnv:
         )
 
     async def stored(self) -> dict[tuple[RoomKey, date], list[str]]:
-        """Every day the store holds for the source, by room and day."""
+        """Every day the store holds for the source but those held for review (`held`), by
+        room and day."""
         async with self.app.begin() as conn:
-            rows = await stored_records(conn, self.tenant, self.source)
+            rows = await shown_records(conn, self.tenant, self.source)
         return {
             (RoomKey(str(r.payload["room"])), date.fromisoformat(str(r.payload["day"]))): list(
                 r.body
             )
             for r in rows
         }
+
+    async def held(self) -> set[tuple[RoomKey, date]]:
+        """The stored days held for review: hidden, and kept until the delete limit or an
+        operator lets them go."""
+        async with self.app.begin() as conn:
+            await scope(conn, self.tenant)
+            got = await conn.execute(text(_HELD), {"s": self.source})
+            return {(RoomKey(room), day) for room, day in got.tuples()}
 
     async def debts(self) -> Debts:
         async with self.app.begin() as conn:

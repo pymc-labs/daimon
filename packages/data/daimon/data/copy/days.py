@@ -1,31 +1,26 @@
-"""A day of the copy in the store: its record id, its write in a run's transaction, the one
-physical delete of stored days and a room's removal.
+"""A day of the copy in the store: its record id, its write in a run's transaction and a
+room's removal.
 
 Every function here runs in the caller's transaction, which must hold the source's work row:
 `Store` opens it fenced (`Store._fenced`) and calls these, so a run that lost its lease writes
-nothing. Every physical delete of a stored day goes through `delete_days`; a room's whole
-removal through `delete_room_rows`, which only Discord's 10003 (or an operator leaving the room
-out) calls.
+nothing. A stored day Discord's answer says is gone is never deleted here: it is held for
+review (`daimon.data.copy.review.stage`), hidden from that commit, and a day read again and
+found is written back and no longer held. A room's removal is `forget_room`, which only
+Discord's 10003 (or an operator leaving the room out) calls.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from daimon.core.data_store.query import all_rows
 from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.ids import RecordId, RoomKey, SourceId, TenantId
+from daimon.data.copy.review import StageWhy, restore, stage
 from daimon.data.copy.state import DayWrite, Lease, WrongDay
 from daimon.data.engine.flush import record_id
-from daimon.data.store import (
-    delete_records,
-    hold_gate,
-    replace_record,
-    stored_record,
-    write_record,
-)
+from daimon.data.store import hold_gate, replace_record, stored_record, write_record
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -89,9 +84,10 @@ _ROOM_POSITIONS = (
 _ROOM_PENDING = (
     "DELETE FROM data.pending_threads WHERE source_id = :s AND (thread_id = :c OR parent_id = :c)"
 )
+#: The room's marks but the holds on its days, which go only with the days.
 _ROOM_MARKS = (
     "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = ANY(:c) "
-    "AND (CAST(:q AS bigint) IS NULL OR seq < CAST(:q AS bigint))"
+    "AND kind <> 'review' AND (CAST(:q AS bigint) IS NULL OR seq < CAST(:q AS bigint))"
 )
 _ROOM_LISTING = "DELETE FROM data.parent_listings WHERE source_id = :s AND parent_id = :c"
 
@@ -102,29 +98,13 @@ class _Channel(BaseModel):
     channel_id: str
 
 
-async def delete_days(conn: AsyncConnection, tenant: TenantId, ids: Sequence[RecordId]) -> int:
-    """The one physical delete of stored days: every path that removes a day comes here."""
-    if not ids:
-        return 0
-    return await delete_records(conn, tenant, ids)
-
-
 _DAYS_AFTER = (
     "SELECT id FROM data.records WHERE source_id = :s AND payload->>'room' = :k "
     "AND payload->>'day' > :d"
 )
 
 
-async def delete_days_after(
-    conn: AsyncConnection, tenant: TenantId, source: SourceId, room: RoomKey, day: date
-) -> int:
-    """The room's stored days after `day`, its last day as read now: they hold nothing now."""
-    args = {"s": source, "k": room, "d": day.isoformat()}
-    after = await all_rows(conn, _Day, _DAYS_AFTER, args)
-    return await delete_days(conn, tenant, [d.id for d in after])
-
-
-async def delete_room_rows(
+async def forget_room(
     conn: AsyncConnection,
     tenant: TenantId,
     source: SourceId,
@@ -132,64 +112,68 @@ async def delete_room_rows(
     room: RoomKey,
     *,
     seq: int | None = None,
-) -> int:
+) -> list[RecordId]:
     """A room gone, in the caller's transaction, which must hold the source's work row (a
-    fenced write, or one that raises the lease's number): its days and its threads' days, its
-    and its threads' positions, its pending threads, its and its threads' marks (only those
-    older than `seq` when given) and its listing row. Returns the days deleted."""
+    fenced write, or one that raises the lease's number): its days and its threads' days held
+    for review, its and its threads' positions, its pending threads, its and its threads'
+    marks but the holds (only those older than `seq` when given) and its listing row deleted.
+    Returns the ids of its stored days."""
     args = {"s": source, "c": channel_id, "u": f"{room}/"}
-    days = await all_rows(conn, _Day, _ROOM_DAYS, args)
-    deleted = await delete_days(conn, tenant, [d.id for d in days])
+    days = [d.id for d in await all_rows(conn, _Day, _ROOM_DAYS, args)]
+    await stage(conn, tenant, source, [(d, "room_gone") for d in days])
     threads = await all_rows(conn, _Channel, _ROOM_POSITIONS, args)
     await conn.execute(text(_ROOM_PENDING), args)
     channels = sorted({channel_id, *(t.channel_id for t in threads)})
     await conn.execute(text(_ROOM_MARKS), {"s": source, "c": channels, "q": seq})
     await conn.execute(text(_ROOM_LISTING), args)
-    return deleted
+    return days
 
 
 async def write_day(
     conn: AsyncConnection, lease: Lease, write: DayWrite, *, at: datetime | None = None
 ) -> None:
-    """One day (`Store.commit_day`): the day written (or deleted when it holds nothing now),
-    stored days in `empty_between` deleted, the day's edit and delete marks older than its read
-    deleted, and on the room's last day the stored days after it deleted (for an empty room,
+    """One day (`Store.commit_day`): the day written (or held for review when it holds nothing
+    now), stored days in `empty_between` held, the day's edit and delete marks older than its
+    read deleted, and on the room's last day the stored days after it held (for an empty room,
     every stored day); then the scan's position and finished thread, or the walk's
-    `walked_through`. The scan's last day records the room
-    `scanned`. A head comes only with the room's last day (`CopyLease.tla`, EarlyHead). A day
-    Discord refused writes only its mark, with when (`at`, the schedule's clock): nothing is
-    deleted and no position moves (the unit's stamp moves the re-check past it)."""
+    `walked_through`. The scan's last day records the room `scanned`. A head comes only with
+    the room's last day (`CopyLease.tla`, EarlyHead). A day Discord refused writes only its
+    mark, with when (`at`, the schedule's clock): nothing is held and no position moves (the
+    unit's stamp moves the re-check past it)."""
     tenant, source = lease.tenant, lease.source
     if write.refused:
         refusal = Refusal(write.channel_id, write.day, "edit", write.read_seq)
         await mark_refused(conn, lease, refusal, at=at)
         return
+    gone: list[tuple[RecordId, StageWhy]] = []
     if not write.position_only:
-        await _put_day(conn, lease, write)
+        if not await _put_day(conn, lease, write):
+            gone.append((day_id(source, write.room, write.day), "empty_day"))
         if write.empty_between is not None:
             lo, hi = write.empty_between
             days = (lo + timedelta(days=i) for i in range((hi - lo).days))
-            gone = [day_id(source, write.room, d) for d in days]
-            await delete_days(conn, tenant, gone)
+            gone.extend((day_id(source, write.room, d), "between") for d in days)
         args = {"s": source, "c": write.channel_id, "d": write.day, "q": write.read_seq}
         await conn.execute(text(_CONSUME_READ), args)
     if write.last:
         after = write.day - timedelta(days=1) if write.position_only else write.day
-        await delete_days_after(conn, tenant, source, write.room, after)
+        args = {"s": source, "k": write.room, "d": after.isoformat()}
+        gone.extend((d.id, "after_last") for d in await all_rows(conn, _Day, _DAYS_AFTER, args))
+    await stage(conn, tenant, source, gone)
     await _move(conn, lease, write)
 
 
-async def _put_day(conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
-    """The day as read now: written, replaced, left alone when unchanged, or deleted. A day
-    rendered here is rendered under the scrub gate, held from before the render to the
-    commit."""
+async def _put_day(conn: AsyncConnection, lease: Lease, write: DayWrite) -> bool:
+    """The day as read now: written, replaced or left alone when unchanged, and no longer held
+    for review; False when it holds nothing now. A day rendered here is rendered under the
+    scrub gate, held from before the render to the commit, so a day found again never brings
+    back a scrubbed name."""
     rid = day_id(lease.source, write.room, write.day)
     record = write.record
     if callable(record):
         record = record(await hold_gate(conn, lease.tenant))
     if record is None:
-        await delete_days(conn, lease.tenant, [rid])
-        return
+        return False
     names = (record.payload.get("room"), record.payload.get("day"), record.payload.get("channel"))
     if (record.id, record.tenant_id, record.source_id) != (rid, lease.tenant, lease.source) or (
         names != (write.room, write.day.isoformat(), write.channel_id)
@@ -200,6 +184,8 @@ async def _put_day(conn: AsyncConnection, lease: Lease, write: DayWrite) -> None
         await write_record(conn, record)
     elif not have.unchanged(record):
         await replace_record(conn, record)
+    await restore(conn, lease.source, rid)
+    return True
 
 
 async def _move(conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:

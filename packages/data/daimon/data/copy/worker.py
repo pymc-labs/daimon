@@ -17,7 +17,9 @@ is worked out from its rows (`debts`). `held` (something refused in this run is 
 and a page that does not advance continue `NEW_EVERY` later; a deadline or a wait continues at
 its time, and a wait of Discord's or the budget's is not cut short by a fresh mark
 (`continue_wait`); a lost lease writes nothing more and leaves the lease to its owner; Demo
-chat off gives the lease back.
+chat off gives the lease back, and so does a credential Discord refused (`stopped`), which
+also stops every later pass, before any request, until an operator clears it
+(`daimon.data.copy.stop`).
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ from daimon.data.copy.state import (
     RunEnd,
     Work,
 )
+from daimon.data.copy.stop import CredentialStopped, fingerprint
 from daimon.data.copy.store import Store
 from pydantic import SecretStr
 from sqlalchemy.exc import DBAPIError
@@ -170,7 +173,7 @@ class Worker:
         """One pass: the first due source this worker can lease, run; `idle` when none, when
         it is stopping, or when the database is not at the version this worker was built
         for. That is said once, by both versions, and the worker goes on waiting for a deploy
-        to match them."""
+        to match them. `stopped`, before any request, while its credential is stopped."""
         heads = await schema_heads(self.store.engine, self.built_for)
         if not heads.match:
             if heads != self._said:
@@ -183,6 +186,8 @@ class Worker:
             self._said = heads
             return "idle"
         self._said = None
+        if await self.store.stopped(fingerprint(self.token)):
+            return "stopped"
         for tenant, source in await self.store.due():
             if self.stopping:
                 break
@@ -239,6 +244,9 @@ class Worker:
         except FeatureOff:
             await self.store.release(lease)
             return "off", None
+        except CredentialStopped:
+            await self.store.release(lease)
+            return "stopped", None
         except DBAPIError as err:
             if not _statement_timeout(err):
                 raise

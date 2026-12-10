@@ -2,9 +2,10 @@
 
 `state_of` is the one place the order of the states lives: retired, purging or purged (an
 operator stopped it, over all else); Demo chat off; not started (no work row); stopped (Discord
-refused the bot the whole server, or it can read no room); the first copy; waiting on Discord
-(a parent's listing held for a reason, or a mark whose read Discord refused); catching up
-(anything else owed); up to date (nothing owed). No run's result is read. Being published is
+refused the bot's credential, refused the bot the whole server, or it can read no room); the
+first copy; waiting (on Discord: a parent's listing held for a reason, or a mark whose read
+Discord refused; or on an operator: days held for review); catching up (anything else owed);
+up to date (nothing owed). No run's result is read. Being published is
 not a state: `readable` sits beside it, so a source not yet readable still says what it owes.
 
 A status is a head line and the lines of each `Part`, one part per concern, each in a slot of
@@ -28,7 +29,7 @@ import structlog
 from daimon.core.config import Settings
 from daimon.core.data_store.failures import log_failure
 from daimon.core.ids import SourceId, TenantId
-from daimon.data.copy import Debts
+from daimon.data.copy import CredentialStop, Debts
 from daimon.data.store import Publication
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -78,7 +79,9 @@ HEAD: Final = "head.state"
 PART_FAILED: Final = "Part of this status could not be read ({slot}). The log says why."
 
 
-def state_of(publication: Publication, off: bool, owed: Debts) -> SourceState:
+def state_of(
+    publication: Publication, off: bool, owed: Debts, *, credential_stopped: bool = False
+) -> SourceState:
     """The first state that holds, in the one fixed order."""
     if publication in CLOSED:
         return publication
@@ -86,11 +89,11 @@ def state_of(publication: Publication, off: bool, owed: Debts) -> SourceState:
         return "off"
     if owed.first_copy is None:
         return "not_started"
-    if owed.stop_line() is not None:
+    if credential_stopped or owed.stop_line() is not None:
         return "stopped"
     if owed.first_copy:
         return "first_copy"
-    if owed.held():
+    if owed.held() or owed.in_review:
         return "waiting"
     if not owed.none():
         return "catching_up"
@@ -110,8 +113,8 @@ class Line:
 @dataclass(frozen=True, slots=True)
 class Context:
     """What every part is given: the caller's transaction, scoped to the source's workspace,
-    the source, what it owes (read once for all parts), and the schedule's clock (`now`, the
-    database's when None)."""
+    the source, what it owes (read once for all parts), the bot credential's stop (read once
+    for every source), and the schedule's clock (`now`, the database's when None)."""
 
     conn: AsyncConnection
     settings: Settings
@@ -123,9 +126,12 @@ class Context:
     """Demo chat is off in the workspace."""
     owed: Debts
     now: datetime | None = None
+    credential: CredentialStop | None = None
+    """The deployment's bot credential, stopped: Discord refused it."""
 
     def state(self) -> SourceState:
-        return state_of(self.publication, self.off, self.owed)
+        stopped = self.credential is not None
+        return state_of(self.publication, self.off, self.owed, credential_stopped=stopped)
 
 
 class Part(Protocol):
