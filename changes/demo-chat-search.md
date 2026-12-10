@@ -3,5 +3,5 @@
   last day. `daimon sources word-handling plain --guild <server id>` makes a server
   match only words as written. A long request is searched by its first part, and the
   answer says so. Every search reads the copy through one protected view, so no
-  step of it runs on a day the person may not read. Search by meaning is off until
-  it reads the copy the same way. The upgrade rewrites the stored chunks once.
+  step of it runs on a day the person may not read. The upgrade rewrites the stored
+  chunks once.
