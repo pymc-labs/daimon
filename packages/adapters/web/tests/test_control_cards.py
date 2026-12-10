@@ -363,12 +363,15 @@ async def test_an_approved_notebook_cards_wake_sends_its_result_then_its_words(
     )
     token = await signed_in(factory, ws.person)
     reached: list[str] = []
+    args = {"slug": "q3-forecast"}
+    described = TABLE["create_notebook_upload_url"]
+    part = described.picked(args)
     bound: dict[str, object] = {
         "digest": 2,
-        "part": None,
-        "revision": TABLE["create_notebook_upload_url"].revision,
+        "part": None if part is None else part.name,
+        "revision": described.revision,
         "rule": "owner",
-        "args": {"slug": "q3-forecast"},
+        "args": args,
     }
     turns.wake_prefix = _stand_in_wake(reached, ran_before=ran_before)
     with one_session():
