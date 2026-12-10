@@ -3,9 +3,12 @@
 `run_service` runs the worker's loop (`Worker.loop`), the heartbeat (`beat`, every
 `BEAT_EVERY` seconds) and each side task as separate asyncio tasks, under `stall_watch`, so a
 callback that blocks the event loop is logged with its stack. On stop it ends the run in flight
-at its next boundary, which gives the lease back (`Worker.stop_now`), gives the run and the
-side tasks `STOP_WAIT` seconds to finish, writes a last beat and returns. A request waits at
-most 30 seconds, so a run ends within that wait.
+at its next boundary, which gives the lease back (`Worker.stop_now`), and gives the run and the
+side tasks `STOP_WAIT` seconds to finish; a request waits at most 30 seconds, so a run ends
+within that wait. What is still running then is cancelled, a lease the store still holds is
+given back, and a last beat is written, each within `CLEANUP_WAIT`, so all of it ends inside
+`STOP_GRACE`, the time Compose waits before it kills the process. The stop's log line says
+whether every lease was given back, as the database answered.
 
 A side task (`SideTask`) is the one way work runs beside the copy loop, never inside it: slow
 work there would freeze the heartbeat and the lease's renewals. It does its blocking work
@@ -45,8 +48,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 
-#: Seconds a stopping worker gives its side tasks to finish their batch.
-STOP_WAIT: Final = 45.0
+#: Seconds Compose waits for a stopping worker before it kills it (`stop_grace_period`).
+STOP_GRACE: Final = 45.0
+#: Of those, the seconds the run in flight and the side tasks get to end by themselves.
+STOP_WAIT: Final = 35.0
+#: The most each step after that takes: cancelling, giving a lease back, the last beat.
+CLEANUP_WAIT: Final = 3.0
 #: The most items a side task's batch holds.
 SIDE_BATCH: Final = 8
 #: Seconds before a side task that raised starts again, doubling each time, up to the most.
@@ -154,9 +161,12 @@ async def run_service(
     side_tasks: Sequence[SideTask] = (),
     beat_every: float = BEAT_EVERY,
     side_retry: float = SIDE_RETRY,
+    stop_wait: float = STOP_WAIT,
+    cleanup_wait: float = CLEANUP_WAIT,
 ) -> None:
     """Run the worker's loop, its heartbeat and `side_tasks` until `stop`; then end the run in
-    flight, give it and the side tasks `STOP_WAIT` seconds to finish, and write a last beat."""
+    flight, give it and the side tasks `stop_wait` seconds to finish, cancel what is left, give
+    back a lease the store still holds and write a last beat, each within `cleanup_wait`."""
     release = current_release()
 
     async def report() -> None:
@@ -185,15 +195,33 @@ async def run_service(
         await stop.wait()
         log.info("data.worker.stopping", name=worker.name)
         worker.stop_now()
-        done, late = await asyncio.wait({loop, *sides}, timeout=STOP_WAIT)
-        for task in late:
+        _, late = await asyncio.wait({loop, *sides}, timeout=stop_wait)
+        for task in (*late, heart):
             task.cancel()
-        await asyncio.gather(*late, return_exceptions=True)
-        heart.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heart
-        await report()
-    log.info("data.worker.stopped", name=worker.name, lease_given_back=loop in done)
+        await asyncio.wait({*late, heart}, timeout=cleanup_wait)
+        given_back = await _give_back(worker.store, cleanup_wait)
+        try:
+            async with asyncio.timeout(cleanup_wait):
+                await report()
+        except Exception as err:
+            log_failure(log, "data.worker.beat_failed", err, name=worker.name)
+    log.info(
+        "data.worker.stopped",
+        name=worker.name,
+        run_cut_short=loop in late,
+        lease_given_back=given_back,
+    )
+
+
+async def _give_back(store: Store, wait: float) -> bool:
+    """Give back each lease `store` still holds, within `wait` each: whether all are."""
+    for lease in list(store.holding.values()):
+        try:
+            async with asyncio.timeout(wait):
+                await store.release(lease)
+        except TimeoutError as err:
+            log_failure(log, "data.copy.release_failed", err, source=str(lease.source))
+    return not store.holding
 
 
 async def _keep_running(task: SideTask, ctx: SideContext, retry: float) -> None:

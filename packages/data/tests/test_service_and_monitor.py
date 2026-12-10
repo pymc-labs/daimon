@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+import yaml
+from daimon.core.audience import scope
 from daimon.core.config import Settings
 from daimon.core.features.registry import FEATURES
 from daimon.core.ids import SourceId, TenantId
@@ -46,6 +48,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from structlog.testing import capture_logs
 
 DATA = Path(__file__).resolve().parents[1] / "daimon" / "data"
+REPO = Path(__file__).resolve().parents[3]
 TEAM, GENERAL = "201", "202"
 TICK = 0.02
 #: How long ago a worker's row says it reported, or last did a unit of work.
@@ -117,7 +120,7 @@ def start(
     engine: AsyncEngine, worker: Worker, side_tasks: Sequence[SideTask] = (), **kw: float
 ) -> Running:
     stop = asyncio.Event()
-    run = run_service(engine, worker, stop, side_tasks=side_tasks, beat_every=TICK, **kw)
+    run = run_service(engine, worker, stop, side_tasks=side_tasks, **{"beat_every": TICK, **kw})
     return Running(stop, asyncio.create_task(run))
 
 
@@ -175,6 +178,46 @@ async def test_stopping_gives_the_lease_back_and_connections_stay_bounded(
     assert [e["lease_given_back"] for e in stopped] == [True]
     assert out["peak"] <= 2
     await engine.dispose()
+
+
+@pytest.mark.parametrize("release_blocked", [False, True], ids=["given_back", "blocked"])
+async def test_a_run_that_does_not_end_in_time_is_cut_short_and_its_lease_given_back(
+    env: DiscordEnv, release_blocked: bool
+) -> None:
+    """A run held past the stop's wait is cancelled; the service gives its lease back and
+    writes a last beat, each within its own short wait, and says whether the lease went back
+    as the database answered: a release another session blocks is not."""
+    hold = At("response", nth=2)  # never let go: only the stop's wait ends this run
+    worker = quick(env.worker("w", pause=hold))
+    lease = "SELECT lease_holder FROM data.source_work WHERE source_id = :s"
+    with capture_logs() as logs:
+        quiet = start(env.app, worker, beat_every=600.0, stop_wait=0.1, cleanup_wait=0.5)
+        async with quiet as running:
+            await asyncio.wait_for(hold.reached.wait(), 10)
+            async with env.owner.begin() as conn:
+                await conn.execute(text("DELETE FROM data.worker_beats"))
+            async with env.app.connect() as blocker:
+                if release_blocked:
+                    await scope(blocker, env.tenant)
+                    await blocker.execute(
+                        text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR UPDATE"),
+                        {"s": env.source},
+                    )
+                running.stop.set()
+                await asyncio.wait_for(running.task, 10)
+    assert await env.value(lease) == ("w" if release_blocked else None)
+    [stopped] = [e for e in logs if e["event"] == "data.worker.stopped"]
+    assert (stopped["run_cut_short"], stopped["lease_given_back"]) == (True, not release_blocked)
+    assert await beat_row(env, "w") is not None, "the last beat was written"
+
+
+def test_the_stop_ends_inside_the_time_compose_gives_it() -> None:
+    """The run's wait, then cancelling, giving a lease back and the last beat, each at most
+    `CLEANUP_WAIT`, end before Compose kills the worker, and Compose waits `STOP_GRACE`."""
+    lane = yaml.safe_load((REPO / "deploy" / "lanes" / "compose.lane.yml").read_text())
+    grace = lane["services"]["data-worker"]["stop_grace_period"]
+    assert grace == f"{service.STOP_GRACE:.0f}s"
+    assert service.STOP_WAIT + 3 * service.CLEANUP_WAIT < service.STOP_GRACE
 
 
 async def test_the_check_says_ready_or_names_the_token_and_the_store(env: DiscordEnv) -> None:

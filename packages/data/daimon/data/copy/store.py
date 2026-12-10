@@ -43,6 +43,7 @@ from typing import Final, Literal
 import structlog
 from daimon.core.audience import scope
 from daimon.core.config import Settings
+from daimon.core.data_store.failures import log_failure
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.directory import NO_DAY, ROOM_KINDS, MarkKind
 from daimon.core.ids import BotId, RoomKey, SourceId, TenantId
@@ -520,8 +521,9 @@ async def reset_progress(conn: AsyncConnection, source: SourceId) -> None:
 
 @dataclass
 class Store:
-    """The copy's tables for one deployment. It holds no lease of its own: each run's lease is
-    passed to every write. `now` is the schedule's clock (`continue_at`, the due times) and is
+    """The copy's tables for one deployment. Each run's lease is passed to every write; the
+    store keeps the leases it took and has not given back (`holding`), for a worker that stops
+    in the middle of a run. `now` is the schedule's clock (`continue_at`, the due times) and is
     the database's unless a test injects one; the lease's times are always the database's.
     `deadline` is the running run's, which bounds every transaction."""
 
@@ -538,6 +540,8 @@ class Store:
     is skipped like a refused channel and, as a parent, not listed or checked again."""
     progress: int = 0
     """Stamped outcomes committed by this store: a run that adds none made no progress."""
+    holding: dict[SourceId, Lease] = field(default_factory=dict[SourceId, Lease])
+    """The leases taken and not yet given back."""
 
     @asynccontextmanager
     async def _begin(self, tenant: TenantId) -> AsyncGenerator[AsyncConnection]:
@@ -649,7 +653,8 @@ class Store:
                     raise FeatureOff(f"Demo chat is off in workspace {tenant}")
         except (NotStarted, FeatureOff):
             return None
-        return Lease(tenant, source, row.lease_epoch, holder)
+        lease = self.holding[source] = Lease(tenant, source, row.lease_epoch, holder)
+        return lease
 
     async def fence(self, conn: AsyncConnection, lease: Lease) -> None:
         """The first statement of every write: the lease's number must still be this run's, the
@@ -707,19 +712,25 @@ class Store:
 
     async def release(
         self, lease: Lease, *, continue_at: datetime | None = None, wait: bool = False
-    ) -> None:
+    ) -> bool:
         """Give the lease back, and when to continue; `wait`: that time is Discord's or the
         budget's, which a fresh mark does not cut short (`data.due_sources`). The run's end is
         stamped with the database's clock: the source waits behind those whose last run ended
-        earlier (`run_ended_at`). Bounded like any
-        statement: when it cannot run, the lease lapses at its own time and the next take
-        continues."""
+        earlier (`run_ended_at`). Bounded like any statement: when it cannot run, the lease
+        lapses at its own time and the next take continues. Whether the lease is no longer
+        this run's: given back now, or already taken over."""
         args = {"c": continue_at, "w": wait, "s": lease.source, "e": lease.epoch}
         try:
             async with self._begin(lease.tenant) as conn:
                 await conn.execute(text(_RELEASE), args)
-        except DBAPIError:
-            log.warning("data.copy.release_failed", source=str(lease.source))
+        except DBAPIError as err:
+            log_failure(
+                log, "data.copy.release_failed", err, level="warning", source=str(lease.source)
+            )
+            return False
+        if self.holding.get(lease.source) == lease:
+            del self.holding[lease.source]
+        return True
 
     async def debts(self, conn: AsyncConnection, source: SourceId) -> Debts:
         """What the source owes, in the caller's transaction, by the schedule's clock."""

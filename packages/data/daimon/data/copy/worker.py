@@ -213,6 +213,7 @@ class Worker:
             await self.store.release(lease, continue_at=stop.at, wait=wait)
             return "continue", stop.why
         except LeaseLost:
+            self.store.holding.pop(lease.source, None)
             return "lost", None
         except RefusedPage:
             await self.store.release(lease, continue_at=deadline.wall() + NEW_EVERY)
