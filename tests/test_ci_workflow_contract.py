@@ -115,7 +115,6 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
         "staging-quiet",
         "shard-check",
         "pytest-db",
-        "pytest-data-booted",
         "pytest-discord",
         "pytest-light",
         "mux-standalone",
@@ -177,6 +176,8 @@ def test_the_booted_data_tests_run_in_their_own_job_and_nowhere_else() -> None:
     assert " -m booted " in command
     every = [c for j in jobs.values() for c in _pytest_commands(j)]
     assert [c for c in every if "booted" in c] == [command]
+    # A slow test that boots processes would, on one flake, hold every staging deploy.
+    assert "pytest-data-booted" not in jobs["deploy-gcp"]["needs"]
 
 
 def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
