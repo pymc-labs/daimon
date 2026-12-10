@@ -33,6 +33,7 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.ids import SourceId, TenantId
 from daimon.data import service
 from daimon.data.beats import READ_BEATS, Limits, WorkerPart, beat
+from daimon.data.connectors.discord import person_key
 from daimon.data.copy import DayWrite, Lease, Store, Worker
 from daimon.data.copy.schema import built_head
 from daimon.data.runners import SIDE_TASKS
@@ -660,14 +661,16 @@ async def test_status_parts_are_registered_and_ordered(env: DiscordEnv) -> None:
     day = date(2026, 1, 1)
     await env.mark(TEAM, "delete", day)
     await env.sql("UPDATE data.sources SET word_handling = 'plain' WHERE id = :s")
+    first, second = person_key(GUILD, "1"), person_key(GUILD, "2")
     async with env.owner.begin() as conn:  # two erased accounts, as main's purge asks
-        ask = "SELECT data.erase_from_copies(:t, :g, ARRAY['discord::1', 'discord::2'], true)"
-        await conn.execute(text(ask), {"t": env.tenant, "g": GUILD})
+        ask = "SELECT data.erase_from_copies(:t, :g, ARRAY[:one, :two], true)"
+        await conn.execute(text(ask), {"t": env.tenant, "g": GUILD, "one": first, "two": second})
     blocked = '[{"connection": "900", "purging": true, "days": 2}]'  # another server's purge
     await env.sql(
         "UPDATE data.erasures SET refused = 'old_copy', blocked = CAST(:b AS jsonb) "
-        "WHERE person_key = 'discord::1'",
+        "WHERE person_key = :k",
         b=blocked,
+        k=first,
     )
     at = await env.value("SELECT continue_at FROM data.source_work WHERE source_id = :s")
     p = Place(env.tenant, GUILD, env.clock.now())
