@@ -27,8 +27,8 @@ INNER = tuple(sorted(p.stem for p in (REPO / "packages/data/daimon/data/store").
 #: The core modules the copy may import though they reach a provider SDK for main's own use:
 #: the provider contract's `ignore_imports`, each edge from the copy only.
 COPY_REACHES = ("config",)
-#: The same for the worker's process (it opens the store and watches its event loop), Demo
-#: chat's rule (the settings and main's feature rule), the mark writer, the Discord connector
+#: The same for the worker's process (it opens the store and watches its event loop), Server
+#: history's rule (the settings and main's feature rule), the mark writer, the Discord connector
 #: (Discord's fixed address), and the source commands, the status and the worker's command
 #: line (the settings).
 SERVICE_REACHES = ("config", "data_store.open", "db", "runtime_health")

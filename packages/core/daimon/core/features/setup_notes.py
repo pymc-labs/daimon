@@ -4,7 +4,7 @@
 settings tool and the web app all get the same note on `FeatureChange.note`, and each shows
 it beside what changed. The change itself is never refused for it.
 
-Demo chat reads copied history only for a Discord server whose internal roles are named: the
+Server history reads copied history only for a Discord server whose internal roles are named: the
 bot works out room permissions only for such a server. Turned on where they are not, the
 note says so, who names them and where.
 """
@@ -21,7 +21,7 @@ from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: The feature whose reads need the server's internal roles named.
-NEEDS_ROLES: Final = "demo_workspace"
+NEEDS_ROLES: Final = "server_history"
 
 ROLES_NEEDED: Final = (
     "Nobody can read copied history on this server until a server admin names its internal "

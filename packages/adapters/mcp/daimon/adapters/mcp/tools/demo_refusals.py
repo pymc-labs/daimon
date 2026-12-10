@@ -1,4 +1,4 @@
-"""Every reason the demo chat's tools answer with no copied content, or with less than the
+"""Every reason server history's tools answer with no copied content, or with less than the
 asker may read, in one table, and the words the agent reads for each.
 
 Each reason is classed by what helps (`Klass`): it passes by itself, so the answer may say to
@@ -61,12 +61,12 @@ wrong. ``failed``: an error the tool did not expect (`_copied_content.FAILED`).
 ``policy_unreadable``: the stored access settings do not parse, which stays so until they are
 saved again. ``held_unclear``: the agent answers in more than one channel kept to it at once,
 so the call's channel cannot be told. The switch's
-refusals, from the capability gate: it could not be read, Demo chat is off, or the
+refusals, from the capability gate: it could not be read, Server history is off, or the
 deployment lacks the data store."""
 
-NOTHING: Final = "Nothing in the demo chat is readable for the person asking, here."
-NO_MATCH: Final = "Nothing in the demo chat that the person asking may read here matches that."
-MOVING: Final = "The demo chat was changing while I read it, so nothing was read. Ask again."
+NOTHING: Final = "Nothing in server history is readable for the person asking, here."
+NO_MATCH: Final = "Nothing in server history that the person asking may read here matches that."
+MOVING: Final = "Server history was changing while I read it, so nothing was read. Ask again."
 REFRESHING: Final = (
     "Room permissions are changing, so I can't safely search this history yet; please try "
     "again after the changes finish."

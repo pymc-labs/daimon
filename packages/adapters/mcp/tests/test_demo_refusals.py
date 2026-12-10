@@ -1,4 +1,4 @@
-"""Every reason the demo chat's tools answer without copied content is classed, found from
+"""Every reason server history's tools answer without copied content is classed, found from
 the code, and no answer that waiting will not change says to try again.
 
 The refusals are found by walking what the tools call, resolved through each function's own
@@ -78,7 +78,7 @@ NOT_A_READ = {
 REASON_FROM = {
     "demo_workspace.read_for_caller: found.copy": "where the copy stands: each `copy_state`",
 }
-#: Why the copy stops that no Demo chat read can give, and why: none is a `Reason`, and no
+#: Why the copy stops that no Server history read can give, and why: none is a `Reason`, and no
 #: function the tools reach names it (`STOPS_NO_READ_NAMES`).
 NO_READ_GIVES = {
     CredentialStopped.code: (
@@ -125,7 +125,7 @@ class _Reached(NamedTuple):
 
 def _resolve(node: ast.expr, at: _Reached) -> list[object]:
     """What a name or an attribute in ``at`` names: from its own imports, its module, a
-    module or class it names, a port of the demo chat, or a method of its module's classes."""
+    module or class it names, a port of server history, or a method of its module's classes."""
     if isinstance(node, ast.Name):
         found = at.names.get(node.id)
         return [] if found is None else [found]
@@ -277,14 +277,14 @@ def _answers() -> set[str]:
 
 def _words(expr: ast.expr, module: types.ModuleType) -> str:
     """The words ``expr`` makes in ``module``: a constant, a name, or a call of a function
-    there on the read tool and Demo chat's key."""
+    there on the read tool and Server history's key."""
     if isinstance(expr, ast.Constant):
         return str(expr.value)
     if isinstance(expr, ast.Name):
         return str(getattr(module, expr.id))
     assert isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name), ast.unparse(expr)
     make: Callable[..., str] = getattr(module, expr.func.id)
-    return make(READ_TOOL, "demo_workspace")
+    return make(READ_TOOL, "server_history")
 
 
 def _gate() -> dict[str, str]:

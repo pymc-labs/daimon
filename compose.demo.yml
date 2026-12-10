@@ -102,8 +102,8 @@ services:
     ports:
       - "127.0.0.1:${DEMO_MCP_PORT:-8765}:8765"
 
-  # The same image and database with Server history and Add-on tools off: it offers neither Demo
-  # chat's tools nor the add-on's, and leaves no receipt.
+  # The same image and database with Server history and Add-on tools off: it offers neither Server
+  # history's tools nor the add-on's, and leaves no receipt.
   mcp-off:
     <<: *server
     container_name: ${DEMO_PREFIX:-daimon-demo}-mcp-off

@@ -80,7 +80,7 @@ Deliberate carve-outs:
 - The user's GitHub-side OAuth grant is not revoked. No GitHub API client enters
   the purge path — we delete only our encrypted credential and oauth-state rows
   from our own DB.
-- Copied Discord history (Demo chat's copy of a server): where the account has a Discord
+- Copied Discord history (Server history's copy of a server): where the account has a Discord
   identity in a workspace that has ever started a copy, the purge records a request in its own
   transaction (`daimon.core.data_store.erasure`), and the copy worker takes the person's name
   and account out of the copied days later; their messages stay. The worker also puts "an

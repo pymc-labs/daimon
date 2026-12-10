@@ -16,8 +16,8 @@ A run ends in one of `RunEnd`, logged as `data.copy.run` and never stored: what 
 is worked out from its rows (`debts`). `held` (something refused in this run is still owed)
 and a page that does not advance continue `NEW_EVERY` later; a deadline or a wait continues at
 its time, and a wait of Discord's or the budget's is not cut short by a fresh mark
-(`continue_wait`); a lost lease writes nothing more and leaves the lease to its owner; Demo
-chat off gives the lease back, and so does a credential Discord refused (`stopped`), which
+(`continue_wait`); a lost lease writes nothing more and leaves the lease to its owner; Server
+history off gives the lease back, and so does a credential Discord refused (`stopped`), which
 also stops every later pass, before any request, until an operator clears it
 (`daimon.data.copy.stop`).
 """

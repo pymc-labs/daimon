@@ -149,7 +149,7 @@ _AMBIGUOUS_HOLD_MSG = (
 
 class AccessSettingsUnreadable(ToolFailedForNow):
     """The stored access settings could not be read, so the call is refused: a caller that
-    words this refusal itself (the demo chat) tells it apart from other failures."""
+    words this refusal itself (server history) tells it apart from other failures."""
 
 
 @contextmanager

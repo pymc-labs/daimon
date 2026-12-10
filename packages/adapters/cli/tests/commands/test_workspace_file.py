@@ -1,8 +1,8 @@
 """`daimon workspace-file plan | apply | export`: what each command prints.
 
 The rules are `daimon.core.workspace_file`'s and its tests prove them on a migrated database;
-these check the commands' words, their exit codes and the one line each prints while Demo
-chat is off for the workspace.
+these check the commands' words, their exit codes and the one line each prints while Server
+history is off for the workspace.
 """
 
 from __future__ import annotations

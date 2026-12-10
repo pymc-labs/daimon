@@ -8,7 +8,7 @@ a person present. So the feature has no `requires` entry for it (the tools work,
 and list or remove what exists, without the gate) and the gate is not a feature
 level. Each reader of the feature states this where a person looks.
 
-Turning Demo chat on where the server's internal roles are not named says so in words that
+Turning Server history on where the server's internal roles are not named says so in words that
 name the way to the Permissions view, on Discord's `/settings` card too: a button there would
 open that view, which is built from agent setup's roster state (`load_roster_state`) as a
 Components V2 layout, while the card is the shared Settings panel's classic view.
