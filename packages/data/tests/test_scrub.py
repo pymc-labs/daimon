@@ -47,6 +47,8 @@ ROOM = "201"
 BOB = WORLD.people["bob"].discord_id
 KEY = person_key(GUILD, BOB)
 PLAIN_TEXT = "ask bob about the rollout"
+#: What a scrub says of the person's own messages.
+MESSAGES_STAY = 'Their messages stay, shown under "name removed".'
 
 
 @pytest_asyncio.fixture
@@ -161,7 +163,8 @@ async def test_a_scrubbed_person_is_gone_from_the_store_and_the_copy_never_bring
 
     lines = await scrub(env.app, env.tenant, GUILD, BOB)
     n = len(named)
-    assert lines == words.scrubbed(GUILD, BOB, n, n)
+    assert lines == words.scrubbed(BOB, n, n)
+    assert MESSAGES_STAY in lines[0], "a scrub takes out the name, not what the person wrote"
     assert words.SCRUB_NOT_COVERED in lines and "plain text" in words.SCRUB_NOT_COVERED
     assert await traces(data_db, "bob", KEY) == {"tombstones.person_key": 1}
     assert await hidden(env) == n
@@ -189,7 +192,7 @@ async def test_a_scrubbed_person_is_gone_from_the_store_and_the_copy_never_bring
     await env.until_done()
     assert await env.stored() == env.server.expected(scrubbed=["bob"])
     assert await naming(env) == []
-    assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(GUILD, BOB, 0, 0)
+    assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(BOB, 0, 0)
 
 
 async def lock_awaited(env: DiscordEnv) -> None:
@@ -285,7 +288,7 @@ async def test_a_scrub_refuses_while_a_day_was_stored_before_who_it_names_was_ke
     named = await naming(env)
     assert named
     n = len(named)
-    assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(GUILD, BOB, n, n)
+    assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(BOB, n, n)
 
 
 async def test_a_scrub_hides_with_demo_chat_off_where_the_chat_processs_marks_write_none(
@@ -351,7 +354,7 @@ async def test_a_scrub_refuses_while_a_stopped_purge_holds_days_stored_before_th
     ]
     assert await env.value("SELECT count(*) FROM data.tombstones") == 0
     await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore)
-    assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(GUILD, BOB, 0, 0)
+    assert await scrub(env.app, env.tenant, GUILD, BOB) == words.scrubbed(BOB, 0, 0)
 
 
 async def started_with_a_named_day(env: DiscordEnv, publication: str) -> SourceId:

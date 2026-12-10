@@ -285,9 +285,8 @@ def word_handling_stopped(guild: str) -> str:
 
 #: What a scrub covers, and what it does not: printed with every scrub.
 SCRUB_COVERS: Final = (
-    "Covered: the person's name and account as the author or as a mention in the copied days. "
-    "Those days are hidden at once, their stored words, search words and meaning vectors are "
-    'deleted, and each is read from Discord again with the person shown as "name removed".'
+    "Covered: the person's name and account wherever a copied day shows them as the author of a "
+    "message or as a mention."
 )
 SCRUB_NOT_COVERED: Final = (
     "Not covered: a name typed as plain text in anyone's message (the copy knows only who "
@@ -305,12 +304,13 @@ def _scrub_command(guild: str, user: str) -> str:
     return f"{_command('scrub', guild)} --user {user}"
 
 
-def scrubbed(guild: str, user: str, named: int, removed: int) -> list[str]:
+def scrubbed(user: str, named: int, removed: int) -> list[str]:
     """What `scrub` did: the days that named the person, each hidden, and what it covers."""
     return [
-        f"Scrubbed Discord user {user} from the copy of server {guild}, for good.",
-        f"{_days(named)} named the person: each is hidden until the copy reads it from Discord "
-        f"again, and {removed} had their stored words deleted by this run.",
+        f"Took Discord user {user}'s name and account out of the copied days, for good. "
+        'Their messages stay, shown under "name removed".',
+        f"{_days(named)} named the person. Each is hidden until the copy reads it from Discord "
+        f'again and stores it with "name removed". This run took the name out of {removed}.',
         SCRUB_COVERS,
         SCRUB_NOT_COVERED,
         "A day Discord will not give again stays hidden.",

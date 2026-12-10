@@ -6,12 +6,12 @@ token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` mak
 at once, each room from the end of its own copy; `status` says where each source stands, with
 no request to Discord. `retire` stops a copy, `resume` copies a retired one again from the
 start, and `purge --confirm <number>` deletes a retired one for good; `word-handling` changes
-how the copy's words are matched by a search; `scrub --user <id>` removes a person's name and
-account from the copied days. None of these five asks Discord or reads Demo chat. Every line
-printed lives in `daimon.data.sources.words`. A server's copy lives in the server's own
-workspace (`discord_workspace`), so with `--guild` that is the workspace, and a `--tenant`
-naming another is refused before anything is opened. Without `--guild`, `status` takes
-`--tenant`'s workspace.
+how the copy's words are matched by a search; `scrub --user <id>` takes a person's name and
+account out of the copied days and keeps their messages. None of these five asks Discord or
+reads Demo chat. Every line printed lives in `daimon.data.sources.words`. A server's copy
+lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
+workspace, and a `--tenant` naming another is refused before anything is opened. Without
+`--guild`, `status` takes `--tenant`'s workspace.
 """
 
 from __future__ import annotations
@@ -260,8 +260,9 @@ def scrub_command(
     user: Annotated[str, _USER],
     tenant: Annotated[str | None, TENANT_OPTION] = None,
 ) -> None:
-    """Remove a person's name and account from the server's copied days, for good: those days
-    are hidden at once and read again with the person shown as "name removed"."""
+    """Take a person's name and account out of the server's copied days, for good; their
+    messages stay. Those days are hidden at once and read again with the person shown as
+    "name removed"."""
     run_cli(
         run_lifecycle(tenant, guild, lambda store, ws: scrub(store, ws, guild, user)),
         console=console,

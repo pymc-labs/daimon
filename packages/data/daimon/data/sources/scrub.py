@@ -149,4 +149,4 @@ async def scrub(store: AsyncEngine, tenant: TenantId, guild: str, user: str) -> 
         return words.scrub_refused(guild, user, refused.sources)
     except ScrubBusy:
         return words.scrub_busy(guild, user)
-    return words.scrubbed(guild, user, done.named, done.removed)
+    return words.scrubbed(user, done.named, done.removed)

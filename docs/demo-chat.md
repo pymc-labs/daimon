@@ -97,20 +97,24 @@ copied again.
 
 ## Remove a person from a copy
 
-Scrub a person to remove their name and account from a server's copied days, for good:
+Scrub a person to take their name and account out of a server's copied days, for good. Their
+messages stay, shown under "name removed":
 
 ```bash
 daimon sources scrub --guild <server id> --user <Discord user id>
 ```
 
-Each day that names them, as the author of a message or as a mention, is hidden at once. Its
-stored words and search data are deleted. The copy then reads it from Discord again and shows
-the person as "name removed", also in days it copies later. A day Discord will not give again
-stays hidden.
+Each day that names them, as the author of a message or as a mention, is hidden at once. The
+copy then reads it from Discord again and stores it with "name removed" in place of the
+person, also in days it copies later. A day Discord will not give again stays hidden.
 
 A scrub does not reach a name typed as plain text, titles people set by hand, room names, file
-names, the member directory, answers already given, logs or backups. A copy stored before
-this release refuses a scrub until you copy the server again with `retire` and `resume`.
+names, the member directory, answers already given, logs or backups. Postgres keeps old
+versions of changed rows until vacuum removes them, which autovacuum does on its own schedule.
+A backup keeps the name until your backup retention deletes that backup.
+
+When days were copied before this release, or a purge stopped part way, the scrub refuses and
+prints the commands that fix it.
 
 ## Run the copy worker
 
