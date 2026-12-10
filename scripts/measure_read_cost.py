@@ -28,7 +28,8 @@ its release main's facts checked and the audience built again under that rule.
   up at the open and again at the release. Over 100 ms at p95: one batched query for the
   listed readers instead of one each.
 
-It drops its database and logins at the end, unless `--keep`.
+It drops every database and login it made at the end, whichever step failed, unless
+`--keep`: those under its prefix, and main's two unprefixed roles when it had to make them.
 """
 
 from __future__ import annotations
@@ -74,6 +75,7 @@ from daimon.data.copy import REWALK_DAYS, Store, day_id
 from daimon.data.read_tool import MAX_RECORDS, DemoRead, read_demo
 from daimon.data.store import CHAT_WINDOW, intern
 from daimon.testing.data_template import (
+    MAIN_ROLES,
     DataTemplate,
     build_template,
     drop_template,
@@ -81,7 +83,8 @@ from daimon.testing.data_template import (
     superuser,
 )
 from daimon.testing.data_world import add_workspace, main_writes
-from sqlalchemy import make_url, text
+from sqlalchemy import URL, make_url, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 GUILD = "700000000000000001"
@@ -506,17 +509,47 @@ class _Args(argparse.Namespace):
 
 
 async def run(size: Size, runs: int, *, keep: bool) -> None:
-    server = make_url(os.environ["DAIMON_DATABASE__TEST_URL"])
-    prefix = run_prefix()
-    use_role_prefix(prefix)
-    t = await build_template(server, prefix, "head")
+    """Set up, measure and drop what it made, whichever step fails."""
+    t = DataTemplate(make_url(os.environ["DAIMON_DATABASE__TEST_URL"]), run_prefix(), "head")
+    use_role_prefix(t.prefix)
+    made = await _missing(t.server, MAIN_ROLES)
     try:
+        _ = await build_template(t.server, t.prefix, t.revision)
         await _measure_on(t, size, runs)
     finally:
         if keep:
-            print(f"kept: database {t.template}, logins and databases under {prefix}")
+            print(f"kept: every database and login under {t.prefix}, and {', '.join(made)}")
         else:
             await drop_template(t)
+            print(f"dropped every database and login under {t.prefix}")
+            print(await _drop_made(t.server, made))
+
+
+async def _missing(server: URL, roles: Sequence[str]) -> list[str]:
+    """Which of main's own roles the server lacks: the set-up makes them, and they go after."""
+    async with superuser(server) as su:
+        found = await su.execute(
+            text("SELECT rolname FROM pg_roles WHERE rolname = ANY(:r)"), {"r": list(roles)}
+        )
+        have = set(found.scalars().all())
+    return [role for role in roles if role not in have]
+
+
+async def _drop_made(server: URL, roles: Sequence[str]) -> str:
+    """Drop main's roles the set-up made. Their names carry no prefix, as main's migrations
+    name them, so a run on the same server since may use one: that one is left, and said."""
+    left: list[str] = []
+    for role in roles:
+        try:
+            async with superuser(server) as su:
+                await su.execute(text(f"DROP ROLE IF EXISTS {role}"))
+        except DBAPIError:
+            left.append(role)
+    if left:
+        return f"left {', '.join(left)}: another database on the server uses it"
+    if not roles:
+        return "main's own roles were there before it ran, and are left as they were"
+    return f"dropped {', '.join(roles)}, which it made"
 
 
 async def _measure_on(t: DataTemplate, size: Size, runs: int) -> None:
