@@ -87,12 +87,16 @@ class AudienceContext:
         )
 
     @property
+    def held_rooms(self) -> frozenset[RoomKey]:
+        """The rooms the asker reads, by the directory's facts."""
+        return frozenset(check_room(h[2:]) for h in self.held if h.startswith(_ROOM))
+
+    @property
     def reads_more_alone(self) -> bool:
         """Whether the asker holds a room this conversation's audience may not read
         (``readable_rooms``), so asking alone, in a direct message, reads more. It is about
         the asker's rooms only, never about what any read found."""
-        rooms = frozenset(check_room(h[2:]) for h in self.held if h.startswith(_ROOM))
-        return bool(rooms - self.readable_rooms())
+        return bool(self.held_rooms - self.readable_rooms())
 
     def reads_within(self, other: AudienceContext) -> bool:
         """Whether ``other`` may read all this audience may: the asker holds every key this

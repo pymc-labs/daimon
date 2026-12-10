@@ -7,14 +7,17 @@ test waits.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
+from typing import get_args
 
 import pytest
 from daimon.core.audience import AudienceContext, scope
 from daimon.core.directory import AskedFrom, build_audience, claim_publication, record_main_set
-from daimon.core.ids import RoomKey
+from daimon.core.ids import RoomKey, SourceId
+from daimon.core.stores.audience_facts import mark_unknown
 from daimon.data import read_tool
 from daimon.data.read_tool import DemoRead, read_demo
 from daimon.data.store import (
@@ -23,14 +26,16 @@ from daimon.data.store import (
     FactsAge,
     MainMoved,
     MainState,
+    facts_age,
     fence,
 )
+from daimon.data.store.write import Publication as SourcePublication
 from daimon.testing.data_world import FRESH_UNTIL, World, on_clock
-from daimon.testing.sources.chat_world import NOW, at, publish, run
+from daimon.testing.sources.chat_world import NOW, Publication, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
 from sqlalchemy import event, text
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 
 T = datetime(2026, 12, 5, 12, 0, tzinfo=NOW.tzinfo)
 STATE = MainState(True, 3, 2, 1, T + timedelta(minutes=3))
@@ -308,20 +313,71 @@ async def test_a_refusal_says_when_no_internal_roles_are_named_and_when_it_has_l
     ]
 
 
-async def test_a_read_that_finds_nothing_says_where_the_workspaces_copy_stands(
+async def test_a_read_that_finds_nothing_says_where_only_the_askers_server_copy_stands(
     world: World,
 ) -> None:
-    """Nothing found: a published source keeps the copy; every source retired, or purged,
-    it is no longer kept; one only started is still being set up. Something found says
-    nothing of it."""
-    audience = await said(world)
-    states: list[str] = [(await read_demo(world.engine, audience)).copy]
-    for sql in (
-        "UPDATE data.sources SET publication = 'retired' WHERE tenant_id = :t",
-        "UPDATE data.sources SET publication = 'started' WHERE id = :s",
-    ):
+    """Nothing found, in a room or in alice's direct message: her server's source, by the
+    directory's facts, decides what is said: none or published says nothing of it, started is
+    still being set up, retired or purged no longer kept. Another server's source in the
+    same workspace, in any state, never changes it; nor does an asker the directory gives no
+    room of the server, who is told nothing."""
+    dm = WORLD.room("5000")
+    chat = MadeUpChat()
+    chat.add_room(dm, "alice-dm", kind="dm")
+    chat.say(WORLD.general, at(5), "alice", "the launch is next week")
+    await publish(world, chat, Publication(readers={dm: ("alice",)}))
+    await run(world, chat)
+    asking = []
+    for place in (WORLD.general, dm):
+        found = await build_audience(world.engine, world.tenant_id, asked("alice", place), now=NOW)
+        assert found is not None
+        asking.append(found)
+
+    async def source(guild: str, publication: str, source_id: SourceId | None = None) -> SourceId:
+        source_id = source_id or SourceId(uuid.uuid4())
         async with world.engine.begin() as conn:
             await scope(conn, world.tenant_id)
-            await conn.execute(text(sql), {"s": world.source_id, "t": world.tenant_id})
-        states.append((await read_demo(world.engine, audience, query="nowhere")).copy)
-    assert states == ["kept", "not_kept", "setting_up"]
+            await conn.execute(text(_SOURCE), {"i": source_id, "t": world.tenant_id, "g": guild,
+                                               "p": publication})  # fmt: skip
+        return source_id
+
+    async def copy(audience: AudienceContext) -> str:
+        return (await read_demo(world.engine, audience, query="nowhere")).copy
+
+    other = await source("999", "published")
+    mine: SourceId | None = None
+    said: dict[tuple[str | None, str], tuple[str, ...]] = {}
+    for state in (None, "started", "published", "retired", "purged"):
+        if state is not None:
+            mine = await source(WORLD.guild, state, mine)
+        for theirs in get_args(SourcePublication):
+            await source("999", theirs, other)
+            said[state, theirs] = tuple([await copy(a) for a in asking])
+    told = {None: "kept", "started": "setting_up", "published": "kept", "retired": "not_kept",
+            "purged": "not_kept"}  # fmt: skip
+    assert said == {(s, t): (told[s], told[s]) for s, t in said}
+    assert await copy(replace(asking[0], held=frozenset())) == "kept"
+
+
+_SOURCE = (
+    "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+    "VALUES (:i, :t, 'discord', :g, :p) ON CONFLICT (id) DO UPDATE SET publication = :p"
+)
+
+
+async def test_failed_publishes_one_after_another_keep_the_outages_start(world: World) -> None:
+    """Main marks the server's facts unknown at the start of an outage and again at each
+    failed publish after it: the outage still dates from its start, so it lasts past the
+    limit 10 minutes on."""
+    await world.main_publishes()
+    start = T + timedelta(minutes=1)
+    sessions = async_sessionmaker(world.owner)
+    for minutes in (1, 5, 9):
+        async with sessions.begin() as session:
+            now = T + timedelta(minutes=minutes)
+            await mark_unknown(session, tenant_id=world.tenant_id, now=now)
+    async with world.engine.begin() as conn:
+        age, _ = await facts_age(conn, world.tenant_id)
+    assert age.unusable_since(T + timedelta(minutes=12)) == start
+    assert not age.lasting(start + UNUSABLE_LIMIT)
+    assert age.lasting(start + UNUSABLE_LIMIT + timedelta(seconds=1))

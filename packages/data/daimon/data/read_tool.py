@@ -10,8 +10,9 @@ the caller builds it again. Main's facts are checked again after the last query
 
 With words to look for it searches instead, by their words alone, in the same transaction
 under the same read context. A period (``since``, ``until``) bounds either read by the days'
-time. A read that found nothing also says where the workspace's copy stands (``copy_state``),
-so an answer of nothing is never silent about a copy that is not readable at all.
+time. A read that found nothing also says where the copy of the asker's own server stands
+(``copy_state``), so an answer of nothing is never silent about a copy that is not readable at
+all; no other source of the workspace is ever spoken of (``asker_server``).
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from typing import Literal
 
 from daimon.core.audience import AudienceContext, scope
 from daimon.core.data_store.query import all_rows
-from daimon.core.ids import RecordId
+from daimon.core.ids import RecordId, room_platform, room_workspace
 from daimon.data.store import (
     CHUNKS_VIEW,
     MAX_QUERY,
@@ -86,7 +87,9 @@ NEWEST = (
 #: What the copy still owes the rooms the conversation's audience may read, one sentence each,
 #: without a room's name or a number: a reader there knows these rooms, nobody else is named.
 #: Each says only what its cause establishes.
-COPYING = "Part of this history is still being copied, so results may be missing."
+COPYING = (
+    "Part of this history is still being copied, which can take hours, so results may be missing."
+)
 UNREADABLE = "Some history here could not be copied because Daimon cannot access it."
 HIDDEN = "Some history here is hidden for now."
 UNAVAILABLE = "Some history here is not available in this copy."
@@ -108,23 +111,38 @@ def notice_lines(found: Coverage) -> tuple[str, ...]:
 
 
 type CopyState = Literal["kept", "setting_up", "not_kept"]
-"""Where the workspace's copy stands for its readers: a copy is published (``kept``), it is
-not started or not yet published (``setting_up``), or every copy was retired, is being purged
-or was purged (``not_kept``)."""
+"""Where the copy of the asker's server stands: published, or nothing to say of it
+(``kept``), not yet published (``setting_up``), or retired, being purged or purged
+(``not_kept``)."""
 
 
 def copy_state(publications: Iterable[Publication]) -> CopyState:
-    """Where the copy stands, from the publication of each of the workspace's sources: none
-    at all is a copy not started."""
+    """Where the copy stands, from the publication of each source of the asker's server; none
+    is nothing to say (``kept``)."""
     found = set(publications)
-    if "published" in found:
+    if not found or "published" in found:
         return "kept"
-    if not found or found & {"started", "shadow"}:
+    if found & {"started", "shadow"}:
         return "setting_up"
     return "not_kept"
 
 
-_PUBLICATIONS = "SELECT publication FROM data.sources"
+def asker_server(audience: AudienceContext) -> str | None:
+    """The Discord server whose copy the asker may hear of: the one they ask in, a direct
+    message included, when the directory says they read a room of it. None otherwise: then
+    no source is theirs to hear of."""
+    if room_platform(audience.place) != "discord":
+        return None
+    server = room_workspace(audience.place)
+    rooms = audience.held_rooms
+    mine = any(room_platform(r) == "discord" and room_workspace(r) == server for r in rooms)
+    return server if mine else None
+
+
+_PUBLICATIONS = (
+    "SELECT publication FROM data.sources WHERE kind = 'discord' AND connection = :g "
+    "AND status = 'active'"
+)
 
 
 class _Publication(BaseModel):
@@ -189,8 +207,9 @@ async def read_demo(
     blank one), the newest, with their text. With one (its first ``MAX_QUERY`` characters), the
     days whose words match it best, each with the part that matched. Either read keeps to the
     days in ``period``. Main's facts are checked at the audience's own time (``use_time``).
-    Nothing returned, where the copy stands is read after the release, in the same
-    transaction. With no audience nothing is read and nothing is said about the copy."""
+    Nothing returned, where the copy of the asker's server stands (``asker_server``) is read
+    after the release, in the same transaction. With no audience nothing is read and nothing
+    is said about the copy."""
     if audience is None:
         return DemoRead([], Coverage())
     limit = max(1, min(limit, MAX_RECORDS))
@@ -198,10 +217,11 @@ async def read_demo(
     async with stale_reads(), engine.begin() as conn:
         async with read_for(conn, audience, clock=audience.use_time):
             found = await _read(conn, limit, words, period)
-        if found.records:
+        server = asker_server(audience)
+        if found.records or server is None:
             return found
         await scope(conn, audience.tenant_id)
-        rows = await all_rows(conn, _Publication, _PUBLICATIONS, {})
+        rows = await all_rows(conn, _Publication, _PUBLICATIONS, {"g": server})
         return replace(found, copy=copy_state(row.publication for row in rows))
 
 
