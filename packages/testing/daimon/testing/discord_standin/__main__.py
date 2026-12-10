@@ -42,7 +42,14 @@ def main() -> None:
         rooms=args.rooms.split(",") if args.rooms else None,
         guild=args.guild,
     )
-    uvicorn.run(make_app(server), host=args.host, port=args.port, log_level="warning")
+    # A request still held when it stops waits no more than a second.
+    uvicorn.run(
+        make_app(server),
+        host=args.host,
+        port=args.port,
+        log_level="warning",
+        timeout_graceful_shutdown=1,
+    )
 
 
 if __name__ == "__main__":

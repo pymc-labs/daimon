@@ -59,7 +59,12 @@ async def run_operator(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
     )
-    out, _ = await asyncio.wait_for(process.communicate(), _OPERATOR_S)
+    try:
+        out, _ = await asyncio.wait_for(process.communicate(), _OPERATOR_S)
+    except TimeoutError:
+        process.kill()
+        _ = await process.wait()
+        raise CallFailed(f"{where}: still running after {_OPERATOR_S:.0f} seconds") from None
     said = out.decode()
     if process.returncode != step.exit:
         raise CallFailed(f"{where}: exit status {process.returncode}, not {step.exit}:\n{said}")

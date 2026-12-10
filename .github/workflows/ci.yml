@@ -231,6 +231,49 @@ jobs:
           path: ${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
           if-no-files-found: ignore
 
+  # The data chain against a booted stack: the MCP server, the Discord stand-in and the
+  # copy worker each in a process of its own, on a server with pgvector (the image is
+  # PGVECTOR_IMAGE in scripts/ci/plan.py). Its tests carry the `booted` marker, which the
+  # default options leave out, so the ordinary legs never run them.
+  pytest-data-booted:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'pytest-data-booted')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
+        env:
+          POSTGRES_USER: daimon
+          POSTGRES_PASSWORD: daimon
+          POSTGRES_DB: daimon
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U daimon"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    env:
+      DAIMON_DATABASE__URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon
+      DAIMON_DATABASE__TEST_URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test
+      DAIMON_REQUIRE_VECTOR: "1"
+      TMPDIR: /dev/shm
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: ./.github/actions/setup-daimon
+        with:
+          database: "true"
+      - name: pytest (data-booted)
+        run: >-
+          uv run pytest packages/data -m booted --timeout=600
+          --durations=20 --junitxml=data-booted.xml
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: data-booted-junit
+          path: data-booted.xml
+          if-no-files-found: ignore
+
   # Exercise the staging switches together, and the production pins (both
   # backend switches off), through real turn and native agent entry points.
   pytest-staging-config:

@@ -3,6 +3,7 @@ shows in what the stand-in then answers at Discord's paths."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -57,7 +58,8 @@ async def test_each_control_changes_what_discord_answers() -> None:
     channel hidden from the bot answers its named refusal and leaves the server's channel
     list until shown again; a deleted thread
     answers what was named for it until that is cleared, then 10003; a role taken from a
-    person is gone from their member."""
+    person is gone from their member; a global 429 armed is the next request's answer and
+    every one's within its wait."""
     async with _client(WorldServer(days=2, per_day=1)) as client:
         head = (await client.get(f"{API}/channels/{GENERAL}")).json()["last_message_id"]
         new = {"channel": GENERAL, "content": "new words", "login": "carol"}
@@ -83,6 +85,28 @@ async def test_each_control_changes_what_discord_answers() -> None:
         _ = await _control(client, remove_role={"login": "bob", "role": FINANCE_ROLE})
         member = (await client.get(f"{API}/guilds/{GUILD}/members/{BOB}")).json()
         assert FINANCE_ROLE not in member["roles"] and member["roles"]
+
+        _ = await _control(client, global_429=60.0)
+        for _ in range(2):
+            got = await client.get(f"{API}/channels/{GENERAL}")
+            assert (got.status_code, got.json()["global"]) == (429, True)
+
+
+async def test_a_held_channel_answers_as_many_requests_as_let_then_each_waits_for_release() -> None:
+    """A hold lets its first requests through; the next waits, and `/control` names its
+    channel, until the hold is released; then it answers the page it was asked for."""
+    async with _client(WorldServer(days=1, per_day=1)) as client:
+        path = f"{API}/channels/{GENERAL}/messages"
+        _ = await _control(client, hold={GENERAL: 1})
+        assert (await client.get(path)).status_code == 200
+        held = asyncio.create_task(client.get(path))
+        async with asyncio.timeout(5):
+            while (await _control(client)).waiting != [GENERAL]:
+                await asyncio.sleep(0.01)
+        assert not held.done()
+        assert (await _control(client, release=[GENERAL])).waiting == []
+        assert (await held).status_code == 200
+        assert (await client.get(path)).status_code == 200, "a released hold holds nothing"
 
 
 async def test_a_server_answers_only_for_its_own_id_and_keeps_every_id_asked() -> None:

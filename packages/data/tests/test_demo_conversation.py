@@ -61,10 +61,14 @@ CRYPTO_KEY = "ZGVtby1vbmx5LWtleS1kZW1vLW9ubHkta2V5LTAxMjM="
 REQUIRE_VECTOR = os.environ.get("DAIMON_REQUIRE_VECTOR") == "1"
 STARTS_WITHIN = 60.0
 """Seconds a server and the stand-in have to answer."""
-#: The stand-in's server: three days of four messages in each room, ending on 1 December.
-STANDIN_WORLD = ("--days", "3", "--per-day", "4", "--end", "2026-12-01T00:00:00+00:00")
-#: The worker looks for work every half second, and a killed one's lease lapses in five.
-WORKER_PACE = ("--every", "0.5", "--lease", "5")
+#: The stand-in's server: four days of four messages in each room the proof asks about,
+#: ending on 1 December. Each room's day is a request the copy's budget paces (two a second).
+STANDIN_WORLD = (
+    "--days", "4", "--per-day", "4", "--end", "2026-12-01T00:00:00+00:00",
+    "--rooms", "201,202,203,204,205,206,207,208,212",
+)  # fmt: skip
+#: The worker looks for work every half second, and a killed one's lease lapses in 0.4.
+WORKER_PACE = ("--every", "0.5", "--lease", "0.4")
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,10 +131,15 @@ def _spawn(args: list[str], log: Path, env: Mapping[str, str]) -> subprocess.Pop
 
 
 def _stop(*processes: subprocess.Popen[bytes] | None) -> None:
+    """Each process stopped, and killed if it has not stopped within 10 seconds."""
     for process in processes:
         if process is not None and process.poll() is None:
             process.terminate()
-            process.wait(timeout=10)
+            try:
+                _ = process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _ = process.wait(timeout=10)
 
 
 @dataclass
@@ -296,16 +305,21 @@ def _logged_only_refusals(booted: Booted, refused: Iterable[Refusal]) -> None:
     }
 
 
+@pytest.mark.booted
 async def test_the_data_chain_holds_against_a_booted_stack(booted: Booted, tmp_path: Path) -> None:
     """The copy's proof, then the demo's own script, against the booted server with the
     stand-in and the copy worker in processes of their own. There is no running bot: main's
     read, the directory step and the mark writer run in the driver's process. A server of its
     own is copied (`COPY_GUILD`) through the worker, read room by room as each room's copy
     ends, and read only as Discord lets each person read it, while the stand-in deletes,
-    refuses, slows and rate-limits. It takes about 80 seconds, waiting on real processes:
-    the worker starts five times (a few seconds each), a killed worker's lease lapses (5
-    seconds), a slow room answers in 2 seconds a request, Discord's limit is waited out (3
-    seconds), and one read waits out its own retries (3 seconds) while permissions change."""
+    refuses, holds requests and rate-limits. The server logs an error for each call the
+    script expects refused, of the type and with the words it expects, and no other.
+
+    Its waits are on real processes: the server, the stand-in and the worker each start (a
+    few seconds each; the worker twice, since one step kills it), a killed worker's lease
+    lapses (0.4 s), Discord's limit is waited out (0.5 s), and one read waits out its own
+    retries while permissions change: about 3 s, the read path's own waits in the booted
+    server (`DemoPorts`), which no setting shortens and a test does not."""
     port = _free_port()
     standin_url = f"http://127.0.0.1:{port}"
     standin_log, worker_log = tmp_path / "standin.log", tmp_path / "worker.log"
@@ -317,13 +331,13 @@ async def test_the_data_chain_holds_against_a_booted_stack(booted: Booted, tmp_p
     worker = _Worker([*launcher, *WORKER_PACE], worker_log, booted.stack.env)
     try:
         await _healthy(f"{standin_url}/control", standin, post=True)
-        await worker.start()
         copy = CopyStack(booted.data_url, standin_url, worker)
         done = await converse([PROOF_SCRIPT, DEFAULT_SCRIPT], replace(booted.stack, copy=copy))
     finally:
         _stop(worker.process, standin)
     assert all(line.startswith("ok  ") for line in done.held), done.held
     _logged_only_refusals(booted, done.refused)
+    assert done.refused, "the proof expects refusals"
 
 
 async def test_the_seed_runs_again_after_a_failure_and_renews_the_directory(
