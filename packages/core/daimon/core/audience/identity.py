@@ -126,6 +126,21 @@ class IdentityFacts:
         """The groups that read a family's shared label; none when no reader line names it."""
         return self.labels.get(f"{family}:{label}", frozenset())
 
+    def grants_within(self, other: IdentityFacts) -> bool:
+        """Whether ``other`` grants all these facts grant: each person resolves to the same
+        account and holds each key they held (their links, command-line principals and
+        groups), each reader line reaches each group it reached, and each add-on family is
+        bound where it was. A head revision that changes nothing of these grants as much."""
+        return (
+            all(other.accounts.get(who) == account for who, account in self.accounts.items())
+            and all(held <= other.of(who) for who, held in self.keys.items())
+            and all(
+                groups <= other.labels.get(name, frozenset())
+                for name, groups in self.labels.items()
+            )
+            and all(other.families.get(key) == bound for key, bound in self.families.items())
+        )
+
     def widened(self, audience: AudienceContext) -> AudienceContext:
         """``audience`` with the asker and each listed reader holding their whole identity
         too. A reader with no key (a room's population) keeps the room's own key alone."""

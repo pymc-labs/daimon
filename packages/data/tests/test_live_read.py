@@ -10,8 +10,10 @@ directory and the records by the store's.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 
 import anyio
 import anyio.lowlevel
@@ -40,6 +42,7 @@ from daimon.core.extend import (
 from daimon.core.extend.conformance import EXAMPLE_LABELS, EXAMPLES, LabelCase
 from daimon.core.ids import ReceiptId, RoomKey, TenantId, person_identity
 from daimon.core.stores import account_identities as links
+from daimon.data import live_read
 from daimon.data.live_read import (
     AddonFailed,
     LiveRead,
@@ -49,11 +52,12 @@ from daimon.data.live_read import (
     live_call,
     readable,
 )
-from daimon.data.store import CallReceipt, ReceiptNotWritten
+from daimon.data.store import CallReceipt, Opened, ReceiptNotWritten, StaleRead
 from daimon.testing.data_world import StoredReceipt, World, stored_receipts
 from daimon.testing.sources.chat_world import NOW
 from daimon.testing.world import WORLD
 from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from .test_whole_person import DM, Main, audience_of, outside, published
 
@@ -247,6 +251,44 @@ async def test_a_live_read_shows_and_records_by_the_decision_after_the_fetch(
         revision,
         len(titles),
     )
+
+
+#: Each change committed after the read's decision and before its release: alice, in finance
+#: and linked, would be shown less, or items from elsewhere, under the facts as they then stand.
+AFTER_DECIDING: Mapping[str, Callable[[Main], Awaitable[object]]] = {
+    "a group removed": lambda main: turned_on(main, finance=()),
+    "a reader line removed": lambda main: turned_on(main, readers={}),
+    "the family bound elsewhere": lambda main: turned_on(
+        main, families=[line(connection="notes-other")]
+    ),
+    "the asker unlinked": lambda main: main.unlink("alice"),
+}
+
+
+@pytest.mark.parametrize("case", list(AFTER_DECIDING))
+async def test_a_change_after_the_decision_is_refused_at_the_release(
+    world: World, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The release decides again with everyone's facts as they stand (``read_for``): a change
+    committed after the read decided what alice is shown, and before its release, refuses the
+    read. Nothing is shown and no receipt is written."""
+    main = await published(world)
+    await main.link("alice", outside("u-alice"))
+    await turned_on(main)
+    real = live_read.read_for
+
+    @asynccontextmanager
+    async def change_before_release(
+        conn: AsyncConnection, audience: AudienceContext, *, clock: Callable[[], datetime]
+    ) -> AsyncIterator[Opened]:
+        async with real(conn, audience, clock=clock) as opened:
+            yield opened
+            await AFTER_DECIDING[case](main)
+
+    monkeypatch.setattr(live_read, "read_for", change_before_release)
+    with anyio.fail_after(30), pytest.raises(StaleRead):
+        await read(world, Outside([DRAFT, DEALS]), "alice")
+    assert await stored_receipts(world.owner, world.tenant_id) == []
 
 
 #: Items the interface refuses, each dropped before anyone reads it.

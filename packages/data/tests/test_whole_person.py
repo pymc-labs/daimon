@@ -9,9 +9,8 @@ store's login. Every read is the store's, on the test world.
 
 from __future__ import annotations
 
-import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
@@ -48,9 +47,8 @@ from daimon.core.ids import (
 from daimon.core.stores import account_identities as links
 from daimon.core.stores import workspace_file_revisions as revisions
 from daimon.data.read_tool import read_demo_records
-from daimon.data.store import RECORDS_VIEW, read_for, stale_reads
+from daimon.data.store import RECORDS_VIEW, StaleRead, read_for, stale_reads
 from daimon.testing.data_world import DataDb, World
-from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.sources.chat_world import NOW, Publication, publish
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
@@ -259,78 +257,30 @@ async def test_a_room_shows_group_content_only_while_every_listed_reader_holds_i
     assert await titles(world, audience) & set(HELD) == expected
 
 
-async def test_a_change_after_the_facts_statement_is_not_seen_by_that_read_and_nothing_stales(
+async def test_a_change_after_the_facts_statement_is_refused_at_that_reads_release(
     world: World,
 ) -> None:
-    """The window is from the facts statement to the read's commit: bob leaving finance after
-    the statement, inside the read, is not seen by it, and nothing makes it stale. The next
-    read sees it. The read returns the facts it decided with."""
+    """bob leaving finance after the open's facts statement, inside the read, is not seen by
+    the read's statements, which still find the record; the release decides again with his
+    facts as they stand and refuses all the read found. The next read sees it. The read gets
+    the facts it opened with."""
     main = await published(world)
     await main.apply({"finance": ["bob"]})
     bob = await audience_of(world, "bob", DM["bob"])
-    async with (
-        stale_reads(),
-        world.engine.connect() as conn,
-        read_for(conn, bob, clock=bob.use_time) as opened,
-    ):
-        facts = opened.facts
-        await main.apply({"finance": []})
-        rows = await conn.execute(text(f"SELECT title FROM {RECORDS_VIEW}"))
-        shown = set(rows.scalars().all())
+    shown: set[str] = set()
+    with pytest.raises(StaleRead):
+        async with (
+            stale_reads(),
+            world.engine.connect() as conn,
+            read_for(conn, bob, clock=bob.use_time) as opened,
+        ):
+            facts = opened.facts
+            await main.apply({"finance": []})
+            rows = await conn.execute(text(f"SELECT title FROM {RECORDS_VIEW}"))
+            shown = set(rows.scalars().all())
     assert FINANCE in shown
     assert (facts.revision, IN_FINANCE in facts.of(WORLD.did("bob"))) == (1, True)
     assert FINANCE not in await titles(world, bob)
-
-
-class _HeldEmbedder:
-    """An outside call the test holds: it says it started, then waits to be let go."""
-
-    def __init__(self) -> None:
-        self.started, self.go = asyncio.Event(), asyncio.Event()
-
-    async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        self.started.set()
-        await self.go.wait()
-        return await MadeUpEmbedder().embed(texts)
-
-
-#: What bob loses while the search's outside call is held: the record it held for him, the
-#: change that gives it to him before the call, and the change that takes it away during it.
-REMOVED: Mapping[
-    str, tuple[str, Callable[[Main], Awaitable[object]], Callable[[Main], Awaitable[object]]]
-] = {
-    "group-removed": (
-        FINANCE,
-        lambda main: main.apply({"finance": ["bob"]}),
-        lambda main: main.apply({"finance": []}),
-    ),
-    "link-removed": (
-        BOBS,
-        lambda main: main.link("bob", outside("u-bob")),
-        lambda main: main.unlink("bob"),
-    ),
-}
-
-
-@pytest.mark.parametrize("case", list(REMOVED))
-async def test_access_removed_during_a_slow_outside_call_holds_for_that_call(
-    world: World, case: str
-) -> None:
-    """A search embeds its words with another service before its read. bob is in finance, or
-    linked to his outside account, when the search starts, and loses it while the embedding is
-    held: the read decides after it, so the record is not shown."""
-    title, grant, remove = REMOVED[case]
-    main = await published(world)
-    await grant(main)
-    bob = await audience_of(world, "bob", DM["bob"])
-    found = await world.read(bob, query="hello")
-    assert title in {r.title for r in found}, "found before the change"
-    held = _HeldEmbedder()
-    search = asyncio.create_task(world.read(bob, query="hello", embedder=held))
-    await held.started.wait()
-    await remove(main)
-    held.go.set()
-    assert title not in {r.title for r in await search}
 
 
 #: A bad reader on purpose: facts in two statements, each writing its keys by hand.
@@ -486,7 +436,7 @@ async def test_the_audience_and_the_read_cost_the_same_for_2_listed_readers_as_f
 ) -> None:
     """Counted with a cursor listener: building the audience runs the same statements for a
     room of 2 listed readers as for one of 200, and so does the read, whose facts are one
-    statement."""
+    statement at the open and one in the release's decision."""
     await publish(world, MadeUpChat())
     await world.write(AccessExpr.of([IN_FINANCE]), title=FINANCE)
     counts: list[tuple[int, int, int]] = []
@@ -500,7 +450,7 @@ async def test_the_audience_and_the_read_cost_the_same_for_2_listed_readers_as_f
             await world.read(audience)
         facts = sum("data.ws_file_head" in statement for statement in ran[built:])
         counts.append((built, len(ran) - built, facts))
-    assert counts[0] == counts[1] and counts[0][2] == 1, counts
+    assert counts[0] == counts[1] and counts[0][2] == 2, counts
 
 
 def _contract(tenant_id: TenantId) -> dict[str, AccessExpr]:

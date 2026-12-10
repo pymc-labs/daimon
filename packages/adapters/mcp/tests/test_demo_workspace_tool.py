@@ -69,14 +69,20 @@ from daimon.adapters.mcp.tools.notebook import EDITABLE_NOTE, UNDO_NOTE, registe
 from daimon.adapters.mcp.tools.publish import register_publish_tools
 from daimon.adapters.mcp.tools.receipted import NOT_RECORDED
 from daimon.core import session_update_ops
-from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
     AccessPolicyUnreadable,
     AgentRule,
     ChannelRule,
     TenantAccessPolicy,
 )
-from daimon.core.audience import AudienceContext, room_holder, scope
+from daimon.core.audience import (
+    AccessExpr,
+    AudienceContext,
+    group_holder,
+    person_holder,
+    room_holder,
+    scope,
+)
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.changes import (
     ALREADY_UNDONE,
@@ -102,6 +108,7 @@ from daimon.core.ids import (
     RoomKey,
     TenantId,
     check_room,
+    cli_identity,
     discord_room,
     person_identity,
 )
@@ -123,7 +130,7 @@ from daimon.core.session_snapshot import (
 )
 from daimon.core.session_update_ops import AppliedOps, apply_update_ops
 from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
-from daimon.core.stores.account_identities import Link, link_account
+from daimon.core.stores.account_identities import Link, link_account, unlink_account
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import (
     AccountRow,
@@ -138,6 +145,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
@@ -171,7 +179,7 @@ from daimon.testing.data_template import build_template, drop_template, superuse
 from daimon.testing.data_world import DataDb, World, make_world, stored_receipts
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.embedder import MadeUpEmbedder
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_agent_payload
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
@@ -191,7 +199,7 @@ from mux.testing.drivers.anthropic.ma import (
     combine_handlers,
     make_fake_ma_handler,
 )
-from pydantic import BaseModel, HttpUrl, SecretStr
+from pydantic import BaseModel, HttpUrl, JsonValue, SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
@@ -441,10 +449,8 @@ async def workspace(
     members: dict[str, AccountRow] = {}
     for name, user in PEOPLE.items():
         account = await make_account(db_session, tenant=tenant)
-        db_session.add(
-            PlatformPrincipal(
-                tenant_id=tenant.id, platform=platform, external_id=user, account_id=account.id
-            )
+        await make_platform_principal(
+            db_session, platform=platform, external_id=user, tenant=tenant, account=account
         )
         members[name] = account
     await db_session.commit()
@@ -1000,6 +1006,49 @@ class Rig:
                 f"{statement} WHERE tenant_id = :t", {"t": self.world.tenant_id, **params}
             )
 
+    async def link(self, to: IdentityRef | None) -> None:
+        """Link alice to ``to`` at the notes tool, or unlink her there (None)."""
+        alice = self.ws.members["alice"].id
+        async with self.main.begin() as session:
+            if to is None:
+                assert await unlink_account(session, self.ws.tenant.id, alice, NOTES, "")
+            else:
+                assert isinstance(
+                    await link_account(session, self.ws.tenant.id, alice, to, came_from="test"),
+                    Link,
+                )
+
+    async def cli(self, os_user: str | None) -> None:
+        """Give alice the command-line principal ``os_user``, or take hers away (None)."""
+        args = {"t": self.ws.tenant.id, "o": os_user, "a": self.ws.members["alice"].id}
+        sql = (
+            "DELETE FROM cli_principals WHERE tenant_id = :t AND account_id = :a"
+            if os_user is None
+            else "INSERT INTO cli_principals (id, tenant_id, os_user, account_id) "
+            "VALUES (gen_random_uuid(), :t, :o, :a)"
+        )
+        async with self.main.begin() as session:
+            await session.execute(text(sql), args)
+
+    async def apply(
+        self,
+        revision: int,
+        groups: Mapping[str, list[str]],
+        readers: Mapping[str, list[str]] | None = None,
+        families: list[JsonValue] | None = None,
+    ) -> None:
+        """The workspace file's ``revision``: its groups by login, its reader lines
+        (``<family>:<label>`` to groups) and its add-on families."""
+        accounts = {name: row.id for name, row in self.ws.members.items()}
+        new = NewRevision(
+            tenant_id=self.ws.tenant.id, revision=revision, parent=revision - 1 or None,
+            body={"tool_families": families or []},
+            groups={g: [accounts[p] for p in people] for g, people in groups.items()},
+            readers=readers or {}, people={}, digest=f"d{revision}", applied_by="test",
+        )  # fmt: skip
+        async with self.main.begin() as session:
+            assert await add_revision(session, new)
+
 
 async def _team_narrow(rig: Rig) -> None:
     """Main's facts say team is narrow, which only the audience hold makes a limit."""
@@ -1018,14 +1067,48 @@ async def _team_narrow(rig: Rig) -> None:
 @dataclass(frozen=True)
 class Change:
     """A change of one input of a read, committed after the read's content and before its
-    release: alice, asking in ``place``, may no longer read team's day, or Demo chat is Off
-    for her. ``before`` sets up what it changes. Demo chat starts On at the workspace, or at
-    the deployment with no workspace value where ``deployment_on``."""
+    release: alice, asking in ``place``, may no longer read team's day, or the day ``held``
+    names, or Demo chat is Off for her. ``before`` sets up what it changes. Demo chat starts
+    On at the workspace, or at the deployment with no workspace value where
+    ``deployment_on``."""
 
     commit: Callable[[Rig], Awaitable[None]]
     before: Callable[[Rig], Awaitable[None]] | None = None
     deployment_on: bool = False
     place: str = ALICES_DM
+    held: str | None = None
+
+
+NOTES = "notes"
+#: The day each identity case gives alice, by its title: held by her account at the notes
+#: tool, by her command-line principal, or by the file's finance group.
+HELD_BY_LINK, HELD_BY_CLI, HELD_BY_GROUP = "notes day", "terminal day", "finance day"
+U_ALICE = IdentityRef(NOTES, "", "u-alice")
+
+
+async def _held(rig: Rig, title: str, holder: HolderKey) -> None:
+    await rig.world.write(AccessExpr.of([holder]), title=title)
+
+
+async def _linked(rig: Rig) -> None:
+    await _held(rig, HELD_BY_LINK, person_holder(U_ALICE))
+    await rig.link(U_ALICE)
+
+
+async def _with_cli(rig: Rig) -> None:
+    await _held(rig, HELD_BY_CLI, person_holder(cli_identity(rig.ws.tenant.id, "alice-os")))
+    await rig.cli("alice-os")
+
+
+#: Reader lines and an add-on family the file names: no day of the store depends on them, but
+#: they are part of what the read was decided with.
+READERS: Mapping[str, list[str]] = {f"{NOTES}:shared": ["finance"]}
+FAMILY: JsonValue = {"key": NOTES, "connection": "notes-a"}
+
+
+async def _in_finance(rig: Rig) -> None:
+    await _held(rig, HELD_BY_GROUP, group_holder("finance"))
+    await rig.apply(1, {"finance": ["alice"]}, READERS, [FAMILY])
 
 
 async def _agent_made_another_rooms_own(rig: Rig, *, found: bool = True) -> None:
@@ -1088,6 +1171,39 @@ RELEASE_CHANGES: dict[str, dict[str, Change]] = {
     "audience_hold": {
         "turned on": Change(lambda rig: rig.feature("audience_hold", "on"), before=_team_narrow)
     },
+    "outside_accounts": {
+        "alice's notes account unlinked": Change(
+            lambda rig: rig.link(None), before=_linked, held=HELD_BY_LINK
+        )
+    },
+    "cli_principals": {
+        "alice's command-line principal removed": Change(
+            lambda rig: rig.cli(None), before=_with_cli, held=HELD_BY_CLI
+        )
+    },
+    "file_groups": {
+        "alice taken out of finance": Change(
+            lambda rig: rig.apply(2, {"finance": []}, READERS, [FAMILY]),
+            before=_in_finance,
+            held=HELD_BY_GROUP,
+        )
+    },
+    "file_reader_lines": {
+        "the notes reader line removed": Change(
+            lambda rig: rig.apply(2, {"finance": ["alice"]}, {}, [FAMILY]),
+            before=_in_finance,
+            held=HELD_BY_GROUP,
+        )
+    },
+    "file_families": {
+        "the notes family bound elsewhere": Change(
+            lambda rig: rig.apply(
+                2, {"finance": ["alice"]}, READERS, [{"key": NOTES, "connection": "notes-b"}]
+            ),
+            before=_in_finance,
+            held=HELD_BY_GROUP,
+        )
+    },
     "demo_workspace": {
         "the workspace's On set Off": Change(lambda rig: rig.feature("demo_workspace", "off")),
         "no workspace value, then Off": Change(
@@ -1137,7 +1253,10 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
 
         async def then_change(conn: AsyncConnection, *args: object) -> DemoRead:
             got = await real(conn, *args)  # type: ignore[arg-type]
-            assert "team 2026-12-05" in [r.title for r in got.records], "let in to team's day"
+            let_in = [r.title for r in got.records]
+            assert "team 2026-12-05" in let_in, "let in to team's day"
+            if change is not None and change.held is not None:
+                assert change.held in let_in, f"let in to {change.held}"
             if change is not None:
                 await change.commit(rig)
             return got
@@ -1659,17 +1778,14 @@ async def _stored_world(
     )
     members: dict[str, AccountRow] = {}
     async with main.begin() as session:
-        tenant = TenantRow.model_validate(await session.get(Tenant, world.tenant_id))
+        tenant = await get_tenant(session, world.tenant_id)
+        assert tenant is not None
         for name in ("alice", "bob"):
             members[name] = await make_account(session, tenant=tenant)
-            session.add(
-                PlatformPrincipal(
-                    tenant_id=tenant.id,
-                    platform="discord",
-                    external_id=WORLD.people[name].discord_id,
-                    account_id=members[name].id,
-                )  # fmt: skip
-            )
+            await make_platform_principal(
+                session, platform="discord", external_id=WORLD.people[name].discord_id,
+                tenant=tenant, account=members[name],
+            )  # fmt: skip
     chat = chat or MadeUpChat()
     direct = {WORLD.room(channel): name for name, channel in dms.items()}
     for key, name in direct.items():

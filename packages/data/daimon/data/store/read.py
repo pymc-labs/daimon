@@ -21,8 +21,9 @@ a Discord source or a room.
 
 The read is decided with the whole identity of the asker and of every listed reader
 (``load_identity_facts``: outside accounts, command-line principals and the workspace file's
-groups, in one statement), read on the read's own connection just before what they may see is
-worked out; ``read_for`` yields those facts and the epochs the context was opened at
+groups, reader lines and add-on families, in one statement), read on the read's own
+connection just before what they may see is worked out, and read again by the release's
+decision; ``read_for`` yields the facts of the open and the epochs the context was opened at
 (``Opened``), which a read's receipt records.
 """
 
@@ -390,17 +391,36 @@ RELEASE_INPUTS: tuple[str, ...] = (
     "own_readers",
     "agent_rules",
     "audience_hold",
+    "outside_accounts",
+    "cli_principals",
+    "file_groups",
+    "file_reader_lines",
+    "file_families",
     "demo_workspace",
 )
 
 
+class _Decision(NamedTuple):
+    """Who may read what, worked out on the read's own connection: the audience narrowed by
+    main's per-room rule, and the identity facts of everyone it decides for."""
+
+    audience: AudienceContext
+    facts: IdentityFacts
+
+    def reads_within(self, other: _Decision) -> bool:
+        """Whether ``other`` may read all this decision let in to."""
+        return self.audience.reads_within(other.audience) and self.facts.grants_within(other.facts)
+
+
 async def _decided(
     conn: AsyncConnection, audience: AudienceContext, clock: Callable[[], datetime]
-) -> AudienceContext:
-    """``audience`` narrowed by main's per-room rule, read on this connection now; as it is
-    when it carries none."""
+) -> _Decision:
+    """The decision for ``audience`` now: narrowed by main's per-room rule, as it is when it
+    carries none, then the facts of each person it decides for, in one statement."""
     rule = audience.room_rule
-    return audience if rule is None else audience.narrowed(await rule(conn, clock()))
+    narrowed = audience if rule is None else audience.narrowed(await rule(conn, clock()))
+    facts = await load_identity_facts(conn, narrowed.tenant_id, narrowed.people())
+    return _Decision(narrowed, facts)
 
 
 @asynccontextmanager
@@ -416,14 +436,17 @@ async def read_for(
     it may see is worked out, and the context is bound to main's mark and the audience's
     directory generation, so a move of either makes any statement of the read raise. The
     last check runs after the block's last statement, ``return`` included: main's facts
-    (``check_release``), then, back at the login's own role, the whole decision again: the
-    audience's ``rebuild``, the way its caller first built it, narrowed by its own per-room
-    rule read on this connection. It raises ``StaleRead`` unless that may read all the read
-    was let in to (``AudienceContext.reads_within``). A loss of access that Daimon recorded
-    before the last check of a read is honoured, a ``channel_rules`` change or the Demo chat
-    switch turned off among them. One recorded while that last check runs, or after it, does
-    not recall that one answer. What the copy holds (a message deleted, a day hidden, a room
-    the copy can no longer read) is as of the statement that read it.
+    (``check_release``), then, back at the login's own role, the whole decision again, by the
+    function that made it at the open (``_decided``): the audience's ``rebuild``, the way its
+    caller first built it (the audience as given when it has none), narrowed by its own
+    per-room rule read on this connection, with the identity facts of everyone it decides for.
+    It raises ``StaleRead`` unless that may read all the read was let in to
+    (``AudienceContext.reads_within``, ``IdentityFacts.grants_within``). A loss of access that
+    Daimon recorded before the last check of a read is honoured, a ``channel_rules`` change,
+    an unlink, a group or reader line removed, or the Demo chat switch turned off among them.
+    One recorded while that last check runs, or after it, does not recall that one answer.
+    What the copy holds (a message deleted, a day hidden, a room the copy can no longer read)
+    is as of the statement that read it.
 
     What decides who reads which room, and what holds it to the read (``RELEASE_INPUTS``):
 
@@ -442,18 +465,18 @@ async def read_for(
     - The caller's credential (who it is, a hold): fixed for the call, as for a live read in
       the same call.
     - A day hidden by a mark, or a room not yet open: each statement's row policy.
-    - A person's whole identity (outside accounts, command-line principals, the workspace
-      file's groups): read in one statement at the open and not again at the release, so a
-      change committed after that statement is not seen by this read."""
+    - A person's whole identity (``outside_accounts``, ``cli_principals``) and the workspace
+      file's head (``file_groups``, ``file_reader_lines``, ``file_families``): read in one
+      statement at the open and again in the release's decision."""
     state = await main_set(conn, audience.tenant_id, generation=audience.generation, clock=clock)
-    audience = await _decided(conn, audience, clock)
-    facts = await load_identity_facts(conn, audience.tenant_id, audience.people())
-    whole = facts.widened(audience)
+    decision = await _decided(conn, audience, clock)
+    facts = decision.facts
+    whole = facts.widened(decision.audience)
     epochs = Epochs(await content_epoch(conn, audience.tenant_id), audience.generation)
     readers = None if whole.room_readers is None else [r.held for r in whole.room_readers]
     visible = await visible_to(conn, whole.tenant_id, whole.held, with_readers=readers)
     # A direct chat with the bot is never copied, so never missing from the copy.
-    readable = audience.readable_rooms()
+    readable = decision.audience.readable_rooms()
     await open_read(
         conn,
         tenant_id=audience.tenant_id,
@@ -465,10 +488,8 @@ async def read_for(
     yield Opened(facts, epochs)
     await check_release(conn, clock=clock)
     await conn.execute(text("RESET ROLE"))
-    if audience.rebuild is None:
-        return
-    again = await audience.rebuild(conn)
-    if again is None or not audience.reads_within(await _decided(conn, again, clock)):
+    again = audience if audience.rebuild is None else await audience.rebuild(conn)
+    if again is None or not decision.reads_within(await _decided(conn, again, clock)):
         raise StaleRead("worked out again, the audience no longer reads all the read was let in to")
 
 
