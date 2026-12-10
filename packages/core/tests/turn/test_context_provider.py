@@ -144,6 +144,8 @@ async def test_prepared_path_loads_tenant_binding_and_trusted_request_fields(
 
     from daimon.core import context_provider as context_module
     from daimon.core.authz import AgentRef, Place, Subject, Surface, build_turn_place
+    from daimon.core.described.table import OWNER_FEATURES
+    from daimon.core.features.registry import FEATURES
     from daimon.core.features.resolver import ResolvedFeature
     from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
     from daimon.core.stores.context_providers import set_provider
@@ -227,9 +229,13 @@ async def test_prepared_path_loads_tenant_binding_and_trusted_request_fields(
         ),
     )
     if place_kind == "feature_off":
-        # The context provider feature turned off at this channel skips the provider.
+        # The context provider feature turned off at this channel skips the provider. The
+        # owner features are resolved with every turn's (`owner_features`), at their defaults.
         feature_place = FeaturePlace(tenant.id, "discord", "staff", agent_id="ag_1")
-        off = {"context_provider": ResolvedFeature("context_provider", "off", "channel")}
+        owner = {
+            key: ResolvedFeature(key, FEATURES[key].default, "deployment") for key in OWNER_FEATURES
+        }
+        off = {**owner, "context_provider": ResolvedFeature("context_provider", "off", "channel")}
         admission = replace(admission, features=FeatureSnapshot(feature_place, 1, off))
     prepared = _prepared_turn(
         deps=deps,

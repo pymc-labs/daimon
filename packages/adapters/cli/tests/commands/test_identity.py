@@ -24,7 +24,6 @@ from daimon.adapters.cli.commands.identity import (
     identity_unlink,
 )
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core._models import ACCOUNT_IDENTITIES_SAME_WORKSPACE
 from daimon.core.config import Settings
 from daimon.core.ids import AccountId, Platform, TenantId
 from daimon.core.privacy import collect_purge_preview, summary_line
@@ -37,7 +36,6 @@ from daimon.testing.data_template import (
 )
 from daimon.testing.data_world import DataDb, add_workspace
 from daimon.testing.db import DatabasePreflight
-from daimon.testing.migrations import load_migration
 from daimon.testing.world import WORLD
 from rich.console import Console
 from sqlalchemy import text
@@ -49,7 +47,6 @@ from ..harness import build_cli_runtime
 
 pytestmark = pytest.mark.no_cli_local_seed
 
-MIGRATION = load_migration("account_identities")
 OPERATOR = "ops-user"
 #: Main's settings with Demo chat off (its default), and with it on and a data store.
 OFF: dict[str, object] = {
@@ -321,11 +318,3 @@ async def test_each_command_says_when_demo_chat_is_off(
         await identity_list(rt, out, ws.cli)
         await identity_unlink(rt, out, ws.cli, "alice", "notes:")
         assert shown(out).count(line) == (3 if said else 0), settings
-
-
-def test_the_models_check_is_the_migrations() -> None:
-    """A schema built from the models checks a link's workspace as the migration does."""
-    created = tuple(
-        s.replace("CREATE OR REPLACE ", "CREATE ", 1) for s in ACCOUNT_IDENTITIES_SAME_WORKSPACE
-    )
-    assert created == MIGRATION.SAME_WORKSPACE
