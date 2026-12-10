@@ -30,7 +30,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType, ModuleType, SimpleNamespace
 from typing import Any, Literal, cast, get_args
 from unittest.mock import AsyncMock, MagicMock
 
@@ -580,10 +580,33 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
 _REPO = Path(__file__).resolve().parents[4]
 _THIS = "packages/adapters/mcp/tests/test_demo_workspace_tool.py::"
 _READY = "packages/data/tests/test_room_readiness.py::"
-#: Each sentence of the read tool's description that tells the agent what to say, mapped to the
-#: tests that prove the result gives it those words. A new such sentence fails
-#: `test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests` until it is listed.
-READ_CLAIMS: dict[str, tuple[str, ...]] = {
+_DATA = "packages/data/tests/"
+_LISTED = "packages/adapters/mcp/tests/test_server_history_listed.py::"
+_WHAT_FOR = (
+    f"{_THIS}test_a_period_is_read_by_whole_days_and_one_that_is_not_a_date_is_sent_back",
+    f"{_DATA}test_search.py::test_a_query_through_the_read_tool_follows_the_audience",
+    f"{_LISTED}test_the_tool_search_finds_server_history_for_what_people_ask",
+)
+_PERIOD = (f"{_THIS}test_a_period_is_read_by_whole_days_and_one_that_is_not_a_date_is_sent_back",)
+#: Each sentence of Server history's descriptions to the model that says what works, mapped to
+#: the tests that prove it: the read tool's, its arguments', and the sentence the live tools
+#: add about it. A new such sentence fails
+#: `test_every_sentence_server_history_tells_the_model_is_proven_or_is_guidance` until listed.
+CLAIMS: dict[str, tuple[str, ...]] = {
+    "Search this Discord server's past messages, from Daimon's copy of its rooms, which can be "
+    "some minutes behind.": (
+        f"{_DATA}test_copy_run.py::test_the_first_copy_ends_only_when_every_room_it_recorded_is_done",
+    ),
+    "Use it for what was discussed over days or weeks": _WHAT_FOR,
+    "In a room it shows only what everyone who will see the answer may read": (
+        f"{_DATA}test_demo_workspace.py::"
+        "test_a_person_reads_alone_in_their_dm_and_with_every_reader_in_a_room",
+        f"{_THIS}test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from",
+    ),
+    "Results are days, best match or newest first": (
+        f"{_THIS}test_the_tool_searches_for_its_caller",
+        f"{_THIS}test_the_tool_reads_for_the_asker_the_turn_origin_names",
+    ),
     "Lines after the days say what part of the history is missing here": (
         f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
         f"{_READY}test_each_cause_is_told_on_its_own",
@@ -595,22 +618,63 @@ READ_CLAIMS: dict[str, tuple[str, ...]] = {
     "If nothing comes back, say that nothing they may read here matches": (
         f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
     ),
+    "At most this many days, up to 20.": (
+        f"{_DATA}test_demo_workspace.py::test_the_limit_is_bounded",
+    ),
+    'A word also finds its other forms, so "deploy" finds "deployed".': (
+        f"{_DATA}test_word_handling.py::"
+        "test_changing_the_handling_rewrites_in_batches_and_search_stays_right_between_them",
+    ),
+    "Leave it out for the newest days.": (f"{_DATA}test_search.py::test_no_query_reads_as_before",),
+    "First day of a period the person named": _PERIOD,
+    "Last day of that period": _PERIOD,
+    "On Discord, when Server history is available, use search_server_history": _WHAT_FOR,
 }
+#: The sentences that tell the model what to do, and claim nothing about what works.
+GUIDANCE = (
+    "For a room's latest messages, one exact message, or a search by author",
+    "If the answer says they may read more in a direct message",
+    'Words to look for, such as "the launch budget".',
+    "Do not invent a period they did not name.",
+)
 
 
-async def test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests() -> None:
-    source = Path(cast(str, demo_workspace.__file__)).read_text()
+def _docstring(module: ModuleType, name: str) -> str:
+    source = Path(cast(str, module.__file__)).read_text()
     [doc] = [
         ast.get_docstring(node) or ""
         for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == "search_server_history"
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == name
     ]
-    sentences = re.split(r"(?<=[.!?])\s+", " ".join(doc.split()))
-    claims = [s for s in sentences if re.search(r"\bsay\b", s)]
-    unmapped = [claim for claim in claims if not any(key in claim for key in READ_CLAIMS)]
-    assert not unmapped, f"map these sentences to the tests that back them: {unmapped}"
-    for key, node_ids in READ_CLAIMS.items():
-        assert any(key in claim for claim in claims), f"stale claim: {key!r}"
+    return doc
+
+
+def _sentences(text: str) -> list[str]:
+    return re.split(r"(?<=[.!?])\s+", " ".join(text.split()))
+
+
+async def test_every_sentence_server_history_tells_the_model_is_proven_or_is_guidance() -> None:
+    """The read tool's description and its arguments' whole, and the one sentence each live
+    tool says of Server history: each sentence names its tests (`CLAIMS`) or only guides the
+    model (`GUIDANCE`)."""
+    from daimon.adapters.mcp.tools import channels
+
+    sentences = _sentences(_docstring(demo_workspace, "search_server_history"))
+    for words in demo_workspace.READ_INPUTS.values():
+        sentences += _sentences(words)
+    for tool in ("read_channel", "search_messages"):
+        [live] = [
+            s
+            for s in _sentences(_docstring(channels, tool))
+            if s.startswith("On Discord, when Server history is available,")
+        ]
+        sentences.append(live)
+    keys = (*CLAIMS, *GUIDANCE)
+    unplaced = [s for s in sentences if sum(s.startswith(key) for key in keys) != 1]
+    assert not unplaced, f"map each to its tests in CLAIMS, or to GUIDANCE: {unplaced}"
+    for key in keys:
+        assert any(s.startswith(key) for s in sentences), f"stale: {key!r}"
+    for key, node_ids in CLAIMS.items():
         for node_id in node_ids:
             path, name = node_id.split("::")
             assert f"def {name}(" in (_REPO / path).read_text(), f"{node_id} backs {key!r}"
