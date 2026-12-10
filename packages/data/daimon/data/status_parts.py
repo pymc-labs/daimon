@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Final
 
 from daimon.data.beats import WorkerPart
+from daimon.data.sources.erased import ErasedPart
 from daimon.data.sources.parts import (
     CredentialPart,
     HeadPart,
@@ -28,6 +29,7 @@ PARTS: Final[tuple[Part, ...]] = (
     RefusedPart(),
     CredentialPart(),
     ReviewPart(),
+    ErasedPart(),
     PlacePart(),
     LatePart(),
     WorkerPart(),

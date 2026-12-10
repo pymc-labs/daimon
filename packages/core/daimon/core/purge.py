@@ -80,6 +80,14 @@ Deliberate carve-outs:
 - The user's GitHub-side OAuth grant is not revoked. No GitHub API client enters
   the purge path — we delete only our encrypted credential and oauth-state rows
   from our own DB.
+- Copied Discord history (Demo chat's copy of a server): where the account has a Discord
+  identity in a workspace that has ever started a copy, the purge records a request in its own
+  transaction (`daimon.core.data_store.erasure`), and the copy worker takes the person's name
+  and account out of the copied days later; their messages stay. The worker also puts "an
+  erased account" in place of the person as the maker of their changes in the change journal
+  (`public.change_journal`), whose row rule main's login cannot pass. The Discord id stays in
+  the workspace's tombstones, so the name is never copied back. A workspace that never started
+  a copy keeps nothing, and a copy it starts later may store the name like any member's.
 - An agent's shared memory store is agent-scoped and shared across all
   workspace users, so account purge does NOT touch it — archiving it because a
   single member invoked erasure would destroy the guild's shared agent memory.
@@ -114,7 +122,7 @@ import asyncio
 import random
 import uuid
 from collections.abc import Iterable
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import Literal
 
@@ -123,6 +131,7 @@ from anthropic import APIError, AsyncAnthropic
 from daimon.core import platform_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.data_store import erasure as copy_erasure
 from daimon.core.erasure import ERASABLE, Principal, Subject
 from daimon.core.errors import UserFacingError
 from daimon.core.ma import SessionDeletionReport, delete_sessions_for_account
@@ -236,6 +245,8 @@ class AccountPurgeResult(BaseModel):
     mux_retained: mux_erasure_store.MuxRetained = Field(
         default_factory=mux_erasure_store.MuxRetained
     )
+    # A request to take the person's name out of copied Discord history was recorded.
+    copied_history: bool = False
 
 
 async def _purge_principal_in_session(
@@ -288,6 +299,8 @@ async def purge_principal(
         )
         if principal is None:
             return PrincipalPurgeResult(db=PurgeReport())
+        if isinstance(principal, PlatformPrincipalRow):
+            await copy_erasure.copied_history(session, [principal], request=True)
         db_report = await _purge_principal_in_session(session, principal=principal)
         # Capture before the `async with` block closes the session.
         tenant_id = principal.tenant_id
@@ -325,6 +338,17 @@ async def purge_principal(
     return PrincipalPurgeResult(db=db_report)
 
 
+@dataclass(frozen=True, slots=True)
+class _Purged:
+    """What the account's transaction did and what the steps after its commit need."""
+
+    db: PurgeReport
+    mux_retained: mux_erasure_store.MuxRetained
+    queued_names: list[platform_names.UserKey]
+    provider_sessions: tuple[mux_erasure_store.ProviderSession, ...]
+    copied_history: bool
+
+
 def _queued_name_keys(principals: Iterable[Principal]) -> list[platform_names.UserKey]:
     """The (tenant, platform, user) keys whose queued display names a purge drops."""
     return [
@@ -334,14 +358,7 @@ def _queued_name_keys(principals: Iterable[Principal]) -> list[platform_names.Us
     ]
 
 
-async def _purge_account_transaction(
-    session: AsyncSession, *, account_id: uuid.UUID
-) -> tuple[
-    PurgeReport,
-    mux_erasure_store.MuxRetained,
-    list[platform_names.UserKey],
-    tuple[mux_erasure_store.ProviderSession, ...],
-]:
+async def _purge_account_transaction(session: AsyncSession, *, account_id: uuid.UUID) -> _Purged:
     """Everything `purge_account` deletes locally, in the caller's transaction.
 
     Takes the account lock, then the erasure locks (see `stores.mux_erasure` for the lock
@@ -368,6 +385,8 @@ async def _purge_account_transaction(
         await privacy_deletes_store.ensure_work(
             session, account_id=account_id, tenant_ids=tenant_ids
         )
+    # Before any principal goes: the Discord identities it names are the principals'.
+    copied = await copy_erasure.copied_history(session, pp_list, request=True)
 
     report = PurgeReport()
     github_account_link = await github_links_store.get_account_link(session, account_id=account_id)
@@ -425,7 +444,13 @@ async def _purge_account_transaction(
             }
         )
     )
-    return db_report, mux_retained, _queued_name_keys((*cli_list, *pp_list)), provider_sessions
+    return _Purged(
+        db_report,
+        mux_retained,
+        _queued_name_keys((*cli_list, *pp_list)),
+        provider_sessions,
+        copied > 0,
+    )
 
 
 #: A purge that cannot get the account lock, or loses a deadlock, rolls back whole and
@@ -448,12 +473,7 @@ def _retryable(error: DBAPIError) -> bool:
 
 async def _purge_account_with_retries(
     sm: async_sessionmaker[AsyncSession], *, account_id: uuid.UUID
-) -> tuple[
-    PurgeReport,
-    mux_erasure_store.MuxRetained,
-    list[platform_names.UserKey],
-    tuple[mux_erasure_store.ProviderSession, ...],
-]:
+) -> _Purged:
     for attempt in range(1, PURGE_ATTEMPTS + 1):
         try:
             async with sm() as session, session.begin():
@@ -500,15 +520,14 @@ async def purge_account(
     Other providers' sessions go through `delete_provider`, by default
     `delete_provider_sessions` naming the deployment's `openai_project`.
     """
-    db_report, mux_retained, queued_names, provider_sessions = await _purge_account_with_retries(
-        sm, account_id=account_id
-    )
-    platform_names.forget_users(queued_names)
+    purged = await _purge_account_with_retries(sm, account_id=account_id)
+    db_report, mux_retained = purged.db, purged.mux_retained
+    platform_names.forget_users(purged.queued_names)
     # Other providers' copies of the conversations, once the erasure has committed.
     # A boundary catch like the Anthropic one below: the account is already erased.
     deleter = delete_provider or partial(delete_provider_sessions, openai_project=openai_project)
     try:
-        await deleter(provider_sessions)
+        await deleter(purged.provider_sessions)
     except Exception:  # the erasure committed; a provider outage must not fail it
         log.warning("purge.provider_sessions_failed", account_id=str(account_id), exc_info=True)
 
@@ -533,9 +552,16 @@ async def purge_account(
             anthropic, sm, account_id=account_id
         ):
             sessions = replace(sessions, upstream_error=True)
-        return AccountPurgeResult(db=db_report, sessions=sessions, mux_retained=mux_retained)
+        return AccountPurgeResult(
+            db=db_report,
+            sessions=sessions,
+            mux_retained=mux_retained,
+            copied_history=purged.copied_history,
+        )
 
-    return AccountPurgeResult(db=db_report, mux_retained=mux_retained)
+    return AccountPurgeResult(
+        db=db_report, mux_retained=mux_retained, copied_history=purged.copied_history
+    )
 
 
 async def retry_account_session_delete(

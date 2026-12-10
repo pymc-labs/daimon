@@ -131,6 +131,12 @@ A backup keeps the name until your backup retention deletes that backup.
 When days were copied before this release, or a purge stopped part way, the scrub refuses and
 prints the commands that fix it.
 
+When a person deletes their Daimon account, the copy worker scrubs them from their
+workspace's copy on its own. Until it does, the copy shows "name removed" in their place.
+`daimon sources status` counts the deleted accounts that wait, and says what to run when a
+scrub refuses. A workspace that starts its first copy after the deletion may store the name,
+so scrub that person by hand.
+
 ## Run the copy worker
 
 The copy worker keeps the copy current: it copies each started server, then reads new messages

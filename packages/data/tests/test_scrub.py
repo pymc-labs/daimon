@@ -37,7 +37,7 @@ from daimon.data.store import (
 from daimon.testing.copy_env import Killed, shown_records
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb, World
-from daimon.testing.discord_copy import At, DiscordEnv, discord_env
+from daimon.testing.discord_copy import At, DiscordEnv, discord_env, traces
 from daimon.testing.discord_standin import GENERIC_403, GUILD, Extra, day_of_id
 from daimon.testing.world import WORLD
 from sqlalchemy import text
@@ -120,29 +120,6 @@ async def vectors(conn: AsyncConnection, revision_back: int = 0) -> int:
         {"b": revision_back},
     )
     return done.rowcount
-
-
-#: Every column of every table of the store, as text, where it holds a word or a key.
-_TABLE_COLUMNS = """SELECT c.relname, a.attname FROM pg_attribute a
-  JOIN pg_class c ON c.oid = a.attrelid
- WHERE c.relnamespace = 'data'::regnamespace AND c.relkind IN ('r', 'p')
-   AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 1, 2"""
-
-
-async def traces(data_db: DataDb, *needles: str) -> dict[str, int]:
-    """Each column of the store, by `table.column`, with how many rows hold a needle in any
-    case, counted by the server's superuser, whom no row rule hides anything from."""
-    found: dict[str, int] = {}
-    async with superuser(data_db.template.server, data_db.name) as su:
-        for table, column in (await su.execute(text(_TABLE_COLUMNS))).tuples():
-            where = " OR ".join(
-                f'CAST("{column}" AS text) ILIKE :n{i}' for i in range(len(needles))
-            )
-            args = {f"n{i}": f"%{n}%" for i, n in enumerate(needles)}
-            count = f'SELECT count(*) FROM data."{table}" WHERE {where}'
-            if n := (await su.execute(text(count), args)).scalar_one():
-                found[f"{table}.{column}"] = n
-    return found
 
 
 async def test_a_scrubbed_person_is_gone_from_the_store_and_the_copy_never_brings_them_back(
@@ -229,21 +206,6 @@ async def test_a_day_held_for_review_keeps_no_scrubbed_name(
     assert await env.value(candidates) == 1 and await env.value(body, i=held) == "[]"
 
 
-async def lock_awaited(env: DiscordEnv) -> None:
-    """Once a session of this database waits for a lock; at most 2 s."""
-    waiting = text(
-        "SELECT count(*) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
-    )
-    async with env.app.connect() as watch:
-        for _ in range(200):
-            if (await watch.execute(waiting)).scalar():
-                return
-            await watch.rollback()
-            await asyncio.sleep(0.01)
-    raise AssertionError("nothing waited for the held lock")
-
-
 async def scrub_commits_first(env: DiscordEnv, release_copy: Callable[[], None]) -> None:
     await scrub_person(env.app, env.tenant, KEY)
     release_copy()
@@ -262,7 +224,7 @@ async def copy_waits_on_the_gate(env: DiscordEnv, release_copy: Callable[[], Non
     await reached.wait()
     try:
         release_copy()
-        await lock_awaited(env)
+        await env.lock_awaited()
     finally:  # a failing check must not leave the scrub holding the gate
         go.set()
         await task
@@ -464,7 +426,7 @@ async def test_a_source_purged_between_the_scrubs_lock_and_its_gate_keeps_no_mar
     assert marked.is_set(), f"the scrub ended without marking: {points}"
     purge = asyncio.create_task(last_step())
     try:
-        await lock_awaited(env)
+        await env.lock_awaited()
     finally:
         go.set()
         await task

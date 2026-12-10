@@ -505,6 +505,28 @@ def scrub_refused(guild: str, user: str, sources: Sequence[Unready]) -> list[str
     return lines
 
 
+def _erased(n: int) -> str:
+    return f"{n} erased account{'' if n == 1 else 's'}"
+
+
+def erasures_waiting(n: int) -> str:
+    """Erased accounts the copy worker has still to take out of the copied days."""
+    return (
+        f"Taking the names of {_erased(n)} out of the copied days. The copy worker does it "
+        "on its own."
+    )
+
+
+def erasures_old_copy(guild: str, n: int) -> str:
+    """Erased accounts the scrub refuses to take out until the copy is made again."""
+    return (
+        f"The names of {_erased(n)} can't be taken out yet: some days were copied before the "
+        f"copy kept who each day names. Run {_command('retire', guild)}, then "
+        f"{_command('resume', guild)}, and let the copy finish. The copy worker then takes "
+        "the names out on its own."
+    )
+
+
 def scrub_busy(guild: str, user: str) -> list[str]:
     """`scrub` met a new copy each time it began, and wrote nothing."""
     return [

@@ -168,7 +168,7 @@ start_at = [
 
 [area."daimon.core.data_store"]
 path = "packages/core/daimon/core/data_store"
-purpose = "Opening the data store: its engine, its login's roles and the check at start that it is main's own database under a login that reads no table of main's."
+purpose = "Opening the data store: its engine, its login's roles and the check at start that it is main's own database under a login that reads no table of main's; and main's one call into the store, an account purge's request to take a person out of copied Discord history."
 api = "daimon.core.data_store.open"
 rules = [
     "Every process opens the store one way, `open_data_store`; it refuses a store that fails the check, and gives None when none is set.",
@@ -179,6 +179,7 @@ start_at = [
     { change = "The store's login and the check of it at start", files = ["packages/core/daimon/core/data_store/login.py", "packages/core/daimon/core/data_store/open.py"] },
     { change = "Reading a query's rows into a model", files = ["packages/core/daimon/core/data_store/query.py"] },
     { change = "The roles the store's migrations make", files = ["packages/core/daimon/core/data_store/roles.py"] },
+    { change = "An account purge's request to take a person out of copied Discord history", files = ["packages/core/daimon/core/data_store/erasure.py", "packages/core/alembic/versions/0272_erased_accounts.py"] },
 ]
 
 [area."daimon.core.mcp_oauth"]
@@ -288,6 +289,7 @@ start_at = [
     { change = "How the Discord copy asks Discord and reads a server", files = ["packages/data/daimon/data/connectors/discord/client.py", "packages/data/daimon/data/connectors/discord/run.py", "packages/data/daimon/data/connectors/discord/rooms.py"] },
     { change = "How a copied Discord day reads", files = ["packages/data/daimon/data/connectors/discord/days.py"] },
     { change = "How a person is scrubbed from the copy: the gate, the tombstones and who a day names", files = ["packages/data/daimon/data/sources/scrub.py", "packages/data/daimon/data/store/gate.py", "packages/data/daimon/data/store/people.py", "packages/core/alembic/versions/0271_data_scrub.py"] },
+    { change = "How the copy worker takes an erased account's name out of the copy", files = ["packages/data/daimon/data/sources/erased.py", "packages/core/daimon/core/changes/journal.py"] },
     { change = "What `daimon sources` does and prints", files = ["packages/data/daimon/data/sources/commands.py", "packages/data/daimon/data/sources/words.py", "packages/data/daimon/data/sources/status.py", "packages/adapters/cli/daimon/adapters/cli/commands/sources.py"] },
     { change = "What a source's status says, its parts and their order", files = ["packages/data/daimon/data/status.py", "packages/data/daimon/data/status_parts.py", "packages/data/daimon/data/sources/parts.py"] },
     { change = "How a server's words are matched, and its change in batches", files = ["packages/data/daimon/data/sources/word_handling.py", "packages/core/alembic/versions/0268_data_search_barrier.py"] },

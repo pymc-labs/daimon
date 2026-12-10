@@ -10,9 +10,10 @@ reverses. Its row is its claim: the table's one-undo index lets a change have on
 state but `failed`, so two undos of one change cannot both go ahead.
 
 Rows are the workspace's: every call names the workspace for its transaction (`scope`), and
-the table's row rule shows and takes no other. The table also holds the states `intended` and
-`unknown` and columns for an approval and an act outside the database; nothing here writes
-them yet.
+the table's row rule shows and takes no other. When a person erases their account, their
+changes keep their rows with `ERASED_MAKER` as the maker (`forget_maker`). The table also
+holds the states `intended` and `unknown` and columns for an approval and an act outside the
+database; nothing here writes them yet.
 """
 
 from __future__ import annotations
@@ -94,6 +95,11 @@ _RECORD = text(_INSERT + " RETURNING id")
 # An undo's claim: written only while the change has no undo in a state but failed.
 _CLAIM = text(_INSERT + " ON CONFLICT (undoes) WHERE state <> 'failed' DO NOTHING RETURNING id")
 _SETTLE = text("UPDATE public.change_journal SET after = CAST(:a AS jsonb) WHERE id = :i")
+_FORGET = text("UPDATE public.change_journal SET maker = :erased WHERE maker = :m")
+
+ERASED_MAKER: Final = "an erased account"
+"""The maker of a change whose maker erased their account. It is no person's key (it holds no
+`:`), so no undo matches it."""
 
 
 def _json(value: BaseModel | None) -> str | None:
@@ -260,3 +266,11 @@ def undo_refusal(found: JournalRow[BaseModel], *, now: datetime) -> str | None:
     if found.undone:
         return ALREADY_UNDONE
     return None
+
+
+async def forget_maker(conn: AsyncConnection, tenant_id: TenantId, maker: str) -> int:
+    """Put `ERASED_MAKER` in place of the person whose key is ``maker`` on the workspace's
+    changes, once they erased their account; how many rows."""
+    await scope(conn, tenant_id)
+    done = await conn.execute(_FORGET, {"erased": ERASED_MAKER, "m": maker})
+    return done.rowcount

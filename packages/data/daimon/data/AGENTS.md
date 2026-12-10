@@ -26,6 +26,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - How the Discord copy asks Discord and reads a server: `packages/data/daimon/data/connectors/discord/client.py`, `packages/data/daimon/data/connectors/discord/run.py`, `packages/data/daimon/data/connectors/discord/rooms.py`
 - How a copied Discord day reads: `packages/data/daimon/data/connectors/discord/days.py`
 - How a person is scrubbed from the copy: the gate, the tombstones and who a day names: `packages/data/daimon/data/sources/scrub.py`, `packages/data/daimon/data/store/gate.py`, `packages/data/daimon/data/store/people.py`, `packages/core/alembic/versions/0271_data_scrub.py`
+- How the copy worker takes an erased account's name out of the copy: `packages/data/daimon/data/sources/erased.py`, `packages/core/daimon/core/changes/journal.py`
 - What `daimon sources` does and prints: `packages/data/daimon/data/sources/commands.py`, `packages/data/daimon/data/sources/words.py`, `packages/data/daimon/data/sources/status.py`, `packages/adapters/cli/daimon/adapters/cli/commands/sources.py`
 - What a source's status says, its parts and their order: `packages/data/daimon/data/status.py`, `packages/data/daimon/data/status_parts.py`, `packages/data/daimon/data/sources/parts.py`
 - How a server's words are matched, and its change in batches: `packages/data/daimon/data/sources/word_handling.py`, `packages/core/alembic/versions/0268_data_search_barrier.py`

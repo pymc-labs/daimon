@@ -660,14 +660,20 @@ async def test_status_parts_are_registered_and_ordered(env: DiscordEnv) -> None:
     day = date(2026, 1, 1)
     await env.mark(TEAM, "delete", day)
     await env.sql("UPDATE data.sources SET word_handling = 'plain' WHERE id = :s")
+    async with env.owner.begin() as conn:  # two erased accounts, as main's purge asks
+        ask = "SELECT data.erase_from_copies(:t, :g, ARRAY['discord::1', 'discord::2'], true)"
+        await conn.execute(text(ask), {"t": env.tenant, "g": GUILD})
+    await env.sql("UPDATE data.erasures SET refused = 'old_copy' WHERE person_key = 'discord::1'")
     at = await env.value("SELECT continue_at FROM data.source_work WHERE source_id = :s")
     p = Place(env.tenant, GUILD, env.clock.now())
     [found] = await commands.status(SETTINGS, p, env.app)
     assert [line.key for line in found.lines] == [
         "refused.cannot_read.0",
+        "erasure.old_copy",
         "worker.silent",
         "hidden.marks",
         "refused.held.0",
+        "erasure.waiting",
         "search.word_handling",
         "worker.changes_now",
     ]
@@ -676,9 +682,15 @@ async def test_status_parts_are_registered_and_ordered(env: DiscordEnv) -> None:
         f"Discord. Tried again at {at:%H:%M} UTC.",
         "  #general: the bot is not allowed to read this channel, so it is not copied. What was "
         "copied from it stays hidden until the bot can read it again.",
+        "  The names of 1 erased account can't be taken out yet: some days were copied before "
+        f"the copy kept who each day names. Run daimon sources retire --guild {GUILD}, then "
+        f"daimon sources resume --guild {GUILD}, and let the copy finish. The copy worker then "
+        "takes the names out on its own.",
         "  No copy worker has reported. Check that it is running.",
         "  1 day is hidden until read again.",
         "  #team: Discord refused the list of its archived threads.",
+        "  Taking the names of 1 erased account out of the copied days. The copy worker does it "
+        "on its own.",
         f"  Word handling is changing to plain: {await chunks(env)} chunks are left to rewrite.",
         "  1 change to read now.",
     ]

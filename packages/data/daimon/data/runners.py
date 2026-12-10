@@ -19,11 +19,12 @@ from daimon.core.config import load_settings
 from daimon.data.connectors.discord import DiscordRunner
 from daimon.data.copy import ProviderKind, Runner
 from daimon.data.service import SideTask, check, run_until_stopped
+from daimon.data.sources.erased import ERASED
 
 #: Each provider's runner, one per process: Discord's asks its bot's id once.
 RUNNERS: Final[Mapping[ProviderKind, Runner]] = MappingProxyType({"discord": DiscordRunner()})
 #: The tasks that run beside the copy loop, each one entry.
-SIDE_TASKS: Final[tuple[SideTask, ...]] = ()
+SIDE_TASKS: Final[tuple[SideTask, ...]] = (ERASED,)
 
 
 class _Args(argparse.Namespace):

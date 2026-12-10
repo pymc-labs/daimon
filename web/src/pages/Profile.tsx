@@ -28,6 +28,7 @@ export type Profile = {
   keys: { id: string; agent: AgentRef | null; client: string | null; created_at: string; expires_at: string | null; bound: boolean }[]
 }
 export type DeletePreview = { enabled: boolean; scope: string[]; held: string[]; kept: string[] }
+export type Deleted = { ok: boolean; notice: string[] }
 
 const KEY = ["profile"]
 
@@ -170,12 +171,23 @@ function Body({ d }: { d: Profile }) {
 function DeleteDialog({ name, onClose }: { name: string; onClose: () => void }) {
   const qc = useQueryClient()
   const [typed, setTyped] = useState("")
+  const [notice, setNotice] = useState<string[]>([])
   const preview = useQuery({ queryKey: [...KEY, "delete"], queryFn: () => api.get<DeletePreview>("/api/profile/delete") })
+  const signOut = () => { qc.clear(); location.assign("/signed-out") }
   const erase = useMutation({
-    mutationFn: () => api.post("/api/profile/delete", { confirm: typed }),
-    onSuccess: () => { qc.clear(); location.assign("/signed-out") },
+    mutationFn: () => api.post<Deleted>("/api/profile/delete", { confirm: typed }),
+    onSuccess: (done) => { if (done.notice.length) setNotice(done.notice); else signOut() },
   })
   const p = preview.data
+  if (notice.length) return (
+    <Dialog open onOpenChange={(o) => !o && signOut()}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader><DialogTitle>Account deleted</DialogTitle></DialogHeader>
+        <div className="space-y-4 text-sm">{notice.map((line) => <p key={line}>{line}</p>)}</div>
+        <DialogFooter><Button onClick={signOut}>Done</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="sm:max-w-md">

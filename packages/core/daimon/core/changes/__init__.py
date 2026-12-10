@@ -24,9 +24,11 @@ from daimon.core.changes.journal import (
     ALREADY_UNDONE,
     CANNOT_UNDO,
     DID_NOT_HAPPEN,
+    ERASED_MAKER,
     NO_SUCH_CHANGE,
     TOO_OLD,
     UNDO_OF_AN_UNDO,
+    forget_maker,
 )
 from daimon.core.changes.run import (
     CHANGED_MEANWHILE,
@@ -50,6 +52,7 @@ __all__ = [
     "CHANGED_SINCE",
     "CHANGES_ACCESS",
     "DID_NOT_HAPPEN",
+    "ERASED_MAKER",
     "LEAVES_COMPANY",
     "NOT_FOUND",
     "NO_SUCH_CHANGE",
@@ -71,6 +74,7 @@ __all__ = [
     "UndoRequest",
     "ask_classes",
     "decide",
+    "forget_maker",
     "run_change",
     "undo_change",
 ]

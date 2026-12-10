@@ -26,6 +26,7 @@ from daimon.core.privacy import (
     PRIVACY_TITLE,
     PurgePreview,
     cascade_lines,
+    copied_history_done,
     delete_scope_lines,
     privacy_lines,
 )
@@ -229,7 +230,8 @@ def build_delete_modal(
         separators=(",", ":"),  # minimal whitespace to stay well under 3000 chars
     )
 
-    scope = "\n\n".join(escape_mrkdwn(line) for line in delete_scope_lines(display_name, providers))
+    lines = delete_scope_lines(display_name, providers, preview=preview)
+    scope = "\n\n".join(escape_mrkdwn(line) for line in lines)
     blocks: list[dict[str, Any]] = [
         {"type": "section", "text": {"type": "mrkdwn", "text": scope}},
         {"type": "divider"},
@@ -333,6 +335,7 @@ def build_post_delete_view(
         noun = "chat transcript" if count == 1 else "chat transcripts"
         rows.append(f"• We could not delete {count} {noun} from Anthropic.")
         rows.append(f"• You do not need to retry while {escape_mrkdwn(display_name)} keeps trying.")
+    rows += [f"• {escape_mrkdwn(line)}" for line in copied_history_done(result.copied_history)]
     # Carve-out disclosures — always shown.
     rows += [
         "",

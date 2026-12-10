@@ -4,7 +4,9 @@ Each workspace has one row in `data.scrub_state`, its gate, whose generation mov
 person scrubbed; `data.tombstones` keeps each scrubbed person's key for good. A writer of a
 day that names people (the Discord copy) holds the gate FOR SHARE from before it renders the
 day to its commit (`hold_gate`): the tombstones it renders with are read in a statement after
-the lock is held, so none can be added until the day is stored. Its write checks the
+the lock is held, so none can be added until the day is stored. The keys of erased accounts
+waiting for their scrub (`data.erasures`) are read with them, so a copy started after an
+erasure never stores the name. Its write checks the
 generation it rendered under (`check_rendered_under`): a day rendered before a scrub
 committed is `ScrubStale` and is not stored. The copy renders in its write's own
 transaction, holding the gate (`daimon.data.copy.state.Render`), so its days are never stale.
@@ -32,8 +34,12 @@ _ENSURE = "INSERT INTO data.scrub_state (tenant_id) VALUES (:t) ON CONFLICT DO N
 #: lock reads the row the scrub left.
 _SHARE = "SELECT generation FROM data.scrub_state WHERE tenant_id = :t FOR SHARE"
 _UPDATE = "SELECT generation FROM data.scrub_state WHERE tenant_id = :t FOR UPDATE"
+#: The tombstones, and the erased accounts still waiting for the copy worker's scrub
+#: (`daimon.data.sources.erased`): a day rendered meanwhile never stores their names either.
 _KEYS = (
-    "SELECT coalesce(array_agg(person_key), '{}') AS keys FROM data.tombstones WHERE tenant_id = :t"
+    "SELECT coalesce(array_agg(person_key), '{}') AS keys FROM ("
+    "SELECT person_key FROM data.tombstones WHERE tenant_id = :t "
+    "UNION SELECT person_key FROM data.erasures WHERE tenant_id = :t) AS k"
 )
 _ENTOMB = (
     "INSERT INTO data.tombstones (tenant_id, person_key, generation) "
@@ -50,7 +56,8 @@ class ScrubStale(DaimonError):
 
 @dataclass(frozen=True, slots=True)
 class Tombstones:
-    """The scrubbed people's keys of a workspace, and the generation they make up."""
+    """The keys a day renders as "name removed" in a workspace: each scrubbed person's and
+    each erased account's waiting for its scrub; and the generation the scrubs make up."""
 
     generation: int
     keys: frozenset[str]
