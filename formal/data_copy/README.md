@@ -42,10 +42,15 @@ Six models of the copy of a Discord server into the data store:
   copy reached its end (`data.open_rooms`), a thread through its parent, a forum post through
   the forum's own access fact; publication keeps its lifecycle guard and its lock against mark
   writers and does not wait for the source's debts; the notice speaks only of the audience,
-  and to every reader while the source's first copy is open.
+  and to every reader while the source's first copy is open (`StillCopying`, the code's
+  `data.still_copying`: no inventory yet, a room still scanning, or the forum's first listing
+  running, neither complete nor held). A post is found by a slice of the forum's listing
+  before its own scan records a position; a listing held for an ordinary failure or a
+  no-access answer is told by its cause and does not keep the first copy open.
   Not modelled: search ranking, chunk text, more than two days, a server-wide refusal, the
   Demo chat check (modelled in `ReadFence`), the kinds of mark (the policy hides every kind
-  but the ones it names), or first-copy scheduling. `Retire`, `Purge` and `Resume` are the
+  but the ones it names), an unconfirmed no-access answer (`Refuse` confirms at once), a
+  refused whole-room delete holding a listing, or first-copy scheduling. `Retire`, `Purge` and `Resume` are the
   operator's commands (`../data_lifecycle/`): a retired source is never published again.
 
 Run them all, or one (from the repo root):
@@ -121,6 +126,7 @@ otherwise). Name the file of any code you map to an action here.
 | `ReadReady.Read` (both readers), `Complete`, `Shown` | the `records` and `chunks` policies, `data.open_rooms`, `data.room_state`, `data.parent_state` (`packages/core/alembic/versions/*_room_readiness.py`) and `data.coverage()`, whose `copying` is `data.still_copying` alone (`packages/core/alembic/versions/*_first_copy_notice.py`); `read_demo` asks `coverage` before and after the content (`packages/data/daimon/data/read_tool.py`); the tool puts the notice after the records (`packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py`) |
 | `ReadReady.Publish` | `publish` (`packages/data/daimon/data/copy/publication.py`): the work row FOR UPDATE, then `published` only from `started`; no read of `debts` unless `complete` |
 | `ReadReady.ForumRefuse`, `ForumFail`, `ForumOk` | `Store.hold_parent` with `no_access`, kept by every other failure, and `Store.listed`, which alone clears it (`packages/data/daimon/data/copy/outcomes.py`), from `DiscordRun._list_parent` and `_check_parent` (`packages/data/daimon/data/connectors/discord**`) |
+| `ReadReady.Inventory`, `ForumSlice`, `ForumHold`, `ForumDue`, `StillCopying` | the inventory's `parent_rows` and `new_due_at`; `Store.add_pending` and `Store.list_slice` (`packages/data/daimon/data/copy/outcomes.py`); `Store.hold_parent` without a no-access answer; a listing owed again (`due`); `data.still_copying` (`packages/core/alembic/versions/*_first_copy_notice.py`) |
 | `CopyDebt` `Margin` | `LISTING_MARGIN` (`packages/data/daimon/data/copy/state.py`): a listing from the mark asks from the mark less the margin |
 | `DeleteReview.Stage` | `review.stage` (`packages/data/daimon/data/copy/review.py`), from every removal Discord's answer implies, in that removal's fenced write: `days.write_day` and `days.forget_room` (`packages/data/daimon/data/copy/days.py`); a candidate with a fresh staging number, a `review` mark through `hold_for_review` (`packages/data/daimon/data/marks.py`), and the baseline (`source_work.high_water`, `packages/core/alembic/versions/*_delete_review.py`) raised to the stored count once |
 | `DeleteReview.Restore` | `review.restore` inside `days._put_day` (`packages/data/daimon/data/copy/days.py`): a day a read finds is written under the scrub gate, and its candidate, approvals and `review` mark go in that transaction |
@@ -256,24 +262,25 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebtHeadNotEnd` | violates `HeadProven` | 5 | a page short of the room's end records the listed head |
 | `CopyDebtHeadAfter` | violates `HeadProven` | 84 | the head is the pointer read after the scan's last page |
 | `CopyDebtHeadRead` | violates `CanPublish` | ~347 | the head is the newest message read; Discord's pointer stays on a deleted one |
-| `ReadReady` | clean | 640,320 | the design: each room by its own position, a forum post by the forum's fact, publish under its guard and lock, two readers, two audiences |
-| `ReadReadyOpenWaits` | clean | 528,716 | the alternative: a room opens only with no mark writer of it in flight (`OpenOrdered` holds) |
-| `ReadReadySourceFlag` | clean | 640,320 | readiness from the source-wide first-copy flag: safe |
-| `ReadReadyHealthyOpens` | clean | 512 | liveness: a finished room opens beside one refused for ever |
-| `ReadReadyPostOpens` | clean | 2,080 | liveness: a forum post opens from the forum's own fact |
-| `ReadReadyOpenWindow` | violates `OpenOrdered` | 5,042 | witness: a room opening after publication with a mark writer in flight |
-| `ReadReadyEarlyScanned` | violates `NoReadBeforeEnd` | 494 | `scanned` written before the room's last day |
-| `ReadReadyMissingOnReader` | violates `NoReadBeforeEnd` | 65 | the rule missing on one reader |
-| `ReadReadyNoParent` | violates `NoChildOfUnreadable` | 4,280 | a thread ready without its parent's state |
-| `ReadReadyForumClearedByFailure` | violates `NoChildOfUnreadable` | 9,937 | an ordinary failure of the forum's listing clears its no-access fact |
-| `ReadReadyPublishAnyState` | violates `NeverOpenedWhenClosed` | 97 | publish without the lifecycle guard |
-| `ReadReadyNoResumeReset` | violates `NoUnmarkedSeen` | 35,578 | a resume that keeps the old positions |
-| `ReadReadyPublishUnlocked` | violates `PublishOrdered` | 4,322 | publish without the work row's lock overtakes a mark writer |
-| `ReadReadyAskerNotice` | violates `NoticeWithinAudience` | 14 | a notice scoped to the asker names a room of nobody else's |
-| `ReadReadyRecordsNotice` | violates `NoticeHonest` | 13 | a notice from the records misses a room never found |
-| `ReadReadyNoFirstCopyNotice` | violates `NoticeWhileFirstCopy` | 17,856 | a notice from the audience's rooms alone: silent to a complete audience while the first copy is open |
-| `ReadReadySourceFlagStuck` | violates `HealthyOpens` | ~512 | readiness from the source flag: a finished room never opens beside a stuck one |
-| `ReadReadyPostNeedsParent` | violates `PostOpens` | ~2,080 | a post waits for a scan position its forum never has |
+| `ReadReady` | clean | 897,556 | the design: each room by its own position, a forum post by the forum's fact, publish under its guard and lock, two readers, two audiences |
+| `ReadReadyOpenWaits` | clean | 755,064 | the alternative: a room opens only with no mark writer of it in flight (`OpenOrdered` holds) |
+| `ReadReadySourceFlag` | clean | 897,556 | readiness from the source-wide first-copy flag: safe |
+| `ReadReadyHealthyOpens` | clean | 584 | liveness: a finished room opens beside one refused for ever |
+| `ReadReadyPostOpens` | clean | 2,864 | liveness: a forum post opens from the forum's own fact |
+| `ReadReadyOpenWindow` | violates `OpenOrdered` | 6,549 | witness: a room opening after publication with a mark writer in flight |
+| `ReadReadyEarlyScanned` | violates `NoReadBeforeEnd` | 804 | `scanned` written before the room's last day |
+| `ReadReadyMissingOnReader` | violates `NoReadBeforeEnd` | 30 | the rule missing on one reader |
+| `ReadReadyNoParent` | violates `NoChildOfUnreadable` | 20,848 | a thread ready without its parent's state |
+| `ReadReadyForumClearedByFailure` | violates `NoChildOfUnreadable` | 37,042 | an ordinary failure of the forum's listing clears its no-access fact |
+| `ReadReadyPublishAnyState` | violates `NeverOpenedWhenClosed` | 54 | publish without the lifecycle guard |
+| `ReadReadyNoResumeReset` | violates `NoUnmarkedSeen` | 47,313 | a resume that keeps the old positions |
+| `ReadReadyPublishUnlocked` | violates `PublishOrdered` | 5,674 | publish without the work row's lock overtakes a mark writer |
+| `ReadReadyAskerNotice` | violates `NoticeWithinAudience` | 10 | a notice scoped to the asker names a room of nobody else's |
+| `ReadReadyRecordsNotice` | violates `NoticeHonest` | 502 | a notice from the records misses a room never found |
+| `ReadReadyNoFirstCopyNotice` | violates `NoticeWhileFirstCopy` | 3,003 | a notice from the audience's rooms alone: silent to a complete audience while the first copy is open |
+| `ReadReadyListingNotFirstCopy` | violates `NoticeHonest` | 9,777 | a forum's first listing left out of the first copy: the channels are scanned, a post the listing found has no position, and a reader is told nothing |
+| `ReadReadySourceFlagStuck` | violates `HealthyOpens` | ~584 | readiness from the source flag: a finished room never opens beside a stuck one |
+| `ReadReadyPostNeedsParent` | violates `PostOpens` | ~2,864 | a post waits for a scan position its forum never has |
 | `DeleteReviewOff` | clean | 4,007 | what this release ships, deletion off: every day held is kept, nothing is removed or approved (2 takes, 1 staging, a day shown again once) |
 | `DeleteReviewOffDirect` | violates `KeptWhileOff` | 13 | deletion off, but evidence deletes at once |
 | `DeleteReview` | clean | 1,164,723 | later release, deletion on: the rule over runs, restarts and lease owners (2 takes, 1 staging, a day shown again once) |

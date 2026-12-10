@@ -508,24 +508,25 @@ session_create_cleanup	SessionCreateCleanup	CleanupCallerNoCleanup	violates:NoOr
 session_create_cleanup	SessionCreateCleanup	CleanupAmbiguousCommit	violates:NoArchiveNamed	22	-	residual: a commit that lands but raises makes the caller archive a session its row names
 session_create_cleanup	SessionCreateCleanup	CleanupWitnessWindow	violates:NoWindowCleanup	8	-	witness: the window cleanup is reachable
 session_create_cleanup	SessionCreateCleanup	CleanupWitnessSuccess	violates:NoCreatedSuccess	21	-	witness: a created session reaches a committed row
-data_copy	ReadReady	ReadReady	clean	640320	-	every reader invariant; per-room readiness, publish keeps guard and order
-data_copy	ReadReady	ReadReadyOpenWaits	clean	528716	-	a room opening waits for in-flight mark writers (the switchable alternative)
-data_copy	ReadReady	ReadReadySourceFlag	clean	640320	-	readiness from the source flag is safe but not live
-data_copy	ReadReady	ReadReadyHealthyOpens	clean	512	-	a stuck room beside a finished one: the finished one opens
-data_copy	ReadReady	ReadReadyPostOpens	clean	2080	-	a forum post opens from the forum's own fact
-data_copy	ReadReady	ReadReadyOpenWindow	violates:OpenOrdered	5042	-	a room opening after publication has the ordinary pre-mark-commit window
-data_copy	ReadReady	ReadReadyEarlyScanned	violates:NoReadBeforeEnd	494	-	a room marked scanned before its records are complete
-data_copy	ReadReady	ReadReadyMissingOnReader	violates:NoReadBeforeEnd	65	-	the predicate missing on one reader
-data_copy	ReadReady	ReadReadyNoParent	violates:NoChildOfUnreadable	4280	-	a thread ready without its parent's state
-data_copy	ReadReady	ReadReadyPublishAnyState	violates:NeverOpenedWhenClosed	97	-	publish without the lifecycle guard opens a retired or purging source
-data_copy	ReadReady	ReadReadyNoResumeReset	violates:NoUnmarkedSeen	35578	-	a resume that does not reset positions
-data_copy	ReadReady	ReadReadyPublishUnlocked	violates:PublishOrdered	4322	-	publish without the work row lock overtakes a mark writer
-data_copy	ReadReady	ReadReadyAskerNotice	violates:NoticeWithinAudience	14	-	a notice scoped to the asker names a room of nobody else's
-data_copy	ReadReady	ReadReadyRecordsNotice	violates:NoticeHonest	13	-	a notice taken from the records misses a room never found
-data_copy	ReadReady	ReadReadyNoFirstCopyNotice	violates:NoticeWhileFirstCopy	17856	-	a notice from the audience's rooms alone is silent while the first copy is open and the audience is complete
-data_copy	ReadReady	ReadReadySourceFlagStuck	violates:HealthyOpens	~512	-	readiness from the source flag: a finished room never opens beside a stuck one
-data_copy	ReadReady	ReadReadyPostNeedsParent	violates:PostOpens	~2080	-	a post waits for its forum's scan position, which a forum never has
-data_copy	ReadReady	ReadReadyForumClearedByFailure	violates:NoChildOfUnreadable	9937	-	an ordinary failure of the forum's listing clears its no-access fact: the posts read again with no proof
+data_copy	ReadReady	ReadReady	clean	897556	-	every reader invariant; per-room readiness, publish keeps guard and order
+data_copy	ReadReady	ReadReadyOpenWaits	clean	755064	-	a room opening waits for in-flight mark writers (the switchable alternative)
+data_copy	ReadReady	ReadReadySourceFlag	clean	897556	-	readiness from the source flag is safe but not live
+data_copy	ReadReady	ReadReadyHealthyOpens	clean	584	-	a stuck room beside a finished one: the finished one opens
+data_copy	ReadReady	ReadReadyPostOpens	clean	2864	-	a forum post opens from the forum's own fact
+data_copy	ReadReady	ReadReadyOpenWindow	violates:OpenOrdered	6549	-	a room opening after publication has the ordinary pre-mark-commit window
+data_copy	ReadReady	ReadReadyEarlyScanned	violates:NoReadBeforeEnd	804	-	a room marked scanned before its records are complete
+data_copy	ReadReady	ReadReadyMissingOnReader	violates:NoReadBeforeEnd	30	-	the predicate missing on one reader
+data_copy	ReadReady	ReadReadyNoParent	violates:NoChildOfUnreadable	20848	-	a thread ready without its parent's state
+data_copy	ReadReady	ReadReadyPublishAnyState	violates:NeverOpenedWhenClosed	54	-	publish without the lifecycle guard opens a retired or purging source
+data_copy	ReadReady	ReadReadyNoResumeReset	violates:NoUnmarkedSeen	47313	-	a resume that does not reset positions
+data_copy	ReadReady	ReadReadyPublishUnlocked	violates:PublishOrdered	5674	-	publish without the work row lock overtakes a mark writer
+data_copy	ReadReady	ReadReadyAskerNotice	violates:NoticeWithinAudience	10	-	a notice scoped to the asker names a room of nobody else's
+data_copy	ReadReady	ReadReadyRecordsNotice	violates:NoticeHonest	502	-	a notice taken from the records misses a room never found
+data_copy	ReadReady	ReadReadyNoFirstCopyNotice	violates:NoticeWhileFirstCopy	3003	-	a notice from the audience's rooms alone is silent while the first copy is open and the audience is complete
+data_copy	ReadReady	ReadReadyListingNotFirstCopy	violates:NoticeHonest	9777	-	a forum's first listing left out of the first copy: a reader is told nothing while the posts it found are not yet recorded
+data_copy	ReadReady	ReadReadySourceFlagStuck	violates:HealthyOpens	~584	-	readiness from the source flag: a finished room never opens beside a stuck one
+data_copy	ReadReady	ReadReadyPostNeedsParent	violates:PostOpens	~2864	-	a post waits for its forum's scan position, which a forum never has
+data_copy	ReadReady	ReadReadyForumClearedByFailure	violates:NoChildOfUnreadable	37042	-	an ordinary failure of the forum's listing clears its no-access fact: the posts read again with no proof
 data_copy	DeleteReview	DeleteReviewOff	clean	4007	-	what this release ships, deletion off: hidden at once and kept through runs, restarts and lease owners (2 takes), no removal planned or committed and no approval taken, a held day never shows again by itself
 data_copy	DeleteReview	DeleteReviewOffDirect	violates:KeptWhileOff	13	-	deletion off, but evidence deletes at once: the store loses a day
 data_copy	DeleteReview	DeleteReview	clean	1164723	-	later release, deletion on: the rule: hidden at once, the limit survives runs, restarts and lease owners (2 takes), an approval bound to what was shown and deleted only in the lease that read it again with no mark since (a day shown again between), the limit never takes an approved day, a held day never shows again by itself
