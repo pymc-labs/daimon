@@ -9,6 +9,19 @@ Demo chat needs the data store, which an operator sets up once with
 [`DAIMON_DATA_STORE__URL`](configuration.md). Then a server admin turns Demo chat on for the
 workspace. With it off, nothing is copied for that workspace and no agent reads the copy.
 
+The address names a database login that Demo chat reads and writes copied history as. Make it
+once, after the migrations, as a superuser or the migration login. Use the name and password
+from `DAIMON_DATA_STORE__URL` in place of `daimon_store` and the password below. Daimon refuses
+to start if the login holds any other power or group.
+
+```sql
+CREATE ROLE daimon_store LOGIN PASSWORD 'the password'
+  NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
+GRANT daimon_app TO daimon_store WITH INHERIT TRUE;
+GRANT daimon_data_write TO daimon_store WITH INHERIT TRUE;
+GRANT daimon_data_read TO daimon_store WITH INHERIT FALSE, SET TRUE;
+```
+
 ## Who reads what
 
 A person reads a copied day only when they can read its room in Discord, with its whole
