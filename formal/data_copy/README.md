@@ -124,10 +124,10 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebt` `Margin` | `LISTING_MARGIN` (`packages/data/daimon/data/copy/state.py`): a listing from the mark asks from the mark less the margin |
 | `DeleteReview.Stage` | `review.stage` (`packages/data/daimon/data/copy/review.py`), from every removal Discord's answer implies, in that removal's fenced write: `days.write_day` and `days.forget_room` (`packages/data/daimon/data/copy/days.py`); a candidate with a fresh staging number, a `review` mark through `hold_for_review` (`packages/data/daimon/data/marks.py`), and the baseline (`source_work.high_water`, `packages/core/alembic/versions/*_delete_review.py`) raised to the stored count once |
 | `DeleteReview.Restore` | `review.restore` inside `days._put_day` (`packages/data/daimon/data/copy/days.py`): a day a read finds is written under the scrub gate, and its candidate, approvals and `review` mark go in that transaction |
-| `DeleteReview.PlanSettle`, `CommitSettle` | the `review_settle` step (`choose`, `packages/data/daimon/data/copy/order.py`), offered once nothing else is due (`Store.next_review`, `packages/data/daimon/data/copy/next_work.py`); `Store.review_settle` (`packages/data/daimon/data/copy/outcomes.py`): fenced and retried, `review.settle` takes only the days no approval names (`_UNAPPROVED`) and checks the limit (`within_limit`) in the write that removes the days |
+| `DeleteReview.PlanSettle`, `CommitSettle` | the `review_settle` step (`choose`, `packages/data/daimon/data/copy/order.py`), offered once nothing else is due and while `data.deletable_days` names a day (`Store.next_review`, `packages/data/daimon/data/copy/next_work.py`); `Store.review_settle` (`packages/data/daimon/data/copy/outcomes.py`): fenced and retried, `review.settle` takes the work row FOR UPDATE, which holds back the chat process's mark writer, then picks a batch of at most `SETTLE_BATCH` and removes it in one statement, so the days no approval names and no mark waits on, and the limit over every unapproved held day (`data.within_limit`), are decided where they are removed |
 | `DeleteReview.Review`, `Approve` | `review_set` and `approve_delete` (`packages/data/daimon/data/copy/review.py`), from `daimon sources review` and `approve-delete` (`packages/data/daimon/data/sources/review.py`): the work row FOR UPDATE, the source's state read on its own, the digest of every (record, staging number) pair recomputed |
 | `DeleteReview.ReRead` | the `review_read` step, one approved day a unit (`review.to_confirm`, `DiscordRun._read_held`, `packages/data/daimon/data/connectors/discord**`), for a day no other mark is on and not yet read in this lease: found, written back by `Store.commit_day`; gone, `Store.review_gone` confirms the approval for this lease (`confirmed_in`); refused, `Store.review_refused` counts it on the day's `review` mark |
-| `DeleteReview.DeleteApproved` | the same `review_settle` write: `review.settle` removes the days confirmed in this lease with no mark since (`_CONFIRMED`), with the days the limit takes, in one id order through `remove_days`, and lowers the baseline by the approved ones |
+| `DeleteReview.DeleteApproved` | the same statement of `review.settle`: the days `data.deletable_days` names as confirmed in this lease with no mark since, with the days the limit takes, removed in id order, and the baseline lowered by the approved ones; `Store.review_gone` runs it in the write that confirms a day, so a confirmed day goes in its own read's unit |
 | `DeleteReview.Reappear`, `MarkGone`, `Take`'s change | the chat process's mark on a day (`daimon.data.marks`), read before the held days' units; a day shown again between runs is read again because the new lease has no confirmation |
 | `DeleteReview.Take` (`ReviewIsOrdinaryMark` FALSE) | `read_marks` sets `review` aside (`HELD_KINDS`, `packages/data/daimon/data/copy/publication.py`); only `review.restore`, `review.remove_days` and a purge's last step (`packages/data/daimon/data/sources/lifecycle.py`) delete a `review` mark |
 
@@ -272,18 +272,18 @@ otherwise). Name the file of any code you map to an action here.
 | `ReadReadyNoFirstCopyNotice` | violates `NoticeWhileFirstCopy` | 30,549 | a notice from the audience's rooms alone: silent to a complete audience while the first copy is open |
 | `ReadReadySourceFlagStuck` | violates `HealthyOpens` | ~512 | readiness from the source flag: a finished room never opens beside a stuck one |
 | `ReadReadyPostNeedsParent` | violates `PostOpens` | ~2,080 | a post waits for a scan position its forum never has |
-| `DeleteReview` | clean | 1,134,567 | the rule over runs, restarts and lease owners (2 takes, 1 staging, a day shown again once) |
-| `DeleteReviewRestage` | clean | 3,915,908 | an approval of one staging never covers the next (1 take, 2 stagings) |
+| `DeleteReview` | clean | 1,164,723 | the rule over runs, restarts and lease owners (2 takes, 1 staging, a day shown again once) |
+| `DeleteReviewRestage` | clean | 3,634,808 | an approval of one staging never covers the next (1 take, 2 stagings) |
 | `DeleteReviewDirect` | violates `LimitSurvivesContinuation` | 37 | evidence deletes at once |
-| `DeleteReviewPerRun` | violates `LimitSurvivesContinuation` | 19,813 | the baseline taken at each run: two runs empty the source |
-| `DeleteReviewQuietResets` | violates `LimitSurvivesContinuation` | 16,117 | the baseline taken again after a quiet window: each window halves the copy |
+| `DeleteReviewPerRun` | violates `LimitSurvivesContinuation` | 21,688 | the baseline taken at each run: two runs empty the source |
+| `DeleteReviewQuietResets` | violates `LimitSurvivesContinuation` | 16,679 | the baseline taken again after a quiet window: each window halves the copy |
 | `DeleteReviewOrdinaryMark` | violates `ReviewNeverReopens` | 87 | a hold consumed at a run start like an edit mark: a deleted room reads again |
-| `DeleteReviewByCount` | violates `ApprovalOnlyWhatShown` | 6,174 | an approval by count covers days staged after the operator looked |
-| `DeleteReviewByDay` | violates `ApprovalOnlyWhatShown` | 24,169 | a day restored and staged again goes under the old approval |
-| `DeleteReviewNoReconfirm` | violates `WrongDeletesBounded` | 1,454 | no fresh read before the delete removes days Discord still has |
-| `DeleteReviewBigCap` | violates `LimitSurvivesContinuation` | 473 | "200 or a tenth" alone: a source under 200 days loses everything |
-| `DeleteReviewNoFence` | violates `LimitSurvivesContinuation` | 50,141 | a stale worker's plan commits after a lease change |
-| `DeleteReviewStaleConfirm` | violates `ApprovalDeletesOnlyGone` | 12,096 | a confirmation that outlives its lease and later marks: a day Discord shows again is deleted |
+| `DeleteReviewByCount` | violates `ApprovalOnlyWhatShown` | 6,385 | an approval by count covers days staged after the operator looked |
+| `DeleteReviewByDay` | violates `ApprovalOnlyWhatShown` | 24,693 | a day restored and staged again goes under the old approval |
+| `DeleteReviewNoReconfirm` | violates `WrongDeletesBounded` | 1,531 | no fresh read before the delete removes days Discord still has |
+| `DeleteReviewBigCap` | violates `LimitSurvivesContinuation` | 484 | "200 or a tenth" alone: a source under 200 days loses everything |
+| `DeleteReviewNoFence` | violates `LimitSurvivesContinuation` | 21,289 | a stale worker's plan commits after a lease change |
+| `DeleteReviewStaleConfirm` | violates `ApprovalDeletesOnlyGone` | 12,992 | a confirmation that outlives its lease and later marks: a day Discord shows again is deleted |
 | `CopyLeaseLarge` | no violation; stopped at 1,500 s, before the refusal actions were added | over 56,000,000 at depth 41 | not exhaustive, not registered |
 
 The configs split their bounds so that each runs in under about 5 minutes on one worker. No

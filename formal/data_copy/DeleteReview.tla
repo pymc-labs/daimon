@@ -172,23 +172,25 @@ MarkGone(w, d) ==
 InAppr(d) == <<d, cand[d]>> \in appr
 Unapproved == {d \in Cands(cand) : ~InAppr(d)}
 
-\* The worker reads what is held and no approval names, and how much is stored (one step) ...
+\* The worker picks a batch of what is held, no approval names and no mark waits on, and
+\* reads how much is stored (one step) ...
 PlanSettle(w) ==
     /\ owner = w
-    /\ Unapproved # {}
-    /\ plan' = [plan EXCEPT ![w] = [epoch |-> epoch, days |-> Unapproved,
-                                    cnt |-> Cardinality(stored)]]
+    /\ \E b \in SUBSET (Unapproved \ marked) :
+         /\ b # {}
+         /\ plan' = [plan EXCEPT ![w] = [epoch |-> epoch, days |-> b, cnt |-> Cardinality(stored)]]
     /\ UNCHANGED <<stored, held, gone, hw, cand, stages, appr, apprN, view, viewN,
                    epoch, owner, delPair, apprHist, wrongDel, takes, real, quiets>>
     /\ UNCHANGED rest
 
-\* ... then commits (the fence: the lease's number is still its own, which in the code is
-\* the UPDATE of the work row that the whole transaction starts with; an approval takes the
-\* same row, so the commit sees it).
+\* ... then commits. Fence: the lease's number is still its own, and the batch, the marks
+\* and the limit are decided again at the commit, over every day no approval names. In the
+\* code the transaction takes the work row FOR UPDATE, which holds back the chat process's
+\* mark writer and an approval, then decides and removes in one statement.
 CommitSettle(w) ==
     LET p == plan[w]
-        ds == IF Fence THEN p.days \cap Unapproved ELSE p.days \cap stored
-        ok == IF Fence THEN Cardinality(stored \ ds) + Lim(hw) >= hw
+        ds == IF Fence THEN p.days \cap (Unapproved \ marked) ELSE p.days \cap stored
+        ok == IF Fence THEN Cardinality(stored \ Unapproved) + Lim(hw) >= hw
                        ELSE p.cnt - Cardinality(p.days) + Lim(hw) >= hw
     IN /\ p.days # {} /\ ok
        /\ (~Fence \/ p.epoch = epoch)
