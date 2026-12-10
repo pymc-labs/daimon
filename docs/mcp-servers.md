@@ -304,9 +304,3 @@ daimon agents bind-google <agent> <email> --scopes <scope>
 Repeat `--scopes` for more scopes. The agent's `get_cli_token(service="gcloud")`
 call then returns a token that impersonates only that user and those scopes.
 An unbound agent gets an error naming the missing binding.
-
-## Example: Bayesian marketing mix modeling with Simba MCP
-
-To connect an agent to [Simba](https://getsimba.ai) for governed Bayesian marketing mix modeling (MMM), ask the agent to connect `https://demo.simba-mmm.com/mcp` (supports browser OAuth with dynamic registration, or a scoped Simba API key as a bearer token).
-
-Once connected, team members can query fitted channel ROI and 94% HDI uncertainty intervals, compare budget scenarios, and review shared Studies directly in Slack, Discord, or Microsoft Teams while keeping Champion acceptance inside Simba. See the [open-source `simba-mcp` repository](https://github.com/1749-io/simba-mcp), the [Simba MCP setup guide](https://docs.simba-mmm.com/docs/integrations/simba-mcp.html), and [Daimon, PyMC-Marketing, and Simba](https://getsimba.ai/blog/daimon-pymc-marketing-simba/).
