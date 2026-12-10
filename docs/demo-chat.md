@@ -48,6 +48,10 @@ The agent searches the copy for the words the person gives. A word also finds it
 so "deploy" finds "deployed". The agent can keep to a period, from a first day to a last day,
 both included. It asks the person which days they mean when the period is unclear.
 
+The agent can also keep to one room and its threads, such as "this channel" or a room the
+person names. In a direct message it asks which room they mean. A room the person may not
+read here answers as a search that found nothing.
+
 A server whose people write in another language may match only words as written:
 
 ```bash
