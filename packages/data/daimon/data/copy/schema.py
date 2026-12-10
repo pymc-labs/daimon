@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Final
 
 import daimon.core
+from daimon.core.data_store.query import first_row
 from daimon.core.db_transient import sqlstate
-from sqlalchemy import text
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -44,13 +45,19 @@ class SchemaHeads:
         return self.database == self.built_for
 
 
+class _Head(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    head: str | None
+
+
 async def schema_heads(engine: AsyncEngine, built_for: str) -> SchemaHeads:
     """The database's version beside ``built_for``, read as the store's login."""
     async with engine.connect() as conn:
         try:
-            database = (await conn.execute(text("SELECT data.schema_head()"))).scalar()
+            found = await first_row(conn, _Head, "SELECT data.schema_head() AS head", {})
         except DBAPIError as error:
             if sqlstate(error) != _NO_FUNCTION:
                 raise
-            database = None
-    return SchemaHeads(built_for, None if database is None else str(database))
+            found = None
+    return SchemaHeads(built_for, None if found is None else found.head)
