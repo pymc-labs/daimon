@@ -34,6 +34,7 @@ from daimon.core.ids import SourceId, TenantId
 from daimon.data import service
 from daimon.data.beats import READ_BEATS, Limits, WorkerPart, beat
 from daimon.data.copy import DayWrite, Lease, Store, Worker
+from daimon.data.copy.schema import built_head
 from daimon.data.runners import SIDE_TASKS
 from daimon.data.service import (
     NO_TOKEN,
@@ -55,6 +56,7 @@ from daimon.testing.data_template import DataTemplate, clone_database, drop_data
 from daimon.testing.data_world import DataDb
 from daimon.testing.discord_copy import At, DiscordEnv, discord_env
 from daimon.testing.discord_standin import GENERIC_403, GUILD, MISSING_PERMISSIONS
+from daimon.testing.migrations import load_migration
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from structlog.testing import capture_logs
@@ -342,9 +344,15 @@ def test_the_stop_ends_inside_the_time_compose_gives_it() -> None:
 
 async def test_the_check_says_ready_or_names_the_token_and_the_store(env: DiscordEnv) -> None:
     """`--check` on the tables of this release: ready with a token and a store the worker can
-    use; else one line for a missing token and one for a store it cannot use or open."""
+    use; else one line for a missing token, one for a store it cannot use or open, and one for
+    a database at another migration than the worker was built for."""
     assert await self_check(env.app, TOKEN) == []
     assert await self_check(env.app, None) == [NO_TOKEN]
+    older = str(load_migration("data_scrub").down_revision)
+    assert await self_check(env.app, TOKEN, built_for=older) == [
+        f"the database is at {built_head()} but this worker was built for {older}: "
+        "finish the deploy or the migration"
+    ]
     gone = create_async_engine(env.app.url.set(database="daimon_test_nc_no_such_db"))
     assert await self_check(gone, TOKEN) == ["the store is not usable (InvalidCatalogNameError)"]
     await gone.dispose()

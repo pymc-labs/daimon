@@ -47,6 +47,7 @@ from daimon.core.release import current_release
 from daimon.core.runtime_health import stall_watch
 from daimon.data.beats import BEAT_EVERY, beat
 from daimon.data.copy import NoStore, ProviderKind, Runner, Store, Worker
+from daimon.data.copy.schema import SchemaHeads, built_head, schema_heads
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -135,15 +136,31 @@ class SideTask:
     run: Callable[[SideContext], Awaitable[None]]
 
 
-async def self_check(engine: AsyncEngine, token: SecretStr | None) -> list[str]:
-    """What stops this worker from doing its work, one line each; empty when it is ready."""
+async def self_check(
+    engine: AsyncEngine, token: SecretStr | None, built_for: str | None = None
+) -> list[str]:
+    """What stops this worker from doing its work, one line each; empty when it is ready. A
+    database at another migration than the one this worker was built for (``built_for``, by
+    default `built_head`) is one: the worker would start no copy pass on it."""
     problems = _token(token)
     try:
         async with engine.begin() as conn:
             await conn.execute(text(_PROBE))
+        heads = await schema_heads(engine, built_head() if built_for is None else built_for)
     except Exception as err:
         problems.append(store_unusable(type(err).__name__))
+        return problems
+    if not heads.match:
+        problems.append(wrong_version(heads))
     return problems
+
+
+def wrong_version(heads: SchemaHeads) -> str:
+    database = heads.database or "a migration from before it could say"
+    return (
+        f"the database is at {database} but this worker was built for {heads.built_for}: "
+        "finish the deploy or the migration"
+    )
 
 
 def store_unusable(error: str) -> str:
