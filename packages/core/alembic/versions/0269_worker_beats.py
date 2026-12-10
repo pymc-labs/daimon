@@ -5,8 +5,10 @@ process's heartbeat writes it every half minute: `beat_at` is the latest report,
 units of work its loop has committed since it started, `progress_at` the last report at which
 that count went up, `failed_steps` the loop's steps that raised in a row, and `release` the
 build it runs. `daimon sources status` reads the freshest rows to say whether a worker is
-running, stuck or failing. The rows name no workspace and hold nothing of one, so the table
-has no row rules; the store's write group may read, add and update them.
+running, stuck or failing; every process start adds a row, so the index on `beat_at` lets it
+read the recent ones and the latest without the whole history. The rows name no workspace
+and hold nothing of one, so the table has no row rules; the store's write group may read, add
+and update them.
 
 downgrade: destructive
 schema: expand
@@ -45,6 +47,7 @@ def upgrade() -> None:
   release text
 )"""
     )
+    op.execute("CREATE INDEX worker_beats_beat_at ON data.worker_beats (beat_at)")
     op.execute(f"GRANT SELECT, INSERT, UPDATE ON data.worker_beats TO {write}")
 
 

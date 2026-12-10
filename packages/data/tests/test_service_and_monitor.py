@@ -30,7 +30,7 @@ from daimon.core.config import Settings
 from daimon.core.features.registry import FEATURES
 from daimon.core.ids import SourceId, TenantId
 from daimon.data import service
-from daimon.data.beats import Limits, WorkerPart, beat
+from daimon.data.beats import READ_BEATS, Limits, WorkerPart, beat
 from daimon.data.copy import DayWrite, Lease, Store, Worker
 from daimon.data.runners import SIDE_TASKS
 from daimon.data.service import (
@@ -66,6 +66,7 @@ NOW, FIVE_MIN, STALLED = timedelta(seconds=1), timedelta(minutes=5), timedelta(m
 #: Words that stand for copied content in an error's message, its cause or a statement's
 #: parameters: no log line may hold them.
 PLANTED = "planted private words"
+BEAT_ARGS = {"beat_max": Limits().beat_max}
 #: A statement whose parameter the driver refuses, quoting it in its error.
 QUOTES_ITS_PARAMETER = text("SELECT CAST(:t AS integer)")
 
@@ -669,6 +670,23 @@ async def test_stalled_counts_only_work_a_worker_can_do_now(env: DiscordEnv) -> 
     assert await says() == ("waiting", False), "nothing else to do until its retry"
     await env.mark(TEAM, "delete", date(2026, 1, 1))
     assert await says() == ("waiting", True), "a change is due beside the wait"
+
+
+async def test_the_heartbeat_read_does_not_scan_old_reports(env: DiscordEnv) -> None:
+    """Every process start adds a row: the status reads the fresh ones and the latest through
+    an index, never the whole history, however long it grows."""
+    async with env.owner.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO data.worker_beats (worker, beat_at) SELECT 'old-' || n, "
+                "now() - make_interval(mins => n) FROM generate_series(3, 20000) n"
+            )
+        )
+    async with env.owner.connect() as conn:
+        await conn.execute(text("ANALYZE data.worker_beats"))
+        got = await conn.execute(text(f"EXPLAIN {READ_BEATS}"), BEAT_ARGS)
+        plan = "\n".join(str(row[0]) for row in got)
+    assert "worker_beats_beat_at" in plan and "Seq Scan" not in plan, plan
 
 
 @pytest.mark.parametrize(

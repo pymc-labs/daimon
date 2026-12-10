@@ -46,12 +46,12 @@ ON CONFLICT (worker) DO UPDATE SET beat_at = now(), units = excluded.units,
   failed_steps = excluded.failed_steps, release = excluded.release,
   progress_at = CASE WHEN excluded.units > data.worker_beats.units THEN now()
                 ELSE data.worker_beats.progress_at END"""
-_FRESH = "beat_at >= now() - CAST(:beat_max AS interval)"
-_BEATS = (
-    f"SELECT max(beat_at) AS last_beat, count(*) FILTER (WHERE {_FRESH}) AS fresh, "
-    f"max(progress_at) FILTER (WHERE {_FRESH}) AS progress_at, "
-    f"coalesce(max(failed_steps) FILTER (WHERE {_FRESH}), 0) AS failed_steps, now() AS now "
-    "FROM data.worker_beats"
+#: The fresh reports, and the latest of any age, each through the index on `beat_at`: never
+#: the whole history of reports.
+READ_BEATS = (
+    "SELECT (SELECT max(beat_at) FROM data.worker_beats) AS last_beat, count(*) AS fresh, "
+    "max(progress_at) AS progress_at, coalesce(max(failed_steps), 0) AS failed_steps, "
+    "now() AS now FROM data.worker_beats WHERE beat_at >= now() - CAST(:beat_max AS interval)"
 )
 
 
@@ -91,7 +91,7 @@ class WorkerPart:
         if state not in _EXPECTED:
             return ()
         args = {"beat_max": self.limits.beat_max}
-        beats = await first_row(at.conn, _Beats, _BEATS, args)
+        beats = await first_row(at.conn, _Beats, READ_BEATS, args)
         if beats is None or not beats.fresh or beats.progress_at is None:
             last = None if beats is None else beats.last_beat
             return (Line("worker.silent", "problem", words.worker_silent(last)),)
