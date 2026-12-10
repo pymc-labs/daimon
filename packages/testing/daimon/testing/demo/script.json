@@ -23,7 +23,7 @@
           "args": {"query": "quarterly outlook", "limit": 1},
           "note": "No match while search is by words only; once search by meaning reads data.chunk_search_v, this expects the build day the made-up vectors rank first again.",
           "has": ["Nothing in the demo chat that the person asking may read here matches that."],
-          "lacks": ["build 2026", "hello all", "private note"]
+          "lacks": ["build 2026", "hello all", "private note", "still being set up", "still being copied"]
         }
       ]
     },
