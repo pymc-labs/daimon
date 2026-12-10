@@ -213,10 +213,12 @@ async def copy_waits_on_the_gate(env: DiscordEnv, release_copy: Callable[[], Non
 
     task = asyncio.create_task(scrub_person(env.app, env.tenant, KEY, hook=hook))
     await reached.wait()
-    release_copy()
-    await lock_awaited(env)
-    go.set()
-    await task
+    try:
+        release_copy()
+        await lock_awaited(env)
+    finally:  # a failing check must not leave the scrub holding the gate
+        go.set()
+        await task
 
 
 @pytest.mark.parametrize(
@@ -237,8 +239,11 @@ async def test_a_day_read_before_a_scrub_is_written_after_it_without_the_name(
     hold = At("commit", when=lambda i: i["day"] == day)
     run = asyncio.create_task(env.once(env.worker("A", pause=hold)))
     await hold.reached.wait()
-    await order(env, hold.go.set)
-    await run
+    try:
+        await order(env, hold.go.set)
+    finally:
+        hold.go.set()
+        await run
     await env.until_done()
     assert await env.stored() == env.server.expected(scrubbed=["bob"])
 
