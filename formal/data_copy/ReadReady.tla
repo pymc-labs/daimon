@@ -271,8 +271,11 @@ Resume ==
 
 \* ---- a reader ------------------------------------------------------------------
 
+\* Whether the notice owes nothing for room r: its own copy reached its end. A forum's is its
+\* access fact; its archived listing, like a post it finds and has not read yet, is catch-up,
+\* which the notice does not tell (`data.coverage()` asks only `data.still_copying` for it).
 Complete(a, r) ==
-    IF r = "P" THEN listed /\ access \in {"ok", "wrongok"}
+    IF r = "P" THEN access \in {"ok", "wrongok"}
     ELSE IF r = "D" THEN FALSE
     ELSE Open(1, r)
 
@@ -341,7 +344,8 @@ NoUnmarkedSeen == ~h.unmk
 NeverOpenedWhenClosed == ~h.closed /\ ~h.resurrected
 \* A notice names only rooms the conversation's audience may read, whoever asks.
 NoticeWithinAudience == \A a \in Aud : h.told[a] \subseteq KnownN(a)
-\* The notice appears whenever a room of the audience is not completely copied.
+\* The notice appears whenever a room of the audience is not complete: not copied to its end,
+\* not readable by the bot, hidden, or never found.
 NoticeHonest == ~h.honestBad
 \* The notice appears to every reader while the published source's first copy is open, even
 \* one whose audience is complete (the narrow audience while X is still being copied).
