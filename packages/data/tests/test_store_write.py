@@ -291,6 +291,7 @@ async def test_no_one_truncates_the_stores_tables(world: World, data_db: DataDb)
     instead = dict.fromkeys(STORE_TABLES, moves) | {
         "workspace_content_epochs": "its rows go only with their workspace",
         "read_contexts": "delete its rows",
+        "chunks": "delete its rows",
         **dict.fromkeys(COPY_TABLES, "delete its rows"),
     }
     for table in STORE_TABLES:
