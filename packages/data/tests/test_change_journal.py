@@ -135,14 +135,14 @@ async def test_the_owner_reads_and_writes_no_journal_row(world: World, owner: As
 
 
 async def _waiting(engine: AsyncEngine) -> None:
-    """Until a transaction of this login's on this database waits for a lock; at most about
-    two seconds."""
+    """Until a transaction of this login's on this database waits for a lock. It returns as
+    soon as one does; the ten seconds are only a loaded runner's bound."""
     waiting = text(
         "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
         "AND usename = current_user AND wait_event_type = 'Lock'"
     )
     async with engine.connect() as conn:
-        for _ in range(200):
+        for _ in range(1000):
             waits = await conn.scalar(waiting)
             if waits:
                 return
