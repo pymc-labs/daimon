@@ -5,9 +5,10 @@ The adapters' functions that take a `PurgePreview` (before a delete) or an
 `AccountPurgeResult` (after it) are found from the source: each is a renderer listed in
 `RENDERERS` or `AFTER_DELETE`, or in `NOT_RENDERERS` with the reason it shows nothing of its
 own. Each renderer is then given only accounts at other tools, and must show them counted in
-a person's words. The web app's dialog gets the core's lines verbatim (`held_lines`);
-`packages/adapters/web/tests/test_profile_routes.py` reads them through its route. The web
-app shows nothing of its own after a delete: it signs the person out.
+a person's words. The web app's dialog is checked as the model its route returns;
+`packages/adapters/web/tests/test_profile_routes.py` reads it through the route. After a
+delete the web app shows no counts: only what happens to copied Discord history, when there is
+some (`tests/parity/test_copied_history_paths.py`), then it signs the person out.
 """
 
 from __future__ import annotations
@@ -29,7 +30,8 @@ from daimon.adapters.slack.privacy_panel.views import (
     build_post_delete_view,
 )
 from daimon.adapters.teams.privacy_card import confirm_card, export_card, post_delete_card
-from daimon.core.privacy import PurgePreview, PurgePreviewRow, held_lines, summary_line
+from daimon.adapters.web.profile import delete_preview_out
+from daimon.core.privacy import PurgePreview, PurgePreviewRow, summary_line
 from daimon.core.purge import AccountPurgeResult, PurgeReport
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -59,11 +61,13 @@ RENDERERS: dict[tuple[str, str], Callable[[PurgePreview], str]] = {
     ("teams/daimon/adapters/teams/privacy_card.py", "export_card"): lambda p: export_card(
         p, bot="daimon"
     ).model_dump_json(),
+    ("web/daimon/adapters/web/profile.py", "delete_preview_out"): lambda p: delete_preview_out(
+        p, (), enabled=True
+    ).model_dump_json(),
 }
 #: The Slack panel's export modal shows `summary_line`, built in its action handler.
 SUMMARIES: dict[str, Callable[[PurgePreview], str]] = {
     "slack export": lambda p: json.dumps(build_export_result_view(summary=summary_line(p))),
-    "web app delete dialog": lambda p: "\n".join(held_lines(p)),
 }
 #: (file, function) -> how to render what a delete removed with it, as text.
 AFTER_DELETE: dict[tuple[str, str], Callable[[AccountPurgeResult], str]] = {
@@ -89,7 +93,11 @@ NOT_RENDERERS: dict[tuple[str, str], str] = {
         "confirm_card's lines, rendered through it"
     ),
     ("web/daimon/adapters/web/profile.py", "_kept"): (
-        "what stays after deleting; the held lines are held_lines, checked in SUMMARIES"
+        "what stays after deleting, a part of delete_preview_out, rendered through it"
+    ),
+    ("web/daimon/adapters/web/profile.py", "deleted_out"): (
+        "no counts: only copied_history_done before the sign-out, checked on every path in "
+        "tests/parity/test_copied_history_paths.py"
     ),
 }
 
