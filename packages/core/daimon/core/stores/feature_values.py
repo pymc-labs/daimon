@@ -3,15 +3,16 @@
 Unused place columns hold '' (`routine_id` NULL); a routine row's `channel_id` is its
 routine id. Rows come back with them as stored. A
 pinned feature's On carries its `pin`, written with the value. Every write bumps the
-tenant's `feature_revision`, which keys the resolver's cache, and takes the workspace's
-features lock (`daimon.core.features.lock`) until its transaction ends.
+tenant's `feature_revision`, which keys the resolver's cache; a write of a feature in
+`NARROW_KEYS` takes the workspace's features lock (`daimon.core.features.lock`) too, until
+its transaction ends.
 Callers own the transaction; every write ends with `await session.flush()`.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from typing import Any, cast
 
 from daimon.core._models import FeatureValue, Tenant
@@ -60,13 +61,14 @@ def _match(target: FeatureTarget) -> ColumnElement[bool]:
     )
 
 
-async def _bump(session: AsyncSession, tenant_id: uuid.UUID) -> None:
+async def _bump(session: AsyncSession, tenant_id: uuid.UUID, keys: Iterable[str]) -> None:
+    """Move the tenant's revision for a write of ``keys``."""
     await session.execute(
         update(Tenant)
         .where(Tenant.id == tenant_id)
         .values(feature_revision=Tenant.feature_revision + 1)
     )
-    await changing_features(session, TenantId(tenant_id))
+    await changing_features(session, TenantId(tenant_id), keys)
 
 
 async def feature_revision(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
@@ -207,7 +209,7 @@ async def set_feature_value(
             set_=changes,
         )
     row = (await session.scalars(stmt.returning(FeatureValue))).one()
-    await _bump(session, tenant_id)
+    await _bump(session, tenant_id, [key])
     await session.flush()
     return FeatureValueRow.model_validate(row)
 
@@ -224,7 +226,7 @@ async def clear_feature_value(
     )
     existed = cast(CursorResult[Any], result).rowcount == 1
     if existed:
-        await _bump(session, tenant_id)
+        await _bump(session, tenant_id, [key])
     await session.flush()
     return existed
 
@@ -279,15 +281,17 @@ async def replace_agent_values(
     )
     by_key = {row.key: row for row in existing}
     stale = await session.execute(
-        delete(FeatureValue).where(
+        delete(FeatureValue)
+        .where(
             FeatureValue.tenant_id == tenant_id,
             FeatureValue.tier == "agent",
             FeatureValue.agent_id == agent_id,
             FeatureValue.surface == "spec",
             FeatureValue.key.not_in(list(values) or [""]),
         )
+        .returning(FeatureValue.key)
     )
-    changed = cast(CursorResult[Any], stale).rowcount > 0
+    dropped = list(stale.scalars())
     target = FeatureTarget("agent", agent_id=agent_id)
     for key, value in values.items():
         row = by_key.get(key)
@@ -297,6 +301,6 @@ async def replace_agent_values(
             session, tenant_id=tenant_id, target=target, key=key, value=value,
             set_by=None, surface="spec",
         )  # fmt: skip
-    if changed:
-        await _bump(session, tenant_id)
+    if dropped:
+        await _bump(session, tenant_id, dropped)
     await session.flush()

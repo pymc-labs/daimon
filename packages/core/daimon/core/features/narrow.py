@@ -18,12 +18,11 @@ from typing import Final, Literal
 
 from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
+from daimon.core.features.lock import NARROW_KEYS
 from daimon.core.features.registry import FeatureSpec
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, resolve_one
 
-#: The features a narrow read may resolve.
-NARROW_KEYS: Final = frozenset({"demo_workspace"})
 _NARROW_TIERS: Final = frozenset({"deployment", "workspace"})
 
 

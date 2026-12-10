@@ -176,12 +176,12 @@ async def test_a_set_mapped_while_on_and_written_after_off_is_not_written(
     assert await stored(world) == {discord_room(GUILD, "11"): {BO: False}}
 
 
-async def switched_off(world: World, change: str | None, pid: asyncio.Future[int]) -> None:
-    """Main's own writer turns Demo chat off for the workspace: sets ``change``, or clears the
-    workspace's setting (None) so it inherits the deployment's."""
+async def switched(world: World, key: str, change: str | None, pid: asyncio.Future[int]) -> None:
+    """Main's own writer sets the workspace's ``key`` to ``change``, or clears the workspace's
+    setting (None) so it inherits the deployment's."""
     async with AsyncSession(world.owner) as main, main.begin():
         pid.set_result(await main.scalar(text("SELECT pg_backend_pid()")))
-        target, key = FeatureTarget("workspace"), "demo_workspace"
+        target = FeatureTarget("workspace")
         if change is None:
             await clear_feature_value(main, tenant_id=world.tenant_id, target=target, key=key)
         else:
@@ -207,17 +207,27 @@ async def committed_first(world: World, task: asyncio.Task[None], pid: asyncio.F
 
 
 @pytest.mark.parametrize(
-    ("deployment", "change"),
-    [(None, "off"), ("on", "off"), (None, None)],
-    ids=["set off", "absent, set off", "cleared to inherit off"],
+    ("deployment", "key", "change"),
+    [
+        (None, "demo_workspace", "off"),
+        ("on", "demo_workspace", "off"),
+        (None, "demo_workspace", None),
+        (None, "audience_hold", "on"),
+    ],
+    ids=["set off", "absent, set off", "cleared to inherit off", "another feature"],
 )
 async def test_a_switch_off_after_the_write_read_the_switch_waits_for_the_write(
-    world: World, monkeypatch: pytest.MonkeyPatch, deployment: str | None, change: str | None
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    deployment: str | None,
+    key: str,
+    change: str | None,
 ) -> None:
     """Main's own writer turns Demo chat off after the write read it on and before the write
     commits. The switch-off waits for that commit, so the set written stands with the switch
     it read: whether the workspace's own setting is turned off, a missing one is added under
-    a deployment that has it on, or the workspace's setting is cleared to inherit off."""
+    a deployment that has it on, or the workspace's setting is cleared to inherit off. A write
+    of another feature does not wait, and Demo chat stays on."""
     settings = SETTINGS
     if deployment is None:
         await demo_chat(world, "on")
@@ -227,20 +237,21 @@ async def test_a_switch_off_after_the_write_read_the_switch_waits_for_the_write(
     pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
     landed: list[tuple[asyncio.Task[None], bool]] = []
 
-    async def then_switch_off(conn: AsyncConnection, tenant: TenantId, s: Settings) -> bool:
+    async def then_switch(conn: AsyncConnection, tenant: TenantId, s: Settings) -> bool:
         on = await read(conn, tenant, s)
-        task = asyncio.create_task(switched_off(world, change, pid))
+        task = asyncio.create_task(switched(world, key, change, pid))
         landed.append((task, await committed_first(world, task, pid)))
         return on
 
-    monkeypatch.setattr(directory_store, "copies_on", then_switch_off)
+    monkeypatch.setattr(directory_store, "copies_on", then_switch)
     write = StoreWriter(world.engine, async_sessionmaker(world.owner), settings)
     got = await write.write(publication(world, (1, 0), snapshot(STAFF)))
     [(task, first)] = landed
     await task
-    assert (got, first) == ("written", False), "the switch-off committed inside the write"
+    switch_off = key == "demo_workspace"
+    assert (got, first) == ("written", not switch_off), "the switch committed inside the write"
     async with world.engine.begin() as conn:
-        assert not await read(conn, world.tenant_id, settings)
+        assert await read(conn, world.tenant_id, settings) is not switch_off
 
 
 async def blocked(engine: AsyncEngine, pid: int) -> None:
