@@ -11,11 +11,11 @@ note says so, who names them and where.
 
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass
 from typing import Final
 
 from daimon.core.access_policy import AccessPolicyUnreadable
+from daimon.core.ids import TenantId
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -40,7 +40,7 @@ class SetupNote:
 
 
 async def setup_note(
-    sessions: async_sessionmaker[AsyncSession], *, key: str, on: bool, tenant_id: uuid.UUID
+    sessions: async_sessionmaker[AsyncSession], *, key: str, on: bool, tenant_id: TenantId
 ) -> SetupNote | None:
     """The note for `key` now `on` in the workspace, or None when nothing is left to do. A
     stored policy that cannot be read gives none: the change is made, and that policy's own

@@ -56,6 +56,7 @@ from daimon.core.features.snapshot import (
     tier_values,
     unavailable_reason,
 )
+from daimon.core.ids import TenantId
 from daimon.core.permissions import SEALED_REFUSAL, any_own_readers, sealed_outside
 from daimon.core.platform_words import NEUTRAL_ADMIN, space_for, words_for
 from daimon.core.stores.access_policy import load_access_policy
@@ -757,7 +758,9 @@ async def change_feature(
         else None
     )
     (view,) = await read_features(sessions, settings, place, keys=(key,), agent_builtins=builtins)
-    note = await setup_note(sessions, key=key, on=view.resolved.on, tenant_id=place.tenant_id)
+    note = await setup_note(
+        sessions, key=key, on=view.resolved.on, tenant_id=TenantId(place.tenant_id)
+    )
     return FeatureChange(key, tier, before, after, view, note)
 
 
