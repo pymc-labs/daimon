@@ -45,7 +45,8 @@ class AudienceContext:
     ``at`` was taken, so the audience counts its own age. ``room_rule`` is main's per-room
     rule, read by the store's read entry inside the read's transaction (None: none applies);
     ``rebuild`` builds the audience again for the read entry's release (None: nothing to build
-    again). ``with_rules`` sets the two together.
+    again). ``with_rules`` sets the two together. ``app``: the directory says the asker is an
+    app (a bot account), which never reads copied history, whatever room it asks in.
     """
 
     tenant_id: TenantId
@@ -59,6 +60,7 @@ class AudienceContext:
     built: float = field(default=0.0, compare=False, repr=False)
     room_rule: RoomRule | None = field(default=None, compare=False, repr=False)
     rebuild: Rebuild | None = field(default=None, compare=False, repr=False)
+    app: bool = False
 
     def use_time(self) -> datetime:
         """Now, on the audience's own clock: ``at`` plus the time since ``at`` was taken."""
@@ -83,6 +85,14 @@ class AudienceContext:
             for h in self.held
             if h.startswith(_ROOM) and all(h in other for other in self.room_readers)
         )
+
+    @property
+    def reads_more_alone(self) -> bool:
+        """Whether the asker holds a room this conversation's audience may not read
+        (``readable_rooms``), so asking alone, in a direct message, reads more. It is about
+        the asker's rooms only, never about what any read found."""
+        rooms = frozenset(check_room(h[2:]) for h in self.held if h.startswith(_ROOM))
+        return bool(rooms - self.readable_rooms())
 
     def reads_within(self, other: AudienceContext) -> bool:
         """Whether ``other`` may read all this audience may: the asker holds every key this

@@ -58,6 +58,7 @@ MAIN_VIEW_COLUMNS: dict[str, tuple[str, ...]] = {
     **STORE.MAIN_VIEW_COLUMNS,
     **load_migration("discord_audience_changes").MAIN_VIEW_COLUMNS,
     **load_migration("directory_fence").MAIN_VIEW_COLUMNS,
+    **load_migration("main_facts_age").MAIN_VIEW_COLUMNS,
 }
 GROUPS: tuple[str, ...] = STORE.GROUPS
 MAIN_READS: tuple[str, ...] = STORE.MAIN_READS

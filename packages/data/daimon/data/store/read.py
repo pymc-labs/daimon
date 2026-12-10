@@ -25,10 +25,10 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
 
-from daimon.core.access_policy import facts_usable
+from daimon.core.access_policy import AccessPolicyUnreadable, facts_usable
 from daimon.core.audience import AccessExpr, AudienceContext, scope
 from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.query import all_rows, first_row
@@ -36,6 +36,7 @@ from daimon.core.data_store.roles import reader_role
 from daimon.core.directory import direct_chats
 from daimon.core.errors import DaimonError
 from daimon.core.ids import HolderKey, SourceId, TenantId
+from daimon.data.store.policy import internal_roles_named
 from daimon.data.store.write import content_epoch
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
@@ -71,19 +72,28 @@ class StaleRead(DaimonError):
     code: Literal["stale_context"] = "stale_context"
 
 
-Cause = Literal["moved", "withdrawn", "lapsed", "no_state", "no_mark"]
+Cause = Literal["moved", "withdrawn", "lapsed", "no_state", "no_mark", "no_roles"]
 """Why main's facts do not let a read open or release: they moved from the set the directory
 was written for, main withdrew them since, they lapsed (incomplete, or past main's
-``fresh_until``), main has none, or the directory was never written for a set of main's."""
+``fresh_until``), main has none, or the directory was never written for a set of main's. Or
+the server's policy names no internal roles, so main never publishes facts for it
+(``no_roles``): only an admin naming them lets anything be read."""
+
+UNUSABLE_LIMIT = timedelta(minutes=10)
+"""Main's facts unusable for longer than this do not come back by themselves: a bot restart, a
+publish or a lapse that a renewal ends takes a few minutes. Past it a refusal is ``lasting``."""
 
 
 class MainMoved(StaleRead):
     """The directory does not hold main's facts as they stand, or those are not usable now:
-    nothing was read. Room permissions are changing; build the audience again."""
+    nothing was read. Room permissions are changing; build the audience again. ``lasting``:
+    main's facts have been unusable for more than ``UNUSABLE_LIMIT``, so building again will
+    not help until a person acts."""
 
-    def __init__(self, cause: Cause) -> None:
+    def __init__(self, cause: Cause, *, lasting: bool = False) -> None:
         super().__init__(f"main's room facts: {cause}")
         self.cause: Cause = cause
+        self.lasting: bool = lasting
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +130,35 @@ def fence(directory: DirectoryMark | None, state: MainState | None, *, now: date
         raise MainMoved("moved")
     if not facts_usable(state.complete, state.fresh_until, now):
         raise MainMoved("lapsed")
+
+
+@dataclass(frozen=True, slots=True)
+class FactsAge:
+    """What dates main's room facts for a server: its state row's completeness, freshness and
+    last write (``written`` None: no row), and when its policy was last written (None: none)."""
+
+    complete: bool
+    fresh_until: datetime | None
+    written: datetime | None
+    policy_written: datetime | None
+
+    def unusable_since(self, now: datetime) -> datetime | None:
+        """Since when main's facts have been unusable at ``now``; None while they are usable.
+        Withdrawn: since the withdrawal; lapsed: since ``fresh_until``. With no state row,
+        since the policy was last written: main owes facts from then, once it names internal
+        roles; with neither, None, which no refusal counts as lasting."""
+        if self.written is None:
+            return self.policy_written
+        if facts_usable(self.complete, self.fresh_until, now):
+            return None
+        if self.complete and self.fresh_until is not None:
+            return self.fresh_until
+        return self.written
+
+    def lasting(self, now: datetime) -> bool:
+        """Unusable for more than ``UNUSABLE_LIMIT`` at ``now``."""
+        since = self.unusable_since(now)
+        return since is not None and now - since > UNUSABLE_LIMIT
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,29 +293,36 @@ async def visible_to(
 
 
 _MAIN_SET = (
-    "SELECT s.complete, s.generation, s.changes, s.withdrawals, s.fresh_until, "
-    "w.main_generation, w.main_changes, w.main_withdrawals, "
+    "SELECT s.complete, s.generation, s.changes, s.withdrawals, s.fresh_until, s.updated_at, "
+    "p.updated_at AS policy_written, w.main_generation, w.main_changes, w.main_withdrawals, "
     "coalesce(g.generation, 1) AS directory_generation "
     "FROM (SELECT CAST(:t AS uuid) AS t) a "
     "LEFT JOIN data.ws_discord_audience_state s ON s.tenant_id = a.t "
+    "LEFT JOIN data.ws_tenant_access_policies p ON p.tenant_id = a.t "
     "LEFT JOIN public.dir_workspaces w ON w.tenant_id = a.t "
     "LEFT JOIN public.dir_generations g ON g.tenant_id = a.t"
 )
 
 
 class _MainSet(BaseModel):
-    """`_MAIN_SET`'s row: main's state (none when main has no row), the directory's record of
-    main's set (none when never written), and the directory's generation."""
+    """`_MAIN_SET`'s row: main's state (none when main has no row), when its policy was last
+    written, the directory's record of main's set (none when never written), and the
+    directory's generation."""
 
     complete: bool | None
     generation: int | None
     changes: int | None
     withdrawals: int | None
     fresh_until: datetime | None
+    updated_at: datetime | None
+    policy_written: datetime | None
     main_generation: int | None
     main_changes: int | None
     main_withdrawals: int | None
     directory_generation: int
+
+    def age(self) -> FactsAge:
+        return FactsAge(bool(self.complete), self.fresh_until, self.updated_at, self.policy_written)
 
     def state(self) -> MainState | None:
         if self.generation is None:
@@ -294,6 +340,50 @@ class _MainSet(BaseModel):
         )
 
 
+_FACTS_AGE = (
+    "SELECT s.complete, s.fresh_until, s.updated_at AS written, p.updated_at AS policy_written, "
+    "now() AS now FROM (SELECT CAST(:t AS uuid) AS t) a "
+    "LEFT JOIN data.ws_discord_audience_state s ON s.tenant_id = a.t "
+    "LEFT JOIN data.ws_tenant_access_policies p ON p.tenant_id = a.t"
+)
+
+
+class _FactsAge(BaseModel):
+    complete: bool | None
+    fresh_until: datetime | None
+    written: datetime | None
+    policy_written: datetime | None
+    now: datetime
+
+
+async def facts_age(conn: AsyncConnection, tenant_id: TenantId) -> tuple[FactsAge, datetime]:
+    """Main's room facts for the workspace as ``FactsAge`` dates them, and the database's
+    clock, in one statement."""
+    await scope(conn, tenant_id)
+    row = await first_row(conn, _FactsAge, _FACTS_AGE, {"t": tenant_id})
+    assert row is not None  # one row, whatever is missing
+    age = FactsAge(bool(row.complete), row.fresh_until, row.written, row.policy_written)
+    return age, row.now
+
+
+async def _refused(
+    conn: AsyncConnection, tenant_id: TenantId, moved: MainMoved, age: FactsAge, now: datetime
+) -> MainMoved:
+    """The fence's refusal as a person must hear it. Main has no facts, or the directory was
+    never written for a set of main's, while the policy names no internal roles: ``no_roles``,
+    since main publishes no facts for such a server. Else the fence's cause, ``lasting`` when
+    main's facts have been unusable past ``UNUSABLE_LIMIT`` at ``now``. A stored policy that
+    cannot be read keeps the fence's cause: the age then says whether a person must act."""
+    if moved.cause in ("no_state", "no_mark"):
+        try:
+            named = await internal_roles_named(conn, tenant_id)
+        except AccessPolicyUnreadable:
+            named = True
+        if not named:
+            return MainMoved("no_roles")
+    return MainMoved(moved.cause, lasting=age.lasting(now))
+
+
 class _Release(BaseModel):
     bound: bool
     fresh_until: datetime | None
@@ -308,8 +398,9 @@ async def main_set(
 ) -> MainState:
     """Main's state for the workspace and the directory's record of it, in one statement, then
     the clock: raises ``MainMoved`` unless the directory was written for main's set as it
-    stands and main's facts are usable now (``fence``), and ``StaleRead`` when the directory
-    moved past ``generation``, the one an audience was built at (None: none was built).
+    stands and main's facts are usable now (``fence``), as a person must hear it
+    (``_refused``), and ``StaleRead`` when the directory moved past ``generation``, the one an
+    audience was built at (None: none was built).
 
     The open check is a safety check, not a repeat of the database's: the context is bound to
     the mark this returns, so past a directory written for an older set it would bind main's
@@ -320,7 +411,10 @@ async def main_set(
     assert row is not None  # one row, whatever is missing
     now = clock()
     state = row.state()
-    fence(row.mark(), state, now=now)
+    try:
+        fence(row.mark(), state, now=now)
+    except MainMoved as moved:
+        raise await _refused(conn, tenant_id, moved, row.age(), now) from None
     if generation is not None and row.directory_generation != generation:
         raise StaleRead("the directory moved since the audience was built")
     assert state is not None  # the fence let it in

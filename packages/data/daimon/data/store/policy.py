@@ -28,6 +28,7 @@ from daimon.core.access_policy import (
     decide_policy,
     facts_usable,
     policy_write_fence,
+    stored_policy,
 )
 from daimon.core.audience import scope
 from daimon.core.data_store.query import all_rows, first_row
@@ -38,7 +39,13 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-__all__ = ["FeatureRow", "ResolveMode", "hold_room_rule", "load_room_policy"]
+__all__ = [
+    "FeatureRow",
+    "ResolveMode",
+    "hold_room_rule",
+    "internal_roles_named",
+    "load_room_policy",
+]
 
 #: The schema of main's tables: the one the store's views over them name.
 MAIN_SCHEMA = "public"
@@ -130,15 +137,7 @@ async def load_room_policy(
     main: the caller refuses."""
     await scope(conn, tenant_id)
     args = {"t": tenant_id}
-    stored = await first_row(conn, _Stored, _STORED, args)
-    rows = PolicyRows(
-        None
-        if stored is None
-        else StoredPolicyRow(
-            stored.policy, stored.enabled_backends, stored.enabled_backends_explicit
-        ),
-        default_enabled_backends(),
-    )
+    rows = await _stored_rows(conn, tenant_id)
 
     async def fetch(rows: PolicyRows, need: PolicyNeed) -> PolicyRows:
         read = rows.read | {need}
@@ -156,6 +155,35 @@ async def load_room_policy(
 
     policy, _ = await decide_policy(tenant_id, rows, fetch)
     return policy
+
+
+async def internal_roles_named(conn: AsyncConnection, tenant_id: TenantId) -> bool:
+    """Whether the workspace's stored policy names internal roles, decided as main decides its
+    stored policy (`stored_policy`): main publishes room facts only for a server whose policy
+    does. A stored policy that cannot be used raises `AccessPolicyUnreadable`."""
+    await scope(conn, tenant_id)
+    rows = await _stored_rows(conn, tenant_id)
+
+    async def fetch(rows: PolicyRows, need: PolicyNeed) -> PolicyRows:
+        # The stored policy alone needs no row but the workspace, to judge its roles.
+        found = await _workspace(conn, tenant_id)
+        return replace(rows, read=rows.read | {need}, workspace=found)
+
+    policy, _ = await decide_policy(tenant_id, rows, fetch, stored_policy)
+    return bool(policy.internal_role_ids)
+
+
+async def _stored_rows(conn: AsyncConnection, tenant_id: TenantId) -> PolicyRows:
+    """The decision's rows with the stored row read, as main reads it."""
+    stored = await first_row(conn, _Stored, _STORED, {"t": tenant_id})
+    return PolicyRows(
+        None
+        if stored is None
+        else StoredPolicyRow(
+            stored.policy, stored.enabled_backends, stored.enabled_backends_explicit
+        ),
+        default_enabled_backends(),
+    )
 
 
 async def _workspace(conn: AsyncConnection, tenant_id: TenantId) -> WorkspaceRow | None:

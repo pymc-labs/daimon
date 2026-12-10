@@ -120,4 +120,5 @@ async def build_audience(
         room_readers=tuple(readers),
         clock=clock,
         built=built,
+        app=each[asker].app,
     )

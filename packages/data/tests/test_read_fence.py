@@ -12,17 +12,24 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
-from daimon.core.audience import AudienceContext
+from daimon.core.audience import AudienceContext, scope
 from daimon.core.directory import AskedFrom, build_audience, claim_publication, record_main_set
 from daimon.core.ids import RoomKey
 from daimon.data import read_tool
 from daimon.data.read_tool import DemoRead, read_demo
-from daimon.data.store import DirectoryMark, MainMoved, MainState, fence
+from daimon.data.store import (
+    UNUSABLE_LIMIT,
+    DirectoryMark,
+    FactsAge,
+    MainMoved,
+    MainState,
+    fence,
+)
 from daimon.testing.data_world import FRESH_UNTIL, World, on_clock
 from daimon.testing.sources.chat_world import NOW, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 T = datetime(2026, 12, 5, 12, 0, tzinfo=NOW.tzinfo)
@@ -60,6 +67,31 @@ def test_the_fence_names_why_main_does_not_let_a_read_in(
         fence(directory, state, now=now)
     assert refused.value.cause == cause
     fence(MARK, STATE, now=T)  # the set it was written for, while fresh: let in
+
+
+@pytest.mark.parametrize(
+    ("age", "since"),
+    [
+        (FactsAge(False, None, None, None), None),
+        (FactsAge(False, None, None, T), T),
+        (FactsAge(True, T + timedelta(hours=1), T, T), None),
+        (FactsAge(False, None, T, None), T),
+        (FactsAge(True, T, T - timedelta(minutes=3), None), T),
+        (FactsAge(True, None, T, None), T),
+    ],
+    ids=["nothing", "no facts since the policy", "usable", "withdrawn", "lapsed", "no freshness"],
+)
+def test_main_facts_are_unusable_since_they_were_withdrawn_lapsed_or_owed(
+    age: FactsAge, since: datetime | None
+) -> None:
+    """Unusable since the withdrawal, since ``fresh_until``, or, with no state row, since the
+    policy was written; ``lasting`` only past the limit, whichever it is."""
+    now = T + timedelta(minutes=5)
+    assert age.unusable_since(now) == since
+    assert not age.lasting(now)
+    if since is not None:
+        assert not age.lasting(since + UNUSABLE_LIMIT)
+        assert age.lasting(since + UNUSABLE_LIMIT + timedelta(seconds=1))
 
 
 def asked(login: str, place: RoomKey) -> AskedFrom:
@@ -237,3 +269,59 @@ async def test_a_change_and_the_directory_that_covers_it_both_landing_before_rel
     monkeypatch.setattr(read_tool, "_read", then_covered)
     with pytest.raises(MainMoved, match="moved"):
         await read_demo(world.engine, audience)
+
+
+async def test_a_refusal_says_when_no_internal_roles_are_named_and_when_it_has_lasted(
+    world: World,
+) -> None:
+    """Main has no facts for the server. Its policy names no internal roles: the refusal says
+    so, however long it lasts. Named at ``T``, the refusal is main's having no facts, lasting
+    only past the limit after ``T``; withdrawn at ``T``, the same. The clock is the read's."""
+    audience = await said(world)
+
+    async def refused(minutes: int) -> MainMoved:
+        later = T + timedelta(minutes=minutes)
+        with pytest.raises(MainMoved) as got:
+            await read_demo(world.engine, on_clock(audience, lambda: later))
+        return got.value
+
+    async def main(sql: str, **args: object) -> None:
+        await world.as_owner(f"{sql} WHERE tenant_id = :t", {"t": world.tenant_id, **args})
+
+    await main("DELETE FROM discord_audience_state")
+    answers = [await refused(60)]
+    await world.as_owner(
+        "INSERT INTO tenant_access_policies (tenant_id, policy, updated_at) "
+        "VALUES (:t, CAST(:p AS jsonb), :at)",
+        {"t": world.tenant_id, "p": '{"internal_role_ids": ["9001"]}', "at": T},
+    )
+    answers += [await refused(9), await refused(11)]
+    await world.main_publishes()
+    await main("UPDATE discord_audience_state SET complete = false, updated_at = :at", at=T)
+    answers += [await refused(9), await refused(11)]
+    assert [(a.cause, a.lasting) for a in answers] == [
+        ("no_roles", False),
+        ("no_state", False),
+        ("no_state", True),
+        ("lapsed", False),
+        ("lapsed", True),
+    ]
+
+
+async def test_a_read_that_finds_nothing_says_where_the_workspaces_copy_stands(
+    world: World,
+) -> None:
+    """Nothing found: a published source keeps the copy; every source retired, or purged,
+    it is no longer kept; one only started is still being set up. Something found says
+    nothing of it."""
+    audience = await said(world)
+    states: list[str] = [(await read_demo(world.engine, audience)).copy]
+    for sql in (
+        "UPDATE data.sources SET publication = 'retired' WHERE tenant_id = :t",
+        "UPDATE data.sources SET publication = 'started' WHERE id = :s",
+    ):
+        async with world.engine.begin() as conn:
+            await scope(conn, world.tenant_id)
+            await conn.execute(text(sql), {"s": world.source_id, "t": world.tenant_id})
+        states.append((await read_demo(world.engine, audience, query="nowhere")).copy)
+    assert states == ["kept", "not_kept", "setting_up"]

@@ -10,21 +10,26 @@ the caller builds it again. Main's facts are checked again after the last query
 
 With words to look for it searches instead, by their words alone, in the same transaction
 under the same read context. A period (``since``, ``until``) bounds either read by the days'
-time.
+time. A read that found nothing also says where the workspace's copy stands (``copy_state``),
+so an answer of nothing is never silent about a copy that is not readable at all.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Literal
 
-from daimon.core.audience import AudienceContext
+from daimon.core.audience import AudienceContext, scope
+from daimon.core.data_store.query import all_rows
 from daimon.core.ids import RecordId
 from daimon.data.store import (
     CHUNKS_VIEW,
     MAX_QUERY,
     RECORDS_VIEW,
     Coverage,
+    Publication,
     coverage,
     rank_text,
     read_for,
@@ -43,9 +48,11 @@ __all__ = [
     "NOT_COPIED_YET",
     "UNAVAILABLE",
     "UNREADABLE",
+    "CopyState",
     "DemoRead",
     "DemoRecord",
     "Period",
+    "copy_state",
     "notice_lines",
     "read_demo",
     "read_demo_records",
@@ -100,6 +107,30 @@ def notice_lines(found: Coverage) -> tuple[str, ...]:
     )
 
 
+type CopyState = Literal["kept", "setting_up", "not_kept"]
+"""Where the workspace's copy stands for its readers: a copy is published (``kept``), it is
+not started or not yet published (``setting_up``), or every copy was retired, is being purged
+or was purged (``not_kept``)."""
+
+
+def copy_state(publications: Iterable[Publication]) -> CopyState:
+    """Where the copy stands, from the publication of each of the workspace's sources: none
+    at all is a copy not started."""
+    found = set(publications)
+    if "published" in found:
+        return "kept"
+    if not found or found & {"started", "shadow"}:
+        return "setting_up"
+    return "not_kept"
+
+
+_PUBLICATIONS = "SELECT publication FROM data.sources"
+
+
+class _Publication(BaseModel):
+    publication: Publication
+
+
 @dataclass(frozen=True, slots=True)
 class Period:
     """The days a read keeps to, by their time: from ``since`` (included) to ``until`` (not
@@ -115,10 +146,12 @@ ANY_TIME = Period()
 
 @dataclass(frozen=True, slots=True)
 class DemoRead:
-    """What one read returned: the records, and what the copy still owes the audience."""
+    """What one read returned: the records, what the copy still owes the audience, and,
+    when nothing was returned, where the workspace's copy stands."""
 
     records: list[DemoRecord]
     coverage: Coverage
+    copy: CopyState = "kept"
 
     def notice(self) -> tuple[str, ...]:
         """The lines to say with the result."""
@@ -156,17 +189,20 @@ async def read_demo(
     blank one), the newest, with their text. With one (its first ``MAX_QUERY`` characters), the
     days whose words match it best, each with the part that matched. Either read keeps to the
     days in ``period``. Main's facts are checked at the audience's own time (``use_time``).
-    With no audience nothing is read and nothing is said about the copy."""
+    Nothing returned, where the copy stands is read after the release, in the same
+    transaction. With no audience nothing is read and nothing is said about the copy."""
     if audience is None:
         return DemoRead([], Coverage())
     limit = max(1, min(limit, MAX_RECORDS))
     words = (query or "").strip()[:MAX_QUERY]
-    async with (
-        stale_reads(),
-        engine.begin() as conn,
-        read_for(conn, audience, clock=audience.use_time),
-    ):
-        return await _read(conn, limit, words, period)
+    async with stale_reads(), engine.begin() as conn:
+        async with read_for(conn, audience, clock=audience.use_time):
+            found = await _read(conn, limit, words, period)
+        if found.records:
+            return found
+        await scope(conn, audience.tenant_id)
+        rows = await all_rows(conn, _Publication, _PUBLICATIONS, {})
+        return replace(found, copy=copy_state(row.publication for row in rows))
 
 
 async def _read(conn: AsyncConnection, limit: int, words: str, period: Period) -> DemoRead:
