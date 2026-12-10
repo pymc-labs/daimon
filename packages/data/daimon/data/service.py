@@ -201,7 +201,9 @@ async def run_service(
 ) -> None:
     """Run the worker's loop, its heartbeat and `side_tasks` until `stop`; then end the run in
     flight, give it and the side tasks `stop_wait` seconds to finish, cancel what is left, give
-    back a lease the store still holds and write a last beat, each within `cleanup_wait`."""
+    back a lease the store still holds and write a last beat, each within `cleanup_wait`. The
+    stop is best effort: a release that hangs past its share, or a kill, leaves the lease to
+    expire (`LEASE`), and every write was fenced, so nothing is lost or doubled."""
     release = current_release()
     timing = timing or Timing()
     beat_every, side_retry = timing.beat_every, timing.side_retry
