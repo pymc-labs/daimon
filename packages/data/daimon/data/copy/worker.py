@@ -12,7 +12,8 @@ worker; any number of workers, each with its own name. A source's provider (`kin
 its runner from `RUNNERS`; the runner does the work in the order of work every runner keeps
 and writes only through the `Store`, each write fenced.
 
-A run ends in one of `RunEnd`, logged as `data.copy.run` and never stored: what a source owes
+A run logs `data.copy.took` once it has its source, with the server and whether its first copy
+runs. It ends in one of `RunEnd`, logged as `data.copy.run` and never stored: what a source owes
 is worked out from its rows (`debts`). `held` (something refused in this run is still owed)
 and a page that does not advance continue `NEW_EVERY` later; a deadline or a wait continues at
 its time, and a wait of Discord's or the budget's is not cut short by a fresh mark
@@ -68,6 +69,8 @@ type PausePoint = Literal["inventory", "request", "response", "commit", "committ
 """A boundary the models name, where a test may hold a run or kill it."""
 type Pause = Callable[[PausePoint, Mapping[str, object]], Awaitable[None]]
 """Called at each `PausePoint`; tests hold or kill a run here."""
+type TakenState = Literal["first_copy", "after_first_copy"]
+"""Where a source stood when a run took it: its first copy running, or ended."""
 
 #: Postgres's code for a statement cancelled by its timeout.
 _STATEMENT_TIMEOUT: Final = "57014"
@@ -226,6 +229,14 @@ class Worker:
         later = deadline.wall() + NEW_EVERY
         try:
             work = await self.store.work(lease)
+            state: TakenState = "first_copy" if work.first_copy else "after_first_copy"
+            log.info(
+                "data.copy.took",
+                source=str(lease.source),
+                guild=work.connection,
+                state=state,
+                worker=self.name,
+            )
             runner = self.runners.get(work.kind)
             if runner is None:
                 await self.store.release(lease, continue_at=later)

@@ -48,8 +48,8 @@ _DRAW = (
 _NEXT_SEQ = "SELECT nextval('data.change_seq') AS n"
 _HOLD = f"SELECT {DEMO_CHAT_ROWS} AS features FROM data.source_work WHERE source_id = :s FOR UPDATE"
 _WORK = (
-    "SELECT s.kind, s.connection, s.excluded FROM data.source_work w "
-    "JOIN data.sources s ON s.id = w.source_id WHERE w.source_id = :s"
+    "SELECT s.kind, s.connection, s.excluded, data.still_copying(w.source_id) AS first_copy "
+    "FROM data.source_work w JOIN data.sources s ON s.id = w.source_id WHERE w.source_id = :s"
 )
 
 
@@ -76,6 +76,7 @@ class _WorkRow(_Row):
     kind: ProviderKind
     connection: str
     excluded: list[str]
+    first_copy: bool
 
 
 #: What a copy from the start sets back, by table and column: every room's place, newest
@@ -215,9 +216,15 @@ class Store(Outcomes, NextWork, Credentials):
             )
 
     async def work(self, lease: Lease) -> Work:
-        """What the run reads of its source once: who it is and what is left out."""
+        """What the run reads of its source once: who it is, what is left out and whether its
+        first copy runs (`data.still_copying`)."""
         async with self._begin(lease.tenant) as conn:
             row = await first_row(conn, _WorkRow, _WORK, {"s": lease.source})
         if row is None:
             raise LeaseLost(f"source {lease.source} has no work row")
-        return Work(kind=row.kind, connection=row.connection, excluded=frozenset(row.excluded))
+        return Work(
+            kind=row.kind,
+            connection=row.connection,
+            excluded=frozenset(row.excluded),
+            first_copy=row.first_copy,
+        )

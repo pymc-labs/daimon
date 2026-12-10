@@ -416,12 +416,14 @@ class Debts:
 
 @dataclass(frozen=True, slots=True)
 class Work:
-    """What a run reads of its source once, at its start: who it is and what is left out. What
-    to do next is asked of the store before each unit."""
+    """What a run reads of its source once, at its start: who it is, what is left out and
+    whether its first copy runs. What to do next is asked of the store before each unit."""
 
     kind: ProviderKind
     connection: str
     excluded: frozenset[str]
+    first_copy: bool
+    """The source's first copy was running when the run took it (`data.still_copying`)."""
 
 
 type Render = Callable[[Tombstones], RecordIn | None]

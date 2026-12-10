@@ -48,6 +48,8 @@ from structlog.testing import capture_logs
 TODAY = Clock().now().date()
 #: What a worker logs when the database is not at the version it was built for.
 WRONG = "data.copy.wrong_database_version"
+#: What a run logs once it has its source.
+TOOK = "data.copy.took"
 D1, D2, D3, D4 = (TODAY - timedelta(days=n) for n in (5, 4, 3, 2))
 
 
@@ -72,7 +74,8 @@ async def marks(env: CopyEnv) -> list[tuple[str, date, str, bool]]:
 
 async def test_a_clean_copy_equals_the_provider(env: CopyEnv) -> None:
     """Two rooms, a forum with an archived post and an active thread: one settle copies every
-    day, owes nothing, and the next pass is idle."""
+    day, owes nothing, and the next pass is idle. A run logs one line when it takes the source,
+    with its server and whether its first copy runs, and one when it ends."""
     room = general(env.world, D1, D2, D3)
     env.world.post(room, D3, "a second line")
     forum = env.world.channel("help", holds_threads=True, has_days=False)
@@ -81,9 +84,18 @@ async def test_a_clean_copy_equals_the_provider(env: CopyEnv) -> None:
     post.archived_at = env.clock.now() - timedelta(days=1)
     live = env.world.thread(room, "a thread")
     env.world.post(live, D4, "in a thread")
-    ends = await env.settle()
+    with capture_logs() as logs:
+        ends = await env.settle()
     assert await env.stored() == env.world.expected()
     assert (await env.debts()).none() and ends[-1] == "idle"
+    assert [e["event"] for e in logs] == [TOOK, "data.copy.run"], "one at the take, one at the end"
+    assert [(e["source"], e["guild"], e["state"]) for e in logs if e["event"] == TOOK] == [
+        (str(env.source), GUILD, "first_copy")
+    ]
+    env.clock.advance(NEW_EVERY)
+    with capture_logs() as later:
+        assert await env.settle() == ["done", "idle"]
+    assert [e["state"] for e in later if e["event"] == TOOK] == ["after_first_copy"]
 
 
 @pytest.mark.parametrize("fenced", [True, False])

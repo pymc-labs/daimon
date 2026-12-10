@@ -164,9 +164,10 @@ On a preview lane, start it with its profile:
 docker compose --profile data-worker up -d data-worker
 ```
 
-Each run logs one `data.copy.run` line with how it ended. The worker reports every 30 seconds,
-and `status` says when no worker has reported for 2 minutes, when it has done no work for 30
-minutes while a server has work due, or when its steps fail.
+Each run logs a `data.copy.took` line when it takes a server and a `data.copy.run` line with how
+it ended. The worker reports every 30 seconds, and `status` says when no worker has reported for
+2 minutes, when it has done no work for 30 minutes while a server has work due, or when its steps
+fail.
 
 A worker starts no copy pass while the database is at another migration than the one it was
 built for. It logs one `data.copy.wrong_database_version` line with both and waits, so finish
