@@ -19,7 +19,8 @@ must act (`demo_refusals`, which classes every answer without content). An app a
 nothing, by design (`APP`); a read that finds nothing says so, or that the copy is still being
 set up or no longer kept. A read of copied history takes at most 15 s (`READ_DEADLINE_S`),
 building included, and ends in one `demo.read` log line, with the reason of an answer without
-content.
+content. A rename or an undo waits for locks no longer than what is left of the call's
+`Retry.bound_s` when it starts (`Caller.wait_s`).
 """
 
 from __future__ import annotations
@@ -129,6 +130,9 @@ class Caller:
     tenant_id: TenantId
     person: IdentityRef
     audience: AudienceContext
+    wait_s: float | None = None
+    """How long a change in this call may wait for locks, in seconds: what is left of the
+    call's `Retry.bound_s` when the caller was built."""
 
 
 def _platform(name: str) -> Platform | None:
@@ -288,6 +292,9 @@ class _Builds:
             left = None if self.deadline is None else self.deadline - self.ports.clock()
             async with asyncio.timeout(left):
                 caller = await caller_of(runtime, auth, self.tool)
+                if caller is not None:
+                    left = self.ports.retry.bound_s - (self.ports.clock() - self.start)
+                    caller = replace(caller, wait_s=left)
                 if caller is None:
                     answer = Answer(NOTHING, "no_caller")
                 elif caller.audience.app:
@@ -511,7 +518,7 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
             return str(refused)
         request = ChangeRequest(
             RENAME_DAY, CallActor(caller.person), caller.tenant_id, RecordId(target), intent,
-            RenameDay(caller.audience), runtime.demo.now(),
+            RenameDay(caller.audience), runtime.demo.now(), wait_s=caller.wait_s,
         )  # fmt: skip
         return _said(await runtime.demo.run_change(caller.engine, request))
 
@@ -529,7 +536,7 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
             return NO_SUCH_RENAME
         request = UndoRequest(
             RENAME_DAY, CallActor(caller.person), caller.tenant_id, ChangeId(change_id),
-            RenameDay(caller.audience), runtime.demo.now(),
+            RenameDay(caller.audience), runtime.demo.now(), wait_s=caller.wait_s,
         )  # fmt: skip
         return _said(await runtime.demo.undo_change(caller.engine, request))
 

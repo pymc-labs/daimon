@@ -72,6 +72,7 @@ from daimon.core.changes import (
     ALREADY_UNDONE,
     NO_SUCH_CHANGE,
     NOT_FOUND,
+    TOOK_TOO_LONG,
     ChangeRequest,
     Receipt,
     ToolAct,
@@ -1765,6 +1766,61 @@ async def test_main_cannot_limit_a_room_while_a_rename_or_its_undo_holds_its_rul
                 "alice-dm 2026-12-05",
                 "general 2026-12-05",
             ]
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+_ERASURE_LOCK = text("SELECT pg_advisory_xact_lock(data.erasure_lock(:t))")
+
+
+@pytest.mark.parametrize("op", ["rename", "undo"])
+async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_its_deadline(
+    store_db: DataDb, op: str
+) -> None:
+    """Everything real. The copy worker holds the workspace's erasure lock, as it does while it
+    puts "an erased account" in place of a person in the change journal, for longer than
+    alice's call may last (0.5 s here). Her rename of team's day, or her undo of that rename,
+    waits for it no longer than what is left of the call's deadline: its transaction rolls
+    back, she is told it took too long, the day keeps its title and nothing is journaled. Once
+    the lock is let go, the same call, with the same deadline, goes through."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    journaled = "SELECT count(*) FROM public.change_journal WHERE tenant_id = :t"
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        plain = runtime(main, store, DemoPorts(now=lambda: NOW))
+        short = runtime(main, store, DemoPorts(now=lambda: NOW, deadline_s=0.5))
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            alice = ws.auth("alice", "s-alice")
+            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            title, done = "team 2026-12-05", 'Renamed "team 2026-12-05" to "Plan".'
+            change = None
+            if op == "undo":
+                change = RENAMED.fullmatch(await rename_for_caller(plain, alice, day, "Plan"))
+                assert change
+                title, done = "Plan", 'Put the title back to "team 2026-12-05".'
+
+            async def call() -> str:
+                if change is None:
+                    return await rename_for_caller(short, alice, day, "Plan")
+                return await undo_for_caller(short, alice, change[2])
+
+            async with superuser(store_db.template.server, store_db.name) as su:
+                rows = (await su.execute(text(journaled), {"t": ws.tenant.id})).scalar()
+            async with store.connect() as worker:
+                await worker.execute(_ERASURE_LOCK, {"t": ws.tenant.id})
+                began = time.monotonic()
+                async with asyncio.timeout(5):  # a call that waited the lock out would hang
+                    got = await call()
+                waited = time.monotonic() - began
+                await worker.rollback()
+            assert (got, waited < 2.0) == (TOOK_TOO_LONG, True)
+            async with superuser(store_db.template.server, store_db.name) as su:
+                assert (await su.execute(text(journaled), {"t": ws.tenant.id})).scalar() == rows
+            assert title in titles(await read_for_caller(plain, alice, 20))
+            assert (await call()).startswith(done)
     finally:
         await owner.dispose()
         await store.dispose()
