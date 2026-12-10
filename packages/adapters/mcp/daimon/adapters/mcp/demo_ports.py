@@ -7,7 +7,7 @@ match a query, in a period, with what the copy still owes it, or an add-on's out
 its receipt; a call that ends without one has it written after (`settle_receipt`). Each default
 is imported when the bundle is built, not when this module is, and a test passes fakes in
 instead of patching the tools' module. The clocks, the waits between builds and their bounds
-(`Retry`, `READ_DEADLINE_S`) are ports too.
+(`Retry`, `READ_DEADLINE_S`, `ADDON_DEADLINE_S`) are ports too.
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
+
+from daimon.core.extend import CALL_SECONDS
 
 if TYPE_CHECKING:
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -35,11 +37,15 @@ if TYPE_CHECKING:
     from daimon.data.store import CallReceipt
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-__all__ = ["READ_DEADLINE_S", "DemoPorts", "Retry"]
+__all__ = ["ADDON_DEADLINE_S", "READ_DEADLINE_S", "DemoPorts", "Retry"]
 
 READ_DEADLINE_S = 15.0
-"""The longest one read of copied history takes, search or not, building included: past it
-nothing is returned."""
+"""The longest one call of a Demo chat tool takes, building included: a read of copied
+history, search or not, past which nothing is returned, and a rename or its undo, past which
+the change is not made."""
+ADDON_DEADLINE_S = CALL_SECONDS + READ_DEADLINE_S
+"""The longest one call of an add-on's tool takes, from its admission to its release: the
+outside call's own time (`CALL_SECONDS`) and a read's. Past it nothing is let out."""
 
 
 @dataclass(frozen=True)
@@ -237,3 +243,4 @@ class DemoPorts:
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     retry: Retry = field(default_factory=Retry)
     deadline_s: float = READ_DEADLINE_S
+    addon_deadline_s: float = ADDON_DEADLINE_S

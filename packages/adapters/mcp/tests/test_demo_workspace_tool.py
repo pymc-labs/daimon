@@ -147,13 +147,18 @@ from daimon.core.stores.domain import (
     Platform as OriginPlatform,
 )
 from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
+from daimon.core.stores.identity import (
+    delete_for_principal,
+    find_platform_principal,
+    mark_principal_foreign,
+)
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn_origin import turn_origin
-from daimon.data import read_tool
+from daimon.data import demo_edit, read_tool
 from daimon.data.demo_edit import RENAME_DAY, TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.read_tool import (
     ANY_TIME,
@@ -172,6 +177,7 @@ from daimon.data.store import (
     CallReceipt,
     Coverage,
     MainMoved,
+    Opened,
     StaleRead,
     embed_pending,
     reader_role,
@@ -1138,6 +1144,42 @@ async def _team_removed(rig: Rig) -> None:
         await conn.execute(text("DELETE FROM dir_rooms WHERE room_key = :r"), {"r": WORLD.team})
 
 
+async def _alices_principal(main: async_sessionmaker[AsyncSession], ws: Workspace) -> uuid.UUID:
+    async with main() as session:
+        found = await find_platform_principal(
+            session, tenant_id=ws.tenant.id, platform="discord",
+            external_id=WORLD.people["alice"].discord_id,
+        )  # fmt: skip
+    assert found is not None
+    return found.id
+
+
+async def _alice_marked_foreign(main: async_sessionmaker[AsyncSession], ws: Workspace) -> None:
+    """Turn admission's writer marks alice as another organisation's, as a turn of hers from
+    the web or Slack that finds her home elsewhere does."""
+    principal = await _alices_principal(main, ws)
+    async with main.begin() as session:
+        await mark_principal_foreign(session, principal_id=principal, home_id="another-org")
+
+
+async def _alices_principal_erased(main: async_sessionmaker[AsyncSession], ws: Workspace) -> None:
+    """An erasure deletes alice's Discord person, so her account has no platform user id."""
+    principal = await _alices_principal(main, ws)
+    async with main.begin() as session:
+        assert await delete_for_principal(session, principal_id=principal, kind="platform") == 1
+
+
+type IdentityChange = Callable[[async_sessionmaker[AsyncSession], Workspace], Awaitable[None]]
+
+#: How a case changes each stored fact of the caller a build reads again (`READ_AGAIN`), by
+#: its input in ``RELEASE_INPUTS``: for a copied read (``RELEASE_CHANGES``), an add-on's read
+#: and a rename.
+IDENTITY_CHANGES: dict[str, IdentityChange] = {
+    "foreign_mark": _alice_marked_foreign,
+    "platform_user": _alices_principal_erased,
+}
+
+
 #: Each input of ``RELEASE_INPUTS``, by how a case changes it. A new input fails at collection
 #: until it has a case here.
 RELEASE_CHANGES: dict[str, dict[str, Change]] = {
@@ -1177,6 +1219,16 @@ RELEASE_CHANGES: dict[str, dict[str, Change]] = {
     },
     "audience_hold": {
         "turned on": Change(lambda rig: rig.feature("audience_hold", "on"), before=_team_narrow)
+    },
+    "foreign_mark": {
+        "alice marked as another organisation's": Change(
+            lambda rig: IDENTITY_CHANGES["foreign_mark"](rig.main, rig.ws)
+        )
+    },
+    "platform_user": {
+        "alice's Discord person erased": Change(
+            lambda rig: IDENTITY_CHANGES["platform_user"](rig.main, rig.ws)
+        )
     },
     "outside_accounts": {
         "alice's notes account unlinked": Change(
@@ -1290,6 +1342,44 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
         assert answer in (MOVING, REFRESHING)
 
 
+@pytest.mark.parametrize("name", list(IDENTITY_CHANGES))
+async def test_a_stored_fact_of_the_caller_changed_during_a_rename_refuses_it(
+    store_db: DataDb, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Everything real, through the tool: alice renames team's day from her DM, and a stored
+    fact of hers that each build reads again changes after the rename's first read of the day
+    and before that read's release. The rename is not made: the tool, building once, answers
+    as for a day not found, and the journal holds no change."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    pending = [IDENTITY_CHANGES[name]]
+    real = demo_edit.read_for
+
+    @asynccontextmanager
+    async def then_change(
+        conn: AsyncConnection, audience: AudienceContext, *, clock: Callable[[], datetime]
+    ) -> AsyncIterator[Opened]:
+        async with real(conn, audience, clock=clock) as opened:
+            yield opened
+            while pending:  # after the read's statement, before its release
+                await pending.pop()(main, ws)
+
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        monkeypatch.setattr(demo_edit, "read_for", then_change)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW, retry=Retry(attempts=1)))
+        async with asking(main, ws, "alice", ALICES_DM, "s-rename"):
+            day = str((await _team_day(store, ws)).id)
+            answer = await rename_for_caller(rt, ws.auth("alice", "s-rename"), day, "Plan")
+        after = await _team_day(store, ws)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert not pending, "changed during the rename"
+    assert (answer, after.title_override, after.changes) == (NOT_FOUND, None, 0)
+
+
 async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     """Everything real. The words to look for are the only thing the caller adds: who asks and
     from where still come from the turn origin. alice, in her DM, is shown the day whose words
@@ -1365,6 +1455,43 @@ async def test_a_read_cut_off_by_its_deadline_leaves_no_statement_running(
     finally:
         await owner.dispose()
         await store.dispose()
+
+
+@pytest.mark.parametrize("tool", [RENAME_DAY.name, UNDO_TOOL])
+async def test_a_rename_or_undo_ends_by_its_deadline_and_changes_nothing(
+    store_db: DataDb, tool: str
+) -> None:
+    """Everything real, with a deadline of 0.5 s and the change journal locked by another
+    transaction, so the change cannot be journaled: the call ends at its deadline as one whose
+    builds ran out, team's day keeps its title, and the journal holds no new change. The undo
+    undoes a rename made before the lock."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW, deadline_s=0.5))
+        auth = ws.auth("alice", "s-late")
+        async with asking(main, ws, "alice", ALICES_DM, "s-late"):
+            day = str((await _team_day(store, ws)).id)
+            renamed = None
+            if tool == UNDO_TOOL:
+                renamed = RENAMED.fullmatch(await rename_for_caller(rt, auth, day, "Plan"))
+                assert renamed, "the rename the undo undoes"
+            before = await _team_day(store, ws)
+            async with main.begin() as locked:
+                await locked.execute(text("LOCK TABLE public.change_journal IN EXCLUSIVE MODE"))
+                with anyio.fail_after(5):
+                    if renamed is not None:
+                        answer = await undo_for_caller(rt, auth, renamed[2])
+                    else:
+                        answer = await rename_for_caller(rt, auth, day, "Other")
+        after = await _team_day(store, ws)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert answer == (NO_SUCH if renamed else NOT_FOUND)
+    assert after == before
 
 
 _STILL_RUNNING = """SELECT count(*) FROM pg_stat_activity

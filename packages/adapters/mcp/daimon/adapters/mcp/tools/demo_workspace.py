@@ -5,17 +5,21 @@ ask, or those that match words to look for; give one of those days a new title; 
 the caller checks it again, and the server registers them only with a data store. Who asks and
 from which room come from the turn origin the call's signed session names
 (`get_session_turn_origin`), never from an argument, and only a turn a person started reads or
-changes anything. The tools decide nothing about who may read: the audience they build goes
-through the data store's read entry, which reads main's per-room rule (as a live read of each
-source room obeys it, `ChannelReadPolicy`) inside the read's own transaction and narrows the
-audience by it, and builds the caller again at the read's release. A rename and its undo go
+changes anything. Each build takes the call's signed claims from its identity and reads the
+stored facts about the caller that can change again itself (`read_again`); what the call's
+doors decided when it arrived is not decided again (`_caller_facts`). The tools decide nothing
+about who may read: the audience they build goes through the data store's read entry, which
+reads main's per-room rule (as a live read of each source room obeys it, `ChannelReadPolicy`)
+inside the read's own transaction and narrows the audience by it, and builds the caller again
+at the read's release. A rename and its undo go
 through the change runner (`daimon.core.changes`), which decides from the tool's declaration,
 makes the change and journals it in one transaction, and lets only the person who made a change
 undo it. An audience that went stale before it was used is built again (`StaleRead`); the
 person never sees that as an error. While room permissions are changing (the directory does
 not hold main's facts as they stand: `MainMoved`) a call waits up to 3.5 s for them (`Retry`),
-then is refused with one sentence (`REFRESHING`). A read of copied history takes at most 15 s
-(`READ_DEADLINE_S`), building included, and ends in one `demo.read` log line.
+then is refused with one sentence (`REFRESHING`). A read of copied history, a rename and an
+undo each take at most 15 s (`READ_DEADLINE_S`), building included; a read ends in one
+`demo.read` log line.
 
 The undo also takes down a notebook its maker published read-only (`undo_notebook`): the
 journal names the tool that made the change, and only a rename goes through the caller here.
@@ -43,6 +47,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.middleware.capability_gate import capability_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._caller_facts import read_again
 from daimon.adapters.mcp.tools._channel_policy import (
     ChannelReadPolicy,
     executing_agent,
@@ -188,7 +193,7 @@ def _supported(asked: AskedFrom) -> bool:
 async def caller_of(
     runtime: McpRuntime,
     auth: AuthIdentity,
-    tool: str,
+    tool: str | None,
     conn: AsyncConnection | None = None,
     call: CallReceipt | None = None,
 ) -> Caller | None:
@@ -206,20 +211,27 @@ async def caller_of(
     stand; otherwise it raises ``MainMoved``, as a read would.
 
     Demo chat's switch is checked first, as the server checks ``tool`` before the call runs
-    (`capability_refusal`): Off raises its refusal. ``conn`` is the read's own connection at
+    (`capability_refusal`): Off raises its refusal. ``tool`` is None for an add-on's tool,
+    whose admission checks the switch (`admitted`). ``conn`` is the read's own connection at
     its release, which the directory is read on; None builds on a connection of its own.
+
+    Of ``auth`` it takes the signed claims and the stored facts no code changes; the stored
+    facts that can change are read again (`read_again`), and the account gone reads nothing.
 
     ``call`` is the call's receipt, which the first build fills in: it names the origin's
     account and turn as soon as the origin is verified as this workspace's, so a call refused
     after that, or one whose audience fails to build, still says who asked; it names the room
     once the directory gives the audience one. The build at a release passes none."""
-    if (refused := await capability_refusal(runtime, auth, tool, None)) is not None:
+    if tool is not None and (refused := await capability_refusal(runtime, auth, tool, None)):
         raise ToolError(refused)
     engine, ports = runtime.data_engine, runtime.demo
     if engine is None:
         return None
-    origin = await ports.session_origin(runtime, auth)
-    if origin is None or origin.tenant_id != auth.tenant_id:
+    facts = await read_again(runtime, auth)
+    if facts is None:
+        return None
+    origin = await ports.session_origin(runtime, facts)
+    if origin is None or origin.tenant_id != facts.tenant_id:
         return None
     if call is not None:
         call.account_id, call.turn_origin_id = AccountId(origin.account_id), origin.id
@@ -245,9 +257,9 @@ async def caller_of(
     # The directory's answer is not the caller's own live check in this call, so own-DM reach
     # does not open a stored copy, and there is no reach to latch.
     asking = await ports.read_policy(
-        runtime, auth, origin_context_id=str(origin.id), resolve_without_seals=True
+        runtime, facts, origin_context_id=str(origin.id), resolve_without_seals=True
     )
-    room_rule = _room_rule(runtime, auth, tenant_id, asking)
+    room_rule = _room_rule(runtime, facts, tenant_id, asking)
 
     async def rebuild(conn: AsyncConnection) -> AudienceContext | None:
         again = await caller_of(runtime, auth, tool, conn)
@@ -293,53 +305,52 @@ class _Tally:
 
 @dataclass
 class _Builds:
-    """One call's builds of its caller: when it started, its deadline (a read's only), and
-    what it did."""
+    """One call's builds of its caller: how it builds and answers (``built``), when it started,
+    its deadline, and what it did."""
 
     ports: DemoPorts
-    tool: str
+    built: Built
     call: CallReceipt
     start: float
-    deadline: float | None
+    deadline: float
     tally: _Tally = field(default_factory=_Tally)
 
     def late(self, at: float) -> bool:
-        return self.deadline is not None and at >= self.deadline
+        return at >= self.deadline
 
-    def too_wide(self) -> str:
+    def cut_off(self) -> str:
         self.tally.outcome = "too_wide"
-        return SEARCH_TOO_WIDE
+        built = self.built
+        return built.exhausted if built.late is None else built.late
 
     async def attempt(
-        self,
-        runtime: McpRuntime,
-        auth: AuthIdentity,
-        use: Callable[[Caller], Awaitable[str]],
-        refused: str,
+        self, runtime: McpRuntime, auth: AuthIdentity, use: Callable[[Caller], Awaitable[str]]
     ) -> str | None:
         """One build and its work: the answer, or None when the work met a stale read. No
         caller: ``refused``, and the receipt says ``refused``. The receipt names the build it
         is."""
+        built = self.built
         if self.late(self.ports.clock()):
-            return self.too_wide()
+            return self.cut_off()
         self.tally.builds += 1
         self.call.attempts = self.tally.builds
+        bound = asyncio.timeout(self.deadline - self.ports.clock())
         try:
-            left = None if self.deadline is None else self.deadline - self.ports.clock()
-            async with asyncio.timeout(left):
-                caller = await caller_of(runtime, auth, self.tool, call=self.call)
+            async with bound:
+                gate = built.tool if built.gated else None
+                caller = await caller_of(runtime, auth, gate, call=self.call)
                 if caller is None:
                     self.call.outcome = "refused"
-                answer = refused if caller is None else await use(caller)
+                answer = built.refused if caller is None else await use(caller)
         except TimeoutError:
-            if self.deadline is None:
+            if not bound.expired():
                 raise
-            return self.too_wide()
+            return self.cut_off()
         except StaleRead as stale:
             self.tally.cause = stale.cause if isinstance(stale, MainMoved) else "stale"
             return None
-        if self.late(self.ports.clock()):
-            return self.too_wide()
+        if built.reads and self.late(self.ports.clock()):
+            return self.cut_off()
         self.tally.outcome = "nothing" if caller is None else "passed"
         return answer
 
@@ -357,11 +368,12 @@ class _Builds:
         ):
             return False
         self.tally.wait_requested_s += wait
+        bound = asyncio.timeout(self.deadline - now)
         try:
-            async with asyncio.timeout(None if self.deadline is None else self.deadline - now):
+            async with bound:
                 await self.ports.sleep(wait)
         except TimeoutError:
-            if self.deadline is None:
+            if not bound.expired():
                 raise
             return False
         finally:
@@ -396,13 +408,19 @@ class _Builds:
 @dataclass(frozen=True, slots=True)
 class Built:
     """How ``as_caller`` builds the caller for one call of ``tool`` and answers when it cannot:
-    ``refused`` with no caller, ``exhausted`` once the builds run out; ``reads`` for a read of
-    copied history."""
+    ``refused`` with no caller, ``exhausted`` once the builds run out, ``late`` past the call's
+    deadline (as when the builds run out where it says none). ``reads`` for a read of copied
+    history; ``fetches`` for an add-on's call, whose outside call has its own time within its
+    deadline; ``gated`` while the build checks Demo chat's switch for ``tool`` itself, which an
+    add-on's admission does instead (`admitted`)."""
 
     tool: str
     refused: str = NOTHING
     exhausted: str = MOVING
+    late: str | None = None
     reads: bool = False
+    fetches: bool = False
+    gated: bool = True
 
 
 async def as_caller(
@@ -421,26 +439,26 @@ async def as_caller(
     answer is ``REFRESHING`` when main's facts were what moved, else ``exhausted``, and the
     receipt says ``stale``.
 
-    ``reads``: a read of copied history, bounded whole by the deadline (``deadline_s``):
-    checked before each build and each wait, enforced around build, work and release (the
-    transaction rolls back) and around each wait, and checked once more before returning. Met
-    in a wait, the answer is as when the builds run out; met anywhere else,
-    ``SEARCH_TOO_WIDE``. A read ends in one ``demo.read`` line, whatever happens. A rename or
-    an undo is never cut off mid-change."""
-    tool, refused, exhausted, reads = built.tool, built.refused, built.exhausted, built.reads
+    Every call is bounded whole by its deadline, from its start: ``DemoPorts.deadline_s``, or
+    ``addon_deadline_s`` for an add-on's call (``fetches``). It is checked before each build
+    and each wait, and enforced around build, work and release (the transaction rolls back, so
+    a change cut off is not made) and around each wait. Met in a wait, the answer is as when
+    the builds run out; met anywhere else, ``late``. A read's answer is checked once more
+    before it is returned, and a read ends in one ``demo.read`` line, whatever happens."""
     ports = runtime.demo
     start = ports.clock()
-    builds = _Builds(ports, tool, call, start, start + ports.deadline_s if reads else None)
+    allowed = ports.addon_deadline_s if built.fetches else ports.deadline_s
+    builds = _Builds(ports, built, call, start, start + allowed)
     try:
-        while (answer := await builds.attempt(runtime, auth, use, refused)) is None:
+        while (answer := await builds.attempt(runtime, auth, use)) is None:
             if not await builds.waited():
-                return builds.ran_out(exhausted)
+                return builds.ran_out(built.exhausted)
         return answer
     except BaseException as err:
         builds.tally.err_type = type(err).__name__
         raise
     finally:
-        if reads:
+        if built.reads:
             builds.log(TenantId(auth.tenant_id))
 
 
@@ -508,7 +526,8 @@ async def read_for_caller(
             call.outcome = "refused"
             return NOT_A_PERIOD
         use = partial(read, call=call, period=period)
-        return await as_caller(runtime, auth, call, use, Built(READ_TOOL, reads=True))
+        built = Built(READ_TOOL, late=SEARCH_TOO_WIDE, reads=True)
+        return await as_caller(runtime, auth, call, use, built)
 
     return await receipted(runtime, auth, READ_TOOL, body)
 

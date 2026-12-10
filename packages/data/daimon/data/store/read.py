@@ -392,6 +392,8 @@ RELEASE_INPUTS: tuple[str, ...] = (
     "own_readers",
     "agent_rules",
     "audience_hold",
+    "foreign_mark",
+    "platform_user",
     "outside_accounts",
     "cli_principals",
     "file_groups",
@@ -442,12 +444,16 @@ async def read_for(
     caller first built it (the audience as given when it has none), narrowed by its own
     per-room rule read on this connection, with the identity facts of everyone it decides for.
     It raises ``StaleRead`` unless that may read all the read was let in to
-    (``AudienceContext.reads_within``, ``IdentityFacts.grants_within``). A loss of access that
-    Daimon recorded before the last check of a read is honoured, a ``channel_rules`` change,
-    an unlink, a group or reader line removed, or the Demo chat switch turned off among them.
-    One recorded while that last check runs, or after it, does not recall that one answer.
-    What the copy holds (a message deleted, a day hidden, a room the copy can no longer read)
-    is as of the statement that read it.
+    (``AudienceContext.reads_within``, ``IdentityFacts.grants_within``).
+
+    A loss of permission to read content that Daimon recorded before the last check of an
+    answer begins is honoured. One recorded while that check runs, or after it, does not
+    recall that one answer. Whether a caller may use the tool at all (its key, the agent's tool
+    rules, an approval) is decided when the call starts, as for every tool; a call that has
+    started finishes, within 25 seconds. The losses honoured include a ``channel_rules``
+    change, an unlink, a group or reader line removed, the Demo chat switch turned off, and the
+    person marked as another organisation's. What the copy holds (a message deleted, a day
+    hidden, a room the copy can no longer read) is as of the statement that read it.
 
     What decides who reads which room, and what holds it to the read (``RELEASE_INPUTS``):
 
@@ -463,8 +469,10 @@ async def read_for(
       them.
     - The asker, the place and whether a thread is public: the turn's recorded origin, fixed
       for the turn. A thread made private later has fewer readers, all of whom read its room.
-    - The caller's credential (who it is, a hold): fixed for the call, as for a live read in
-      the same call.
+    - The caller's signed claims (who it is, its session, a hold): fixed for the call, as for
+      a live read in the same call. The stored facts about the caller that can change
+      (``foreign_mark``, ``platform_user``): read again by the caller's build at the open, and
+      by the rebuild at the release.
     - A day hidden by a mark, or a room not yet open: each statement's row policy.
     - A person's whole identity (``outside_accounts``, ``cli_principals``) and the workspace
       file's head (``file_groups``, ``file_reader_lines``, ``file_families``): read in one

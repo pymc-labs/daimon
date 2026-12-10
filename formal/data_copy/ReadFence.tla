@@ -297,11 +297,14 @@ NoReleaseAfterLapse == ~staleRel
 
 (* Witness: a read checked before main's commit may release after it: the   *)
 (* commit lands between the release's statement and its return.             *)
-(* A loss of access that Daimon recorded before the last check of a read is *)
-(* honoured. One recorded while that last check runs, or after it, does not *)
-(* recall that one answer. What the copy holds (a message deleted, a day    *)
-(* hidden, a room the copy can no longer read) is as of the statement that  *)
-(* read it.                                                                 *)
+(* A loss of permission to read content that Daimon recorded before the     *)
+(* last check of an answer begins is honoured. One recorded while that      *)
+(* check runs, or after it, does not recall that one answer. Whether a      *)
+(* caller may use the tool at all (its key, the agent's tool rules, an      *)
+(* approval) is decided when the call starts, as for every tool; a call     *)
+(* that has started finishes, within 25 seconds (neither is modelled here). *)
+(* What the copy holds (a message deleted, a day hidden, a room the copy    *)
+(* can no longer read) is as of the statement that read it.                 *)
 NoReleaseAfterMainHandled == ~late
 
 (* Witness: between Discord's event and main's handling a read can still    *)

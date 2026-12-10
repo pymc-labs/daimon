@@ -6,4 +6,5 @@
   The agent can also look for words, and is shown the matching days with the part
   that matched. The MCP server checks the login at start and refuses one that
   reaches another database. The upgrade adds a column recording who started each
-  turn, and a search function.
+  turn, and a search function. A person found to belong to another organisation
+  while an answer is read gets nothing from it.

@@ -20,11 +20,14 @@ Six models of the copy of a Discord server into the data store:
 - `ReadFence.tla`: a read after main withdraws or closes a server's facts, or lets them lapse,
   Demo chat turned on and off (when main counts), and the source's publication in the read's
   own check. The read opens, reads its rows, then checks once more before release; the
-  clock is read after each check's statement. A loss of access that Daimon recorded before
-  the last check of a read is honoured. One recorded while that last check runs, or after it,
-  does not recall that one answer (`ReadFenceRelease`). What the copy holds (a message
-  deleted, a day hidden, a room the copy can no longer read) is as of the statement that read
-  it. The model does not carry main's
+  clock is read after each check's statement. A loss of permission to read content that
+  Daimon recorded before the last check of an answer begins is honoured. One recorded while
+  that check runs, or after it, does not recall that one answer (`ReadFenceRelease`). Whether
+  a caller may use the tool at all (its key, the agent's tool rules, an approval) is decided
+  when the call starts, as for every tool; a call that has started finishes, within 25
+  seconds; the model carries neither the tool's doors nor the deadline. What the copy holds
+  (a message deleted, a day hidden, a room the copy can no longer read) is as of the statement
+  that read it. The model does not carry main's
   per-room rule (`channel_rules` and the rest of main's access policy), which `read_for` reads
   at the open and again at the release; tests carry it.
 - `CopyDebt.tla`: what a source owes after a refusal, and when it may say "up to date": the

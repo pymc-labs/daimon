@@ -25,7 +25,7 @@ import pytest
 import pytest_asyncio
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.demo_ports import ADDON_DEADLINE_S, READ_DEADLINE_S, DemoPorts, Retry
 from daimon.adapters.mcp.middleware.not_offered import (
     NOT_OFFERED,
     NotOffered,
@@ -46,6 +46,7 @@ from daimon.adapters.mcp.tools.addons import (
 from daimon.core.config import Settings
 from daimon.core.extend import (
     API_VERSION,
+    CALL_SECONDS,
     MAX_FETCHED_ITEMS,
     Binding,
     FamilyDecl,
@@ -87,6 +88,7 @@ from .harness import fully_configured_settings
 from .test_demo_workspace_tool import (
     ALICES_DM,
     GENERAL,
+    IDENTITY_CHANGES,
     NOT_BUILT,
     Workspace,
     _stored_world,  # pyright: ignore[reportPrivateUsage]
@@ -208,11 +210,17 @@ class Notes:
         )
 
     async def ask(
-        self, name: str, place: str, *, found: Loaded | None = None, settings: Settings = ON
+        self,
+        name: str,
+        place: str,
+        *,
+        found: Loaded | None = None,
+        settings: Settings = ON,
+        ports: DemoPorts | None = None,
     ) -> str:
         """``name`` calls the notes tool from ``place`` in a turn they started."""
         session = f"s-{uuid.uuid4().hex[:8]}"
-        server = addon_server(self.runtime(settings), self.ws.auth(name, session), found)
+        server = addon_server(self.runtime(settings, ports), self.ws.auth(name, session), found)
         async with asking(self.main, self.ws, name, place, session), Client(server) as client:
             return tool_text(await client.call_tool(TOOL, {"query": ""}))
 
@@ -865,6 +873,57 @@ async def test_a_change_of_any_admission_input_during_the_fetch_lets_nothing_out
             2,
             ["notes://demo", "notes://demo-2"],
         )
+
+
+@pytest.mark.parametrize("name", list(IDENTITY_CHANGES))
+async def test_a_stored_fact_of_the_caller_changed_during_the_fetch_lets_nothing_out(
+    workspace: Notes, name: str
+) -> None:
+    """Through the server's own call, alice asks for her notes in her DM, and a stored fact of
+    hers that each build reads again changes while the outside tool fetches. Nothing is let
+    out: the call, building once, says who can read changed, and its receipt says ``stale``."""
+    w = await turned_on(workspace, "alice")
+    pending = [IDENTITY_CHANGES[name]]
+
+    class ChangedMidway:
+        def __init__(self, binding: Binding) -> None:
+            self._inner = notes.NotesAdapter(binding)
+
+        async def read(self, tool: str, call: ReadCall) -> list[Item]:
+            fetched = await self._inner.read(tool, call)
+            while pending:
+                await pending.pop()(w.main, w.ws)
+            return fetched
+
+    found = recorded(Built(), replace(notes.FAMILY, make_adapter=ChangedMidway))
+    ports = DemoPorts(now=lambda: NOW, retry=Retry(attempts=1))
+    answer = await w.ask("alice", ALICES_DM, found=found, ports=ports)
+    assert not pending, "changed during the fetch"
+    assert answer == CHANGED
+    assert [(r.outcome, r.items) for r in await w.receipts()] == [("stale", [])]
+
+
+async def test_an_add_on_call_ends_by_its_deadline(workspace: Notes) -> None:
+    """Through the server's own call, with a whole-call deadline of 0.3 s and an outside tool
+    that would answer after a minute: the call ends at its deadline with the failure line,
+    nothing is let out, and its one receipt says ``failed``."""
+    w = await turned_on(workspace, "alice")
+
+    class Slow:
+        def __init__(self, binding: Binding) -> None:
+            pass
+
+        async def read(self, tool: str, call: ReadCall) -> list[Item]:
+            await anyio.sleep(60)
+            return []
+
+    found = recorded(Built(), replace(notes.FAMILY, make_adapter=Slow))
+    ports = DemoPorts(now=lambda: NOW, addon_deadline_s=0.3)
+    with anyio.fail_after(5):
+        answer = await w.ask("alice", ALICES_DM, found=found, ports=ports)
+    assert answer == FAILED.format(title="notes")
+    assert [(r.outcome, r.items) for r in await w.receipts()] == [("failed", [])]
+    assert ADDON_DEADLINE_S == CALL_SECONDS + READ_DEADLINE_S == 25, "the 25 s the page says"
 
 
 def _planted(*names: str) -> Loaded:
