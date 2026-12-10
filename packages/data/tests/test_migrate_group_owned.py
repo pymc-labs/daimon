@@ -83,6 +83,8 @@ DECLARED: dict[str, Declared] = {
     "data.search_words(text, integer, timestamp with time zone, timestamp with time zone)": (
         Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED)
     ),
+    "data.search_words(text, integer, timestamp with time zone, timestamp with time zone, "
+    "text)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
     "data.search_vectors(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
     "data.due_sources(timestamp with time zone)": Declared(
         "daimon_data_definer", True, ("daimon_data_write",)

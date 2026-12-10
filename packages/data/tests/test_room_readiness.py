@@ -1014,6 +1014,7 @@ CONTEXT = {
 }
 SEARCH = {
     "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)",
+    "data.search_words(text,integer,timestamp with time zone,timestamp with time zone,text)",
     "data.search_text(text,integer)",
     "data.search_vectors(text,integer)",
 }
@@ -1176,6 +1177,9 @@ async def test_every_reader_refuses_a_read_main_has_left(env: CopyEnv, left: str
         "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)": (
             "SELECT * FROM data.search_words(:q, 5)"
         ),
+        "data.search_words(text,integer,timestamp with time zone,timestamp with time zone,text)": (
+            "SELECT * FROM data.search_words(:q, 5, NULL, NULL, NULL)"
+        ),
         "data.search_text(text,integer)": "SELECT * FROM data.search_text(:q, 5)",
         READS_NOTHING: "SELECT * FROM data.search_vectors(:q, 5)",
     }
@@ -1228,8 +1232,8 @@ async def content_answers(
 ) -> dict[str, set[str]]:
     """The titles of the records each content relation and each search answers with, for a
     reader who holds `rooms`, in one read context: a relation by the record ids it shows
-    itself, the search by words through its product entry and the previous release's by its
-    own name; the one that reads nothing answers nothing."""
+    itself, the search by words through its product entry, room by room too, and the previous
+    release's by their own names; the one that reads nothing answers nothing."""
     held = {room_holder(r.holder) for r in rooms}
     async with env.app.begin() as conn:
         epochs = await current_epochs(conn, env.tenant)
@@ -1241,8 +1245,13 @@ async def content_answers(
                 await conn.execute(text(f"SELECT {column} FROM data.{relation}"))
             ).scalars()
         got["search_words"] = [h.id for h in await rank_text(conn, "lantern", limit=20)]
+        got["search_words by room"] = [
+            h.id for r in rooms for h in await rank_text(conn, "lantern", limit=20, room=r.key)
+        ]
         old = await conn.execute(text("SELECT record_id FROM data.search_text('lantern', 20)"))
         got["search_text"] = old.scalars()
+        old = await conn.execute(text("SELECT record_id FROM data.search_words('lantern', 20)"))
+        got["search_words without a room"] = old.scalars()
         if READS_NOTHING in functions:
             nothing = await conn.execute(text("SELECT * FROM data.search_vectors('', 20)"))
             assert nothing.all() == [], "the previous release's search by meaning answers nothing"
@@ -1313,8 +1322,8 @@ def chunks_read(node: Mapping[str, object]) -> float:
     return own + sum(chunks_read(n) for n in below)
 
 
-#: The newest read's period, left open.
-ANY_TIME = {"since": None, "until": None}
+#: The newest read's period, left open, and no room.
+ANY_TIME = {"since": None, "until": None, "room": None}
 #: The newest read as one join: every readable chunk joined to its readable day and grouped.
 JOINED_NEWEST = (
     "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text "

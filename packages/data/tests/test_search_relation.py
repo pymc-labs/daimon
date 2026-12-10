@@ -70,7 +70,7 @@ async def found(
 
 #: The words a function that reads stored words or vectors names in its source.
 _CONTENT_WORDS = r"to_tsvector|\mtsv\M|ts_rank|<=>|\mvec\M|\membedding\M|chunk_embeddings"
-_FUNCTIONS = f"""SELECT p.proname, p.prosrc FROM pg_proc p
+_FUNCTIONS = f"""SELECT p.oid::regprocedure::text, p.prosrc FROM pg_proc p
   JOIN pg_namespace n ON n.oid = p.pronamespace
  WHERE n.nspname = 'data' AND (p.prosrc ~ '{_CONTENT_WORDS}'
     OR p.proname IN ('search_text', 'search_vectors'))"""
@@ -97,22 +97,29 @@ def _names_search(path: Path) -> bool:
     )
 
 
+#: The search by words with a room, and the one the previous release calls, by signature.
+WORDS = "data.search_words(text,integer,timestamp with time zone,timestamp with time zone,text)"
+PREVIOUS_WORDS = "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)"
+
+
 async def test_every_search_reads_only_the_protected_relation(world: World) -> None:
-    """Found from the catalog: the one function whose source reads stored words is
-    `search_words`, and it reads no relation but the protected one. The previous release's
-    two are what this release made them: `search_text` only calls `search_words`, and
+    """Found from the catalog: the functions whose source reads stored words are the two
+    `search_words`, with a room and without, and they read no relation but the protected one.
+    The previous release's others are what this release made them: `search_text` only calls
+    `search_words`, and
     `search_vectors`, where the database has it, reads nothing. The read role may select stored
     words through the protected relation only, and the embeddings through none. Outside its
     tests and migrations, only the store's search modules name a search."""
     async with world.owner.connect() as conn:
         functions = dict((await conn.execute(text(_FUNCTIONS))).tuples().all())
         columns = set((await conn.execute(text(_COLUMNS), {"r": reader_role()})).tuples())
-    words = functions.pop("search_words")
-    assert set(re.findall(r"\bdata\.(\w+)", words)) == {"chunk_search_v", "english_nostop"}
-    assert functions.pop("search_text").strip() == (
+    for signature in (WORDS, PREVIOUS_WORDS):
+        words = functions.pop(signature)
+        assert set(re.findall(r"\bdata\.(\w+)", words)) == {"chunk_search_v", "english_nostop"}
+    assert functions.pop("data.search_text(text,integer)").strip() == (
         "SELECT record_id, title, chunk_text, score FROM data.search_words(q, lim)"
     )
-    vectors = functions.pop("search_vectors", None)
+    vectors = functions.pop("data.search_vectors(text,integer)", None)
     assert vectors is None or "FROM" not in vectors and "WHERE false" in vectors
     assert functions == {}, "a function reads stored words outside the protected relation"
     assert columns == {("chunk_search_v", "tsv")}
@@ -160,18 +167,19 @@ async def test_no_function_over_words_or_vectors_is_leakproof(world: World) -> N
 
 # --- Where each step runs ---------------------------------------------------------------------
 
-#: The statement `search_words` runs, with its variables as the parameters of a prepared one.
+#: The statement `search_words` with a room runs, with its variables as the parameters of a
+#: prepared one.
 _ARGUMENTS: Final = {
-    **{"plain": "$1", "stemmed": "$2", "lo": "$3", "hi": "$4", "lim": "$5"},
-    **{"since": "$3", "until": "$4"},
+    **{"plain": "$1", "stemmed": "$2", "lo": "$3", "hi": "$4", "lim": "$5", "room": "$6"},
+    **{"since": "$3", "until": "$4", "threads": "($6 || '/')"},
 }
-_PREPARE = "PREPARE search(tsquery, tsquery, timestamptz, timestamptz, integer) AS "
+_PREPARE = "PREPARE search(tsquery, tsquery, timestamptz, timestamptz, integer, text) AS "
 #: How the search runs it: EXECUTE takes no bound parameters, so the shapes go in as literals.
 _EXECUTE = (
     "EXPLAIN (VERBOSE, FORMAT JSON) EXECUTE search(websearch_to_tsquery('simple', {q}), "
     "websearch_to_tsquery('data.english_nostop', {q}), "
     "coalesce(CAST({s} AS timestamptz), '-infinity'), coalesce(CAST({u} AS timestamptz), "
-    "'infinity'), 20)"
+    "'infinity'), 20, {r})"
 )
 
 
@@ -180,14 +188,17 @@ def _literal(value: object) -> str:
 
 
 _LATER = DAY + timedelta(days=1)
-#: The queries, by what they test: words, operators and the period.
-SHAPES: Final[Mapping[str, tuple[str, datetime | None, datetime | None]]] = {
-    "common word": ("deploy", None, None),
-    "two words": ("deployed it", None, None),
-    "phrase, or, not": ('"we deployed" or lunch -absent', None, None),
-    "since": ("deploy", _LATER, None),
-    "until": ("deploy", None, _LATER),
-    "period": ("deploy", DAY, _LATER),
+#: The queries, by what they test: words, operators, the period and a room (the days' own,
+#: `data_world`'s).
+SHAPES: Final[Mapping[str, tuple[str, datetime | None, datetime | None, str | None]]] = {
+    "common word": ("deploy", None, None, None),
+    "two words": ("deployed it", None, None, None),
+    "phrase, or, not": ('"we deployed" or lunch -absent', None, None, None),
+    "since": ("deploy", _LATER, None, None),
+    "until": ("deploy", None, _LATER, None),
+    "period": ("deploy", DAY, _LATER, None),
+    "one room": ("deploy", None, None, "general"),
+    "one room's period": ("deploy", DAY, _LATER, "general"),
 }
 #: Planner settings that each push the planner to another plan.
 SETTINGS: Final[Mapping[str, Mapping[str, str]]] = {
@@ -325,17 +336,19 @@ def statement(source: str) -> str:
     """The query `search_words` returns, from its source, its variables as parameters."""
     body = source[source.index("RETURN QUERY") + len("RETURN QUERY") : source.rindex(";")]
     found = re.sub(
-        r"(?<!['.])\b(plain|stemmed|lo|hi|since|until|lim)\b(?!')", lambda m: _ARGUMENTS[m[1]], body
+        r"(?<!['.])\b(plain|stemmed|lo|hi|since|until|lim|room|threads)\b(?!')",
+        lambda m: _ARGUMENTS[m[1]],
+        body,
     )
     assert "RETURN" not in found
     return found
 
 
 async def plans(world: World, held: frozenset[HolderKey]) -> dict[tuple[str, str], Plan]:
-    """The plan of the search's statement for each shape under each setting, as a reader
-    holding ``held``, by setting and shape."""
+    """The plan of the search's statement (with a room) for each shape under each setting, as
+    a reader holding ``held``, by setting and shape."""
     got: dict[tuple[str, str], Plan] = {}
-    source = "SELECT prosrc FROM pg_proc WHERE proname = 'search_words'"
+    source = f"SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure('{WORDS}')"
     async with world.engine.connect() as conn, conn.begin():
         query = statement(str((await conn.execute(text(source))).scalar()))
         await open_reader(conn, world.tenant_id, held)
@@ -352,8 +365,10 @@ async def _plan_each(
 ) -> None:
     for name, value in values.items():
         await conn.execute(text(f"SET LOCAL {name} = '{value}'"))
-    for shape, (words, since, until) in SHAPES.items():
-        explain = _EXECUTE.format(q=_literal(words), s=_literal(since), u=_literal(until))
+    for shape, (words, since, until, room) in SHAPES.items():
+        explain = _EXECUTE.format(
+            q=_literal(words), s=_literal(since), u=_literal(until), r=_literal(room)
+        )
         got[setting, shape] = (await conn.exec_driver_sql(explain)).scalar()[0]["Plan"]
     for name in values:
         await conn.execute(text(f"RESET {name}"))
@@ -442,7 +457,7 @@ async def test_a_range_hides_what_is_outside_it_and_never_what_is_inside_a_hidde
     assert await found(world, "deploy", since=since, until=until) == {made["second"]}
     async with world.engine.connect() as conn, conn.begin():
         await open_reader(conn, world.tenant_id, {OPEN})
-        bounds = {"n": 20, "since": since, "until": until}
+        bounds = {"n": 20, "since": since, "until": until, "room": None}
         newest = await conn.execute(text(read_tool.NEWEST), bounds)
         assert newest.scalars().all() == [made["second"]]
     assert await found(world, "deploy", since=_LATER) == {made["second"], made["third"]}
@@ -521,5 +536,5 @@ async def test_the_stored_words_are_built_for_chunks_older_than_the_migration(
     made = await days(world)
     t = data_db.template
     await migrate(t, data_db.name, "downgrade", str(BARRIER.down_revision))
-    await migrate(t, data_db.name, "upgrade", str(BARRIER.revision))
+    await migrate(t, data_db.name, "upgrade", t.revision)
     assert await found(world, "deploy") == {made["first"], made["second"], made["third"]}

@@ -24,7 +24,7 @@ from typing import Literal
 
 from daimon.core.audience import AudienceContext, scope
 from daimon.core.data_store.query import all_rows
-from daimon.core.ids import RecordId, SourceId, TenantId, room_platform, room_workspace
+from daimon.core.ids import RecordId, RoomKey, SourceId, TenantId, room_platform, room_workspace
 from daimon.data.connectors.discord import day_link
 from daimon.data.store import (
     CHUNKS_VIEW,
@@ -74,12 +74,16 @@ MAX_RECORDS = 20
 #: stamped with its midnight, so every room's record of a day shares one); the outer one by
 #: title and id within each time, which the LIMIT stops after the first few times. A subquery
 #: with ORDER BY is not pulled up, so both sorts stay below the join and the final ORDER BY
-#: adds none.
+#: adds none. A room (``:room``, None for every room) keeps the read to its days and its
+#: threads' (a key that continues with `/`), beside the period, before both sorts and the LIMIT.
 NEWEST = (
     "SELECT r.id, r.title, c.text FROM (SELECT id, title, occurred_at FROM ("
     f"SELECT id, title, occurred_at FROM {RECORDS_VIEW} "
     "WHERE occurred_at >= coalesce(:since, '-infinity'::timestamptz) "
-    "AND occurred_at < coalesce(:until, 'infinity'::timestamptz) ORDER BY occurred_at DESC) t "
+    "AND occurred_at < coalesce(:until, 'infinity'::timestamptz) "
+    "AND (CAST(:room AS text) IS NULL OR payload->>'room' = CAST(:room AS text) "
+    "OR starts_with(payload->>'room', CAST(:room AS text) || '/')) "
+    "ORDER BY occurred_at DESC) t "
     "ORDER BY occurred_at DESC, title, id) r CROSS JOIN LATERAL ("
     f"SELECT string_agg(text, '' ORDER BY ord) AS text FROM {CHUNKS_VIEW} "
     "WHERE record_id = r.id HAVING count(*) > 0) c "
@@ -267,6 +271,7 @@ async def read_demo(
     limit: int = MAX_RECORDS,
     query: str | None = None,
     period: Period = ANY_TIME,
+    room: RoomKey | None = None,
 ) -> DemoRead:
     """The records the asker may read from where they ask, at most ``limit`` (1 to
     ``MAX_RECORDS``), and what the copy still owes the rooms the conversation's audience may
@@ -283,7 +288,7 @@ async def read_demo(
     words = (query or "").strip()[:MAX_QUERY]
     async with stale_reads(), engine.begin() as conn:
         async with read_for(conn, audience, clock=audience.use_time):
-            found, places = await _read(conn, limit, words, period)
+            found, places = await _read(conn, limit, words, period, room)
         found = await day_links(conn, audience.tenant_id, found, places)
         server = asker_server(audience)
         if found.records or server is None:
@@ -294,7 +299,7 @@ async def read_demo(
 
 
 async def _read(
-    conn: AsyncConnection, limit: int, words: str, period: Period
+    conn: AsyncConnection, limit: int, words: str, period: Period, room: RoomKey | None
 ) -> tuple[DemoRead, dict[RecordId, _Place]]:
     """The read itself, under the open context: the newest days, or the matches of ``words``,
     then what the copy still owes, asked before and after the content; and where each day
@@ -305,7 +310,7 @@ async def _read(
         # planner prices this read past jit_above_cost, and compiling it costs more than it
         # saves. For this transaction only; the pooled connection keeps its default.
         await conn.execute(text("SET LOCAL jit = off"))
-        bounds = {"since": period.since, "until": period.until}
+        bounds = {"since": period.since, "until": period.until, "room": room}
         result = await conn.execute(text(NEWEST), {"n": limit, **bounds})
         rows = [_Row.model_validate(row, from_attributes=True) for row in result]
         records = [DemoRecord(row.id, row.title, row.text) for row in rows]
@@ -313,7 +318,9 @@ async def _read(
         return DemoRead(records, before.with_(await coverage(conn))), places
     # By words alone: a search by meaning may join these only behind a check that the database
     # is as the migrate step (`install_optional`) leaves it, built with it.
-    hits = await rank_text(conn, words, limit=limit, since=period.since, until=period.until)
+    hits = await rank_text(
+        conn, words, limit=limit, since=period.since, until=period.until, room=room
+    )
     records = [DemoRecord(hit.id, hit.title, hit.text) for hit in hits]
     places = await _places(conn, records)
     return DemoRead(records, before.with_(await coverage(conn))), places
@@ -326,7 +333,8 @@ async def read_demo_records(
     limit: int = MAX_RECORDS,
     query: str | None = None,
     period: Period = ANY_TIME,
+    room: RoomKey | None = None,
 ) -> list[DemoRecord]:
     """The records of `read_demo`, without what the copy still owes."""
-    read = await read_demo(engine, audience, limit=limit, query=query, period=period)
+    read = await read_demo(engine, audience, limit=limit, query=query, period=period, room=room)
     return read.records

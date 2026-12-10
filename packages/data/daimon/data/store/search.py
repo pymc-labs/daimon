@@ -23,13 +23,14 @@ from typing import Final, Literal
 from daimon.core.data_store.failures import sql_state
 from daimon.core.data_store.query import all_rows
 from daimon.core.errors import DaimonError
-from daimon.core.ids import RecordId
+from daimon.core.ids import RecordId, RoomKey
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-#: The search by words, made by the migration `data_search_barrier`.
-WORDS_SEARCH = "data.search_words(text, integer, timestamptz, timestamptz)"
+#: The search by words, made by the migration `data_search_room`. The previous release calls
+#: the one without a room, which `data_search_barrier` made.
+WORDS_SEARCH = "data.search_words(text, integer, timestamptz, timestamptz, text)"
 #: The previous release's search by meaning, and the view of the chunks' embeddings it read:
 #: made by the migrate step where pgvector is installed, never by a migration.
 VECTOR_SEARCH = "data.search_vectors(text, integer)"
@@ -111,12 +112,15 @@ async def rank_text(
     limit: int,
     since: datetime | None = None,
     until: datetime | None = None,
+    room: RoomKey | None = None,
 ) -> list[Hit]:
     """The days the open read context (``read_for``) shows whose words match ``query``, best
     first, at most ``limit``, from ``since`` (included) to ``until`` (not included) where
-    given. Each chunk is matched by its own word handling (``stemmed``: English stems; ``plain``:
-    the words as written), with ``websearch_to_tsquery`` and scored by ``ts_rank``; a day's best
-    chunk stands for it, a tie going to the earlier chunk; days by score, then title, then id.
+    given, and of ``room`` and its threads where given: the database keeps to them before it
+    ranks and limits. Each chunk is matched by its own word handling (``stemmed``: English
+    stems; ``plain``: the words as written), with ``websearch_to_tsquery`` and scored by
+    ``ts_rank``; a day's best chunk stands for it, a tie going to the earlier chunk; days by
+    score, then title, then id.
     ``SearchRefused`` for a request the store will not run."""
     _checked(query, limit, since, until)
     try:
@@ -124,8 +128,8 @@ async def rank_text(
             conn,
             _HitRow,
             "SELECT record_id, title, chunk_text, score, revision "
-            "FROM data.search_words(:q, :n, :s, :u)",
-            {"q": query, "n": limit, "s": since, "u": until},
+            "FROM data.search_words(:q, :n, :s, :u, :r)",
+            {"q": query, "n": limit, "s": since, "u": until, "r": room},
         )
     except DBAPIError as exc:
         if sql_state(exc) == REFUSED_STATE:

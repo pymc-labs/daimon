@@ -449,6 +449,11 @@ async def check_directory(
 #: list names them: a change of any of them committed after a read opens and before its last
 #: check refuses the read. A test changes each one there
 #: (``test_a_change_of_any_input_between_open_and_release_refuses_the_read``).
+#:
+#: The room a read keeps to (``read_demo``'s ``room``) is none of them: it decides no one's
+#: access. It is fixed for the call, the same in every build of it, and only narrows what the
+#: read context lets in; who may read that room, or a thread of it, is the directory's and
+#: main's, already listed here.
 RELEASE_INPUTS: tuple[str, ...] = (
     "directory",
     "main_mark",

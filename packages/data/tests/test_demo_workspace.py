@@ -33,7 +33,7 @@ from daimon.core.directory import (
     publish_room,
 )
 from daimon.core.ids import Platform, RoomKey, person_identity
-from daimon.data.read_tool import MAX_RECORDS, read_demo_records
+from daimon.data.read_tool import ANY_TIME, MAX_RECORDS, Period, read_demo_records
 from daimon.data.store import StaleRead, load_room_policy
 from daimon.testing.data_world import DataDb, World
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
@@ -362,6 +362,122 @@ async def test_a_renamed_room_is_the_same_room(world: World) -> None:
 async def test_a_thread_is_its_own_room(world: World) -> None:
     await stored(world)
     assert await titles(world, "alice", WORLD.t1) == days(*TEAMS)
+
+
+#: general's thread, a private thread of general that only alice and bob read, and a room whose
+#: id begins with general's.
+GENERAL_THREAD, PRIVATE_THREAD = WORLD.room("202", "302"), WORLD.room("202", "303")
+ANNEX = WORLD.room("2021")
+#: Each room a day says "lantern" in, by its key: its name, its readers and the days.
+LANTERN_DAYS: Mapping[RoomKey, tuple[str, tuple[str, ...], tuple[int, ...]]] = {
+    WORLD.general: ("general", WORLD.rooms[WORLD.general].readers, (1, 2)),
+    GENERAL_THREAD: ("general-thread", WORLD.rooms[WORLD.general].readers, (3,)),
+    PRIVATE_THREAD: ("general-private", ("alice", "bob"), (4,)),
+    ANNEX: ("general-annex", WORLD.rooms[WORLD.general].readers, (4,)),
+    WORLD.team: ("team", WORLD.rooms[WORLD.team].readers, (6, 7)),
+}
+
+
+async def stored_rooms(world: World) -> None:
+    """The stored world (`stored`) with ``LANTERN_DAYS``: team's are the newest days."""
+    chat = MadeUpChat()
+    readers = dict(HOW.readers)
+    for key, (name, who, on) in LANTERN_DAYS.items():
+        if key not in chat.rooms_by_key:
+            chat.add_room(key, name)
+        readers[key] = who
+        for day in on:
+            chat.say(key, at(day), "alice", "lantern")
+    for login, key in DM.items():
+        chat.add_room(key, f"{login}-dm", kind="dm")
+        chat.say(key, at(5), login, f"note to self from {login}")
+    for key in SAID:
+        chat.say(key, at(5), "alice", f"said in {chat.room(key).name}")
+    await publish(world, chat, replace(HOW, readers=readers))
+    await run(world, chat)
+
+
+async def in_room(
+    world: World,
+    login: str,
+    place: RoomKey,
+    room: RoomKey,
+    *,
+    query: str | None = None,
+    period: Period = ANY_TIME,
+    limit: int = MAX_RECORDS,
+) -> list[str]:
+    """What ``login`` asking in ``place`` is shown of ``room`` and its threads, by title, in
+    the read's own order."""
+    audience = await audience_of(world, login, place)
+    got = await read_demo_records(
+        world.engine, audience, limit=limit, query=query, period=period, room=room
+    )
+    return [r.title for r in got]
+
+
+#: The 2nd and 3rd of December.
+SECOND_AND_THIRD = Period(at(2, 0), at(4, 0))
+
+
+async def test_a_room_reads_its_own_days_and_its_threads_newest_or_by_words(world: World) -> None:
+    """alice, in her direct chat, reads general and its threads alone, the newest first or by
+    words, though team's days are newer and the room whose id begins with general's says the
+    same words. The period and the limit apply to general's days, not to everything's: with
+    room to spare, all of general's days come back."""
+    await stored_rooms(world)
+    alone = DM["alice"]
+    general = [
+        "general 2026-12-05",
+        "general-private 2026-12-04",
+        "general-thread 2026-12-03",
+        "general 2026-12-02",
+        "general 2026-12-01",
+    ]
+    assert await in_room(world, "alice", alone, WORLD.general) == general
+    assert await in_room(world, "alice", alone, WORLD.general, limit=5) == general
+    assert await in_room(world, "alice", alone, WORLD.general, limit=2) == general[:2]
+    newest = await titles(world, "alice", alone, limit=5)
+    assert "general 2026-12-01" not in newest, "without the room, newer days fill the limit"
+    period = SECOND_AND_THIRD
+    assert await in_room(world, "alice", alone, WORLD.general, period=period) == general[2:4]
+    assert await in_room(world, "alice", alone, WORLD.general, period=period, limit=1) == [
+        "general-thread 2026-12-03"
+    ]
+    words = sorted(general[1:])  # by score, all equal, then by title
+    assert await in_room(world, "alice", alone, WORLD.general, query="lantern") == words
+    by_words = await in_room(world, "alice", alone, WORLD.general, query="lantern", limit=2)
+    assert by_words == words[:2]
+    assert await in_room(
+        world, "alice", alone, WORLD.general, query="lantern", period=period, limit=1
+    ) == ["general 2026-12-02"]
+
+
+async def test_a_room_never_shows_a_private_thread_its_asker_or_its_place_may_not_read(
+    world: World,
+) -> None:
+    """general's private thread, which only alice and bob read: carol, in her direct chat,
+    and alice, in general, whose other readers do not all read it, never get its day by
+    choosing general, newest or by words; bob, alone, does."""
+    await stored_rooms(world)
+    private = "general-private 2026-12-04"
+    for login, place in (("carol", DM["carol"]), ("alice", WORLD.general)):
+        for query in (None, "lantern"):
+            shown = await in_room(world, login, place, WORLD.general, query=query)
+            assert shown and private not in shown, (login, query)
+    assert private in await in_room(world, "bob", DM["bob"], WORLD.general)
+
+
+async def test_a_room_whose_id_begins_another_rooms_selects_only_itself(world: World) -> None:
+    """general's id is the start of the annex's: choosing general never reads the annex, and
+    choosing the annex reads it alone, newest or by words."""
+    await stored_rooms(world)
+    alone = DM["alice"]
+    for query in (None, "lantern"):
+        shown = await in_room(world, "alice", alone, WORLD.general, query=query)
+        assert "general-annex 2026-12-04" not in shown, query
+        annex = await in_room(world, "alice", alone, ANNEX, query=query)
+        assert annex == ["general-annex 2026-12-04"], query
 
 
 #: A thread id the directory holds no room for in any channel, as Discord's directory holds

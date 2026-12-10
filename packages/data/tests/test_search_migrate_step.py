@@ -375,6 +375,8 @@ async def test_a_migrate_step_that_fails_logs_none_of_what_its_statement_held(
 
 # --- The search's objects keep their siblings' rules -------------------------------------------
 
+#: The search by words that the previous release calls, which the store keeps for it.
+PREVIOUS_WORDS_SEARCH = "data.search_words(text, integer, timestamptz, timestamptz)"
 _FUNCTIONS = f"""SELECT p.oid::regprocedure::text AS name, p.prosecdef, p.provolatile::text,
   array_to_string(p.proconfig, ';') AS config,
   (SELECT string_agg(CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END
@@ -383,7 +385,8 @@ _FUNCTIONS = f"""SELECT p.oid::regprocedure::text AS name, p.prosecdef, p.provol
     WHERE a.grantee <> p.proowner) AS grants
   FROM pg_proc p WHERE p.oid IN (to_regprocedure('data.search_text(text, integer)'),
                                  to_regprocedure('data.search_vectors(text, integer)'),
-                                 to_regprocedure('{WORDS_SEARCH}'))
+                                 to_regprocedure('{WORDS_SEARCH}'),
+                                 to_regprocedure('{PREVIOUS_WORDS_SEARCH}'))
  ORDER BY 1"""
 _READER_REACHES = """SELECT c.oid::regclass::text FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace, (SELECT CAST(:r AS name) AS r) me
@@ -420,8 +423,9 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         reaches = set((await conn.execute(text(_READER_REACHES), {"r": reader})).scalars())
         view = (await conn.execute(text(_VIEW), {"r": reader})).one_or_none()
     rule = (False, "s", "search_path=pg_catalog, pg_temp;jit=off", f"{reader}=EXECUTE")
-    words = "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)"
-    want = {"data.search_text(text,integer)": rule, words: rule}
+    previous = "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)"
+    words = f"{previous.removesuffix(')')},text)"
+    want = {"data.search_text(text,integer)": rule, previous: rule, words: rule}
     if vectors:
         want["data.search_vectors(text,integer)"] = rule
     assert {f[0]: tuple(f[1:]) for f in functions} == want
@@ -437,6 +441,7 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         "data.chunk_search_v",
         "data.embedding_pin_v",
         "data.search_text(text,integer)",
+        previous,
         words,
         *(("data.search_vectors(text,integer)",) if vectors else ()),
     }
