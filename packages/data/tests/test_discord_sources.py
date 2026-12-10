@@ -695,9 +695,14 @@ async def test_start_publish_and_status_name_a_retired_or_purging_source(
     env: DiscordEnv, state: str
 ) -> None:
     """A server whose source an operator stopped is told so, with the next step, by `start`,
-    `publish` and `status`, in that one line: what it still owes is not listed. `start` makes
-    no second source beside it and publish opens nothing."""
+    `publish` and `status`, in that one line: what it still owes, a stop and every channel
+    left out are not listed. `start` makes no second source beside it and publish opens
+    nothing."""
     await env.mark(ROOM, "delete", date(2026, 1, 1))
+    await env.sql(
+        "UPDATE data.source_work SET server_cannot_read = 'missing_access', all_excluded = true "
+        "WHERE source_id = :s"
+    )
     await env.sql("UPDATE data.sources SET publication = :p WHERE id = :s", p=state)
     for said in (await say_start(env), await say_publish(env), await say_status(env)):
         assert said == [CLOSED_LINES[state]]

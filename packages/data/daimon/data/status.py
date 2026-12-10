@@ -158,11 +158,12 @@ async def read(at: Context, parts: Sequence[Part]) -> StatusReport:
     """The source's report from `parts`, each in a savepoint of `at.conn`, so one that raises
     leaves the transaction usable for the rest."""
     state = at.state()
-    if state in CLOSED:
+    closed = state in CLOSED
+    if closed:  # the head line alone: what it owes or why it waited no longer applies
         parts = [p for p in parts if p.slot == "head"]
     got = [line for part in parts for line in await _lines(part, at)]
     head = next((line.text for line in got if line.key == HEAD), None)
-    rest = [line for line in got if line.key != HEAD]
+    rest = [] if closed else [line for line in got if line.key != HEAD]
     rest.sort(key=lambda line: SEVERITIES.index(line.severity))  # stable: slot order stays
     return StatusReport(
         source=at.source,
