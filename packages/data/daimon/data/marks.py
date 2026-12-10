@@ -101,7 +101,9 @@ class _Feature(BaseModel):
 async def copies_on(conn: AsyncConnection, tenant: TenantId, settings: Settings) -> bool:
     """Whether Demo chat is on for the workspace, by the worker's own rule, read in the
     caller's transaction, which it names the workspace for: the mark writer's and the
-    directory's one switch."""
+    directory's one switch. The deployment's setting comes from ``settings``, this process's
+    own, and no lock holds it: while a switch-off at the deployment rolls out, a process
+    started before it still reads on."""
     await scope(conn, tenant)
     feature = await first_row(conn, _Feature, _FEATURE, {})
     return feature is not None and demo_chat_on(settings, tenant, feature.rows)

@@ -14,10 +14,11 @@ workspace. With it off, nothing is copied for that workspace and no agent reads 
 A person reads a copied day only when they can read its room in Discord, with its whole
 history. The agent reads with the rights of the person who asked, never its own.
 
-While room permissions in the server are changing, every question is refused until the copy
-catches up, usually within seconds. The agent then says to try again after the changes
-finish. A question that takes more than 15 seconds returns nothing and asks for a shorter
-period.
+Each answer is checked once more just before the agent gets it. A change to room
+permissions or to a [channel rule](permissions.md#channel-rules) that Daimon saved before that check stops
+the answer. While permissions are still changing, the agent says to try again in a few
+seconds. A change saved after that check does not take back an answer already given. A
+question that takes more than 15 seconds returns nothing and asks for a shorter period.
 
 A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
 
@@ -48,13 +49,13 @@ daimon sources publish --guild <server id>
 
 The copy checks for new messages every 15 minutes and reads the last 7 days again once a day.
 It reads older days again slowly, with no set time: one after every four days of that re-check, otherwise at most one a minute.
-A message deleted while the Discord bot runs is hidden from then on; an edit shows once its day
-is read again. People read a copied room as Discord lets each of them read it. Running `start` again with
+A message deleted while the bot runs is hidden from later reads once the bot notes
+it; an edit shows once its day is read again. People read a copied room as Discord lets each of them read it. Running `start` again with
 another `--exclude` list deletes the copy of each room it adds to the list.
 
 ## Stop or delete a copy
 
-Retire a copy to stop copying it and hide it from everyone at once. Its stored days stay:
+Retire a copy to stop copying it and hide it from everything agents read after that. Its stored days stay:
 
 ```bash
 daimon sources retire --guild <server id>
