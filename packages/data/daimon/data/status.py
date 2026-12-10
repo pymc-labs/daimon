@@ -29,7 +29,7 @@ import structlog
 from daimon.core.config import Settings
 from daimon.core.data_store.failures import log_failure
 from daimon.core.ids import SourceId, TenantId
-from daimon.data.copy import CredentialStop, Debts
+from daimon.data.copy import CredentialStop, Debts, deletion_on
 from daimon.data.store import Publication
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -82,7 +82,8 @@ PART_FAILED: Final = "Part of this status could not be read ({slot}). The log sa
 def state_of(
     publication: Publication, off: bool, owed: Debts, *, credential_stopped: bool = False
 ) -> SourceState:
-    """The first state that holds, in the one fixed order."""
+    """The first state that holds, in the one fixed order. Held days make a source wait only
+    while they may be deleted (`deletion_on`); kept, they are a line under the state."""
     if publication in CLOSED:
         return publication
     if off:
@@ -93,7 +94,7 @@ def state_of(
         return "stopped"
     if owed.first_copy:
         return "first_copy"
-    if owed.held() or owed.in_review:
+    if owed.held() or (owed.in_review and deletion_on()):
         return "waiting"
     if not owed.none():
         return "catching_up"

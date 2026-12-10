@@ -97,9 +97,10 @@ class CredentialPart:
 
 @dataclass(frozen=True, slots=True)
 class ReviewPart:
-    """The days held for review: while none is removed, how many are kept and the command to
-    see them (`review.days`); else, beyond the delete limit, what to approve and the command
-    (`review.days`, a problem), and within it, that the copy removes them (`review.removing`)."""
+    """The days held for review: while none is removed, how many are kept, in which rooms and
+    the command to see them (`review.days`, a note under the state); else, beyond the delete
+    limit, what to approve and the command (`review.days`, a problem), and within it, that the
+    copy removes them (`review.removing`)."""
 
     slot: Slot = "review"
 
@@ -109,7 +110,9 @@ class ReviewPart:
         held = await review_set(at.conn, at.source)
         n = len(held.days)
         if not deletion_on():
-            return (Line("review.days", "waiting", words.review_kept(at.guild, n)),)
+            names = await room_names(at.conn, at.source)
+            rooms = sorted({names.get(d.channel_id, d.channel_id) for d in held.days})
+            return (Line("review.days", "note", words.review_kept(at.guild, n, rooms)),)
         if held.within:
             return (Line("review.removing", "waiting", words.review_removing(n)),)
         text = words.review_line(at.guild, n, held.limit, held.digest)

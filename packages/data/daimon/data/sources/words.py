@@ -192,12 +192,17 @@ def kept_lines(guild: str) -> list[str]:
     ]
 
 
-def review_kept(guild: str, n: int) -> str:
-    """Held days while none is removed: how many, kept, and the command to see them."""
+def review_kept(guild: str, n: int, rooms: Sequence[str]) -> str:
+    """Held days while none is removed: how many, that Discord no longer shows them, that they
+    are kept, the rooms they are in (a room the bot lost by mistake shows here) and the command
+    that lists them."""
     verb = "is" if n == 1 else "are"
+    where = "#" + rooms[0] if len(rooms) == 1 else ", ".join(f"#{r}" for r in rooms[:-1])
+    if len(rooms) > 1:
+        where += f" and #{rooms[-1]}"
     return (
-        f"{_days(n)} Discord no longer shows {verb} hidden and kept until a later release can "
-        f"delete them. See them: {_command('review', guild)}"
+        f"{_days(n)} Discord no longer shows {verb} hidden and kept, in {where}. "
+        f"See them: {_command('review', guild)}"
     )
 
 

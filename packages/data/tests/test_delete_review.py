@@ -307,8 +307,10 @@ async def test_as_shipped_no_held_day_is_removed_and_approve_delete_is_refused(
     env: CopyEnv, shipped: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Held deletion off: a day within the limit and a whole room past it are held and kept
-    through every pass, the delete is never reached, status counts them and says they are
-    kept, `review` says so with what to do now, and `approve-delete` approves nothing."""
+    through every pass, and the delete is never reached. Status heads the otherwise current
+    source as up to date, with a line under it that counts the held days and names their
+    rooms; a source also behind says both. `review` says they are kept with what to do now,
+    and `approve-delete` approves nothing."""
     del shipped
     reached: list[str] = []
     remove = review_rule._remove  # pyright: ignore[reportPrivateUsage]
@@ -328,10 +330,20 @@ async def test_as_shipped_no_held_day_is_removed_and_approve_delete_is_refused(
         await new_pass(env)
     stored = len(DAYS) + 2
     assert await records(env) == stored and len(await env.held()) == 3 and reached == []
-    got = await report(env)
-    assert [(i.key, i.severity, i.text) for i in got.lines if i.key.startswith("review.")] == [
-        ("review.days", "waiting", words.review_kept(GUILD, 3))
-    ]
+    held_line = words.review_kept(GUILD, 3, sorted([a.channel_id, b.channel_id]))
+    assert held_line == (
+        f"3 days Discord no longer shows are hidden and kept, in #{a.channel_id} and "
+        f"#{b.channel_id}. See them: daimon sources review --guild {GUILD}"
+    )
+    for behind in (False, True):
+        if behind:
+            await env.mark("edit", a.channel_id, DAYS[5])
+        got = await report(env)
+        assert got.state == ("catching_up" if behind else "up_to_date")
+        assert [(i.key, i.severity, i.text) for i in got.lines if i.key.startswith("review.")] == [
+            ("review.days", "note", held_line)
+        ]
+    await env.settle()
     lines = await review(env.app, env.tenant, GUILD)
     assert lines[-2:] == words.kept_lines(GUILD) and "approve-delete" not in "".join(lines)
     digest = (await held_set(env)).digest
@@ -976,11 +988,16 @@ def _own_nodes(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
 
 
 def _asks_first(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Whether the function's first statement after its docstring returns when held deletion
-    is off."""
+    """Whether the function's first statement after its docstring is `if not deletion_on():`
+    and its body ends in a `return` or a `raise`, so nothing after it runs while held
+    deletion is off."""
     body = fn.body[1:] if ast.get_docstring(fn) is not None else fn.body
     first = body[0]
-    return isinstance(first, ast.If) and ast.unparse(first.test) == "not deletion_on()"
+    return (
+        isinstance(first, ast.If)
+        and ast.unparse(first.test) == "not deletion_on()"
+        and isinstance(first.body[-1], ast.Return | ast.Raise)
+    )
 
 
 def test_no_path_reaches_the_delete_while_deletion_is_off() -> None:
@@ -1016,7 +1033,9 @@ def test_no_path_reaches_the_delete_while_deletion_is_off() -> None:
                         callers[name].add(fn.name)
             if "data.deletable_days" in sql or "INSERT INTO data.review_approvals" in sql:
                 gated.add(fn.name)
-                assert _asks_first(fn), f"{module}: {fn.name} does not ask deletion_on first"
+                assert _asks_first(fn), (
+                    f"{module}: {fn.name} does not stop first while deletion is off"
+                )
     assert gated == {"settle_due", "settle", "approve_delete"}
     assert callers["_remove"] == {"remove_days", "settle"}
     assert callers["remove_days"] == set(_OPERATOR_REMOVALS)

@@ -30,6 +30,7 @@ from daimon.core.ids import TenantId, discord_room
 from daimon.core.ma_identity import discord_workspace
 from daimon.data.beats import beat
 from daimon.data.copy import Debts, Mark, ParentListing, Store, Worker
+from daimon.data.copy import review as review_rule
 from daimon.data.marks import MarkIn
 from daimon.data.sources import (
     HeldRoom,
@@ -492,8 +493,9 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     """Each pair that can hold at once: a source an operator stopped over all, then off, a
     first copy lists its held rooms, waiting over catching up, a running re-check is not up to
     date, a started source says "not yet readable" over each state, and no stored run result
-    changes the answer. A bot token Discord refused is `stopped` over days held for review,
-    which are `waiting` over what is owed."""
+    changes the answer. A bot token Discord refused is `stopped` over days held for review.
+    Kept, as this release keeps them, held days change no state (status gives them a line);
+    while they may be deleted they are `waiting` over what is owed."""
     held = replace(_NONE, parents=(_HELD_PARENT,))
     first = replace(held, first_copy=True)
     never = replace(_NONE, first_copy=None)
@@ -514,9 +516,13 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     assert state_of("started", False, replace(_NONE, refused_threads=("399",))) == "waiting"
     in_review = replace(_NONE, marks=(_MARK,), in_review=3)
     assert state_of("started", False, in_review, credential_stopped=True) == "stopped"
-    assert state_of("started", False, in_review) == "waiting"
-    assert state_of("started", False, replace(in_review, in_review=0)) == "catching_up"
-    assert state_of("started", False, replace(_NONE, in_review=3)) == "waiting"
+    assert state_of("started", False, in_review) == "catching_up"
+    assert state_of("started", False, replace(_NONE, in_review=3)) == "up_to_date"
+    with pytest.MonkeyPatch.context() as deletion:
+        deletion.setattr(review_rule, "HELD_DELETION", True)
+        assert state_of("started", False, in_review) == "waiting"
+        assert state_of("started", False, replace(in_review, in_review=0)) == "catching_up"
+        assert state_of("started", False, replace(_NONE, in_review=3)) == "waiting"
     unknown = replace(_NONE, unknown_kinds=("held",))
     assert state_of("started", False, unknown) == "stopped" and not unknown.publishable()
     assert unknown.stop_line() == (
