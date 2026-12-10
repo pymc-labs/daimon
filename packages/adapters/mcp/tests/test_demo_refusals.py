@@ -28,6 +28,7 @@ from daimon.adapters.mcp.middleware import capability_gate
 from daimon.adapters.mcp.tools import demo_refusals, demo_workspace
 from daimon.adapters.mcp.tools.demo_refusals import CLASSES, WORDS, Reason, refused
 from daimon.adapters.mcp.tools.demo_workspace import READ_TOOL, Answer
+from daimon.data.copy.stop import Credentials, CredentialStopped, stop_of
 from daimon.data.read_tool import copy_state
 from daimon.data.store import Cause
 from daimon.data.store.write import Publication
@@ -77,6 +78,17 @@ NOT_A_READ = {
 REASON_FROM = {
     "demo_workspace.read_for_caller: found.copy": "where the copy stands: each `copy_state`",
 }
+#: Why the copy stops that no Demo chat read can give, and why: none is a `Reason`, and no
+#: function the tools reach names it (`STOPS_NO_READ_NAMES`).
+NO_READ_GIVES = {
+    CredentialStopped.code: (
+        "a stopped bot credential stops the copy and the server's planning, never a read: the "
+        "read reads no stop, and answers from what was copied, a copy cut short as still "
+        "being copied (test_read_fence: a stopped credential changes no read)"
+    ),
+}
+#: What says the copy's credential is stopped, which no function the tools reach may name.
+STOPS_NO_READ_NAMES: tuple[object, ...] = (CredentialStopped, Credentials, stop_of)
 #: Words that keep a code name, and why.
 CODE_NAMES_KEPT: dict[Reason, str] = {
     "switch_off": "the gate's words for every gated tool name the tool; older than this table",
@@ -316,6 +328,15 @@ def test_every_reason_the_code_gives_is_classed_and_every_notice_belongs_to_one(
     for key, reason in RETURNED.items():
         assert returned[key] in WORDS[reason], f"{key} is not {reason}'s words"
     assert set(_gate()) == set(GATE), "class each refusal of the capability gate"
+    named = {
+        id(target)
+        for at in _functions()
+        for node in ast.walk(at.tree)
+        if isinstance(node, ast.Name | ast.Attribute)
+        for target in _resolve(node, at)
+    }
+    assert not [n for n in STOPS_NO_READ_NAMES if id(n) in named], "a read gives a copy stop"
+    assert not set(NO_READ_GIVES) & _flat(Reason), "a copy stop no read gives is no Reason"
     found = causes | states | lasting | _answers() | set(SITES.values()) | set(GATE.values())
     found |= set(RETURNED.values())
     assert found <= _flat(Reason), f"not a Reason: {found - _flat(Reason)}"

@@ -139,7 +139,6 @@ CLASSES: Final[Mapping[Reason, Klass]] = {
     "switch_unreadable": "passes",
     "switch_off": "needs_person",
     "not_set_up": "needs_person",
-    # A credential stopped for the copy, when it can be, needs whoever runs Daimon.
 }
 """Each reason's class."""
 

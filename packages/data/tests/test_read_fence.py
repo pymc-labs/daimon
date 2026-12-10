@@ -20,6 +20,7 @@ from daimon.core.directory import AskedFrom, build_audience, claim_publication, 
 from daimon.core.ids import RoomKey, SourceId
 from daimon.core.stores.audience_facts import mark_unknown
 from daimon.data import read_tool
+from daimon.data.copy.stop import fingerprint
 from daimon.data.read_tool import DemoRead, read_demo
 from daimon.data.store import (
     UNUSABLE_LIMIT,
@@ -32,6 +33,7 @@ from daimon.data.store import (
     fence,
 )
 from daimon.data.store.write import Publication as SourcePublication
+from daimon.testing.copy_env import TOKEN
 from daimon.testing.data_world import FRESH_UNTIL, World, on_clock
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
@@ -369,6 +371,27 @@ async def test_a_read_that_finds_nothing_says_where_only_the_askers_server_copy_
     told = {None: "setting_up", "started": "setting_up", "published": "kept",
             "retired": "not_kept", "purged": "not_kept"}  # fmt: skip
     assert said == {(s, t): (told[s], told[s], "kept") for s, t in said}
+
+
+async def test_a_stopped_bot_credential_changes_no_read(world: World) -> None:
+    """Discord refused the bot's credential: the copy stops, and a read answers as before,
+    what it finds and, finding nothing, where the copy stands. No read reads the stop."""
+    audience = await said(world)
+
+    async def reads() -> tuple[DemoRead, DemoRead]:
+        return (
+            await read_demo(world.engine, audience),
+            await read_demo(world.engine, audience, query="nowhere"),
+        )
+
+    before = await reads()
+    await world.as_owner(
+        "INSERT INTO data.credential_state (fingerprint, stopped_at, stop_status) "
+        "VALUES (:f, :at, 401)",
+        {"f": fingerprint(TOKEN), "at": T},
+    )
+    assert await reads() == before
+    assert before[0].records and not before[1].records
 
 
 _SOURCE = (
