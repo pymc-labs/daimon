@@ -2,7 +2,8 @@
 
 A line per kept message, `HH:MM UTC name: text` (`day_line`), a user mention as `@name`, an
 attachment as `[file: name]` with its message's link, never the file's address. A scrubbed person
-(`daimon.data.sources.scrub`) reads `name removed`, as the author and as a mention. The record
+(`daimon.data.sources.scrub`) reads `name removed`, as the author and as a mention, and a
+message that names one carries no link. The record
 is held by the room's holder (a thread's parent) and lists who the day names, by key, from the
 messages as read: the author of each and each person it mentions, never a scrubbed one. The
 one place a day is rendered.
@@ -43,7 +44,8 @@ def message_line(
     message: Message, guild: str, channel: str, scrubbed: frozenset[str] = frozenset()
 ) -> str:
     """One kept message as a line of its day; a person whose key is in ``scrubbed`` reads
-    ``NEUTRAL``."""
+    ``NEUTRAL``. A message that names one (`names_removed`) carries no link, which would
+    open it with the name."""
     names = {user.id: user.name for user in message.mentions}
 
     def mention(found: re.Match[str]) -> str:
@@ -55,9 +57,10 @@ def message_line(
 
     text = _MENTION.sub(mention, message.content)
     files = [f"[file: {a.filename}]" for a in message.attachments]
+    if files and not names_removed(message, guild, scrubbed):
+        files.append(f"{_MESSAGE_LINK}/{guild}/{channel}/{message.id}")
     if files:
-        link = f"{_MESSAGE_LINK}/{guild}/{channel}/{message.id}"
-        text = " ".join([text, *files, link]) if text else " ".join([*files, link])
+        text = " ".join([text, *files]) if text else " ".join(files)
     author = message.author
     name = NEUTRAL if person_key(guild, author.id) in scrubbed else author.name
     return day_line(message.timestamp, name, text)
@@ -70,6 +73,12 @@ def _named(message: Message, guild: str) -> list[tuple[str, PersonRole]]:
         (person_key(guild, message.author.id), "author"),
         *((person_key(guild, user), "mention") for user in sorted(mentioned)),
     ]
+
+
+def names_removed(message: Message, guild: str, scrubbed: frozenset[str]) -> bool:
+    """Whether a message names a person whose key is in ``scrubbed``, as its author or a
+    mention: no link may then open it in Discord, where the name still shows."""
+    return any(key in scrubbed for key, _ in _named(message, guild))
 
 
 def day_people(

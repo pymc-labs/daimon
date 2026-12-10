@@ -490,16 +490,20 @@ class WorldServer:
         return out
 
     def line(self, m: MessageRow, gone: Collection[str] = ()) -> str:
-        """A message in the copy's words; a user id in `gone` reads `name removed`."""
+        """A message in the copy's words; a user id in `gone` reads `name removed`, and a
+        message that names one, as author or mention, has no link."""
         text = m.content
+        named = {m.author.id, *(u.id for u in m.mentions)}
         for u in m.mentions:
             text = text.replace(f"<@{u.id}>", _REMOVED if u.id in gone else f"@{u.username}")
         for user in gone:
+            named |= {user} if f"<@{user}>" in text else set()
             text = text.replace(f"<@{user}>", _REMOVED)
         if m.attachments:
-            link = f"https://discord.com/channels/{self.guild}/{m.channel_id}/{m.id}"
             parts = [f"[file: {a.filename}]" for a in m.attachments]
-            text = " ".join([*([text] if text else []), *parts, link])
+            if not named & set(gone):
+                parts.append(f"https://discord.com/channels/{self.guild}/{m.channel_id}/{m.id}")
+            text = " ".join([*([text] if text else []), *parts])
         at = datetime.fromisoformat(m.timestamp).astimezone(UTC)
         author = _REMOVED if m.author.id in gone else m.author.username
         return f"{at:%H:%M} UTC {author}: {text}"

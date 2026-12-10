@@ -504,6 +504,38 @@ async def test_a_copy_write_rendered_before_the_purge_stays_withheld_after_it(
     assert not names_bob(await read(env))
 
 
+@pytest.mark.parametrize("removed", ["erased", "scrubbed"])
+async def test_a_files_link_never_opens_a_message_that_names_a_removed_person(
+    env: DiscordEnv, removed: str
+) -> None:
+    """bob posts a file, and mara posts one that mentions him and one that names nobody: each
+    line links to its message in Discord. Once his account is erased, or he is scrubbed, the
+    day the copy writes again links to neither of the messages that name him, which would
+    show his name there; the file that names nobody keeps its link."""
+    day = min(day_of_id(m.id) for m in env.server.messages[ROOM])
+    at = datetime.combine(day, time(13), UTC)
+    by_bob = env.server.add_message(ROOM, at, "", "bob", Extra(files=("plan.pdf",)))
+    mention = Extra(mentions=("bob",), files=("notes.txt",))
+    of_bob = env.server.add_message(ROOM, at.replace(minute=1), f"<@{BOB}> see", "mara", mention)
+    other = env.server.add_message(ROOM, at.replace(minute=2), "", "mara", Extra(files=("a.png",)))
+    await env.until_done()
+    link = f"https://discord.com/channels/{GUILD}/{ROOM}/"
+
+    async def linked() -> set[str]:
+        days = "".join((await env.stored()).values())
+        return {m for m in (by_bob, of_bob, other) if f"{link}{m}" in days}
+
+    assert await linked() == {by_bob, of_bob, other}
+    if removed == "erased":
+        await purge_account(sm=main(env), account_id=await account(env, env.tenant))
+        await take_erasures(env.app)
+    else:
+        await scrub_person(env.app, env.tenant, KEY)
+    await env.until_done()
+    assert await linked() == {other}
+    assert await env.stored() == env.server.expected(scrubbed=["bob"])
+
+
 _HOLD_DAY = (
     "SELECT id FROM data.records WHERE tenant_id = :t AND id IN (SELECT record_id "
     "FROM data.record_people WHERE person_key = :k) FOR UPDATE"
