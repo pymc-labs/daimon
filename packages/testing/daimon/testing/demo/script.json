@@ -490,7 +490,7 @@
             "change": "${rename}"
           },
           "has": [
-            "can't undo that rename here"
+            "can't undo that change here"
           ],
           "lacks": [
             "Put the title back"
@@ -665,8 +665,7 @@
         "lacks": [
           "find_notes",
           "read_demo_records",
-          "rename_demo_record",
-          "undo_change"
+          "rename_demo_record"
         ]
       },
       "calls": [

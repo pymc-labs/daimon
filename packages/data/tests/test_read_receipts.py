@@ -186,7 +186,8 @@ async def test_cost_of_the_receipt_per_call(world: World) -> None:
         await read_demo_records(world.engine, alice, receipt=world.call())
     finally:
         event.remove(world.engine.sync_engine, "before_cursor_execute", count)
-    receipt = ran[ran.index("RESET ROLE") :]
+    # The receipt starts at its own role reset, the last: the read's release resets it first.
+    receipt = ran[len(ran) - 1 - ran[::-1].index("RESET ROLE") :]
     print(f"\nread: {len(ran) - len(receipt)} statements; its receipt: {len(receipt)}")
     assert len(receipt) == 3 and not any(s.lstrip().upper().startswith("SELECT") for s in receipt)
 

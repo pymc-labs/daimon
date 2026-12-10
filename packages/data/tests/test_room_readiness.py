@@ -1092,8 +1092,11 @@ async def test_the_reads_price_the_room_rule_once_not_once_per_day(env: CopyEnv)
     assert record.text == "off", "the newest read runs with JIT on"
 
 
-#: In place of the newest read, the JIT setting it runs under, as the text of one record.
-_JIT_AS_A_RECORD = "SELECT gen_random_uuid() AS id, 'jit' AS title, current_setting('jit') AS text"
+#: In place of the newest read, the JIT setting it runs under, as the text of one record (of
+#: a made-up expression, which its receipt names).
+_JIT_AS_A_RECORD = (
+    "SELECT gen_random_uuid() AS id, 'jit' AS title, current_setting('jit') AS text, 0 AS acl"
+)
 
 
 def chunks_read(node: Mapping[str, object]) -> float:
@@ -1109,9 +1112,10 @@ def chunks_read(node: Mapping[str, object]) -> float:
 ANY_TIME = {"since": None, "until": None}
 #: The newest read as one join: every readable chunk joined to its readable day and grouped.
 JOINED_NEWEST = (
-    "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text "
+    "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text, r.acl "
     f"FROM {RECORDS_VIEW} r JOIN {CHUNKS_VIEW} c ON c.record_id = r.id "
-    "GROUP BY r.id, r.title, r.occurred_at ORDER BY r.occurred_at DESC, r.title, r.id LIMIT :n"
+    "GROUP BY r.id, r.title, r.occurred_at, r.acl "
+    "ORDER BY r.occurred_at DESC, r.title, r.id LIMIT :n"
 )
 
 

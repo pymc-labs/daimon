@@ -18,12 +18,14 @@ REPO = Path(__file__).resolve().parents[3]
 READ_MODULE = REPO / "packages/data/daimon/data/store/read.py"
 #: Every product caller of each read entry, by file and function. `read_demo` is the read tool
 #: (the demo chat's read, search or not); `_shown` is a rename's and an undo's read, before
-#: the change is locked, under the lock and after the write. `open_generic` has no product
-#: caller: the generic sources' reads are the test world's.
+#: the change is locked, under the lock and after the write; `live_call` is an add-on's live
+#: read, decided by the store's records and the whole person under the same read.
+#: `open_generic` has no product caller: the generic sources' reads are the test world's.
 CALLERS = {
     "read_for": {
         ("packages/data/daimon/data/read_tool.py", "read_demo"),
         ("packages/data/daimon/data/demo_edit.py", "_shown"),
+        ("packages/data/daimon/data/live_read.py", "live_call"),
     },
     "open_generic": set[tuple[str, str]](),
     "open_read": {

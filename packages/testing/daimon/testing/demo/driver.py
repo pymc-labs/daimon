@@ -6,12 +6,12 @@ which workspace, from which place and thread, started by that person) and mints 
 signed credential. Then the scripted model's calls go to the turn's server like any model's,
 and each answer is checked against the script. A call refused as not offered must get, whole,
 the answer the same turn gets for a tool name the server does not have; one refused as turned
-off, the capability gate's own answer for its tool and feature. Every call the server answers
-leaves exactly one read receipt, made with that turn's credential in that turn's workspace, and
-a call it refuses leaves none; the driver reads them as the database's owner after each call,
-and no new receipt may hold what the notes say. An operator step runs the command with the
-stack's settings (`operator_steps`); the copy's steps go to its side (`copy_side`). Exit status
-0: every step held.
+off, the capability gate's own answer for its tool and feature. Every call of a tool that the
+server answers leaves exactly one read receipt, made with that turn's credential in that turn's
+workspace, and a call it refuses, or one of its own tool search, leaves none; the driver reads
+them as the database's owner after each call, and no new receipt may hold what the notes say.
+An operator step runs the command with the stack's settings (`operator_steps`); the copy's
+steps go to its side (`copy_side`). Exit status 0: every step held.
 
     python -m daimon.testing.demo converse   the demo's own script, in the `converse` container
     python -m daimon.testing.demo prove      the copy's proof, then the demo's own script, on
@@ -294,7 +294,9 @@ async def _call(
     if call.turned_off is not None and not _as_turned_off(result, call.tool, call.turned_off):
         raise CallFailed(f"{where}: refused otherwise than as {call.turned_off} Off:\n{answer}")
     checked(call.has, call.lacks, call.save, where, answer, run.saved)
-    own = await _left(run, where, turn, token, before, 0 if call.refused else 1)
+    # The server's own tool search reads nothing of the store, so it leaves no receipt.
+    receipted = not call.refused and call.tool not in _LISTED
+    own = await _left(run, where, turn, token, before, 1 if receipted else 0)
     if call.receipt is not None:
         run.left[call.receipt] = _Left(own[0], turn)
     return f"ok  {where}"
