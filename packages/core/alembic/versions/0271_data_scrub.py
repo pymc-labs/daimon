@@ -62,8 +62,8 @@ import re
 import sqlalchemy as sa
 from alembic import context, op
 
-revision: str = "0270_data_scrub"
-down_revision: str | None = "0269_data_embeddings"
+revision: str = "0271_data_scrub"
+down_revision: str | None = "0270_data_embeddings"
 branch_labels: str | None = None
 depends_on: str | None = None
 
