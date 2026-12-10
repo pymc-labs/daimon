@@ -37,6 +37,9 @@ Publication = Literal["started", "shadow", "published", "retired", "purging", "p
 release that writes it may still run. An operator retires a source (nobody reads it and it
 stops copying), resumes a retired one (`started` again) or purges it: `purging` while its
 stored days are deleted, then `purged`, and neither ever changes again."""
+SourceKind = Literal["discord", "chat"]
+"""Where a source's records come from, as the sources' check holds it: a copied Discord server,
+or a chat the store is given (the demo's made-up chat)."""
 SourceStatus = Literal["active", "disabled"]
 """Whether a source runs: only an active one's records may be read."""
 

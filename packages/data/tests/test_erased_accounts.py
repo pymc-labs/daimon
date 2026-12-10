@@ -536,6 +536,15 @@ async def test_a_files_link_never_opens_a_message_that_names_a_removed_person(
     assert await env.stored() == env.server.expected(scrubbed=["bob"])
 
 
+async def test_a_discord_sources_day_links_to_its_first_message(env: DiscordEnv) -> None:
+    """A day of a Discord source links to its first message in Discord."""
+    day = min(day_of_id(m.id) for m in env.server.messages[ROOM])
+    first = env.server.add_message(ROOM, datetime.combine(day, time(0, 0, 1), UTC), "hi", "bob")
+    await readable(env)
+    room = f"https://discord.com/channels/{GUILD}/{ROOM}"
+    assert f"{room}/{first}" in [r.link for r in (await read(env)).records]
+
+
 _HOLD_DAY = (
     "SELECT id FROM data.records WHERE tenant_id = :t AND id IN (SELECT record_id "
     "FROM data.record_people WHERE person_key = :k) FOR UPDATE"

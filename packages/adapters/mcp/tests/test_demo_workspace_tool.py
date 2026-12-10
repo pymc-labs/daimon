@@ -506,8 +506,9 @@ async def test_each_title_line_ends_with_the_days_link_in_discord(
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
 ) -> None:
-    """The link the read gives a day (`day_links`) is plain text after its number on its title
-    line, as the tool's description says; a day with none keeps its title line as it was."""
+    """The link the read gives a day of a Discord source (`day_links`) is plain text after its
+    number on its title line, as the tool's description says; a day with none, as a day of any
+    other source, keeps its title line as it was."""
     ws, store = await workspace(db_session), FakeStore(days={**DAYS, TEAM: TEAM_DAY})
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "alice", TEAM, "s-alice"):
@@ -1256,12 +1257,12 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
         settings = SETTINGS if deployment_on else DEMO_OFF
         real = read_tool._read  # pyright: ignore[reportPrivateUsage]
 
-        async def then_change(conn: AsyncConnection, *args: object) -> DemoRead:
-            got = await real(conn, *args)  # type: ignore[arg-type]
+        async def then_change(conn: AsyncConnection, *args: object) -> tuple[DemoRead, object]:
+            got, places = await real(conn, *args)  # type: ignore[arg-type]
             assert "team 2026-12-05" in [r.title for r in got.records], "let in to team's day"
             if change is not None:
                 await change.commit(rig)
-            return got
+            return got, places
 
         monkeypatch.setattr(read_tool, "_read", then_change)
         rt = runtime(
@@ -1324,8 +1325,8 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
         await store.dispose()
     assert [s for s in sent if re.search("search_vectors|chunk_vectors_v", s)] == []
     team = (
-        f"{TIMES_IN_UTC}\n\nteam 2026-12-05 (day {numbers['team 2026-12-05']}) "
-        f"https://discord.com/channels/{GUILD}/{TEAM}\n10:00 UTC alice: in team"
+        f"{TIMES_IN_UTC}\n\nteam 2026-12-05 (day {numbers['team 2026-12-05']})"
+        "\n10:00 UTC alice: in team"
     )
     assert answers["alice in team"] == team
     assert answers["alice nothing says this"] == NO_MATCH

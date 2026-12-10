@@ -145,18 +145,11 @@ async def test_a_person_reads_alone_in_their_dm_and_with_every_reader_in_a_room(
     ]
 
 
-async def test_each_day_links_to_its_first_message_else_to_its_room(world: World) -> None:
-    """A day that names its first message links to that message in Discord; a day stored
-    before days named it links to its room; a thread's day links into the thread."""
+async def test_a_made_up_chats_days_have_no_link_in_discord(world: World) -> None:
+    """The made-up chat's days have Discord-shaped rooms, and one even names a first message:
+    none gets a link, since its source is not Discord's (`connectors.discord.day_link`)."""
     await stored(world)
     audience = await audience_of(world, "alice", WORLD.team)
-
-    async def links() -> dict[str, str | None]:
-        return {r.title: r.link for r in await read_demo_records(world.engine, audience)}
-
-    room = "https://discord.com/channels/100/201"
-    assert (await links())["team 2026-12-05"] == room, "a day stored before"
-    assert (await links())["plan-thread 2026-12-05"] == "https://discord.com/channels/100/301"
     async with world.engine.begin() as conn:
         await scope(conn, world.tenant_id)
         await conn.execute(
@@ -166,7 +159,9 @@ async def test_each_day_links_to_its_first_message_else_to_its_room(world: World
             ),
             {"s": world.source_id, "k": WORLD.team},
         )
-    assert (await links())["team 2026-12-05"] == f"{room}/7001"
+    read = await read_demo_records(world.engine, audience)
+    assert {r.title for r in read} >= {"team 2026-12-05", "plan-thread 2026-12-05"}
+    assert [r.link for r in read] == [None] * len(read)
 
 
 async def test_a_late_joiner_stays_in_the_rooms_audience(world: World) -> None:

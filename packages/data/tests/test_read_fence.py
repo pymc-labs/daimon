@@ -138,7 +138,7 @@ def meanwhile(
     """Run ``before_content`` after the read opened and before its first content query."""
     real = read_tool._read  # pyright: ignore[reportPrivateUsage]
 
-    async def held(conn: AsyncConnection, *args: object) -> DemoRead:
+    async def held(conn: AsyncConnection, *args: object) -> tuple[DemoRead, object]:
         await before_content()
         return await real(conn, *args)  # type: ignore[arg-type]
 
@@ -183,7 +183,7 @@ async def test_a_read_whose_release_finds_main_lapsed_returns_nothing(
     audience, clock = await said(world), Clock()
     real = read_tool._read  # pyright: ignore[reportPrivateUsage]
 
-    async def then_lapse(conn: AsyncConnection, *args: object) -> DemoRead:
+    async def then_lapse(conn: AsyncConnection, *args: object) -> tuple[DemoRead, object]:
         got = await real(conn, *args)  # type: ignore[arg-type]
         clock.lapse()
         return got
@@ -269,9 +269,9 @@ async def test_a_change_and_the_directory_that_covers_it_both_landing_before_rel
     audience = await said(world)
     real = read_tool._read  # pyright: ignore[reportPrivateUsage]
 
-    async def then_covered(conn: AsyncConnection, *args: object) -> DemoRead:
+    async def then_covered(conn: AsyncConnection, *args: object) -> tuple[DemoRead, object]:
         got = await real(conn, *args)  # type: ignore[arg-type]
-        assert got.records, "the content was read"
+        assert got[0].records, "the content was read"
         await world.main_publishes()
         return got
 

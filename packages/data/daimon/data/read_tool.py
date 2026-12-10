@@ -24,13 +24,15 @@ from typing import Literal
 
 from daimon.core.audience import AudienceContext, scope
 from daimon.core.data_store.query import all_rows
-from daimon.core.ids import RecordId, RoomKey, discord_room_link, room_platform, room_workspace
+from daimon.core.ids import RecordId, SourceId, TenantId, room_platform, room_workspace
+from daimon.data.connectors.discord import day_link
 from daimon.data.store import (
     CHUNKS_VIEW,
     MAX_QUERY,
     RECORDS_VIEW,
     Coverage,
     Publication,
+    SourceKind,
     coverage,
     rank_text,
     read_for,
@@ -183,7 +185,7 @@ class DemoRead:
 class DemoRecord:
     """One stored record as the reader sees it: its id, title and text, and Discord's link to
     it (`day_links`): to its first message where the day names it, else to its room; None for
-    a room that is not Discord's."""
+    a day of a source that is not Discord's."""
 
     id: RecordId
     title: str
@@ -199,39 +201,63 @@ class _Row(BaseModel):
     text: str
 
 
-#: Where each of the days read is in Discord, through the records view, so the policies decide
-#: this read too: its room and, where the day names it, its first message.
+#: Where each of the days read is, through the records view, so the policies decide this read
+#: too: its source, its room and, where the day names it, its first message.
 _PLACES = (
-    "SELECT id, payload->>'room' AS room, payload->>'first_message' AS first_message "
+    "SELECT id, source_id, payload->>'room' AS room, payload->>'first_message' AS first_message "
     f"FROM {RECORDS_VIEW} WHERE id = ANY(:ids)"
 )
+#: The kind of each source the days read come from, read after the read context's release.
+_KINDS = "SELECT id, kind FROM data.sources WHERE id = ANY(CAST(:s AS uuid[]))"
 
 
 class _Place(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: RecordId
+    source_id: SourceId
     room: str | None
     first_message: str | None
 
 
-async def day_links(conn: AsyncConnection, records: list[DemoRecord]) -> list[DemoRecord]:
-    """`records` with the link to each in Discord, in the read's transaction under its context:
-    to the day's first message where the day names it (a day stored before it did links to its
-    room), into the thread for a thread's day (`discord_room_link`). The one place a read's
-    days get their links."""
+class _Kind(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: SourceId
+    kind: SourceKind
+
+
+async def _places(conn: AsyncConnection, records: list[DemoRecord]) -> dict[RecordId, _Place]:
+    """Where each of ``records`` is, under the read's context."""
     if not records:
-        return records
+        return {}
     rows = await all_rows(conn, _Place, _PLACES, {"ids": [r.id for r in records]})
-    places = {row.id: row for row in rows}
+    return {row.id: row for row in rows}
+
+
+async def day_links(
+    conn: AsyncConnection, tenant: TenantId, read: DemoRead, places: dict[RecordId, _Place]
+) -> DemoRead:
+    """``read`` with each day's link in Discord, by its source's kind, read after the context's
+    release in the read's transaction: a Discord source's day links to its first message where
+    the day names it, else to its room, into the thread for a thread's day; a day of any other
+    kind of source has none (`connectors.discord.day_link`). The one place a read's days get
+    their links."""
+    if not places:
+        return read
+    await scope(conn, tenant)
+    sources = sorted({p.source_id for p in places.values()})
+    rows = await all_rows(conn, _Kind, _KINDS, {"s": sources})
+    kinds: dict[SourceId, SourceKind] = {k.id: k.kind for k in rows}
 
     def link(record: DemoRecord) -> str | None:
         place = places.get(record.id)
-        if place is None or place.room is None:
+        kind = None if place is None else kinds.get(place.source_id)
+        if place is None or kind is None:
             return None
-        return discord_room_link(RoomKey(place.room), place.first_message)
+        return day_link(kind, place.room, place.first_message)
 
-    return [replace(r, link=link(r)) for r in records]
+    return replace(read, records=[replace(r, link=link(r)) for r in read.records])
 
 
 async def read_demo(
@@ -257,7 +283,8 @@ async def read_demo(
     words = (query or "").strip()[:MAX_QUERY]
     async with stale_reads(), engine.begin() as conn:
         async with read_for(conn, audience, clock=audience.use_time):
-            found = await _read(conn, limit, words, period)
+            found, places = await _read(conn, limit, words, period)
+        found = await day_links(conn, audience.tenant_id, found, places)
         server = asker_server(audience)
         if found.records or server is None:
             return found
@@ -266,9 +293,12 @@ async def read_demo(
         return replace(found, copy=copy_state(row.publication for row in rows))
 
 
-async def _read(conn: AsyncConnection, limit: int, words: str, period: Period) -> DemoRead:
+async def _read(
+    conn: AsyncConnection, limit: int, words: str, period: Period
+) -> tuple[DemoRead, dict[RecordId, _Place]]:
     """The read itself, under the open context: the newest days, or the matches of ``words``,
-    then what the copy still owes, asked before and after the content."""
+    then what the copy still owes, asked before and after the content; and where each day
+    is (`day_links`)."""
     before = await coverage(conn)  # kept: a room may open between the queries below
     if not words:
         # As the searches run (`data.search_words`): at a few hundred thousand days the
@@ -278,13 +308,15 @@ async def _read(conn: AsyncConnection, limit: int, words: str, period: Period) -
         bounds = {"since": period.since, "until": period.until}
         result = await conn.execute(text(NEWEST), {"n": limit, **bounds})
         rows = [_Row.model_validate(row, from_attributes=True) for row in result]
-        records = await day_links(conn, [DemoRecord(row.id, row.title, row.text) for row in rows])
-        return DemoRead(records, before.with_(await coverage(conn)))
+        records = [DemoRecord(row.id, row.title, row.text) for row in rows]
+        places = await _places(conn, records)
+        return DemoRead(records, before.with_(await coverage(conn))), places
     # By words alone: a search by meaning may join these only behind a check that the database
     # is as the migrate step (`install_optional`) leaves it, built with it.
     hits = await rank_text(conn, words, limit=limit, since=period.since, until=period.until)
-    records = await day_links(conn, [DemoRecord(hit.id, hit.title, hit.text) for hit in hits])
-    return DemoRead(records, before.with_(await coverage(conn)))
+    records = [DemoRecord(hit.id, hit.title, hit.text) for hit in hits]
+    places = await _places(conn, records)
+    return DemoRead(records, before.with_(await coverage(conn))), places
 
 
 async def read_demo_records(

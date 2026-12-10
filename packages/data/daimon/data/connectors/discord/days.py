@@ -19,18 +19,45 @@ from datetime import UTC, date, datetime, time
 from typing import Final
 
 from daimon.core.audience import AccessExpr, room_holder
-from daimon.core.ids import SourceId, TenantId, discord_link, person_identity, room_workspace
+from daimon.core.ids import (
+    RoomKey,
+    SourceId,
+    TenantId,
+    discord_link,
+    discord_room_link,
+    person_identity,
+    room_workspace,
+)
 from daimon.data.connectors.chat import chunk_lines, day_line
 from daimon.data.connectors.discord.rooms import Room
 from daimon.data.connectors.discord.wire import Message
 from daimon.data.copy import day_id
-from daimon.data.store import CHAT_WINDOW, PersonRef, PersonRole, RecordIn, Tombstones
+from daimon.data.store import (
+    CHAT_WINDOW,
+    PersonRef,
+    PersonRole,
+    RecordIn,
+    SourceKind,
+    Tombstones,
+)
 
 #: How a scrubbed person reads in a day: the name was taken out, whether or not they are
 #: still a member.
 NEUTRAL: Final = "name removed"
 #: A user mention as Discord writes it in a message's text.
 _MENTION: Final = re.compile(r"<@!?(\d+)>")
+#: The kind of source this connector copies (`daimon.data.runners.RUNNERS`).
+DISCORD: Final[SourceKind] = "discord"
+
+
+def day_link(kind: SourceKind, room: str | None, first_message: str | None) -> str | None:
+    """Where a stored day of a source of ``kind`` is in Discord: its first message where the
+    day names it, else its room, into the thread for a thread's day (`discord_room_link`).
+    None for a source of any other kind, such as the made-up chat, whatever its room keys
+    look like."""
+    if kind != DISCORD or room is None:
+        return None
+    return discord_room_link(RoomKey(room), first_message)
 
 
 def person_key(guild: str, user_id: str) -> str:

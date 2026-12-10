@@ -22,7 +22,13 @@ from daimon.data.connectors.discord.client import (
     refusal,
     wall_sleep,
 )
-from daimon.data.connectors.discord.days import NEUTRAL, message_line, person_key
+from daimon.data.connectors.discord.days import (
+    DISCORD,
+    NEUTRAL,
+    day_link,
+    message_line,
+    person_key,
+)
 from daimon.data.connectors.discord.rooms import (
     KEPT_MESSAGES,
     PUBLIC_THREADS,
@@ -51,6 +57,7 @@ from daimon.data.connectors.discord.wire import (
 )
 
 __all__ = [
+    "DISCORD",
     "FIRST_DAY",
     "KEPT_MESSAGES",
     "PAGE",
@@ -77,6 +84,7 @@ __all__ = [
     "User",
     "bot_member",
     "holder_of",
+    "day_link",
     "day_of",
     "member_reads",
     "message_line",
