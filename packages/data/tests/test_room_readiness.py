@@ -36,7 +36,7 @@ from daimon.core.directory import (
     publish_people,
     publish_room,
 )
-from daimon.core.ids import IdentityRef, RecordId, RoomKey, discord_room, person_identity
+from daimon.core.ids import RecordId, RoomKey, discord_room, person_identity
 from daimon.data import read_tool
 from daimon.data.copy import NEW_EVERY, Lease, NotStarted, day_id
 from daimon.data.read_tool import COPYING, HIDDEN, UNAVAILABLE, UNREADABLE, notice_lines
@@ -1162,7 +1162,7 @@ def audience_of(env: CopyEnv, rooms: Sequence[RoomKey]) -> AudienceContext:
     now = datetime.now(UTC)
     return AudienceContext(
         tenant_id=env.tenant,
-        asker=IdentityRef("discord", "g", "asker"),
+        asker=person_identity("discord", "g", "asker"),
         place=rooms[0],
         held=frozenset(room_holder(r) for r in rooms),
         at=now,
