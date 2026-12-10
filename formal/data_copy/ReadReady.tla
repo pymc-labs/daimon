@@ -16,7 +16,9 @@ EXTENDS Naturals, FiniteSets, TLC
 (*   before its own scan records it;  D  a room in the                     *)
 (*   directory the copy has never found. The wide audience holds every     *)
 (*   room, D among them; the narrow one holds A, T and P, which can all    *)
-(*   finish while X is still being copied.                                 *)
+(*   finish while X is still being copied. No audience holds T's own key:  *)
+(*   the directory has no room for a post, which reads as its forum, so    *)
+(*   what the notice says of T reaches a reader through P.                 *)
 (* Copies, marks, refusals, re-reads, retire, purge, resume and publish    *)
 (* interleave with a reader that observes at any moment, through two       *)
 (* readers (the record view and a search arm) and two audiences.           *)
@@ -59,13 +61,15 @@ VARIABLES
     listing,    \* the forum's archived listing: "first" (its first one runs), "firstheld" (held
                 \* before it ever completed), "done", "owed" (complete once, owed again),
                 \* "owedheld" (that one held). Held: a reason is written (`held_reason`)
+    pause,      \* the forum's room: "none", "wait" (a whole-room delete Discord refused waits
+                \* out its retry) or "operator" (a mark refused too often waits for an operator)
     inv,        \* the source has had its first inventory (`new_due_at` is set)
     firstEnded, \* the source-wide first-copy flag (the old gate)
     ev,         \* environment events used
     h           \* history: what a reader saw and what a notice named
 
 vars == <<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
-          listing, inv, firstEnded, ev, h>>
+          listing, pause, inv, firstEnded, ev, h>>
 
 Days == 2
 Chans == {"A", "X", "T"}
@@ -78,7 +82,7 @@ KnownN(a) == IF a = "wide" THEN {"A", "X", "T", "D", "P"} ELSE {"A", "T", "P"}
 HInit == [early |-> FALSE, hidden |-> FALSE, child |-> FALSE, unmk |-> FALSE, closed |-> FALSE,
           resurrected |-> FALSE, pubBad |-> FALSE, openBad |-> FALSE,
           told |-> [a \in {"wide", "narrow"} |-> {}],
-          honestBad |-> FALSE, firstBad |-> FALSE]
+          honestBad |-> FALSE, firstBad |-> FALSE, listingBad |-> FALSE]
 
 Init ==
     /\ L = "started"
@@ -94,6 +98,7 @@ Init ==
     /\ noAcc = [r \in Chans |-> FALSE]
     /\ access = "ok"
     /\ listing = "first"
+    /\ pause = "none"
     /\ inv = FALSE
     /\ firstEnded = FALSE
     /\ ev = 0
@@ -128,14 +133,14 @@ Inventory ==
     /\ L \in Live /\ ~inv
     /\ inv' = TRUE
     /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
-              listing, firstEnded, ev, h>>)
+              listing, pause, firstEnded, ev, h>>)
 
 \* A room's position is recorded: a channel by an inventory, the post once a listing found it.
 Discover(r) ==
     /\ L \in Live
     /\ IF r = "T" THEN pos[r] = "found" ELSE inv /\ pos[r] = "none"
     /\ pos' = [pos EXCEPT ![r] = "scanning"]
-    /\ Same(<<L, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access, listing, inv,
+    /\ Same(<<L, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access, listing, pause, inv,
               firstEnded, ev, h>>)
 
 ScanStep(r) ==
@@ -154,7 +159,7 @@ ScanStep(r) ==
        ELSE /\ prog' = [prog EXCEPT ![r] = prog[r] + 1]
             /\ pos' = IF EarlyScanned THEN [pos EXCEPT ![r] = "scanned"] ELSE pos
             /\ Same(<<done, roomMark, delmark, unmarked, stale, h>>)
-    /\ Same(<<L, chg, mw, noAcc, access, listing, inv, firstEnded, ev>>)
+    /\ Same(<<L, chg, mw, noAcc, access, listing, pause, inv, firstEnded, ev>>)
 
 \* Discord answers a read of the room: no access. Ordinary refusals change nothing.
 Refuse(r) ==
@@ -162,13 +167,13 @@ Refuse(r) ==
     /\ pos' = [pos EXCEPT ![r] = "cannot"]
     /\ roomMark' = [roomMark EXCEPT ![r] = TRUE]
     /\ done' = [done EXCEPT ![r] = FALSE]
-    /\ Same(<<L, prog, stale, chg, mw, delmark, unmarked, noAcc, access, listing, inv, firstEnded, ev, h>>)
+    /\ Same(<<L, prog, stale, chg, mw, delmark, unmarked, noAcc, access, listing, pause, inv, firstEnded, ev, h>>)
 
 Retry(r) ==
     /\ L \in Live /\ pos[r] = "cannot" /\ ~noAcc[r]
     /\ pos' = [pos EXCEPT ![r] = "scanning"]
     /\ prog' = [prog EXCEPT ![r] = 0]
-    /\ Same(<<L, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access, listing, inv,
+    /\ Same(<<L, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access, listing, pause, inv,
               firstEnded, ev, h>>)
 
 \* The daily or mark-driven read of a scanned room's stored days again.
@@ -177,7 +182,7 @@ Reread(r) ==
     /\ stale' = [stale EXCEPT ![r] = FALSE]
     /\ delmark' = [delmark EXCEPT ![r] = FALSE]
     /\ unmarked' = [unmarked EXCEPT ![r] = FALSE]
-    /\ Same(<<L, pos, prog, done, roomMark, chg, mw, noAcc, access, listing, inv, firstEnded, ev, h>>)
+    /\ Same(<<L, pos, prog, done, roomMark, chg, mw, noAcc, access, listing, pause, inv, firstEnded, ev, h>>)
 
 \* The source-wide flag: every found room is scanned or refused.
 FirstEnd ==
@@ -185,7 +190,7 @@ FirstEnd ==
     /\ \A r \in Chans : pos[r] \in {"scanned", "cannot"}
     /\ firstEnded' = TRUE
     /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
-              listing, inv, ev, h>>)
+              listing, pause, inv, ev, h>>)
 
 \* ---- Discord and the chat process -------------------------------------------
 
@@ -195,32 +200,32 @@ Change(r) ==     \* an edit or delete on a stored day
     /\ stale' = [stale EXCEPT ![r] = prog[r] > 0 \/ stale[r]]
     /\ chg' = [chg EXCEPT ![r] = L \in Live]
     /\ unmarked' = [unmarked EXCEPT ![r] = (L \notin Live /\ prog[r] > 0) \/ unmarked[r]]
-    /\ Same(<<L, pos, prog, done, roomMark, mw, delmark, noAcc, access, listing, inv, firstEnded, h>>)
+    /\ Same(<<L, pos, prog, done, roomMark, mw, delmark, noAcc, access, listing, pause, inv, firstEnded, h>>)
 
 MarkStart(r) ==
     /\ L \in Live /\ chg[r] /\ ~mw[r]
     /\ mw' = [mw EXCEPT ![r] = TRUE]
     /\ chg' = [chg EXCEPT ![r] = FALSE]
-    /\ Same(<<L, pos, prog, done, roomMark, stale, delmark, unmarked, noAcc, access, listing, inv,
+    /\ Same(<<L, pos, prog, done, roomMark, stale, delmark, unmarked, noAcc, access, listing, pause, inv,
               firstEnded, ev, h>>)
 
 MarkCommit(r) ==
     /\ mw[r]
     /\ mw' = [mw EXCEPT ![r] = FALSE]
     /\ delmark' = [delmark EXCEPT ![r] = TRUE]
-    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, unmarked, noAcc, access, listing, inv,
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, unmarked, noAcc, access, listing, pause, inv,
               firstEnded, ev, h>>)
 
 Lose(r) ==
     /\ Env /\ r \in Marked /\ ~noAcc[r] /\ Bump
     /\ noAcc' = [noAcc EXCEPT ![r] = TRUE]
-    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, access, listing, inv,
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, access, listing, pause, inv,
               firstEnded, h>>)
 
 Regain(r) ==
     /\ Env /\ noAcc[r] /\ Bump
     /\ noAcc' = [noAcc EXCEPT ![r] = FALSE]
-    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, access, listing, inv,
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, access, listing, pause, inv,
               firstEnded, h>>)
 
 FullListed == listing \in {"done", "owed", "owedheld"}
@@ -228,6 +233,10 @@ Held == listing \in {"firstheld", "owedheld"}
 Owed == listing # "done"
 \* `held_reason` written: the first listing held, or the next one.
 HoldOf(l) == IF l \in {"first", "firstheld"} THEN "firstheld" ELSE "owedheld"
+\* The hold lifted by a slice Discord answered (`list_slice`).
+Unheld(l) == IF l \in {"first", "firstheld"} THEN "first" ELSE "owed"
+\* `data.listing_hold` is NULL: the copy may run the listing now (`copy_more`, `due_sources`).
+ListingRuns == pause = "none"
 \* The post found by a slice or a complete listing, unless its position is recorded already.
 FoundT == pos' = IF pos["T"] = "none" THEN [pos EXCEPT !["T"] = "found"] ELSE pos
 
@@ -235,7 +244,7 @@ FoundT == pos' = IF pos["T"] = "none" THEN [pos EXCEPT !["T"] = "found"] ELSE po
 ForumRefuse ==
     /\ Env /\ inv /\ access = "ok" /\ Bump
     /\ access' = "refused" /\ listing' = HoldOf(listing)
-    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, inv,
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, pause, inv,
               firstEnded, h>>)
 
 \* An ordinary failure of the forum's listing (not no access) proves nothing about access: the
@@ -243,39 +252,55 @@ ForumRefuse ==
 ForumFail ==
     /\ FailClears /\ Env /\ access = "refused" /\ Bump
     /\ access' = "wrongok" /\ listing' = HoldOf(listing)
-    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, inv,
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, pause, inv,
               firstEnded, h>>)
 
-\* An ordinary failure of a listing the bot may make: Discord refused it, or its paging is
-\* stuck (`hold_parent` without a no-access answer).
+\* An ordinary failure of a listing the bot may make (`hold_parent` without a no-access
+\* answer): Discord refused a request, or its paging is stuck. A later run tries it again.
 ForumHold ==
-    /\ Env /\ inv /\ access = "ok" /\ listing \in {"first", "owed"} /\ Bump
+    /\ Env /\ inv /\ access = "ok" /\ Owed /\ ListingRuns /\ Bump
     /\ listing' = HoldOf(listing)
-    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access, inv,
-              firstEnded, h>>)
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
+              pause, inv, firstEnded, h>>)
 
 \* A complete listing is owed again (a pass for new messages, a daily re-check).
 ForumDue ==
     /\ Env /\ listing = "done" /\ Bump
     /\ listing' = "owed"
-    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access, inv,
-              firstEnded, h>>)
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
+              pause, inv, firstEnded, h>>)
 
-\* A slice of a listing the bot may make: the post it finds is written, with no position yet,
-\* and the listing goes on from there (`list_slice`).
+\* A mark of the forum's room is refused too often ("operator"), or Discord refuses a delete
+\* of the whole room ("wait"); an operator lets the paused one go (`daimon sources retry`).
+ForumPause ==
+    /\ Env /\ inv /\ Bump
+    /\ pause' \in {"wait", "operator", "none"} \ {pause}
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
+              listing, inv, firstEnded, h>>)
+
+\* A refused delete's retry wait passes: the copy may ask again.
+DeleteWaited ==
+    /\ pause = "wait"
+    /\ pause' = "none"
+    /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
+              listing, inv, firstEnded, ev, h>>)
+
+\* A slice of a listing the copy may run (`ListingRuns`), held or not: the post it finds is
+\* written, with no position yet, the listing goes on from there, and a hold an earlier slice
+\* left is lifted (`list_slice`). A no-access answer is not lifted by a slice.
 ForumSlice ==
-    /\ L \in Live /\ inv /\ access # "refused" /\ listing \in {"first", "owed"}
-    /\ pos["T"] = "none"
+    /\ L \in Live /\ inv /\ access # "refused" /\ Owed /\ ListingRuns
     /\ FoundT
-    /\ Same(<<L, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access, listing,
+    /\ listing' = Unheld(listing)
+    /\ Same(<<L, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access, pause,
               inv, firstEnded, ev, h>>)
 
 \* A complete listing of the forum's archived posts proves access again and clears the hold.
 ForumOk ==
-    /\ L \in Live /\ inv /\ Owed
+    /\ L \in Live /\ inv /\ Owed /\ ListingRuns
     /\ access' = "ok" /\ listing' = "done"
     /\ FoundT
-    /\ Same(<<L, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, inv,
+    /\ Same(<<L, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, pause, inv,
               firstEnded, ev, h>>)
 
 \* ---- the lifecycle -----------------------------------------------------------
@@ -288,19 +313,19 @@ Publish ==
     /\ h' = [h EXCEPT !.resurrected = h.resurrected \/ L \in {"retired", "purging"},
                       !.pubBad = h.pubBad \/ \E r \in Marked : pos[r] = "scanned" /\ mw[r]]
     /\ Same(<<pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
-              listing, inv, firstEnded, ev>>)
+              listing, pause, inv, firstEnded, ev>>)
 
 Retire ==
     /\ Env /\ L \in Live /\ Bump
     /\ L' = "retired"
     /\ Same(<<pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
-              listing, inv, firstEnded, h>>)
+              listing, pause, inv, firstEnded, h>>)
 
 Purge ==
     /\ Env /\ L = "retired" /\ Bump
     /\ L' = "purging"
     /\ Same(<<pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
-              listing, inv, firstEnded, h>>)
+              listing, pause, inv, firstEnded, h>>)
 
 Resume ==
     /\ Env /\ L = "retired" /\ Bump
@@ -316,15 +341,19 @@ Resume ==
             /\ firstEnded' = FALSE
             /\ listing' = IF Held THEN "firstheld" ELSE "first"
        ELSE Same(<<pos, prog, done, roomMark, stale, delmark, unmarked, firstEnded, listing>>)
-    /\ Same(<<chg, mw, noAcc, access, inv, h>>)
+    /\ Same(<<chg, mw, noAcc, access, pause, inv, h>>)
 
 \* ---- a reader ------------------------------------------------------------------
 
 \* `data.still_copying`: no inventory yet, a recorded room still `scanning`, or the forum's
-\* first listing running: not complete, not held, no no-access fact. A held listing can wait
-\* for ever, so it does not keep the first copy open: the notice tells it by its own cause.
+\* first listing running: not complete, not held, no no-access fact, and its room not paused
+\* for an operator. One waiting out a refused delete is asked again by itself and counts. One
+\* held or paused may never complete and would keep the first copy open for ever, so the
+\* notice tells it by its own cause; a slice Discord answers lifts the hold (`ForumSlice`).
 \* (Unconfirmed no-access answers are not modelled: `Refuse` confirms at once.)
-FirstListing == listing = "first" /\ access # "refused"
+FirstListing ==
+    /\ ~FullListed /\ access # "refused"
+    /\ ~Held /\ pause # "operator"
 StillCopying ==
     \/ ~inv
     \/ \E r \in Chans : pos[r] = "scanning"
@@ -334,24 +363,29 @@ Hides(r) == roomMark[r] \/ delmark[r]
 
 \* Whether room r's copy is complete, the truth the notice must not hide: a channel or the post
 \* scanned to its end, not hidden, and the post's forum readable; the forum listed in full
-\* once, not held, and readable. A listing owed again, and a post found and not yet read
-\* after the first copy, are catch-up; the post itself is still incomplete.
+\* once, not held, and readable.
 Complete(r) ==
     CASE r = "P" -> FullListed /\ ~Held /\ access = "ok"
       [] r = "D" -> FALSE
       [] r = "T" -> pos[r] = "scanned" /\ ~Hides(r) /\ access = "ok"
       [] OTHER -> pos[r] = "scanned" /\ ~Hides(r)
 
+\* Catch-up, which the notice does not tell: a post found and not yet recorded once the forum
+\* was listed in full (a later listing found it, or the first one ended before its read).
+CatchUp(r) == r = "T" /\ pos[r] = "found" /\ FullListed
+
 \* What `data.coverage()` tells of room r beside the source-wide `copying`: `cannot` (its own
 \* no-access answer, or its forum's), `hidden` (scanned and hidden), `absent` (no position,
-\* or the forum's listing held for another reason); for the forum, also its post's own.
+\* the forum's listing held for another reason, or its first listing paused for an operator).
+\* A post is told through its forum (its key is never in an audience), and only by a recorded
+\* position: a post found and not yet recorded has no row and tells nothing by itself.
 Told(r) ==
     CASE r = "D" -> TRUE
-      [] r = "P" -> \/ access = "refused" \/ Held
+      [] r = "T" -> FALSE
+      [] r = "P" -> \/ access = "refused" \/ Held \/ (pause = "operator" /\ ~FullListed)
                     \/ pos["T"] = "cannot" \/ (pos["T"] = "scanned" /\ Hides("T"))
-      [] OTHER -> \/ pos[r] \in {"none", "found", "cannot"}
+      [] OTHER -> \/ pos[r] \in {"none", "cannot"}
                   \/ (pos[r] = "scanned" /\ Hides(r))
-                  \/ (r = "T" /\ access = "refused")
 
 \* What the notice shows: the source-wide first copy, which names no room, or a cause over the
 \* rooms of the notice's scope.
@@ -375,10 +409,14 @@ Read(k, aud, asker) ==
               !.closed = h.closed \/ (vis # {} /\ L # "published"),
               !.told = [h.told EXCEPT ![aud] = @ \cup NoticeRooms(aud, asker)],
               !.honestBad = h.honestBad \/
-                  (L = "published" /\ (\E r \in KnownN(aud) : ~Complete(r)) /\ ~Shown(aud, asker)),
-              !.firstBad = h.firstBad \/ (FirstCopyOpen /\ ~Shown(aud, asker))]
+                  (L = "published" /\ (\E r \in KnownN(aud) : ~Complete(r) /\ ~CatchUp(r))
+                   /\ ~Shown(aud, asker)),
+              !.firstBad = h.firstBad \/ (FirstCopyOpen /\ ~Shown(aud, asker)),
+              !.listingBad = h.listingBad \/
+                  (L = "published" /\ "P" \in KnownN(aud) /\ pos["T"] = "found" /\ ~FullListed
+                   /\ ~Shown(aud, asker))]
        /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
-                 listing, inv, firstEnded, ev>>)
+                 listing, pause, inv, firstEnded, ev>>)
 
 ReadAny ==
     \E k \in {1, 2}, aud \in Aud, asker \in Aud :
@@ -386,13 +424,13 @@ ReadAny ==
 
 Work ==
     \/ \E r \in Chans : Discover(r) \/ ScanStep(r) \/ Refuse(r) \/ Retry(r) \/ Reread(r)
-    \/ Inventory \/ FirstEnd \/ ForumSlice \/ ForumOk \/ Publish
+    \/ Inventory \/ FirstEnd \/ ForumSlice \/ ForumOk \/ DeleteWaited \/ Publish
     \/ \E r \in Marked : MarkStart(r) \/ MarkCommit(r)
 Environment ==
     \/ ForumRefuse
     \/ ForumFail
     \/ (~ForumOnly /\ (\/ \E r \in Marked : Change(r) \/ Lose(r) \/ Regain(r)
-                       \/ ForumHold \/ ForumDue \/ Retire \/ Purge \/ Resume))
+                       \/ ForumHold \/ ForumDue \/ ForumPause \/ Retire \/ Purge \/ Resume))
 
 Next == Work \/ Environment \/ ReadAny
 
@@ -407,6 +445,7 @@ TypeOK ==
     /\ \A r \in Chans \ {"T"} : pos[r] # "found"
     /\ access \in {"ok", "refused", "wrongok"}
     /\ listing \in {"first", "firstheld", "done", "owed", "owedheld"}
+    /\ pause \in {"none", "wait", "operator"}
     /\ inv \in BOOLEAN
 
 \* No reader sees a room before its own copy reached its end.
@@ -422,8 +461,10 @@ NeverOpenedWhenClosed == ~h.closed /\ ~h.resurrected
 \* A notice names only rooms the conversation's audience may read, whoever asks.
 NoticeWithinAudience == \A a \in Aud : h.told[a] \subseteq KnownN(a)
 \* The notice appears whenever a room of the audience is not complete: not copied to its end,
-\* not readable by the bot, hidden, or never found.
+\* not readable by the bot, hidden, or never found; catch-up is not told (`CatchUp`).
 NoticeHonest == ~h.honestBad
+\* A reader of the forum is told while a post its first listing found is not yet recorded.
+NoticeWhileListing == ~h.listingBad
 \* The notice appears to every reader while the published source's first copy is open, even
 \* one whose audience is complete (the narrow audience while X is still being copied).
 NoticeWhileFirstCopy == ~h.firstBad
