@@ -12,13 +12,14 @@ are the run's reads too (`Store.work`), so a run and `debts` agree on what waits
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Final
 
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.directory import DAY_KINDS, ROOM_KINDS
 from daimon.core.ids import SourceId
 from daimon.data.copy.state import (
+    FAIL_PAUSE,
     CannotRead,
     CannotReadReason,
     Debts,
@@ -97,13 +98,30 @@ async def read_marks(
     return known, tuple(sorted(set(kinds) - KNOWN_KINDS - HELD_KINDS))
 
 
-_IN_REVIEW = "SELECT count(*) AS n FROM data.review_candidates WHERE source_id = :s"
+_IN_REVIEW = (
+    "SELECT count(*) AS held, count(a.record_id) AS approved FROM data.review_candidates c "
+    "LEFT JOIN data.review_approvals a ON a.source_id = c.source_id "
+    "AND a.record_id = c.record_id AND a.stage = c.stage WHERE c.source_id = :s"
+)
+#: The held days whose read Discord refused `FAIL_PAUSE` times in a row.
+_HELD_PAUSED = (
+    "SELECT channel_id, day FROM data.day_marks WHERE source_id = :s AND kind = 'review' "
+    f"AND refusals >= {FAIL_PAUSE} ORDER BY channel_id, day"
+)
 
 
-class _Count(BaseModel):
+class _InReview(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    n: int
+    held: int
+    approved: int
+
+
+class _HeldDay(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    channel_id: str
+    day: date
 
 
 class _WorkDebt(BaseModel):
@@ -121,7 +139,8 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
     """The one read of what a source owes, in the caller's transaction (its workspace named):
     its marks, its pending threads, the rooms whose no-access answer is unconfirmed, each
     parent owing a listing, a daily re-check under way or due by `now` (the database's
-    clock, read at this statement, when None) and not started, and the days held for review;
+    clock, read at this statement, when None) and not started, the days held for review, those
+    approved and those whose read is paused;
     a server-wide refusal; and, owing nothing, the rooms the bot cannot read and whether it
     read none."""
     args = {"s": source}
@@ -130,7 +149,8 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
     marks, unknown_kinds = await read_marks(conn, source)
     pending = await all_rows(conn, PendingThread, PENDING, args)
     cannot_read = await all_rows(conn, CannotRead, _CANNOT_READ, args)
-    held = await first_row(conn, _Count, _IN_REVIEW, args)
+    held = await first_row(conn, _InReview, _IN_REVIEW, args)
+    held_paused = await all_rows(conn, _HeldDay, _HELD_PAUSED, args)
     return Debts(
         first_copy=None if work is None else work.first_copy,
         parents=tuple(parents),
@@ -144,7 +164,9 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
         unconfirmed=0 if work is None else work.unconfirmed,
         refused_threads=tuple(p.thread_id for p in pending if p.refused and not p.cannot_read),
         unknown_kinds=unknown_kinds,
-        in_review=0 if held is None else held.n,
+        in_review=0 if held is None else held.held,
+        approved=0 if held is None else held.approved,
+        held_paused=tuple((d.channel_id, d.day) for d in held_paused),
     )
 
 

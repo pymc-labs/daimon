@@ -639,6 +639,7 @@ UNFENCED = {
     "position": "reads only",
     "positions_of": "reads only",
     "next_review": "reads only",
+    "paused_rooms": "reads only",
     "stopped": "reads the credential's stop, which belongs to no source",
     "stop": "the credential's stop, in its own table: writes no row of the copy",
     "bot_id_wait": "reads the credential's stop and back-off, which belong to no source",
@@ -794,7 +795,9 @@ def test_every_debt_writer_holds_the_work_row() -> None:
     ]
     assert stampers and all("_fenced" in _opens(methods[c]) for c in stampers), stampers
     assert [c for c, f in methods.items() if "forget_room" in names(f)] == ["delete_room"]
-    assert {c for c, f in methods.items() if names(f) & {"confirm", "settle"}} == {
+    held = {"confirm", "settle", "read_refused"}
+    assert {c for c, f in methods.items() if names(f) & held} == {
         "review_gone",
+        "review_refused",
         "review_settle",
     }

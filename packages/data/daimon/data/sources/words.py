@@ -17,8 +17,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
-from typing import Final
+from typing import Final, Literal
 
+from daimon.core.directory import MarkKind
 from daimon.data.sources.plan import FORUM, MEDIA, Channel, SourcePlan
 from daimon.data.sources.status import HeldRoom, HeldWhat, SourceStatus
 from daimon.data.status import CLOSED, Closed, SourceState
@@ -106,13 +107,25 @@ def credential_refused(credential: str, since: datetime | None) -> str:
     )
 
 
-def credential_stopped(credential: str) -> list[str]:
-    """What `clear-stop` says when it lifted the stop."""
-    return [f"The bot's token {credential} is no longer stopped. Copying starts again."]
-
-
 def credential_not_stopped(credential: str) -> list[str]:
     return [f"The bot's token {credential} is not stopped; nothing changed."]
+
+
+def cleared_lines(credential: str, done: str) -> list[str]:
+    """What `clear-stop` says, by what it did (`daimon.data.copy.stop.Cleared`)."""
+    match done:
+        case "cleared":
+            return [
+                f"Cleared the stop of the bot's token {credential}. A copy worker still using "
+                "it stays stopped."
+            ]
+        case "in_use":
+            return [
+                f"The bot's token {credential} is still the one in use. Put a new bot token "
+                "in place first, then run this again."
+            ]
+        case _:
+            return credential_not_stopped(credential)
 
 
 def review_line(guild: str, n: int, limit: int, digest: str) -> str:
@@ -132,11 +145,28 @@ def review_removing(n: int) -> str:
     return f"{_days(n)} Discord no longer shows {verb} hidden, and removed at the next pass."
 
 
-def paused_line(guild: str, name: str, day: date, channel_id: str) -> str:
-    """A day Discord refused too many times in a row: it waits for an operator."""
+type PausedKind = MarkKind | Literal["review"]
+"""What waits for an operator: a mark of its kind, or a held day whose read again was refused."""
+
+
+def paused_line(
+    guild: str, name: str, kind: PausedKind, day: date, channel_id: str, *, lists: bool = False
+) -> str:
+    """What Discord refused too many times in a row, which waits for an operator: a day, a held
+    day read again, or a whole room or thread (`kind`). `lists`: the room's threads are not
+    listed meanwhile."""
+    what = {
+        "edit": f"to read {day:%d %b %Y}",
+        "delete": f"to read {day:%d %b %Y}",
+        "review": f"to read the hidden day {day:%d %b %Y} again",
+        "room_edit": "to read the room again after a change",
+        "room_delete": "to say whether the room still exists",
+        "thread_gone": "to say whether the thread still exists",
+    }[kind]
+    threads = ", and lists none of its threads" if lists else ""
     return (
-        f"{name}: Discord refused to read {day:%d %b %Y} too many times, so the copy stopped "
-        f"asking. Try again: {_command('retry', guild)} --room {channel_id}"
+        f"{name}: Discord refused {what} too many times, so the copy stopped asking{threads}. "
+        f"Try again: {_command('retry', guild)} --room {channel_id}"
     )
 
 
@@ -176,10 +206,10 @@ def approve_lines(guild: str, done: str) -> list[str]:
 
 
 def retried(guild: str, n: int) -> list[str]:
-    """What `retry` says: how many paused days it lets the copy try again."""
+    """What `retry` says: whether the room had anything the copy stopped asking about."""
     if not n:
-        return [f"Server {guild} has no day the copy stopped asking for in that room."]
-    return [f"Server {guild}: the copy tries {_days(n)} again at its next pass."]
+        return [f"Server {guild}: the copy did not stop asking about anything in that room."]
+    return [f"Server {guild}: the copy asks Discord about that room again at its next pass."]
 
 
 _WHY: Final[Mapping[str, str]] = {

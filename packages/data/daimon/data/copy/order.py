@@ -199,10 +199,10 @@ async def _sweep(store: Store, lease: Lease, sch: Schedule, run: RunView, now: d
 _KINDS: dict[Kind, _Pick] = {"copy": _copy, "new": _new, "daily": _daily}
 
 
-async def _held(store: Store, lease: Lease, run: RunView) -> Step | None:
+async def _held(store: Store, lease: Lease, run: RunView, now: datetime) -> Step | None:
     """The held days' unit, once nothing else is due: a mark unit, as their marks are the
     copy's own."""
-    found = await store.next_review(lease, run.skip)
+    found = await store.next_review(lease, now, run.skip)
     if found is None:
         return None
     if found == "settle":
@@ -225,7 +225,7 @@ async def choose(store: Store, lease: Lease, run: RunView, now: datetime) -> Ste
             return replace(step, copying=sch.still_copying)
     if capped and (step := await _mark(store, lease, run, now)) is not None:
         return step
-    return await _held(store, lease, run) or Step("end", Serving(None))
+    return await _held(store, lease, run, now) or Step("end", Serving(None))
 
 
 async def write_pass(

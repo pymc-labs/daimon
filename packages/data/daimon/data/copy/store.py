@@ -189,9 +189,11 @@ class Store(Outcomes, NextWork, Credentials):
         return await debts(conn, source, now=None if self.now is None else self.now())
 
     async def owed(self, lease: Lease) -> bool:
-        """Whether the source owes anything (`debts`)."""
+        """Whether the source owes anything (`debts`) or still holds a day an operator
+        approved for removal: a run that skipped either ends `held`."""
         async with self._begin(lease.tenant) as conn:
-            return not (await self.debts(conn, lease.source)).none()
+            owed = await self.debts(conn, lease.source)
+            return not owed.none() or owed.approved > 0
 
     async def publish(
         self, tenant: TenantId, source: SourceId, *, complete: bool = False

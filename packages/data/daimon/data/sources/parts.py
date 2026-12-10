@@ -10,11 +10,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from typing import Final
 
 from daimon.data.copy import review_set
 from daimon.data.sources import words
 from daimon.data.sources.status import cannot_read_lines, held_rooms, late, room_names, work
+from daimon.data.sources.words import PausedKind
 from daimon.data.status import HEAD, Context, Line, Slot
 
 #: States with no schedule to be late on.
@@ -115,25 +117,32 @@ class ReviewPart:
 
 @dataclass(frozen=True, slots=True)
 class PlacePart:
-    """Each day Discord refused too many times in a row, which waits for an operator
-    (`place.paused.<n>`, a problem), with the command that lets the copy try it again."""
+    """Each thing Discord refused too many times in a row, which waits for an operator
+    (`place.paused.<n>`, a problem): a day, a whole room or thread, saying when that also
+    keeps the room's threads from being listed, then each approved held day; each with the
+    command that lets the copy ask again."""
 
     slot: Slot = "place"
 
     async def lines(self, at: Context) -> Sequence[Line]:
         paused = at.owed.paused()
-        if not paused:
+        if not paused and not at.owed.held_paused:
             return ()
         names = await room_names(at.conn, at.source)
+        listing = {p.parent_id for p in at.owed.parents}
+        found: list[tuple[str, PausedKind, date, bool]] = []
+        for m in paused:
+            lists = m.kind == "room_delete" and m.channel_id in listing
+            found.append((m.channel_id, m.kind, m.day, lists))
+        for c, day in at.owed.held_paused:
+            found.append((c, "review", day, False))
         return [
             Line(
                 f"place.paused.{n}",
                 "problem",
-                words.paused_line(
-                    at.guild, names.get(m.channel_id, f"#{m.channel_id}"), m.day, m.channel_id
-                ),
+                words.paused_line(at.guild, names.get(c, f"#{c}"), kind, day, c, lists=lists),
             )
-            for n, m in enumerate(paused)
+            for n, (c, kind, day, lists) in enumerate(found)
         ]
 
 

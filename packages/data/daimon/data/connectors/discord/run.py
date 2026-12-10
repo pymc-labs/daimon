@@ -589,7 +589,8 @@ class DiscordRun:
     async def _read_held(self, held: ReviewDay) -> None:
         """An approved held day read again: found, it is written back by the one day writer,
         which ends its hold; empty or gone (10003), its approval is confirmed; refused, it stays
-        held and approved and its room is skipped for the rest of the run."""
+        held and approved, its hold counts the refusal (`Store.review_refused`) and its room
+        is skipped for the rest of the run."""
         lease = self.deps.lease
         room = Room(held.room, holder_of(held.room), held.channel_id, held.room, None)
         seq = await self.store.next_seq()
@@ -599,7 +600,7 @@ class DiscordRun:
             messages = ()
         except Refused:
             self.skip.add(held.channel_id)
-            await self.store.ended_unit(lease)
+            await self.store.review_refused(lease, held)
             return
         if messages:
             await self._commit(self._write("mark", room, held.day, messages, seq))

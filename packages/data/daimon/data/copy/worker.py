@@ -210,6 +210,7 @@ class Worker:
         if self.stopping:
             deadline.end_now()
         self.store.held_this_run.clear()
+        self.store.held_this_run.update(await self.store.paused_rooms(lease))
         try:
             end, why = await self._run(lease, deadline, started.date())
         finally:

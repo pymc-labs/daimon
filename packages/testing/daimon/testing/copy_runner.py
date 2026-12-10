@@ -365,7 +365,7 @@ class WorldRun:
 
     async def read_held(self, held: ReviewDay) -> None:
         """An approved held day read again: found, written back; empty or gone, its approval
-        confirmed; refused, it stays and its room is skipped for the run."""
+        confirmed; refused, its hold counts the refusal and its room is skipped for the run."""
         lease = self.deps.lease
         room = self.world.rooms.get(held.channel_id)
         seq = await self.store.next_seq()
@@ -378,7 +378,7 @@ class WorldRun:
             lines = []
         except Refused:
             self.skip.add(held.channel_id)
-            await self.store.ended_unit(lease)
+            await self.store.review_refused(lease, held)
             return
         if room is not None and lines:
             await self.commit(self.day("mark", room, held.day, lines, seq))

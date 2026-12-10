@@ -8,13 +8,29 @@ baseline (`source_work.high_water`) is raised to the stored count first; only an
 lowers it, by what that approval removed. A day a fresh read finds again is written by the
 copy's one day writer under the scrub gate, which `restore`s it: candidate, approvals and mark
 go in that write's transaction. Nothing else removes a `review` mark but `remove_days` and a
-purge's last step.
+purge's last step. A room with a mark Discord refused `FAIL_PAUSE` times, a held day's
+included, is asked nothing until an operator runs `retry` (`NextWork.paused_rooms`).
 
 At a run's end the order of work reads each approved day again, one unit a day: found, it is
-written back; gone, its approval is `confirmed`; refused, it stays. Then one unit removes the
-confirmed days and, when what is left would keep the copy at or above the baseline less
-`review_limit`, every other held day. `remove_days` is the one physical delete of a copied day:
-the delete limit's, an approval's, an operator's `--exclude` and a purge's.
+written back; gone, its approval is confirmed for this run's lease alone; refused, its
+`review` mark counts the refusal, waits as any refused mark does and pauses after
+`FAIL_PAUSE`. Then one unit removes the days this run confirmed, but any with another mark
+since, and, when what is left would keep the copy at or above the baseline less
+`review_limit`, the days no approval names. An approved day is never removed by the limit, and
+a confirmation never outlives its run: a new lease reads the day again. `remove_days` is the
+one physical delete of a copied day: the delete limit's, an approval's, an operator's
+`--exclude` and a purge's.
+
+The order of locks, the store's own (work rows, the scrub gate, day rows by id, chunk rows):
+
+- `stage`: the work row (the caller's fence), the candidates inserted in record id order, then
+  their `review` marks.
+- `restore`: inside `write_day`, after the scrub gate and the day's row: the candidate, its
+  approvals, then its mark.
+- `remove_days` (settling, an exclusion, a purge's batch): the work row (the fence, or
+  `LOCK_WORK`), then the day rows of the whole set `FOR UPDATE` in one id order, then their
+  marks and rows.
+- `approve_delete`: the work row `FOR UPDATE`, then the source's state, then the candidates.
 
 An approval is bound to the set the operator saw: `approve_delete` takes the work row FOR
 UPDATE, which the worker's fence also takes, reads the source's state in a statement of its
@@ -27,15 +43,17 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Final, Literal
 
 from daimon.core.audience import scope
 from daimon.core.data_store.query import all_rows, first_row
+from daimon.core.directory import NO_DAY
 from daimon.core.ids import RecordId, RoomKey, SourceId, TenantId
 from daimon.data.copy.publication import LOCK_WORK
+from daimon.data.copy.state import MARK_WAITED
 from daimon.data.marks import hold_for_review
 from daimon.data.store import Publication, delete_records
 from pydantic import BaseModel, ConfigDict
@@ -121,8 +139,6 @@ class _Id(_Row):
 class _Counts(_Row):
     stored: int
     baseline: int
-    held: int
-    confirmed: int
 
 
 class _State(_Row):
@@ -168,32 +184,48 @@ _UNHOLD_REMOVED = (
 _HELD = (
     "SELECT c.record_id, r.payload->>'room' AS room, c.channel_id, c.day, c.stage, c.why "
     "FROM data.review_candidates c JOIN data.records r ON r.id = c.record_id "
-    "WHERE c.source_id = :s"
 )
-_ALL_HELD = f"{_HELD} ORDER BY c.record_id"
-#: An approved day not yet read again, of a room this run does not skip.
+_ALL_HELD = f"{_HELD} WHERE c.source_id = :s ORDER BY c.record_id"
+#: A held day's approval at its current staging number.
+_APPROVES = "a.source_id = c.source_id AND a.record_id = c.record_id AND a.stage = c.stage"
+_APPROVAL = f"data.review_approvals a ON {_APPROVES}"
+#: Another mark on the held day or its whole room: its own read is owed first, and it wakes
+#: the source by itself.
+_MARKED = (
+    "EXISTS (SELECT 1 FROM data.day_marks n WHERE n.source_id = c.source_id "
+    "AND n.channel_id = c.channel_id AND n.kind <> 'review' AND n.day IN (c.day, :nd))"
+)
+#: An approved day not read again by this run (lease `:e`), of a room this run does not skip,
+#: with no other mark on it, whose `review` mark may be tried (`MARK_WAITED`).
 _TO_CONFIRM = (
-    f"{_HELD} AND c.channel_id <> ALL(CAST(:skip AS text[])) AND EXISTS (SELECT 1 FROM "
-    "data.review_approvals a WHERE a.source_id = c.source_id AND a.record_id = c.record_id "
-    "AND a.stage = c.stage AND a.confirmed_at IS NULL) ORDER BY c.record_id LIMIT 1"
+    f"{_HELD} JOIN {_APPROVAL} JOIN data.day_marks m ON m.source_id = c.source_id "
+    "AND m.channel_id = c.channel_id AND m.day = c.day AND m.kind = 'review' "
+    "WHERE c.source_id = :s AND a.confirmed_in IS DISTINCT FROM CAST(:e AS bigint) "
+    f"AND c.channel_id <> ALL(CAST(:skip AS text[])) AND NOT {_MARKED} AND {MARK_WAITED} "
+    "ORDER BY c.record_id LIMIT 1"
 )
+#: The approved days this run read again and found still gone, with no mark since.
 _CONFIRMED = (
-    "SELECT c.record_id AS id FROM data.review_candidates c JOIN data.review_approvals a "
-    "ON a.source_id = c.source_id AND a.record_id = c.record_id AND a.stage = c.stage "
-    "WHERE c.source_id = :s AND a.confirmed_at IS NOT NULL ORDER BY c.record_id"
+    f"SELECT c.record_id AS id FROM data.review_candidates c JOIN {_APPROVAL} "
+    f"WHERE c.source_id = :s AND a.confirmed_in = :e AND NOT {_MARKED}"
 )
 _CONFIRM = (
-    "UPDATE data.review_approvals SET confirmed_at = now() WHERE source_id = :s "
+    "UPDATE data.review_approvals SET confirmed_in = :e WHERE source_id = :s "
     "AND record_id = :r AND stage = :g"
 )
-_REST = "SELECT record_id AS id FROM data.review_candidates WHERE source_id = :s ORDER BY 1"
+#: Held days no approval names: only these go by the delete limit.
+_UNAPPROVED = (
+    "SELECT c.record_id AS id FROM data.review_candidates c WHERE c.source_id = :s "
+    f"AND NOT EXISTS (SELECT 1 FROM data.review_approvals a WHERE {_APPROVES})"
+)
+_REFUSED = (
+    "UPDATE data.day_marks SET refused_at = coalesce(CAST(:a AS timestamptz), now()), "
+    "refusals = least(refusals + 1, 100) WHERE source_id = :s AND channel_id = :c "
+    "AND day = :d AND kind = 'review'"
+)
 _COUNTS = (
     "SELECT (SELECT count(*) FROM data.records WHERE source_id = :s) AS stored, "
-    "w.high_water AS baseline, "
-    "(SELECT count(*) FROM data.review_candidates WHERE source_id = :s) AS held, "
-    "(SELECT count(*) FROM data.review_approvals WHERE source_id = :s "
-    "AND confirmed_at IS NOT NULL) AS confirmed "
-    "FROM data.source_work w WHERE w.source_id = :s"
+    "high_water AS baseline FROM data.source_work WHERE source_id = :s"
 )
 _APPROVE = (
     "INSERT INTO data.review_approvals (source_id, tenant_id, record_id, stage, approved_by) "
@@ -237,23 +269,25 @@ async def remove_days(
     conn: AsyncConnection,
     tenant: TenantId,
     source: SourceId,
-    ids: Sequence[RecordId],
+    ids: Collection[RecordId],
     *,
-    approved: bool,
+    approved: Collection[RecordId] = (),
 ) -> int:
     """The one physical delete of copied days, in the caller's transaction: the days locked in
     id order, their `review` marks, then the rows, whose candidates and approvals go with them.
-    `approved`: an operator approved it, so the baseline falls by the days removed. Returns
-    how many were removed."""
+    The baseline falls by the days removed that an operator approved (`approved`). Returns how
+    many were removed."""
     if not ids:
         return 0
-    locked = [d.id for d in await all_rows(conn, _Id, _LOCK_DAYS, {"s": source, "i": list(ids)})]
+    args = {"s": source, "i": sorted(ids)}
+    locked = [d.id for d in await all_rows(conn, _Id, _LOCK_DAYS, args)]
     if not locked:
         return 0
     await conn.execute(text(_UNHOLD_REMOVED), {"s": source, "i": locked})
     removed = await delete_records(conn, tenant, locked)
-    if approved:
-        await conn.execute(text(_LOWER), {"s": source, "n": removed})
+    lowered = len(set(locked) & set(approved))
+    if lowered:
+        await conn.execute(text(_LOWER), {"s": source, "n": lowered})
     return removed
 
 
@@ -262,37 +296,59 @@ def _day(row: _Held) -> ReviewDay:
 
 
 async def to_confirm(
-    conn: AsyncConnection, source: SourceId, skip: Sequence[str]
+    conn: AsyncConnection, source: SourceId, epoch: int, now: datetime, skip: Sequence[str]
 ) -> ReviewDay | None:
-    """The first approved day not yet read again, of a room not in `skip`."""
-    found = await first_row(conn, _Held, _TO_CONFIRM, {"s": source, "skip": sorted(skip)})
+    """The first approved day the run holding lease `epoch` has not read again, of a room not
+    in `skip`, with no other mark on it and its `review` mark not waiting (`MARK_WAITED`)."""
+    args = {"s": source, "e": epoch, "now": now, "skip": sorted(skip), "nd": NO_DAY}
+    found = await first_row(conn, _Held, _TO_CONFIRM, args)
     return None if found is None else _day(found)
 
 
-async def confirm(conn: AsyncConnection, source: SourceId, day: ReviewDay) -> None:
-    """The copy read the approved day again and Discord still does not show it."""
-    await conn.execute(text(_CONFIRM), {"s": source, "r": day.record, "g": day.stage})
+async def confirm(conn: AsyncConnection, source: SourceId, day: ReviewDay, epoch: int) -> None:
+    """The run holding lease `epoch` read the approved day again and Discord still does not
+    show it: that run alone may remove it."""
+    await conn.execute(text(_CONFIRM), {"s": source, "r": day.record, "g": day.stage, "e": epoch})
 
 
-async def settle_due(conn: AsyncConnection, source: SourceId) -> bool:
-    """Whether `settle` would remove anything now: a confirmed day, or every held day
-    within the limit."""
+async def read_refused(
+    conn: AsyncConnection, source: SourceId, day: ReviewDay, at: datetime | None
+) -> None:
+    """Discord refused the read of an approved day: its `review` mark counts one more refusal,
+    with when (the schedule's clock; the database's when None), so it waits as any refused
+    mark does and, `FAIL_PAUSE` times in a row, waits for an operator."""
+    args = {"s": source, "c": day.channel_id, "d": day.day, "a": at}
+    await conn.execute(text(_REFUSED), args)
+
+
+async def _to_remove(
+    conn: AsyncConnection, source: SourceId, epoch: int
+) -> tuple[list[RecordId], list[RecordId]]:
+    """What `settle` removes: the approved days the run holding `epoch` confirmed, with no mark
+    since, and the days no approval names, if removing them as well keeps the copy within the
+    limit of its baseline less the confirmed days. An approved day not confirmed never goes by
+    the limit."""
+    args = {"s": source, "e": epoch, "nd": NO_DAY}
+    confirmed = [d.id for d in await all_rows(conn, _Id, _CONFIRMED, args)]
+    rest = [d.id for d in await all_rows(conn, _Id, _UNAPPROVED, {"s": source})]
     got = await first_row(conn, _Counts, _COUNTS, {"s": source})
-    if got is None or not got.held:
-        return False
-    return bool(got.confirmed) or within_limit(got.stored, got.held, got.baseline)
+    if got is None or not rest:
+        return confirmed, []
+    stored, baseline = got.stored - len(confirmed), max(got.baseline - len(confirmed), 0)
+    return confirmed, rest if within_limit(stored, len(rest), baseline) else []
 
 
-async def settle(conn: AsyncConnection, tenant: TenantId, source: SourceId) -> int:
-    """Remove the confirmed days, the baseline falling by them; then every other held day if
-    removing them keeps the copy within the limit. Returns the days removed."""
-    confirmed = [d.id for d in await all_rows(conn, _Id, _CONFIRMED, {"s": source})]
-    removed = await remove_days(conn, tenant, source, confirmed, approved=True)
-    got = await first_row(conn, _Counts, _COUNTS, {"s": source})
-    if got is not None and got.held and within_limit(got.stored, got.held, got.baseline):
-        rest = [d.id for d in await all_rows(conn, _Id, _REST, {"s": source})]
-        removed += await remove_days(conn, tenant, source, rest, approved=False)
-    return removed
+async def settle_due(conn: AsyncConnection, source: SourceId, epoch: int) -> bool:
+    """Whether `settle` would remove anything now."""
+    confirmed, rest = await _to_remove(conn, source, epoch)
+    return bool(confirmed or rest)
+
+
+async def settle(conn: AsyncConnection, tenant: TenantId, source: SourceId, epoch: int) -> int:
+    """Remove what `_to_remove` names, the whole set locked in one id order, the baseline
+    falling by the confirmed days. Returns the days removed."""
+    confirmed, rest = await _to_remove(conn, source, epoch)
+    return await remove_days(conn, tenant, source, [*confirmed, *rest], approved=confirmed)
 
 
 async def review_set(conn: AsyncConnection, source: SourceId) -> ReviewSet:

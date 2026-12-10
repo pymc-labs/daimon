@@ -283,9 +283,16 @@ class Outcomes(Leased):
 
     async def review_gone(self, lease: Lease, day: ReviewDay) -> None:
         """An approved held day read again, and Discord still does not show it: its approval
-        is confirmed, for `review_settle` to remove it."""
+        is confirmed for this lease, for this run's `review_settle` to remove it."""
         async with self._fenced(lease) as tx:
-            await review.confirm(tx.conn, lease.source, day)
+            await review.confirm(tx.conn, lease.source, day, lease.epoch)
+            await self._stamp(tx, lease)
+
+    async def review_refused(self, lease: Lease, day: ReviewDay) -> None:
+        """Discord refused the read of an approved held day: its `review` mark counts the
+        refusal (`review.read_refused`)."""
+        async with self._fenced(lease) as tx:
+            await review.read_refused(tx.conn, lease.source, day, self._at())
             await self._stamp(tx, lease)
 
     async def review_settle(self, lease: Lease) -> int:
@@ -295,7 +302,7 @@ class Outcomes(Leased):
 
         async def body() -> int:
             async with self._fenced(lease) as tx:
-                removed = await review.settle(tx.conn, lease.tenant, lease.source)
+                removed = await review.settle(tx.conn, lease.tenant, lease.source, lease.epoch)
                 await self._stamp(tx, lease)
             return removed
 

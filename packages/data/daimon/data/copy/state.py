@@ -74,6 +74,13 @@ MARK_WAIT_MAX: Final = timedelta(minutes=15)
 #: A mark Discord refused this many times in a row waits for an operator (`daimon sources
 #: retry`), still owed and still hiding what it hid.
 FAIL_PAUSE: Final = 12
+#: A mark `m` may be tried at `:now` (`Mark.due`; `data.due_sources` holds the same rule).
+MARK_WAITED: Final = (
+    f"(m.refusals < {FAIL_PAUSE} AND (m.refusals < 2 OR m.refused_at IS NULL OR "
+    "m.refused_at + make_interval(secs => "
+    f"least({MARK_WAIT_MAX.total_seconds()}, {MARK_WAIT.total_seconds()} "
+    "* power(2, m.refusals - 2))) <= :now))"
+)
 #: Pages of a parent's archived threads one unit reads; the next unit goes on from there.
 LIST_PAGES: Final = 10
 #: The slow sweep reads one stored day older than the re-check's window after this many of the
@@ -356,6 +363,11 @@ class Debts:
     """Stored days held for review (`data.review_candidates`): hidden, and removed only by the
     delete limit or an operator's approval (`daimon.data.copy.review`). Not a debt: the copy
     owes Discord nothing for them, and a held day stays hidden after a publication."""
+    approved: int = 0
+    """Held days an operator approved for removal, which a run reads again first."""
+    held_paused: tuple[tuple[str, date], ...] = ()
+    """Approved held days (channel id, day) whose read Discord refused `FAIL_PAUSE` times in
+    a row: they wait for an operator (`daimon sources retry`)."""
 
     def none(self) -> bool:
         """Up to date: nothing is owed (the first copy is not a debt)."""

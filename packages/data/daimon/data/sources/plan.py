@@ -225,5 +225,5 @@ async def start_discord_source(
             for channel in sorted(newly):
                 room = discord_room(g, channel)
                 held = await forget_room(conn, tenant, source, channel, room)
-                removed[channel] = await remove_days(conn, tenant, source, held, approved=True)
+                removed[channel] = await remove_days(conn, tenant, source, held, approved=held)
     return Started(source, removed)

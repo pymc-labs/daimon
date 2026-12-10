@@ -162,9 +162,10 @@ class Leased:
     serving: Serving | None = None
     """The unit the running run is doing (`Serving`)."""
     held_this_run: set[str] = field(default_factory=set[str])
-    """Channels this run asks nothing more about: one whose write was aborted twice
-    (`Deadlocked`), and one refused when a whole-room delete's walk ended (`walk_end`). Each
-    is skipped like a refused channel and, as a parent, not listed or checked again."""
+    """Channels this run asks nothing more about: one with a mark paused for an operator when
+    the run began (`NextWork.paused_rooms`), one whose write was aborted twice (`Deadlocked`),
+    and one refused when a whole-room delete's walk ended (`walk_end`). Each is skipped like a
+    refused channel and, as a parent, not listed or checked again."""
     progress: int = 0
     """Stamped outcomes committed by this store: a run that adds none made no progress."""
     holding: dict[SourceId, Lease] = field(default_factory=dict[SourceId, Lease])

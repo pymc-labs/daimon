@@ -216,7 +216,7 @@ async def _purge_batches(store: AsyncEngine, tenant: TenantId, source: SourceId,
             days = await all_rows(conn, _Day, _BATCH, {"s": source, "n": BATCH})
             if not days:
                 return None
-            return await remove_days(conn, tenant, source, [d.id for d in days], approved=False)
+            return await remove_days(conn, tenant, source, [d.id for d in days])
 
     async def finish() -> None:
         async with store.begin() as conn:

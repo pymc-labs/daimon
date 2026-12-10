@@ -1,5 +1,8 @@
 """One stop per bot credential: a 401 from Discord stops every source and every planning call
-that uses the credential, once, until an operator changes the secret and clears the stop.
+that uses the credential, for good. A refused credential stays refused: a worker still holding
+it stays stopped, whatever an operator does. The operator puts a new credential in place and
+then clears the stop (`clear_stop`), which only marks it seen, and only once the deployment's
+credential is another.
 
 A credential is known by its `fingerprint`, a sha256 prefix that cannot be turned back into it:
 the only thing stored, logged or shown. Its row in `data.credential_state` holds no workspace,
@@ -30,6 +33,10 @@ log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 
 Fingerprint = NewType("Fingerprint", str)
 """A credential's identity: 16 hex digits of a sha256, never the credential itself."""
+
+type Cleared = Literal["cleared", "in_use", "not_stopped"]
+"""What `clear_stop` did: cleared the stop, refused while the deployment still uses the
+credential, or found no stop to clear."""
 
 #: The bot's own-id request after a failure: the first wait, doubling to the longest.
 BACKOFF_FIRST: Final = timedelta(minutes=1)
@@ -62,9 +69,9 @@ _BOT_ID_OK = (
     "updated_at = clock_timestamp() WHERE fingerprint = :f AND bootstrap_failures > 0"
 )
 _CLEAR = (
-    "UPDATE data.credential_state SET stopped_at = NULL, stop_status = NULL, "
-    "cleared_at = clock_timestamp(), updated_at = clock_timestamp() "
-    "WHERE fingerprint = :f AND stopped_at IS NOT NULL"
+    "UPDATE data.credential_state SET cleared_at = clock_timestamp(), "
+    "updated_at = clock_timestamp() WHERE fingerprint = :f AND stopped_at IS NOT NULL "
+    "AND cleared_at IS NULL"
 )
 
 
@@ -76,8 +83,7 @@ def fingerprint(token: SecretStr) -> Fingerprint:
 
 
 class CredentialStopped(DaimonError):
-    """Discord refused the bot's credential (401): nothing more is asked with it until an
-    operator changes the secret and clears the stop."""
+    """Discord refused the bot's credential (401): nothing more is asked with it."""
 
     code: Literal["credential_stopped"] = "credential_stopped"
 
@@ -125,19 +131,25 @@ async def stop_of(conn: AsyncConnection, credential: Fingerprint) -> CredentialS
     return None if got is None else CredentialStop(credential, got.stopped_at, got.stop_status)
 
 
-async def clear_stop(engine: AsyncEngine, credential: Fingerprint) -> bool:
-    """An operator lifts the credential's stop, after changing the secret; False when it is
-    not stopped."""
+async def clear_stop(
+    engine: AsyncEngine, credential: Fingerprint, current: Fingerprint | None
+) -> Cleared:
+    """An operator clears the refused credential's stop once the deployment uses another
+    (`current`, None when it names none): `in_use` while it is the same, else `cleared`, or
+    `not_stopped` when it was never refused or was cleared already. The credential stays
+    refused: a worker still using it stays stopped."""
+    if credential == current:
+        return "in_use"
     async with engine.begin() as conn:
         done = await conn.execute(text(_CLEAR), {"f": credential})
-    return done.rowcount > 0
+    return "cleared" if done.rowcount > 0 else "not_stopped"
 
 
 class Credentials(Leased):
     """The store's reads and writes of a credential's stop and of its own-id back-off."""
 
     async def stopped(self, credential: Fingerprint) -> bool:
-        """Whether Discord refused the credential and nobody cleared it since."""
+        """Whether Discord ever refused the credential: a refused one stays stopped."""
         async with self.engine.begin() as conn:
             return await stop_of(conn, credential) is not None
 

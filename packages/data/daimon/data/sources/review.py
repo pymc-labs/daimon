@@ -1,7 +1,7 @@
 """What an operator does about what the copy will not do alone: `review` lists the days held
 for review, `approve-delete --set <digest>` approves removing exactly those, `retry --room`
-lets the copy ask again for days Discord refused too often, and `clear-stop --credential`
-lifts the stop on a bot token Discord refused, once the secret was changed.
+lets the copy ask again about a room Discord refused too often, and `clear-stop --credential`
+clears the stop of a bot token Discord refused, once the deployment uses another.
 
 None asks Discord. `review` and `approve-delete` act on the server's source in its workspace;
 `approve-delete` refuses a set that changed since `review` showed it
@@ -23,10 +23,12 @@ from daimon.data.copy import (
     Fingerprint,
     approve_delete,
     clear_stop,
+    fingerprint,
     review_set,
 )
 from daimon.data.sources import words
 from daimon.data.sources.status import find_source, room_names
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -64,7 +66,7 @@ async def approve(store: AsyncEngine, tenant: TenantId, guild: str, digest: str)
 
 
 async def retry(store: AsyncEngine, tenant: TenantId, guild: str, room: str) -> list[str]:
-    """`retry`'s lines: the room's days Discord refused too often, tried again at the next
+    """`retry`'s lines: what Discord refused too often in the room, asked again at the next
     pass, under the source's work row."""
     found = await find_source(store, tenant, guild)
     if found is None:
@@ -76,11 +78,11 @@ async def retry(store: AsyncEngine, tenant: TenantId, guild: str, room: str) -> 
     return words.retried(guild, done.rowcount)
 
 
-async def clear(store: AsyncEngine, credential: str) -> list[str]:
-    """`clear-stop`'s lines: the bot token's stop lifted, named by the fingerprint `status`
-    printed."""
+async def clear(store: AsyncEngine, credential: str, current: SecretStr | None) -> list[str]:
+    """`clear-stop`'s lines: the stop of the bot token `status` printed, cleared once the
+    deployment's token (`current`) is another."""
     if not _FINGERPRINT.fullmatch(credential):
         return words.credential_not_stopped(credential)
-    if await clear_stop(store, Fingerprint(credential)):
-        return words.credential_stopped(credential)
-    return words.credential_not_stopped(credential)
+    now = None if current is None else fingerprint(current)
+    done = await clear_stop(store, Fingerprint(credential), now)
+    return words.cleared_lines(credential, done)
