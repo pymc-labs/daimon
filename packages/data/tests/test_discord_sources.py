@@ -154,7 +154,7 @@ async def test_start_lists_rooms_and_copies_unreadably_until_publish(
     )
     refused = "  #late-joiners: Discord refused to read 01 Jan 2015 again."
     now = "  1 change to read now."
-    progress = "  12 of 13 rooms read. 36 days stored."
+    progress = "  12 of 13 rooms and threads read. 36 days stored."
     assert await say_status(bare) == [head, refused, progress, now]
     report = await commands.status(ON, place(bare), bare.app)
     assert ("progress.first_copy", "note") in [(x.key, x.severity) for x in report[0].lines]
@@ -570,8 +570,10 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     )
     assert words.held_line(room) == "#general: Discord refused the list of its archived threads."
     assert head("catching_up", True) == f"Server {GUILD}: catching up with recent changes."
-    assert words.progress(212, 316, 41300) == "212 of 316 rooms read. 41,300 days stored."
-    assert words.progress(0, 1, 1) == "0 of 1 room read. 1 day stored."
+    assert words.progress(212, 316, 41300) == (
+        "212 of 316 rooms and threads read. 41,300 days stored."
+    )
+    assert words.progress(0, 1, 1) == "0 of 1 room or thread read. 1 day stored."
     assert words.hidden(12, 2) == "12 days and 2 whole rooms are hidden until read again."
     assert words.hidden(0, 0) is None
     assert [head("up_to_date", True)] == UP

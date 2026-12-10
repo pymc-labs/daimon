@@ -281,8 +281,9 @@ def worker_stalled(since: datetime) -> str:
 
 
 def progress(rooms_read: int, rooms: int, days: int) -> str:
-    """How far a first copy got: the rooms read of those it will read, and the days stored."""
-    room = "room" if rooms == 1 else "rooms"
+    """How far a first copy got: the rooms and threads read of those it will read, and the
+    days stored."""
+    room = "room or thread" if rooms == 1 else "rooms and threads"
     day = "day" if days == 1 else "days"
     return f"{rooms_read:,} of {rooms:,} {room} read. {days:,} {day} stored."
 
