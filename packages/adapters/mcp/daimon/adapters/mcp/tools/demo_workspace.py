@@ -1,20 +1,21 @@
 """The demo chat's tools: read the newest stored days the person asking may read where they
 ask, or those that match words to look for; give one of those days a new title; and undo that.
 
-`CapabilityGateMiddleware` hides and refuses them where `demo_workspace` is Off, and the server
-registers them only with a data store. Who asks and from which room come from the turn origin
-the call's signed session names (`get_session_turn_origin`), never from an argument, and only a
-turn a person started reads or changes anything. The tools decide nothing about who may read: the
-audience they build goes through the data store's read entry, which reads main's per-room rule
-(as a live read of each source room obeys it, `ChannelReadPolicy`) inside the read's own
-transaction and narrows the audience by it. A rename and its undo go through the change runner
-(`daimon.core.changes`), which decides from the tool's declaration, makes the change and
-journals it in one transaction, and lets only the person who made a change undo it. An audience
-that went stale before it was used is built again (`StaleRead`); the person never sees that as
-an error. While room permissions are changing (the directory does not hold main's facts as
-they stand: `MainMoved`) a call waits up to 3.5 s for them (`Retry`), then is refused with one
-sentence (`REFRESHING`). A read of copied history takes at most 15 s (`READ_DEADLINE_S`),
-building included, and ends in one `demo.read` log line.
+`CapabilityGateMiddleware` hides and refuses them where `demo_workspace` is Off, each build of
+the caller checks it again, and the server registers them only with a data store. Who asks and
+from which room come from the turn origin the call's signed session names
+(`get_session_turn_origin`), never from an argument, and only a turn a person started reads or
+changes anything. The tools decide nothing about who may read: the audience they build goes
+through the data store's read entry, which reads main's per-room rule (as a live read of each
+source room obeys it, `ChannelReadPolicy`) inside the read's own transaction and narrows the
+audience by it, and builds the caller again at the read's release. A rename and its undo go
+through the change runner (`daimon.core.changes`), which decides from the tool's declaration,
+makes the change and journals it in one transaction, and lets only the person who made a change
+undo it. An audience that went stale before it was used is built again (`StaleRead`); the
+person never sees that as an error. While room permissions are changing (the directory does
+not hold main's facts as they stand: `MainMoved`) a call waits up to 3.5 s for them (`Retry`),
+then is refused with one sentence (`REFRESHING`). A read of copied history takes at most 15 s
+(`READ_DEADLINE_S`), building included, and ends in one `demo.read` log line.
 """
 
 from __future__ import annotations
@@ -29,8 +30,9 @@ from typing import Literal
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.middleware.capability_gate import capability_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools._channel_policy import refuse_unreadable
+from daimon.adapters.mcp.tools._channel_policy import executing_agent, refuse_unreadable
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.core.audience import AudienceContext
 from daimon.core.changes import (
@@ -49,6 +51,7 @@ from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, 
 from daimon.data.read_tool import COPYING, NOT_COPIED_YET
 from daimon.data.store import MainMoved, StaleRead
 from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = [
@@ -65,6 +68,9 @@ __all__ = [
     "rename_for_caller",
     "undo_for_caller",
 ]
+
+READ_TOOL, RENAME_TOOL, UNDO_TOOL = "read_demo_records", "rename_demo_record", "undo_change"
+"""The tools' names, which Demo chat's switch is checked for (`caller_of`)."""
 
 NOTHING = "Nothing in the demo chat is readable for the person asking, here."
 NO_MATCH = "Nothing in the demo chat that the person asking may read here matches that."
@@ -141,18 +147,27 @@ def _supported(asked: AskedFrom) -> bool:
     return asked.platform == "discord" and (asked.thread_id is None or asked.public_thread)
 
 
-async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
+async def caller_of(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, conn: AsyncConnection | None = None
+) -> Caller | None:
     """The person and the place come from the turn origin the call's signed session names; the
     rooms they read come from the directory, and main's read rule for this place is attached
-    for the read to apply in its own transaction. None: no live turn, one in another workspace,
-    one its origin does not say a person started (a routine, a key, or no starter recorded), no
-    person, or a place the directory does not know. Only a Discord room or DM is built, and a
-    public thread, which reads as its room; a private thread, or one its origin does not record
-    as public, reads nothing, and so does every other path
+    for the read to apply in its own transaction, with this same build to run again at the
+    read's release. None: no live turn, one in another workspace, one its origin does not say
+    a person started (a routine, a key, or no starter recorded), no person, or a place the
+    directory does not know. Only a Discord room or DM is built, and a public thread, which
+    reads as its room; a private thread, or one its origin does not record as public, reads
+    nothing, and so does every other path
     (``test_an_origin_recorded_public_reads_as_its_room_and_one_recorded_private_reads_nothing``,
     ``test_each_origin_that_is_not_built_reads_nothing``). A place the directory supports but
     has no audience for reads nothing only while the directory holds main's facts as they
-    stand; otherwise it raises ``MainMoved``, as a read would."""
+    stand; otherwise it raises ``MainMoved``, as a read would.
+
+    Demo chat's switch is checked first, as the server checks ``tool`` before the call runs
+    (`capability_refusal`): Off raises its refusal. ``conn`` is the read's own connection at
+    its release, which the directory is read on; None builds on a connection of its own."""
+    if (refused := await capability_refusal(runtime, auth, tool, None)) is not None:
+        raise ToolError(refused)
     engine, ports = runtime.data_engine, runtime.demo
     if engine is None:
         return None
@@ -164,17 +179,18 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
         return None
     tenant_id = TenantId(origin.tenant_id)
     audience = await ports.build_audience(
-        engine, tenant_id, asked, now=ports.now(), clock=ports.clock
+        engine if conn is None else conn, tenant_id, asked, now=ports.now(), clock=ports.clock
     )
     if audience is None:
-        if _supported(asked):
+        # At a release the read is refused for it anyway, and its connection is taken.
+        if _supported(asked) and conn is None:
             await ports.check_directory(engine, tenant_id, clock=ports.now)
         return None
     # A stored day obeys the rule of the room it came from as a live read does. Who asks and
-    # from where (the verified origin, the executing agent, a hold) is settled here; the rules
-    # themselves are read again by the store's read entry, on the read's own connection inside
-    # its transaction. The directory's answer is not the caller's own live check in this call,
-    # so own-DM reach does not open a stored copy, and there is no reach to latch.
+    # from where (the verified origin, a hold) is settled here; the rules themselves are read
+    # again by the store's read entry, on the read's own connection inside its transaction.
+    # The directory's answer is not the caller's own live check in this call, so own-DM reach
+    # does not open a stored copy, and there is no reach to latch.
     asking = await ports.read_policy(
         runtime, auth, origin_context_id=str(origin.id), resolve_without_seals=True
     )
@@ -182,10 +198,19 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
     async def room_rule(conn: AsyncConnection, now: datetime) -> Callable[[RoomKey], bool]:
         with refuse_unreadable():
             policy = await ports.room_policy(conn, tenant_id, now=now)
-        read = replace(asking, policy=policy)
+        # The agent is looked up only while a rule reads it: one the policy read above did
+        # not need is looked up against the rule this read is judged by.
+        agent = asking.agent
+        if not agent.present:
+            agent = await executing_agent(runtime, auth, policy)
+        read = replace(asking, policy=policy, agent=agent)
         return lambda room: read.allows(*_room_place(room))
 
-    return Caller(engine, tenant_id, audience.asker, audience.with_room_rule(room_rule))
+    async def rebuild(conn: AsyncConnection) -> AudienceContext | None:
+        again = await caller_of(runtime, auth, tool, conn)
+        return None if again is None else again.audience
+
+    return Caller(engine, tenant_id, audience.asker, audience.with_rules(room_rule, rebuild))
 
 
 @dataclass
@@ -206,6 +231,7 @@ class _Builds:
     what it did."""
 
     ports: DemoPorts
+    tool: str
     start: float
     deadline: float | None
     tally: _Tally = field(default_factory=_Tally)
@@ -227,7 +253,7 @@ class _Builds:
         try:
             left = None if self.deadline is None else self.deadline - self.ports.clock()
             async with asyncio.timeout(left):
-                caller = await caller_of(runtime, auth)
+                caller = await caller_of(runtime, auth, self.tool)
                 answer = NOTHING if caller is None else await use(caller)
         except TimeoutError:
             if self.deadline is None:
@@ -295,6 +321,7 @@ async def _as_caller(
     auth: AuthIdentity,
     use: Callable[[Caller], Awaitable[str]],
     *,
+    tool: str,
     exhausted: str = MOVING,
     reads: bool = False,
 ) -> str:
@@ -312,7 +339,7 @@ async def _as_caller(
     an undo is never cut off mid-change."""
     ports = runtime.demo
     start = ports.clock()
-    builds = _Builds(ports, start, start + ports.deadline_s if reads else None)
+    builds = _Builds(ports, tool, start, start + ports.deadline_s if reads else None)
     try:
         while (answer := await builds.attempt(runtime, auth, use)) is None:
             if not await builds.waited():
@@ -353,7 +380,7 @@ async def read_for_caller(
             lines.insert(0, NOTHING)
         return "\n".join(lines)
 
-    return await _as_caller(runtime, auth, read, reads=True)
+    return await _as_caller(runtime, auth, read, tool=READ_TOOL, reads=True)
 
 
 def _number(raw: str) -> uuid.UUID | None:
@@ -390,7 +417,7 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
         )  # fmt: skip
         return _said(await runtime.demo.run_change(caller.engine, request))
 
-    return await _as_caller(runtime, auth, rename, exhausted=NOT_FOUND)
+    return await _as_caller(runtime, auth, rename, tool=RENAME_TOOL, exhausted=NOT_FOUND)
 
 
 async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) -> str:
@@ -408,7 +435,7 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
         )  # fmt: skip
         return _said(await runtime.demo.undo_change(caller.engine, request))
 
-    return await _as_caller(runtime, auth, undo, exhausted=NO_SUCH_RENAME)
+    return await _as_caller(runtime, auth, undo, tool=UNDO_TOOL, exhausted=NO_SUCH_RENAME)
 
 
 def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -456,6 +483,6 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """
         return await undo_for_caller(runtime, await caller_auth(ctx), change)
 
-    mcp.tool(read_demo_records)
-    mcp.tool(rename_demo_record)
-    mcp.tool(undo_change)
+    mcp.tool(read_demo_records, name=READ_TOOL)
+    mcp.tool(rename_demo_record, name=RENAME_TOOL)
+    mcp.tool(undo_change, name=UNDO_TOOL)

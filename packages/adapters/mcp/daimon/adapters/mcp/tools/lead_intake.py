@@ -21,8 +21,8 @@ from daimon.adapters.mcp.tools._channel_policy import (
     _AUDIENCE_UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
     _REACH_LATCH_MSG,  # pyright: ignore[reportPrivateUsage]
     _UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
-    _executing_agent,  # pyright: ignore[reportPrivateUsage]
     _running_hold,  # pyright: ignore[reportPrivateUsage]
+    executing_agent,
     load_channel_policy,
     require_channel_writable,
     turn_origin_place,
@@ -667,7 +667,7 @@ async def service(
     async def reads() -> AsyncIterator[CheckRead]:
         """One live reader (executing agent and hold) for a batch of reads."""
         live = await execution(None)
-        agent = await _executing_agent(runtime, auth, live.policy)
+        agent = await executing_agent(runtime, auth, live.policy)
         hold = await _running_hold(runtime, auth, live.policy, agent)
         origin = hold or (turn_origin_place(live.origins[0]) if live.origins else live.source_place)
         reader = LeadReader(

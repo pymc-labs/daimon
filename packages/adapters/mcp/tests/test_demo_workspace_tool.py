@@ -21,7 +21,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast, get_args
 
@@ -38,6 +38,7 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     MOVING,
     NO_MATCH,
     NOTHING,
+    READ_TOOL,
     REFRESHING,
     SEARCH_TOO_WIDE,
     caller_of,
@@ -49,10 +50,12 @@ from daimon.adapters.mcp.tools.demo_workspace import (
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
     AccessPolicyUnreadable,
+    AgentRule,
     ChannelRule,
     TenantAccessPolicy,
 )
-from daimon.core.audience import AudienceContext, room_holder
+from daimon.core.audience import AudienceContext, room_holder, scope
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.changes import (
     ALREADY_UNDONE,
     NO_SUCH_CHANGE,
@@ -78,8 +81,10 @@ from daimon.core.ids import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.domain import (
     AccountRow,
+    FeatureTarget,
     Role,
     TenantRow,
     TurnOriginRow,
@@ -88,8 +93,11 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.domain import (
     Platform as OriginPlatform,
 )
+from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_origin import turn_origin
+from daimon.data import read_tool
 from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.embed import Embedder
 from daimon.data.read_tool import (
@@ -102,6 +110,7 @@ from daimon.data.read_tool import (
     DemoRecord,
 )
 from daimon.data.store import (
+    RELEASE_INPUTS,
     Coverage,
     MainMoved,
     StaleRead,
@@ -123,6 +132,9 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
 from mcp import types as mt
+from mux.contracts.ids import ModelRef, Scope
+from mux.contracts.resources import AgentSpec
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -213,7 +225,7 @@ class FakeStore:
 
     async def build_audience(
         self,
-        engine: AsyncEngine,
+        bind: AsyncEngine | AsyncConnection,
         tenant_id: TenantId,
         asked: AskedFrom,
         *,
@@ -290,7 +302,14 @@ class FakeStore:
         )
 
 
-SETTINGS = Settings.model_validate({"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}})
+_DEPLOYMENT = {
+    "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
+    "data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"},
+}
+#: A deployment with a data store, where Demo chat is On unless a workspace turns it Off.
+SETTINGS = Settings.model_validate(_DEPLOYMENT | {"features": {"demo_workspace": "on"}})
+#: The same deployment with Demo chat Off unless a workspace turns it On.
+DEMO_OFF = Settings.model_validate(_DEPLOYMENT)
 
 
 @pytest_asyncio.fixture
@@ -308,11 +327,12 @@ def runtime(
     engine: AsyncEngine,
     ports: DemoPorts,
     embedder: Embedder | None = None,
+    settings: Settings = SETTINGS,
 ) -> McpRuntime:
     return McpRuntime(
         session_factory=sessionmaker,
         client=AsyncAnthropic(api_key="test"),
-        settings=SETTINGS,
+        settings=settings,
         deployment_default=DeploymentDefault(),
         data_engine=engine,
         data_embedder=embedder,
@@ -325,12 +345,20 @@ class Workspace:
     tenant: TenantRow
     members: dict[str, AccountRow]
 
-    def auth(self, name: str, session: str | None, platform: str = "discord") -> AuthIdentity:
-        """The call's identity, as a chat turn's token gives it."""
+    def auth(
+        self,
+        name: str,
+        session: str | None,
+        platform: str = "discord",
+        agent: str = AGENT,
+        **claims: object,
+    ) -> AuthIdentity:
+        """The call's identity, as a chat turn's token gives it, executing as ``agent``."""
         return auth_identity(
             self.members[name].id, self.tenant.id, role=Role.USER, platform=platform,
             chat_session_id=session,
-            chat_agent_id=derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT),
+            chat_agent_id=derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=agent),
+            **claims,
         )  # fmt: skip
 
 
@@ -364,14 +392,16 @@ async def asking(
     platform: str = "discord",
     started_by: TurnStarter | None = "person",
     public_thread: bool = False,
+    agent: str = AGENT,
 ) -> AsyncIterator[TurnOriginRow]:
-    """A live turn of ``name`` in ``place`` as a chat adapter records it: started by a person
-    unless ``started_by`` says otherwise (None: an origin that records no starter), in
-    ``thread`` if one is named, public only where ``public_thread`` records the platform's word
-    (false, the column's default, is also a row written before the field was recorded)."""
+    """A live turn of ``name`` in ``place`` as a chat adapter records it, answered by
+    ``agent``: started by a person unless ``started_by`` says otherwise (None: an origin that
+    records no starter), in ``thread`` if one is named, public only where ``public_thread``
+    records the platform's word (false, the column's default, is also a row written before the
+    field was recorded)."""
     async with turn_origin(
         sessionmaker, tenant_id=ws.tenant.id, account_id=ws.members[name].id, platform=platform,
-        parent_channel_id=place, thread_id=thread or place, responder_ma_agent_id=AGENT,
+        parent_channel_id=place, thread_id=thread or place, responder_ma_agent_id=agent,
         responder_name="daimon", role=Role.USER, chat_session_id=session, sender_foreign=False,
         shared_channel=False, started_by=started_by, public_thread=public_thread,
     ) as origin:  # fmt: skip
@@ -787,6 +817,197 @@ async def test_main_limiting_a_room_binds_the_next_read_on_the_stores_connection
     assert answers == [everything, everything[:2], everything[:2]]
 
 
+@dataclass(frozen=True)
+class Rig:
+    """The stored world as one case of the release test changes it: main's sessions, the
+    store's world, the server's people, its agent's name, and the store's login apart from
+    the read's own connection."""
+
+    main: async_sessionmaker[AsyncSession]
+    world: World
+    ws: Workspace
+    agent: str
+    directory: AsyncEngine
+
+    async def policy(self, policy: TenantAccessPolicy) -> None:
+        async with self.main.begin() as session:
+            await set_access_policy(session, tenant_id=self.ws.tenant.id, policy=policy)
+
+    async def feature(self, key: str, value: str | None) -> None:
+        """Set ``key`` at the workspace, or clear it there (None) so it inherits."""
+        target = FeatureTarget("workspace")
+        async with self.main.begin() as session:
+            if value is None:
+                await clear_feature_value(
+                    session, tenant_id=self.ws.tenant.id, target=target, key=key
+                )
+            else:
+                await set_feature_value(
+                    session, tenant_id=self.ws.tenant.id, target=target, key=key, value=value,
+                    set_by=None, surface="chat",
+                )  # fmt: skip
+
+    async def main_state(self, sql: str, **params: object) -> None:
+        for statement in sql.split("; "):
+            await self.world.as_owner(
+                f"{statement} WHERE tenant_id = :t", {"t": self.world.tenant_id, **params}
+            )
+
+
+async def _team_narrow(rig: Rig) -> None:
+    """Main's facts say team is narrow, which only the audience hold makes a limit."""
+    rooms = {
+        str(201 + n): StoredRoom(RoomFacts(contained=n == 0, narrow=n == 0)) for n in range(12)
+    }
+    rooms[ALICES_DM] = StoredRoom(RoomFacts(contained=False, narrow=False))
+    async with rig.main.begin() as session:
+        await publish_facts(
+            session, tenant_id=rig.ws.tenant.id, rooms=rooms, now=NOW,
+            fresh_until=NOW + timedelta(hours=1),
+        )  # fmt: skip
+    await rig.world.main_publishes(fresh_until=None)
+
+
+@dataclass(frozen=True)
+class Change:
+    """A change of one input of a read, committed after the read's content and before its
+    release: alice, asking in ``place``, may no longer read team's day, or Demo chat is Off
+    for her. ``before`` sets up what it changes. Demo chat starts On at the workspace, or at
+    the deployment with no workspace value where ``deployment_on``."""
+
+    commit: Callable[[Rig], Awaitable[None]]
+    before: Callable[[Rig], Awaitable[None]] | None = None
+    deployment_on: bool = False
+    place: str = ALICES_DM
+
+
+async def _team_removed(rig: Rig) -> None:
+    """The directory's own login removes team, on a connection of its own."""
+    async with rig.directory.begin() as conn:
+        await scope(conn, rig.world.tenant_id)
+        await conn.execute(text("DELETE FROM dir_rooms WHERE room_key = :r"), {"r": WORLD.team})
+
+
+#: Each input of ``RELEASE_INPUTS``, by how a case changes it. A new input fails at collection
+#: until it has a case here.
+RELEASE_CHANGES: dict[str, dict[str, Change]] = {
+    "directory": {"team removed": Change(_team_removed)},
+    "main_mark": {
+        "a change folded in place": Change(
+            lambda rig: rig.main_state("UPDATE discord_audience_state SET changes = changes + 1")
+        )
+    },
+    "main_withdrawal": {
+        "a withdrawal and a recovery": Change(
+            lambda rig: rig.main_state(
+                "UPDATE discord_audience_state SET complete = false, generation = generation + 1; "
+                "UPDATE discord_audience_state SET complete = true, generation = generation + 1"
+            )
+        )
+    },
+    "main_freshness": {
+        "past fresh_until": Change(
+            lambda rig: rig.main_state("UPDATE discord_audience_state SET fresh_until = :f", f=NOW)
+        )
+    },
+    "channel_rules": {"team inside": Change(lambda rig: rig.policy(TEAM_INSIDE))},
+    "own_readers": {
+        "team, asked in, kept to its own agents": Change(
+            lambda rig: rig.policy(
+                TenantAccessPolicy(channel_rules={TEAM: ChannelRule(readers="own", writers="own")})
+            ),
+            place=TEAM,
+        )
+    },
+    "agent_rules": {
+        "the agent made another room's own": Change(
+            lambda rig: rig.policy(
+                TenantAccessPolicy(
+                    channel_rules={"299": ChannelRule(readers="own", writers="own")},
+                    agent_rules={rig.agent: AgentRule(runs_in=("299",))},
+                )
+            )
+        )
+    },
+    "audience_hold": {
+        "turned on": Change(lambda rig: rig.feature("audience_hold", "on"), before=_team_narrow)
+    },
+    "demo_workspace": {
+        "the workspace's On set Off": Change(lambda rig: rig.feature("demo_workspace", "off")),
+        "no workspace value, then Off": Change(
+            lambda rig: rig.feature("demo_workspace", "off"), deployment_on=True
+        ),
+        "the workspace's On cleared to the deployment's Off": Change(
+            lambda rig: rig.feature("demo_workspace", None)
+        ),
+    },
+}
+RELEASE_CASES = [(name, case) for name in RELEASE_INPUTS for case in RELEASE_CHANGES[name]]
+
+
+@pytest.mark.parametrize(
+    ("name", "case"),
+    [*RELEASE_CASES, ("", "nothing")],
+    ids=[*map("/".join, RELEASE_CASES), "nothing"],
+)
+async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
+    store_db: DataDb, monkeypatch: pytest.MonkeyPatch, name: str, case: str
+) -> None:
+    """Everything real, through the tool: alice asks in her DM, or in team, executing as a
+    self-hosted agent, and reads team's day among hers. Each input of who may read what is
+    changed after the read's content and before its release, and the read releases nothing:
+    the tool, building once, says the history was changing, or that room permissions are, or
+    gives Demo chat's refusal. With nothing changed she reads all three days."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store, directory = store_db.engine(connections=1), store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    change = RELEASE_CHANGES[name][case] if name else None
+    try:
+        ws, world = await _stored_world(main, store, owner)
+        agent = await SelfHostedAgents(main).create(
+            Scope(tenant_id=str(ws.tenant.id), account_id=str(ws.members["alice"].id),
+                  principal_id="test", authorization_id="test"),
+            AgentSpec(name="local-agent", model=ModelRef(provider="selfhosted", id="m")),
+            key="local-agent",
+        )  # fmt: skip
+        rig = Rig(main, world, ws, "local-agent", directory)
+        deployment_on = change is not None and change.deployment_on
+        if not deployment_on:
+            await rig.feature("demo_workspace", "on")
+        if change is not None and change.before is not None:
+            await change.before(rig)
+        settings = SETTINGS if deployment_on else DEMO_OFF
+        real = read_tool._read  # pyright: ignore[reportPrivateUsage]
+
+        async def then_change(conn: AsyncConnection, *args: object) -> DemoRead:
+            got = await real(conn, *args)  # type: ignore[arg-type]
+            assert "team 2026-12-05" in [r.title for r in got.records], "let in to team's day"
+            if change is not None:
+                await change.commit(rig)
+            return got
+
+        monkeypatch.setattr(read_tool, "_read", then_change)
+        rt = runtime(
+            main, store, DemoPorts(now=lambda: NOW, retry=Retry(attempts=1)), settings=settings
+        )
+        place = ALICES_DM if change is None else change.place
+        async with asking(main, ws, "alice", place, "s-alice", agent=agent.ref.id):
+            auth = ws.auth("alice", "s-alice", agent=agent.ref.id, anthropic_disabled=True)
+            try:
+                answer = await read_for_caller(rt, auth)
+            except ToolError as refused:
+                answer = str(refused)
+    finally:
+        for engine in (owner, store, directory):
+            await engine.dispose()
+    if change is None:
+        assert titles(answer) == ["alice-dm 2026-12-05", "general 2026-12-05", "team 2026-12-05"]
+    elif name == "demo_workspace":
+        assert answer.startswith("Demo chat is turned off here")
+    else:
+        assert answer in (MOVING, REFRESHING)
+
+
 async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     """Everything real, with the made-up embedder. The words to look for are the only thing
     the caller adds: who asks and from where still come from the turn origin. alice, in her
@@ -934,7 +1155,7 @@ type Rooms = tuple[RoomKey, frozenset[HolderKey], tuple[frozenset[HolderKey], ..
 async def _rooms_of(rt: McpRuntime, auth: AuthIdentity, store: AsyncEngine) -> Rooms | None:
     """What ``caller_of`` gives the call: the place, the rooms main's read rule leaves the
     asker from there, and the readers every record must suit."""
-    caller = await caller_of(rt, auth)
+    caller = await caller_of(rt, auth, READ_TOOL)
     if caller is None:
         return None
     audience = caller.audience
@@ -1003,7 +1224,10 @@ async def test_an_origin_recorded_public_reads_as_its_room_and_one_recorded_priv
                 async with asking(main, ws, "alice", parent, session, thread=thread,
                                   public_thread=public):  # fmt: skip
                     auth = ws.auth("alice", session)
-                    assert (await caller_of(rt, auth) is None) is not public, (kind, public)
+                    assert (await caller_of(rt, auth, READ_TOOL) is None) is not public, (
+                        kind,
+                        public,
+                    )
                     answers[kind, public] = await read_for_caller(rt, auth)
     finally:
         await owner.dispose()

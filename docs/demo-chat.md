@@ -14,9 +14,9 @@ workspace. With it off, nothing is copied for that workspace and no agent reads 
 A person reads a copied day only when they can read its room in Discord, with its whole
 history. The agent reads with the rights of the person who asked, never its own.
 
-Each answer is checked once more just before the agent gets it. A change to room
-permissions or to a [channel rule](permissions.md#channel-rules) that Daimon saved before that check stops
-the answer. While permissions are still changing, the agent says to try again in a few
+Each answer is checked once more just before the agent gets it. A change saved before that
+check stops the answer: to room permissions, to a
+[channel rule](permissions.md#channel-rules), or turning Demo chat off. While permissions are still changing, the agent says to try again in a few
 seconds. A change saved after that check does not take back an answer already given. A
 question that takes more than 15 seconds returns nothing and asks for a shorter period.
 

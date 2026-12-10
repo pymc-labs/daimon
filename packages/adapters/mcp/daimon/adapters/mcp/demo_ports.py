@@ -70,11 +70,12 @@ class ReadPolicy(Protocol):
 
 
 class BuildAudience(Protocol):
-    """The asker's audience in a place, from the directory (`build_audience`)."""
+    """The asker's audience in a place, from the directory (`build_audience`), read on an
+    engine or on a read's own connection."""
 
     async def __call__(
         self,
-        engine: AsyncEngine,
+        bind: AsyncEngine | AsyncConnection,
         tenant_id: TenantId,
         asked: AskedFrom,
         *,

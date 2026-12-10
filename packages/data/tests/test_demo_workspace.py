@@ -24,7 +24,7 @@ from daimon.core.channel_audience import mode_from_rows
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import Platform, RoomKey
 from daimon.data.read_tool import MAX_RECORDS, read_demo_records
-from daimon.data.store import RECORDS_VIEW, StaleRead, load_room_policy, read_for
+from daimon.data.store import StaleRead, load_room_policy
 from daimon.testing.data_world import DataDb, World
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
@@ -459,6 +459,22 @@ def mains_rule(world: World, place: RoomKey, read_in: list[object] | None = None
     return rule
 
 
+async def ruled(
+    world: World, login: str, place: RoomKey, read_in: list[object] | None = None
+) -> AudienceContext:
+    """``login``'s audience in ``place`` under main's per-room rule (``mains_rule``), built
+    again on the read's own connection at its release, as the tools build it."""
+    rule = mains_rule(world, place, read_in)
+
+    async def build(bind: AsyncEngine | AsyncConnection) -> AudienceContext | None:
+        built = await build_audience(bind, world.tenant_id, asked(login, place), now=NOW)
+        return None if built is None else built.with_rules(rule, build)
+
+    audience = await build(world.engine)
+    assert audience is not None
+    return audience
+
+
 async def test_the_store_login_reads_mains_room_rules_inside_the_reads_transaction(
     world: World, owner: AsyncEngine
 ) -> None:
@@ -490,10 +506,7 @@ async def test_the_store_login_reads_mains_room_rules_inside_the_reads_transacti
     read_in: list[object] = []
     shown: dict[RoomKey, list[str]] = {}
     for place in (WORLD.team, DM["alice"]):
-        audience = await audience_of(world, "alice", place)
-        assert audience is not None
-        rule = mains_rule(world, place, read_in)
-        got = await read_demo_records(world.engine, audience.with_room_rule(rule))
+        got = await read_demo_records(world.engine, await ruled(world, "alice", place, read_in))
         shown[place] = sorted(r.title for r in got)
     assert "team 2026-12-05" in shown[WORLD.team]
     assert "team 2026-12-05" not in shown[DM["alice"]]
@@ -501,27 +514,3 @@ async def test_the_store_login_reads_mains_room_rules_inside_the_reads_transacti
     # Once as each read opens, before it wrote anything, and again at its release, in it.
     assert read_in[::2] == [None, None], "read in the read's transaction, before it wrote"
     assert None not in read_in[1::2], "read again in the read's transaction at its release"
-
-
-async def test_a_room_rule_restricted_while_a_read_runs_refuses_it_at_release(
-    world: World, owner: AsyncEngine
-) -> None:
-    """Main's per-room rules are read again at the read's release: a rule committed while the
-    read runs that hides a room it read from the place asked in refuses what it read, as a
-    move of main's facts does. Main's rules move neither main's mark nor the directory."""
-    from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
-    from daimon.core.stores.access_policy import set_access_policy
-    from sqlalchemy.ext.asyncio import AsyncSession
-
-    await stored(world)
-    audience = await audience_of(world, "alice", WORLD.team)
-    assert audience is not None
-    ruled = audience.with_room_rule(mains_rule(world, WORLD.team))
-    general = WORLD.general.rsplit(":", 1)[1]
-    with pytest.raises(StaleRead):
-        async with world.engine.begin() as conn, read_for(conn, ruled, clock=ruled.use_time):
-            shown = await conn.scalar(text(f"SELECT count(*) FROM {RECORDS_VIEW}"))
-            assert shown == len(TEAMS)
-            async with AsyncSession(owner) as main, main.begin():
-                inside = TenantAccessPolicy(channel_rules={general: ChannelRule(readers="inside")})
-                await set_access_policy(main, tenant_id=world.tenant_id, policy=inside)

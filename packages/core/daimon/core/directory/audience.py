@@ -15,7 +15,8 @@ whether the directory still holds main's facts is the read's fence (``daimon.dat
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -29,7 +30,7 @@ from daimon.core.ids import (
     discord_room,
     person_identity,
 )
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = ["AskedFrom", "build_audience"]
 
@@ -60,8 +61,18 @@ def _discord_ids(asked: AskedFrom) -> bool:
     return asked.platform == "discord" and all(part.isdigit() for part in ids)
 
 
+@asynccontextmanager
+async def _on(bind: AsyncEngine | AsyncConnection) -> AsyncGenerator[AsyncConnection]:
+    """``bind`` itself when it is a connection, else a transaction of its own on the engine."""
+    if isinstance(bind, AsyncConnection):
+        yield bind
+        return
+    async with bind.begin() as conn:
+        yield conn
+
+
 async def build_audience(
-    engine: AsyncEngine,
+    bind: AsyncEngine | AsyncConnection,
     tenant_id: TenantId,
     asked: AskedFrom,
     *,
@@ -78,13 +89,15 @@ async def build_audience(
     ``test_a_private_thread_reads_nothing``).
 
     ``now`` is taken by the caller just before the call; the audience's own clock starts here,
-    before any read, so its time of use never lags the time it was built at."""
+    before any read, so its time of use never lags the time it was built at. ``bind`` is an
+    engine, read in a transaction of its own, or a connection, read in the caller's
+    transaction: a read's own at its release, which takes no second connection from the pool."""
     built = clock()
     if not _discord_ids(asked):
         return None
     asker = person_identity("discord", asked.guild, asked.user_id)
     place = asked.place()
-    async with engine.begin() as conn:
+    async with _on(bind) as conn:
         generation = await directory_generation(conn, tenant_id)
         facts = await room_facts(conn, tenant_id, place)
         if facts is None or not (facts.readers or facts.populations):

@@ -266,7 +266,7 @@ async def require_channel_writable(
         raise ToolError(_WRITERS_NONE_MSG)
     if not any_own_readers(policy) and (place.own_dm or not any_agent_rules(policy)):
         return
-    agent = agent if agent is not None else await _executing_agent(runtime, auth, policy)
+    agent = agent if agent is not None else await executing_agent(runtime, auth, policy)
     # A running turn's hold only narrows: it never grants what `origin` would not.
     running = await _running_hold(runtime, auth, policy, agent)
     hold = home_hold(policy, agent, running) if running else None
@@ -355,7 +355,7 @@ def _is_requesters_own_dm(channel_id: str) -> bool:
     return channel_id.startswith("D") or channel_id.startswith("a:")
 
 
-async def _executing_agent(
+async def executing_agent(
     runtime: McpRuntime, auth: AuthIdentity, policy: TenantAccessPolicy
 ) -> AgentRef:
     """The agent this call executes as, for its agent rule (`executing_agent_ref`).
@@ -438,7 +438,7 @@ async def require_dm_recipient_allowed(
     if not _restricted(auth) and auth.chat_agent_id is None and auth.agent_id is None:
         return
     policy = await load_channel_policy(runtime, auth)
-    agent = await _executing_agent(runtime, auth, policy)
+    agent = await executing_agent(runtime, auth, policy)
     decision = authorize(
         policy,
         subject=mcp_subject(auth),
@@ -619,7 +619,7 @@ async def _held_refusal(
     policy = await load_channel_policy(runtime, auth)
     if not credential_held and not (any_own_readers(policy) or any_agent_rules(policy)):
         return None
-    agent = await _executing_agent(runtime, auth, policy)
+    agent = await executing_agent(runtime, auth, policy)
     held = (
         await _running_hold(runtime, auth, policy, agent)
         or origin
@@ -809,9 +809,7 @@ async def load_read_policy(
     """
     policy = await load_channel_policy(runtime, auth)
     agent = (
-        await _executing_agent(runtime, auth, policy)
-        if any_own_readers(policy)
-        else AgentRef.none()
+        await executing_agent(runtime, auth, policy) if any_own_readers(policy) else AgentRef.none()
     )
     if auth.hold is not None:
         # The credential is the authority: a named origin can neither widen nor

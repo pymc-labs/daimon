@@ -14,9 +14,10 @@ again.
 (``AudienceContext``) only while the directory was written for main's current facts and those
 are usable (``main_set``), binds the context to main's mark, which every statement of the read
 checks (``DA003`` once it moves: ``MainMoved``), and checks main's facts again before it
-releases what was read (``check_release``). Both checks take a clock and sample it after
-their statement. ``open_generic`` opens a context with no mark, for a source that is not
-Discord's; the database refuses one that names a Discord source or a room.
+releases what was read (``check_release``), then works the audience out again. Both checks of
+main's facts take a clock and sample it after their statement. ``open_generic`` opens a
+context with no mark, for a source that is not Discord's; the database refuses one that names
+a Discord source or a room.
 """
 
 from __future__ import annotations
@@ -328,10 +329,8 @@ async def check_release(conn: AsyncConnection, *, clock: Callable[[], datetime])
     """Main's facts once more, after the read's last query and before anything it read is
     released: the statement checks the context as every one of the read does, and gives main's
     ``fresh_until``; then the clock. Raises ``MainMoved`` when main's mark moved or its facts
-    lapsed before this check, or the context has no mark of main's. With main's per-room rule
-    read after it (``read_for``), this is the read's last check: a loss of access that Daimon
-    recorded before it is honoured, a ``channel_rules`` change among them. One recorded while
-    that last check runs, or after it, does not recall that one answer."""
+    lapsed before this check, or the context has no mark of main's. With the audience worked
+    out again after it (``read_for``), this is the read's last check."""
     row = await first_row(
         conn, _Release, "SELECT bound, fresh_until FROM data.ctx_main_fresh_until()", {}
     )
@@ -353,43 +352,71 @@ async def check_directory(
         await main_set(conn, tenant_id, generation=None, clock=clock)
 
 
+#: Each input of who may read what that a read's release works out again, as ``read_for``'s
+#: list names them: a change of any of them committed after a read opens and before its last
+#: check refuses the read. A test changes each one there
+#: (``test_a_change_of_any_input_between_open_and_release_refuses_the_read``).
+RELEASE_INPUTS: tuple[str, ...] = (
+    "directory",
+    "main_mark",
+    "main_withdrawal",
+    "main_freshness",
+    "channel_rules",
+    "own_readers",
+    "agent_rules",
+    "audience_hold",
+    "demo_workspace",
+)
+
+
+async def _decided(
+    conn: AsyncConnection, audience: AudienceContext, clock: Callable[[], datetime]
+) -> AudienceContext:
+    """``audience`` narrowed by main's per-room rule, read on this connection now; as it is
+    when it carries none."""
+    rule = audience.room_rule
+    return audience if rule is None else audience.narrowed(await rule(conn, clock()))
+
+
 @asynccontextmanager
 async def read_for(
     conn: AsyncConnection, audience: AudienceContext, *, clock: Callable[[], datetime]
 ) -> AsyncGenerator[None]:
-    """Read as ``audience`` inside the block, in this transaction, and check main's facts
-    again when the block ends without raising, before what it read leaves the read.
+    """Read as ``audience`` inside the block, in this transaction, and decide again when the
+    block ends without raising, before what it read leaves the read.
 
     Opens only under ``main_set``, whose check is a safety check (see there); then main's
     per-room rule, when the audience carries one, is read on this connection, just before what
     it may see is worked out, and the context is bound to main's mark and the audience's
     directory generation, so a move of either makes any statement of the read raise. The
     last check runs after the block's last statement, ``return`` included: main's facts
-    (``check_release``), then, back at the login's own role, where the block ends, main's
-    per-room rule read again, which raises ``StaleRead`` when it now hides a room the read was
-    let in to. A loss of access that Daimon recorded before the last check of a read is
-    honoured, a ``channel_rules`` change among them. One recorded while that last check runs,
-    or after it, does not recall that one answer.
+    (``check_release``), then, back at the login's own role, the whole decision again: the
+    audience's ``rebuild``, the way its caller first built it, narrowed by its own per-room
+    rule read on this connection. It raises ``StaleRead`` unless that may read all the read
+    was let in to (``AudienceContext.reads_within``). A loss of access that Daimon recorded
+    before the last check of a read is honoured, a ``channel_rules`` change or the Demo chat
+    switch turned off among them. One recorded while that last check runs, or after it, does
+    not recall that one answer.
 
-    What decides who reads which room, and what holds it to the read:
+    What decides who reads which room, and what holds it to the read (``RELEASE_INPUTS``):
 
     - Discord's rooms, members and permissions, through the directory: a publication moves
       the directory generation, which every statement checks.
     - Main's room facts and the role lists behind them: moving them moves main's mark or
       withdrawal count, which every statement checks; their freshness is checked at the open
       and at the release.
-    - Main's per-room rule (``channel_rules``, ``category_rules``, ``agent_rules``, the
-      audience hold): a change moves nothing a statement checks, so it is read at the open
-      and again at the release.
+    - Main's per-room rule (``channel_rules``, readers ``own`` among them, ``agent_rules`` with
+      the executing agent, the audience hold) and the Demo chat switch (``demo_workspace``): a
+      change moves nothing a statement checks; the release reads each again in the rebuild.
+      ``category_rules`` limit who may write in a room, not who reads it, so no read reads
+      them.
     - The asker, the place and whether a thread is public: the turn's recorded origin, fixed
       for the turn. A thread made private later has fewer readers, all of whom read its room.
-    - The caller's credential (who it is, a hold, the executing agent): fixed for the call,
-      as for a live read in the same call.
+    - The caller's credential (who it is, a hold): fixed for the call, as for a live read in
+      the same call.
     - A day hidden by a mark, or a room not yet open: each statement's row policy."""
     state = await main_set(conn, audience.tenant_id, generation=audience.generation, clock=clock)
-    rule = audience.room_rule
-    if rule is not None:
-        audience = audience.narrowed(await rule(conn, clock()))
+    audience = await _decided(conn, audience, clock)
     content = await content_epoch(conn, audience.tenant_id)
     visible = await visible_to(
         conn, audience.tenant_id, audience.held, with_readers=audience.room_readers
@@ -405,8 +432,11 @@ async def read_for(
     yield
     await check_release(conn, clock=clock)
     await conn.execute(text("RESET ROLE"))
-    if rule is not None and audience.narrowed(await rule(conn, clock())).held != audience.held:
-        raise StaleRead("main's per-room rule hides a room the read was let in to")
+    if audience.rebuild is None:
+        return
+    again = await audience.rebuild(conn)
+    if again is None or not audience.reads_within(await _decided(conn, again, clock)):
+        raise StaleRead("worked out again, the audience no longer reads all the read was let in to")
 
 
 _HOLD_SOURCE = text("SELECT 1 FROM data.sources WHERE tenant_id = :t AND id = :s FOR SHARE")
