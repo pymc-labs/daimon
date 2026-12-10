@@ -1,1 +1,0 @@
-- **A busy database no longer pauses a server's copy for 10 minutes.** A copy run that stopped at its time limit had a tenth of a second to give the server back. On a slow database that failed, and no worker copied the server for 10 minutes. Giving it back now has the same few seconds as a run's first step, and so do the Discord rate limits the copy records.

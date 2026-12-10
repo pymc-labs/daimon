@@ -46,8 +46,9 @@ What the copy holds (a message deleted, a day hidden, a room the copy lost) is a
 statement that read it. How soon a change to room permissions takes effect is in
 [Permissions](permissions.md#channel-rules).
 
-While permissions are still changing, the agent says to try again in a few seconds. A question
-that passes its 15 seconds returns nothing and asks for a shorter period.
+While room permissions are changing, the agent checks them again for up to 3.5 seconds. If they
+are still changing, it says it can't search yet and to try again once the changes finish. A
+question that passes its 15 seconds returns nothing and asks for a shorter period.
 
 A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
 
@@ -139,8 +140,8 @@ names, the member directory, answers already given, logs or backups. Postgres ke
 versions of changed rows until vacuum removes them, which autovacuum does on its own schedule.
 A backup keeps the name until your backup retention deletes that backup.
 
-When days were copied before this release, or a purge stopped part way, the scrub refuses and
-prints the commands that fix it.
+When some stored days do not record who they name, or a purge stopped part way, the scrub
+refuses and prints the commands that fix it.
 
 When a person deletes their Daimon account, the copy worker scrubs them from their
 workspace's copy on its own. Until it does, no read or search shows a day that names them, or

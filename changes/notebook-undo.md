@@ -1,1 +1,0 @@
-- **A notebook a person published read-only can be taken down by asking the agent to undo it.** Undo works for 30 days where Daimon has its data store, takes down only the version that was published, and never brings back an earlier one. Notebooks a routine or a key published, and editable ones, have no Undo.
