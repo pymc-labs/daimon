@@ -31,8 +31,8 @@ it stops before changing anything, with one line per source, for example::
     SELECT id FROM data.records WHERE source_id = '5f0c...' AND NOT (<the test>). Delete them,
     then run the upgrade again. To copy those days from Discord again, run `daimon sources
     retire --guild 9000...`, then `daimon sources resume --guild 9000...`. Nobody can read it
-    until you publish it again. Publish it when it is up to date: `daimon sources publish
-    --guild 9000...`.
+    until you publish it again, and then each room only once its own copy is done: `daimon
+    sources publish --guild 9000...`.
 
 After it, no stored day fails the test and none can be written. A trigger does not run on rows
 written with triggers off: loaded by a restore with `--disable-triggers`, or loaded or updated
@@ -190,8 +190,8 @@ def _stop_on_unplaced() -> None:
             f"SELECT id FROM data.records WHERE source_id = '{source}' AND NOT ({test}). "
             "Delete them, then run the upgrade again. To copy those days from Discord again, "
             f"run `daimon sources retire --guild {server}`, then `daimon sources resume --guild "
-            f"{server}`. Nobody can read it until you publish it again. Publish it when it is "
-            f"up to date: `daimon sources publish --guild {server}`."
+            f"{server}`. Nobody can read it until you publish it again, and then each room "
+            f"only once its own copy is done: `daimon sources publish --guild {server}`."
             for source, server, count in found
         )
     )

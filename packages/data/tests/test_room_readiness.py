@@ -1294,7 +1294,10 @@ async def test_the_upgrade_stops_on_a_stored_day_that_does_not_name_its_place(
                 await migrate(data_template, name, "upgrade", data_template.revision)
             # Row security hides the days from the logins the operator otherwise uses.
             assert "as a database superuser" in str(stopped.value)
-            assert f"up to date: `daimon sources publish --guild {GUILD}`" in str(stopped.value)
+            assert (
+                "Nobody can read it until you publish it again, and then each room only once its "
+                f"own copy is done: `daimon sources publish --guild {GUILD}`."
+            ) in str(stopped.value)
             await su.execute(
                 text(
                     "DELETE FROM data.records WHERE NOT payload ? 'channel' OR payload->>'day' = 'x'"
