@@ -3,9 +3,11 @@ the code, and no answer that waiting will not change says to try again.
 
 The refusals are found by walking what the tools call, resolved through each function's own
 module: every `ToolError` (a `ToolFailedForNow` included) and every `Answer` the tools can
-reach, the shared policy readers among them, each notice they return as it is, and every
-refusal the capability gate returns. An answer's reason is a constant or a local name, whose
-every assignment gives its values.
+reach, the shared policy readers among them, each notice they return as it is or answer with
+when they cannot build (`Built`), and every refusal the capability gate returns. An answer's
+reason is a constant or a local name, whose every assignment gives its values. An add-on's read
+is walked too, since it shares the caller's build and the receipt; its own words are listed
+apart (`ADDON_OWN`).
 """
 
 from __future__ import annotations
@@ -25,9 +27,9 @@ from typing import Literal, NamedTuple, TypeAliasType, get_args, get_origin
 import pytest
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.middleware import capability_gate
-from daimon.adapters.mcp.tools import demo_refusals, demo_workspace
+from daimon.adapters.mcp.tools import addons, demo_refusals, demo_workspace
 from daimon.adapters.mcp.tools.demo_refusals import CLASSES, WORDS, Reason, refused
-from daimon.adapters.mcp.tools.demo_workspace import READ_TOOL, Answer
+from daimon.adapters.mcp.tools.demo_workspace import READ_TOOL, Answer, Built
 from daimon.data.copy.stop import Credentials, CredentialStopped, stop_of
 from daimon.data.read_tool import copy_state
 from daimon.data.store import Cause
@@ -40,6 +42,7 @@ _TOOLS = (
     demo_workspace.read_for_caller,
     demo_workspace.rename_for_caller,
     demo_workspace.undo_for_caller,
+    addons.read_addon,
 )
 _PORTS = {f.name: getattr(DemoPorts(), f.name) for f in dataclasses.fields(DemoPorts)}
 
@@ -60,18 +63,31 @@ PASSED_ON = {
 GATE: dict[str, Reason] = {
     "_unset_refusal(tool, key)": "not_set_up",
     "_UNREADABLE": "switch_unreadable",
-    "_refusal(tool, key)": "switch_off",
+    "off_refusal(tool, key)": "switch_off",
+    "_elsewhere_refusal(tool, key)": "elsewhere",
 }
 #: Each notice a tool returns as it is, by `module.function: its name`, and its reason.
 RETURNED: dict[str, Reason] = {
-    "demo_workspace.too_wide: SEARCH_TOO_WIDE": "too_wide",
+    "demo_workspace.read_for_caller: SEARCH_TOO_WIDE": "too_wide",
+    "receipted.receipted: NOT_RECORDED": "not_recorded",
     "demo_workspace.attempt: POLICY_UNREADABLE": "policy_unreadable",
     "demo_workspace.read_for_caller: NOT_A_PERIOD": "not_a_period",
 }
 #: Notices returned as they are that refuse no read, and why.
 NOT_A_READ = {
     "demo_workspace.rename_for_caller: NOT_FOUND": "a rename's answer for a day it cannot find",
-    "demo_workspace.undo_for_caller: NO_SUCH_RENAME": "an undo's answer for a change it cannot find",
+    "demo_workspace.undo_for_caller: NO_SUCH": "an undo's answer for a change it cannot find",
+}
+#: An add-on read's own answers and refusals, and why each stays out of the table: the table
+#: classes what copied history answers; an add-on read shares its caller's build and receipt
+#: (`as_caller`, `receipted`) and answers in its own words (`addons`).
+ADDON_OWN = {
+    "addons._read: CHANGED": "who may read the add-on's items changed during the fetch",
+    "addons.read_addon: CHANGED": "the same, once the builds ran out",
+    "addons.read_addon: NOTHING_HERE": "no caller, or nothing the add-on found is readable here",
+    'addons._arguments: f"{tool.name} can\'t take these arguments: {problems}."': (
+        "the agent's arguments the add-on's tool cannot take, which the agent repairs"
+    ),
 }
 #: An `Answer`'s reason that is neither a constant nor a local name, and where its values
 #: are checked.
@@ -93,6 +109,7 @@ STOPS_NO_READ_NAMES: tuple[object, ...] = (CredentialStopped, Credentials, stop_
 CODE_NAMES_KEPT: dict[Reason, str] = {
     "switch_off": "the gate's words for every gated tool name the tool; older than this table",
     "not_set_up": "the same",
+    "elsewhere": "the same",
 }
 #: The one answer that sends to a person and may still say to try again: an error the tool
 #: did not expect most often passes, and one that keeps failing needs whoever runs Daimon.
@@ -193,10 +210,18 @@ def _reached() -> Iterator[tuple[_Reached, ast.Call, type]]:
 
 def _returned() -> dict[str, str]:
     """Each notice the tools return as it is, by `module.function: its name`, and its words:
-    a name or an attribute that names a string, alone or as a branch of the value returned."""
+    a name or an attribute that names a string, alone or as a branch of the value returned, or
+    given to `Built` as the words for a call that cannot build."""
     found: dict[str, str] = {}
     for at in _functions():
         for node in ast.walk(at.tree):
+            if isinstance(node, ast.Call) and Built in _resolve(node.func, at):
+                # The words a call answers with when it cannot build (`Built`).
+                for kw in node.keywords:
+                    if kw.arg in ("refused", "exhausted", "late"):
+                        for words in _resolve(kw.value, at):
+                            if isinstance(words, str):
+                                found[at.key(kw.value)] = words
             if not isinstance(node, ast.Return) or node.value is None:
                 continue
             for part in _branches(node.value):
@@ -322,9 +347,11 @@ def test_every_reason_the_code_gives_is_classed_and_every_notice_belongs_to_one(
     }
     lasting = {refused(c, lasting=True) for c in causes}  # type: ignore[arg-type]
     errors = set(_errors())
-    assert errors == set(SITES) | set(PASSED_ON), "class each error the tools can reach"
+    own = set(ADDON_OWN)
+    assert errors - own == set(SITES) | set(PASSED_ON), "class each error the tools can reach"
     returned = _returned()
-    assert set(returned) == set(RETURNED) | set(NOT_A_READ), "class each notice returned"
+    assert set(returned) - own == set(RETURNED) | set(NOT_A_READ), "class each notice returned"
+    assert own <= errors | set(returned), "an add-on's own words the code no longer has"
     for key, reason in RETURNED.items():
         assert returned[key] in WORDS[reason], f"{key} is not {reason}'s words"
     assert set(_gate()) == set(GATE), "class each refusal of the capability gate"

@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Final, Literal
 
+from daimon.adapters.mcp.tools.receipted import NOT_RECORDED
 from daimon.data.read_tool import COPYING, NOT_COPIED_YET, CopyState
 from daimon.data.store import UNUSABLE_LIMIT, Cause
 
@@ -37,10 +38,12 @@ type Reason = (
         "too_wide",
         "not_a_period",
         "failed",
+        "not_recorded",
         "policy_unreadable",
         "held_unclear",
         "switch_unreadable",
         "switch_off",
+        "elsewhere",
         "not_set_up",
     ]
 )
@@ -58,11 +61,13 @@ whatever the read found. ``no_caller``: no live turn, one in
 another server, a private thread or a place the directory does not know. ``app``: the asker
 is an app. ``too_wide``: past the read's deadline. ``not_a_period``: the agent's dates were
 wrong. ``failed``: an error the tool did not expect (`_copied_content.FAILED`).
+``not_recorded``: the call's receipt could not be written, so nothing was let out
+(`receipted.NOT_RECORDED`).
 ``policy_unreadable``: the stored access settings do not parse, which stays so until they are
 saved again. ``held_unclear``: the agent answers in more than one channel kept to it at once,
 so the call's channel cannot be told. The switch's
-refusals, from the capability gate: it could not be read, Server history is off, or the
-deployment lacks the data store."""
+refusals, from the capability gate: it could not be read, Server history is off, it is not
+offered on this platform at all (``elsewhere``), or the deployment lacks the data store."""
 
 NOTHING: Final = "Nothing in server history is readable for the person asking, here."
 NO_MATCH: Final = "Nothing in server history that the person asking may read here matches that."
@@ -135,10 +140,12 @@ CLASSES: Final[Mapping[Reason, Klass]] = {
     "too_wide": "agent_can_fix",
     "not_a_period": "agent_can_fix",
     "failed": "passes",
+    "not_recorded": "passes",
     "policy_unreadable": "needs_person",
     "held_unclear": "passes",
     "switch_unreadable": "passes",
     "switch_off": "needs_person",
+    "elsewhere": "never",
     "not_set_up": "needs_person",
 }
 """Each reason's class."""
@@ -162,6 +169,7 @@ WORDS: Final[Mapping[Reason, tuple[str, ...]]] = {
     "policy_unreadable": (POLICY_UNREADABLE,),
     "too_wide": (SEARCH_TOO_WIDE,),
     "not_a_period": (NOT_A_PERIOD,),
+    "not_recorded": (NOT_RECORDED,),
 }
 """The words for each reason, the copy's own notices for ``copying`` (`daimon.data.read_tool`).
 ``kept`` reads; a rename or an undo whose builds ran out says the change runner's not-found
