@@ -109,6 +109,11 @@ _FENCE = (
 _LIVE = "SELECT publication = ANY(:l) FROM data.sources WHERE id = :s"
 _DRAW = f"SELECT b.wait, b.why, {DEMO_CHAT_ROWS} AS features FROM ({TAKE_SQL}) AS b"
 _DUE = "SELECT tenant_id, source_id FROM data.due_sources(CAST(:n AS timestamptz))"
+_RUNNABLE = (
+    f"SELECT EXISTS (SELECT 1 FROM ({_DUE}) d WHERE d.source_id = :s) "
+    "OR EXISTS (SELECT 1 FROM data.source_work WHERE source_id = :s AND lease_until >= now()) "
+    "AS runnable"
+)
 _NOW = "SELECT clock_timestamp() AS at"
 _NEXT_SEQ = "SELECT nextval('data.change_seq') AS n"
 _HOLD = f"SELECT {DEMO_CHAT_ROWS} AS features FROM data.source_work WHERE source_id = :s FOR UPDATE"
@@ -1199,3 +1204,17 @@ class Store:
         async with self._begin(lease.tenant) as conn:
             rows = await all_rows(conn, Position, query, {"s": lease.source, "c": sorted(channels)})
         return {p.channel_id: p for p in rows}
+
+
+async def runnable(conn: AsyncConnection, source: SourceId, now: datetime | None) -> bool:
+    """Whether a worker has the source's work to do now: it is due and free (`Store.due`, by
+    the schedule's clock `now`, the database's when None), or a run holds its lease. Work
+    that waits on Discord, the budget or the clock is not."""
+    got = await first_row(conn, _Runnable, _RUNNABLE, {"n": now, "s": source})
+    return got is not None and got.runnable
+
+
+class _Runnable(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    runnable: bool

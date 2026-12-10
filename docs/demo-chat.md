@@ -122,6 +122,6 @@ docker compose --profile data-worker up -d data-worker
 
 Each run logs one `data.copy.run` line with how it ended. The worker reports every 30 seconds,
 and `status` says when no worker has reported for 2 minutes, when it has done no work for 30
-minutes, or when its steps fail. Stopping it ends the run in flight within 45 seconds and frees
+minutes while a server has work due, or when its steps fail. Stopping it ends the run in flight within 45 seconds and frees
 the server for another worker. Turning Demo chat off stops a copy at its next request to
 Discord. Any number of workers may run; each server is copied by one at a time.

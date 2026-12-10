@@ -633,6 +633,39 @@ async def test_one_failing_part_does_not_hide_the_others(
     ]
 
 
+async def test_stalled_counts_only_work_a_worker_can_do_now(env: DiscordEnv) -> None:
+    """A worker that reports and has done nothing for thirty minutes is stalled only while the
+    source has work it could do: not while the source waits on Discord, even in its first
+    copy, and while it waits on Discord for one part and another part is due, it is."""
+    await env.sql(
+        "INSERT INTO data.worker_beats (worker, progress_at) "
+        "VALUES ('w', now() - CAST(:p AS interval))",
+        p=STALLED,
+    )
+    stalled = "  The copy worker has done no work since"
+
+    async def says() -> tuple[str, bool]:
+        [found] = await source_reports(
+            env.app, SETTINGS, env.tenant, (HeadPart(), WorkerPart()), now=env.clock.now()
+        )
+        return found.state, any(line.startswith(stalled) for line in found.render())
+
+    assert await says() == ("first_copy", True)
+    later = env.clock.now() + timedelta(hours=1)
+    await env.sql(
+        "UPDATE data.source_work SET continue_at = :c, continue_wait = true WHERE source_id = :s",
+        c=later,
+    )
+    assert await says() == ("first_copy", False), "Discord's wait is not the worker's"
+
+    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+    env.server.answers[f"archived:{TEAM}"] = GENERIC_403
+    await env.until_done()
+    assert await says() == ("waiting", False), "nothing else to do until its retry"
+    await env.mark(TEAM, "delete", date(2026, 1, 1))
+    assert await says() == ("waiting", True), "a change is due beside the wait"
+
+
 @pytest.mark.parametrize(
     ("rows", "said"),
     [

@@ -57,7 +57,7 @@ from daimon.data.copy.state import (
     Work,
     WrongDay,
 )
-from daimon.data.copy.store import Store, Unstamped, reset_progress
+from daimon.data.copy.store import Store, Unstamped, reset_progress, runnable
 from daimon.data.copy.worker import (
     NO_RUNNERS,
     NoStore,
@@ -138,6 +138,7 @@ __all__ = [
     "no_pause",
     "publish",
     "reset_progress",
+    "runnable",
     "scan_gap",
     "write_pass",
 ]

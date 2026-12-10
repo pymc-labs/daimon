@@ -6,7 +6,9 @@ a row. `progress_at` moves only when the count went up. A report is fresh within
 `Limits.beat_max` of the database's clock, which leases use too; only fresh rows count, since
 every process start adds a row. `WorkerPart` says, for a source that copies, that no worker
 has reported (`worker.silent`), that one reports and has done no work for `Limits.stall_max`
-while the source has work (`worker.stalled`), or that its steps fail (`worker.failing`).
+while the source has work a worker can do now (`worker.stalled`: `daimon.data.copy.runnable`,
+the worker's own read of what is due, so work waiting on Discord does not count and work due
+beside it does), or that its steps fail (`worker.failing`).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from datetime import datetime, timedelta
 from typing import Final
 
 from daimon.core.data_store.query import first_row
+from daimon.data.copy import runnable
 from daimon.data.sources import words
 from daimon.data.status import Context, Line, Slot
 from pydantic import BaseModel, ConfigDict
@@ -71,9 +74,8 @@ async def beat(
         await conn.execute(text(_BEAT), args)
 
 
-#: The states in which a worker is expected, and those in which the source has work it can do.
+#: The states in which a worker is expected.
 _EXPECTED: Final = ("stopped", "first_copy", "waiting", "catching_up", "up_to_date")
-_HAS_WORK: Final = ("first_copy", "catching_up")
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +96,8 @@ class WorkerPart:
             last = None if beats is None else beats.last_beat
             return (Line("worker.silent", "problem", words.worker_silent(last)),)
         out: list[Line] = []
-        if state in _HAS_WORK and beats.progress_at < beats.now - self.limits.stall_max:
+        idle = beats.progress_at < beats.now - self.limits.stall_max
+        if idle and await runnable(at.conn, at.source, at.now):
             out.append(Line("worker.stalled", "problem", words.worker_stalled(beats.progress_at)))
         if beats.failed_steps:
             out.append(Line("worker.failing", "problem", words.worker_failing(beats.failed_steps)))
