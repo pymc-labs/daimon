@@ -527,8 +527,9 @@ jobs:
           uv venv "$RUNNER_TEMP/mux-venv" --python 3.12
           uv export --quiet --frozen --no-hashes --no-emit-workspace --package daimon-mux --all-extras \
             --no-header -o "$RUNNER_TEMP/mux-requirements.txt"
-          uv export --quiet --frozen --no-hashes --no-emit-workspace --all-packages --all-extras --all-groups \
-            --no-header -o "$RUNNER_TEMP/lock-pins.txt"
+          # The lock's pins only: a local path package (the add-ons under addons/) is no pin.
+          uv export --quiet --frozen --no-hashes --no-emit-workspace --no-emit-local --all-packages \
+            --all-extras --all-groups --no-header -o "$RUNNER_TEMP/lock-pins.txt"
           uv build --package daimon-mux --wheel --out-dir "$RUNNER_TEMP/mux-wheel"
           uv pip install --python "$RUNNER_TEMP/mux-venv/bin/python" \
             -r "$RUNNER_TEMP/mux-requirements.txt" -c "$RUNNER_TEMP/lock-pins.txt" \
