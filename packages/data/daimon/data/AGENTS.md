@@ -15,7 +15,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 ## Where to start a change
 
 - What a record holds and how it is written: `packages/data/daimon/data/store/write.py`
-- What a reader may see: the read context, the views, their row rules and which copied rooms read: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`, `packages/core/alembic/versions/0262_room_readiness.py`
+- What a reader may see: the read context, the views, their row rules and which copied rooms read: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`, `packages/core/alembic/versions/0262_room_readiness.py`, `packages/core/alembic/versions/0275_first_copy_notice.py`
 - How a read applies an audience, main's facts and main's per-room rule (`read_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
 - A copy's schedule, lease, positions, marks and what it owes: `packages/data/daimon/data/copy/state.py`, `packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/lease.py`, `packages/data/daimon/data/copy/outcomes.py`, `packages/data/daimon/data/copy/days.py`, `packages/data/daimon/data/copy/publication.py`, `packages/core/alembic/versions/0259_copy_work.py`, `formal/data_copy/README.md`
 - A day the copy no longer finds: its hold, the delete limit, an operator's approval, and a bot token Discord refused: `packages/data/daimon/data/copy/review.py`, `packages/data/daimon/data/copy/stop.py`, `packages/data/daimon/data/sources/review.py`, `packages/core/alembic/versions/0272_delete_review.py`, `formal/data_copy/DeleteReview.tla`

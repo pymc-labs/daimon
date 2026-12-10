@@ -527,7 +527,8 @@ READ_CLAIMS: dict[str, tuple[str, ...]] = {
         f"{_READY}test_each_cause_is_told_on_its_own",
         f"{_READY}test_a_notice_names_only_what_the_audience_may_read",
         f"{_READY}test_a_first_copy_still_running_is_told_to_every_reader_of_its_source",
-        f"{_READY}test_a_room_found_later_is_told_to_every_reader_until_it_is_copied",
+        f"{_READY}test_the_notice_and_the_status_agree_on_the_first_copy",
+        f"{_READY}test_a_thread_found_after_the_first_copy_is_not_told_as_still_being_copied",
         f"{_READY}test_a_room_that_opens_between_the_content_and_the_notice_is_still_told_of",
     ),
     "A line may say the person may read more in a direct message": (

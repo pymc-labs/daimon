@@ -437,9 +437,9 @@ async def test_a_room_the_bot_loses_hides_and_comes_back_when_read_again(env: Co
 
 
 async def test_each_cause_is_told_on_its_own(env: CopyEnv) -> None:
-    """One room cannot be read, another has a hidden day, a thread is found and not yet read,
-    and a thread Discord refused: the four answers are decided room by room, so one cause never
-    hides another."""
+    """One room cannot be read, another has a hidden day, a thread is found that the bot cannot
+    read, and a thread Discord refused: the answers are decided room by room, so one cause never
+    hides another, and a found thread the bot cannot read is not still being copied."""
     a, b, c = channel(env, "a", D1, D2), channel(env, "b", D1), channel(env, "c", D1)
     c.holds_threads = True
     await env.settle()
@@ -454,9 +454,16 @@ async def test_each_cause_is_told_on_its_own(env: CopyEnv) -> None:
         "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name, "
         "archived_at, head, refused_at) VALUES (:s, :t, :i, :p, 'late', now(), '1', :r)"
     )
-    await env.sql(insert, i="900", p=c.channel_id, r=None)
+    shut = thread(env, c, "shut")
+    await cannot_read(env, shut)
+    await env.sql(insert, i=shut.channel_id, p=c.channel_id, r=None)
     found = (await reads(env, [c]))[2]
-    assert found == Coverage(copying=True), "a thread found and not yet copied"
+    assert found == Coverage(cannot=True), "a thread found that the bot cannot read"
+    assert notice_lines(found) == (UNREADABLE,)
+    await env.sql(
+        "DELETE FROM data.copy_positions WHERE source_id = :s AND channel_id = :i",
+        i=shut.channel_id,
+    )
     await env.sql("DELETE FROM data.pending_threads WHERE source_id = :s")
     await env.sql(insert, i="901", p=c.channel_id, r=datetime(2026, 12, 1, tzinfo=UTC))
     found = (await reads(env, [c]))[2]
@@ -464,47 +471,89 @@ async def test_each_cause_is_told_on_its_own(env: CopyEnv) -> None:
     assert notice_lines(found) == (UNAVAILABLE,)
 
 
-async def test_a_room_found_later_is_told_to_every_reader_until_it_is_copied(
-    env: CopyEnv,
-) -> None:
-    """One fact says a source is still copying (`data.still_copying`): a room the inventory
-    finds after the copy settled makes it true until that room is copied, then false again.
-    The reader's notice, the debts and the operator's status agree at each step. A thread
-    found in the reader's own room and not yet copied is still told while the fact is false."""
+async def test_the_notice_and_the_status_agree_on_the_first_copy(env: CopyEnv) -> None:
+    """One fact says a source's first copy has not reached its end (`data.still_copying`), and
+    the reader's notice, the debts and the operator's status agree on it at each step: before
+    the first inventory, once the copy ended, a room the inventory finds later until it is
+    copied, and catch-up that is not a first copy (a thread found and not yet read, a parent's
+    listing paged again, a found thread the bot cannot read), which none of them calls
+    copying."""
     a = channel(env, "a", D1)
     a.holds_threads = True
-    await env.settle()
-    await publish(env)
+    await publish(env)  # readable rooms only: none until the copy reads one
 
-    async def told() -> tuple[bool, Coverage, bool | None, str]:
+    async def told() -> tuple[bool, Coverage, str]:
         [status] = await source_reports(
             env.app, env.store().settings, env.tenant, (), now=env.clock.now()
         )
-        copying = await env.value("SELECT data.still_copying(:s)")
-        return (
-            copying is True,
-            (await reads(env, [a]))[2],
-            (await env.debts()).first_copy,
-            (status.state),
-        )
+        copying = await env.value("SELECT data.still_copying(:s)") is True
+        found = (await reads(env, [a]))[2]
+        first = (await env.debts()).first_copy is True
+        assert found.copying == first == (status.state == "first_copy") == copying, status.state
+        return copying, found, status.state
 
-    assert await told() == (False, Coverage(), False, "up_to_date")
+    assert await told() == (True, Coverage(copying=True, absent=True), "first_copy")
+    await env.settle()
+    assert await told() == (False, Coverage(), "up_to_date")
     late = channel(env, "late", D1, D2, D3)
     env.world.page_size = 1
     env.world.refused_days[(late.channel_id, D3)] = None  # an ordinary refusal: late stays open
     env.clock.advance(NEW_EVERY)
     await env.once()
-    assert await told() == (True, Coverage(copying=True), True, "first_copy")
+    assert await told() == (True, Coverage(copying=True), "first_copy")
     del env.world.refused_days[(late.channel_id, D3)]
     env.clock.advance(NEW_EVERY)
     await env.settle()
-    assert await told() == (False, Coverage(), False, "up_to_date")
+    assert await told() == (False, Coverage(), "up_to_date")
     await env.sql(
         "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name, "
         "archived_at, head) VALUES (:s, :t, '900', :p, 'late', now(), '1')",
         p=a.channel_id,
     )
-    assert (await told())[:2] == (False, Coverage(copying=True)), "the audience's own cause"
+    assert await told() == (False, Coverage(), "catching_up"), "a thread found is catch-up"
+    await env.sql(
+        "UPDATE data.parent_listings SET due = true, list_before = now(), list_started = now() "
+        "WHERE source_id = :s AND parent_id = :p",
+        p=a.channel_id,
+    )
+    assert await told() == (False, Coverage(), "catching_up"), "a listing paged again"
+    shut = thread(env, a, "shut")
+    await cannot_read(env, shut)
+    await env.sql(
+        "UPDATE data.pending_threads SET thread_id = :i WHERE source_id = :s", i=shut.channel_id
+    )
+    assert (await told())[:2] == (False, Coverage(cannot=True)), "a found thread it cannot read"
+
+
+async def test_a_thread_found_after_the_first_copy_is_not_told_as_still_being_copied(
+    env: CopyEnv,
+) -> None:
+    """A question in a room opens a thread, which the copy finds and holds until it reads it.
+    Found while the room's first copy has not reached its end, the read says part of the
+    history is still being copied; found once the copy is up to date, it says nothing of it."""
+    c = channel(env, "c", D1, D2, D3)
+    c.holds_threads = True
+    env.world.page_size = 1
+    env.world.refused_days[(c.channel_id, D3)] = None  # an ordinary refusal: c stays open
+    await env.once()
+    await publish(env)
+    found = (
+        "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name, "
+        "archived_at, head) VALUES (:s, :t, :i, :p, 'asked', now(), '1')"
+    )
+    await env.sql(found, i=thread(env, c, "asked", D1).channel_id, p=c.channel_id)
+    read = await read_tool.read_demo(env.app, audience_of(env, [c.holder]))
+    assert ([r.title for r in read.records], read.notice()) == ([], (COPYING,))
+    del env.world.refused_days[(c.channel_id, D3)]
+    await env.settle()
+    [status] = await source_reports(
+        env.app, env.store().settings, env.tenant, (), now=env.clock.now()
+    )
+    assert status.state == "up_to_date"
+    await env.sql(found, i=thread(env, c, "asked again", D2).channel_id, p=c.channel_id)
+    read = await read_tool.read_demo(env.app, audience_of(env, [c.holder]))
+    assert title(c, D3) in [r.title for r in read.records]
+    assert read.notice() == ()
 
 
 async def test_a_notice_names_only_what_the_audience_may_read(
