@@ -2,10 +2,11 @@
 asker may read, in one table, and the words the agent reads for each.
 
 Each reason is classed by what helps (`Klass`): it passes by itself, so the answer may say to
-try again; it needs a person, so the answer says who and what and never to try again; the
-asker can fix it by asking in a direct message; or it is never fixable, by design, so the
-answer says so and never to try again. A test finds the
-reasons from the code (the fence's causes, a stale read, the copy's states, the asker, the
+try again, never "shortly"; it needs a person, so the answer says who and what and never to
+try again; the asker can fix it by asking in a direct message; the agent can fix it by
+changing the call, so the answer says what to change; or it is never fixable, by design, so
+the answer says so and never to try again. A test finds the reasons from the code (the
+fence's causes, a stale read, the copy's states, every refusal the tools can reach, the
 switch's refusals) and fails on one this table does not class
 (`packages/adapters/mcp/tests/test_demo_refusals.py`).
 """
@@ -15,12 +16,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Final, Literal
 
-from daimon.data.read_tool import NOT_COPIED_YET, CopyState
+from daimon.data.read_tool import COPYING, NOT_COPIED_YET, CopyState
 from daimon.data.store import UNUSABLE_LIMIT, Cause
 
-type Klass = Literal["passes", "needs_person", "asker_can_fix", "never"]
+type Klass = Literal["passes", "needs_person", "asker_can_fix", "agent_can_fix", "never"]
 """Passes by itself; needs a person to act; the asker can fix it by asking in a direct
-message; never, by design."""
+message; the agent can fix it by changing the call; never, by design."""
 
 type Reason = (
     Cause
@@ -36,6 +37,8 @@ type Reason = (
         "too_wide",
         "not_a_period",
         "failed",
+        "policy_unreadable",
+        "held_unclear",
         "switch_unreadable",
         "switch_off",
         "not_set_up",
@@ -46,13 +49,17 @@ type Reason = (
 The fence's causes (`daimon.data.store.Cause`), ``lasting`` for any of them once main's facts
 have been unusable past `UNUSABLE_LIMIT`, and ``stale`` for the directory or the content
 moving under every build. The copy's states (`daimon.data.read_tool.CopyState`; ``kept`` reads).
-``copying``: nothing of what the asker may read is copied yet. ``nothing``: the copy is kept
-and nothing the asker may read here is in it, or matches. ``more_alone``: the asker holds a
+``copying``: nothing was found while part of what the asker may read is still being copied,
+search or not. ``nothing``: the copy is kept and nothing the asker may read here is in it, or
+matches. ``more_alone``: the asker holds a
 room the conversation's audience may not read (`AudienceContext.reads_more_alone`), said
 whatever the read found. ``no_caller``: no live turn, one in
 another server, a private thread or a place the directory does not know. ``app``: the asker
 is an app. ``too_wide``: past the read's deadline. ``not_a_period``: the agent's dates were
-wrong. ``failed``: an error the tool did not expect (`_copied_content.FAILED`). The switch's
+wrong. ``failed``: an error the tool did not expect (`_copied_content.FAILED`).
+``policy_unreadable``: the stored access settings do not parse, which stays so until they are
+saved again. ``held_unclear``: the agent answers in more than one channel kept to it at once,
+so the call's channel cannot be told. The switch's
 refusals, from the capability gate: it could not be read, Demo chat is off, or the
 deployment lacks the data store."""
 
@@ -91,6 +98,10 @@ ALONE: Final = (
 audience may not read, never by what matched: the agent mentions it only when little or
 nothing was found, or when the person asks for more."""
 APP: Final = "Copied history is read only for people, not for apps or bots."
+POLICY_UNREADABLE: Final = (
+    "The access settings for this server can't be read, so copied history can't be read. Ask "
+    "whoever runs Daimon to look into it."
+)
 SEARCH_TOO_WIDE: Final = (
     "That search took too long, so nothing was returned. Ask again for a shorter period, "
     "for example one month."
@@ -120,9 +131,11 @@ CLASSES: Final[Mapping[Reason, Klass]] = {
     "more_alone": "asker_can_fix",
     "no_caller": "never",
     "app": "never",
-    "too_wide": "passes",
-    "not_a_period": "passes",
+    "too_wide": "agent_can_fix",
+    "not_a_period": "agent_can_fix",
     "failed": "passes",
+    "policy_unreadable": "needs_person",
+    "held_unclear": "passes",
     "switch_unreadable": "passes",
     "switch_off": "needs_person",
     "not_set_up": "needs_person",
@@ -141,18 +154,19 @@ WORDS: Final[Mapping[Reason, tuple[str, ...]]] = {
     "stale": (MOVING,),
     "setting_up": (SETTING_UP,),
     "not_kept": (NOT_KEPT,),
-    "copying": (NOT_COPIED_YET,),
+    "copying": (COPYING, NOT_COPIED_YET),
     "nothing": (NOTHING, NO_MATCH),
     "more_alone": (ALONE,),
     "no_caller": (NOTHING,),
     "app": (APP,),
+    "policy_unreadable": (POLICY_UNREADABLE,),
     "too_wide": (SEARCH_TOO_WIDE,),
     "not_a_period": (NOT_A_PERIOD,),
 }
-"""The words for each reason, after the copy's own notice for ``copying``
-(`daimon.data.read_tool`). ``kept`` reads; a rename or an undo whose builds ran out says the
-change runner's not-found words; ``failed`` and the switch's refusals are worded where they are
-decided (`_copied_content`, the capability gate)."""
+"""The words for each reason, the copy's own notices for ``copying`` (`daimon.data.read_tool`).
+``kept`` reads; a rename or an undo whose builds ran out says the change runner's not-found
+words; ``failed``, ``held_unclear`` and the switch's refusals are worded where they are
+decided (`_copied_content`, `_channel_policy`, the capability gate)."""
 
 
 def refused(cause: Cause, *, lasting: bool) -> Reason:

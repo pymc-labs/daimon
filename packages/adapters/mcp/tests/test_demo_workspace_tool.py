@@ -35,13 +35,13 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import demo_workspace
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._copied_content import BOUNDED, FAILED
-from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_refusals import (
     ALONE,
     APP,
     LASTING,
     NO_ROLES,
     NOT_KEPT,
+    POLICY_UNREADABLE,
     SETTING_UP,
 )
 from daimon.adapters.mcp.tools.demo_workspace import (
@@ -477,7 +477,7 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
     """The product path of the notice: each of the four causes is one sentence after the
     records. An empty newest read while part is still being copied says so first, then that
     nothing is copied yet; an empty match says it matched nothing, then what is missing, never
-    that the copy is empty."""
+    that the copy is empty. Either one's reason is that part is still being copied."""
     ws, store = await workspace(db_session), FakeStore()
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
@@ -502,11 +502,11 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
             [NO_MATCH, COPYING, UNREADABLE, HIDDEN, UNAVAILABLE]
         )
         store.coverage = Coverage(copying=True)
-        empty = await read_for_caller(rt, auth, limit=0)  # the fake store gives no day
-        assert empty == f"{COPYING}\n{NOT_COPIED_YET}"
-        assert (
-            await read_for_caller(rt, auth, query="nothing says this") == f"{NO_MATCH}\n{COPYING}"
-        )
+        with capture_logs() as logs:
+            empty = await read_for_caller(rt, auth, limit=0)  # the fake store gives no day
+            searched = await read_for_caller(rt, auth, query="nothing says this")
+        assert (empty, searched) == (f"{COPYING}\n{NOT_COPIED_YET}", f"{NO_MATCH}\n{COPYING}")
+        assert [e["cause"] for e in logs if e["event"] == "demo.read"] == ["copying"] * 2
         store.coverage = Coverage()
         assert await read_for_caller(rt, auth, limit=0) == NOTHING
 
@@ -890,8 +890,8 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
     team only from a turn in team. Its stored days follow the same rule, read by the store in
     the read's transaction: alice reads them in team and not from her DM. Where an agent rule
     keeps the agent the call executes as to another room, an agent the lookup cannot find
-    reads nothing, as the agent found would. A rule that cannot be read refuses the call for
-    now, the same words for everyone."""
+    reads nothing, as the agent found would. Access settings that cannot be read answer at
+    once that whoever runs Daimon must look, the same words for everyone."""
     ws, store = await workspace(db_session), FakeStore(policy=TEAM_INSIDE)
     rt = runtime(sessionmaker, data_engine, store.ports())
     answers: dict[str, str] = {}
@@ -918,8 +918,11 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
 
     rt = runtime(sessionmaker, data_engine, replace(store.ports(), room_policy=unreadable))
     async with asking(sessionmaker, ws, "alice", TEAM, "s-unreadable"):
-        with pytest.raises(ToolFailedForNow, match="could not be read"):
-            await read_for_caller(rt, ws.auth("alice", "s-unreadable"))
+        with capture_logs() as logs:
+            said = await read_for_caller(rt, ws.auth("alice", "s-unreadable"))
+    assert said == POLICY_UNREADABLE, "who must act, at once and not as an error"
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["cause"], line["builds"]) == ("refused", "policy_unreadable", 1)
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -1236,16 +1239,24 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
 
 
 async def _searches(
-    store_db: DataDb, asks: tuple[tuple[str, str, str], ...], hold: TurnHold | None = None
+    store_db: DataDb,
+    asks: tuple[tuple[str, str, str], ...],
+    hold: TurnHold | None = None,
+    server_copy: str | None = None,
 ) -> dict[str, str]:
     """Each of ``asks`` (who, where, what words; none reads the newest) through the tool on the
-    stored world, everything real, each call's turn held by ``hold``; by its index."""
+    stored world, everything real, each call's turn held by ``hold``; by its index. With
+    ``server_copy``, the server has a Discord source in that publication state."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     answers: dict[str, str] = {}
     try:
-        ws, _ = await _stored_world(main, store, owner)
+        ws, world = await _stored_world(main, store, owner)
+        if server_copy is not None:
+            async with store.begin() as conn:
+                await scope(conn, world.tenant_id)
+                await conn.execute(text(_SERVER_SOURCE), {"t": world.tenant_id, "p": server_copy})
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         for i, (name, place, query) in enumerate(asks):
             async with asking(main, ws, name, place, f"s-{i}"):
@@ -1257,25 +1268,33 @@ async def _searches(
     return answers
 
 
+#: The world's server's own Discord source, in a publication state (`_searches`).
+_SERVER_SOURCE = (
+    "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+    f"VALUES (gen_random_uuid(), :t, 'discord', '{WORLD.guild}', :p)"
+)
+
+
 async def test_a_room_answer_says_the_asker_may_read_more_alone_whatever_matched(
     store_db: DataDb,
 ) -> None:
     """alice reads team; general's other readers do not all. In general, a search of team's
     words answers as a search that matches nothing, plus that she may read more in a direct
     message; a search that matches general's day carries the same line. In her DM the same
-    search finds team's day, without it."""
-    answers = await _searches(
-        store_db,
-        (
-            ("alice", GENERAL, "in team"),
-            ("alice", GENERAL, "in general"),
-            ("alice", ALICES_DM, "in team"),
-        ),
+    search finds team's day, without it. The one ending without the line: her server's copy
+    is no longer kept, where a direct message reads no more."""
+    asks = (
+        ("alice", GENERAL, "in team"),
+        ("alice", GENERAL, "in general"),
+        ("alice", ALICES_DM, "in team"),
     )
+    answers = await _searches(store_db, asks)
     assert answers["0"] == f"{NO_MATCH}\n{ALONE}"
     assert titles(answers["1"]) == ["general 2026-12-05"]
     assert answers["1"].endswith(f"\n\n{ALONE}")
     assert titles(answers["2"]) == ["team 2026-12-05"] and ALONE not in answers["2"]
+    retired = await _searches(store_db, asks[:1], server_copy="retired")
+    assert retired["0"] == NOT_KEPT
 
 
 async def test_a_turn_held_to_its_room_reads_that_room_alone(store_db: DataDb) -> None:

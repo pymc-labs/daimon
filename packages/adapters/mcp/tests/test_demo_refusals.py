@@ -1,32 +1,75 @@
 """Every reason the demo chat's tools answer without copied content is classed, found from
-the code, and no answer that waiting will not change says to try again."""
+the code, and no answer that waiting will not change says to try again.
+
+The refusals are found by walking what the tools call, resolved through each function's own
+module: every `ToolError` (a `ToolFailedForNow` included) and every `Answer` the tools can
+reach, the shared policy readers among them, and every refusal the capability gate returns.
+"""
 
 from __future__ import annotations
 
 import ast
+import dataclasses
+import importlib
+import inspect
 import itertools
 import re
+import textwrap
+import types
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Literal, TypeAliasType, get_args, get_origin
 
 import pytest
-from daimon.adapters.mcp.middleware import capability_gate as gate
+from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.middleware import capability_gate
 from daimon.adapters.mcp.tools import demo_refusals, demo_workspace
-from daimon.adapters.mcp.tools._copied_content import FAILED
 from daimon.adapters.mcp.tools.demo_refusals import CLASSES, WORDS, Reason, refused
-from daimon.adapters.mcp.tools.demo_workspace import READ_TOOL
+from daimon.adapters.mcp.tools.demo_workspace import READ_TOOL, Answer
 from daimon.data.read_tool import copy_state
 from daimon.data.store import Cause
 from daimon.data.store.write import Publication
+from fastmcp.exceptions import ToolError
 
-#: The capability gate's answers for Demo chat's switch, worded where they are decided.
-GATE: dict[Reason, str] = {
-    "switch_unreadable": gate._UNREADABLE,  # pyright: ignore[reportPrivateUsage]
-    "switch_off": gate._refusal(READ_TOOL, "demo_workspace"),  # pyright: ignore[reportPrivateUsage]
-    "not_set_up": gate._unset_refusal(READ_TOOL, "demo_workspace"),  # pyright: ignore[reportPrivateUsage]
-    "failed": FAILED,
+_PACKAGE = "daimon.adapters.mcp."
+_TOOLS = (
+    demo_workspace.register_demo_workspace_tools,
+    demo_workspace.read_for_caller,
+    demo_workspace.rename_for_caller,
+    demo_workspace.undo_for_caller,
+)
+_PORTS = {f.name: getattr(DemoPorts(), f.name) for f in dataclasses.fields(DemoPorts)}
+
+#: Each refusal the tools can reach, by `module.function: its words`, and its reason.
+SITES: dict[str, Reason] = {
+    "_channel_policy.refuse_unreadable: _UNREADABLE_MSG": "policy_unreadable",
+    "_channel_policy._held_origin: _AMBIGUOUS_HOLD_MSG": "held_unclear",
+    "_copied_content.copied_content_tool: FAILED": "failed",
 }
-TRY_AGAIN = re.compile(r"\b(try|retry|again)\b", re.IGNORECASE)
+#: Errors the tools can reach that are no refusal of their own, and why.
+PASSED_ON = {
+    "demo_workspace.caller_of: refused": "the switch's refusal, classed from the gate below",
+    "_ctx._auth: 'internal: missing auth context'": (
+        "a server without its identity middleware: no call reaches a tool so"
+    ),
+}
+#: The capability gate's refusals (`_refusal_for`), by their words, and their reasons.
+GATE: dict[str, Reason] = {
+    "_unset_refusal(tool, key)": "not_set_up",
+    "_UNREADABLE": "switch_unreadable",
+    "_refusal(tool, key)": "switch_off",
+}
+#: Words that keep a code name, and why.
+CODE_NAMES_KEPT: dict[Reason, str] = {
+    "switch_off": "the gate's words for every gated tool name the tool; older than this table",
+    "not_set_up": "the same",
+}
+#: The one answer that sends to a person and may still say to try again: an error the tool
+#: did not expect most often passes, and one that keeps failing needs whoever runs Daimon.
+TRIES_AND_TELLS: frozenset[Reason] = frozenset({"failed"})
+
+TRY_AGAIN = re.compile(r"\b(try|retry)\b.*\bagain\b|\btry again\b", re.IGNORECASE)
+TO_A_PERSON = re.compile(r"whoever runs Daimon|a server admin|an admin", re.IGNORECASE)
 
 
 def _flat(kind: object) -> set[str]:
@@ -37,33 +80,139 @@ def _flat(kind: object) -> set[str]:
     return {name for arg in get_args(kind) for name in _flat(arg)}
 
 
-def _said_by_the_tool() -> set[str]:
-    """The reasons the read tool gives an answer: each ``Answer``'s and each cause it logs."""
-    tree = ast.parse(Path(str(demo_workspace.__file__)).read_text())
-    found: list[ast.AST] = []
+def _resolve(node: ast.expr, fn: types.FunctionType, local: dict[str, object]) -> list[object]:
+    """What a name or an attribute in ``fn`` names: from its own imports, its module, a
+    module or class it names, a port of the demo chat, or a method of its module's classes."""
+    if isinstance(node, ast.Name):
+        found = local.get(node.id, fn.__globals__.get(node.id))
+        return [] if found is None else [found]
+    if not isinstance(node, ast.Attribute):
+        return []
+    bases = _resolve(node.value, fn, local)
+    named = [
+        getattr(b, node.attr)
+        for b in bases
+        if isinstance(b, types.ModuleType | type) and hasattr(b, node.attr)
+    ]
+    if named:
+        return named
+    if node.attr in _PORTS:
+        return [_PORTS[node.attr]]
+    module = importlib.import_module(fn.__module__)
+    return [
+        getattr(vars(c)[node.attr], "__func__", vars(c)[node.attr])
+        for c in vars(module).values()
+        if isinstance(c, type) and c.__module__ == module.__name__ and node.attr in vars(c)
+    ]
+
+
+def _imports(tree: ast.AST) -> dict[str, object]:
+    local: dict[str, object] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "Answer":
-            found += node.args[1:]
-        if isinstance(node, ast.Assign) and any(
-            ast.unparse(t) == "self.tally.cause" for t in node.targets
-        ):
-            found += ast.walk(node.value)
-    return {c.value for c in found if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+        if isinstance(node, ast.ImportFrom) and node.module:
+            module = importlib.import_module(node.module)
+            for alias in node.names:
+                if hasattr(module, alias.name):
+                    local[alias.asname or alias.name] = getattr(module, alias.name)
+    return local
 
 
-def _notices() -> dict[str, str]:
-    """Each notice `demo_refusals` holds, by its name."""
+def _reached() -> Iterator[tuple[types.FunctionType, ast.Call, type]]:
+    """Each call of an error or an answer in the functions of this package the tools reach."""
+    seen: set[types.FunctionType] = set()
+    todo: list[object] = list(_TOOLS)
+    while todo:
+        fn = todo.pop()
+        fn = inspect.unwrap(fn) if callable(fn) else fn
+        if not isinstance(fn, types.FunctionType) or fn in seen:
+            continue
+        if not fn.__module__.startswith(_PACKAGE):
+            continue
+        seen.add(fn)
+        tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+        local = _imports(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Name | ast.Attribute):
+                continue
+            for target in _resolve(node, fn, local):
+                made = isinstance(target, type) and (
+                    issubclass(target, ToolError) or target is Answer
+                )
+                if not made:
+                    todo.append(target)
+                    continue
+                for call in ast.walk(tree):
+                    if isinstance(call, ast.Call) and call.func is node:
+                        yield fn, call, target
+
+
+def _key(fn: types.FunctionType, call: ast.Call) -> str:
+    return f"{fn.__module__.rsplit('.', 1)[1]}.{fn.__name__}: {ast.unparse(call.args[0])}"
+
+
+def _errors() -> dict[str, tuple[types.FunctionType, ast.expr]]:
+    """Each error the tools can reach, by `module.function: its words`; one that passes on
+    another's words (`*err.args`) is that one."""
     return {
-        name: value
-        for name, value in vars(demo_refusals).items()
-        if name.isupper() and isinstance(value, str)
+        _key(fn, call): (fn, call.args[0])
+        for fn, call, made in _reached()
+        if made is not Answer and call.args and not isinstance(call.args[0], ast.Starred)
     }
 
 
+def _answers() -> set[str]:
+    """The reasons the tools' `Answer`s give, and each cause the read logs."""
+    found = {
+        call.args[1].value
+        for _, call, made in _reached()
+        if made is Answer and len(call.args) > 1 and isinstance(call.args[1], ast.Constant)
+    }
+    tree = ast.parse(Path(str(demo_workspace.__file__)).read_text())
+    for node in ast.walk(tree):
+        targets = [ast.unparse(t) for t in getattr(node, "targets", ())]
+        if isinstance(node, ast.Assign) and any("self.tally.cause" in t for t in targets):
+            found |= {c.value for c in ast.walk(node.value) if isinstance(c, ast.Constant)}
+    return {str(reason) for reason in found if isinstance(reason, str)}
+
+
+def _words(expr: ast.expr, module: types.ModuleType) -> str:
+    """The words ``expr`` makes in ``module``: a constant, a name, or a call of a function
+    there on the read tool and Demo chat's key."""
+    if isinstance(expr, ast.Constant):
+        return str(expr.value)
+    if isinstance(expr, ast.Name):
+        return str(getattr(module, expr.id))
+    assert isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name), ast.unparse(expr)
+    make: Callable[..., str] = getattr(module, expr.func.id)
+    return make(READ_TOOL, "demo_workspace")
+
+
+def _gate() -> dict[str, str]:
+    """The capability gate's refusals, by the expression that words each, and their words."""
+    tree = ast.parse(inspect.getsource(capability_gate._refusal_for))  # pyright: ignore[reportPrivateUsage]
+    return {
+        ast.unparse(node.value.elts[0]): _words(node.value.elts[0], capability_gate)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple)
+    }
+
+
+def _said(reason: Reason) -> list[str]:
+    """Every wording of ``reason``: the table's, each error that refuses for it, the gate's."""
+    errors = _errors()
+    sites = [
+        _words(expr, importlib.import_module(fn.__module__))
+        for key, (fn, expr) in errors.items()
+        if SITES.get(key) == reason and reason not in WORDS
+    ]
+    gate = [words for expr, words in _gate().items() if GATE.get(expr) == reason]
+    return [*WORDS.get(reason, ()), *sites, *gate]
+
+
 def test_every_reason_the_code_gives_is_classed_and_every_notice_belongs_to_one() -> None:
-    """The fence's causes and each of them past the limit, each copy state any mix of the
-    workspace's sources gives, the tool's own reasons and the switch's refusals: each is a
-    `Reason` and classed. Each notice the table holds is the words of a classed reason."""
+    """The fence's causes and each of them past the limit, each copy state any mix of a
+    server's sources gives, the tools' own answers, every error they can reach and the gate's
+    refusals: each is a `Reason` and classed. Each notice the table holds is a reason's words."""
     causes = set(get_args(Cause))
     publications = get_args(Publication)
     states = {
@@ -72,23 +221,34 @@ def test_every_reason_the_code_gives_is_classed_and_every_notice_belongs_to_one(
         for mix in itertools.combinations(publications, size)
     }
     lasting = {refused(c, lasting=True) for c in causes}  # type: ignore[arg-type]
-    found = causes | states | lasting | _said_by_the_tool() | set(GATE)
+    errors = set(_errors())
+    assert errors == set(SITES) | set(PASSED_ON), "class each error the tools can reach"
+    assert set(_gate()) == set(GATE), "class each refusal of the capability gate"
+    found = causes | states | lasting | _answers() | set(SITES.values()) | set(GATE.values())
     assert found <= _flat(Reason), f"not a Reason: {found - _flat(Reason)}"
     assert set(CLASSES) == _flat(Reason), "class each reason, and only reasons"
     worded = {w for words in WORDS.values() for w in words}
-    unworded = {n for n, v in _notices().items() if v not in worded}
+    unworded = {
+        name
+        for name, value in vars(demo_refusals).items()
+        if name.isupper() and isinstance(value, str) and value not in worded
+    }
     assert not unworded, f"notices no reason says: {unworded}"
 
 
 @pytest.mark.parametrize("reason", sorted(CLASSES))
 def test_an_answer_waiting_will_not_change_never_says_to_try_again(reason: Reason) -> None:
-    """Only a reason that passes by itself may say to try again. The tool's own words name no
-    code (a tool, an argument, a setting key) and never 'whoever runs Daimon' and 'a server
-    admin' by other names."""
-    words = [*WORDS.get(reason, ()), *([GATE[reason]] if reason in GATE else [])]
+    """Only a reason that passes by itself may say to try again, never "shortly", and an
+    answer that sends to a person never does, but for an error the tool did not expect. The
+    words name no code (a tool, an argument, a setting key) but where listed, and say
+    'whoever runs Daimon' and 'a server admin', not other names."""
+    words = _said(reason)
     assert words or reason == "kept", f"{reason} has no words"
-    if CLASSES[reason] != "passes":
-        assert not [w for w in words if TRY_AGAIN.search(w)], reason
-    for said in WORDS.get(reason, ()):
-        if reason != "not_a_period":  # the agent's own arguments, named for the agent
+    for said in words:
+        assert "shortly" not in said, said
+        if CLASSES[reason] != "passes":
+            assert not TRY_AGAIN.search(said), said
+        if TO_A_PERSON.search(said) and reason not in TRIES_AND_TELLS:
+            assert not TRY_AGAIN.search(said), said
+        if reason not in CODE_NAMES_KEPT:
             assert not re.search(r"\b\w+_\w+\b|\boperator\b|\badministrator\b", said), said

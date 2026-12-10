@@ -36,7 +36,11 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.middleware.capability_gate import capability_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools._channel_policy import executing_agent, refuse_unreadable
+from daimon.adapters.mcp.tools._channel_policy import (
+    AccessSettingsUnreadable,
+    executing_agent,
+    refuse_unreadable,
+)
 from daimon.adapters.mcp.tools._copied_content import copied_content_tool
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.adapters.mcp.tools.demo_refusals import (
@@ -48,6 +52,7 @@ from daimon.adapters.mcp.tools.demo_refusals import (
     NOT_A_PERIOD,
     NOT_KEPT,
     NOTHING,
+    POLICY_UNREADABLE,
     REFRESHING,
     SEARCH_TOO_WIDE,
     SETTING_UP,
@@ -273,7 +278,8 @@ class _Builds:
     ) -> str | None:
         """One build and its work: the answer, or None when the work met a stale read that a
         wait may get past. No caller reads nothing, and an app asking reads nothing, by design;
-        main's facts refused for a reason that needs a person answer at once."""
+        main's facts refused for a reason that needs a person, or access settings that cannot
+        be read, answer at once."""
         if self.late(self.ports.clock()):
             return self.too_wide()
         self.tally.builds += 1
@@ -291,6 +297,10 @@ class _Builds:
             if self.deadline is None:
                 raise
             return self.too_wide()
+        except AccessSettingsUnreadable:  # stays so until the settings are saved again
+            self.tally.outcome = "refused"
+            self.tally.cause = "policy_unreadable"
+            return POLICY_UNREADABLE
         except StaleRead as stale:
             moved = isinstance(stale, MainMoved)
             self.tally.cause = refused(stale.cause, lasting=stale.lasting) if moved else "stale"
@@ -451,14 +461,14 @@ async def read_for_caller(
         if found.records:
             body = "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
             return "\n\n".join([body, "\n".join(lines)]) if lines else body
-        if found.copy != "kept":
+        if found.copy != "kept":  # the asker's own server: a direct message reads no more
             return Answer(SETTING_UP if found.copy == "setting_up" else NOT_KEPT, found.copy)
-        reason: Reason = "nothing"
+        # Part still being copied is the reason, search or not: nothing found may be in it.
+        reason: Reason = "copying" if found.coverage.copying else "nothing"
         if words:
             lines.insert(0, NO_MATCH)
         elif found.coverage.copying:  # the cause first, then that nothing is copied yet
             lines.insert(lines.index(COPYING) + 1, NOT_COPIED_YET)
-            reason = "copying"
         else:
             lines.insert(0, NOTHING)
         return Answer("\n".join(lines), reason)
