@@ -461,19 +461,25 @@ RELEASE_INPUTS: tuple[str, ...] = (
     "demo_workspace",
     "erasure",
 )
-#: The transactions committed when a read opens, to tell an erased account's request that
-#: committed after it (`data.erasures.requested_xact`).
-_OPENED = "SELECT CAST(pg_current_snapshot() AS text) AS snapshot"
-_ERASED_SINCE = text(
-    "SELECT EXISTS (SELECT 1 FROM data.erasures WHERE tenant_id = :t "
-    "AND NOT pg_visible_in_snapshot(requested_xact, CAST(CAST(:o AS text) AS pg_snapshot)))"
+#: The workspace's erasure generation, which each purge that asks the copy to take a person
+#: out moves up in its own transaction; a workspace without a row is at 0.
+_ERASURES = (
+    "SELECT coalesce((SELECT generation FROM data.erasure_generations WHERE tenant_id = :t), 0) "
+    "AS generation"
 )
 
 
-class _Opened(BaseModel):
+class _Erasures(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    snapshot: str
+    generation: int
+
+
+async def _erasures(conn: AsyncConnection, tenant_id: TenantId) -> int:
+    await scope(conn, tenant_id)
+    found = await first_row(conn, _Erasures, _ERASURES, {"t": tenant_id})
+    assert found is not None  # one row
+    return found.generation
 
 
 async def _decided(
@@ -524,10 +530,10 @@ async def read_for(
       the same call.
     - A day hidden by a mark, or a room not yet open: each statement's row policy.
     - A day an erased account's waiting request withholds (``erasure``): each statement's
-      row policy, and a request committed after the read opened refuses the read at the
-      release, so no read shows a day it withholds."""
-    opened = await first_row(conn, _Opened, _OPENED, {})
-    assert opened is not None  # one row
+      row policy; and the workspace's erasure generation, taken at the open and again at the
+      release, so a request committed while the read runs refuses it, whether or not the
+      worker has taken the person out by then."""
+    erasures = await _erasures(conn, audience.tenant_id)
     state = await main_set(conn, audience.tenant_id, generation=audience.generation, clock=clock)
     audience = await _decided(conn, audience, clock)
     content = await content_epoch(conn, audience.tenant_id)
@@ -547,8 +553,7 @@ async def read_for(
     yield
     await check_release(conn, clock=clock)
     await conn.execute(text("RESET ROLE"))
-    erased = await conn.execute(_ERASED_SINCE, {"t": audience.tenant_id, "o": opened.snapshot})
-    if erased.scalar_one():
+    if await _erasures(conn, audience.tenant_id) != erasures:
         raise StaleRead("an account was erased while the read ran")
     if audience.rebuild is None:
         return

@@ -31,7 +31,8 @@ history. The agent reads with the rights of the person who asked, never its own.
 
 Each answer is checked once more just before the agent gets it. A change saved before that
 check stops the answer: to room permissions, to a
-[channel rule](permissions.md#channel-rules), or turning Demo chat off. A change saved after
+[channel rule](permissions.md#channel-rules), turning Demo chat off, or a member deleting their
+account. A change saved after
 that check does not take back an answer already given. What the copy holds (a message deleted,
 a day hidden, a room the copy lost) is as of the statement that read it. How soon a change
 to room permissions takes effect is in [Permissions](permissions.md#channel-rules).

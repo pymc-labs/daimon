@@ -113,6 +113,7 @@ from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import turn_origin
 from daimon.data import read_tool
+from daimon.data.connectors.discord import person_key
 from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.read_tool import (
     ANY_TIME,
@@ -126,6 +127,7 @@ from daimon.data.read_tool import (
     DemoRecord,
     Period,
 )
+from daimon.data.sources.erased import take_erasures
 from daimon.data.store import (
     MAX_QUERY,
     RELEASE_INPUTS,
@@ -1091,10 +1093,16 @@ async def _agent_made_another_rooms_own(rig: Rig, *, found: bool = True) -> None
 
 
 async def _an_account_erased(rig: Rig) -> None:
-    """Main's purge of a member's account asks the copy to take them out, as it does."""
-    erase = "SELECT data.erase_from_copies(:t, :g, ARRAY['discord::999'], true)"
+    """Main's purge of alice's account asks the copy to take her out, as it does, and the copy
+    worker has taken her out before the read's release: no request is left waiting."""
+    erase = "SELECT data.erase_from_copies(:t, :g, ARRAY[CAST(:k AS text)], true)"
+    alice = person_key(GUILD, PEOPLE["alice"])
     async with rig.main.begin() as session:
-        await session.execute(text(erase), {"t": rig.ws.tenant.id, "g": GUILD})
+        await session.execute(text(erase), {"t": rig.ws.tenant.id, "g": GUILD, "k": alice})
+    assert await take_erasures(rig.directory)
+    async with rig.directory.begin() as conn:
+        await scope(conn, rig.world.tenant_id)
+        assert (await conn.execute(text("SELECT count(*) FROM data.erasures"))).scalar() == 0
 
 
 async def _team_removed(rig: Rig) -> None:
@@ -1153,7 +1161,7 @@ RELEASE_CHANGES: dict[str, dict[str, Change]] = {
             lambda rig: rig.feature("demo_workspace", None)
         ),
     },
-    "erasure": {"a member's account erased": Change(_an_account_erased)},
+    "erasure": {"a member's account erased and taken out": Change(_an_account_erased)},
 }
 RELEASE_CASES = [(name, case) for name in RELEASE_INPUTS for case in RELEASE_CHANGES[name]]
 
