@@ -1,6 +1,7 @@
-"""The status parts of a copied server: its head, what the marks owed hide, the rooms Discord
-holds back or the bot cannot read, a bot token Discord refused, the days held for review, the
-days Discord refused too often, and what the copy may read now or is late with.
+"""The status parts of a copied server: its head, how far a first copy got, what the marks owed
+hide, the rooms Discord holds back or the bot cannot read, a bot token Discord refused, the days
+held for review, the days Discord refused too often, and what the copy may read now or is late
+with.
 
 Each reads what the source owes (`Context.owed`) and, where it needs them, the source's work
 row and its rooms' names; the words are `daimon.data.sources.words`'.
@@ -30,9 +31,8 @@ _NOT_COPYING: Final = ("off", "not_started")
 
 @dataclass(frozen=True, slots=True)
 class HeadPart:
-    """Where the source stands (`head.state`, the report's first line), how far a first copy
-    got once it has recorded a room (`head.progress`), why the whole source waits
-    (`head.stop`) and that the operator left out every channel (`head.all_excluded`)."""
+    """Where the source stands (`head.state`, the report's first line), why the whole source
+    waits (`head.stop`) and that the operator left out every channel (`head.all_excluded`)."""
 
     slot: Slot = "head"
 
@@ -46,16 +46,28 @@ class HeadPart:
             continue_at=None if found is None else found.continue_at,
         )
         out = [Line(HEAD, "note", head)]
-        if at.state() == "first_copy":
-            got = await progress(at.conn, at.source)
-            if got.rooms:
-                text = words.progress(got.rooms_read, got.rooms, got.days)
-                out.append(Line("head.progress", "note", text))
         if (stop := at.owed.stop_line()) is not None:
             out.append(Line("head.stop", "problem", stop))
         if found is not None and found.all_excluded:
             out.append(Line("head.all_excluded", "note", words.ALL_EXCLUDED))
         return out
+
+
+@dataclass(frozen=True, slots=True)
+class ProgressPart:
+    """How far a first copy got, once it has recorded a room (`progress.first_copy`): its own
+    part, so a count that fails costs this line and never the head."""
+
+    slot: Slot = "progress"
+
+    async def lines(self, at: Context) -> Sequence[Line]:
+        if at.state() != "first_copy":
+            return ()
+        got = await progress(at.conn, at.source)
+        if not got.rooms:
+            return ()
+        text = words.progress(got.rooms_read, got.rooms, got.days)
+        return (Line("progress.first_copy", "note", text),)
 
 
 @dataclass(frozen=True, slots=True)

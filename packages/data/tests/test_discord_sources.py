@@ -40,6 +40,7 @@ from daimon.data.sources import (
     state_of,
     words,
 )
+from daimon.data.sources import status as source_status
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import DataDb
@@ -59,6 +60,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from typer.testing import CliRunner
 
 ROOM = "201"  # #team
+LATE_JOINERS = "212"
 NARROW = (ROOM, "202")
 SECRET = "configured-bot-token-for-this-test"
 ON = SETTINGS.model_copy(update={"discord": DiscordSettings(bot_token=SecretStr(SECRET))})
@@ -121,11 +123,14 @@ async def publication(env: DiscordEnv) -> object:
     return await env.value("SELECT publication FROM data.sources WHERE id = :s")
 
 
-async def test_start_lists_rooms_and_copies_unreadably_until_publish(bare: DiscordEnv) -> None:
+async def test_start_lists_rooms_and_copies_unreadably_until_publish(
+    bare: DiscordEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """`start` names the rooms and starts the copy, readable by nobody; `publish` is refused
-    while the first copy runs and succeeds once nothing is owed (CopyDebt ShadowIdle). Once
-    the copy has recorded its rooms, status says how many it read and the days stored, until
-    the first copy ends."""
+    while the first copy runs and succeeds once nothing is owed (CopyDebt ShadowIdle). While
+    Discord refuses one room, the first copy runs on and status says how many rooms and
+    threads it read and the days stored; a count that fails costs only that line. Once the
+    first copy ends, the line is gone."""
     out = await say_start(bare)
     assert out[0] == f"Example Co ({GUILD}): 11 of 12 rooms will be copied"
     assert "  #team  (private)" in out and "  #announce" in out
@@ -134,20 +139,31 @@ async def test_start_lists_rooms_and_copies_unreadably_until_publish(bare: Disco
         "Copying now. Nobody can read the copy until you publish it.",
         f"See how far it got: daimon sources status --guild {GUILD}",
     ]
-    running = [f"Server {GUILD}: copying, not yet readable. The first copy is running."]
-    assert await say_status(bare) == running
+    assert await say_status(bare) == [
+        f"Server {GUILD}: copying, not yet readable. The first copy is running."
+    ]
     assert await say_publish(bare) == [
         f"Server {GUILD} is not published yet: the first copy is still running.",
         f"See how far it got: daimon sources status --guild {GUILD}",
     ]
-    hold = At("committed", nth=60)  # 11 rooms read; a channel and a found thread are not
-    task = asyncio.create_task(bare.once(bare.worker(pause=hold)))
-    await asyncio.wait_for(hold.reached.wait(), 10)
-    assert await say_status(bare) == [*running, "  11 of 13 rooms read. 36 days stored."]
+    bare.server.answers[f"messages:{LATE_JOINERS}"] = GENERIC_403
+    assert await bare.until_done() == ["held"]
+    head = (
+        f"Server {GUILD}: copying, not yet readable. The first copy is running. Part of it is "
+        "waiting on Discord. Tried again at 01:25 UTC."
+    )
+    refused = "  #late-joiners: Discord refused to read 01 Jan 2015 again."
+    now = "  1 change to read now."
+    progress = "  12 of 13 rooms read. 36 days stored."
+    assert await say_status(bare) == [head, refused, progress, now]
     report = await commands.status(ON, place(bare), bare.app)
-    assert [(line.key, line.severity) for line in report[0].lines] == [("head.progress", "note")]
-    hold.go.set()
-    await task
+    assert ("progress.first_copy", "note") in [(x.key, x.severity) for x in report[0].lines]
+    monkeypatch.setattr(source_status, "_PROGRESS", "SELECT * FROM data.no_such_table")
+    failed = "  Part of this status could not be read (progress). The log says why."
+    assert await say_status(bare) == [head, failed, refused, now]
+    monkeypatch.undo()
+    del bare.server.answers[f"messages:{LATE_JOINERS}"]
+    bare.clock.advance(timedelta(minutes=16))
     await bare.until_done()
     assert await bare.stored() == bare.server.expected()
     assert await publication(bare) == "started"

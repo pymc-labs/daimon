@@ -15,6 +15,7 @@ from daimon.data.sources.parts import (
     HiddenPart,
     LatePart,
     PlacePart,
+    ProgressPart,
     RefusedPart,
     ReviewPart,
 )
@@ -25,6 +26,7 @@ from daimon.data.status import Part
 PARTS: Final[tuple[Part, ...]] = (
     PermissionsPart(),
     HeadPart(),
+    ProgressPart(),
     HiddenPart(),
     RefusedPart(),
     CredentialPart(),

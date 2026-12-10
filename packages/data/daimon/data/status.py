@@ -49,6 +49,7 @@ type Severity = Literal["problem", "waiting", "note"]
 type Slot = Literal[
     "permissions",
     "head",
+    "progress",
     "hidden",
     "refused",
     "credential",
@@ -66,6 +67,7 @@ part, then one slot per concern."""
 SLOTS: Final[tuple[Slot, ...]] = (
     "permissions",
     "head",
+    "progress",
     "hidden",
     "refused",
     "credential",
