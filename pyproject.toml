@@ -264,7 +264,7 @@ layers = ["daimon.testing.demo", "daimon.testing.world"]
 [[tool.importlinter.contracts]]
 name = "Only daimon.testing.demo imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.testing.demo.driver", "daimon.testing.demo.model", "daimon.testing.demo.seeding"]
+protected_modules = ["daimon.testing.demo.copy_side", "daimon.testing.demo.driver", "daimon.testing.demo.model", "daimon.testing.demo.seeding"]
 allowed_importers = ["daimon.testing.demo"]
 
 [[tool.importlinter.contracts]]

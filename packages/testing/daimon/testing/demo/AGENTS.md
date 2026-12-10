@@ -2,7 +2,7 @@
 
 # daimon.testing.demo
 
-The demo chat as a booted stack: the seed of the test world, the scripted model and the driver that sends its calls to the real MCP server (`compose.demo.yml`).
+The demo chat as a booted stack: the seed of the test world, the scripted model and the driver that sends its calls to the real MCP server (`compose.demo.yml`), and the copy's proof against the Discord stand-in.
 
 | | |
 | --- | --- |
@@ -11,6 +11,11 @@ The demo chat as a booted stack: the seed of the test world, the scripted model 
 | Test seam | none |
 | Layer | none |
 | Glossary terms | none |
+
+## Where to start a change
+
+- A step of the copy's proof: `packages/testing/daimon/testing/demo/proof.json`, `packages/testing/daimon/testing/demo/model.py`, `packages/testing/daimon/testing/demo/driver.py`
+- What main and the chat process do in the proof: `packages/testing/daimon/testing/demo/copy_side.py`
 
 ## Rules
 

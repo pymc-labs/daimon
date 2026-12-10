@@ -1,5 +1,6 @@
 """The demo's seed: the test world's workspace, two of its people on main's side, and a little of
-its chat in the data store, ready to search by words.
+its chat in the data store, ready to search by words; and the two workspaces the copy's proof
+asks in.
 
 Run as the database's owner after the migrations: ``python -m daimon.testing.demo seed``. It
 takes the operator's step (the store's own login, which is not a superuser and joins the groups
@@ -10,6 +11,12 @@ the store through the paths a real source takes, then embeds what it wrote.
     general   the world's general room: alice and bob both read it    "hello all, ..."
     build     a room alice reads and bob does not                       "the offsite budget ..."
     alice-dm  alice's own direct chat with Daimon                       "private note: ..."
+
+The proof's workspaces are recorded on main's side only, as main records a server's: `copy`,
+the stand-in's server (`COPY_GUILD`), with the world's roles as its internal roles, and alice,
+bob, carol and an outsider who is not in the server, each with a direct chat with Daimon; and
+`second` (`SECOND_GUILD`), with Demo chat off. The proof copies `copy` itself, through the
+worker; nothing of it is in the store before it does.
 
 The stack is a throwaway: each run sets the login's password again, and no step removes
 anything. Every step finds what an earlier run made, so a run that failed can be run again;
@@ -28,37 +35,49 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import Literal
 
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience import scope
 from daimon.core.db import build_session_factory
 from daimon.core.errors import DaimonError
 from daimon.core.ids import AccountId, RoomKey, SourceId, TenantId
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.direct_messages import get_conversation
+from daimon.core.stores.domain import FeatureTarget, TenantRow
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant
 from daimon.data.demo.embedder import MadeUpEmbedder
 from daimon.data.engine.run import Counts
 from daimon.data.store import check_data_login, embed_pending, use_role_prefix
 from daimon.testing.data_world import World
-from daimon.testing.factories import make_tenant
+from daimon.testing.demo.model import Workspace
+from daimon.testing.factories import make_dm_conversation, make_tenant
 from daimon.testing.sources.chat_world import Publication, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
 from daimon.testing.world.store_groups import STORE_GROUPS
 from sqlalchemy import Boolean, Uuid, literal_column, select, text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 __all__ = [
     "CONNECTION",
+    "COPY_GUILD",
     "DIRECT_CHATS",
     "FRESH_FOR",
     "GUILD",
     "LOGIN",
+    "OUTSIDER",
     "PEOPLE",
     "PREFIX_ENV",
+    "SECOND_GUILD",
+    "WORKSPACES",
     "ReadChat",
     "SeedRefused",
+    "SeedWorkspace",
     "Seeded",
+    "discord_id",
     "main",
     "seed",
 ]
@@ -73,8 +92,48 @@ PREFIX_ENV = "DAIMON_DATA_STORE__ROLE_PREFIX"
 FRESH_FOR = timedelta(days=7)
 """How long main's room facts hold after a seed: a demo left longer is refused until seeded
 again."""
-DIRECT_CHATS: Mapping[str, RoomKey] = MappingProxyType({"alice": WORLD.room("5001")})
-"""Each person's own direct chat with Daimon, by login."""
+COPY_GUILD = "700"
+"""The server the proof copies from the stand-in: its own, apart from the demo's, so the copy's
+directory and the demo's are never written over each other."""
+SECOND_GUILD = "800"
+"""A second server, whose workspace has Demo chat off."""
+OUTSIDER = "otto"
+"""A person with a direct chat with Daimon who is not a member of the copied server."""
+_OUTSIDER_ID = "1099"
+
+
+@dataclass(frozen=True, slots=True)
+class SeedWorkspace:
+    """A seeded workspace: its server, the people with an account in it, each one's direct
+    chat with Daimon by channel id, and whether Demo chat is on there."""
+
+    guild: str
+    people: tuple[str, ...]
+    direct_chats: Mapping[str, str]
+    demo_chat: bool = True
+
+
+WORKSPACES: Mapping[Workspace, SeedWorkspace] = MappingProxyType(
+    {
+        "first": SeedWorkspace(GUILD, PEOPLE, MappingProxyType({"alice": "5001"})),
+        "copy": SeedWorkspace(
+            COPY_GUILD,
+            ("alice", "bob", "carol", OUTSIDER),
+            MappingProxyType({"alice": "5101", "bob": "5102", "carol": "5104", OUTSIDER: "5199"}),
+        ),
+        "second": SeedWorkspace(SECOND_GUILD, ("alice",), MappingProxyType({}), demo_chat=False),
+    }
+)
+DIRECT_CHATS: Mapping[str, RoomKey] = MappingProxyType(
+    {login: WORLD.room(chat) for login, chat in WORKSPACES["first"].direct_chats.items()}
+)
+"""Each person's own direct chat with Daimon in the demo's workspace, by login."""
+
+
+def discord_id(login: str) -> str:
+    """A person's Discord user id: the world's, or the outsider's."""
+    return _OUTSIDER_ID if login == OUTSIDER else WORLD.people[login].discord_id
+
 
 type ReadChat = Callable[[World, MadeUpChat, datetime], Awaitable[Counts]]
 """The step that reads the made-up chat into the store (a test passes one that fails)."""
@@ -122,23 +181,50 @@ async def _login(owner: AsyncEngine, password: str, prefix: str) -> None:
             await conn.execute(text(f"GRANT {prefix}{grant.group} TO {login} WITH {grant.options}"))
 
 
-async def _people(owner: AsyncEngine) -> tuple[TenantId, dict[str, AccountId], bool]:
-    """The workspace and alice's and bob's accounts on main's side, made or found."""
-    tenant_id = TenantId(derive_tenant_uuid(platform="discord", workspace_id=GUILD))
+async def _people(
+    owner: AsyncEngine, workspace: SeedWorkspace
+) -> tuple[TenantId, dict[str, AccountId], bool]:
+    """A workspace and its people's accounts on main's side, made or found; their direct
+    chats, Demo chat off where it is off, and the world's internal roles where a server's
+    room facts are read."""
+    tenant_id = TenantId(derive_tenant_uuid(platform="discord", workspace_id=workspace.guild))
     async with build_session_factory(owner).begin() as session:
-        created = await get_tenant(session, tenant_id) is None
-        if created:
-            await make_tenant(session, workspace_id=GUILD, id=tenant_id)
+        found = await get_tenant(session, tenant_id)
+        created = found is None
+        tenant = found or await make_tenant(session, workspace_id=workspace.guild, id=tenant_id)
         accounts: dict[str, AccountId] = {}
-        for login in PEOPLE:
+        for login in workspace.people:
             principal = await get_or_create_platform_principal(
-                session,
-                tenant_id=tenant_id,
-                platform="discord",
-                external_id=WORLD.people[login].discord_id,
+                session, tenant_id=tenant_id, platform="discord", external_id=discord_id(login)
             )
             accounts[login] = AccountId(principal.account_id)
+        for login, channel in workspace.direct_chats.items():
+            await _direct_chat(session, tenant, accounts[login], channel, discord_id(login))
+        if workspace.guild == COPY_GUILD:
+            internal = (WORLD.role_crew, WORLD.role_fellow, WORLD.role_liaison)
+            policy = TenantAccessPolicy(internal_role_ids=internal)
+            await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+        if not workspace.demo_chat:
+            await set_feature_value(
+                session, tenant_id=tenant_id, target=FeatureTarget("workspace"),
+                key="demo_workspace", value="off", set_by=None, surface="cli",
+            )  # fmt: skip
     return tenant_id, accounts, created
+
+
+async def _direct_chat(
+    session: AsyncSession, tenant: TenantRow, account: AccountId, channel: str, user: str
+) -> None:
+    """A person's direct chat with Daimon, as main records it, made or found."""
+    known = await get_conversation(
+        session, platform="discord", route_key=channel, external_user_id=user
+    )
+    if known is None:
+        await make_dm_conversation(
+            session, tenant=tenant, account_id=account, route_key=channel,
+            external_user_id=user, workspace_id=tenant.external_id, scope_id=f"dm:{channel}",
+            source_channel_id=None,
+        )  # fmt: skip
 
 
 async def _source(app: AsyncEngine, tenant_id: TenantId) -> SourceId:
@@ -192,7 +278,7 @@ async def seed(
     try:
         await _login(owner, password, prefix)
         use_role_prefix(prefix)
-        tenant_id, accounts, created = await _people(owner)
+        tenant_id, accounts, created = await _people(owner, WORKSPACES["first"])
         await check_data_login(app)
         world = World(app, owner, tenant_id, await _source(app, tenant_id))
         chat = _chat()
@@ -200,6 +286,8 @@ async def seed(
         await publish(world, chat, Publication(readers=readers), fresh_until=now + FRESH_FOR)
         await read_chat(world, chat, now)
         await embed_pending(app, MadeUpEmbedder(), tenant_id, limit=100)
+        for name in ("copy", "second"):
+            await _people(owner, WORKSPACES[name])
     finally:
         await app.dispose()
         await owner.dispose()

@@ -20,8 +20,8 @@ What is read:
   string under a key in `NAME_KEYS` (and a team-room line's `by`), the string literals in a
   list under a key in `LIST_KEYS`, and each literal `name=` or `handle=` given to a call in
   `NAMED_CALLS`;
-- the demo's script: each turn's person, and its place unless it is the person's own direct
-  chat (`OWN_DM`).
+- the demo's scripts (the conversation and the copy's proof): each turn's person, and its
+  place unless it is the person's own direct chat (`OWN_DM`).
 
 Not read, because they name nothing: ids and keys (the guild, the Slack team, the workspace
 key and the file's `workspace`, Discord user and role ids, room keys), the closed sets (`origin`, the unlisted
@@ -29,14 +29,14 @@ populations), numbers, and the reasons a line gives (`why`), which are prose.
 """
 
 import ast
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 import daimon.testing.demo
 import daimon.testing.world
 import yaml
-from daimon.testing.demo import DEFAULT_SCRIPT, OWN_DM, Script
+from daimon.testing.demo import DEFAULT_SCRIPT, OWN_DM, PROOF_SCRIPT, Script
 from daimon.testing.world import WORLD, WorldData, world_file
 from daimon.testing.world.names import MADE_UP
 
@@ -192,9 +192,11 @@ def _names_in_data(world: WorldData) -> Iterator[tuple[str, str]]:
         yield from ((n, "groups") for n in (group, *body.roles, *body.people))
 
 
-def collect(world: WorldData, script: Path = DEFAULT_SCRIPT) -> dict[str, set[str]]:
-    """name -> where it is written (a field of the data, the file, file:line, or a turn of the
-    demo's script)."""
+def collect(
+    world: WorldData, scripts: Sequence[Path] = (DEFAULT_SCRIPT, PROOF_SCRIPT)
+) -> dict[str, set[str]]:
+    """name -> where it is written (a field of the data, the file, file:line, or a turn of one
+    of the demo's scripts)."""
     found: dict[str, set[str]] = {}
 
     def add(name: str, where: str) -> None:
@@ -208,9 +210,10 @@ def collect(world: WorldData, script: Path = DEFAULT_SCRIPT) -> dict[str, set[st
         rel = path.relative_to(WORLD_DIR.parent).as_posix()
         for name, line in names_in_source(path.read_text(encoding="utf-8")):
             add(name, f"{rel}:{line}")
-    for number, turn in enumerate(Script.load(script).turns):
-        for name in (turn.person, *([turn.place] if turn.place != OWN_DM else [])):
-            add(name, f"{script.name} turn {number}")
+    for script in scripts:
+        for number, turn in enumerate(Script.load(script).turns):
+            for name in (turn.person, *([turn.place] if turn.place != OWN_DM else [])):
+                add(name, f"{script.name} turn {number}")
     return found
 
 
@@ -270,10 +273,10 @@ def test_the_check_finds_an_unknown_name_wherever_the_world_writes_one(tmp_path:
     )
     script = tmp_path / "script.json"
     script.write_text(
-        '{"turns": [{"person": "planted-person", "place": "planted-place", "calls": []}]}'
+        '{"steps": [{"person": "planted-person", "place": "planted-place", "calls": []}]}'
     )
     in_world = {"Planted Co", "planted-login", "planted-staff", "planted-users"}
     in_world |= {"planted-person", "planted-place"}
-    assert in_world <= _unknown(set(collect(world, script)))
+    assert in_world <= _unknown(set(collect(world, [script])))
     assert _name("#general") == "general" and _name("carol@example.com") == "carol"
     assert _name("carol@example.org") == "carol@example.org"

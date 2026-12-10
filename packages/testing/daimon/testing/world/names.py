@@ -13,9 +13,12 @@ from __future__ import annotations
 _ORGS = frozenset({"Example Co", "Example Slack", "Example Web"})
 #: Discord roles, by name.
 _ROLES = frozenset({"Crew", "Fellow", "Liaison", "Contractor"})
-#: People and shared accounts, by login.
+#: People and shared accounts, by login; `otto` is the demo's outsider, in no room.
 _PEOPLE = frozenset(
-    {"alice", "bob", "mara", "carol", "dave", "erin", "fiona", "gus", "pat", "sam", "ted", "desk"}
+    {
+        *("alice", "bob", "mara", "carol", "dave", "erin", "fiona", "gus", "pat", "sam", "ted"),
+        *("desk", "otto"),
+    }
 )
 #: Rooms, groups and the word a closed room's name contains.
 _WORDS = frozenset(

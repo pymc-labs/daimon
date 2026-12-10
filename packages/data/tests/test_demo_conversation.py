@@ -2,6 +2,11 @@
 process of its own, and the scripted conversation's calls sent to it over HTTP as two people in
 different places. The compose file's stack runs the same seed, server and script.
 
+The copy's proof boots more: the stand-in Discord server and the copy worker, through its
+launcher, each in a process of its own, and runs the proof's script before the demo's own.
+There is no running bot: main's read of the server, the directory step and the mark writer run
+in the driver's process (`daimon.testing.demo.copy_side`).
+
 Over 5 seconds on purpose: the server is a real one, started as uvicorn starts it, because the
 point is the tool path over HTTP; its start alone takes several seconds.
 """
@@ -14,7 +19,7 @@ import os
 import socket
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,7 +31,18 @@ from daimon.core.audience import scope
 from daimon.data.engine.run import Counts
 from daimon.testing.data_template import DataTemplate, clone_database, drop_database, superuser
 from daimon.testing.data_world import DataDb, World
-from daimon.testing.demo import FRESH_FOR, LOGIN, PREFIX_ENV, Script, converse, seed
+from daimon.testing.demo import (
+    COPY_GUILD,
+    FRESH_FOR,
+    LOGIN,
+    PREFIX_ENV,
+    PROOF_SCRIPT,
+    CopyStack,
+    Script,
+    Stack,
+    converse,
+    seed,
+)
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from sqlalchemy import text
 
@@ -36,15 +52,22 @@ CRYPTO_KEY = "ZGVtby1vbmx5LWtleS1kZW1vLW9ubHkta2V5LTAxMjM="
 """A throwaway Fernet key, as the compose file's."""
 REQUIRE_VECTOR = os.environ.get("DAIMON_REQUIRE_VECTOR") == "1"
 STARTS_WITHIN = 60.0
-"""Seconds the server has to answer its health check."""
+"""Seconds the server and the stand-in have to answer."""
+#: The stand-in's server: three days of four messages in each room, ending on 1 December.
+STANDIN_WORLD = ("--days", "3", "--per-day", "4", "--end", "2026-12-01T00:00:00+00:00")
+#: The worker looks for work every half second, and a killed one's lease lapses in five.
+WORKER_PACE = ("--every", "0.5", "--lease", "5")
 
 
 @dataclass(frozen=True, slots=True)
 class Booted:
-    """A seeded database's owner URL, the running server's MCP URL, and its log so far."""
+    """A seeded database's owner URL and its store login's, the running server's MCP URL,
+    its settings, and its log so far."""
 
     owner_url: str
+    data_url: str
     mcp_url: str
+    env: Mapping[str, str]
     log: Path
 
 
@@ -73,19 +96,55 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-async def _healthy(url: str, server: subprocess.Popen[bytes]) -> None:
+async def _healthy(url: str, server: subprocess.Popen[bytes], *, post: bool = False) -> None:
+    """Until ``url`` answers 200 (to a POST of ``{}`` with ``post``)."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + STARTS_WITHIN
     async with httpx.AsyncClient() as client:
         while loop.time() < deadline:
-            assert server.poll() is None, "the demo server stopped while starting"
+            assert server.poll() is None, f"{url} stopped while starting"
             try:
-                if (await client.get(url, timeout=1)).status_code == 200:
+                asked = client.post(url, json={}) if post else client.get(url, timeout=1)
+                if (await asked).status_code == 200:
                     return
             except httpx.TransportError:
                 pass
             await asyncio.sleep(0.1)
-    raise AssertionError("the demo server did not answer its health check")
+    raise AssertionError(f"{url} did not answer")
+
+
+def _spawn(args: list[str], log: Path, env: Mapping[str, str]) -> subprocess.Popen[bytes]:
+    """``python -m <args>``, its output appended to ``log``."""
+    with log.open("ab") as out:
+        return subprocess.Popen(
+            [sys.executable, "-m", *args], env=env, stdout=out, stderr=subprocess.STDOUT
+        )
+
+
+def _stop(*processes: subprocess.Popen[bytes] | None) -> None:
+    for process in processes:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+@dataclass
+class _Worker:
+    """The copy worker, through the stand-in's launcher, as a process the proof kills and
+    starts."""
+
+    args: list[str]
+    log: Path
+    env: Mapping[str, str]
+    process: subprocess.Popen[bytes] | None = None
+
+    async def kill(self) -> None:
+        if self.process is not None:
+            self.process.kill()
+            _ = self.process.wait(timeout=10)
+
+    async def start(self) -> None:
+        self.process = _spawn(self.args, self.log, self.env)
 
 
 @pytest_asyncio.fixture
@@ -124,18 +183,16 @@ async def booted(
             "DAIMON_FEATURES__DEMO_WORKSPACE": "on",
         }
         log = tmp_path / "server.log"
-        with log.open("wb") as out:
-            server = subprocess.Popen(
-                [sys.executable, "-m", "uvicorn", "daimon.adapters.mcp.server:create_mcp_app",
-                 "--factory", "--host", "127.0.0.1", "--port", str(port)],
-                env=env, stdout=out, stderr=subprocess.STDOUT,
-            )  # fmt: skip
+        server = _spawn(
+            ["uvicorn", "daimon.adapters.mcp.server:create_mcp_app", "--factory",
+             "--host", "127.0.0.1", "--port", str(port)],
+            log, env,
+        )  # fmt: skip
         try:
             await _healthy(f"http://127.0.0.1:{port}/healthz", server)
-            yield Booted(owner_url, f"http://127.0.0.1:{port}/mcp", log)
+            yield Booted(owner_url, data_url, f"http://127.0.0.1:{port}/mcp", env, log)
         finally:
-            server.terminate()
-            server.wait(timeout=10)
+            _stop(server)
     finally:
         await drop_database(data_template, database)
 
@@ -152,11 +209,46 @@ async def test_the_scripted_conversation_holds_against_a_booted_server(booted: B
     lists another first. A search for "quarterly outlook", whose words are in no day, finds
     nothing: a search is by words only. bob cannot undo
     alice's rename of a day he reads, asked where she made it; she then can."""
-    held = await converse(
-        Script.load(), database_url=booted.owner_url, secret=SECRET, url=booted.mcp_url
-    )
+    held = await converse([Script.load()], Stack(booted.owner_url, SECRET, booted.mcp_url))
     assert len(held) == 13 and all(line.startswith("ok  ") for line in held), held
     assert _errors(booted.log) == [], "the demo starts and answers with no error"
+
+
+async def test_the_data_chain_holds_against_a_booted_stack(booted: Booted, tmp_path: Path) -> None:
+    """The copy's proof, then the demo's own script, against the booted server with the
+    stand-in and the copy worker in processes of their own. There is no running bot: main's
+    read, the directory step and the mark writer run in the driver's process. A server of its
+    own is copied (`COPY_GUILD`) through the worker, read room by room as each room's copy
+    ends, and read only as Discord lets each person read it, while the stand-in deletes,
+    refuses, slows and rate-limits. It takes about 80 seconds, waiting on real processes:
+    the worker starts five times (a few seconds each), a killed worker's lease lapses (5
+    seconds), a slow room answers in 2 seconds a request, Discord's limit is waited out (3
+    seconds), and one read waits out its own retries (3 seconds) while permissions change."""
+    port = _free_port()
+    standin_url = f"http://127.0.0.1:{port}"
+    standin_log, worker_log = tmp_path / "standin.log", tmp_path / "worker.log"
+    standin = _spawn(
+        ["daimon.testing.discord_standin", str(port), "--guild", COPY_GUILD, *STANDIN_WORLD],
+        standin_log, booted.env,
+    )  # fmt: skip
+    launcher = ["daimon.testing.discord_standin.launcher", booted.data_url, standin_url]
+    worker = _Worker([*launcher, *WORKER_PACE], worker_log, booted.env)
+    try:
+        await _healthy(f"{standin_url}/control", standin, post=True)
+        await worker.start()
+        copy = CopyStack(booted.data_url, standin_url, worker)
+        stack = Stack(booted.owner_url, SECRET, booted.mcp_url, copy, booted.env)
+        scripts = [Script.load(PROOF_SCRIPT), Script.load()]
+        held = await converse(scripts, stack)
+    finally:
+        _stop(worker.process, standin)
+    assert all(line.startswith("ok  ") for line in held), held
+    refused = sum(
+        call.refused for script in scripts for turn in script.turns for call in turn.calls
+    )
+    assert _errors(booted.log) == ["Error calling tool 'call_tool'"] * refused, (
+        "the server logs an error only for each refusal the script expects"
+    )
 
 
 async def test_the_seed_runs_again_after_a_failure_and_renews_the_directory(

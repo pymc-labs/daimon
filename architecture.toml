@@ -389,9 +389,13 @@ rules = ["Product code never imports it."]
 
 [area."daimon.testing.demo"]
 path = "packages/testing/daimon/testing/demo"
-purpose = "The demo chat as a booted stack: the seed of the test world, the scripted model and the driver that sends its calls to the real MCP server (`compose.demo.yml`)."
+purpose = "The demo chat as a booted stack: the seed of the test world, the scripted model and the driver that sends its calls to the real MCP server (`compose.demo.yml`), and the copy's proof against the Discord stand-in."
 api = "daimon.testing.demo"
 rules = ["Product code never imports it."]
+start_at = [
+    { change = "A step of the copy's proof", files = ["packages/testing/daimon/testing/demo/proof.json", "packages/testing/daimon/testing/demo/model.py", "packages/testing/daimon/testing/demo/driver.py"] },
+    { change = "What main and the chat process do in the proof", files = ["packages/testing/daimon/testing/demo/copy_side.py"] },
+]
 
 [area."daimon.testing.discord_standin"]
 path = "packages/testing/daimon/testing/discord_standin"
