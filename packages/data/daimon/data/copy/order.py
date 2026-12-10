@@ -12,7 +12,9 @@ ends at one committed outcome, the start or end of a pass included, and that tra
 stamps it (`Store._stamp`): its kind goes to the back of the line and the kind's position
 moves past the item; a refusal's debt is written in it too. (5) A source is still copying
 before its first inventory, or while a recorded room is `scanning` or holds an unconfirmed
-no-access answer (`data.still_copying`).
+no-access answer (`data.still_copying`). (6) Once nothing else is due, the held days that may
+go are removed, a batch a unit, before an approved held day is read again, one a unit; a day
+the read confirms goes in that unit's own write (`daimon.data.copy.review`).
 
 What it promises once no worker of an earlier version runs the source: a kind with a unit it
 can take (not skipped, held, refused or waiting) is served after at most two units of the
@@ -35,6 +37,7 @@ from datetime import date, datetime, timedelta
 from typing import Literal
 
 from daimon.core.directory import MarkKind
+from daimon.data.copy.review import ReviewDay
 from daimon.data.copy.state import (
     MARK_CAP,
     REWALK_DAYS,
@@ -68,13 +71,16 @@ type StepKind = Literal[
     "daily_done",
     "sweep_start",
     "sweep_done",
+    "review_read",
+    "review_settle",
     "end",
 ]
 """What a run does next: ask about a deleted thread, walk a whole room's stored days, read a
 marked day again, scan a room one day on, read a slice of a parent's archived threads, check an
 owing parent the inventory lacks, scan a found thread, confirm the no-access answers with a
 server-wide question, start `copy`'s list over, start (or end) a pass for new messages, read one
-day of the daily re-check or of the sweep, start either, end either, or stop."""
+day of the daily re-check or of the sweep, start either, end either, read an approved held
+day again, remove the held days that may go, or stop."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +110,8 @@ class Step:
     copying: bool = False
     """The source is still copying (`data.still_copying`): an old page draws from the
     backfill's share of the budget."""
+    held: ReviewDay | None = None
+    """An approved held day to read again (`daimon.data.copy.review`)."""
 
 
 _MARK_STEP: dict[MarkKind, StepKind] = {
@@ -191,10 +199,22 @@ async def _sweep(store: Store, lease: Lease, sch: Schedule, run: RunView, now: d
 _KINDS: dict[Kind, _Pick] = {"copy": _copy, "new": _new, "daily": _daily}
 
 
+async def _held(store: Store, lease: Lease, run: RunView, now: datetime) -> Step | None:
+    """The held days' unit, once nothing else is due: a mark unit, as their marks are the
+    copy's own."""
+    found = await store.next_review(lease, now, run.skip)
+    if found is None:
+        return None
+    if found == "settle":
+        return Step("review_settle", Serving(None))
+    return Step("review_read", Serving(None), held=found)
+
+
 async def choose(store: Store, lease: Lease, run: RunView, now: datetime) -> Step:
     """The next step: a mark that may be tried now (until `MARK_CAP` in a row), else the first
-    kind in the order it was last served that has a unit, else a mark, else `end`. `now` is the
-    schedule's clock; a lease that is no longer the run's is `LeaseLost`."""
+    kind in the order it was last served that has a unit, else a mark, else the held days'
+    unit, else `end`. `now` is the schedule's clock; a lease that is no longer the run's is
+    `LeaseLost`."""
     sch = await store.schedule(lease)
     capped = sch.mark_run >= MARK_CAP
     if not capped and (step := await _mark(store, lease, run, now)) is not None:
@@ -205,15 +225,15 @@ async def choose(store: Store, lease: Lease, run: RunView, now: datetime) -> Ste
             return replace(step, copying=sch.still_copying)
     if capped and (step := await _mark(store, lease, run, now)) is not None:
         return step
-    return Step("end", Serving(None))
+    return await _held(store, lease, run, now) or Step("end", Serving(None))
 
 
 async def write_pass(
     store: Store, lease: Lease, step: Step, now: datetime, skip: Collection[str]
 ) -> bool:
-    """A step that asks the provider nothing, written: a pass's start or end, or the no-access
-    answers confirmed once the runner has asked its server-wide question. False: the step is
-    the runner's to do against its provider."""
+    """A step that asks the provider nothing, written: a pass's start or end, the held days
+    that may go removed, or the no-access answers confirmed once the runner has asked its
+    server-wide question. False: the step is the runner's to do against its provider."""
     match step:
         case Step(kind="confirm"):
             await store.confirm(lease)
@@ -229,6 +249,8 @@ async def write_pass(
             await store.sweep_start(lease, upto)
         case Step(kind="sweep_done"):
             await store.sweep_done(lease, now + SWEEP_REST)
+        case Step(kind="review_settle"):
+            await store.review_settle(lease)
         case _:
             return False
     return True

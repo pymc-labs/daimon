@@ -290,6 +290,7 @@ def features_router(runtime: WebRuntime) -> APIRouter:
                 place=place,
                 expected=Expected(body.expected) if body.expected is not None else None,
             )
-        return view_json(result.view, place.platform)
+        note = None if result.note is None else result.note.text
+        return {**view_json(result.view, place.platform), "note": note}
 
     return router

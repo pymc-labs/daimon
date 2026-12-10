@@ -18,28 +18,31 @@ from dataclasses import dataclass
 from daimon.core.audience import room_holder, scope
 from daimon.core.directory.publish import PlatformOrigin, Population, RoomKind
 from daimon.core.ids import HolderKey, IdentityRef, RoomKey, TenantId, check_room
-from sqlalchemy import BigInteger, Boolean, Text, literal_column, select, text
+from sqlalchemy import BigInteger, Boolean, Text, bindparam, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 
 @dataclass(frozen=True, slots=True)
 class Reach:
     """One person's holder keys. ``known``: the directory has facts about the person
-    themselves (``dir_people``)."""
+    themselves (``dir_people``); ``app``: those facts say they are an app, which reads no
+    room."""
 
     held: frozenset[HolderKey]
     known: bool
+    app: bool = False
 
 
 # Each person asked whom the directory knows, once for each room they read: one they are listed
 # in without a history start, or (for a person of the workspace) one open to the whole
 # workspace; never a room where their history starts late, and none for an app. A person who
-# reads no room is one row with no room, its third column false.
+# reads no room is one row with no room, its third column false. The fourth says an app.
 _REACH = (
     select(
         literal_column("p.identity_key", Text),
         literal_column("r.room_key", Text),
         literal_column("r.room_key IS NOT NULL", Boolean),
+        literal_column("p.origin", Text) == bindparam("app"),
     )
     .select_from(
         text(
@@ -88,12 +91,15 @@ async def reaches(
         "home": PlatformOrigin.HOME.value,
     }
     known: dict[str, set[HolderKey]] = {}
-    for key, room, reads in (await conn.execute(_REACH, args)).tuples():
+    apps: set[str] = set()
+    for key, room, reads, app in (await conn.execute(_REACH, args)).tuples():
         held = known.setdefault(key, set())
         if reads:  # not the LEFT JOIN's NULL row of a person who reads no room
             held.add(room_holder(check_room(room)))
+        if app:
+            apps.add(key)
     return {
-        identity: Reach(frozenset(known.get(key, ())), key in known)
+        identity: Reach(frozenset(known.get(key, ())), key in known, key in apps)
         for key, identity in asked.items()
     }
 

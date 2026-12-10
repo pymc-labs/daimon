@@ -10,7 +10,9 @@ the caller builds it again. Main's facts are checked again after the last query
 
 With words to look for it searches instead, by their words alone, in the same transaction
 under the same read context. A period (``since``, ``until``) bounds either read by the days'
-time.
+time. A read that found nothing also says where the copy of the asker's own server stands
+(``copy_state``), so an answer of nothing is never silent about a copy that is not readable at
+all; no other source of the workspace is ever spoken of (``asker_server``).
 
 The call's read receipt is written in that transaction once the read's last check passed,
 before the commit: each record it returns, with the access expression that let it be read.
@@ -19,17 +21,21 @@ Nothing is returned unless the receipt commits with the read (``ReceiptNotWritte
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Literal
 
-from daimon.core.audience import AudienceContext
-from daimon.core.ids import RecordId
+from daimon.core.audience import AudienceContext, scope
+from daimon.core.data_store.query import all_rows
+from daimon.core.ids import RecordId, room_platform, room_workspace
 from daimon.data.store import (
     CHUNKS_VIEW,
     MAX_QUERY,
     RECORDS_VIEW,
     CallReceipt,
     Coverage,
+    Publication,
     ReceiptItem,
     commit_with_receipt,
     coverage,
@@ -51,9 +57,11 @@ __all__ = [
     "NOT_COPIED_YET",
     "UNAVAILABLE",
     "UNREADABLE",
+    "CopyState",
     "DemoRead",
     "DemoRecord",
     "Period",
+    "copy_state",
     "notice_lines",
     "read_demo",
     "read_demo_records",
@@ -87,7 +95,9 @@ NEWEST = (
 #: What the copy still owes the rooms the conversation's audience may read, one sentence each,
 #: without a room's name or a number: a reader there knows these rooms, nobody else is named.
 #: Each says only what its cause establishes.
-COPYING = "Part of this history is still being copied, so results may be missing."
+COPYING = (
+    "Part of this history is still being copied, which can take hours, so results may be missing."
+)
 UNREADABLE = "Some history here could not be copied because Daimon cannot access it."
 HIDDEN = "Some history here is hidden for now."
 UNAVAILABLE = "Some history here is not available in this copy."
@@ -108,6 +118,44 @@ def notice_lines(found: Coverage) -> tuple[str, ...]:
     )
 
 
+type CopyState = Literal["kept", "setting_up", "not_kept"]
+"""Where the copy of the asker's server stands: published (``kept``), not set up or not yet
+published (``setting_up``), or retired, being purged or purged (``not_kept``)."""
+
+
+def copy_state(publications: Iterable[Publication]) -> CopyState:
+    """Where the copy stands, from the publication of each source of the asker's server: none
+    at all is a copy not set up."""
+    found = set(publications)
+    if "published" in found:
+        return "kept"
+    if not found or found & {"started", "shadow"}:
+        return "setting_up"
+    return "not_kept"
+
+
+def asker_server(audience: AudienceContext) -> str | None:
+    """The Discord server whose copy the asker may hear of: the one they ask in, a direct
+    message included, when the directory says they read a room of it. None otherwise: then
+    no source is theirs to hear of."""
+    if room_platform(audience.place) != "discord":
+        return None
+    server = room_workspace(audience.place)
+    rooms = audience.held_rooms
+    mine = any(room_platform(r) == "discord" and room_workspace(r) == server for r in rooms)
+    return server if mine else None
+
+
+_PUBLICATIONS = (
+    "SELECT publication FROM data.sources WHERE kind = 'discord' AND connection = :g "
+    "AND status = 'active'"
+)
+
+
+class _Publication(BaseModel):
+    publication: Publication
+
+
 @dataclass(frozen=True, slots=True)
 class Period:
     """The days a read keeps to, by their time: from ``since`` (included) to ``until`` (not
@@ -123,12 +171,14 @@ ANY_TIME = Period()
 
 @dataclass(frozen=True, slots=True)
 class DemoRead:
-    """What one read returned: the records, and what the copy still owes the audience."""
+    """What one read returned: the records, what the copy still owes the audience, and,
+    when nothing was returned, where the workspace's copy stands."""
 
     records: list[DemoRecord]
     coverage: Coverage
     exprs: tuple[int, ...] = ()
     """Each record's access expression id, in the records' order: why it was readable."""
+    copy: CopyState = "kept"
 
     def notice(self) -> tuple[str, ...]:
         """The lines to say with the result."""
@@ -174,7 +224,9 @@ async def read_demo(
     ``receipt`` is the call's. It commits with the read, after the read's last check:
     ``released`` with one item per record and the access expression that let it be read, or
     ``nothing``, the epochs the read was opened at and the workspace file's head revision it
-    was decided under."""
+    was decided under. Nothing returned, where the copy of the asker's server stands
+    (``asker_server``) is read after that commit, so nothing reads between the read's last
+    check and the deadline's; it reads no copied content."""
     if audience is None:
         return DemoRead([], Coverage())
     limit = max(1, min(limit, MAX_RECORDS))
@@ -194,7 +246,13 @@ async def read_demo(
             file_revision=opened.facts.revision,
         )
         await commit_with_receipt(conn, receipt)
-    return read
+        server = asker_server(audience)
+        if read.records or server is None:
+            return read
+        async with conn.begin():
+            await scope(conn, audience.tenant_id)
+            rows = await all_rows(conn, _Publication, _PUBLICATIONS, {"g": server})
+    return replace(read, copy=copy_state(row.publication for row in rows))
 
 
 async def _read(conn: AsyncConnection, limit: int, words: str, period: Period) -> DemoRead:

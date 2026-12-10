@@ -212,8 +212,8 @@ class WorldServer:
     last_id: dict[str, str | None] = field(default_factory=dict[str, str | None])
     answers: dict[str, Answer] = field(default_factory=dict[str, Answer])
     """What a test named in place of a route's answer: by route (`messages:<id>`,
-    `archived:<id>`, `channel:<id>`, `members`, `guild`, `channels`, `threads`) or by channel
-    id for every route about it."""
+    `archived:<id>`, `channel:<id>`, `members`, `guild`, `channels`, `threads`, `users/@me`)
+    or by channel id for every route about it."""
     global_429_until: float = 0.0
     global_429_next: int = 0
     """The next this many requests answer a global 429."""
@@ -226,6 +226,8 @@ class WorldServer:
     log: list[tuple[float, str, int]] = field(default_factory=list[tuple[float, str, int]])
     credentials: set[str] = field(default_factory=set[str])
     """Every `Authorization` value a request carried: the stand-in's own credential only."""
+    refused_tokens: set[str] = field(default_factory=set[str])
+    """Bot tokens Discord refuses with a 401, as it does once a token was reset."""
     servers: set[str] = field(default_factory=set[str])
     """Every server id a request named, this server's or not."""
     _rnd: random.Random = field(default_factory=random.Random)

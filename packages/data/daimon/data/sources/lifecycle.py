@@ -25,8 +25,7 @@ from daimon.core.audience import scope
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId, SourceId, TenantId
-from daimon.data.copy import LIVE, LOCK_WORK, reset_progress
-from daimon.data.copy.days import delete_days
+from daimon.data.copy import LIVE, LOCK_WORK, remove_days, reset_progress
 from daimon.data.sources import words
 from daimon.data.sources.batches import BatchStopped, deadlock_retried
 from daimon.data.sources.status import find_source
@@ -66,6 +65,8 @@ _BEGIN_PURGE = (
 _BATCH = "SELECT id FROM data.records WHERE source_id = :s ORDER BY id LIMIT :n FOR UPDATE"
 #: Every other table that holds rows of a source, emptied by `_finish`; the work row last.
 _SOURCE_TABLES: Final = (
+    "review_approvals",
+    "review_candidates",
     "day_marks",
     "pending_threads",
     "parent_listings",
@@ -213,7 +214,9 @@ async def _purge_batches(store: AsyncEngine, tenant: TenantId, source: SourceId,
         async with store.begin() as conn:
             await scope(conn, tenant)
             days = await all_rows(conn, _Day, _BATCH, {"s": source, "n": BATCH})
-            return await delete_days(conn, tenant, [d.id for d in days]) if days else None
+            if not days:
+                return None
+            return await remove_days(conn, tenant, source, [d.id for d in days])
 
     async def finish() -> None:
         async with store.begin() as conn:

@@ -53,6 +53,8 @@ FACTS = load_migration("identity_fact_views")
 BUDGET = load_migration("discord_rate_budget")
 COPY = load_migration("copy_work")
 SCRUB = load_migration("data_scrub")
+REVIEW = load_migration("delete_review")
+ERASED = load_migration("erased_accounts")
 GROUPS: tuple[str, ...] = STORE.GROUPS
 #: Each view of a table of main's, and that table, from the migrations that make them: the
 #: store's (main's per-room rules) and the identity facts'.
@@ -67,6 +69,7 @@ VIEW_COLUMNS: dict[str, tuple[str, ...]] = {
     **STORE.MAIN_VIEW_COLUMNS,
     **load_migration("discord_audience_changes").MAIN_VIEW_COLUMNS,
     **load_migration("directory_fence").MAIN_VIEW_COLUMNS,
+    **load_migration("main_facts_age").MAIN_VIEW_COLUMNS,
     **FACTS.MAIN_VIEW_COLUMNS,
 }
 #: The tables in `public` the store's own migrations create: the only ones in main's schema its
@@ -136,6 +139,8 @@ async def test_the_owner_reads_and_writes_no_row_under_force(data_db: DataDb, wo
         *DIRECTORY.SOURCE_TABLES,
         *(f"data.{table}" for table in COPY.TABLES),
         *(f"data.{table}" for table in SCRUB.TABLES),
+        *(f"data.{table}" for table in REVIEW.SOURCE_TABLES),
+        *(f"data.{table}" for table in ERASED.TABLES),
         *(f"public.{table}" for table in DIRECTORY.DIRECTORY_TABLES),
     )
     owner = data_db.engine(data_db.template.migrate_role)

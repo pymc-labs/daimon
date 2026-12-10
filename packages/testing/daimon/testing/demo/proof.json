@@ -17,7 +17,7 @@
       "calls": [
         {
           "tool": "search_server_history", "args": {"limit": 20},
-          "has": ["Part of this history is still being copied, so results may be missing."],
+          "has": ["Part of this history is still being copied, which can take hours, so results may be missing."],
           "lacks": ["ZEBRAQUARTZ"],
           "note": "Published, but no room's own copy has ended: each room waits for its own."
         }
@@ -165,7 +165,7 @@
         {"tool": "search_server_history", "args": {"limit": 20, "since": "2026-11-29", "until": "2026-11-29"}, "has": ["acme-client 2026-11-29", "tailspin-supplier 2026-11-29", "old-thread 2026-11-29"]}
       ]
     },
-    {"stored": "700", "keep": "readable", "rooms": ["208", "302"]},
+    {"stored": "700", "keep": "readable", "rooms": ["205", "208", "302"]},
     {"control": {"delete": {"channel": "208", "day": "2026-11-30"}}, "save": {"tailspin": "\"deleted\":\"(\\d+)\""}},
     {
       "control": {"delete_channel": "205", "hide": {"208": "missing_access"}, "answers": {"302": "generic_403"}},
@@ -186,13 +186,14 @@
       ]
     },
     {
-      "stored": "700", "days": {"205": 0, "208": 4, "302": 4}, "same_as": "readable", "rooms": ["208", "302"],
-      "note": "acme-client's days are gone; tailspin-supplier's and the thread's stay stored as they were, hidden: every body and chunk."
+      "stored": "700", "days": {"205": 4, "208": 4, "302": 4}, "same_as": "readable", "rooms": ["205", "208", "302"],
+      "note": "acme-client's days are held, and this release deletes no held day; they, tailspin-supplier's and the thread's stay stored as they were, hidden: every body and chunk."
     },
     {
       "run": ["daimon", "sources", "status", "--guild", "700"],
-      "has": ["#tailspin-supplier: the bot cannot see this channel", "Discord refused to say whether this deleted thread is gone."],
-      "lacks": ["acme-client", "Server 700: up to date."]
+      "has": ["#tailspin-supplier: the bot cannot see this channel", "Discord refused to say whether this deleted thread is gone.", "4 days Discord no longer shows are hidden and kept, in #205. See them: daimon sources review --guild 700"],
+      "lacks": ["acme-client", "Server 700: up to date."],
+      "note": "The deleted channel's name went with it, so its held days are named by its id."
     },
     {"control": {"show": ["208"], "clear_answers": ["302"]}, "note": "The bot sees tailspin-supplier again, and Discord answers for the thread: it is there."},
     {
@@ -210,7 +211,7 @@
         }
       ]
     },
-    {"run": ["daimon", "sources", "status", "--guild", "700"], "has": ["Server 700: up to date."]},
+    {"run": ["daimon", "sources", "status", "--guild", "700"], "has": ["Server 700: up to date.", "4 days Discord no longer shows are hidden and kept, in #205. See them: daimon sources review --guild 700"]},
 
     {
       "word": "ZEBRAQUARTZ", "asked_by": ["alice", "carol", "otto"], "workspace": "copy",

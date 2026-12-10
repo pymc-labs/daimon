@@ -1,14 +1,15 @@
 """The copy of a provider's rooms into the data store: its state, its deadline and its worker.
 
 `state` holds the values and the decisions made from them; `Store` holds the numbered lease
-(`lease`), every write of a run, each fenced (`outcomes`, with a day's write in `days`), and
-what to do next (`next_work`); `debts` and `publish` (`publication`) say what a source owes and
-make it readable once it owes nothing; `Worker` runs due sources one at a time until each run's
-deadline, each by its provider's runner (`daimon.data.runners.RUNNERS`). `choose` is the order
-of work every runner keeps.
+(`lease`), every write of a run, each fenced (`outcomes`, with a day's write in `days`), what
+to do next (`next_work`) and the bot credential's stop (`stop`); `review` holds a day the copy
+no longer finds until the delete limit or an operator lets it go; `debts` and `publish`
+(`publication`) say what a source owes and make it readable once it owes nothing; `Worker` runs
+due sources one at a time until each run's deadline, each by its provider's runner
+(`daimon.data.runners.RUNNERS`). `choose` is the order of work every runner keeps.
 """
 
-from daimon.data.copy.days import day_id, delete_room_rows
+from daimon.data.copy.days import day_id, forget_room
 from daimon.data.copy.deadline import RUN_BUDGET, ContinueAt, ContinueWhy, Deadline
 from daimon.data.copy.lease import Unstamped
 from daimon.data.copy.next_work import runnable
@@ -21,7 +22,16 @@ from daimon.data.copy.order import (
     scan_gap,
     write_pass,
 )
-from daimon.data.copy.publication import LOCK_WORK, debts, publish
+from daimon.data.copy.publication import HELD_KINDS, KNOWN_KINDS, LOCK_WORK, debts, publish
+from daimon.data.copy.review import (
+    ReviewDay,
+    ReviewSet,
+    StageWhy,
+    approve_delete,
+    deletion_on,
+    remove_days,
+    review_set,
+)
 from daimon.data.copy.state import (
     LEASE,
     LIST_PAGES,
@@ -60,6 +70,14 @@ from daimon.data.copy.state import (
     Work,
     WrongDay,
 )
+from daimon.data.copy.stop import (
+    CredentialStop,
+    CredentialStopped,
+    Fingerprint,
+    clear_stop,
+    fingerprint,
+    stop_of,
+)
 from daimon.data.copy.store import Store, reset_progress
 from daimon.data.copy.worker import (
     NO_RUNNERS,
@@ -77,6 +95,8 @@ from daimon.data.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 
 __all__ = [
     "DEMO_CHAT_ROWS",
+    "HELD_KINDS",
+    "KNOWN_KINDS",
     "LEASE",
     "LISTING_MARGIN",
     "LIST_PAGES",
@@ -96,11 +116,14 @@ __all__ = [
     "CannotReadReason",
     "ContinueAt",
     "ContinueWhy",
+    "CredentialStop",
+    "CredentialStopped",
     "DayWrite",
     "Deadline",
     "Deadlocked",
     "Debts",
     "FeatureOff",
+    "Fingerprint",
     "HeldReason",
     "Kind",
     "Lease",
@@ -116,6 +139,8 @@ __all__ = [
     "Position",
     "ProviderKind",
     "RefusedPage",
+    "ReviewDay",
+    "ReviewSet",
     "RoomState",
     "RunDeps",
     "RunEnd",
@@ -124,6 +149,7 @@ __all__ = [
     "Schedule",
     "Serving",
     "SourceRun",
+    "StageWhy",
     "Step",
     "StepKind",
     "Store",
@@ -132,16 +158,23 @@ __all__ = [
     "Work",
     "Worker",
     "WrongDay",
+    "approve_delete",
     "choose",
+    "clear_stop",
     "day_id",
+    "deletion_on",
     "debts",
-    "delete_room_rows",
     "demo_chat_on",
+    "fingerprint",
+    "forget_room",
     "held_end",
     "no_pause",
     "publish",
+    "remove_days",
     "reset_progress",
+    "review_set",
     "runnable",
     "scan_gap",
+    "stop_of",
     "write_pass",
 ]

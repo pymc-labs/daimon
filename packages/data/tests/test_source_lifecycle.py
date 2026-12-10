@@ -535,8 +535,9 @@ _HELD = text(
 #: `RESET` so that a table dropped from it fails, and the columns of each it keeps, beside each
 #: row's key and workspace: which room a position is of and when each row was made, what a
 #: parent's last listing was refused and when it is due, a mark's change and walk, every found
-#: thread, and the schedule, the order of the kinds, the lease and the server's answers, and
-#: when its last run ended (its place among the sources, not how far its copy got).
+#: thread, and the schedule, the order of the kinds, the lease and the server's answers, when
+#: its last run ended (its place among the sources, not how far its copy got), and the
+#: baseline of held deletion, which counts the stored days a copy from the start keeps.
 _KEPT: Final = {
     "copy_positions": {"channel_id", "born"},
     "parent_listings": {"name", "due", "held_reason", "held_since", "access", "born"},
@@ -554,6 +555,7 @@ _KEPT: Final = {
         "server_cannot_read",
         "server_channels",
         "all_excluded",
+        "high_water",
     },
 }
 #: Each other column of those tables, with its default, from the catalog.
@@ -583,8 +585,8 @@ _AWAY = (
     "rewalk_room = 'discord:1:2', rewalk_day = CURRENT_DATE, rewalk_born = 1, new_room = '', "
     "copy_item = '1:x', copy_born = 1, mark_run = 1, sweep_room = 'discord:1:2', "
     "sweep_day = CURRENT_DATE, sweep_upto = CURRENT_DATE, sweep_due_at = now(), "
-    "sweep_born = 1, sweep_tick = 1, continue_wait = true, first_copy = false "
-    "WHERE source_id = :s",
+    "sweep_born = 1, sweep_tick = 1, continue_wait = true, first_copy = false, "
+    "high_water = 5 WHERE source_id = :s",
 )
 
 
@@ -693,6 +695,12 @@ _FILLED_BY_HAND = (
     "VALUES (gen_random_uuid(), :t, :s, now(), 'ok')",
     "INSERT INTO data.sync_state (source_id, tenant_id, cursor, cursor_version, last_sync_at) "
     "VALUES (:s, :t, '{}', 1, now())",
+    "INSERT INTO data.review_candidates (source_id, tenant_id, record_id, channel_id, day, why) "
+    "SELECT source_id, tenant_id, id, payload->>'channel', CAST(payload->>'day' AS date), "
+    "'empty_day' FROM data.records WHERE source_id = :s LIMIT 1",
+    "INSERT INTO data.review_approvals (source_id, tenant_id, record_id, stage, approved_by) "
+    "SELECT source_id, tenant_id, record_id, stage, 'a test' FROM data.review_candidates "
+    "WHERE source_id = :s",
 )
 #: Each table with a foreign key to `data.sources`, and the column that names the source.
 _SOURCE_TABLES = text(

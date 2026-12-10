@@ -96,6 +96,7 @@ rules = [
     "Whether the person may read the target is settled before any lock, with one answer for each way it can fail, then held and decided again under the locks.",
     "A change has at most one undo in any state but failed: the journal's unique index decides, never a read before the write.",
     "The journal's rows are read and written only under the workspace a transaction names (`scope`); the app's group may add and settle rows but never delete one.",
+    "The data store's migration puts the trigger `change_journal_maker` on the journal: a row written for a person whose account was erased, or whose erasure waits, is written with `ERASED_MAKER` as its maker, under the workspace's erasure lock. Its function is in the store's schema, so it exists only where that schema does; `packages/core/tests/changes/test_journal_triggers.py` lists every trigger on the table.",
 ]
 start_at = [
     { change = "Whether a call of Daimon's own tool acts, asks or is refused, and what the owner's rule asks about", files = ["packages/core/daimon/core/changes/decide.py"] },
@@ -200,7 +201,7 @@ start_at = [
 
 [area."daimon.core.data_store"]
 path = "packages/core/daimon/core/data_store"
-purpose = "Opening the data store: its engine, its login's roles and the check at start that it is main's own database under a login that reads no table of main's."
+purpose = "Opening the data store: its engine, its login's roles and the check at start that it is main's own database under a login that reads no table of main's; and main's one call into the store, an account purge's request to take a person out of copied Discord history."
 api = "daimon.core.data_store.open"
 rules = [
     "Every process opens the store one way, `open_data_store`; it refuses a store that fails the check, and gives None when none is set.",
@@ -211,6 +212,7 @@ start_at = [
     { change = "The store's login and the check of it at start", files = ["packages/core/daimon/core/data_store/login.py", "packages/core/daimon/core/data_store/open.py"] },
     { change = "Reading a query's rows into a model", files = ["packages/core/daimon/core/data_store/query.py"] },
     { change = "The roles the store's migrations make", files = ["packages/core/daimon/core/data_store/roles.py"] },
+    { change = "An account purge's request to take a person out of copied Discord history", files = ["packages/core/daimon/core/data_store/erasure.py", "packages/core/alembic/versions/0274_erased_accounts.py"] },
 ]
 
 [area."daimon.core.mcp_oauth"]
@@ -304,8 +306,8 @@ rules = [
 start_at = [
     { change = "What a file may say, and the sentence that refuses a line", files = ["packages/core/daimon/core/workspace_file/lines.py"] },
     { change = "How a plan resolves names, counts gains and losses, and makes its digest", files = ["packages/core/daimon/core/workspace_file/plan.py", "packages/core/daimon/core/stores/platform_names.py"] },
-    { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0272_workspace_file_revisions.py"] },
-    { change = "What an erasure may change in a saved revision", files = ["packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/daimon/core/_workspace_file_guard.py", "packages/core/alembic/versions/0272_workspace_file_revisions.py"] },
+    { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0275_workspace_file_revisions.py"] },
+    { change = "What an erasure may change in a saved revision", files = ["packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/daimon/core/_workspace_file_guard.py", "packages/core/alembic/versions/0275_workspace_file_revisions.py"] },
 ]
 
 # --- data -------------------------------------------------------------------------------
@@ -324,7 +326,7 @@ rules = [
     "A copy worker starts a pass only against the database version it was built for: before each pass `Worker.once` compares the migrations' head shipped with its code with the database's (`daimon.data.copy.schema`, through `data.schema_head()`), and while they differ it takes no source and says so once. A pass already in flight may see a migration land; the expand and contract rule makes that safe, and the check stops the next pass.",
     "A later migration that changes what a scrub or a hiding requires of the copy worker ships with the worker stopped or brings its own fence.",
     "A copy writes only under its source's numbered lease: every write of a run starts with `Store.fence` in its own transaction. What a source owes is read only by `debts`, and only `publish` makes it readable.",
-    "One module writes fresh marks, `daimon.data.marks`, through two functions in it: `write_marks` for the chat process, which holds the sources' work rows FOR KEY SHARE (`hold_work`) first and never upgrades them, and by `hide_named_days` for a scrub, which holds every work row of the workspace the same way (`hold_workspace_work`); `publish` takes them FOR UPDATE. One exception: the copy's own refusal handling (`mark_refused` in `daimon.data.copy.days`) inserts a mark when none is there, for a read Discord refused or a room the copy cannot read, under the source's lease, so that day or room stays owed. The chat process imports that module and nothing of `daimon.data.copy` or `daimon.data.connectors`.",
+    "One module writes fresh marks, `daimon.data.marks`, through three functions in it: `write_marks` for the chat process, which holds the sources' work rows FOR KEY SHARE (`hold_work`) first and never upgrades them, `hide_named_days` for a scrub, which holds every work row of the workspace the same way (`hold_workspace_work`), and `hold_for_review` for the copy, which holds a day it no longer finds (`daimon.data.copy.review.stage`) under the source's work row; `publish` takes them FOR UPDATE. One exception: the copy's own refusal handling (`mark_refused` in `daimon.data.copy.days`) inserts a mark when none is there, for a read Discord refused or a room the copy cannot read, under the source's lease, so that day or room stays owed. The chat process imports that module and nothing of `daimon.data.copy` or `daimon.data.connectors`.",
     "A day that names people is written under the scrub gate (`daimon.data.store.gate`), in the store's lock order: the sources' work rows, the gate, the day rows by id, then their chunk rows by id. The Discord copy renders a day in its write's own transaction, holding the gate, so a scrubbed person is never stored by name; `packages/data/tests/test_scrub.py` checks every record the product makes and every statement that locks chunk rows of many days.",
 ]
 start_at = [
@@ -332,6 +334,7 @@ start_at = [
     { change = "What a reader may see: the read context, the views, their row rules and which copied rooms read", files = ["packages/data/daimon/data/store/read.py", "packages/core/alembic/versions/0253_data_store.py", "packages/core/alembic/versions/0262_room_readiness.py"] },
     { change = "How a read applies an audience, main's facts and main's per-room rule (`read_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
     { change = "A copy's schedule, lease, positions, marks and what it owes", files = ["packages/data/daimon/data/copy/state.py", "packages/data/daimon/data/copy/store.py", "packages/data/daimon/data/copy/lease.py", "packages/data/daimon/data/copy/outcomes.py", "packages/data/daimon/data/copy/days.py", "packages/data/daimon/data/copy/publication.py", "packages/core/alembic/versions/0259_copy_work.py", "formal/data_copy/README.md"] },
+    { change = "A day the copy no longer finds: its hold, the delete limit, an operator's approval, and a bot token Discord refused", files = ["packages/data/daimon/data/copy/review.py", "packages/data/daimon/data/copy/stop.py", "packages/data/daimon/data/sources/review.py", "packages/core/alembic/versions/0272_delete_review.py", "formal/data_copy/DeleteReview.tla"] },
     { change = "The chat process's marks: what is written, on which sources, and its lock", files = ["packages/data/daimon/data/marks.py", "packages/adapters/discord/daimon/adapters/discord/data_changes.py", "formal/data_copy/MarkFlush.tla"] },
     { change = "The copy worker, its run's deadline and its loop", files = ["packages/data/daimon/data/copy/worker.py", "packages/data/daimon/data/copy/deadline.py", "packages/data/daimon/data/runners.py"] },
     { change = "The copy worker's process: its heartbeat, its stop, the tasks beside its loop and `--check`", files = ["packages/data/daimon/data/service.py", "packages/data/daimon/data/beats.py", "packages/core/alembic/versions/0269_worker_beats.py"] },
@@ -339,6 +342,7 @@ start_at = [
     { change = "How the Discord copy asks Discord and reads a server", files = ["packages/data/daimon/data/connectors/discord/client.py", "packages/data/daimon/data/connectors/discord/run.py", "packages/data/daimon/data/connectors/discord/rooms.py"] },
     { change = "How a copied Discord day reads", files = ["packages/data/daimon/data/connectors/discord/days.py"] },
     { change = "How a person is scrubbed from the copy: the gate, the tombstones and who a day names", files = ["packages/data/daimon/data/sources/scrub.py", "packages/data/daimon/data/store/gate.py", "packages/data/daimon/data/store/people.py", "packages/core/alembic/versions/0271_data_scrub.py"] },
+    { change = "How the copy worker takes an erased account's name out of the copy", files = ["packages/data/daimon/data/sources/erased.py", "packages/core/daimon/core/changes/journal.py"] },
     { change = "What `daimon sources` does and prints", files = ["packages/data/daimon/data/sources/commands.py", "packages/data/daimon/data/sources/words.py", "packages/data/daimon/data/sources/status.py", "packages/adapters/cli/daimon/adapters/cli/commands/sources.py"] },
     { change = "What a source's status says, its parts and their order", files = ["packages/data/daimon/data/status.py", "packages/data/daimon/data/status_parts.py", "packages/data/daimon/data/sources/parts.py"] },
     { change = "How a server's words are matched, and its change in batches", files = ["packages/data/daimon/data/sources/word_handling.py", "packages/core/alembic/versions/0268_data_search_barrier.py"] },

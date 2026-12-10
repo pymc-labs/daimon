@@ -7,7 +7,22 @@ of the rooms in its data store, and an agent reads the copy as the person asking
 
 Server history needs the data store, which an operator sets up once with
 [`DAIMON_DATA_STORE__URL`](configuration.md). Then a server admin turns Server history on for the
-workspace. With it off, nothing is copied for that workspace and no agent reads the copy.
+workspace and names the server's [internal roles](permissions.md#warn-about-outsiders). Until
+they are named, nobody can read the copy, and turning Server history on says so. With it off,
+nothing is copied for that workspace and no agent reads the copy.
+
+The address names a database login that Server history reads and writes copied history as. Make it
+once, after the migrations, as a superuser or the migration login. Use the name and password
+from `DAIMON_DATA_STORE__URL` in place of `daimon_store` and the password below. Daimon refuses
+to start if the login holds any other power or group.
+
+```sql
+CREATE ROLE daimon_store LOGIN PASSWORD 'the password'
+  NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
+GRANT daimon_app TO daimon_store WITH INHERIT TRUE;
+GRANT daimon_data_write TO daimon_store WITH INHERIT TRUE;
+GRANT daimon_data_read TO daimon_store WITH INHERIT FALSE, SET TRUE;
+```
 
 ## Who reads what
 
@@ -18,7 +33,8 @@ Each answer is checked once more just before the agent gets it. A loss of permis
 content that Daimon recorded before the last check of an answer begins is honoured. One
 recorded while that check runs, or after it, does not recall that one answer. Such a loss is a
 change to room permissions or to a [channel rule](permissions.md#channel-rules), Server history
-turned off, or the person found to belong to another organisation.
+turned off, a member deleting their account, or the person found to belong to another
+organisation.
 
 Whether a caller may use the tool at all (its key, the agent's tool rules, an approval) is
 decided when the call starts, as for every tool. A deadline covers each answer that shows
@@ -126,6 +142,13 @@ A backup keeps the name until your backup retention deletes that backup.
 When days were copied before this release, or a purge stopped part way, the scrub refuses and
 prints the commands that fix it.
 
+When a person deletes their Daimon account, the copy worker scrubs them from their
+workspace's copy on its own. Until it does, no read or search shows a day that names them, or
+a day copied before the copy kept who each day names. Readers are told some history is hidden.
+`daimon sources status` counts what waits, and says what to run when a scrub refuses. A
+workspace that starts its first copy after the deletion may store the name, so scrub that
+person by hand.
+
 ## Run the copy worker
 
 The copy worker keeps the copy current: it copies each started server, then reads new messages
@@ -159,6 +182,35 @@ A worker starts no copy pass while the database is at another migration than the
 built for. It logs one `data.copy.wrong_database_version` line with both and waits, so finish
 the deploy or the migration. A migration may land during the pass in flight, which expand and
 contract keep safe; the check stops the out-of-date worker's next pass.
+
+When a day the copy stored is gone from Discord, the day is hidden at once and kept. The copy
+deletes no such day. `status` counts them, and `review` lists them by room:
+
+```bash
+daimon sources review --guild <server id>
+```
+
+If a room's history must go at once, leave the room out, which removes its stored days. To
+remove the whole copy, retire the server and purge it.
+
+```bash
+daimon sources start --guild <server id> --exclude <room>
+```
+
+When Discord refuses a read 12 times in a row, the copy asks nothing
+more about that room until you say so. `status` names the room with the command to try again:
+
+```bash
+daimon sources retry --guild <server id> --room <room id>
+```
+
+When Discord refuses the bot's token, every copy stops and makes no more requests, also after a
+restart. A worker still using that token stays stopped. Put a new token in place, then clear
+the stop of the token that was refused:
+
+```bash
+daimon sources clear-stop
+```
 
 Stopping the worker ends the run in flight and frees the server for another worker. A worker
 killed before it frees the server holds it for at most 10 minutes; nothing it wrote is lost or

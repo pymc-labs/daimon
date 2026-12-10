@@ -122,4 +122,5 @@ async def build_audience(
         in_dm=facts.kind == "dm",
         clock=clock,
         built=built,
+        app=each[asker].app,
     )

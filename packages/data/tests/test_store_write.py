@@ -172,6 +172,8 @@ COPY_TABLES: tuple[str, ...] = load_migration("copy_work").TABLES
 #: The scrub's tables: the gate, the tombstones and who each day names.
 SCRUB = load_migration("data_scrub")
 SCRUB_TABLES: tuple[str, ...] = SCRUB.TABLES
+#: The tables of the days held for review, each by source.
+REVIEW_TABLES: tuple[str, ...] = load_migration("delete_review").SOURCE_TABLES
 #: Each store table and the column that names its workspace.
 STORE_TABLES = (
     "sources",
@@ -182,12 +184,14 @@ STORE_TABLES = (
     "read_contexts",
     *COPY_TABLES,
     *SCRUB_TABLES,
+    *REVIEW_TABLES,
 )
 
 
 async def _owe_something(w: World) -> None:
-    """A work row and a mark for the world's source, so each copy table holds a row of it, and
-    a person scrubbed and named by a stored day, so each scrub table holds one too."""
+    """A work row and a mark for the world's source, so each copy table holds a row of it, a
+    person scrubbed and named by a stored day, so each scrub table holds one too, and a day
+    held for review and approved."""
     async with w.engine.begin() as conn:
         await scope(conn, w.tenant_id)
         args = {"s": w.source_id, "t": w.tenant_id}
@@ -207,6 +211,12 @@ async def _owe_something(w: World) -> None:
             "INSERT INTO data.record_people (record_id, tenant_id, source_id, revision, "
             "person_key, role, n) SELECT id, tenant_id, source_id, revision, 'person-2', "
             "'author', 1 FROM data.records WHERE tenant_id = :t ORDER BY id LIMIT 1",
+            "INSERT INTO data.review_candidates (source_id, tenant_id, record_id, channel_id, "
+            "day, why) SELECT source_id, tenant_id, id, '1', DATE '2026-12-01', 'empty_day' "
+            "FROM data.records WHERE tenant_id = :t ORDER BY id LIMIT 1",
+            "INSERT INTO data.review_approvals (source_id, tenant_id, record_id, stage, "
+            "approved_by) SELECT source_id, tenant_id, record_id, stage, 'a test' "
+            "FROM data.review_candidates WHERE tenant_id = :t",
         ):
             await conn.execute(text(sql), args)
 
@@ -276,6 +286,7 @@ async def test_a_workspace_deleted_takes_its_store_rows_with_it(
         "chunks": 2,
         **dict.fromkeys(COPY_TABLES, 1),
         **dict.fromkeys(SCRUB_TABLES, 1),
+        **dict.fromkeys(REVIEW_TABLES, 1),
     }
 
 
@@ -306,6 +317,7 @@ async def test_no_one_truncates_the_stores_tables(world: World, data_db: DataDb)
         "chunks": "delete its rows",
         **dict.fromkeys(COPY_TABLES, "delete its rows"),
         **SCRUB.INSTEAD,
+        **dict.fromkeys(REVIEW_TABLES, "delete its rows"),
     }
     for table in STORE_TABLES:
         message = f"data.{table} is never truncated: {instead[table]}"

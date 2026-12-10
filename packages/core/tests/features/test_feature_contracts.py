@@ -418,6 +418,68 @@ def test_every_controls_renderer_adds_the_knows_daimon_hint() -> None:
     assert not missing, f"these renderers must call controls_hint: {missing}"
 
 
+#: Each path that changes a feature through `change_feature`, which shows what the change still
+#: needs before it works (`FeatureChange.note`, `setup_note`) to whoever changed it.
+_CHANGE_PATHS = {
+    "adapters/cli/daimon/adapters/cli/commands/features.py::features_set",
+    "adapters/mcp/daimon/adapters/mcp/tools/scope_settings.py::_change_setting_impl",
+    "adapters/web/daimon/adapters/web/features.py::change",
+    "core/daimon/core/settings_panel.py::apply_choice",
+}
+_CHANGE_EXEMPT = {
+    "core/daimon/core/routine_sandbox.py::change_sandbox": (
+        "a routine's own sandbox switch, which has no setup note"
+    ),
+}
+
+
+def _own_nodes(fn: ast.AST) -> list[ast.AST]:
+    """The nodes of `fn`'s own body, leaving out the functions defined inside it."""
+    found: list[ast.AST] = []
+    todo = list(ast.iter_child_nodes(fn))
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            continue
+        found.append(node)
+        todo.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def _change_callers() -> dict[str, bool]:
+    """`path::function` of each function that calls `change_feature` itself, and whether it
+    shows the change's note: it reads `.note` or words the change with `change_note`."""
+    found: dict[str, bool] = {}
+    for path in _PRODUCT:
+        for fn in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            nodes = _own_nodes(fn)
+            calls = {
+                getattr(n.func, "id", None) or getattr(n.func, "attr", "")
+                for n in nodes
+                if isinstance(n, ast.Call)
+            }
+            if "change_feature" not in calls:
+                continue
+            noted = "change_note" in calls or any(
+                isinstance(n, ast.Attribute) and n.attr == "note" for n in nodes
+            )
+            found[f"{path.relative_to(_ROOT / 'packages').as_posix()}::{fn.name}"] = noted
+    return found
+
+
+def test_every_path_that_changes_a_feature_shows_what_it_still_needs() -> None:
+    """The CLI, chat `/settings`, the settings tool and the web app each show the one core
+    helper's note (`setup_note`); a new path fails until it shows it or is exempt."""
+    found = _change_callers()
+    assert set(found) == {*_CHANGE_PATHS, *_CHANGE_EXEMPT}, (
+        "a new caller of change_feature: show change.note or list it as exempt with a reason"
+    )
+    missing = [name for name in _CHANGE_PATHS if not found[name]]
+    assert not missing, f"these paths must show the change's note: {missing}"
+
+
 _LINK_BUILDERS = {"panel_links", "for_tenant", "TenantLinks"}
 _UNGATED_LINKS = {
     "core/web_links.py::panel_links": "a builder",

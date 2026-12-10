@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import fields
 from typing import TYPE_CHECKING, Final, NamedTuple
 
+from daimon.core.data_store import erasure as copy_erasure
 from daimon.core.erasure import ERASABLE, Subject
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import github_links as github_links_store
@@ -134,6 +135,10 @@ class PurgePreview(BaseModel):
     retained_shared_operations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     retained_accounting_records: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     retained_shared_provider_records: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    # The workspaces with copied Discord history where the account has a Discord identity:
+    # the purge records a request to take the name out of each
+    # (`daimon.core.data_store.erasure`).
+    copied_history: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
 
 
 def held_lines(preview: PurgePreview) -> list[str]:
@@ -364,7 +369,9 @@ def privacy_lines(
     return (*lines, MONITORED_LINE) if monitored else lines
 
 
-def delete_scope_lines(display_name: str, providers: Iterable[str] = ()) -> tuple[str, str]:
+def delete_scope_lines(
+    display_name: str, providers: Iterable[str] = (), *, preview: PurgePreview | None = None
+) -> tuple[str, ...]:
     """What Delete removes and what it leaves, true to `purge_account`.
 
     The purge deletes the deployment's own rows about the account and, upstream,
@@ -372,7 +379,8 @@ def delete_scope_lines(display_name: str, providers: Iterable[str] = ()) -> tupl
     conversations it started); that upstream delete can fail, so the confirm
     promises only the attempt. OpenAI sessions get the same attempt; Gemini keeps
     its stored interactions for its own retention. Shared agents and their memory stay;
-    see the carve-outs in `daimon.core.purge`.
+    see the carve-outs in `daimon.core.purge`. When the ``preview`` has copied Discord history
+    to take the person out of (`PurgePreview.copied_history`), its lines follow.
     """
     chosen = set(providers)
     elsewhere = ""
@@ -384,6 +392,36 @@ def delete_scope_lines(display_name: str, providers: Iterable[str] = ()) -> tupl
         f"This deletes {display_name}'s records about you and tries to delete your "
         "conversations stored at Anthropic." + elsewhere,
         "Shared agents and their memory stay, and other people may keep using them.",
+        *(copied_history_lines(display_name) if preview and preview.copied_history.count else ()),
+    )
+
+
+# Shown only to an account with a Discord identity where Discord history is copied, on any
+# platform's panel (`PurgePreview.copied_history`).
+def copied_history_lines(display_name: str) -> tuple[str, str, str]:
+    """Before Delete: what happens to the person in copied Discord history, what stays, and
+    what is kept so the name is never shown again. The same as the operator's scrub says
+    (`daimon.data.sources.words.SCRUB_COVERS`): the name as a message's author and as a mention
+    goes; a name typed in a message, a file name or a title stays."""
+    return (
+        "Your name and Discord account will be taken out of copied Discord history, where "
+        "you wrote a message and where someone mentioned you. Your messages stay, shown "
+        "without your name.",
+        "These stay: a name typed inside any message, yours too, file names, titles, room "
+        f"and thread names, and answers {display_name} already gave.",
+        f"{display_name} keeps your Discord id on a list of people never to show, so your name "
+        "is not copied back.",
+    )
+
+
+def copied_history_done(requested: bool) -> tuple[str, ...]:
+    """After Delete: that taking the name out of copied Discord history was asked for, when
+    it was (`AccountPurgeResult.copied_history`)."""
+    if not requested:
+        return ()
+    return (
+        "Taking your name out of copied Discord history has been requested. "
+        "It happens on its own, so you don't need to wait.",
     )
 
 
@@ -444,6 +482,7 @@ async def collect_purge_preview(
             session, account_id=account_id
         )
         watches = await watches_store.count_for_account(session, account_id=account_id)
+        copied = await copy_erasure.copied_history(session, pp_list, request=False)
     return PurgePreview(
         **rows,
         linked_principals=PurgePreviewRow(
@@ -453,4 +492,5 @@ async def collect_purge_preview(
         account=PurgePreviewRow(count=account, example=None),
         github_user_links=PurgePreviewRow(count=orphaned, example=None),
         watches=PurgePreviewRow(count=watches, example=None),
+        copied_history=PurgePreviewRow(count=copied, example=None),
     )

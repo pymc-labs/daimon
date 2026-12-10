@@ -32,8 +32,9 @@ type Kind = Literal["copy", "new", "daily"]
 """The kinds of work under the marks, which take turns (`source_work.served`): rooms not yet
 copied, parents owing a listing and found threads; rooms whose newest message moved; the
 daily re-check of the last days, and the slow sweep of older stored days."""
-type RunEnd = Literal["done", "held", "continue", "lost", "refused_page", "off"]
-"""How a run ended; logged, never stored."""
+type RunEnd = Literal["done", "held", "continue", "lost", "refused_page", "off", "stopped"]
+"""How a run ended; logged, never stored. `stopped`: Discord refused the bot's credential
+(`daimon.data.copy.stop`)."""
 type HeldReason = Literal["refused", "not_readable", "paging_stuck"]
 """Why a parent's listing of archived threads is still owed."""
 type RoomState = Literal["scanning", "scanned", "cannot_read"]
@@ -70,6 +71,15 @@ MARK_CAP: Final = 8
 #: refusal after, to `MARK_WAIT_MAX`.
 MARK_WAIT: Final = timedelta(minutes=1)
 MARK_WAIT_MAX: Final = timedelta(minutes=15)
+#: A mark `m` may be tried at `:now` (`Mark.due`; `data.due_sources` holds the same rule): a
+#: mark refused too often in a row (`data.paused`) waits for an operator (`daimon sources
+#: retry`), still owed and still hiding what it hid.
+MARK_WAITED: Final = (
+    "(NOT data.paused(m.refusals) AND (m.refusals < 2 OR m.refused_at IS NULL OR "
+    "m.refused_at + make_interval(secs => "
+    f"least({MARK_WAIT_MAX.total_seconds()}, {MARK_WAIT.total_seconds()} "
+    "* power(2, m.refusals - 2))) <= :now))"
+)
 #: Pages of a parent's archived threads one unit reads; the next unit goes on from there.
 LIST_PAGES: Final = 10
 #: The slow sweep reads one stored day older than the re-check's window after this many of the
@@ -274,11 +284,17 @@ class Mark(_Row):
     """Discord refused the read that was to clear it, the last time."""
     refusals: int = 0
     """How often Discord refused it; a fresh mark has none."""
+    paused: bool = False
+    """Refused too often in a row (`data.paused`, read with the row): tried again only once
+    an operator says so."""
 
     def due(self, now: datetime) -> bool:
         """Whether it may be tried now: never refused, refused once (the run that was refused
         skips its room), or past its wait, `MARK_WAIT` from the second refusal, doubling to
-        `MARK_WAIT_MAX` (`data.due_sources` and the store's choice hold the same rule)."""
+        `MARK_WAIT_MAX`, and not `paused` (`data.due_sources` and the store's choice hold the
+        same rule)."""
+        if self.paused:
+            return False
         if self.refusals < 2 or self.refused_at is None:
             return True
         doublings = min(self.refusals - 2, 10)  # 1,024 minutes is past the cap already
@@ -304,6 +320,19 @@ class PendingThread(_Row):
     nobody and never due, and a run reads the thread again after its listings."""
     refused: bool = False
     """Discord refused its read for another reason: it stays owed, and status names it."""
+
+
+type PausedKind = MarkKind | Literal["review"]
+"""A paused mark's kind: one the copy settles, or a held day's hold."""
+
+
+@dataclass(frozen=True, slots=True)
+class PausedMark:
+    """A mark Discord refused too often in a row (`data.paused`): its room, day and kind."""
+
+    channel_id: str
+    day: date
+    kind: PausedKind
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +369,15 @@ class Debts:
     unknown_kinds: tuple[str, ...] = ()
     """Kinds of mark a later version wrote that this copy cannot settle: owed, never cleared
     here, so nothing publishes past them."""
+    in_review: int = 0
+    """Stored days held for review (`data.review_candidates`): hidden, and removed only by the
+    delete limit or an operator's approval (`daimon.data.copy.review`). Not a debt: the copy
+    owes Discord nothing for them, and a held day stays hidden after a publication."""
+    approved: int = 0
+    """Held days an operator approved for removal, which a run reads again first."""
+    paused: tuple[PausedMark, ...] = ()
+    """Every mark that waits for an operator (`data.paused`), a held day's and those of a
+    room the bot cannot read included: each pauses its room until `daimon sources retry`."""
 
     def none(self) -> bool:
         """Up to date: nothing is owed (the first copy is not a debt)."""

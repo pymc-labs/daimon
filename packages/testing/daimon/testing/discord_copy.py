@@ -36,9 +36,10 @@ from daimon.data.copy import (
     no_pause,
 )
 from daimon.data.marks import MarkIn, write_marks
-from daimon.data.store import stored_records, use_role_prefix
-from daimon.testing.copy_env import SETTINGS, TOKEN, Clock, Killed
-from daimon.testing.data_world import DataDb, add_workspace
+from daimon.data.store import use_role_prefix
+from daimon.testing.copy_env import SETTINGS, TOKEN, Clock, Killed, shown_records
+from daimon.testing.data_template import superuser
+from daimon.testing.data_world import DataDb, add_workspace, main_writes
 from daimon.testing.discord_standin import BOT, GUILD, WorldServer, make_app
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -68,6 +69,42 @@ _LISTING = (
     "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since "
     "FROM data.parent_listings WHERE source_id = :s AND parent_id = :p"
 )
+
+
+#: Every column of every table of the store, and of the change journal, whose rows name who
+#: made each change.
+_TABLE_COLUMNS = """SELECT format('%I.%I', n.nspname, c.relname), c.relname, a.attname
+  FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE (n.nspname = 'data' OR c.oid = 'public.change_journal'::regclass)
+   AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY 2, 3"""
+
+
+#: The tables, of those, that carry a workspace.
+_WORKSPACE_TABLES = """SELECT format('%I.%I', n.nspname, c.relname) FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE a.attname = 'tenant_id' AND NOT a.attisdropped"""
+
+
+async def traces(
+    data_db: DataDb, *needles: str, workspace: TenantId | None = None
+) -> dict[str, int]:
+    """Each column of the store and the change journal, by `table.column`, with how many rows
+    hold a needle in any case, counted by the server's superuser, whom no row rule hides
+    anything from. With ``workspace``, only that workspace's rows of a table that carries
+    one."""
+    found: dict[str, int] = {}
+    async with superuser(data_db.template.server, data_db.name) as su:
+        scoped = set((await su.execute(text(_WORKSPACE_TABLES))).scalars())
+        for qualified, table, column in (await su.execute(text(_TABLE_COLUMNS))).tuples():
+            where = f'CAST("{column}" AS text) ILIKE ANY(:n)'
+            if workspace is not None and qualified in scoped:
+                where += " AND tenant_id = :w"
+            count = f"SELECT count(*) FROM {qualified} WHERE {where}"
+            args = {"n": [f"%{n}%" for n in needles], "w": workspace}
+            if n := (await su.execute(text(count), args)).scalar_one():
+                found[f"{table}.{column}"] = n
+    return found
 
 
 def always(info: Mapping[str, object]) -> bool:
@@ -270,13 +307,41 @@ class DiscordEnv:
         return None if row is None else ParentListing.model_validate(row, from_attributes=True)
 
     async def stored(self) -> dict[str, str]:
-        """Every day the store holds for the source: `room@day` to its text."""
+        """Every day the store holds for the source but those held for review: `room@day` to
+        its text."""
         async with self.app.begin() as conn:
-            rows = await stored_records(conn, self.tenant, self.lease_source())
+            rows = await shown_records(conn, self.tenant, self.lease_source())
         return {f"{r.payload['room']}@{r.payload['day']}": "".join(r.body) for r in rows}
+
+    async def lock_awaited(self, login: AsyncEngine | None = None) -> None:
+        """Once a session of this database waits for a lock; at most 2 s. A login sees only
+        its own sessions wait: the store's login by default."""
+        waiting = text(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        )
+        async with (login or self.app).connect() as watch:
+            for _ in range(200):
+                if (await watch.execute(waiting)).scalar():
+                    return
+                await watch.rollback()
+                await asyncio.sleep(0.01)
+        raise AssertionError("nothing waited for the held lock")
 
     async def take(self, name: str = "held") -> Lease | None:
         return await self.store().take(self.tenant, self.lease_source(), name)
+
+
+async def name_internal_roles(owner: AsyncEngine, tenant: TenantId) -> None:
+    """The workspace's policy names an internal role, as its admins name them."""
+    async with owner.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO tenant_access_policies (tenant_id, policy) "
+                "VALUES (:t, CAST(:p AS jsonb))"
+            ),
+            {"t": tenant, "p": '{"internal_role_ids": ["9001"]}'},
+        )
 
 
 @asynccontextmanager
@@ -287,9 +352,12 @@ async def discord_env(
     days: int = 3,
     per_day: int = 4,
     rooms: Collection[str] | None = None,
+    permissions: bool = True,
 ) -> AsyncIterator[DiscordEnv]:
     """A new workspace over a new stand-in (only `rooms`, when named, for a narrow world);
-    with `publication`, its source too. Its logins keep their connections, as a server's pool
+    with `publication`, its source too; with `permissions`, its internal roles named and main's
+    room facts published, fresh past any test's clock, as on a server set up for copied
+    history. Its logins keep their connections, as a server's pool
     does, rather than open one per statement. The stand-in's bot starts with a fresh budget:
     the tests of a module share one database, one at a time."""
     use_role_prefix(data_db.template.prefix)
@@ -311,6 +379,9 @@ async def discord_env(
             WorldServer(days, per_day, END, rooms=rooms),
         )
         await env.feature("on")
+        if permissions:
+            await name_internal_roles(owner, env.tenant)
+            await main_writes(owner, env.tenant, fresh_until=END + timedelta(days=3650))
         if publication is not None:
             await env.add_source(publication=publication)
         yield env

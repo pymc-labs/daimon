@@ -318,6 +318,9 @@ async def features_set(
     except (ChannelChangeRefused, StaleChannelValue, AgentEditError) as exc:
         raise StoreError(str(exc)) from exc
     console.print(f"{key}: {source_text(change.view.spec, change.view.resolved, target.platform)}")
+    if change.note is not None:
+        console.print(change.note.text, markup=False)
+        console.print(f"Do it from here: {change.note.command}", markup=False)
 
 
 async def features_diff(

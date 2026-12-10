@@ -14,6 +14,7 @@ from daimon.core.privacy import (
     PRIVACY_TITLE,
     PurgePreview,
     cascade_lines,
+    copied_history_done,
     delete_scope_lines,
     privacy_lines,
     removed_lines,
@@ -113,7 +114,7 @@ def confirm_card(
     body: list[CardElement] = [heading("Confirm delete")]
     if error:
         body.append(error_text(error))
-    body += _spaced(*delete_scope_lines(bot, providers))
+    body += _spaced(*delete_scope_lines(bot, providers, preview=preview))
     body += _spaced("⚡ **What will happen**")
     body += text_lines(*_will_happen(preview))
     body += _spaced(*_KEPT)
@@ -164,6 +165,7 @@ def post_delete_card(result: AccountPurgeResult, *, bot: str) -> AdaptiveCard:
             else [f"You can start again by using {bot}."]
         ),
         *lines,
+        *copied_history_done(result.copied_history),
         _KEPT[1],
     )
 

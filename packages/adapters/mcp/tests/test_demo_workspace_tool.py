@@ -49,7 +49,16 @@ from daimon.adapters.mcp.tools import publish as publish_tools
 from daimon.adapters.mcp.tools import receipted as receipted_module
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._copied_content import BOUNDED, FAILED
-from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
+from daimon.adapters.mcp.tools.demo_refusals import (
+    ALONE,
+    APP,
+    CLASSES,
+    LASTING,
+    NO_ROLES,
+    NOT_KEPT,
+    POLICY_UNREADABLE,
+    SETTING_UP,
+)
 from daimon.adapters.mcp.tools.demo_workspace import (
     MOVING,
     NO_MATCH,
@@ -91,6 +100,7 @@ from daimon.core.changes import (
     CHANGED_MEANWHILE,
     NO_SUCH_CHANGE,
     NOT_FOUND,
+    TOOK_TOO_LONG,
     ChangeRequest,
     Receipt,
     ToolAct,
@@ -157,8 +167,10 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.turn_hold import TurnHold
 from daimon.core.turn_origin import turn_origin
 from daimon.data import demo_edit, read_tool
+from daimon.data.connectors.discord import person_key
 from daimon.data.demo_edit import RENAME_DAY, TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.read_tool import (
     ANY_TIME,
@@ -167,10 +179,12 @@ from daimon.data.read_tool import (
     NOT_COPIED_YET,
     UNAVAILABLE,
     UNREADABLE,
+    CopyState,
     DemoRead,
     DemoRecord,
     Period,
 )
+from daimon.data.sources.erased import take_erasures
 from daimon.data.store import (
     MAX_QUERY,
     RELEASE_INPUTS,
@@ -272,13 +286,18 @@ def shown(channel: str) -> str:
 class FakeStore:
     """The data side: the directory's answer for each asker, main's policy as the store reads
     it in the read's transaction, and the reads that go stale before one is not, each by its
-    cause (None: the directory or the content moved, else how main's facts moved), and the
-    outcome of each receipt written after a call that ended without one. ``directory`` is what
+    cause (None: the directory or the content moved, else how main's facts moved);
+    ``refusal`` is main's refusal of every read. ``apps`` are the user ids the directory says
+    are apps; ``copy`` is where the copy stands, said when a read finds nothing. ``settled`` is
+    the outcome of each receipt written after a call that ended without one. ``directory`` is what
     `check_directory` raises for a place the directory holds no audience for (None: it is
     current). The call's clock is ``t``, which only a wait or a test moves."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
     stale: list[str | None] = field(default_factory=list[str | None])
+    refusal: MainMoved | None = None
+    apps: frozenset[str] = frozenset()
+    copy: CopyState = "kept"
     directory: str | None = None
     asked: list[AskedFrom] = field(default_factory=list[AskedFrom])
     checked: list[TenantId] = field(default_factory=list[TenantId])
@@ -326,6 +345,7 @@ class FakeStore:
             generation=1,
             clock=clock,
             built=clock(),
+            app=asked.user_id in self.apps,
         )
 
     async def room_policy(
@@ -349,7 +369,7 @@ class FakeStore:
         records = await self.read_records(
             engine, audience, receipt=receipt, limit=limit, query=query
         )
-        return DemoRead(records, self.coverage)
+        return DemoRead(records, self.coverage, copy="kept" if records else self.copy)
 
     async def read_records(
         self,
@@ -365,6 +385,8 @@ class FakeStore:
         with the call's receipt taken as committed after its deadline's check, as
         `commit_with_receipt` does."""
         self.reads.append(audience)
+        if self.refusal is not None:
+            raise self.refusal
         if self.stale:
             cause = self.stale.pop(0)
             raise StaleRead("the directory moved") if cause is None else MainMoved(cause)  # type: ignore[arg-type]
@@ -543,7 +565,7 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
     """The product path of the notice: each of the four causes is one sentence after the
     records. An empty newest read while part is still being copied says so first, then that
     nothing is copied yet; an empty match says it matched nothing, then what is missing, never
-    that the copy is empty."""
+    that the copy is empty. Either one's reason is that part is still being copied."""
     ws, store = await workspace(db_session), FakeStore()
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
@@ -568,11 +590,11 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
             [NO_MATCH, COPYING, UNREADABLE, HIDDEN, UNAVAILABLE]
         )
         store.coverage = Coverage(copying=True)
-        empty = await read_for_caller(rt, auth, limit=0)  # the fake store gives no day
-        assert empty == f"{COPYING}\n{NOT_COPIED_YET}"
-        assert (
-            await read_for_caller(rt, auth, query="nothing says this") == f"{NO_MATCH}\n{COPYING}"
-        )
+        with capture_logs() as logs:
+            empty = await read_for_caller(rt, auth, limit=0)  # the fake store gives no day
+            searched = await read_for_caller(rt, auth, query="nothing says this")
+        assert (empty, searched) == (f"{COPYING}\n{NOT_COPIED_YET}", f"{NO_MATCH}\n{COPYING}")
+        assert [e["cause"] for e in logs if e["event"] == "demo.read"] == ["copying"] * 2
         store.coverage = Coverage()
         assert await read_for_caller(rt, auth, limit=0) == NOTHING
 
@@ -615,6 +637,9 @@ CLAIMS: dict[str, tuple[str, ...]] = {
         f"{_READY}test_a_room_found_later_is_told_to_every_reader_until_it_is_copied",
         f"{_READY}test_a_room_that_opens_between_the_content_and_the_notice_is_still_told_of",
     ),
+    "If the answer says they may read more in a direct message": (
+        f"{_THIS}test_a_room_answer_says_the_asker_may_read_more_alone_whatever_matched",
+    ),
     "If nothing comes back, say that nothing they may read here matches": (
         f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
     ),
@@ -633,7 +658,6 @@ CLAIMS: dict[str, tuple[str, ...]] = {
 #: The sentences that tell the model what to do, and claim nothing about what works.
 GUIDANCE = (
     "For a room's latest messages, one exact message, or a search by author",
-    "If the answer says they may read more in a direct message",
     'Words to look for, such as "the launch budget".',
     "Do not invent a period they did not name.",
 )
@@ -784,6 +808,75 @@ async def test_a_place_missing_reads_nothing_and_a_directory_behind_is_refused(
                             len(store.checked)))  # fmt: skip
         assert store.reads == []
     assert answers == [(NOTHING, 1), (REFRESHING, ATTEMPTS)]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "answer", "cause"),
+    [
+        (MainMoved("no_state", lasting=True), LASTING, "lasting"),
+        (MainMoved("no_roles"), NO_ROLES, "no_roles"),
+        (MainMoved("no_roles", lasting=True), NO_ROLES, "no_roles"),
+    ],
+    ids=["unusable past the limit", "no internal roles", "no internal roles, lasting"],
+)
+async def test_a_refusal_no_wait_will_change_names_who_must_act_at_once(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    refusal: MainMoved,
+    answer: str,
+    cause: str,
+) -> None:
+    """Main's facts unusable past the limit, or a server with no internal roles named: the
+    answer says who must act, after one build and no wait, and its log line the reason."""
+    ws, store = await workspace(db_session), FakeStore(refusal=refusal)
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs:
+            assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == answer
+    assert (len(store.asked), store.slept) == (1, [])
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["cause"]) == ("refused", cause)
+
+
+@pytest.mark.parametrize(
+    ("copy", "answer"),
+    [("setting_up", SETTING_UP), ("not_kept", NOT_KEPT), ("kept", NO_MATCH)],
+)
+async def test_nothing_found_says_when_the_copy_is_still_set_up_or_no_longer_kept(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    copy: CopyState,
+    answer: str,
+) -> None:
+    """A read that finds nothing says why when the copy is not readable at all, and who to
+    ask; a kept copy says nothing matches. Something found is shown whatever the copy."""
+    ws, store = await workspace(db_session), FakeStore(copy=copy)
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs:
+            assert await read_for_caller(rt, ws.auth("bob", "s-bob"), query="nowhere") == answer
+        assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == shown(GENERAL)
+    line = next(e for e in logs if e["event"] == "demo.read")
+    assert (line["outcome"], line["cause"]) == ("nothing", "nothing" if copy == "kept" else copy)
+
+
+async def test_an_app_asking_is_told_copied_history_is_only_for_people(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """The directory says the asker is an app: it reads nothing, wherever it asks, and is told
+    why; its log line names the cause, apart from a person who reads no room here."""
+    ws, store = await workspace(db_session), FakeStore(apps=frozenset({PEOPLE["bob"]}))
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs:
+            assert await read_for_caller(rt, ws.auth("bob", "s-bob"), query="general") == APP
+    assert store.reads == []
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["cause"]) == ("nothing", "app")
 
 
 def _march(day: int) -> datetime:
@@ -950,8 +1043,9 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
     team only from a turn in team. Its stored days follow the same rule, read by the store in
     the read's transaction: alice reads them in team and not from her DM. Where an agent rule
     keeps the agent the call executes as to another room, an agent the lookup cannot find
-    reads nothing, as the agent found would. A rule that cannot be read refuses the call for
-    now, the same words for everyone."""
+    reads nothing, as the agent found would. Access settings that cannot be read answer at
+    once that whoever runs Daimon must look, the same words for everyone, whether the room's
+    rules or, with no audience built, the store's check of the directory found them so."""
     ws, store = await workspace(db_session), FakeStore(policy=TEAM_INSIDE)
     rt = runtime(sessionmaker, data_engine, store.ports())
     answers: dict[str, str] = {}
@@ -976,10 +1070,30 @@ async def test_a_stored_day_follows_the_read_rule_of_the_room_it_came_from(
     ) -> TenantAccessPolicy:
         raise AccessPolicyUnreadable(tenant_id=tenant_id)
 
-    rt = runtime(sessionmaker, data_engine, replace(store.ports(), room_policy=unreadable))
-    async with asking(sessionmaker, ws, "alice", TEAM, "s-unreadable"):
-        with pytest.raises(ToolFailedForNow, match="could not be read"):
-            await read_for_caller(rt, ws.auth("alice", "s-unreadable"))
+    async def unreadable_check(
+        engine: AsyncEngine, tenant_id: TenantId, *, clock: Callable[[], datetime]
+    ) -> None:
+        raise AccessPolicyUnreadable(tenant_id=tenant_id)
+
+    # The room rules' read, and the store's when no audience is built (a server main has
+    # published no facts for yet, whose policy says whether internal roles are named).
+    ports = store.ports()
+    unreadable_paths = {
+        TEAM: replace(ports, room_policy=unreadable),
+        "299": replace(ports, check_directory=unreadable_check),
+    }
+    for place, broken in unreadable_paths.items():
+        rt = runtime(sessionmaker, data_engine, broken)
+        async with asking(sessionmaker, ws, "alice", place, f"s-unreadable-{place}"):
+            with capture_logs() as logs:
+                said = await read_for_caller(rt, ws.auth("alice", f"s-unreadable-{place}"))
+        assert said == POLICY_UNREADABLE, f"{place}: who must act, at once and not as an error"
+        [line] = [e for e in logs if e["event"] == "demo.read"]
+        assert (line["outcome"], line["cause"], line["builds"]) == (
+            "refused",
+            "policy_unreadable",
+            1,
+        ), place
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -1206,6 +1320,19 @@ async def _agent_made_another_rooms_own(rig: Rig, *, found: bool = True) -> None
         await rig.main_state("UPDATE selfhosted_agents SET archived_at = now()")
 
 
+async def _an_account_erased(rig: Rig) -> None:
+    """Main's purge of alice's account asks the copy to take her out, as it does, and the copy
+    worker has taken her out before the read's release: no request is left waiting."""
+    erase = "SELECT data.erase_from_copies(:t, :g, ARRAY[CAST(:k AS text)], true)"
+    alice = person_key(GUILD, PEOPLE["alice"])
+    async with rig.main.begin() as session:
+        await session.execute(text(erase), {"t": rig.ws.tenant.id, "g": GUILD, "k": alice})
+    assert await take_erasures(rig.directory)
+    async with rig.directory.begin() as conn:
+        await scope(conn, rig.world.tenant_id)
+        assert (await conn.execute(text("SELECT count(*) FROM data.erasures"))).scalar() == 0
+
+
 async def _team_removed(rig: Rig) -> None:
     """The directory's own login removes team, on a connection of its own."""
     async with rig.directory.begin() as conn:
@@ -1341,6 +1468,7 @@ RELEASE_CHANGES: dict[str, dict[str, Change]] = {
             lambda rig: rig.feature("server_history", None)
         ),
     },
+    "erasure": {"a member's account erased and taken out": Change(_an_account_erased)},
 }
 RELEASE_CASES = [(name, case) for name in RELEASE_INPUTS for case in RELEASE_CHANGES[name]]
 
@@ -1407,6 +1535,8 @@ async def test_a_change_of_any_input_between_open_and_release_refuses_the_read(
         assert titles(answer) == ["alice-dm 2026-12-05", "general 2026-12-05", "team 2026-12-05"]
     elif name == "server_history":
         assert answer.startswith("Server history is turned off here")
+    elif name == "erasure":  # a stale read, which passes: the next build reads the new days
+        assert answer == MOVING and CLASSES["stale"] == "passes"
     else:
         assert answer in (MOVING, REFRESHING)
 
@@ -1489,7 +1619,84 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     assert answers["alice in team"] == team
     assert answers["alice nothing says this"] == NO_MATCH
     for query in ("in team", "alice-dm", "nothing says this"):
-        assert answers[f"bob {query}"] == NO_MATCH
+        assert answers[f"bob {query}"] == f"{NO_MATCH}\n{ALONE}", "bob reads finance alone"
+
+
+async def _searches(
+    store_db: DataDb,
+    asks: tuple[tuple[str, str, str], ...],
+    hold: TurnHold | None = None,
+    server_copy: str = "published",
+) -> dict[str, str]:
+    """Each of ``asks`` (who, where, what words; none reads the newest) through the tool on the
+    stored world, everything real, each call's turn held by ``hold``; by its index. The
+    server's Discord copy is in the publication state ``server_copy``."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(connections=1)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    answers: dict[str, str] = {}
+    try:
+        ws, world = await _stored_world(main, store, owner)
+        async with store.begin() as conn:
+            await scope(conn, world.tenant_id)
+            await conn.execute(
+                text("UPDATE data.sources SET publication = :p "
+                     "WHERE tenant_id = :t AND kind = 'discord' AND connection = :g"),
+                {"t": world.tenant_id, "g": WORLD.guild, "p": server_copy},
+            )  # fmt: skip
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        for i, (name, place, query) in enumerate(asks):
+            async with asking(main, ws, name, place, f"s-{i}"):
+                auth = ws.auth(name, f"s-{i}", hold=hold)
+                answers[str(i)] = await read_for_caller(rt, auth, 5, query or None)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    return answers
+
+
+#: The world's server's own Discord source, in a publication state (`_kept_server_copy`).
+_SERVER_SOURCE = (
+    "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+    f"VALUES (gen_random_uuid(), :t, 'discord', '{WORLD.guild}', :p)"
+)
+
+
+async def test_a_room_answer_says_the_asker_may_read_more_alone_whatever_matched(
+    store_db: DataDb,
+) -> None:
+    """alice reads team; general's other readers do not all. In general, a search of team's
+    words answers as a search that matches nothing, plus that she may read more in a direct
+    message; a search that matches general's day carries the same line. In her DM the same
+    search finds team's day, without it. Every ending in general carries the line, her
+    server's copy no longer kept or still being set up included: it follows access alone."""
+    asks = (
+        ("alice", GENERAL, "in team"),
+        ("alice", GENERAL, "in general"),
+        ("alice", ALICES_DM, "in team"),
+    )
+    answers = await _searches(store_db, asks)
+    assert answers["0"] == f"{NO_MATCH}\n{ALONE}"
+    assert titles(answers["1"]) == ["general 2026-12-05"]
+    assert answers["1"].endswith(f"\n\n{ALONE}")
+    assert titles(answers["2"]) == ["team 2026-12-05"] and ALONE not in answers["2"]
+    for server_copy, told in (("retired", NOT_KEPT), ("started", SETTING_UP)):
+        ending = await _searches(store_db, asks[:1], server_copy=server_copy)
+        assert ending["0"] == f"{told}\n{ALONE}", server_copy
+
+
+async def test_a_turn_held_to_its_room_reads_that_room_alone(store_db: DataDb) -> None:
+    """Main holds an outsider's turn to its channel. alice, held to team, asks in team: she
+    gets team's day and never general's, which she and team's readers may read in Discord;
+    a search of general's words from there finds nothing, and one of team's finds team's."""
+    hold = TurnHold("discord", TEAM, client=True)
+    asks = (("alice", TEAM, ""), ("alice", TEAM, "in general"), ("alice", TEAM, "in"))
+    held = await _searches(store_db, asks, hold=hold)
+    free = await _searches(store_db, asks[:1])
+    assert titles(free["0"]) == ["general 2026-12-05", "team 2026-12-05"]
+    assert titles(held["0"]) == ["team 2026-12-05"]
+    assert held["1"].startswith(NO_MATCH)
+    assert titles(held["2"]) == ["team 2026-12-05"]
 
 
 #: In place of the newest read, a statement that runs far past any read's deadline, named so
@@ -2100,7 +2307,31 @@ async def _stored_world(
     await publish(world, chat, replace(how, readers={**how.readers, **dm_readers}))
     await run(world, chat)
     await embed_pending(store, MadeUpEmbedder(), world.tenant_id, limit=10)
+    await _kept_server_copy(world, chat)
     return Workspace(tenant, members), world
+
+
+async def _kept_server_copy(world: World, chat: MadeUpChat) -> None:
+    """The server's own Discord copy, published, with every room of ``chat`` read to its end
+    and nothing new owed: it says only that the server's copy is kept. The stored days are
+    ``chat``'s, read by its own source."""
+    rows = {"i": uuid.uuid4(), "t": world.tenant_id}
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        await conn.execute(
+            text(_SERVER_SOURCE.replace("gen_random_uuid()", ":i")), {**rows, "p": "published"}
+        )
+        await conn.execute(
+            text("INSERT INTO data.source_work (source_id, tenant_id, new_due_at) "
+                 "VALUES (:i, :t, :at)"),
+            {**rows, "at": NOW},
+        )  # fmt: skip
+        for key in chat.rooms_by_key:
+            await conn.execute(
+                text("INSERT INTO data.copy_positions (source_id, tenant_id, room_key, "
+                     "channel_id, state) VALUES (:i, :t, :k, :c, 'scanned')"),
+                {**rows, "k": key, "c": key.rsplit(":", 1)[-1]},
+            )  # fmt: skip
 
 
 FORUM = "213"
@@ -2418,6 +2649,184 @@ async def test_main_cannot_limit_a_room_while_a_rename_or_its_undo_holds_its_rul
     finally:
         await owner.dispose()
         await store.dispose()
+
+
+_ERASURE_LOCK = text("SELECT pg_advisory_xact_lock(data.erasure_lock(:t))")
+_DAY_LOCK = text("SELECT 1 FROM data.records WHERE tenant_id = :t AND id = :i FOR UPDATE")
+_JOURNALED = text("SELECT count(*) FROM public.change_journal WHERE tenant_id = :t")
+#: The time a call gives its change here: what is left of this budget when its caller is built.
+SHORT = Retry(bound_s=0.5)
+
+
+async def _journaled(store_db: DataDb, tenant: uuid.UUID) -> object:
+    async with superuser(store_db.template.server, store_db.name) as su:
+        return (await su.execute(_JOURNALED, {"t": tenant})).scalar()
+
+
+@pytest.mark.parametrize("op", ["rename", "undo"])
+async def test_a_rename_or_its_undo_waits_for_the_erasure_lock_no_longer_than_its_time(
+    store_db: DataDb, op: str
+) -> None:
+    """Everything real. The copy worker holds the workspace's erasure lock, as it does while it
+    puts "an erased account" in place of a person in the change journal, for longer than
+    alice's call has left (0.5 s here). Her rename of team's day, or her undo of that rename,
+    waits for it no longer than that: its transaction rolls back, she is told it took too
+    long, the day keeps its title and nothing is journaled. Once the lock is let go, the same
+    call, with the same time, goes through."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        plain = runtime(main, store, DemoPorts(now=lambda: NOW))
+        short = runtime(main, store, DemoPorts(now=lambda: NOW, retry=SHORT))
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            alice = ws.auth("alice", "s-alice")
+            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            title, done = "team 2026-12-05", 'Renamed "team 2026-12-05" to "Plan".'
+            change = None
+            if op == "undo":
+                change = RENAMED.fullmatch(await rename_for_caller(plain, alice, day, "Plan"))
+                assert change
+                title, done = "Plan", 'Put the title back to "team 2026-12-05".'
+
+            async def call() -> str:
+                if change is None:
+                    return await rename_for_caller(short, alice, day, "Plan")
+                return await undo_for_caller(short, alice, change[2])
+
+            rows = await _journaled(store_db, ws.tenant.id)
+            async with store.connect() as worker:
+                await worker.execute(_ERASURE_LOCK, {"t": ws.tenant.id})
+                began = time.monotonic()
+                async with asyncio.timeout(5):  # a call that waited the lock out would hang
+                    got = await call()
+                waited = time.monotonic() - began
+                await worker.rollback()
+            assert (got, waited < 2.0) == (TOOK_TOO_LONG, True)
+            assert await _journaled(store_db, ws.tenant.id) == rows
+            assert title in titles(await read_for_caller(plain, alice, 20))
+            assert (await call()).startswith(done)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+async def test_a_rename_that_waits_on_two_locks_in_turn_has_one_time_for_both(
+    store_db: DataDb,
+) -> None:
+    """Everything real. alice's call has 1 s left for her rename of team's day. The copy holds
+    the day's row for 0.6 s, then the worker holds the workspace's erasure lock for 0.6 s
+    more, which her change's journal row waits for: each a little under her time, both well
+    over it. The rename is refused as too long, and it rolls back whole: the title is the
+    day's own and nothing is journaled."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        plain = runtime(main, store, DemoPorts(now=lambda: NOW))
+        timed = runtime(main, store, DemoPorts(now=lambda: NOW, retry=Retry(bound_s=1.0)))
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            alice = ws.auth("alice", "s-alice")
+            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            rows = await _journaled(store_db, ws.tenant.id)
+            async with store.connect() as copy, store.connect() as worker:
+                await scope(copy, TenantId(ws.tenant.id))
+                await copy.execute(_DAY_LOCK, {"t": ws.tenant.id, "i": day})
+                await worker.execute(_ERASURE_LOCK, {"t": ws.tenant.id})
+
+                async def let_go() -> None:
+                    await asyncio.sleep(0.6)
+                    await copy.rollback()
+                    await asyncio.sleep(0.6)
+                    await worker.rollback()
+
+                holds = asyncio.create_task(let_go())
+                async with asyncio.timeout(5):
+                    got = await rename_for_caller(timed, alice, day, "Plan")
+                await holds
+            assert got == TOOK_TOO_LONG
+            assert await _journaled(store_db, ws.tenant.id) == rows
+            assert "team 2026-12-05" in titles(await read_for_caller(plain, alice, 20))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+async def test_a_rename_whose_time_runs_out_between_statements_writes_nothing(
+    store_db: DataDb,
+) -> None:
+    """Everything real. alice's rename has 0.5 s and waits for no lock, but its act takes
+    0.6 s before it writes: the write is never sent, the rename is refused as too long, and
+    the day keeps its title."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws, _ = await _stored_world(main, store, owner)
+        real = DemoPorts(now=lambda: NOW, retry=SHORT)
+
+        async def slow_rename(
+            engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+        ) -> Receipt:
+            slow = _Meanwhile(request.act, lambda: asyncio.sleep(0.6))
+            return await real.run_change(engine, replace(request, act=slow))
+
+        plain = runtime(main, store, DemoPorts(now=lambda: NOW))
+        rt = runtime(main, store, replace(real, run_change=slow_rename))
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            alice = ws.auth("alice", "s-alice")
+            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            rows = await _journaled(store_db, ws.tenant.id)
+            assert await rename_for_caller(rt, alice, day, "Plan") == TOOK_TOO_LONG
+            assert await _journaled(store_db, ws.tenant.id) == rows
+            assert "team 2026-12-05" in titles(await read_for_caller(plain, alice, 20))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+async def test_a_change_whose_time_is_spent_runs_no_statement(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """A rename or an undo given no time left is refused as too long at once: the runner
+    sends the database nothing."""
+    ws, store = await workspace(db_session), FakeStore()
+    sent: list[str] = []
+
+    def heard(*args: object) -> None:
+        sent.append(str(args[2]))
+
+    real = DemoPorts()
+
+    async def spent_rename(
+        engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+    ) -> Receipt:
+        event.listen(engine.sync_engine, "before_cursor_execute", heard)
+        try:
+            return await real.run_change(engine, replace(request, wait_s=0.0))
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", heard)
+
+    async def spent_undo(
+        engine: AsyncEngine, request: UndoRequest[TitleState, NewTitle]
+    ) -> Receipt:
+        event.listen(engine.sync_engine, "before_cursor_execute", heard)
+        try:
+            return await real.undo_change(engine, replace(request, wait_s=-1.0))
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", heard)
+
+    ports = replace(store.ports(), run_change=spent_rename, undo_change=spent_undo)
+    rt = runtime(sessionmaker, data_engine, ports)
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        auth = ws.auth("bob", "s-bob")
+        renamed = await rename_for_caller(rt, auth, str(uuid.uuid4()), "Mine")
+        undone = await undo_for_caller(rt, auth, str(uuid.uuid4()))
+    assert (renamed, undone, sent) == (TOOK_TOO_LONG, TOOK_TOO_LONG, [])
 
 
 async def test_a_change_that_keeps_meeting_stale_reads_answers_as_a_missing_one(

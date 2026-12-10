@@ -32,16 +32,32 @@ from daimon.core.data_store.login import DataLoginError, check_data_login, check
 from daimon.core.data_store.roles import reader_role, use_role_prefix
 from daimon.data.store.embeddings import embed_pending
 from daimon.data.store.gate import ScrubStale, Tombstones, entomb, hold_gate, take_exclusive
-from daimon.data.store.people import PersonRef, PersonRole, Unready, clear_named, unready
-from daimon.data.store.policy import FeatureRow, ResolveMode, hold_room_rule, load_room_policy
+from daimon.data.store.people import (
+    ERASURE_DAYS,
+    PersonRef,
+    PersonRole,
+    Unready,
+    clear_named,
+    unready,
+)
+from daimon.data.store.policy import (
+    FeatureRow,
+    ResolveMode,
+    hold_room_rule,
+    internal_roles_named,
+    load_room_policy,
+)
 from daimon.data.store.read import (
     CHUNKS_VIEW,
     MAIN_VIEWS,
     RECORDS_VIEW,
     RELEASE_INPUTS,
+    UNUSABLE_LIMIT,
+    Cause,
     Coverage,
     DirectoryMark,
     Epochs,
+    FactsAge,
     MainMoved,
     MainState,
     Opened,
@@ -52,6 +68,7 @@ from daimon.data.store.read import (
     check_release,
     coverage,
     current_epochs,
+    facts_age,
     fence,
     hold_readers,
     is_stale,
@@ -98,6 +115,7 @@ from daimon.data.store.write import (
 )
 
 __all__ = [
+    "ERASURE_DAYS",
     "CHAT_WINDOW",
     "CHUNKS_VIEW",
     "MAIN_VIEWS",
@@ -106,11 +124,14 @@ __all__ = [
     "RELEASE_INPUTS",
     "CallLate",
     "CallReceipt",
+    "UNUSABLE_LIMIT",
+    "Cause",
     "DataLoginError",
     "Coverage",
     "Deadline",
     "DirectoryMark",
     "Epochs",
+    "FactsAge",
     "FeatureRow",
     "Hit",
     "MainMoved",
@@ -149,11 +170,13 @@ __all__ = [
     "delete_records",
     "embed_pending",
     "entomb",
+    "facts_age",
     "fence",
     "hold_gate",
     "hold_readers",
     "hold_room_rule",
     "install_optional",
+    "internal_roles_named",
     "intern",
     "is_stale",
     "load_room_policy",

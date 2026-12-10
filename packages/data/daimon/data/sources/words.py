@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Final
 
+from daimon.data.copy.state import PausedKind
 from daimon.data.sources.plan import FORUM, MEDIA, Channel, SourcePlan
 from daimon.data.sources.status import HeldRoom, HeldWhat, SourceStatus
 from daimon.data.status import CLOSED, Closed, SourceState
@@ -94,6 +95,149 @@ def hidden(days: int, rooms: int) -> str | None:
         return None
     verb = "is" if days + rooms == 1 else "are"
     return f"{' and '.join(parts)} {verb} hidden until read again."
+
+
+def credential_refused(since: datetime | None) -> str:
+    """Discord refused the bot's token: nothing is copied until an operator puts a new one in
+    place and clears the stop. The token is never named."""
+    when = "" if since is None else f" on {since:%d %b %H:%M} UTC"
+    return (
+        f"Discord refused the bot's token{when}, so no server is copied. Put a new bot token "
+        "in place, then: daimon sources clear-stop"
+    )
+
+
+def cleared_lines(done: str) -> list[str]:
+    """What `clear-stop` says, by what it did (`daimon.data.copy.stop.Cleared`)."""
+    match done:
+        case "cleared":
+            return [
+                "Cleared the stop of the token that was refused. A copy worker still using "
+                "that token stays stopped."
+            ]
+        case "in_use":
+            return [
+                "The token that was refused is still the one in use. Put a new bot token in "
+                "place first, then run this again."
+            ]
+        case _:
+            return ["No bot token was refused; nothing changed."]
+
+
+def review_line(guild: str, n: int, limit: int, digest: str) -> str:
+    """Held days beyond the delete limit: what to approve, and the command."""
+    held = _days(n)
+    verb = "is" if n == 1 else "are"
+    return (
+        f"{held} Discord no longer shows {verb} hidden and kept: more than the {limit} the "
+        f"copy removes by itself. See them: {_command('review', guild)} "
+        f"Remove them: {_command('approve-delete', guild)} --set {digest}"
+    )
+
+
+def review_removing(n: int) -> str:
+    """Held days within the delete limit, which the copy removes at its next pass."""
+    verb = "is" if n == 1 else "are"
+    return f"{_days(n)} Discord no longer shows {verb} hidden, and removed at the next pass."
+
+
+def paused_line(
+    guild: str, name: str, kind: PausedKind, day: date, channel_id: str, *, lists: bool = False
+) -> str:
+    """What Discord refused too many times in a row, which waits for an operator: a day, a held
+    day read again, or a whole room or thread (`kind`). `lists`: the room's threads are not
+    listed meanwhile."""
+    what = {
+        "edit": f"to read {day:%d %b %Y}",
+        "delete": f"to read {day:%d %b %Y}",
+        "review": f"to read the hidden day {day:%d %b %Y} again",
+        "room_edit": "to read the room again after a change",
+        "room_delete": "to say whether the room still exists",
+        "thread_gone": "to say whether the thread still exists",
+    }[kind]
+    threads = ", and lists none of its threads" if lists else ""
+    return (
+        f"{name}: Discord refused {what} too many times, so the copy stopped asking{threads}. "
+        f"Try again: {_command('retry', guild)} --room {channel_id}"
+    )
+
+
+def review_lines(
+    guild: str, days: Sequence[tuple[str, date, str]], digest: str, *, deletable: bool
+) -> list[str]:
+    """What `review` shows: each held room with its days, and the command to remove them, or,
+    while held days are not `deletable`, that they are kept and how to remove the copy now.
+    `days` is (room name, as `room_names` gives it, day, why) per held day."""
+    if not days:
+        return [f"Server {guild} has no days held for review."]
+    out = [f"Server {guild}: {_days(len(days))} Discord no longer shows are hidden and kept."]
+    rooms: dict[str, list[str]] = {}
+    for name, day, why in days:
+        rooms.setdefault(name, []).append(f"{day:%d %b %Y} ({_WHY[why]})")
+    for name, held in rooms.items():
+        out.append(f"  {name}: {', '.join(held)}")
+    if not deletable:
+        return [*out, *kept_lines(guild)]
+    out.append(f"Remove them: {_command('approve-delete', guild)} --set {digest}")
+    out.append("The copy reads each day once more first, and keeps any it finds.")
+    return out
+
+
+def kept_lines(guild: str) -> list[str]:
+    """While held days are not removed: they are kept, and the one way to remove a copy now."""
+    return [
+        "This release keeps them: they stay hidden until a later release can delete them.",
+        "To remove a room's copy now, leave the room out: "
+        f"{_command('start', guild)} --exclude <room>",
+    ]
+
+
+def review_kept(guild: str, n: int, rooms: Sequence[str]) -> str:
+    """Held days while none is removed: how many, that Discord no longer shows them, that they
+    are kept, the `rooms` they are in, as `room_names` gives them (a room the bot lost by mistake
+    shows here), and the command that lists them."""
+    verb = "is" if n == 1 else "are"
+    where = rooms[-1] if len(rooms) == 1 else f"{', '.join(rooms[:-1])} and {rooms[-1]}"
+    return (
+        f"{_days(n)} Discord no longer shows {verb} hidden and kept, in {where}. "
+        f"See them: {_command('review', guild)}"
+    )
+
+
+def approve_lines(guild: str, done: str) -> list[str]:
+    """What `approve-delete` says, by what it did (`daimon.data.copy.review.Approval`)."""
+    match done:
+        case "off":
+            return [f"Server {guild}: nothing was deleted.", *kept_lines(guild)]
+        case "approved":
+            return [
+                f"Server {guild}: the held days are removed at the copy's next pass, once it "
+                "reads each again and Discord still does not show it."
+            ]
+        case "changed":
+            return [
+                f"Server {guild}: the held days changed since you looked. Nothing was approved.",
+                f"See them again: {_command('review', guild)}",
+            ]
+        case "nothing":
+            return [f"Server {guild} has no days held for review."]
+        case _:
+            return [f"Server {guild} is being purged or was purged. Nothing was approved."]
+
+
+def retried(guild: str, n: int) -> list[str]:
+    """What `retry` says: whether the room had anything the copy stopped asking about."""
+    if not n:
+        return [f"Server {guild}: the copy did not stop asking about anything in that room."]
+    return [f"Server {guild}: the copy asks Discord about that room again at its next pass."]
+
+
+_WHY: Final[Mapping[str, str]] = {
+    "between": "no messages now",
+    "after_last": "after the room's last message",
+    "empty_day": "no messages now",
+    "room_gone": "the room is gone",
+}
 
 
 def changes_now(n: int) -> str:
@@ -176,6 +320,25 @@ def head(
                 out.append(f"Tried again at {continue_at:%H:%M} UTC.")
     first, *rest = out
     return f"Server {guild}: {' '.join([_first_lower(first), *rest])}"
+
+
+def no_internal_roles(guild: str) -> str:
+    """Server ``guild``'s policy names no internal roles, so nobody can read its copy."""
+    return (
+        f"Nobody can read this copy yet: server {guild} has no internal roles named, so its "
+        "room permissions are not worked out. Name them: daimon tenants access-policy set "
+        f"discord {guild} --internal-role <role id>"
+    )
+
+
+def permissions_unusable(minutes: int) -> str:
+    """Main's room facts have been unusable for ``minutes``, so nobody can read the copy."""
+    return (
+        f"Nobody can read this copy: room permissions have been unusable for {minutes} "
+        "minutes. Check that the Discord bot runs. If its log has "
+        "discord.audience.in_place_stopped, restart it; otherwise its last "
+        "discord.audience.reconcile_failed line says why."
+    )
 
 
 def not_copying(guild: str) -> list[str]:
@@ -325,6 +488,15 @@ def scrub_refused(guild: str, user: str, sources: Sequence[Unready]) -> list[str
         f"Nothing was scrubbed: {_days(days)} were copied before the copy kept who each day "
         "names, so the person cannot be found in them."
     ]
+    lines += _unready_remedies(sources)
+    lines.append(f"Then run the scrub again: {_scrub_command(guild, user)}")
+    return lines
+
+
+def _unready_remedies(sources: Sequence[Unready]) -> list[str]:
+    """For each server with days copied before who a day names was kept, what deletes or
+    rebuilds them: finish its purge, or copy it again."""
+    lines: list[str] = []
     for s in sources:
         server = s.connection
         if s.purging:
@@ -338,8 +510,40 @@ def scrub_refused(guild: str, user: str, sources: Sequence[Unready]) -> list[str
                 f"{_command('retire', server)}, then {_command('resume', server)}, "
                 "and let the copy finish."
             )
-    lines.append(f"Then run the scrub again: {_scrub_command(guild, user)}")
     return lines
+
+
+def _erased(n: int) -> str:
+    return f"{n} erased account{'' if n == 1 else 's'}"
+
+
+def erasures_waiting(n: int) -> str:
+    """Erased accounts the copy worker has still to take out of the copied days."""
+    return (
+        f"Taking the names of {_erased(n)} out of the copied days. The copy worker does it "
+        "on its own."
+    )
+
+
+def erasures_old_copy(n: int, sources: Sequence[Unready]) -> str:
+    """Erased accounts the scrub refuses to take out until the days copied before who a day
+    names was kept are gone: the scrub's own remedy for each server that holds them."""
+    return " ".join(
+        [
+            f"The names of {_erased(n)} can't be taken out yet: some days were copied before "
+            "the copy kept who each day names. The copy worker takes the names out on its own "
+            "once they are gone.",
+            *_unready_remedies(sources),
+        ]
+    )
+
+
+def erasures_unknown(n: int) -> str:
+    """Days copied before who a day names was kept, hidden while an erased account waits."""
+    return (
+        f"{_days(n)} copied before the copy kept who each day names "
+        f"{'is' if n == 1 else 'are'} hidden until the erased accounts' names are taken out."
+    )
 
 
 def scrub_busy(guild: str, user: str) -> list[str]:
@@ -392,8 +596,11 @@ def _notes(channel: Channel, excluded: frozenset[str]) -> list[str]:
     return notes
 
 
-def plan_lines(plan: SourcePlan, *, readable: bool) -> list[str]:
-    """What `start` shows: each room, and what happens next."""
+def plan_lines(
+    plan: SourcePlan, *, readable: bool, removed: Mapping[str, int] | None = None
+) -> list[str]:
+    """What `start` shows: each room, what happens next, and the stored days removed from each
+    room newly left out (`removed`, by channel id)."""
     g = plan.guild_id
     name = plan.guild_name or "Server"
     out = [f"{name} ({g}): {len(plan.copied())} of {len(plan.channels)} rooms will be copied"]
@@ -405,12 +612,20 @@ def plan_lines(plan: SourcePlan, *, readable: bool) -> list[str]:
             "People cannot read the copy until the bot has Server Members turned on in the "
             "Discord developer portal."
         )
+    names = {c.id: c.name for c in plan.channels}
+    for channel_id, n in sorted((removed or {}).items()):
+        out.append(removed_line(names.get(channel_id, channel_id), n))
     if readable:
         out.append("People can read the copy as Discord lets each of them read the room.")
     else:
         out.append("Copying now. Nobody can read the copy until you publish it.")
     out.append(f"See how far it got: {_command('status', g)}")
     return out
+
+
+def removed_line(room: str, n: int) -> str:
+    """A room an operator left out, and the stored days that went with it."""
+    return f"Removed {_days(n)} of #{room} from the copy."
 
 
 def unknown_rooms(guild: str, names: Sequence[str]) -> list[str]:
@@ -450,6 +665,11 @@ def not_published(status: SourceStatus) -> list[str]:
             return [
                 f"{head} the first copy is still running.",
                 f"See how far it got: {_command('status', g)}",
+            ]
+        case "waiting" if not status.held:
+            return [
+                f"{head} {_days(status.in_review)} Discord no longer shows are held.",
+                f"See them: {_command('review', g)}",
             ]
         case "waiting":
             return [

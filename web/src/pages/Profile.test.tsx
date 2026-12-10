@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { MemoryRouter } from "react-router"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { ConfirmProvider } from "@/components/confirm"
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -41,6 +41,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
 })
+afterEach(() => vi.unstubAllGlobals())
 
 describe("Profile", () => {
   it("lists what is held and forgets an agent's memory after a confirm", async () => {
@@ -76,5 +77,20 @@ describe("Profile", () => {
     expect(go).toBeDisabled()
     await userEvent.type(screen.getByLabelText(/Type Maya Lindqvist/), "maya lindqvist")
     expect(go).toBeEnabled()
+  })
+
+  it("says what happens to copied history before it signs out", async () => {
+    const assign = vi.fn()
+    vi.stubGlobal("location", { assign })
+    view()
+    const notice = "Taking your name out of copied Discord history has been requested."
+    vi.mocked(api.post).mockResolvedValue({ ok: true, notice: [notice] } as never)
+    await userEvent.click(await screen.findByRole("button", { name: "Delete my data" }))
+    await userEvent.type(await screen.findByLabelText(/Type Maya Lindqvist/), "maya lindqvist")
+    await userEvent.click(screen.getByRole("button", { name: "Delete" }))
+    expect(await screen.findByText(notice)).toBeInTheDocument()
+    expect(assign).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole("button", { name: "Done" }))
+    expect(assign).toHaveBeenCalledWith("/signed-out")
   })
 })

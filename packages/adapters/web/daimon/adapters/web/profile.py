@@ -24,10 +24,11 @@ from daimon.core.privacy import (
     PurgePreview,
     account_other_providers,
     collect_purge_preview,
+    copied_history_done,
     delete_scope_lines,
     held_lines,
 )
-from daimon.core.purge import purge_account
+from daimon.core.purge import AccountPurgeResult, purge_account
 from daimon.core.stores import identity as identity_store
 from daimon.core.stores import platform_names
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -112,6 +113,12 @@ class DeleteBody(BaseModel):
     confirm: str
 
 
+class DeletedOut(BaseModel):
+    ok: bool
+    # Shown before the person is signed out (`copied_history_done`).
+    notice: list[str]
+
+
 def _kept(preview: PurgePreview) -> list[str]:
     """What stays after deleting, as counted phrases."""
     pairs = (
@@ -120,6 +127,23 @@ def _kept(preview: PurgePreview) -> list[str]:
         (preview.retained_accounting_records.count, "billing record"),
     )
     return [f"{n} {label if n == 1 else label + 's'}" for n, label in pairs if n > 0]
+
+
+def delete_preview_out(
+    preview: PurgePreview, providers: tuple[str, ...], *, enabled: bool
+) -> DeletePreviewOut:
+    """The delete dialog: what deleting removes and leaves, as the chat panels say it."""
+    return DeletePreviewOut(
+        enabled=enabled,
+        scope=list(delete_scope_lines("Daimon", providers, preview=preview)),
+        held=held_lines(preview),
+        kept=_kept(preview),
+    )
+
+
+def deleted_out(result: AccountPurgeResult) -> DeletedOut:
+    """What the dialog shows once the account is deleted, before it signs the person out."""
+    return DeletedOut(ok=True, notice=list(copied_history_done(result.copied_history)))
 
 
 def _is_uuid(raw: str | None) -> bool:
@@ -335,15 +359,12 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         account_id = caller.person.account_id
         preview = await collect_purge_preview(sm=runtime.sessionmaker, account_id=account_id)
         providers = await account_other_providers(runtime.sessionmaker, account_id=account_id)
-        return DeletePreviewOut(
-            enabled=runtime.settings.privacy.delete_enabled,
-            scope=list(delete_scope_lines("Daimon", providers)),
-            held=held_lines(preview),
-            kept=_kept(preview),
+        return delete_preview_out(
+            preview, providers, enabled=runtime.settings.privacy.delete_enabled
         )
 
     @router.post("/delete")
-    async def delete(body: DeleteBody, caller: Caller, response: Response) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
+    async def delete(body: DeleteBody, caller: Caller, response: Response) -> DeletedOut:  # pyright: ignore[reportUnusedFunction]
         if not runtime.settings.privacy.delete_enabled:
             raise HTTPException(status_code=403, detail=DELETE_OFF)
         if body.confirm.strip().casefold() != caller.person.display_name.strip().casefold():
@@ -352,7 +373,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             subject = await acting(db, caller)
         if subject.via_agent_key:
             raise HTTPException(status_code=403, detail=GONE)
-        await purge_account(
+        result = await purge_account(
             sm=runtime.sessionmaker,
             account_id=caller.person.account_id,
             anthropic=runtime.anthropic,
@@ -360,6 +381,6 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             openai_project=runtime.settings.channel_openai_project,
         )
         clear_cookie(response, runtime.web, name=session_cookie_name(runtime.web))
-        return {"ok": True}
+        return deleted_out(result)
 
     return router

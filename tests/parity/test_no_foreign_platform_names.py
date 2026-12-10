@@ -200,6 +200,8 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/adapters/mcp/daimon/adapters/mcp/tools/support.py": frozenset({"teams"}),
     "packages/adapters/scheduler/daimon/adapters/scheduler/settings.py": frozenset({"discord"}),
     "packages/core/daimon/core/agent_guidance.py": frozenset(_APPS),
+    # Said only where the server is a Discord one, with the operator's command for it.
+    "packages/core/daimon/core/features/setup_notes.py": frozenset({"discord"}),
     # Admin attestation errors name the platform they looked the person up on.
     "packages/core/daimon/core/github_connect_admin.py": frozenset({"slack", "teams"}),
     # Describes `set_display_identity` (registered only on Discord, tools/discord/) and
@@ -211,6 +213,9 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/platform_system.py": frozenset(_APPS),
     "packages/core/daimon/core/platform_sign_in.py": frozenset({"discord", "slack"}),
     "packages/core/daimon/core/platform_words.py": frozenset(_APPS),
+    # Copied Discord history, on every platform's delete panel: shown only to an account with
+    # a Discord identity where that history is copied (`PurgePreview.copied_history`).
+    "packages/core/daimon/core/privacy.py": frozenset({"discord"}),
     "packages/core/daimon/core/microsoft_identity.py": frozenset({"teams"}),
     "packages/core/daimon/core/native_admins.py": frozenset({"discord"}),
     "packages/core/daimon/core/routine_delivery.py": frozenset(_APPS),

@@ -282,6 +282,8 @@ class _Answers:
 
     async def me(self, request: Request) -> Response:
         del request
+        if (named := self.named("users/@me")) is not None:
+            return named
         return self.ok("users/@me", Author(BOT, "daimon", bot=True), Author)
 
     async def one_channel(self, request: Request) -> Response:
@@ -353,12 +355,16 @@ class _Answers:
     # --- outside Discord: the credential check and `/control` --------------------------
 
     def checked(self, handler: Handler) -> Handler:
-        """`handler` behind Discord's credential check: a request without a bot's is a 401."""
+        """`handler` behind Discord's credential check: a request without a bot's, or with a
+        token the test said Discord refuses, is a 401."""
 
         async def answer(request: Request) -> Response:
             authorization = request.headers.get("Authorization", "")
             self.server.credentials.add(authorization)
             if not authorization.startswith("Bot "):
+                return _error(401, 0, "401: Unauthorized")
+            if authorization.removeprefix("Bot ") in self.server.refused_tokens:
+                self.log(request.url.path, 401)
                 return _error(401, 0, "401: Unauthorized")
             return await handler(request)
 

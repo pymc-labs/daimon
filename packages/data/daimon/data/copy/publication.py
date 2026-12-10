@@ -12,7 +12,7 @@ are the run's reads too (`Store.work`), so a run and `debts` agree on what waits
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Final
 
 from daimon.core.data_store.query import all_rows, first_row
@@ -25,6 +25,8 @@ from daimon.data.copy.state import (
     Mark,
     NotStarted,
     ParentListing,
+    PausedKind,
+    PausedMark,
     PendingThread,
 )
 from pydantic import BaseModel, ConfigDict
@@ -55,7 +57,7 @@ _PARENTS = (
 #: they wait for the room (`CopyDebt.tla`, `RowsOwe`).
 _MARKS = (
     "SELECT m.channel_id, m.day, m.kind, m.seq, m.walk_seq, m.walked_through, m.refused_at, "
-    "m.refusals "
+    "m.refusals, data.paused(m.refusals) AS paused "
     "FROM data.day_marks m WHERE m.source_id = :s AND NOT EXISTS (SELECT 1 FROM "
     "data.copy_positions c WHERE c.source_id = m.source_id AND c.channel_id = m.channel_id "
     "AND c.state = 'cannot_read') ORDER BY m.seq"
@@ -77,19 +79,49 @@ PENDING: Final = (
 #: The kinds of mark this copy settles. A later version may write another kind: it is never
 #: settled here and holds the source back (`Debts.unknown_kinds`), never an error.
 KNOWN_KINDS: Final[frozenset[str]] = frozenset((*DAY_KINDS, *ROOM_KINDS, "thread_gone"))
+#: The kinds of mark the copy sets aside, neither settled as a mark nor unknown: `review`, its
+#: own hold on a day it no longer finds (`daimon.data.copy.review`), which hides the day and is
+#: not read again as a mark; what it owes is counted from its candidate rows.
+HELD_KINDS: Final[frozenset[str]] = frozenset({"review"})
 
 
 async def read_marks(
     conn: AsyncConnection, source: SourceId
 ) -> tuple[tuple[Mark, ...], tuple[str, ...]]:
     """The one read of a source's mark rows: those of the kinds this copy settles, and the
-    other kinds found, each once, which it cannot settle."""
+    other kinds found, each once, which it cannot settle. Each kind is in one class: settled
+    (`KNOWN_KINDS`), set aside (`HELD_KINDS`) or unknown."""
     rows = (await conn.execute(text(_MARKS), {"s": source})).mappings().all()
     kinds: list[str] = [r["kind"] for r in rows]
     known = tuple(
         Mark.model_validate(dict(r)) for r, k in zip(rows, kinds, strict=True) if k in KNOWN_KINDS
     )
-    return known, tuple(sorted(set(kinds) - KNOWN_KINDS))
+    return known, tuple(sorted(set(kinds) - KNOWN_KINDS - HELD_KINDS))
+
+
+_IN_REVIEW = (
+    "SELECT count(*) AS held, count(*) FILTER (WHERE approved) AS approved FROM data.held_days(:s)"
+)
+#: Every paused mark, of any kind and any room.
+_PAUSED = (
+    "SELECT channel_id, day, kind FROM data.day_marks WHERE source_id = :s "
+    "AND data.paused(refusals) ORDER BY seq"
+)
+
+
+class _InReview(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    held: int
+    approved: int
+
+
+class _Paused(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    channel_id: str
+    day: date
+    kind: PausedKind
 
 
 class _WorkDebt(BaseModel):
@@ -106,15 +138,19 @@ class _WorkDebt(BaseModel):
 async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None) -> Debts:
     """The one read of what a source owes, in the caller's transaction (its workspace named):
     its marks, its pending threads, the rooms whose no-access answer is unconfirmed, each
-    parent owing a listing, and a daily re-check under way or due by `now` (the database's
-    clock, read at this statement, when None) and not started; a server-wide refusal; and,
-    owing nothing, the rooms the bot cannot read and whether it read none."""
+    parent owing a listing, a daily re-check under way or due by `now` (the database's
+    clock, read at this statement, when None) and not started, the days held for review and
+    those approved, and every paused mark;
+    a server-wide refusal; and, owing nothing, the rooms the bot cannot read and whether it
+    read none."""
     args = {"s": source}
     work = await first_row(conn, _WorkDebt, _WORK, {**args, "n": now})
     parents = await all_rows(conn, ParentListing, _PARENTS, args)
     marks, unknown_kinds = await read_marks(conn, source)
     pending = await all_rows(conn, PendingThread, PENDING, args)
     cannot_read = await all_rows(conn, CannotRead, _CANNOT_READ, args)
+    held = await first_row(conn, _InReview, _IN_REVIEW, args)
+    paused = await all_rows(conn, _Paused, _PAUSED, args)
     return Debts(
         first_copy=None if work is None else work.first_copy,
         parents=tuple(parents),
@@ -128,6 +164,9 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
         unconfirmed=0 if work is None else work.unconfirmed,
         refused_threads=tuple(p.thread_id for p in pending if p.refused and not p.cannot_read),
         unknown_kinds=unknown_kinds,
+        in_review=0 if held is None else held.held,
+        approved=0 if held is None else held.approved,
+        paused=tuple(PausedMark(p.channel_id, p.day, p.kind) for p in paused),
     )
 
 

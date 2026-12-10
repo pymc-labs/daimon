@@ -432,6 +432,8 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         "data.ctx_acls()",
         "data.coverage()",
         "data.ctx_main_fresh_until()",
+        "data.erasure_hides()",
+        "data.withheld_here()",
         "data.chunk_search_v",
         "data.embedding_pin_v",
         "data.search_text(text,integer)",

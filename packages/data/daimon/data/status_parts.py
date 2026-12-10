@@ -8,14 +8,29 @@ from __future__ import annotations
 from typing import Final
 
 from daimon.data.beats import WorkerPart
-from daimon.data.sources.parts import HeadPart, HiddenPart, LatePart, RefusedPart
+from daimon.data.sources.erased import ErasedPart
+from daimon.data.sources.parts import (
+    CredentialPart,
+    HeadPart,
+    HiddenPart,
+    LatePart,
+    PlacePart,
+    RefusedPart,
+    ReviewPart,
+)
+from daimon.data.sources.permissions import PermissionsPart
 from daimon.data.sources.word_handling import SearchPart
 from daimon.data.status import Part
 
 PARTS: Final[tuple[Part, ...]] = (
+    PermissionsPart(),
     HeadPart(),
     HiddenPart(),
     RefusedPart(),
+    CredentialPart(),
+    ReviewPart(),
+    ErasedPart(),
+    PlacePart(),
     LatePart(),
     WorkerPart(),
     SearchPart(),

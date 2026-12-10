@@ -61,7 +61,9 @@ def build_cascade_preview_container(
             "🗑 Confirm delete",
             subtext="**irreversible** — re-onboarding starts from scratch",
         ),
-        discord.ui.TextDisplay("\n\n".join(delete_scope_lines(bot_display_name, providers))),
+        discord.ui.TextDisplay(
+            "\n\n".join(delete_scope_lines(bot_display_name, providers, preview=preview))
+        ),
         layout.hairline(),
         discord.ui.TextDisplay("\n".join(body_rows)),
         accent_colour=theme.COLOR_RED,

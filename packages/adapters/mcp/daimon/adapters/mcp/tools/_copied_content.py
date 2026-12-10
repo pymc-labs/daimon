@@ -24,7 +24,10 @@ from fastmcp.exceptions import ToolError
 
 log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 
-FAILED: Final = "Server history could not answer this time. Try again in a minute."
+FAILED: Final = (
+    "Server history could not answer this time. Try again in a minute; if it keeps failing, "
+    "tell whoever runs Daimon."
+)
 """What such a tool says of an error it did not expect; the log has the error's type."""
 
 BOUNDED: Final[weakref.WeakSet[Callable[..., Awaitable[str]]]] = weakref.WeakSet()

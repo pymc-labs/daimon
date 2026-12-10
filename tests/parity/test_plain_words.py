@@ -120,6 +120,12 @@ _ALLOWED_TEXT: dict[tuple[str, str], str] = {
         "packages/core/daimon/core/mcp_auth.py",
         "claude mcp add",
     ): "a shell command the person pastes",
+    ("packages/core/daimon/core/features/setup_notes.py", "daimon tenants access-policy"): (
+        "the command whoever runs Daimon types, shown by the CLI only"
+    ),
+    ("packages/data/daimon/data/sources/words.py", " has no internal roles named"): (
+        "`daimon sources` output, which ends in the command that names them"
+    ),
     ("packages/core/daimon/core/memory_resource.py", "Persistent memory for"): (
         "the memory store's description in the provider's console"
     ),

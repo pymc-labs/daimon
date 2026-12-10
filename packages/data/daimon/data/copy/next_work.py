@@ -11,14 +11,16 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from datetime import date, datetime, timedelta
+from typing import Literal
 
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import RoomKey, SourceId, TenantId
+from daimon.data.copy import review
 from daimon.data.copy.lease import Leased
 from daimon.data.copy.publication import KNOWN_KINDS
+from daimon.data.copy.review import SETTLE, ReviewDay
 from daimon.data.copy.state import (
-    MARK_WAIT,
-    MARK_WAIT_MAX,
+    MARK_WAITED,
     REWALK_DAYS,
     REWALK_START,
     Lease,
@@ -66,20 +68,15 @@ _SCHEDULE = (
     "w.sweep_room, w.sweep_day, w.sweep_upto, w.sweep_born, w.sweep_due_at, w.sweep_tick "
     "FROM data.source_work w WHERE w.source_id = :s AND w.lease_epoch = :e"
 )
-#: A mark `m` may be tried at `:now` (`Mark.due`; `data.due_sources` holds the same rule).
-_MARK_WAITED = (
-    "(m.refusals < 2 OR m.refused_at IS NULL OR m.refused_at + make_interval(secs => "
-    f"least({MARK_WAIT_MAX.total_seconds()}, {MARK_WAIT.total_seconds()} "
-    "* power(2, m.refusals - 2))) <= :now)"
-)
 #: A mark of a room the bot can read, of a kind this copy settles, not skipped, and due
 #: (`Mark.due`): deleted threads first, then whole-room deletes, days, whole-room edits.
 _DUE_MARK = (
     "SELECT m.channel_id, m.day, m.kind, m.seq, m.walk_seq, m.walked_through, m.refused_at, "
-    "m.refusals FROM data.day_marks m WHERE m.source_id = :s AND m.kind = ANY(:kinds) "
+    "m.refusals, data.paused(m.refusals) AS paused FROM data.day_marks m "
+    "WHERE m.source_id = :s AND m.kind = ANY(:kinds) "
     "AND m.channel_id <> ALL(CAST(:skip AS text[])) AND NOT EXISTS (SELECT 1 FROM "
     "data.copy_positions c WHERE c.source_id = m.source_id AND c.channel_id = m.channel_id "
-    f"AND c.state = 'cannot_read') AND {_MARK_WAITED} "
+    f"AND c.state = 'cannot_read') AND {MARK_WAITED} "
     "ORDER BY CASE m.kind WHEN 'thread_gone' THEN 0 WHEN 'room_delete' THEN 1 "
     "WHEN 'room_edit' THEN 3 ELSE 2 END, m.seq LIMIT 1"
 )
@@ -96,7 +93,7 @@ _COPY_ITEMS = (
     "FROM data.parent_listings l WHERE l.source_id = :s AND (NOT l.full_listed OR l.due) "
     "AND l.parent_id <> ALL(CAST(:held AS text[])) AND NOT EXISTS (SELECT 1 FROM "
     "data.day_marks m WHERE m.source_id = l.source_id AND m.channel_id = l.parent_id "
-    f"AND m.kind = 'room_delete' AND NOT {_MARK_WAITED}) "
+    f"AND m.kind = 'room_delete' AND NOT {MARK_WAITED}) "
     "UNION ALL SELECT '3:' || p.thread_id, 'pending', p.thread_id, p.born "
     "FROM data.pending_threads p WHERE p.source_id = :s "
     "AND p.thread_id <> ALL(CAST(:skip AS text[]))) q"
@@ -122,6 +119,10 @@ _NEXT_NEW = (
 _NEXT_DAILY = (
     f"{_POSITIONS} AND room_key >= :r AND committed_day >= :since AND state <> 'cannot_read' "
     "AND born <= :born AND channel_id <> ALL(CAST(:skip AS text[])) ORDER BY room_key LIMIT 2"
+)
+_PAUSED = (
+    "SELECT DISTINCT channel_id FROM data.day_marks WHERE source_id = :s "
+    "AND data.room_paused(source_id, channel_id)"
 )
 _PARENT = (
     "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since, "
@@ -152,6 +153,10 @@ class _Runnable(_Row):
 class _Item(_Row):
     what: str
     id: str
+
+
+class _Channel(_Row):
+    channel_id: str
 
 
 class _One(_Row):
@@ -283,6 +288,24 @@ class NextWork(Leased):
         async with self._begin(lease.tenant) as conn:
             found = await first_row(conn, _SweepDay, _NEXT_SWEEP, args)
         return None if found is None else (found, found.day)
+
+    async def next_review(
+        self, lease: Lease, now: datetime, skip: Collection[str]
+    ) -> ReviewDay | Literal["settle"] | None:
+        """The held days' next unit, once nothing else is due: `settle` while it may remove a
+        day (`review.settle_due`) and this run has not skipped it (`SETTLE`); else an approved
+        day this run has not read again (`review.to_confirm`); else None."""
+        async with self._begin(lease.tenant) as conn:
+            if SETTLE not in skip and await review.settle_due(conn, lease.source, lease.epoch):
+                return "settle"
+            return await review.to_confirm(conn, lease.source, lease.epoch, now, sorted(skip))
+
+    async def paused_rooms(self, lease: Lease) -> frozenset[str]:
+        """The paused rooms (`data.room_paused`), a held day's mark included: a run asks
+        nothing about them until an operator lets it (`retry`)."""
+        async with self._begin(lease.tenant) as conn:
+            rows = await all_rows(conn, _Channel, _PAUSED, {"s": lease.source})
+        return frozenset(r.channel_id for r in rows)
 
     async def next_stored_day(
         self, lease: Lease, channel_id: str, after: date | None

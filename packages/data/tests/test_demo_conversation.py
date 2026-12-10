@@ -32,9 +32,16 @@ import httpx
 import pytest
 import pytest_asyncio
 from daimon.core.audience import scope
+from daimon.core.directory import AskedFrom, build_audience
+from daimon.core.ids import TenantId
+from daimon.data.copy import Store, Worker
 from daimon.data.engine.run import Counts
+from daimon.data.read_tool import read_demo
+from daimon.data.runners import RUNNERS
+from daimon.data.sources import commands
+from daimon.testing.copy_env import SETTINGS, TOKEN
 from daimon.testing.data_template import DataTemplate, clone_database, drop_database, superuser
-from daimon.testing.data_world import DataDb, World
+from daimon.testing.data_world import DataDb, World, call_receipt
 from daimon.testing.demo import (
     COPY_GUILD,
     DEFAULT_SCRIPT,
@@ -46,13 +53,16 @@ from daimon.testing.demo import (
     CopyStack,
     Refusal,
     Script,
+    Seeded,
     Server,
     Stack,
     converse,
     seed,
 )
+from daimon.testing.demo.seeding import discord_id
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 PASSWORD = "demo-app-pass"
 SECRET = "demo-only-secret-demo-only-secret-0123"
@@ -386,4 +396,92 @@ async def test_the_seed_runs_again_after_a_failure_and_renews_the_directory(
     finally:
         await app.dispose()
     until = later + FRESH_FOR
-    assert counted == [(3, 1, until), (0, 1, until)], "three days in one, both renewed"
+    # Each stored workspace's made-up chat, which holds its days, and its server's finished
+    # copy, which tells a read the server's copy is set up (`seeding._server_copy`).
+    assert counted == [(3, 2, until), (0, 2, until)], "three days in one, both renewed"
+
+
+async def _seeded(data_template: DataTemplate, data_db: DataDb, now: datetime) -> Seeded:
+    """The demo seeded into ``data_db``, as the demo stack seeds it: its first workspace."""
+    owner_url, data_url = _urls(data_template, data_db.name)
+    seeded = await seed(owner_url, data_url, PASSWORD, now=now, prefix=data_template.prefix)
+    return seeded["first"]
+
+
+#: The demo's first workspace's server, whose copy the seeded demo reads.
+GUILD = WORKSPACES["first"].guild
+#: The deployment's settings with Server history on, as the demo stack's server has them.
+DEMO_ON = SETTINGS.model_copy(update={"features": {"server_history": "on"}})
+#: Every row of the demo's sources that a copy pass could change, each as JSON.
+_SOURCE_ROWS = {
+    table: f"SELECT to_jsonb(x)::text FROM data.{table} x ORDER BY to_jsonb(x)::text"
+    for table in ("sources", "source_work", "copy_positions", "records")
+}
+
+
+async def _rows(app: AsyncEngine, tenant_id: TenantId) -> dict[str, list[str]]:
+    async with app.begin() as conn:
+        await scope(conn, tenant_id)
+        return {
+            table: list((await conn.execute(text(sql))).scalars())
+            for table, sql in _SOURCE_ROWS.items()
+        }
+
+
+async def test_a_copy_worker_asks_discord_nothing_about_the_seeded_demo(
+    data_template: DataTemplate, data_db: DataDb, demo_login: None
+) -> None:
+    """The seeded demo's two sources: the made-up chat, and the demo's server's finished copy,
+    on which nothing is ever due. A real pass of the copy worker, with a Discord that fails
+    the test on any request, finds no work, asks nothing and changes no row of either."""
+    seeded = await _seeded(data_template, data_db, datetime(2026, 12, 8, 9, 0, tzinfo=UTC))
+    asked: list[str] = []
+
+    def discord(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(500)
+
+    app = data_db.engine()
+    try:
+        before = await _rows(app, seeded.tenant_id)
+        transport = httpx.MockTransport(discord)
+        worker = Worker(Store(app, SETTINGS), TOKEN, "w", transport=transport, runners=RUNNERS)
+        assert await worker.once() == "idle"
+        after = await _rows(app, seeded.tenant_id)
+    finally:
+        await app.dispose()
+    assert asked == [], "Discord was asked about the demo"
+    assert len(before["sources"]) == 2 and len(before["copy_positions"]) > 0
+    assert after == before
+
+
+async def test_the_seeded_demo_reads_as_a_finished_copy(
+    data_template: DataTemplate, data_db: DataDb, demo_login: None
+) -> None:
+    """The seeded demo, read as its tool reads it: alice reads her three days, and her search
+    for words no day holds finds nothing, with the demo's server's copy kept and nothing
+    owed, so she is told nothing matches, not that the copy is still being set up or still
+    being copied. `daimon sources status` shows that copy published and up to date."""
+    now = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
+    seeded = await _seeded(data_template, data_db, now)
+    app = data_db.engine()
+    try:
+        dm = WORKSPACES["first"].direct_chats["alice"].rsplit(":", 1)[1]
+        asked = AskedFrom("discord", GUILD, dm, None, discord_id("alice"))
+        audience = await build_audience(app, seeded.tenant_id, asked, now=now)
+        assert audience is not None
+        found = await read_demo(app, audience, receipt=call_receipt(seeded.tenant_id))
+        empty = await read_demo(
+            app, audience, receipt=call_receipt(seeded.tenant_id), query="quarterly outlook"
+        )
+        place = commands.Place(seeded.tenant_id, None)
+        reports = await commands.status(DEMO_ON, place, app)
+    finally:
+        await app.dispose()
+    assert len(found.records) == 3 and found.notice() == ()
+    assert (empty.records, empty.copy, empty.notice()) == ([], "kept", ())
+    [report] = reports
+    assert (report.guild, report.state, report.readable) == (GUILD, "up_to_date", True)
+    assert commands.status_text(place, reports)[0] == f"Server {GUILD}: up to date."
+    # No copy worker runs here, which the status says; nothing else is owed or wrong.
+    assert [line.key for line in report.lines] == ["worker.silent"]

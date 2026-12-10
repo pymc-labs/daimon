@@ -7,7 +7,10 @@ starts unreadable (`start_discord_source`): the source is `started` and its work
 so the worker copies it at its next pass and nobody reads it until `publish`. Starting again
 replaces the left-out list: each room newly left out has its days, threads, positions, pending
 threads, marks and listing row deleted in the transaction that records the list, which also
-raises the lease's number, so a copy holding that room's answer commits nothing. A server has
+raises the lease's number, so a copy holding that room's answer commits nothing. Its days go the
+way every removal of a copied day goes, held for review and removed
+(`daimon.data.copy.review`), with the command as the operator's approval: no digest, and the
+delete limit does not apply. A server has
 one source (`SERVER_SOURCE`): `start` never makes a second beside one that is retired, purging
 or purged.
 """
@@ -15,7 +18,7 @@ or purged.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -43,8 +46,9 @@ from daimon.data.copy import (
     LOCK_WORK,
     FeatureOff,
     NotStarted,
-    delete_room_rows,
     demo_chat_on,
+    forget_room,
+    remove_days,
 )
 from daimon.data.store import Publication
 from pydantic import BaseModel, ConfigDict
@@ -128,6 +132,15 @@ async def plan_source(
     return SourcePlan(guild.id, guild.name, channels, excluded, members_listed)
 
 
+@dataclass(frozen=True, slots=True)
+class Started:
+    """What `start` wrote: the source, and the stored days removed from each room newly left
+    out, by channel id."""
+
+    source: SourceId
+    removed: Mapping[str, int]
+
+
 class _Feature(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -179,11 +192,11 @@ async def demo_chat(conn: AsyncConnection, settings: Settings, tenant: TenantId)
 
 async def start_discord_source(
     store: AsyncEngine, settings: Settings, tenant: TenantId, plan: SourcePlan
-) -> SourceId:
+) -> Started:
     """Start copying the server, or replace its left-out list, in one transaction that takes an
-    existing source's work row before its row, as every writer of both does. Raises `FeatureOff`
-    when Server history is off, and `NotStarted` when the server's source is retired, purging or
-    purged, writing nothing."""
+    existing source's work row before its row, as every writer of both does; a room newly left
+    out has its stored days removed. Raises `FeatureOff` when Server history is off, and
+    `NotStarted` when the server's source is retired, purging or purged, writing nothing."""
     g = plan.guild_id
     async with store.begin() as conn:
         if not await demo_chat(conn, settings, tenant):
@@ -206,9 +219,11 @@ async def start_discord_source(
             before = set(have.excluded)
         await conn.execute(text(_WORK), {"i": source, "t": tenant})
         newly = plan.excluded - before
+        removed: dict[str, int] = {}
         if newly:
             await conn.execute(text(_RAISE_LEASE), {"i": source})
             for channel in sorted(newly):
                 room = discord_room(g, channel)
-                await delete_room_rows(conn, tenant, source, channel, room)
-    return source
+                held = await forget_room(conn, tenant, source, channel, room)
+                removed[channel] = await remove_days(conn, tenant, source, held, approved=held)
+    return Started(source, removed)

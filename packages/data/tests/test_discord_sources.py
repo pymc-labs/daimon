@@ -30,6 +30,7 @@ from daimon.core.ids import TenantId, discord_room
 from daimon.core.ma_identity import discord_workspace
 from daimon.data.beats import beat
 from daimon.data.copy import Debts, Mark, ParentListing, Store, Worker
+from daimon.data.copy import review as review_rule
 from daimon.data.marks import MarkIn
 from daimon.data.sources import (
     HeldRoom,
@@ -42,7 +43,7 @@ from daimon.data.sources import (
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import DataDb
-from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
+from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env, name_internal_roles
 from daimon.testing.discord_standin import (
     BOT,
     GENERIC_403,
@@ -153,16 +154,20 @@ async def test_starting_again_with_a_room_left_out_never_leaves_its_days(
 ) -> None:
     """A copy holds Discord's answer for #team's second day (its first is stored); `start`
     again leaves #team out: the copy commits nothing more and no day of #team stays, then or
-    later, readable yet or not."""
+    later, readable yet or not. The command is its own approval: it says what it removed, and
+    nothing is left held for review."""
     await env.sql("UPDATE data.sources SET publication = :p WHERE id = :s", p=publication_now)
     team = discord_room(GUILD, ROOM)
     hold = At("commit", nth=2, when=lambda i: str(i["room"]).endswith(f":{ROOM}"))
     task = asyncio.create_task(env.once(env.worker("A", pause=hold)))
     await hold.reached.wait()
     assert [k for k in await env.stored() if k.startswith(team + "@")]
+    stored = len([k for k in await env.stored() if k.startswith(team)])
     out = await say_start(env, "team")
     assert "  #team  (private, left out)" in out
+    assert words.removed_line("team", stored) in out
     assert not [k for k in await env.stored() if k.startswith(team)]
+    assert await env.value("SELECT count(*) FROM data.review_candidates WHERE source_id = :s") == 0
     hold.go.set()
     assert await task == "lost"
     await env.until_done()
@@ -488,7 +493,9 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     """Each pair that can hold at once: a source an operator stopped over all, then off, a
     first copy lists its held rooms, waiting over catching up, a running re-check is not up to
     date, a started source says "not yet readable" over each state, and no stored run result
-    changes the answer."""
+    changes the answer. A bot token Discord refused is `stopped` over days held for review.
+    Kept, as this release keeps them, held days change no state (status gives them a line);
+    while they may be deleted they are `waiting` over what is owed."""
     held = replace(_NONE, parents=(_HELD_PARENT,))
     first = replace(held, first_copy=True)
     never = replace(_NONE, first_copy=None)
@@ -507,6 +514,15 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     assert state_of("started", False, replace(_NONE, pending=1)) == "catching_up"
     assert state_of("started", False, _NONE) == "up_to_date"
     assert state_of("started", False, replace(_NONE, refused_threads=("399",))) == "waiting"
+    in_review = replace(_NONE, marks=(_MARK,), in_review=3)
+    assert state_of("started", False, in_review, credential_stopped=True) == "stopped"
+    assert state_of("started", False, in_review) == "catching_up"
+    assert state_of("started", False, replace(_NONE, in_review=3)) == "up_to_date"
+    with pytest.MonkeyPatch.context() as deletion:
+        deletion.setattr(review_rule, "HELD_DELETION", True)
+        assert state_of("started", False, in_review) == "waiting"
+        assert state_of("started", False, replace(in_review, in_review=0)) == "catching_up"
+        assert state_of("started", False, replace(_NONE, in_review=3)) == "waiting"
     unknown = replace(_NONE, unknown_kinds=("held",))
     assert state_of("started", False, unknown) == "stopped" and not unknown.publishable()
     assert unknown.stop_line() == (
@@ -744,7 +760,12 @@ def _commands_with_guild_and_tenant() -> list[str]:
 
 
 #: What a command needs besides its options.
-_ARGUMENTS: dict[str, list[str]] = {"word-handling": ["plain"], "scrub": ["--user", "1"]}
+_ARGUMENTS: dict[str, list[str]] = {
+    "word-handling": ["plain"],
+    "scrub": ["--user", "1"],
+    "approve-delete": ["--set", "0123456789abcdef"],
+    "retry": ["--room", "1"],
+}
 
 
 class _Opened(Exception):
@@ -774,3 +795,34 @@ def test_a_sources_command_refuses_a_workspace_that_is_not_the_servers_own(
     )
     taken = run(sources_cli.sources_app, [*given, "--guild", GUILD, "--tenant", str(own).upper()])
     assert isinstance(taken.exception, _Opened)
+
+
+async def test_start_publish_and_status_say_nobody_can_read_without_room_permissions(
+    data_db: DataDb,
+) -> None:
+    """With no internal roles named, `start` and `publish` end by saying so, with the command
+    that names them, and `status` says it first. Named, with main's room facts withdrawn, the
+    status says so only past the limit, with how long and what to look at."""
+    async with discord_env(data_db, rooms=NARROW, publication=None, permissions=False) as env:
+        no_roles = words.no_internal_roles(GUILD)
+        started = await say_start(env)
+        published = await commands.publish(ON, place(env), env.app)
+        status = await say_status(env)
+        assert (started[-1], published[-1], status[1]) == (no_roles, no_roles, f"  {no_roles}")
+
+        await name_internal_roles(env.owner, env.tenant)
+        said: list[list[str]] = []
+        for minutes in (9, 11):
+            async with env.owner.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO discord_audience_state (tenant_id, complete, updated_at) "
+                        "VALUES (:t, false, :at) ON CONFLICT (tenant_id) DO UPDATE "
+                        "SET complete = false, updated_at = :at"
+                    ),
+                    {"t": env.tenant, "at": env.clock.now() - timedelta(minutes=minutes)},
+                )
+            said.append(await say_status(env))
+        assert all(no_roles not in line for status in said for line in status)
+        assert said[0][1:] == status[2:]
+        assert said[1][1] == f"  {words.permissions_unusable(11)}"

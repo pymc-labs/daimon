@@ -21,7 +21,7 @@ from daimon.core.config import Settings
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.connectors.discord import holder_of
-from daimon.data.copy import NEW_EVERY, REWALK_DAYS, Debts, Store, debts
+from daimon.data.copy import NEW_EVERY, REWALK_DAYS, Debts, Store, debts, fingerprint, stop_of
 from daimon.data.sources.plan import SERVER_SOURCE, demo_chat
 from daimon.data.status import Context, Part, SourceState, StatusReport, read, state_of
 from daimon.data.store import Publication
@@ -52,7 +52,8 @@ class Late:
 
     marks_now: int
     marks_waiting: int
-    """Marks Discord refused twice or more, waiting before the next try (`Mark.due`)."""
+    """Marks Discord refused twice or more, waiting before the next try (`Mark.due`), but those
+    paused for an operator."""
     new_due_at: datetime | None = None
     recheck_began: date | None = None
     recheck_due_at: datetime | None = None
@@ -71,6 +72,8 @@ class SourceStatus:
     """Why the whole source waits (`Debts.stop_line`)."""
     cannot_read: tuple[str, ...] = ()
     """One line per room the bot cannot read (`CannotRead.line`)."""
+    in_review: int = 0
+    """Days held for review (`Debts.in_review`)."""
 
 
 class _Row(BaseModel):
@@ -134,15 +137,16 @@ _NAMES = (
 
 
 def held_rooms(owed: Debts, names: Mapping[str, str]) -> tuple[HeldRoom, ...]:
-    """One line per room Discord holds back: parents first, then refused marks, then found
-    threads whose read was refused."""
+    """One line per room Discord holds back: parents first, then refused marks but the paused
+    ones (`Mark.paused`, which wait for an operator), then found threads whose read was
+    refused."""
     out = [
         HeldRoom(names.get(p.parent_id, f"#{p.name or p.parent_id}"), p.held_reason)
         for p in owed.parents
         if p.held_reason is not None
     ]
     for m in owed.marks:
-        if m.refused_at is None:
+        if m.refused_at is None or m.paused:
             continue
         name = names.get(m.channel_id, f"#{m.channel_id}")
         match m.kind:
@@ -182,6 +186,7 @@ def late(owed: Debts, work: Work, now: datetime | None) -> Late:
     """What is due and what is overdue, at `now` (the database's clock when None)."""
     at = work.now if now is None else now
     due = sum(1 for m in owed.marks if m.due(at))
+    paused = sum(1 for m in owed.marks if m.paused)
 
     def overdue(when: datetime | None) -> datetime | None:
         return when if when is not None and when + NEW_EVERY < at else None
@@ -189,7 +194,7 @@ def late(owed: Debts, work: Work, now: datetime | None) -> Late:
     began = None if work.rewalk_since is None else work.rewalk_since + timedelta(days=REWALK_DAYS)
     return Late(
         marks_now=due,
-        marks_waiting=len(owed.marks) - due,
+        marks_waiting=len(owed.marks) - due - paused,
         new_due_at=overdue(work.new_due_at),
         recheck_began=began if began is not None and began < at.date() else None,
         recheck_due_at=None if began is not None else overdue(work.rewalk_due_at),
@@ -205,15 +210,19 @@ async def source_reports(
     now: datetime | None = None,
 ) -> tuple[StatusReport, ...]:
     """Each Discord source of the workspace and its lines from `parts`, read in one
-    transaction; no request is made. `now` is the schedule's clock (the database's when
-    None)."""
+    transaction, with the stop of the deployment's bot credential read once for all; no
+    request is made. `now` is the schedule's clock (the database's when None)."""
     async with store.begin() as conn:
         off = not await demo_chat(conn, settings, tenant)
+        token = None if settings.discord is None else settings.discord.bot_token
+        stop = None if token is None else await stop_of(conn, fingerprint(token))
         rows = await all_rows(conn, _Source, _SOURCES, {})
         found: list[StatusReport] = []
         for r in rows:
             owed = await debts(conn, r.id, now=now)
-            at = Context(conn, settings, tenant, r.id, r.connection, r.publication, off, owed, now)
+            at = Context(
+                conn, settings, tenant, r.id, r.connection, r.publication, off, owed, now, stop
+            )
             found.append(await read(at, parts))
         return tuple(found)
 
@@ -261,4 +270,5 @@ async def publish_source(
             held=held_rooms(owed, names),
             stop=owed.stop_line(),
             cannot_read=cannot_read_lines(owed, names),
+            in_review=owed.in_review,
         )

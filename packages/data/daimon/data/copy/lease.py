@@ -13,11 +13,20 @@ agree on who holds it.
 
 The fence's UPDATE also holds the source's work row until the write commits, which is how a
 run's write of a debt is coordinated with `publish` (`CopyDebt.tla`, `PublishedAtBoundary`).
+It changes no key column, so its lock (FOR NO KEY UPDATE) waits for `publish`'s FOR UPDATE and
+holds it back, but not the chat process's writer of marks, whose FOR KEY SHARE it does not
+block (`daimon.data.marks`). A write that must decide against every mark committed takes the
+row FOR UPDATE as well (`review.settle`).
 Take and fence then read the source's state in a statement of their own: a source that is not
 live (`LIVE`: retired, purging or purged) is never taken, and a write to it is `LeaseLost`. A
 retire holds the work row to its commit, and an UPDATE that waited for it re-reads only the row
 it updates, so the state is never joined into the lease's UPDATE
 (`formal/data_lifecycle/Lifecycle.tla`).
+
+Giving the lease back (`release`) is one row's update that decides whether the source waits
+`LEASE` for its next run, so it gets the first unit's floor (`STATEMENT_FLOOR`) however late it
+runs, not the little left of the deadline: a run that stops at its budget ends within its budget
+plus that floor.
 
 The transaction that writes a unit's outcome also stamps it (`_stamp`): the unit's kind goes to
 the back of the line and the kind's position moves past the item. `_fenced` refuses to commit a
@@ -162,21 +171,25 @@ class Leased:
     serving: Serving | None = None
     """The unit the running run is doing (`Serving`)."""
     held_this_run: set[str] = field(default_factory=set[str])
-    """Channels this run asks nothing more about: one whose write was aborted twice
-    (`Deadlocked`), and one refused when a whole-room delete's walk ended (`walk_end`). Each
-    is skipped like a refused channel and, as a parent, not listed or checked again."""
+    """Channels this run asks nothing more about: one with a mark paused for an operator when
+    the run began (`NextWork.paused_rooms`), one whose write was aborted twice (`Deadlocked`),
+    and one refused when a whole-room delete's walk ended (`walk_end`). Each is skipped like a
+    refused channel and, as a parent, not listed or checked again."""
     progress: int = 0
     """Stamped outcomes committed by this store: a run that adds none made no progress."""
     holding: dict[SourceId, Lease] = field(default_factory=dict[SourceId, Lease])
     """The leases taken and not yet given back."""
 
     @asynccontextmanager
-    async def _begin(self, tenant: TenantId) -> AsyncGenerator[AsyncConnection]:
-        """A transaction in the source's workspace, bounded to what the run has left."""
+    async def _begin(
+        self, tenant: TenantId, *, floored: bool = False
+    ) -> AsyncGenerator[AsyncConnection]:
+        """A transaction in the source's workspace, bounded to what the run has left; when
+        `floored`, at least the run's floor however late (`Deadline.statement_ms`)."""
         async with self.engine.begin() as conn:
             await scope(conn, tenant)
             if self.deadline is not None:
-                ms = self.deadline.statement_ms()
+                ms = self.deadline.statement_ms(floored=floored)
                 await conn.execute(text(f"SET LOCAL statement_timeout = {ms}"))
             yield conn
 
@@ -305,12 +318,12 @@ class Leased:
         """Give the lease back, and when to continue; `wait`: that time is Discord's or the
         budget's, which a fresh mark does not cut short (`data.due_sources`). The run's end is
         stamped with the database's clock: the source waits behind those whose last run ended
-        earlier (`run_ended_at`). Bounded like any statement: when it cannot run, the lease
-        lapses at its own time and the next take continues. Whether the lease is no longer
-        this run's: given back now, or already taken over."""
+        earlier (`run_ended_at`). Given the run's floor however late: when it still cannot
+        run, the lease lapses at its own time and the next take continues. Whether the lease is
+        no longer this run's: given back now, or already taken over."""
         args = {"c": continue_at, "w": wait, "s": lease.source, "e": lease.epoch}
         try:
-            async with self._begin(lease.tenant) as conn:
+            async with self._begin(lease.tenant, floored=True) as conn:
                 await conn.execute(text(_RELEASE), args)
         except DBAPIError as err:
             log_failure(

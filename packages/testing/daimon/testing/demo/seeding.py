@@ -7,7 +7,8 @@ takes the operator's step (the store's own login, which is not a superuser and j
 the migrations made, checked as the server checks it). Then, for each workspace, it records the
 workspace and its people's accounts, usernames and direct chats on main's side; for the demo's
 two, it publishes the directory and reads the made-up chat into the store through the paths a
-real source takes, then embeds what it wrote.
+real source takes, then embeds what it wrote. Beside each made-up chat, a finished copy of that
+workspace's server says the server's copy is set up (`_server_copy`).
 
 The first workspace is the world's server:
 
@@ -38,7 +39,7 @@ import asyncio
 import os
 import re
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -91,7 +92,7 @@ __all__ = [
 
 LOGIN = "daimon_app_login"
 CONNECTION = "demo-chat"
-"""Each workspace's one data source, found again by this name."""
+"""Each workspace's made-up chat, the source that holds its days, found again by this name."""
 PREFIX_ENV = "DAIMON_DATA_STORE__ROLE_PREFIX"
 """Where a test shares a server, ``alembic -x role_prefix=`` names every role with this prefix."""
 FRESH_FOR = timedelta(days=7)
@@ -236,8 +237,9 @@ async def _login(owner: AsyncEngine, password: str, prefix: str) -> None:
 
 async def _people(owner: AsyncEngine, ws: DemoWorkspace) -> Seeded:
     """The workspace and its people's accounts on main's side, made or found, each with the
-    username the file and the operator's commands name them by; their direct chats, Server history
-    off where it is off, and the world's internal roles where a server's room facts are read."""
+    username the file and the operator's commands name them by; their direct chats, Server
+    history off where it is off, and the world's internal roles where Server history is on: a
+    server whose copy is read names them, or nobody may read it."""
     async with build_session_factory(owner).begin() as session:
         found = await get_tenant(session, ws.tenant_id)
         created = found is None
@@ -253,7 +255,7 @@ async def _people(owner: AsyncEngine, ws: DemoWorkspace) -> Seeded:
         for login, key in ws.direct_chats.items():
             channel = key.rsplit(":", 1)[1]
             await _direct_chat(session, tenant, accounts[login], channel, discord_id(login))
-        if ws.guild == COPY_GUILD:
+        if ws.demo_chat:
             internal = (WORLD.role_crew, WORLD.role_fellow, WORLD.role_liaison)
             policy = TenantAccessPolicy(internal_role_ids=internal)
             await set_access_policy(session, tenant_id=ws.tenant_id, policy=policy)
@@ -305,6 +307,52 @@ async def _source(app: AsyncEngine, tenant_id: TenantId) -> SourceId:
         return source_id
 
 
+#: A server's copy, found by its server; a scanned position for each room (kept on a run
+#: again); and its work row, on which nothing is ever due.
+_SERVER_COPY = "SELECT id FROM data.sources WHERE kind = 'discord' AND connection = :g"
+_NEW_SERVER_COPY = (
+    "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+    "VALUES (:i, :t, 'discord', :g, 'published')"
+)
+_SCANNED = (
+    "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state) "
+    "VALUES (:i, :t, :k, :c, 'scanned') ON CONFLICT DO NOTHING"
+)
+#: The new pass of a server's copy: never. A date, not 'infinity', which a status line's sums
+#: cannot hold.
+NEVER = datetime(9999, 1, 1, tzinfo=UTC)
+_NEVER_DUE = (
+    "INSERT INTO data.source_work (source_id, tenant_id, first_copy, new_due_at) "
+    "VALUES (:i, :t, false, :never) ON CONFLICT DO NOTHING"
+)
+
+
+async def _server_copy(
+    app: AsyncEngine, tenant_id: TenantId, guild: str, rooms: Iterable[RoomKey]
+) -> SourceId:
+    """The workspace's server's own copy, made or found, as the store's login.
+
+    A stored workspace has two sources on purpose; do not fold them into one. The made-up chat
+    (`CONNECTION`) holds the demo's days, which a Discord source could not store: it keeps a day
+    only with its room's channel, and reads it only once that room's copy has run. This one,
+    a Discord source of the workspace's server, holds no day: it tells the read that the
+    server's copy is set up and finished, so a read that finds nothing says so, and not that
+    the copy is still being set up or still being copied. Nothing is ever due on its work row
+    (a new pass at `NEVER`, no other time or room), so no copy worker asks Discord about it."""
+    async with app.begin() as conn:
+        await scope(conn, tenant_id)
+        found = await conn.execute(text(_SERVER_COPY), {"g": guild})
+        known = found.scalar_one_or_none()
+        source_id = SourceId(uuid.uuid4() if known is None else known)
+        rows = {"i": source_id, "t": tenant_id, "g": guild}
+        if known is None:
+            await conn.execute(text(_NEW_SERVER_COPY), rows)
+        for key in rooms:
+            await conn.execute(text(_SCANNED), {**rows, "k": key, "c": key.rsplit(":", 1)[1]})
+        await conn.execute(text(_NEVER_DUE), {**rows, "never": NEVER})
+    return source_id
+
+
 def _chat(ws: DemoWorkspace) -> MadeUpChat:
     """The workspace's rooms and direct chats; in the world's server, its rooms too and one
     message each in three of them."""
@@ -353,6 +401,7 @@ async def seed(
             how = Publication(readers=_readers(ws))
             await publish(world, chat, how, fresh_until=now + FRESH_FOR)
             await read_chat(world, chat, now)
+            await _server_copy(app, ws.tenant_id, ws.guild, chat.rooms_by_key)
             await embed_pending(app, MadeUpEmbedder(), ws.tenant_id, limit=100)
     finally:
         await app.dispose()

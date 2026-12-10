@@ -176,6 +176,7 @@ async def test_deleting_removes_the_person_and_ends_the_session(rig: Rig) -> Non
     async with rig.open() as (client, ws):
         done = await client.post("/api/profile/delete", json={"confirm": " ada "})
         assert done.status_code == 200, done.text
+        assert done.json() == {"ok": True, "notice": []}, "no copied history, nothing to add"
         async with rig.factory() as db:
             gone = await web_people.get_people(db, person_ids=[ws.person.id])
         assert gone == [], "the person's web row is erased"

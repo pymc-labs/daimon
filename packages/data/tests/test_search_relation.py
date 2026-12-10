@@ -242,7 +242,7 @@ _SUB = r"\((?:hashed )?SubPlan (?P<sub>\d+)\)"
 #: - a condition that picks a lookup's rows (`day` for a room's marks, `kind <> 'edit'`,
 #:   `state = 'cannot_read'`, `access IS NOT NULL`): removing one hides more;
 #: - the mark kinds that hide as any kind but an edit does (`delete`, `thread_gone`,
-#:   `room_delete`): no plan names them, and `test_room_readiness.py` reads each;
+#:   `room_delete`, `review`): no plan names them, and `test_room_readiness.py` reads each;
 #: - where a day is placed: decided when it is written.
 #:
 #: The catalog cannot count these short of parsing the rules' SQL through two views; the tables

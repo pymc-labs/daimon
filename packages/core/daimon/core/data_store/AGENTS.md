@@ -2,7 +2,7 @@
 
 # daimon.core.data_store
 
-Opening the data store: its engine, its login's roles and the check at start that it is main's own database under a login that reads no table of main's.
+Opening the data store: its engine, its login's roles and the check at start that it is main's own database under a login that reads no table of main's; and main's one call into the store, an account purge's request to take a person out of copied Discord history.
 
 | | |
 | --- | --- |
@@ -17,6 +17,7 @@ Opening the data store: its engine, its login's roles and the check at start tha
 - The store's login and the check of it at start: `packages/core/daimon/core/data_store/login.py`, `packages/core/daimon/core/data_store/open.py`
 - Reading a query's rows into a model: `packages/core/daimon/core/data_store/query.py`
 - The roles the store's migrations make: `packages/core/daimon/core/data_store/roles.py`
+- An account purge's request to take a person out of copied Discord history: `packages/core/daimon/core/data_store/erasure.py`, `packages/core/alembic/versions/0274_erased_accounts.py`
 
 ## Rules
 

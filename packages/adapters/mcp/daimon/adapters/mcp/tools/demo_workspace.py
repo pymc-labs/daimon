@@ -17,11 +17,15 @@ makes the change and journals it in one transaction, and lets only the person wh
 undo it. An audience that went stale before it was used is built again (`StaleRead`); the
 person never sees that as an error. While room permissions are changing (the directory does
 not hold main's facts as they stand: `MainMoved`) a call waits up to 3.5 s for them (`Retry`),
-then is refused with one sentence (`REFRESHING`). Each call has one deadline from its receipt
-(`receipted`): 15 s for a read of copied history (`READ_DEADLINE_S`), 25 s for a rename or an
-undo (`CALL_DEADLINE_S`). Work still running then is cut off, and the deadline's one check,
-just before the commit that carries the receipt, rolls a late call back; a read ends in one
-`demo.read` log line.
+then is refused with one sentence: try again (`REFRESHING`) only while that can help, else who
+must act (`demo_refusals`, which classes every answer without content). An app asking reads
+nothing, by design (`APP`); a read that finds nothing says so, or that the copy is still being
+set up or no longer kept. Each call has one deadline from its receipt (`receipted`): 15 s for
+a read of copied history (`READ_DEADLINE_S`), 25 s for a rename or an undo
+(`CALL_DEADLINE_S`). Work still running then is cut off, and the deadline's one check, just
+before the commit that carries the receipt, rolls a late call back; a rename or an undo waits
+for locks no longer than what is left of it when the change starts (`ChangeRequest.wait_s`). A
+read ends in one `demo.read` log line, with the reason of an answer without content.
 
 The undo also takes down a notebook its maker published read-only (`undo_notebook`): the
 journal names the tool that made the change, and only a rename goes through the caller here.
@@ -45,7 +49,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, NamedTuple
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -54,6 +58,7 @@ from daimon.adapters.mcp.middleware.capability_gate import capability_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._caller_facts import read_again
 from daimon.adapters.mcp.tools._channel_policy import (
+    AccessSettingsUnreadable,
     ChannelReadPolicy,
     executing_agent,
     refuse_unreadable,
@@ -61,8 +66,26 @@ from daimon.adapters.mcp.tools._channel_policy import (
 from daimon.adapters.mcp.tools._copied_content import copied_content_tool
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.adapters.mcp.tools._maker import Maker, maker_of
+from daimon.adapters.mcp.tools.demo_refusals import (
+    ALONE,
+    APP,
+    CLASSES,
+    MOVING,
+    NO_MATCH,
+    NOT_A_PERIOD,
+    NOT_KEPT,
+    NOTHING,
+    POLICY_UNREADABLE,
+    REFRESHING,
+    SEARCH_TOO_WIDE,
+    SETTING_UP,
+    WORDS,
+    Reason,
+    refused,
+)
 from daimon.adapters.mcp.tools.notebook_undo import undo_notebook
 from daimon.adapters.mcp.tools.receipted import Kept, receipted
+from daimon.core.access_policy import AccessPolicyUnreadable
 from daimon.core.audience import AudienceContext, RoomRule
 from daimon.core.changes import (
     NO_SUCH_CHANGE,
@@ -123,27 +146,7 @@ READ_TOOL, RENAME_TOOL, UNDO_TOOL = (
 """The tools' names, as the server registers them, which Server history's switch is checked for
 (`caller_of`) and the calls' receipts name."""
 
-NOTHING = "Nothing in server history is readable for the person asking, here."
-NO_MATCH = "Nothing in server history that the person asking may read here matches that."
-MOVING = "Server history was changing while I read it, so nothing was read. Ask again."
-REFRESHING = (
-    "Room permissions are changing, so I can't safely search this history yet; please try "
-    "again after the changes finish."
-)
-"""Every call's answer while the directory does not hold main's room facts as they stand,
-whoever asks, once its wait for them is over."""
-SEARCH_TOO_WIDE = (
-    "That search took too long, so nothing was returned. Ask again for a shorter period, "
-    "for example one month."
-)
 QUERY_SHORTENED = "The request was long, so only its first part was searched."
-NOT_A_PERIOD = (
-    "since or until was not a date like 2026-03-01, or since came after until. Correct the "
-    "argument and call again. If the person's period is unclear (for example 'last spring'), "
-    "ask them which days they mean, in their own words."
-)
-"""The answer to a period the agent wrote wrong: the agent repairs it, and asks the person
-only when the period they named is unclear."""
 NO_SUCH = take_down.NO_SUCH
 """The undo's one answer for every change it cannot undo, naming no kind of change: one that
 is missing, someone else's or unreadable here, a malformed number and retries that ran out."""
@@ -153,8 +156,15 @@ _NO_SUCH_RENAME = NO_SUCH_CHANGE.format(noun=RENAME_NOUN)
 log = structlog.get_logger(__name__)
 
 Outcome = Literal["passed", "nothing", "refused", "moving", "too_wide", "error"]
-"""How a read ended, in its log line: read, nothing to read here, refused while permissions
-change, the tool's own answer after its retries, past the deadline, or an error."""
+"""How a read ended, in its log line: read, nothing to read here, refused for main's room
+facts, the tool's own answer after its retries, past the deadline, or an error."""
+
+
+class Answer(NamedTuple):
+    """A call's answer, and why it holds no copied content (None: it may)."""
+
+    text: str
+    reason: Reason | None = None
 
 
 @dataclass(frozen=True)
@@ -165,6 +175,9 @@ class Caller:
     tenant_id: TenantId
     person: IdentityRef
     audience: AudienceContext
+    wait_s: float | None = None
+    """How long a change in this call may wait for locks, in seconds: what is left of the
+    call's `Retry.bound_s` when the caller was built."""
 
 
 def _room_place(room: RoomKey) -> tuple[str, str | None]:
@@ -306,7 +319,7 @@ class _Tally:
     """What one read did, for its log line."""
 
     outcome: Outcome = "error"
-    cause: str | None = None
+    cause: Reason | None = None
     builds: int = 0
     wait_requested_s: float = 0.0
     wait_measured_s: float = 0.0
@@ -330,10 +343,15 @@ class _Builds:
         return built.exhausted if built.late is None else built.late
 
     async def attempt(
-        self, runtime: McpRuntime, auth: AuthIdentity, use: Callable[[Caller], Awaitable[str]]
+        self,
+        runtime: McpRuntime,
+        auth: AuthIdentity,
+        use: Callable[[Caller], Awaitable[str | Answer]],
     ) -> str | None:
-        """One build and its work: the answer, or None when the work met a stale read. No
-        caller: ``refused``, and the receipt says ``refused``. The receipt names the build it
+        """One build and its work: the answer, or None when the work met a stale read that a
+        wait may get past. No caller: ``refused``, and the receipt says ``refused``; an app
+        asking reads nothing, by design. Main's facts refused for a reason that needs a person,
+        or access settings that cannot be read, answer at once. The receipt names the build it
         is. None starts past the deadline; one cut off by it, or late at its commit
         (``CallLate``), answers ``late``."""
         built = self.built
@@ -347,14 +365,34 @@ class _Builds:
                 caller = await caller_of(runtime, auth, gate, call=self.call)
                 if caller is None:
                     self.call.outcome = "refused"
-                answer = built.refused if caller is None else await use(caller)
+                    answer = Answer(built.refused, "no_caller")
+                elif caller.audience.app:
+                    self.call.outcome = "refused"
+                    answer = Answer(APP, "app")
+                else:
+                    answer = await use(caller)
         except CallLate:
             return self.cut_off()
+        # The room rules' read, or the store's when no audience could be built: stays so
+        # until the settings are saved again.
+        except (AccessSettingsUnreadable, AccessPolicyUnreadable):
+            self.call.outcome = "refused"
+            self.tally.outcome = "refused"
+            self.tally.cause = "policy_unreadable"
+            return POLICY_UNREADABLE
         except StaleRead as stale:
-            self.tally.cause = stale.cause if isinstance(stale, MainMoved) else "stale"
+            moved = isinstance(stale, MainMoved)
+            self.tally.cause = refused(stale.cause, lasting=stale.lasting) if moved else "stale"
+            if CLASSES[self.tally.cause] == "needs_person":  # no wait will help
+                self.call.outcome = "refused"
+                self.tally.outcome = "refused"
+                return WORDS[self.tally.cause][0]
             return None
-        self.tally.outcome = "nothing" if caller is None else "passed"
-        return answer
+        said = answer if isinstance(answer, Answer) else Answer(answer)
+        self.tally.outcome = "passed" if said.reason is None else "nothing"
+        if said.reason is not None:  # else the last stale read's cause, if any, stays
+            self.tally.cause = said.reason
+        return said.text
 
     async def waited(self) -> bool:
         """Wait before the next build; False when none may start: the builds ran out, or the
@@ -380,14 +418,16 @@ class _Builds:
         return clock() - deadline.start < retry.bound_s and not deadline.passed()
 
     def ran_out(self, exhausted: str) -> str:
-        """The answer once no build may start: ``REFRESHING`` when main's facts were what
-        moved, else ``exhausted``. Either way the receipt says ``stale``."""
+        """The answer once no build may start: ``exhausted`` when the directory or the
+        content moved last, else the words for why main's facts refused the last build.
+        Either way the receipt says ``stale``."""
         self.call.outcome = "stale"
-        if self.tally.cause == "stale":
+        cause = self.tally.cause
+        if cause == "stale" or cause is None:
             self.tally.outcome = "moving"
             return exhausted
         self.tally.outcome = "refused"
-        return REFRESHING
+        return WORDS[cause][0]
 
     def log(self, tenant_id: TenantId) -> None:
         t = self.tally
@@ -424,17 +464,18 @@ async def as_caller(
     runtime: McpRuntime,
     auth: AuthIdentity,
     call: CallReceipt,
-    use: Callable[[Caller], Awaitable[str]],
+    use: Callable[[Caller], Awaitable[str | Answer]],
     built: Built,
 ) -> str:
     """Run ``use`` for the caller, building the caller again when it meets a moved content
     epoch, directory generation or main's facts; what the stale read gathered is dropped with
     its transaction, receipt and all. ``call`` is the call's receipt, which each build fills
     in (`caller_of`) and which names the build it is. No caller: ``refused``, and the receipt
-    says ``refused``. A build starts only within ``Retry.bound_s`` of
-    the call's start and ``Retry.attempts`` builds, after its wait; once they run out the
-    answer is ``REFRESHING`` when main's facts were what moved, else ``exhausted``, and the
-    receipt says ``stale``.
+    says ``refused``; an app: ``APP``; main's facts refused for a reason that needs a person:
+    its words at once. A build starts only within ``Retry.bound_s`` of the call's start and
+    ``Retry.attempts`` builds, after its wait; once they run out the answer is the words for
+    why main's facts refused the last build (`demo_refusals`) when they were what moved, else
+    ``exhausted``, and the receipt says ``stale``.
 
     The call's one deadline is its receipt's (``call.deadline``, `receipted`). No build or
     wait starts past it, and build, work and each wait are cut off at it; its one check is at
@@ -489,12 +530,15 @@ async def read_for_caller(
 ) -> str:
     """What the caller's turn may read: each day's title, then its messages; with a ``query``,
     the days that match it, each with the part that matched; with ``since`` or ``until``, only
-    the days in that period (`_period`). The call leaves one receipt; a period the agent wrote
-    wrong leaves a ``refused`` one."""
+    the days in that period (`_period`). After them, what part is missing, then, when the
+    asker holds a room this room's audience may not read, that they may read more in a direct
+    message (`ALONE`). Nothing found where the copy is not readable at all says why instead,
+    still being set up or no longer kept, and still that a direct message may read more. The
+    call leaves one receipt; a period the agent wrote wrong leaves a ``refused`` one."""
     period = _period(since, until)
     words = (query or "").strip()
 
-    async def read(caller: Caller, call: CallReceipt, period: Period) -> str:
+    async def read(caller: Caller, call: CallReceipt, period: Period) -> str | Answer:
         found = await runtime.demo.read(
             caller.engine,
             caller.audience,
@@ -506,16 +550,24 @@ async def read_for_caller(
         lines = list(found.notice())
         if len(words) > MAX_QUERY:
             lines.append(QUERY_SHORTENED)
+        if caller.audience.reads_more_alone:  # the asker's rooms, never what was found
+            lines.append(ALONE)
         if found.records:
             body = "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
             return "\n\n".join([body, "\n".join(lines)]) if lines else body
+        if found.copy != "kept":
+            told = SETTING_UP if found.copy == "setting_up" else NOT_KEPT
+            alone = [ALONE] if caller.audience.reads_more_alone else []
+            return Answer("\n".join([told, *alone]), found.copy)
+        # Part still being copied is the reason, search or not: nothing found may be in it.
+        reason: Reason = "copying" if found.coverage.copying else "nothing"
         if words:
             lines.insert(0, NO_MATCH)
         elif found.coverage.copying:  # the cause first, then that nothing is copied yet
             lines.insert(lines.index(COPYING) + 1, NOT_COPIED_YET)
         else:
             lines.insert(0, NOTHING)
-        return "\n".join(lines)
+        return Answer("\n".join(lines), reason)
 
     async def body(call: CallReceipt) -> str:
         if period is None:

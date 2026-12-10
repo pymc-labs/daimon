@@ -7,7 +7,7 @@ Post-delete green (theme.COLOR_GREEN), deleted-state greyple
 from __future__ import annotations
 
 from daimon.adapters.discord import layout, theme
-from daimon.core.privacy import removed_lines
+from daimon.core.privacy import copied_history_done, removed_lines
 from daimon.core.purge import AccountPurgeResult
 
 import discord
@@ -48,6 +48,7 @@ def build_post_delete_container(
         noun = "chat transcript" if count == 1 else "chat transcripts"
         rows.append(f"-# We could not delete {count} {noun} from Anthropic.")
         rows.append(f"-# You do not need to retry while {bot_display_name} keeps trying.")
+    rows += [f"-# {line}" for line in copied_history_done(result.copied_history)]
     # Carve-out disclosures — always shown (same three as cascade-preview).
     rows += [
         "",

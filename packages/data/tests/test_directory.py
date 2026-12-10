@@ -410,13 +410,15 @@ async def test_no_one_truncates_the_directory(world: World, data_db: DataDb) -> 
 
 async def test_a_person_the_platform_now_calls_an_app_reads_nothing(world: World) -> None:
     """An app is never a reader: once a person's facts say they are an app, the rooms
-    that listed them before grant them nothing, with no room published again."""
+    that listed them before grant them nothing, with no room published again, and the lookup
+    says it is an app, apart from a person who reads no room."""
     await _said(world, (WORLD.general, "alice"))
     assert _titles(await read_as(world, ALICE)) == ["general 2026-12-05"]
     async with world.engine.begin() as conn:
+        assert not (await reach(conn, world.tenant_id, ALICE)).app
         await publish_people(conn, world.tenant_id, [PersonFacts(ALICE, PlatformOrigin.APP)])
         found = await reach(conn, world.tenant_id, ALICE)
-    assert found.held == frozenset()
+    assert (found.held, found.app) == (frozenset(), True)
     assert await read_as(world, ALICE) == []
 
 
