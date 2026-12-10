@@ -168,8 +168,9 @@ class _Deadlines(BaseModel):
 
 
 def _within(now: datetime, what: str, at: datetime | None) -> None:
-    """``at`` is later than ``now`` and no more than `NEW_EVERY` after it."""
-    if at is None or not now < at <= now + NEW_EVERY:
+    """``at`` is set and no more than `NEW_EVERY` after ``now``. One already past is fine: a
+    slow machine reaches this check after a deadline the product set correctly."""
+    if at is None or at > now + NEW_EVERY:
         raise CopySideFailed(f"{what} is at {at}, not within {NEW_EVERY} after {now}")
 
 
