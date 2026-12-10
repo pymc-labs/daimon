@@ -123,7 +123,9 @@ async def publication(env: DiscordEnv) -> object:
 
 async def test_start_lists_rooms_and_copies_unreadably_until_publish(bare: DiscordEnv) -> None:
     """`start` names the rooms and starts the copy, readable by nobody; `publish` is refused
-    while the first copy runs and succeeds once nothing is owed (CopyDebt ShadowIdle)."""
+    while the first copy runs and succeeds once nothing is owed (CopyDebt ShadowIdle). Once
+    the copy has recorded its rooms, status says how many it read and the days stored, until
+    the first copy ends."""
     out = await say_start(bare)
     assert out[0] == f"Example Co ({GUILD}): 11 of 12 rooms will be copied"
     assert "  #team  (private)" in out and "  #announce" in out
@@ -132,13 +134,20 @@ async def test_start_lists_rooms_and_copies_unreadably_until_publish(bare: Disco
         "Copying now. Nobody can read the copy until you publish it.",
         f"See how far it got: daimon sources status --guild {GUILD}",
     ]
-    assert await say_status(bare) == [
-        f"Server {GUILD}: copying, not yet readable. The first copy is running."
-    ]
+    running = [f"Server {GUILD}: copying, not yet readable. The first copy is running."]
+    assert await say_status(bare) == running
     assert await say_publish(bare) == [
         f"Server {GUILD} is not published yet: the first copy is still running.",
         f"See how far it got: daimon sources status --guild {GUILD}",
     ]
+    hold = At("committed", nth=60)  # 11 rooms read; a channel and a found thread are not
+    task = asyncio.create_task(bare.once(bare.worker(pause=hold)))
+    await asyncio.wait_for(hold.reached.wait(), 10)
+    assert await say_status(bare) == [*running, "  11 of 13 rooms read. 36 days stored."]
+    report = await commands.status(ON, place(bare), bare.app)
+    assert [(line.key, line.severity) for line in report[0].lines] == [("head.progress", "note")]
+    hold.go.set()
+    await task
     await bare.until_done()
     assert await bare.stored() == bare.server.expected()
     assert await publication(bare) == "started"
@@ -545,6 +554,8 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     )
     assert words.held_line(room) == "#general: Discord refused the list of its archived threads."
     assert head("catching_up", True) == f"Server {GUILD}: catching up with recent changes."
+    assert words.progress(212, 316, 41300) == "212 of 316 rooms read. 41,300 days stored."
+    assert words.progress(0, 1, 1) == "0 of 1 room read. 1 day stored."
     assert words.hidden(12, 2) == "12 days and 2 whole rooms are hidden until read again."
     assert words.hidden(0, 0) is None
     assert [head("up_to_date", True)] == UP

@@ -7,9 +7,10 @@ first that holds in `state_of`'s order); a retired, purging or purged source has
 alone (`closed`), which `start` and `publish` print too. A source not yet readable says
 "Copying, not yet readable." first, and "Nothing is owed. Publish it" where a readable one says
 "Up to date.". The lines below it are the status parts' (`daimon.data.status_parts`), each
-from one of the functions here: why the whole source waits, the days and rooms the marks owed
-hide, each room Discord holds back or the bot cannot read, what the copy may read now and what
-is overdue, how the copy worker is doing, and a change of word handling under way.
+from one of the functions here: how far a first copy got, why the whole source waits, the days
+and rooms the marks owed hide, each room Discord holds back or the bot cannot read, what the
+copy may read now and what is overdue, how the copy worker is doing, and a change of word
+handling under way.
 """
 
 from __future__ import annotations
@@ -277,6 +278,13 @@ def worker_stalled(since: datetime) -> str:
         f"The copy worker has done no work since {since:%d %b %H:%M} UTC. Look at its log, "
         "then restart it."
     )
+
+
+def progress(rooms_read: int, rooms: int, days: int) -> str:
+    """How far a first copy got: the rooms read of those it will read, and the days stored."""
+    room = "room" if rooms == 1 else "rooms"
+    day = "day" if days == 1 else "days"
+    return f"{rooms_read:,} of {rooms:,} {room} read. {days:,} {day} stored."
 
 
 def worker_failing(steps: int) -> str:

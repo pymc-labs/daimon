@@ -14,7 +14,14 @@ from typing import Final
 
 from daimon.data.copy import deletion_on, review_set
 from daimon.data.sources import words
-from daimon.data.sources.status import cannot_read_lines, held_rooms, late, room_names, work
+from daimon.data.sources.status import (
+    cannot_read_lines,
+    held_rooms,
+    late,
+    progress,
+    room_names,
+    work,
+)
 from daimon.data.status import HEAD, Context, Line, Slot
 
 #: States with no schedule to be late on.
@@ -23,8 +30,9 @@ _NOT_COPYING: Final = ("off", "not_started")
 
 @dataclass(frozen=True, slots=True)
 class HeadPart:
-    """Where the source stands (`head.state`, the report's first line), why the whole source
-    waits (`head.stop`) and that the operator left out every channel (`head.all_excluded`)."""
+    """Where the source stands (`head.state`, the report's first line), how far a first copy
+    got once it has recorded a room (`head.progress`), why the whole source waits
+    (`head.stop`) and that the operator left out every channel (`head.all_excluded`)."""
 
     slot: Slot = "head"
 
@@ -38,6 +46,11 @@ class HeadPart:
             continue_at=None if found is None else found.continue_at,
         )
         out = [Line(HEAD, "note", head)]
+        if at.state() == "first_copy":
+            got = await progress(at.conn, at.source)
+            if got.rooms:
+                text = words.progress(got.rooms_read, got.rooms, got.days)
+                out.append(Line("head.progress", "note", text))
         if (stop := at.owed.stop_line()) is not None:
             out.append(Line("head.stop", "problem", stop))
         if found is not None and found.all_excluded:

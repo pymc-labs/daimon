@@ -650,6 +650,7 @@ async def test_more_than_a_page_archived_at_one_instant_stops_without_moving_the
             "  No copy worker has reported. Check that it is running.",
             "  #general: more than 100 of its threads were archived at the same moment, and "
             "Discord's paging cannot get past them. Its older archived threads are not copied.",
+            "  0 of 104 rooms read. 7 days stored.",
         ]
 
 

@@ -111,6 +111,15 @@ class _Name(_Row):
     name: str
 
 
+class Progress(_Row):
+    """How far a first copy got: the rooms whose own copy has ended (`scanned`, as a room must be
+    to read) of the rooms it will read, and the days stored."""
+
+    rooms_read: int
+    rooms: int
+    days: int
+
+
 _SOURCES = (
     "SELECT id, connection, publication FROM data.sources WHERE kind = 'discord' "
     "ORDER BY connection, id"
@@ -133,6 +142,19 @@ _NAMES = (
     "LEFT JOIN data.parent_listings l ON l.source_id = c.source_id "
     "AND l.parent_id = split_part(split_part(c.room_key, '/', 1), ':', 3) "
     "WHERE c.source_id = :s AND c.room_key LIKE '%/%'"
+)
+
+
+#: The rooms the copy will read: each recorded room the bot can read (one the operator left out
+#: has no row) and each found thread not yet recorded, as `PENDING` counts them; with the days
+#: stored, in one statement.
+_PROGRESS = (
+    "SELECT count(*) FILTER (WHERE r.state = 'scanned') AS rooms_read, count(*) AS rooms, "
+    "(SELECT count(*) FROM data.records d WHERE d.source_id = :s) AS days FROM ("
+    "SELECT c.state FROM data.copy_positions c WHERE c.source_id = :s "
+    "AND c.state <> 'cannot_read' UNION ALL SELECT 'scanning' FROM data.pending_threads p "
+    "WHERE p.source_id = :s AND NOT EXISTS (SELECT 1 FROM data.copy_positions c "
+    "WHERE c.source_id = p.source_id AND c.channel_id = p.thread_id)) r"
 )
 
 
@@ -180,6 +202,12 @@ async def room_names(conn: AsyncConnection, source: SourceId) -> dict[str, str]:
 async def work(conn: AsyncConnection, source: SourceId) -> Work | None:
     """The source's schedule; None when it has no work row."""
     return await first_row(conn, Work, _WORK, {"s": source})
+
+
+async def progress(conn: AsyncConnection, source: SourceId) -> Progress:
+    """How far the source's first copy got, in one statement."""
+    found = await first_row(conn, Progress, _PROGRESS, {"s": source})
+    return Progress(rooms_read=0, rooms=0, days=0) if found is None else found
 
 
 def late(owed: Debts, work: Work, now: datetime | None) -> Late:
