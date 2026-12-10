@@ -126,6 +126,16 @@ def test_mux_testing_package_ships_in_the_mux_wheel_but_not_its_tests(tmp_path: 
     assert boundary.wheel_violations(leaked)
 
 
+def test_the_add_on_conformance_module_ships_in_the_core_wheel_and_only_it(
+    tmp_path: Path,
+) -> None:
+    """The one product module named like a harness: the add-on loader and live read run it."""
+    allowed = wheel(tmp_path, {"daimon/core/extend/conformance.py": "pass"}, name="daimon-core")
+    assert boundary.wheel_violations(allowed) == []
+    other = wheel(tmp_path, {"daimon/core/other/conformance.py": "pass"}, name="daimon-core")
+    assert boundary.wheel_violations(other)
+
+
 def test_testing_wheel_contains_helpers_but_not_tests(tmp_path: Path) -> None:
     archive = wheel(
         tmp_path, {"daimon/testing/conformance/budget.py": "pass"}, name="daimon-testing"

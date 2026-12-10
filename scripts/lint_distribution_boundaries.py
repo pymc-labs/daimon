@@ -12,6 +12,9 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 TESTING = "daimon-testing"
 MUX_TESTING_PREFIX = "mux/testing/"
+#: Product code named like a harness: the add-on loader and the live read run it, and it is
+#: the add-on authors' interface that docs/addons.md names.
+PRODUCT_CONFORMANCE = "daimon/core/extend/conformance.py"
 HARNESS_PARTS = {
     "conformance",
     "backend_conformance",
@@ -38,6 +41,8 @@ def file_violation(member: str, *, testing: bool) -> str | None:
     if testing or member.startswith(MUX_TESTING_PREFIX):
         # `mux.testing` is the test-double package that ships inside daimon-mux
         # on purpose; import-linter keeps product modules from importing it.
+        return None
+    if member == PRODUCT_CONFORMANCE:
         return None
     if any(
         PurePosixPath(part).stem in HARNESS_PARTS or part.startswith("conformance_")
