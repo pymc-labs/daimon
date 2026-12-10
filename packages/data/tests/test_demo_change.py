@@ -11,9 +11,11 @@ change has one undo.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import importlib
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import MISSING, dataclass, replace
 from datetime import datetime, timedelta
 from functools import partial
 
@@ -22,6 +24,7 @@ from daimon.core.audience import PUBLIC_EXPR, AudienceContext, scope
 from daimon.core.changes import (
     ALREADY_UNDONE,
     CHANGED_SINCE,
+    DECLARED,
     NO_SUCH_CHANGE,
     NOT_FOUND,
     TOO_OLD,
@@ -65,7 +68,7 @@ from daimon.testing.sources.chat_world import (
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -491,9 +494,24 @@ async def test_a_change_or_an_undo_runs_only_for_the_tool_as_declared(demo: Demo
     assert await demo.journal() == journal and "Kickoff" in await demo.titles("alice")
 
 
-async def test_a_change_or_an_undo_cannot_leave_out_the_calls_receipt(demo: Demo) -> None:
-    """Every change the runner takes is made to a stored day, so it writes the call's receipt
-    and commits with it: a change or an undo that leaves that out cannot be asked for."""
+#: Each act the change runner takes, by its tool's name: every one changes stored company
+#: data, so each records its call. A tool declared into `DECLARED` fails until it is here.
+RECEIPTED_ACTS: Mapping[str, type[RenameDay]] = {RENAME_DAY.name: RenameDay}
+
+
+async def test_every_act_the_runner_takes_records_its_call_last_inside_its_transaction(
+    demo: Demo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An act touches company data when the change runner takes it (it is in `DECLARED`). Each
+    one's change and undo requests carry the receipt hook as a required field, and the runner
+    calls it last inside the change's transaction: after the change and its journal row, with
+    nothing run after it but the commit. The notebook publish and its take-down are not in
+    `DECLARED`: they change the notebook host, not stored company data."""
+    importlib.import_module("daimon.adapters.mcp.server")  # every tool module declares on import
+    assert set(DECLARED.by_name()) == set(RECEIPTED_ACTS), "a new act: list it, with its receipt"
+    for request in (ChangeRequest, UndoRequest):
+        (hook,) = [f for f in dataclasses.fields(request) if f.name == "record_and_commit"]
+        assert (hook.default, hook.default_factory) == (MISSING, MISSING), request
     act = RenameDay(await demo.audience("alice"))
     actor, tenant_id = CallActor(person("alice")), demo.world.tenant_id
     day, change = RecordId(uuid.uuid4()), ChangeId(uuid.uuid4())
@@ -501,6 +519,39 @@ async def test_a_change_or_an_undo_cannot_leave_out_the_calls_receipt(demo: Demo
         ChangeRequest(RENAME_DAY, actor, tenant_id, day, NewTitle.of("x"), act, NOW)  # pyright: ignore[reportCallIssue]
     with pytest.raises(TypeError):
         UndoRequest(RENAME_DAY, actor, tenant_id, change, act, NOW)  # pyright: ignore[reportCallIssue]
+
+    sent: list[str] = []
+    event.listen(
+        demo.engine.sync_engine, "before_cursor_execute", lambda *a: sent.append(str(a[2]))
+    )
+    seen: list[tuple[bool, int, int]] = []
+
+    recorded = Demo.recorded
+
+    def recording(self: Demo, act: RenameDay, tool: ToolDecl) -> RecordAndCommit:
+        real = recorded(self, act, tool)
+
+        async def hook(conn: AsyncConnection) -> None:
+            mine = len((await conn.execute(_JOURNAL)).all())
+            seen.append((conn.in_transaction(), mine, len(await demo.journal())))
+            await real(conn)
+            seen.append((conn.in_transaction(), len(sent), -1))
+
+        return hook
+
+    monkeypatch.setattr(Demo, "recorded", recording)
+    renamed = await demo.rename("alice", await demo.day("alice", GENERAL), "Kickoff")
+    assert len(seen) == 2, "the change called the call's receipt hook"
+    assert len(sent) == seen[1][1], "nothing ran after the hook but the commit"
+    undone = await demo.undo("alice", changed(renamed))
+    assert len(seen) == 4, "the undo called the call's receipt hook"
+    assert len(sent) == seen[3][1], "nothing ran after the hook but the commit"
+    assert (renamed.outcome, undone.outcome) == ("done", "undone")
+    # In the transaction, the hook sees the change's journal row that no other connection does.
+    assert [(inside, mine - committed) for inside, mine, committed in seen[0::2]] == [
+        (True, 1),
+        (True, 1),
+    ]
 
 
 class Crash(BaseException):
