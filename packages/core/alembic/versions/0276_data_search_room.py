@@ -89,7 +89,7 @@ BEGIN
       FROM data.chunk_search_v w
      WHERE w.occurred_at >= lo AND w.occurred_at < hi
        AND (room IS NULL OR w.room_key = room OR starts_with(w.room_key, threads)
-            OR (starts_with(w.room_key, home) AND right(w.room_key, length(thread)) = thread))
+            OR (right(w.room_key, length(thread)) = thread AND starts_with(w.room_key, home)))
        AND w.tsv @@ CASE w.word_handling WHEN 'plain' THEN plain ELSE stemmed END
      ORDER BY w.record_id, score DESC, w.ord, w.chunk_id) h
   ORDER BY h.score DESC, h.title, h.record_id
