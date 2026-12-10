@@ -605,6 +605,7 @@ READ_CLAIMS: dict[str, tuple[str, ...]] = {
         f"{_READ}test_a_room_reads_its_own_days_and_its_threads_newest_or_by_words",
         f"{_READ}test_a_room_never_shows_a_private_thread_its_asker_or_its_place_may_not_read",
         f"{_READ}test_a_room_whose_id_begins_another_rooms_selects_only_itself",
+        f"{_READ}test_a_threads_own_id_selects_that_thread_alone",
     ),
 }
 
@@ -1462,19 +1463,27 @@ class _Ask:
     thread: str | None = None
 
 
+#: A thread of general that alice alone reads.
+PRIVATE_THREAD = "303"
+
+
 async def _in_rooms(store_db: DataDb, asks: dict[str, _Ask]) -> dict[str, tuple[str, object]]:
     """Each of ``asks`` through the tool on the stored world, everything real, with a day of
-    team's plan-thread and of build besides: its answer and its `demo.read` line's outcome
-    and cause, by its name."""
+    team's plan-thread, of build and of general's private thread, which alice alone reads,
+    besides: its answer and its `demo.read` line's outcome and cause, by its name."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(connections=1)
     main = async_sessionmaker(owner, expire_on_commit=False)
     chat = MadeUpChat()
     chat.say(WORLD.t1, at(5, 14), "bob", "in plan-thread")
     chat.say(WORLD.build, at(5), "alice", "in build")
+    private = WORLD.room(GENERAL, PRIVATE_THREAD)
+    chat.add_room(private, "general-private")
+    chat.say(private, at(5, 15), "alice", "in general-private")
+    how = Publication(readers={private: ("alice",)})
     got: dict[str, tuple[str, object]] = {}
     try:
-        ws, _ = await _stored_world(main, store, owner, chat)
+        ws, _ = await _stored_world(main, store, owner, chat, how)
         rt = runtime(main, store, DemoPorts(now=lambda: NOW))
         for key, ask in asks.items():
             session = f"s-{key}"
@@ -1495,7 +1504,8 @@ async def test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_messag
 ) -> None:
     """alice, in team, reads general's day too; keeping to "here" she reads team's and its
     plan-thread's alone, and so in a thread Daimon opened under team. In her direct message,
-    "here" is no room and reads nothing, while team's id or its mention reads team's days;
+    "here" is no room and reads nothing, while team's id or its mention reads team's days,
+    the plan-thread's id or mention its day alone, and general's private thread's id its day;
     a room's name is sent back."""
     asks = {
         "room": _Ask("alice", TEAM),
@@ -1505,6 +1515,9 @@ async def test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_messag
         "team alone": _Ask("alice", ALICES_DM, ReadRequest(room=f"<#{TEAM}>")),
         "team's id alone": _Ask("alice", ALICES_DM, ReadRequest(room=TEAM)),
         "team by name": _Ask("alice", ALICES_DM, ReadRequest(room="team")),
+        "thread alone": _Ask("alice", ALICES_DM, ReadRequest(room="301")),
+        "thread's mention": _Ask("alice", ALICES_DM, ReadRequest(room="<#301>")),
+        "private thread": _Ask("alice", ALICES_DM, ReadRequest(room=PRIVATE_THREAD)),
     }
     got = await _in_rooms(store_db, asks)
     team = ["plan-thread 2026-12-05", "team 2026-12-05"]
@@ -1513,17 +1526,21 @@ async def test_here_reads_the_room_asked_in_with_its_threads_and_a_direct_messag
         assert titles(got[key][0]) == team, key
     assert got["here alone"] == (HERE_IN_DM, [("nothing", "not_a_room")])
     assert got["team by name"] == (NOT_A_ROOM, [])
+    for key in ("thread alone", "thread's mention"):
+        assert titles(got[key][0]) == ["plan-thread 2026-12-05"], key
+    assert titles(got["private thread"][0]) == ["general-private 2026-12-05"]
 
 
 async def test_a_room_that_is_missing_or_not_readable_answers_as_nothing_matched(
     store_db: DataDb,
 ) -> None:
     """bob, in general, keeps to a room that does not exist, one he reads with no copied day,
-    one he reads that general's other readers do not (team), and one he does not read
-    (build), by id or mention. Each answers, word for word and in its log line, as a search
+    one he reads that general's other readers do not (team), one he does not read (build),
+    and a thread of general he does not read, by id or mention. Each answers, word for word and in its log line, as a search
     that matched nothing, and a newest read as one of a period with no day; general itself
     reads its day."""
     rooms = {"none": "999", "not copied": "204", "team": TEAM, "build": "203", "mention": "<#203>"}
+    rooms |= {"private thread": PRIVATE_THREAD, "its mention": f"<#{PRIVATE_THREAD}>"}
     asks = {"no match": _Ask("bob", GENERAL, ReadRequest(query="nothing says this"))}
     asks["no day"] = _Ask("bob", GENERAL, ReadRequest(since="2020-01-01", until="2020-01-01"))
     for name, room in rooms.items():

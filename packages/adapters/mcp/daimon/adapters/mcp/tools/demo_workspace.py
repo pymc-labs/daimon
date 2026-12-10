@@ -470,8 +470,9 @@ class _Chosen(NamedTuple):
 
 
 def _room(raw: str) -> _Chosen | None:
-    """The room the agent named: ``"here"``, or a room's id, from the id or a ``<#id>``
-    mention. None for anything else, a room's name among them: the tool looks no room up."""
+    """The room the agent named: ``"here"``, or a room's or thread's id, from the id or a
+    ``<#id>`` mention. None for anything else, a room's name among them: the tool looks no room
+    up."""
     raw = raw.strip()
     if raw.lower() == "here":
         return _Chosen(None)
@@ -482,8 +483,10 @@ def _room(raw: str) -> _Chosen | None:
 def _room_key(chosen: _Chosen, audience: AudienceContext) -> RoomKey | None:
     """The key of the room the agent named, in the server asked in. ``"here"`` is the room of
     the turn's recorded place; a thread's key gives its parent, of which the thread is one of
-    the threads. None for ``"here"`` in a direct message, which is no room. The place is the
-    turn's, fixed for the call, so every build of the call gives the same key."""
+    the threads. An id is keyed as a room of the server; a thread's id needs no parent, as the
+    read takes a key that ends with it for that thread's (`read_demo`). None for ``"here"`` in
+    a direct message, which is no room. The place is the turn's, fixed for the call, so every
+    build of the call gives the same key."""
     if chosen.channel is not None:
         return discord_room(room_workspace(audience.place), chosen.channel)
     if audience.in_dm:
@@ -667,8 +670,8 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         took too long, ask which period matters.
 
         For one room's past days, pass `room`: "here" for the room the person is asking in,
-        or a room's id or <#id> mention, never its name; the room's threads come with it.
-        For a room's latest messages, read the room live instead.
+        or a room's or thread's id or <#id> mention, never its name; a room's threads come
+        with it. For a room's latest messages, read the room live instead.
         """
         auth = await caller_auth(ctx)
         request = ReadRequest(limit, query, since, until, room)

@@ -49,8 +49,8 @@ so "deploy" finds "deployed". The agent can keep to a period, from a first day t
 both included. It asks the person which days they mean when the period is unclear.
 
 The agent can also keep to one room and its threads, such as "this channel" or a room the
-person names. In a direct message it asks which room they mean. A room the person may not
-read here answers as a search that found nothing.
+person names, or to one thread. In a direct message it asks which room they mean. A room or
+thread the person may not read here answers as a search that found nothing.
 
 A server whose people write in another language may match only words as written:
 

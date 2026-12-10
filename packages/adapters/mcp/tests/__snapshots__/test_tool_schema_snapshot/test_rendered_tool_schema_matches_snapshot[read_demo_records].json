@@ -23,8 +23,8 @@
     "took too long, ask which period matters.",
     "",
     "For one room's past days, pass `room`: \"here\" for the room the person is asking in,",
-    "or a room's id or <#id> mention, never its name; the room's threads come with it.",
-    "For a room's latest messages, read the room live instead."
+    "or a room's or thread's id or <#id> mention, never its name; a room's threads come",
+    "with it. For a room's latest messages, read the room live instead."
   ],
   "parameters": {
     "additionalProperties": false,
