@@ -132,10 +132,11 @@ When days were copied before this release, or a purge stopped part way, the scru
 prints the commands that fix it.
 
 When a person deletes their Daimon account, the copy worker scrubs them from their
-workspace's copy on its own. Until it does, the copy shows "name removed" in their place.
-`daimon sources status` counts the deleted accounts that wait, and says what to run when a
-scrub refuses. A workspace that starts its first copy after the deletion may store the name,
-so scrub that person by hand.
+workspace's copy on its own. Until it does, no read or search shows a day that names them, or
+a day copied before the copy kept who each day names. Readers are told some history is hidden.
+`daimon sources status` counts what waits, and says what to run when a scrub refuses. A
+workspace that starts its first copy after the deletion may store the name, so scrub that
+person by hand.
 
 ## Run the copy worker
 

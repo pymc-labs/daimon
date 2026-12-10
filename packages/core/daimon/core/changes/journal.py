@@ -11,9 +11,11 @@ state but `failed`, so two undos of one change cannot both go ahead.
 
 Rows are the workspace's: every call names the workspace for its transaction (`scope`), and
 the table's row rule shows and takes no other. When a person erases their account, their
-changes keep their rows with `ERASED_MAKER` as the maker (`forget_maker`). The table also
-holds the states `intended` and `unknown` and columns for an approval and an act outside the
-database; nothing here writes them yet.
+changes keep their rows with `ERASED_MAKER` as the maker (`forget_maker`), and a row written
+for them while the request waits, or after, is written with it by the store's trigger
+(`change_journal_maker`, under the workspace's erasure lock). The table also holds the states
+`intended` and `unknown` and columns for an approval and an act outside the database;
+nothing here writes them yet.
 """
 
 from __future__ import annotations
@@ -270,7 +272,8 @@ def undo_refusal(found: JournalRow[BaseModel], *, now: datetime) -> str | None:
 
 async def forget_maker(conn: AsyncConnection, tenant_id: TenantId, maker: str) -> int:
     """Put `ERASED_MAKER` in place of the person whose key is ``maker`` on the workspace's
-    changes, once they erased their account; how many rows."""
+    changes, once they erased their account; how many rows. The caller holds the workspace's
+    erasure lock (`daimon.data.sources.erased`), so no row for them is being written."""
     await scope(conn, tenant_id)
     done = await conn.execute(_FORGET, {"erased": ERASED_MAKER, "m": maker})
     return done.rowcount

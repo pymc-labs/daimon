@@ -96,6 +96,17 @@ DECLARED: dict[str, Declared] = {
     "data.deletable_days(uuid, bigint)": Declared(LOGIN, False, COPY_RULES),
     "data.embedding_due()": Declared("daimon_data_definer", True, ("daimon_data_write",)),
     "data.schema_head()": Declared(LOGIN, True, ("daimon_data_write",)),
+    "data.erase_from_copies(uuid, text, text[], boolean)": Declared(
+        "daimon_data_definer", True, (LOGIN,)
+    ),
+    "data.erasures_due()": Declared("daimon_data_definer", True, ("daimon_data_write",)),
+    "data.erasure_days(uuid, text[])": Declared(
+        "daimon_data_definer", True, ("daimon_data_write",)
+    ),
+    "data.withheld_days(uuid)": Declared("daimon_data_definer", True, ()),
+    "data.withheld_here()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
+    "data.erasure_hides()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
+    "data.erasure_lock(uuid)": Declared("daimon_data_definer", False, ("daimon_data_write",)),
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
     "timestamp with time zone)": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_cool(text, text, double precision, timestamp with time zone)": (

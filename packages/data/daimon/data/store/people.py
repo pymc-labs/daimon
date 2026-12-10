@@ -41,10 +41,14 @@ _WRITE = (
     "CAST(:r AS text[]), CAST(:n AS integer[])) AS p(k, r, n)"
 )
 _FORGET = "DELETE FROM data.record_people WHERE record_id = ANY(CAST(:i AS uuid[]))"
+#: The one lookup of the days an erasure touches (`data.erasure_days`): those that name a
+#: person, which a scrub rewrites, and while any is asked for, those whose people were never
+#: recorded. The reader's rule withholds both while an erased account waits (`erasure_withheld`).
+ERASURE_DAYS = "data.erasure_days"
 #: Days that still name the person, locked in id order, as every writer of days locks them.
 _NAMING = (
     "SELECT r.id FROM data.records r WHERE r.tenant_id = :t AND r.id IN ("
-    "SELECT p.record_id FROM data.record_people p WHERE p.tenant_id = :t AND p.person_key = :k) "
+    f"SELECT d.record_id FROM {ERASURE_DAYS}(:t, ARRAY[CAST(:k AS text)]) AS d WHERE d.named) "
     "ORDER BY r.id LIMIT :n FOR UPDATE OF r"
 )
 #: Of the locked days, those that still name the person, read again now that they are held:

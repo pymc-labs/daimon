@@ -6,11 +6,18 @@ workspace with a copy where the account had a Discord identity
 "name removed" (`daimon.data.store.gate`). `ERASED` is the copy worker's side task that takes
 the requests (`take_erasures`), each in turn: the scrub (`scrub_person`, the one way a name
 leaves the copy), then, in one transaction, "an erased account" in place of the person as the
-maker of their changes in the change journal (`forget_maker`) and the request deleted. The
-person's key then stays only in the workspace's tombstones. A request taken again after a
-stop or a failure does each step again and changes nothing more. A refused scrub keeps its
-request with the reason and is tried again after `RETRY`; `ErasedPart` says what waits. No
-status line or log names the person.
+maker of their changes in the change journal (`forget_maker`) and the request deleted. That
+transaction first takes the workspace's erasure lock, which a journal row's write holds shared
+(`change_journal_maker`), so a change journaled meanwhile is rewritten too or is written with
+"an erased account". The person's key then stays only in the workspace's tombstones. A request
+taken again after a stop or a failure does each step again and changes nothing more. A
+refused scrub keeps its request with the reason, and for days copied before who a day names
+was kept, the sources that hold them; it is tried again after `RETRY`. `ErasedPart` says what
+waits and what to run. No status line or log names the person.
+
+While a request waits, the reader's rule withholds the days it touches
+(`daimon.data.store.people.ERASURE_DAYS`), and a read's release refuses what it read when a
+request committed after it opened (`daimon.data.store.read`).
 """
 
 from __future__ import annotations
@@ -31,7 +38,8 @@ from daimon.data.sources import words
 from daimon.data.sources.batches import BatchStopped
 from daimon.data.sources.scrub import ScrubBusy, ScrubRefused, scrub_person
 from daimon.data.status import Context, Line, Slot
-from pydantic import BaseModel, ConfigDict
+from daimon.data.store import ERASURE_DAYS, Unready
+from pydantic import BaseModel, ConfigDict, RootModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -52,13 +60,19 @@ _WAITING = (
     "ORDER BY requested_at, person_key"
 )
 _REFUSED = text(
-    "UPDATE data.erasures SET refused = :r, try_at = now() + make_interval(secs => :after) "
-    "WHERE tenant_id = :t AND person_key = :k"
+    "UPDATE data.erasures SET refused = :r, blocked = CAST(:b AS jsonb), "
+    "try_at = now() + make_interval(secs => :after) WHERE tenant_id = :t AND person_key = :k"
 )
+#: The lock a journal row's write holds shared (`data.journal_maker`).
+_FENCE = text("SELECT pg_advisory_xact_lock(data.erasure_lock(:t))")
 _DONE = text("DELETE FROM data.erasures WHERE tenant_id = :t AND person_key = :k")
 _COUNTS = (
     "SELECT count(*) FILTER (WHERE refused IS DISTINCT FROM 'old_copy') AS waiting, "
-    "count(*) FILTER (WHERE refused = 'old_copy') AS old_copy "
+    "count(*) FILTER (WHERE refused = 'old_copy') AS old_copy, "
+    "(SELECT CAST(b.blocked AS text) FROM data.erasures b WHERE b.tenant_id = :t "
+    "AND b.refused = 'old_copy' ORDER BY b.try_at DESC LIMIT 1) AS blocked, "
+    f"(SELECT count(*) FROM {ERASURE_DAYS}(:t, ARRAY(SELECT k.person_key FROM data.erasures k "
+    "WHERE k.tenant_id = :t)) AS d WHERE NOT d.named) AS unknown "
     "FROM data.erasures WHERE tenant_id = :t"
 )
 
@@ -87,23 +101,32 @@ async def _take(store: AsyncEngine, tenant: TenantId, key: str) -> bool:
     finished."""
     try:
         await scrub_person(store, tenant, key)
-    except ScrubRefused:
-        return await _refused(store, tenant, key, "old_copy")
+    except ScrubRefused as refused:
+        return await _refused(store, tenant, key, "old_copy", refused.sources)
     except ScrubBusy:
         return await _refused(store, tenant, key, "busy")
     except BatchStopped:
         return await _refused(store, tenant, key, "stopped")
     async with store.begin() as conn:
+        await conn.execute(_FENCE, {"t": tenant})
         await forget_maker(conn, tenant, key)
         await conn.execute(_DONE, {"t": tenant, "k": key})
     log.info("data.erasure.done", tenant=str(tenant))
     return True
 
 
-async def _refused(store: AsyncEngine, tenant: TenantId, key: str, why: Refusal) -> bool:
+async def _refused(
+    store: AsyncEngine,
+    tenant: TenantId,
+    key: str,
+    why: Refusal,
+    blocked: Sequence[Unready] = (),
+) -> bool:
+    detail = _Blocked(list(blocked)).model_dump_json() if blocked else None
+    args = {"t": tenant, "k": key, "r": why, "b": detail, "after": RETRY}
     async with store.begin() as conn:
         await scope(conn, tenant)
-        await conn.execute(_REFUSED, {"t": tenant, "k": key, "r": why, "after": RETRY})
+        await conn.execute(_REFUSED, args)
     log.warning("data.erasure.refused", tenant=str(tenant), reason=why)
     return False
 
@@ -132,18 +155,26 @@ class _Waiting(BaseModel):
     person_key: str
 
 
+_Blocked = RootModel[list[Unready]]
+"""The sources whose days stopped a try (`data.erasures.blocked`)."""
+
+
 class _Counts(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     waiting: int
     old_copy: int
+    blocked: str | None
+    unknown: int
 
 
 @dataclass(frozen=True, slots=True)
 class ErasedPart:
     """Erased accounts whose names wait to be taken out of the copied days
-    (`erasure.waiting`), and those the scrub refuses until the copy is made again
-    (`erasure.old_copy`, a problem): counts only."""
+    (`erasure.waiting`); those the scrub refuses until days copied before who a day names was
+    kept are copied again or their purge is finished (`erasure.old_copy`, a problem, with the
+    scrub's own remedy for each source that holds them); and how many such days are hidden
+    meanwhile (`erasure.unknown`): counts only."""
 
     slot: Slot = "erasure"
 
@@ -153,6 +184,9 @@ class ErasedPart:
         if counts is not None and counts.waiting:
             out.append(Line("erasure.waiting", "waiting", words.erasures_waiting(counts.waiting)))
         if counts is not None and counts.old_copy:
-            line = words.erasures_old_copy(at.guild, counts.old_copy)
+            blocked = _Blocked.model_validate_json(counts.blocked).root if counts.blocked else []
+            line = words.erasures_old_copy(counts.old_copy, blocked)
             out.append(Line("erasure.old_copy", "problem", line))
+        if counts is not None and counts.unknown:
+            out.append(Line("erasure.unknown", "note", words.erasures_unknown(counts.unknown)))
         return out

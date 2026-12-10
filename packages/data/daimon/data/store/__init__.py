@@ -28,7 +28,14 @@ from daimon.core.data_store.login import DataLoginError, check_data_login, check
 from daimon.core.data_store.roles import reader_role, use_role_prefix
 from daimon.data.store.embeddings import embed_pending
 from daimon.data.store.gate import ScrubStale, Tombstones, entomb, hold_gate, take_exclusive
-from daimon.data.store.people import PersonRef, PersonRole, Unready, clear_named, unready
+from daimon.data.store.people import (
+    ERASURE_DAYS,
+    PersonRef,
+    PersonRole,
+    Unready,
+    clear_named,
+    unready,
+)
 from daimon.data.store.policy import (
     FeatureRow,
     ResolveMode,
@@ -91,6 +98,7 @@ from daimon.data.store.write import (
 )
 
 __all__ = [
+    "ERASURE_DAYS",
     "CHAT_WINDOW",
     "CHUNKS_VIEW",
     "MAIN_VIEWS",

@@ -1090,6 +1090,13 @@ async def _agent_made_another_rooms_own(rig: Rig, *, found: bool = True) -> None
         await rig.main_state("UPDATE selfhosted_agents SET archived_at = now()")
 
 
+async def _an_account_erased(rig: Rig) -> None:
+    """Main's purge of a member's account asks the copy to take them out, as it does."""
+    erase = "SELECT data.erase_from_copies(:t, :g, ARRAY['discord::999'], true)"
+    async with rig.main.begin() as session:
+        await session.execute(text(erase), {"t": rig.ws.tenant.id, "g": GUILD})
+
+
 async def _team_removed(rig: Rig) -> None:
     """The directory's own login removes team, on a connection of its own."""
     async with rig.directory.begin() as conn:
@@ -1146,6 +1153,7 @@ RELEASE_CHANGES: dict[str, dict[str, Change]] = {
             lambda rig: rig.feature("demo_workspace", None)
         ),
     },
+    "erasure": {"a member's account erased": Change(_an_account_erased)},
 }
 RELEASE_CASES = [(name, case) for name in RELEASE_INPUTS for case in RELEASE_CHANGES[name]]
 

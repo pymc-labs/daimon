@@ -15,6 +15,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, time
+from time import monotonic
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -26,10 +27,10 @@ from daimon.adapters.discord.privacy_panel.cascade import build_cascade_preview_
 from daimon.adapters.discord.privacy_panel.modal import DeleteConfirmModal
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import purge as purge_module
-from daimon.core.audience import scope
+from daimon.core.audience import AudienceContext, room_holder, scope
 from daimon.core.changes import ERASED_MAKER
 from daimon.core.data_store import erasure as copy_erasure
-from daimon.core.ids import TenantId
+from daimon.core.ids import TenantId, discord_room, person_identity
 from daimon.core.privacy import collect_purge_preview, copied_history_done, copied_history_lines
 from daimon.core.purge import AccountPurgeFailed, purge_account
 from daimon.core.stores.identity import (
@@ -37,18 +38,22 @@ from daimon.core.stores.identity import (
     list_platform_principals_for_account,
 )
 from daimon.data.connectors.discord import person_key
+from daimon.data.read_tool import HIDDEN, DemoRead, read_demo
 from daimon.data.service import SIDE_BATCH, SideContext
-from daimon.data.sources import lifecycle
+from daimon.data.sources import commands, erased, lifecycle, words
+from daimon.data.sources.commands import Place
 from daimon.data.sources.erased import ERASED, take_erasures
 from daimon.data.sources.lifecycle import Hook
 from daimon.data.sources.plan import _LOCK as START_LOCK  # pyright: ignore[reportPrivateUsage]
 from daimon.data.sources.plan import SourcePlan, start_discord_source
 from daimon.data.sources.scrub import scrub_person
+from daimon.data.store import ERASURE_DAYS, people
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_template import superuser
-from daimon.testing.data_world import DataDb, add_workspace
+from daimon.testing.data_world import DataDb, add_workspace, main_publishes
 from daimon.testing.discord_copy import DiscordEnv, discord_env, traces
 from daimon.testing.discord_standin import GUILD, Extra, day_of_id
+from daimon.testing.migrations import load_migration
 from daimon.testing.world import WORLD
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -391,3 +396,162 @@ async def test_only_main_may_ask_and_only_the_worker_may_list(data_db: DataDb) -
         ("erasures_due", definer),
         ("erasures_due", t.group("daimon_data_write")),
     }
+
+
+# --- the window before the removal runs ---------------------------------------------------
+
+
+async def readable(env: DiscordEnv) -> None:
+    """The copy published, and main's room facts with it: a read of the workspace opens."""
+    await env.until_done()
+    assert env.source is not None
+    assert await env.store().publish(env.tenant, env.source) is None
+    await main_publishes(env.app, env.owner, env.tenant)
+
+
+async def read(env: DiscordEnv, query: str | None = None) -> DemoRead:
+    """What a reader of #team gets through the read tool: its days, or a search of them."""
+    room = discord_room(GUILD, ROOM)
+    generation = await env.value(_GENERATION, t=env.tenant)
+    audience = AudienceContext(
+        tenant_id=env.tenant,
+        asker=person_identity("discord", GUILD, "asker"),
+        place=room,
+        held=frozenset({room_holder(room)}),
+        at=datetime.now(UTC),
+        generation=int(cast(int, generation)),
+        built=monotonic(),
+    )
+    return await read_demo(env.app, audience, query=query)
+
+
+_GENERATION = (
+    "SELECT coalesce((SELECT generation FROM public.dir_generations WHERE tenant_id = :t), 1)"
+)
+
+
+def names_bob(found: DemoRead) -> bool:
+    return any("bob" in r.text or BOB in r.text for r in found.records)
+
+
+async def test_before_the_removal_runs_no_read_or_search_finds_the_person(
+    env: DiscordEnv,
+) -> None:
+    """From the purge's commit, with no worker running: a search for bob's name, for his
+    Discord id and for a word nobody wrote answer alike, with no day and the same notice, and
+    a read of #team shows no day that names him."""
+    await readable(env)
+    assert names_bob(await read(env, "bob")), "his day reads before the erasure"
+    await purge_account(sm=main(env), account_id=await account(env, env.tenant))
+    answers = [await read(env, query) for query in ("bob", BOB, "zqxjv")]
+    assert [(a.records, a.notice()) for a in answers] == [([], (HIDDEN,))] * 3
+    everything = await read(env)
+    assert everything.records and not names_bob(everything)
+    assert everything.notice() == (HIDDEN,)
+
+
+async def test_days_whose_people_were_never_recorded_are_withheld_while_an_erasure_waits(
+    env: DiscordEnv,
+) -> None:
+    """A day stored before who a day names was kept cannot be found by key: while an erased
+    account waits, it is withheld whole, and the status counts it."""
+    await readable(env)
+    days = len((await read(env)).records)
+    await env.sql(
+        "UPDATE data.records SET people_rev = NULL WHERE source_id = :s AND id NOT IN "
+        "(SELECT record_id FROM data.record_people WHERE person_key = :k)",
+        k=KEY,
+    )
+    unready = "SELECT count(*) FROM data.records WHERE people_rev IS NULL AND body <> '[]'"
+    unknown = cast(int, await env.value(unready))
+    assert unknown and len((await read(env)).records) == days, "nothing waits: every day reads"
+    await purge_account(sm=main(env), account_id=await account(env, env.tenant))
+    named = "SELECT count(DISTINCT record_id) FROM data.record_people WHERE person_key = :k"
+    assert (
+        len((await read(env)).records) == days - cast(int, await env.value(named, k=KEY)) - unknown
+    )
+    [found] = await commands.status(SETTINGS, Place(env.tenant, GUILD, env.clock.now()), env.app)
+    assert [line.text for line in found.lines if line.key == "erasure.unknown"] == [
+        words.erasures_unknown(unknown)
+    ]
+
+
+async def test_a_copy_write_rendered_before_the_purge_stays_withheld_after_it(
+    env: DiscordEnv,
+) -> None:
+    """The copy has rendered bob's day again, with his name, and waits on the day's row when
+    his purge commits: the day it stores names him, and who it names is stored with it, so
+    the reader's rule withholds it."""
+    await readable(env)
+    day = min(day_of_id(m.id) for m in env.server.messages[ROOM])
+    env.server.add_message(ROOM, datetime.combine(day, time(13), UTC), "one more", "bob")
+    await env.mark(ROOM, "edit", day)
+    bob = await account(env, env.tenant)
+    async with env.app.connect() as hold:
+        await scope(hold, env.tenant)
+        await hold.execute(text(_HOLD_DAY), {"t": env.tenant, "k": KEY})
+        run = asyncio.create_task(env.once())
+        await env.lock_awaited()
+        await purge_account(sm=main(env), account_id=bob)
+        await hold.commit()
+    await run
+    assert any("one more" in body and "bob" in body for body in (await env.stored()).values())
+    assert not names_bob(await read(env))
+
+
+_HOLD_DAY = (
+    "SELECT id FROM data.records WHERE tenant_id = :t AND id IN (SELECT record_id "
+    "FROM data.record_people WHERE person_key = :k) FOR UPDATE"
+)
+
+
+def test_the_scrub_the_reader_and_the_status_ask_the_one_lookup() -> None:
+    """The days a removal rewrites and the days a read withholds come from one function: the
+    scrub's lookup, the status's count and the reader's rule each name it."""
+    assert f"{ERASURE_DAYS}(" in people._NAMING  # pyright: ignore[reportPrivateUsage]
+    assert f"{ERASURE_DAYS}(" in erased._COUNTS  # pyright: ignore[reportPrivateUsage]
+    made = load_migration("erased_accounts")
+    assert "data.withheld_here()" in made._NOT_WITHHELD  # pyright: ignore[reportPrivateUsage]
+    assert f"{ERASURE_DAYS}(" in made._WITHHELD  # pyright: ignore[reportPrivateUsage]
+    assert "data.withheld_days(" in made._HERE  # pyright: ignore[reportPrivateUsage]
+
+
+# --- the change journal -------------------------------------------------------------------
+
+_JOURNAL = (
+    "INSERT INTO public.change_journal (id, tenant_id, tool, op, target, maker, undo_how, "
+    "state, created_at) VALUES (gen_random_uuid(), :t, 'rename_day', 'rename', :target, :m, "
+    "'restore', 'confirmed', now())"
+)
+
+
+async def test_a_change_journaled_across_the_erasure_never_keeps_the_id(
+    env: DiscordEnv,
+) -> None:
+    """A rename passed its checks and wrote its row before bob's purge, and commits only after
+    the worker has started to forget him: the worker waits for it and rewrites the row. A row
+    written after the worker is done is written with "an erased account"."""
+    await env.until_done()
+    bob = await account(env, env.tenant)
+    async with env.app.connect() as rename:
+        await scope(rename, env.tenant)
+        await rename.execute(text(_JOURNAL), {"t": env.tenant, "target": "before", "m": KEY})
+        await purge_account(sm=main(env), account_id=bob)
+        worker = asyncio.create_task(take_erasures(env.app))
+        await env.lock_awaited()
+        await rename.commit()
+    await worker
+    assert await requests(env) == []
+    await env.sql(_JOURNAL, target="after", m=KEY)
+    makers = "SELECT array_agg(DISTINCT maker) FROM public.change_journal WHERE tenant_id = :t"
+    assert await env.value(makers, t=env.tenant) == [ERASED_MAKER]
+
+
+async def test_deleting_a_workspace_takes_its_waiting_requests_with_it(
+    env: DiscordEnv,
+) -> None:
+    await purge_account(sm=main(env), account_id=await account(env, env.tenant))
+    assert await requests(env) == [KEY]
+    async with env.owner.begin() as conn:
+        await conn.execute(text("DELETE FROM tenants WHERE id = :t"), {"t": env.tenant})
+    assert await requests(env) == []

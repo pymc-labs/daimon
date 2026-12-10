@@ -488,6 +488,15 @@ def scrub_refused(guild: str, user: str, sources: Sequence[Unready]) -> list[str
         f"Nothing was scrubbed: {_days(days)} were copied before the copy kept who each day "
         "names, so the person cannot be found in them."
     ]
+    lines += _unready_remedies(sources)
+    lines.append(f"Then run the scrub again: {_scrub_command(guild, user)}")
+    return lines
+
+
+def _unready_remedies(sources: Sequence[Unready]) -> list[str]:
+    """For each server with days copied before who a day names was kept, what deletes or
+    rebuilds them: finish its purge, or copy it again."""
+    lines: list[str] = []
     for s in sources:
         server = s.connection
         if s.purging:
@@ -501,7 +510,6 @@ def scrub_refused(guild: str, user: str, sources: Sequence[Unready]) -> list[str
                 f"{_command('retire', server)}, then {_command('resume', server)}, "
                 "and let the copy finish."
             )
-    lines.append(f"Then run the scrub again: {_scrub_command(guild, user)}")
     return lines
 
 
@@ -517,13 +525,24 @@ def erasures_waiting(n: int) -> str:
     )
 
 
-def erasures_old_copy(guild: str, n: int) -> str:
-    """Erased accounts the scrub refuses to take out until the copy is made again."""
+def erasures_old_copy(n: int, sources: Sequence[Unready]) -> str:
+    """Erased accounts the scrub refuses to take out until the days copied before who a day
+    names was kept are gone: the scrub's own remedy for each server that holds them."""
+    return " ".join(
+        [
+            f"The names of {_erased(n)} can't be taken out yet: some days were copied before "
+            "the copy kept who each day names. The copy worker takes the names out on its own "
+            "once they are gone.",
+            *_unready_remedies(sources),
+        ]
+    )
+
+
+def erasures_unknown(n: int) -> str:
+    """Days copied before who a day names was kept, hidden while an erased account waits."""
     return (
-        f"The names of {_erased(n)} can't be taken out yet: some days were copied before the "
-        f"copy kept who each day names. Run {_command('retire', guild)}, then "
-        f"{_command('resume', guild)}, and let the copy finish. The copy worker then takes "
-        "the names out on its own."
+        f"{_days(n)} copied before the copy kept who each day names "
+        f"{'is' if n == 1 else 'are'} hidden until the erased accounts' names are taken out."
     )
 
 

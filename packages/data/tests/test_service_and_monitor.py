@@ -663,7 +663,12 @@ async def test_status_parts_are_registered_and_ordered(env: DiscordEnv) -> None:
     async with env.owner.begin() as conn:  # two erased accounts, as main's purge asks
         ask = "SELECT data.erase_from_copies(:t, :g, ARRAY['discord::1', 'discord::2'], true)"
         await conn.execute(text(ask), {"t": env.tenant, "g": GUILD})
-    await env.sql("UPDATE data.erasures SET refused = 'old_copy' WHERE person_key = 'discord::1'")
+    blocked = '[{"connection": "900", "purging": true, "days": 2}]'  # another server's purge
+    await env.sql(
+        "UPDATE data.erasures SET refused = 'old_copy', blocked = CAST(:b AS jsonb) "
+        "WHERE person_key = 'discord::1'",
+        b=blocked,
+    )
     at = await env.value("SELECT continue_at FROM data.source_work WHERE source_id = :s")
     p = Place(env.tenant, GUILD, env.clock.now())
     [found] = await commands.status(SETTINGS, p, env.app)
@@ -683,9 +688,9 @@ async def test_status_parts_are_registered_and_ordered(env: DiscordEnv) -> None:
         "  #general: the bot is not allowed to read this channel, so it is not copied. What was "
         "copied from it stays hidden until the bot can read it again.",
         "  The names of 1 erased account can't be taken out yet: some days were copied before "
-        f"the copy kept who each day names. Run daimon sources retire --guild {GUILD}, then "
-        f"daimon sources resume --guild {GUILD}, and let the copy finish. The copy worker then "
-        "takes the names out on its own.",
+        "the copy kept who each day names. The copy worker takes the names out on its own once "
+        "they are gone. Server 900 has 2 days of a purge that stopped part way. Finish the "
+        "purge: daimon sources purge --guild 900",
         "  No copy worker has reported. Check that it is running.",
         "  1 day is hidden until read again.",
         "  #team: Discord refused the list of its archived threads.",

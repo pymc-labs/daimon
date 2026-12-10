@@ -459,6 +459,14 @@ RELEASE_INPUTS: tuple[str, ...] = (
     "agent_rules",
     "audience_hold",
     "demo_workspace",
+    "erasure",
+)
+#: The transactions committed when a read opens, to tell an erased account's request that
+#: committed after it (`data.erasures.requested_xact`).
+_OPENED = text("SELECT CAST(pg_current_snapshot() AS text)")
+_ERASED_SINCE = text(
+    "SELECT EXISTS (SELECT 1 FROM data.erasures WHERE tenant_id = :t "
+    "AND NOT pg_visible_in_snapshot(requested_xact, CAST(CAST(:o AS text) AS pg_snapshot)))"
 )
 
 
@@ -508,7 +516,11 @@ async def read_for(
       for the turn. A thread made private later has fewer readers, all of whom read its room.
     - The caller's credential (who it is, a hold): fixed for the call, as for a live read in
       the same call.
-    - A day hidden by a mark, or a room not yet open: each statement's row policy."""
+    - A day hidden by a mark, or a room not yet open: each statement's row policy.
+    - A day an erased account's waiting request withholds (``erasure``): each statement's
+      row policy, and a request committed after the read opened refuses the read at the
+      release, so no read shows a day it withholds."""
+    opened = (await conn.execute(_OPENED)).scalar_one()
     state = await main_set(conn, audience.tenant_id, generation=audience.generation, clock=clock)
     audience = await _decided(conn, audience, clock)
     content = await content_epoch(conn, audience.tenant_id)
@@ -528,6 +540,9 @@ async def read_for(
     yield
     await check_release(conn, clock=clock)
     await conn.execute(text("RESET ROLE"))
+    erased = await conn.execute(_ERASED_SINCE, {"t": audience.tenant_id, "o": opened})
+    if erased.scalar_one():
+        raise StaleRead("an account was erased while the read ran")
     if audience.rebuild is None:
         return
     again = await audience.rebuild(conn)
@@ -574,13 +589,19 @@ class _Coverage(BaseModel):
     absent: bool
 
 
+#: Hidden also where a room of the audience holds a day an erased account's request withholds
+#: (`data.erasure_hides`): the place's answer, whatever the read looks for.
+_COVERAGE = (
+    "SELECT c.copying, c.cannot, c.hidden OR data.erasure_hides() AS hidden, c.absent "
+    "FROM data.coverage() AS c"
+)
+
+
 async def coverage(conn: AsyncConnection) -> Coverage:
     """The coverage of the audience whose context this transaction holds (`read_for`).
     `data.coverage()` reads the rooms from the context row, which the same epoch, directory
     generation and main's mark guard as the content, and takes none from the caller."""
-    rows = await all_rows(
-        conn, _Coverage, "SELECT copying, cannot, hidden, absent FROM data.coverage()", {}
-    )
+    rows = await all_rows(conn, _Coverage, _COVERAGE, {})
     row = rows[0]
     return Coverage(row.copying, row.cannot, row.hidden, row.absent)
 

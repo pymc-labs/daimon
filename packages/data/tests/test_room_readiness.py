@@ -798,6 +798,8 @@ CONTEXT = {
     "data.ctx_acls()",
     "data.coverage()",
     "data.ctx_main_fresh_until()",
+    "data.erasure_hides()",
+    "data.withheld_here()",
 }
 SEARCH = {
     "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)",
@@ -958,6 +960,8 @@ async def test_every_reader_refuses_a_read_main_has_left(env: CopyEnv, left: str
         "data.ctx_workspace()": "SELECT data.ctx_workspace()",
         "data.ctx_acls()": "SELECT data.ctx_acls()",
         "data.ctx_main_fresh_until()": "SELECT * FROM data.ctx_main_fresh_until()",
+        "data.erasure_hides()": "SELECT data.erasure_hides()",
+        "data.withheld_here()": "SELECT * FROM data.withheld_here()",
         "data.search_words(text,integer,timestamp with time zone,timestamp with time zone)": (
             "SELECT * FROM data.search_words(:q, 5)"
         ),
