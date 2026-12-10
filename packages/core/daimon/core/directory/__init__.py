@@ -33,6 +33,7 @@ from daimon.core.directory.publish import (
 from daimon.core.directory.read import (
     Reach,
     RoomFacts,
+    direct_chats,
     directory_generation,
     reach,
     reaches,
@@ -61,6 +62,7 @@ __all__ = [
     "RoomKind",
     "build_audience",
     "claim_publication",
+    "direct_chats",
     "directory_generation",
     "discord_directory",
     "publish_discord_directory",

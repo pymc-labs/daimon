@@ -23,8 +23,20 @@ from typing import cast
 import pytest
 import pytest_asyncio
 from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
-from daimon.core.directory import NO_DAY
-from daimon.core.ids import IdentityRef, RecordId, RoomKey, discord_room
+from daimon.core.directory import (
+    NO_DAY,
+    AskedFrom,
+    DirectoryRoomReaders,
+    PersonFacts,
+    PlatformOrigin,
+    Reader,
+    ReaderVia,
+    RoomKind,
+    build_audience,
+    publish_people,
+    publish_room,
+)
+from daimon.core.ids import IdentityRef, RecordId, RoomKey, discord_room, person_identity
 from daimon.data import read_tool
 from daimon.data.copy import NEW_EVERY, Lease, NotStarted, day_id
 from daimon.data.read_tool import COPYING, HIDDEN, UNAVAILABLE, UNREADABLE, notice_lines
@@ -182,6 +194,38 @@ async def test_a_finished_room_reads_beside_a_room_that_never_finishes(env: Copy
     assert chunks == [f"a on {D1}", f"a on {D2}"]
     assert found == Coverage(absent=True), "a room the copy has not found is not in the copy"
     assert notice_lines(found) == (UNAVAILABLE,)
+
+
+async def test_a_direct_chat_with_the_bot_is_never_missing_from_the_copy(env: CopyEnv) -> None:
+    """A person's direct chat with the bot is a room they read that the copy never copies.
+    Asked there or in a copied room, a read of a copy that holds every room is told nothing
+    is missing; a room the copy has not reached yet is still told of."""
+    a, late = channel(env, "a", D1), channel(env, "late")
+    late.refused = True
+    await env.once()
+    await publish(env)
+    asker, dm = person_identity("discord", GUILD, "1"), discord_room(GUILD, "77")
+
+    async def told(*rooms: tuple[RoomKey, RoomKind]) -> dict[RoomKey, tuple[str, ...]]:
+        async with env.app.begin() as conn:
+            await publish_people(conn, env.tenant, [PersonFacts(asker, PlatformOrigin.HOME)])
+            for key, kind in rooms:
+                readers = frozenset({Reader(asker, PlatformOrigin.HOME, ReaderVia.MEMBER)})
+                answer = DirectoryRoomReaders(key, kind, readers, frozenset())
+                await publish_room(conn, env.tenant, answer)
+        await main_publishes(env.app, env.owner, env.tenant)
+        notices: dict[RoomKey, tuple[str, ...]] = {}
+        for place in (dm, a.holder):
+            asked = AskedFrom("discord", GUILD, place.rsplit(":", 1)[1], None, "1")
+            audience = await build_audience(env.app, env.tenant, asked, now=datetime.now(UTC))
+            read = await read_tool.read_demo(env.app, audience)
+            assert [r.title for r in read.records] == [title(a, D1)], place
+            notices[place] = read.notice()
+        return notices
+
+    assert await told((dm, "dm"), (a.holder, "channel")) == {dm: (), a.holder: ()}
+    missing = (UNAVAILABLE,)
+    assert await told((late.holder, "channel")) == {dm: missing, a.holder: missing}
 
 
 async def test_publish_keeps_its_lifecycle_guard(env: CopyEnv) -> None:

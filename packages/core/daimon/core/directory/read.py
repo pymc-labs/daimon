@@ -54,6 +54,11 @@ _REACH = (
     )
     .where(text("p.tenant_id = :t AND p.identity_key = ANY(CAST(:keys AS text[]))"))
 )
+_DIRECT_CHATS = (
+    select(literal_column("room_key", Text))
+    .select_from(text("public.dir_rooms"))
+    .where(text("tenant_id = :t AND kind = 'dm' AND room_key = ANY(CAST(:keys AS text[]))"))
+)
 _GENERATION = (
     select(literal_column("generation", BigInteger))
     .select_from(text("public.dir_generations"))
@@ -147,6 +152,17 @@ async def room_facts(conn: AsyncConnection, tenant_id: TenantId, room: RoomKey) 
         frozenset(IdentityRef.parse(key) for key in listed),
         frozenset(Population(p) for p in unlisted),
     )
+
+
+async def direct_chats(
+    conn: AsyncConnection, tenant_id: TenantId, rooms: Iterable[RoomKey]
+) -> frozenset[RoomKey]:
+    """Which of ``rooms`` are direct chats with the bot (kind ``dm``): rooms a person reads
+    that the copy never copies, so never missing from it."""
+    await scope(conn, tenant_id)
+    keys = sorted({check_room(room) for room in rooms})
+    found = (await conn.execute(_DIRECT_CHATS, {"t": tenant_id, "keys": keys})).scalars()
+    return frozenset(check_room(key) for key in found)
 
 
 async def directory_generation(conn: AsyncConnection, tenant_id: TenantId) -> int:

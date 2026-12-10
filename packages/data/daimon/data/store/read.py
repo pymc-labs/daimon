@@ -32,6 +32,7 @@ from daimon.core.access_policy import facts_usable
 from daimon.core.audience import AccessExpr, AudienceContext, scope
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.data_store.roles import reader_role
+from daimon.core.directory import direct_chats
 from daimon.core.errors import DaimonError
 from daimon.core.ids import HolderKey, SourceId, TenantId
 from daimon.data.store.write import content_epoch
@@ -167,11 +168,11 @@ async def open_read(
     ``epochs`` are the workspace's epochs (``current_epochs``) at the moment ``visible`` was
     worked out; ``main`` the state of main's set the read was let in under, whose mark every
     statement checks (None: no mark, which the database refuses for a Discord source or a
-    room). ``rooms`` are the rooms the audience of the read may read, which only `coverage`
-    reads. Call it inside the transaction that reads; the role and the context end with it.
-    The database checks each pair against its own rows: an expression counts only with the
-    source that holds it, while that source is published and active, so a pair that does not
-    match reads nothing.
+    room). ``rooms`` are the rooms of the audience of the read that the copy covers, which
+    only `coverage` reads. Call it inside the transaction that reads; the role and the context
+    end with it. The database checks each pair against its own rows: an expression counts
+    only with the source that holds it, while that source is published and active, so a pair
+    that does not match reads nothing.
     """
     await scope(conn, tenant_id)
     pairs = sorted(set(visible))
@@ -422,13 +423,15 @@ async def read_for(
     visible = await visible_to(
         conn, audience.tenant_id, audience.held, with_readers=audience.room_readers
     )
+    # A direct chat with the bot is never copied, so never missing from the copy.
+    readable = audience.readable_rooms()
     await open_read(
         conn,
         tenant_id=audience.tenant_id,
         visible=visible,
         epochs=Epochs(content, audience.generation),
         main=state,
-        rooms=audience.readable_rooms(),
+        rooms=readable - await direct_chats(conn, audience.tenant_id, readable),
     )
     yield
     await check_release(conn, clock=clock)
