@@ -34,6 +34,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from typing import Any, cast
 
 PROJECT = os.environ.get("CANARY_PROJECT", "")
 ZONE = os.environ.get("CANARY_ZONE", "")
@@ -45,8 +46,8 @@ PROMPT = "Reply with the single word: done"
 CHANNELS: dict[str, str] = json.loads(os.environ.get("CANARY_CHANNELS") or "{}")
 """QA channels, each bound to one backend's agent."""
 
-PROGRESS = ("thinking", "working")
-"""Daimon's placeholder lines before the answer settles."""
+PROGRESS = ("thinking", "working", "waiting", "queued")
+"""How Daimon's working card's headline starts, before the answer settles."""
 
 
 @dataclass
@@ -105,9 +106,37 @@ class Discord:
         raise AssertionError("unreachable")
 
 
+def words(message: dict[str, object]) -> str:
+    """A message's text: its content, or a card's text, which lives in its components."""
+    found: list[str] = []
+
+    def walk(items: object) -> None:
+        for item in cast(list[object], items) if isinstance(items, list) else ():
+            if isinstance(item, dict):
+                part = cast(dict[str, object], item)
+                if part.get("type") == 10:
+                    found.append(str(part.get("content", "")))
+                walk(part.get("components"))
+
+    content = str(message.get("content") or "")
+    if not content:
+        walk(message.get("components"))
+    return (content or "\n".join(found)).strip()
+
+
+def body(text: str) -> str:
+    """``text`` without its small `-# ` lines: the agent's name above, the summary under."""
+    return "\n".join(line for line in text.split("\n") if not line.startswith("-# ")).strip()
+
+
+def in_progress(text: str) -> bool:
+    """Daimon's working card, which the answer replaces."""
+    return body(text).strip("*").lower().startswith(PROGRESS)
+
+
 def answered(text: str) -> bool:
     """The requested answer, and nothing else: a failure notice never matches."""
-    return text.strip().strip(".!*`'\"").lower() == "done"
+    return body(text).strip(".!*`'\"").lower() == "done"
 
 
 def ask(discord: Discord, check: Check, label: str, wait_s: float) -> None:
@@ -132,11 +161,9 @@ def ask(discord: Discord, check: Check, label: str, wait_s: float) -> None:
                 continue
             raise
         assert isinstance(replies, list)
-        for reply in reversed(replies):
-            text = str(reply.get("content", "")).strip()
-            if reply["author"]["id"] != DAIMON_BOT or not text:
-                continue
-            if text.lower().startswith(PROGRESS):
+        for reply in reversed(cast(list[dict[str, Any]], replies)):
+            text = words(reply)
+            if reply["author"]["id"] != DAIMON_BOT or not text or in_progress(text):
                 continue
             check.reply, check.seconds = text[:200], round(time.time() - check.started, 1)
             if not answered(text):
