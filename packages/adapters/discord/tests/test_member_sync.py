@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 from daimon.adapters.discord.audience_sync import AudienceSync
+from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.member_sync import MemberSync, tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import audience_facts as facts_store
@@ -229,6 +231,56 @@ async def test_stored_roles_are_unknown_from_a_reload_until_it_lands(
     _with_role(fine.members[2], 900)  # _PLAIN
     await sync.reload_all([fine])
     assert await _roles(factory, _PLAIN) == ("900",), "a later load restores the list"
+
+
+async def test_a_second_ready_replaces_a_still_running_member_sweep(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The next READY must not keep roles loaded from a prior connection's guilds."""
+    other_guild = _GUILD + 1
+    for guild_id in (_GUILD, other_guild):
+        await make_tenant(db_session, platform="discord", workspace_id=str(guild_id))
+    await db_session.commit()
+
+    old_a, old_b = _guild(), _guild()
+    old_b.id = other_guild
+    _with_role(old_a.members[2], 900)
+    old_b_started = asyncio.Event()
+
+    async def hold_old_b(**_: object) -> None:
+        old_b_started.set()
+        await asyncio.Event().wait()
+
+    old_b.chunk.side_effect = hold_old_b
+    bot = cast(
+        "DaimonBot",
+        SimpleNamespace(
+            _member_reload_lock=asyncio.Lock(),
+            _member_reload=None,
+            _member_sync=MemberSync(db_session_factory),
+            _spawn=asyncio.create_task,
+        ),
+    )
+    await DaimonBot._reload_members_on_ready(bot, [old_a, old_b])  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(old_b_started.wait(), 1)
+    assert await _roles(db_session_factory, _PLAIN) == ("900",)
+
+    new_a, new_b = _guild(), _guild()
+    new_b.id = other_guild
+    _with_role(new_a.members[2], 901)
+    new_a_started, finish_new_a = asyncio.Event(), asyncio.Event()
+
+    async def hold_new_a(**_: object) -> None:
+        new_a_started.set()
+        await finish_new_a.wait()
+
+    new_a.chunk.side_effect = hold_new_a
+    await DaimonBot._reload_members_on_ready(bot, [new_a, new_b])  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(new_a_started.wait(), 1)
+    assert await _roles(db_session_factory, _PLAIN) is None
+    finish_new_a.set()
+    await bot._member_reload  # pyright: ignore[reportPrivateUsage]
+    assert await _roles(db_session_factory, _PLAIN) == ("901",)
 
 
 async def _with_room_facts(

@@ -1927,6 +1927,8 @@ def _bot(
         _allows_guild=MagicMock(return_value=allowed),
         _audience_sync=_Recorder(),
         _member_sync=_Recorder(),
+        _member_reload=None,
+        _member_reload_lock=asyncio.Lock(),
         _audience_renewal=None,
         membership_resolver=MagicMock(),
         runtime=types.SimpleNamespace(sessionmaker=None),
@@ -1936,6 +1938,7 @@ def _bot(
         guild=guild,
     )
     bot._start_audience_renewal = types.MethodType(DaimonBot._start_audience_renewal, bot)
+    bot._reload_members_on_ready = types.MethodType(DaimonBot._reload_members_on_ready, bot)
     bot._audience_event = types.MethodType(DaimonBot._audience_event, bot)
     return bot
 

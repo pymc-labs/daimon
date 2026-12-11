@@ -927,6 +927,7 @@ class DaimonBot(commands.Bot):
         self._audience_renewal: asyncio.Task[None] | None = None
         self._member_sync = MemberSync(self.runtime.sessionmaker, audience=self._audience_sync)
         self._member_reload: asyncio.Task[None] | None = None
+        self._member_reload_lock = asyncio.Lock()
         self._orphan_sweep_lock = asyncio.Lock()
         self._orphan_retry_rows: list[ThreadSessionRow] = []
         self._boot_turn_card_intents: list[TurnCardIntentRow] | None = None
@@ -952,6 +953,15 @@ class DaimonBot(commands.Bot):
         task.add_done_callback(self._bg_tasks.discard)
         task.add_done_callback(_log_bg_task_exception)
         return task
+
+    async def _reload_members_on_ready(self, guilds: list[discord.Guild]) -> None:
+        """A fresh READY supersedes a sweep that still uses the prior connection's guilds."""
+        async with self._member_reload_lock:
+            previous = self._member_reload
+            if previous is not None and not previous.done():
+                previous.cancel()
+                await asyncio.gather(previous, return_exceptions=True)
+            self._member_reload = self._spawn(self._member_sync.reload_all(guilds))
 
     def _report_shed(self, tenant_id: uuid.UUID, thread_id: int, reason: str) -> None:
         """Record a turn turned away at the process-wide cap; the caller logs its own line."""
@@ -2459,13 +2469,14 @@ class DaimonBot(commands.Bot):
         # First, so no slower step of the ready holds up the room facts.
         self._audience_sync.connected()
         self._start_audience_renewal()
-        await self._retire_orphaned_turns()
         # Every ready: events missed while disconnected are not replayed. Without the
-        # members intent there is no list to load.
-        if self.intents.members and (self._member_reload is None or self._member_reload.done()):
-            self._member_reload = self._spawn(
-                self._member_sync.reload_all([g for g in self.guilds if self._allows_guild(g.id)])
+        # members intent there is no list to load. A prior sweep cannot finish with
+        # guild objects from the old connection after this ready begins.
+        if self.intents.members:
+            await self._reload_members_on_ready(
+                [g for g in self.guilds if self._allows_guild(g.id)]
             )
+        await self._retire_orphaned_turns()
         if not self._startup_replay_started:
             self._startup_replay_started = True
             self._spawn(self._replay_missed_messages())
