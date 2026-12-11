@@ -13,6 +13,7 @@ import pytest
 from daimon.adapters.discord import budget_notice
 from daimon.adapters.discord.budget_notice import send_member_notice, send_watch_notice
 from daimon.core.config import DirectMessagePolicy
+from daimon.core.discord_card import component_text
 from daimon.core.stores.watches import REFUSED, UNCLEAR, NoticeAttempt, SentNotice
 
 _send_watch_notice = partial(
@@ -46,7 +47,7 @@ async def test_import_notice_is_owner_only_dm_with_no_channel_fallback(closed, a
     assert result is (allowed and not closed)
     if result:
         open_dm.assert_awaited_once_with(100, 123)
-        assert dm.send.await_args.kwargs["embed"].description == TEXT
+        assert "\n".join(component_text(dm.send.await_args.kwargs["view"].to_components())) == TEXT
         assert dm.send.await_args.kwargs["allowed_mentions"].everyone is False
     else:
         open_dm.assert_not_called()

@@ -43,6 +43,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.confirmation import prompt_for_tool_call
+from daimon.core.discord_card import component_text
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
@@ -382,7 +383,7 @@ class World:
                 await waiting
             # Details and their refusals arrive as notice cards.
             return [
-                str(sent.kwargs["embed"].description)
+                "\n".join(component_text(sent.kwargs["view"].to_components()))
                 for sent in click.followup.send.await_args_list
             ]
 

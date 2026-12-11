@@ -16,15 +16,12 @@ async def safe_thread_send(
     thread: discord.Thread,
     content: str | None = None,
     *,
-    embed: discord.Embed | None = None,
-    view: discord.ui.View | None = None,
+    view: discord.ui.View | discord.ui.LayoutView | None = None,
     transport: DiscordPostTransport | None = None,
 ) -> discord.Message:
     """Send to thread; un-archive and retry if thread is archived."""
     args = (content,) if content is not None else ()
     kwargs: dict[str, Any] = {}
-    if embed is not None:
-        kwargs["embed"] = embed
     if view is not None:
         kwargs["view"] = view
     try:

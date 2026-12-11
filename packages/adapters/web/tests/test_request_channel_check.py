@@ -94,26 +94,24 @@ def _discord(
 _DISCORD_DEST = SupportDestination(platform="discord", channel_id="C1", own=True)
 
 
-async def test_discord_is_ready_when_daimon_can_view_send_and_embed(
+async def test_discord_is_ready_when_daimon_can_view_and_send(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     found = await _check(_discord(), _DISCORD_DEST, monkeypatch)
-    assert found == _READY, "all three permissions held"
+    assert found == _READY, "View Channel and Send Messages held"
 
 
 async def test_discord_names_the_permission_the_channel_overwrite_takes_away(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    deny_embed = [{"id": "G1", "type": 0, "allow": "0", "deny": str(_EMBED)}]
-    found = await _check(_discord(overwrites=deny_embed), _DISCORD_DEST, monkeypatch)
-    assert found == ChannelCheck("blocked", "Give Daimon Embed Links in #ask."), found
+    deny_send = [{"id": "G1", "type": 0, "allow": "0", "deny": str(_SEND | _EMBED)}]
+    found = await _check(_discord(overwrites=deny_send), _DISCORD_DEST, monkeypatch)
+    assert found == ChannelCheck("blocked", "Give Daimon Send Messages in #ask."), found
 
 
 async def test_discord_names_every_missing_permission(monkeypatch: pytest.MonkeyPatch) -> None:
     found = await _check(_discord(everyone=_VIEW), _DISCORD_DEST, monkeypatch)
-    assert found == ChannelCheck("blocked", "Give Daimon Send Messages and Embed Links in #ask."), (
-        found
-    )
+    assert found == ChannelCheck("blocked", "Give Daimon Send Messages in #ask."), found
 
 
 async def test_discord_channel_daimon_cannot_see_is_blocked(

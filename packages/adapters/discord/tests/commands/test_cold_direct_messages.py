@@ -20,6 +20,7 @@ from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.direct_messages import DirectMessageReply
+from daimon.core.discord_card import component_text
 from daimon.core.dm_access import DmAgent
 from daimon.core.errors import DaimonError
 from daimon.core.membership import CachedMembershipResolver, Membership
@@ -40,9 +41,9 @@ from mux.contracts.ids import Scope
 
 
 def sent_text(call):
-    """The words of one send: an embed's description, or plain content."""
-    if "embed" in call.kwargs:
-        return call.kwargs["embed"].description
+    """The words of one send: a card's text, or plain content."""
+    if isinstance(call.kwargs.get("view"), discord.ui.LayoutView):
+        return "\n".join(component_text(call.kwargs["view"].to_components()))
     return call.args[0] if call.args else None
 
 
@@ -542,10 +543,8 @@ async def test_controls_answer_at_once_while_a_reply_is_running(
         else:
             pressed = switch_view(msg).children[0 if control == "switch" else 1].callback(click)
         await asyncio.wait_for(pressed, timeout=1)
-    embed = click.response.send_message.await_args.kwargs["embed"]
-    assert embed.color == module.build_notice_embed("", neutral=True).color, (
-        "a busy notice is a neutral card"
-    )
+    busy = click.response.send_message.await_args.kwargs["view"]
+    assert isinstance(busy, discord.ui.LayoutView), "a busy notice is a card"
     assert click.response.send_message.await_args.kwargs["ephemeral"] is True
     assert (await conversation(db_session_factory)).scope_id == old.scope_id
     await cog.cog_unload()
@@ -1007,7 +1006,9 @@ async def test_new_in_a_thread_daimon_started_starts_fresh_when_thread_new_is_on
     assert row is not None and row.fresh_start_requested_at is not None, (
         "the caller's session in the thread is marked to start fresh"
     )
-    assert "Starting fresh" in sent.kwargs["embed"].description, "the fresh-start notice"
+    assert "Starting fresh" in "\n".join(component_text(sent.kwargs["view"].to_components())), (
+        "the fresh-start notice"
+    )
 
 
 @pytest.mark.parametrize(("enabled", "owner_id"), [(False, 1), (True, 2)], ids=["off", "not-own"])

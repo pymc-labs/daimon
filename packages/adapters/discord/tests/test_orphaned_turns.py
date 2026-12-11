@@ -22,13 +22,17 @@ import discord
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from daimon.adapters.discord import theme
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.embed import card_content, to_embed_data
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.adapters.discord.turn_card_recovery import UnrecoverableTurnCardError
+from daimon.adapters.discord.turn_card_recovery import (
+    OLD_WORKING_COLOUR,
+    UnrecoverableTurnCardError,
+)
 from daimon.core.config import McpSettings
+from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
@@ -43,6 +47,7 @@ from daimon.core.stores.turn_card_intents import (
     list_recoverable_turn_card_intents,
     record_turn_card_message,
 )
+from daimon.core.turn.card_state import CardState, TurnPhase
 from daimon.testing.builders import new_thread_session
 from daimon.testing.db import db_nullpool_engine as db_nullpool_engine
 from daimon.testing.factories import make_tenant
@@ -176,7 +181,7 @@ class _InterruptRecorder:
 
 def _reachable_thread() -> MagicMock:
     message = MagicMock(spec=discord.Message)
-    message.embeds = [discord.Embed(title="Working on it…", color=theme.COLOR_IN_PROGRESS)]
+    message.embeds = [discord.Embed(title="Working on it…", color=OLD_WORKING_COLOUR)]
     message.edit = AsyncMock()
     thread = MagicMock(spec=discord.Thread)
     thread.fetch_message = AsyncMock(return_value=message)
@@ -234,7 +239,9 @@ async def test_a_failed_interrupt_does_not_stop_the_sweep(
     assert interrupted is not None and interrupted.status == "live"
 
 
-async def test_sweep_marks_the_embed_failed_and_clears_the_row(
+@pytest.mark.parametrize("plain_card", [False, True], ids=["old-embed-card", "plain-text-card"])
+async def test_sweep_marks_the_working_card_interrupted_and_clears_the_row(
+    plain_card: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -244,7 +251,16 @@ async def test_sweep_marks_the_embed_failed_and_clears_the_row(
     log = MagicMock()
     monkeypatch.setattr("daimon.adapters.discord.bot.log", log)
     message = MagicMock(spec=discord.Message)
-    message.embeds = [discord.Embed(title="Working on it…", color=theme.COLOR_IN_PROGRESS)]
+    if plain_card:
+        message.embeds = []
+        message.content = card_content(
+            to_embed_data(
+                CardState(phase=TurnPhase.THINKING, agent_name="Atlas", started_at=100.0),
+                now=165.0,
+            )
+        )
+    else:
+        message.embeds = [discord.Embed(title="Working on it…", color=OLD_WORKING_COLOUR)]
     message.edit = AsyncMock()
     thread = MagicMock(spec=discord.Thread)
     thread.fetch_message = AsyncMock(return_value=message)
@@ -253,12 +269,14 @@ async def test_sweep_marks_the_embed_failed_and_clears_the_row(
     await bot._retire_orphaned_turns()  # pyright: ignore[reportPrivateUsage]
 
     thread.fetch_message.assert_awaited_once_with(777)
-    edited = message.edit.await_args.kwargs["embed"]  # pyright: ignore[reportAny]
-    assert edited.color.value == theme.COLOR_RED, "an interrupted turn must render as an error"
-    assert (
-        edited.title == "Daimon restarted before this request finished."
-        and "try again" in edited.description
-    ), "the user must be told the turn is dead, not left on a frozen spinner"
+    kwargs = message.edit.await_args.kwargs  # pyright: ignore[reportAny]
+    assert kwargs["content"] is None and kwargs["embeds"] == [], "a card holds no text or embed"
+    (container,) = kwargs["view"].to_components()
+    assert container.get("accent_color") is None, "the interrupted card draws no stripe"
+    words = "\n".join(component_text([container]))
+    assert "### Daimon restarted before this request finished." in words and "try again" in words, (
+        "the user must be told the turn is dead, not left on a frozen spinner"
+    )
     assert await list_orphaned_turns(db_session, platform="discord") == [], (
         "a retired turn must not be retired again on the next boot"
     )
@@ -318,7 +336,7 @@ async def test_sweep_uneditable_webhook_does_not_post_replacement(
     log = MagicMock()
     monkeypatch.setattr("daimon.adapters.discord.bot.log", log)
     message = MagicMock(spec=discord.Message)
-    message.embeds = [discord.Embed(title="Working on it…", color=theme.COLOR_IN_PROGRESS)]
+    message.embeds = [discord.Embed(title="Working on it…", color=OLD_WORKING_COLOUR)]
     message.webhook_id = 42
     message.application_id = 10
     thread = MagicMock(spec=discord.Thread)
@@ -369,7 +387,7 @@ async def test_sweep_runs_once_per_process_not_once_per_reconnect(
     await _make_orphan(db_session)
     bot = _make_bot(db_session_factory)
     message = MagicMock(spec=discord.Message)
-    message.embeds = [discord.Embed(title="Working on it…", color=theme.COLOR_IN_PROGRESS)]
+    message.embeds = [discord.Embed(title="Working on it…", color=OLD_WORKING_COLOUR)]
     message.edit = AsyncMock()
     thread = MagicMock(spec=discord.Thread)
     thread.fetch_message = AsyncMock(return_value=message)
@@ -394,7 +412,7 @@ async def test_sweep_does_not_clear_a_marker_rewritten_during_message_edit(
     recorder = _InterruptRecorder()
     bot = _make_bot(db_session_factory, anthropic=build_fake_anthropic(recorder))
     message = MagicMock(spec=discord.Message)
-    message.embeds = [discord.Embed(title="Working on it…", color=theme.COLOR_IN_PROGRESS)]
+    message.embeds = [discord.Embed(title="Working on it…", color=OLD_WORKING_COLOUR)]
 
     async def _start_new_turn(**_kwargs: object) -> None:
         await mark_turn_active(
@@ -1062,7 +1080,7 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
     await bot._retire_orphaned_turns()
     kwargs = thread.fetch_message.return_value.edit.await_args.kwargs
     assert kwargs["content"] == "Recovered current answer"
-    assert kwargs["embed"] is None and kwargs["view"] is None
+    assert kwargs["embeds"] == [] and kwargs["view"] is None
     thread.send.assert_not_called()
     assert await list_orphaned_turns(db_session, platform="discord") == []
 
@@ -1135,8 +1153,8 @@ async def test_completed_previous_turn_is_not_delivered_for_an_unsent_orphan(
     bot.get_channel = MagicMock(return_value=thread)
     await bot._retire_orphaned_turns()
     kwargs = thread.fetch_message.return_value.edit.await_args.kwargs
-    assert "content" not in kwargs
-    assert "restart" in kwargs["embed"].description
+    assert kwargs["content"] is None and kwargs["embeds"] == []
+    assert "restart" in "\n".join(component_text(kwargs["view"].to_components()))
 
 
 @pytest.mark.parametrize("plain_answer", [False, True])
@@ -1150,9 +1168,7 @@ async def test_orphan_sweep_preserves_an_already_delivered_answer(
     thread = _reachable_thread()
     message = thread.fetch_message.return_value
     message.embeds = (
-        []
-        if plain_answer
-        else [discord.Embed(description="Already delivered", color=theme.COLOR_GREEN)]
+        [] if plain_answer else [discord.Embed(description="Already delivered", color=0x57F287)]
     )
     message.content = "Formatted final answer"
     message.components = ["feedback buttons"]

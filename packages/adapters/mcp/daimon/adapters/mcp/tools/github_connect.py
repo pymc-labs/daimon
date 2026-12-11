@@ -12,6 +12,7 @@ from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._owner import may_own
 from daimon.adapters.mcp.tools._words import space_noun
+from daimon.adapters.mcp.tools.discord._card import card_rows, card_view
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     rest_client,
@@ -28,7 +29,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_K
 from daimon.core.github_connect_cards import (
     CONNECT_GITHUB_EMOJI,
     connect_attachment,
-    discord_embed_payload,
+    discord_card_parts,
     resolve_connect_card,
     teams_connect_card,
 )
@@ -105,24 +106,22 @@ async def _post_discord_connect_card(
         agent_id=agent_ma_id,
         requested_repo=requested_repo,
     )
-    view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(
-            label="Connect GitHub",
-            emoji=CONNECT_GITHUB_EMOJI,
-            style=discord.ButtonStyle.primary,
-            custom_id=f"gh_connect:{requester_id}:{intent_id.hex}",
-        )
+    # The bot answers the button's persistent id (`github_connect_button`).
+    button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
+        label="Connect GitHub",
+        emoji=CONNECT_GITHUB_EMOJI,
+        style=discord.ButtonStyle.primary,
+        custom_id=f"gh_connect:{requester_id}:{intent_id.hex}",
+    )
+    view = card_view(
+        **discord_card_parts(card, escape=discord.utils.escape_markdown),
+        controls=card_rows([button]),
     )
     async with rest_client(_require_bot_token(runtime)) as client:
         channel = await client.fetch_channel(int(thread_id))
         if not isinstance(channel, discord.Thread) or str(channel.guild.id) != auth.external_id:
             raise ToolError("GitHub setup requires the originating thread.")
-        await channel.send(
-            embed=discord.Embed.from_dict(discord_embed_payload(card)),
-            view=view,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        await channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
 
 
 async def _post_slack_connect_card(

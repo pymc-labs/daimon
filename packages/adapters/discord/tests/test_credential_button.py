@@ -27,6 +27,7 @@ from daimon.core.credential_requests import (
     mint_request_token,
 )
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.posted_controls import (
     ALREADY_USED_MESSAGE,
@@ -369,7 +370,9 @@ async def test_interaction_check_unknown_row_sends_ephemeral_and_rejects() -> No
 
     assert allowed is False, "no row means the click must be rejected"
     interaction.response.send_message.assert_awaited_once()
-    message = interaction.response.send_message.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert message == NO_LONGER_VALID_MESSAGE, (
         "the refusal must be the shared card copy, so Discord and Slack cannot drift"
     )
@@ -383,7 +386,9 @@ async def test_interaction_check_wrong_requester_sends_ephemeral_and_rejects() -
     allowed = await item.interaction_check(interaction)
 
     assert allowed is False, "a non-requester click must be rejected"
-    message = interaction.response.send_message.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert message == WRONG_REQUESTER_MESSAGE, (
         "the refusal must be the shared card copy, so Discord and Slack cannot drift"
     )
@@ -402,7 +407,9 @@ async def test_interaction_check_expired_sends_ephemeral_and_rejects() -> None:
     allowed = await item.interaction_check(interaction)
 
     assert allowed is False, "an expired row must be rejected"
-    message = interaction.response.send_message.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert message == expired_message(
         kind="env",
         agent_name="research-bot",
@@ -420,7 +427,9 @@ async def test_interaction_check_already_used_sends_ephemeral_and_rejects() -> N
     allowed = await item.interaction_check(interaction)
 
     assert allowed is False, "an already-used row must be rejected"
-    message = interaction.response.send_message.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert message == ALREADY_USED_MESSAGE, (
         "the refusal must be the shared card copy, so Discord and Slack cannot drift"
     )
@@ -530,7 +539,9 @@ async def test_expired_click_flips_the_card() -> None:
     card = _card_text(edit.call_args.kwargs["view"])
     assert EXPIRED_HEADLINE in card, "the card must now say the form expired"
     assert "research-bot" in card, "and name the agent, so the way back is on the card too"
-    refusal = interaction.response.send_message.call_args.kwargs["embed"].description
+    refusal = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert all(line in card for line in refusal.split("\n")), (
         "the card and the late clicker's refusal must say the same thing, line for line "
         f"(refusal={refusal!r}, card={card!r})"
@@ -553,7 +564,11 @@ async def test_wrong_requester_click_does_not_edit() -> None:
     assert allowed is False, "a non-requester click must be rejected"
     interaction.client.get_partial_messageable.assert_not_called()
     assert (
-        interaction.response.send_message.call_args.kwargs["embed"].description
+        "\n".join(
+            component_text(
+                interaction.response.send_message.call_args.kwargs["view"].to_components()
+            )
+        )
         == WRONG_REQUESTER_MESSAGE
     ), "the wrong clicker is told whose request this is, and changes nothing"
 
@@ -611,7 +626,7 @@ async def test_callback_mcp_oauth_kind_spends_the_request_and_sends_a_private_si
     kwargs = interaction.followup.send.call_args.kwargs
     assert kwargs["ephemeral"] is True, "the link is for the requester alone"
     view = kwargs["view"]
-    button = next(c for c in view.children if isinstance(c, discord.ui.Button))
+    button = next(c for c in view.walk_children() if isinstance(c, discord.ui.Button))
     assert button.url is not None and button.url.startswith(
         "https://d.example/oauth/mcp/start?state="
     )
@@ -663,7 +678,9 @@ async def test_callback_mcp_oauth_kind_refuses_the_click_when_the_deployment_has
         interaction
     )
 
-    text = interaction.followup.send.call_args.kwargs["embed"].description
+    text = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "isn't set up yet" in text, "the person learns the operator must finish setup"
     async with db_session_factory() as session:
         spent = await peek_credential_request(session, token=token)

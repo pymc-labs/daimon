@@ -57,7 +57,7 @@ async def test_a_turn_streams_calls_a_tool_and_survives_a_restart(
         w.script.add(Turn("Still here after the restart.", input_tokens=1700, output_tokens=40))
 
         first = await d.say("find the launch notes")
-        assert first[0].startswith("\nThinking"), f"the turn shows progress first: {first}"
+        assert first[0].startswith("**Thinking**"), f"the turn shows progress first: {first}"
         assert "Found the launch notes." in answer_of(first), f"the reply is posted: {first}"
         thread = d.thread_of_last_reply()
         metered, billed = await _metering(w, d, provider)

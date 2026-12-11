@@ -19,7 +19,7 @@ from daimon.adapters.discord.agent_setup.github_repos import GitHubReposView
 from daimon.adapters.discord.agent_setup.github_waiting import GitHubWaitingView
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.commands.github import GitHubCog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.core.discord_card import component_text
 from daimon.core.github_panel import GrantsPanel, RepoChoice
 from daimon.core.roster import RosterAgent
 from daimon.core.stores.github_access import AuthorizedRepo
@@ -89,9 +89,10 @@ async def test_new_repo_notice_defers_before_database_lookup(
     monkeypatch.setattr(notice_module, "notices_for_day", AsyncMock(return_value=None))
     runtime = SimpleNamespace(sessionmaker=sessionmaker)
     assert await notice_module.handle_dm_notice(interaction, runtime)  # type: ignore[arg-type]
-    interaction.followup.send.assert_awaited_once_with(
-        embed=build_notice_embed("This card is unavailable."), ephemeral=True
-    )
+    interaction.followup.send.assert_awaited_once()
+    sent = interaction.followup.send.await_args.kwargs
+    assert sent["ephemeral"] is True
+    assert "\n".join(component_text(sent["view"].to_components())) == "This card is unavailable."
 
 
 @pytest.mark.asyncio
@@ -119,12 +120,9 @@ async def test_discord_github_card_ids_reach_registered_listener(
     request_handler.assert_not_awaited()
 
 
-def _embed_text(view: object) -> str:
-    embed = view.embed
-    return "\n".join(
-        [embed.title or "", embed.description or ""]
-        + [f"{field.name}\n{field.value}" for field in embed.fields]
-    )
+def _embed_text(view: discord.ui.LayoutView) -> str:
+    """A GitHub screen's words; it is a card, so they are in its components."""
+    return "\n".join(component_text(view.to_components()))
 
 
 def _connected_repo() -> AuthorizedRepo:
@@ -410,12 +408,16 @@ def test_discord_new_repo_card_hides_unverified_name() -> None:
     )
     group = NewRepoNoticeGroup(notices=(notice,))
     generic = notice_module.NewRepoCard(MagicMock(), group, 7)
-    assert [item.label for item in generic.children if isinstance(item, discord.ui.Button)] == [
+    assert [
+        item.label for item in generic.walk_children() if isinstance(item, discord.ui.Button)
+    ] == [
         "Connect more repos",
         "Back",
     ]
     named = notice_module.NewRepoCard(MagicMock(), group, 7, visible_names=("example/private",))
-    assert [item.label for item in named.children if isinstance(item, discord.ui.Button)] == [
+    assert [
+        item.label for item in named.walk_children() if isinstance(item, discord.ui.Button)
+    ] == [
         "Connect repo",
         "Not now",
         "Back",

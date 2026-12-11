@@ -22,6 +22,7 @@ from daimon.adapters.discord.support_escalation import (
 )
 from daimon.adapters.discord.support_settle import SettleModal, SupportSettleButton
 from daimon.core.config import SupportSettings
+from daimon.core.discord_card import component_text
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import support as store
@@ -164,8 +165,26 @@ def _interaction(bot: Any, *, user_id: int = 7, channel_id: int | None = None) -
 
 def _said(mock: AsyncMock) -> str:
     """The text of the one card a mock sent."""
-    embed = mock.await_args.kwargs["embed"]
-    return str(embed.description)
+    return "\n".join(_blocks(mock.await_args.kwargs["view"]))
+
+
+def _blocks(view: discord.ui.LayoutView) -> list[str]:
+    return component_text(view.to_components())
+
+
+def _controls(view: discord.ui.LayoutView) -> list[discord.ui.Item[Any]]:
+    """The pickers and buttons inside a card."""
+    return [
+        item
+        for item in view.walk_children()
+        if not isinstance(
+            item,
+            discord.ui.Container
+            | discord.ui.ActionRow
+            | discord.ui.TextDisplay
+            | discord.ui.Separator,
+        )
+    ]
 
 
 def _menu_select() -> SupportMenuSelect:
@@ -207,10 +226,10 @@ async def test_button_when_limit_has_a_menu_then_shows_options_and_balance(
     )
     interaction.response.send_modal.assert_not_awaited()
     kwargs = interaction.followup.send.await_args.kwargs
-    embed, view = kwargs["embed"], kwargs["view"]
-    assert "**Review**: 1-3 credits" in str(embed.description), "each option shows its price"
-    assert embed.footer.text == "2 of 2 credits left", "the balance sits under the menu"
-    (select,) = view.children
+    view = kwargs["view"]
+    assert "**Review**: 1-3 credits" in _said(interaction.followup.send), "each option's price"
+    assert _blocks(view)[-1] == "-# 2 of 2 credits left", "the balance sits under the menu"
+    (select,) = _controls(view)
     assert select.custom_id == f"spm:{_GUILD}:{_THREAD}:{_ANSWER}", "the picker names the answer"
     assert [o.value for o in select.item.options] == [
         _value(k) for k in ("quick", "review", "call")
@@ -390,7 +409,7 @@ async def test_button_when_nothing_is_affordable_then_the_refusal_and_balance_wi
     await _asked_before(db_session_factory, "quick", message_id="445")
     interaction = await _press(_bot(db_session_factory))
     kwargs = interaction.response.send_message.await_args.kwargs
-    assert "view" not in kwargs, "no picker when nothing can be picked"
+    assert not _controls(kwargs["view"]), "no picker when nothing can be picked"
     assert (
         _said(interaction.response.send_message) == f"{NOT_ENOUGH_CREDITS}\n0 of 0.5 credits left."
     )
@@ -402,7 +421,7 @@ async def test_button_when_already_asked_and_nothing_else_is_affordable_then_alr
     await _seed(db_session_factory, per_person=D("0.5"))
     await _asked_before(db_session_factory, "quick")
     interaction = await _press(_bot(db_session_factory))
-    assert "view" not in interaction.response.send_message.await_args.kwargs, "no picker"
+    assert not _controls(interaction.response.send_message.await_args.kwargs["view"]), "no picker"
     assert (
         _said(interaction.response.send_message) == f"{ALREADY_REQUESTED}\n0 of 0.5 credits left."
     )
@@ -803,10 +822,10 @@ async def test_reaction_when_limit_has_a_menu_then_dms_the_menu(
     payload.user_id = 7
     await FeedbackReactionCog(bot)._offer_support(payload)  # pyright: ignore[reportPrivateUsage]
     kwargs = user.send.await_args.kwargs
-    assert isinstance(kwargs["view"].children[0], SupportMenuSelect), (
+    assert isinstance(_controls(kwargs["view"])[0], SupportMenuSelect), (
         "the menu, not the note button"
     )
-    assert kwargs["embed"].footer.text == "2 of 2 credits left"
+    assert _blocks(kwargs["view"])[-1] == "-# 2 of 2 credits left"
 
 
 async def test_reaction_when_no_limit_then_dms_the_note_button_with_requests_left(
@@ -823,11 +842,11 @@ async def test_reaction_when_no_limit_then_dms_the_note_button_with_requests_lef
     payload.user_id = 7
     await FeedbackReactionCog(bot)._offer_support(payload)  # pyright: ignore[reportPrivateUsage]
     kwargs = user.send.await_args.kwargs
-    expected = feedback_reactions.support_prompt_embed(
+    expected = feedback_reactions.support_prompt_card(
         f"https://discord.com/channels/{_GUILD}/{_THREAD}/{_ANSWER}", remaining=20
     )
-    assert kwargs["embed"].to_dict() == expected.to_dict(), "today's prompt, unchanged"
-    assert isinstance(kwargs["view"].children[0], SupportEscalateButton)
+    assert _blocks(kwargs["view"]) == _blocks(expected), "today's prompt, unchanged"
+    assert isinstance(_controls(kwargs["view"])[0], SupportEscalateButton)
 
 
 async def test_reaction_when_nothing_is_affordable_then_dms_the_refusal_without_a_menu(
@@ -843,5 +862,5 @@ async def test_reaction_when_nothing_is_affordable_then_dms_the_refusal_without_
     payload.user_id = 7
     await FeedbackReactionCog(bot)._offer_support(payload)  # pyright: ignore[reportPrivateUsage]
     kwargs = user.send.await_args.kwargs
-    assert "view" not in kwargs, "no picker when nothing can be picked"
-    assert kwargs["embed"].description == f"{ALREADY_REQUESTED}\n0 of 0.5 credits left."
+    assert not _controls(kwargs["view"]), "no picker when nothing can be picked"
+    assert _said(user.send) == f"{ALREADY_REQUESTED}\n0 of 0.5 credits left."

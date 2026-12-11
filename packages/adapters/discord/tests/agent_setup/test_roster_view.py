@@ -33,6 +33,7 @@ from daimon.adapters.discord.agent_setup.state import (
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_details import AgentDetails
 from daimon.core.config import Settings
+from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.roster import RosterAgent, order_roster
 from daimon.core.scope import (
@@ -533,7 +534,10 @@ async def test_roster_view_refuses_a_caller_who_did_not_run_the_command() -> Non
 
     assert allowed is False, "only the invoker may use the panel"
     assert (
-        intruder.response.send_message.call_args.kwargs["embed"].description == INVOKER_ONLY_MESSAGE
+        "\n".join(
+            component_text(intruder.response.send_message.call_args.kwargs["view"].to_components())
+        )
+        == INVOKER_ONLY_MESSAGE
     ), "the refusal names the rule"
     assert intruder.response.send_message.call_args.kwargs["ephemeral"] is True, (
         "the refusal is private to the person who clicked"
@@ -587,7 +591,11 @@ async def test_superseded_roster_view_refuses_stale_interactions(
 
     assert allowed is False, "a view superseded by a newer render cannot dispatch its actions"
     assert (
-        stale_click.response.send_message.call_args.kwargs["embed"].description
+        "\n".join(
+            component_text(
+                stale_click.response.send_message.call_args.kwargs["view"].to_components()
+            )
+        )
         == STALE_PANEL_MESSAGE
     ), "the stale click is told to use the current panel"
 
@@ -828,7 +836,9 @@ async def test_details_click_reports_a_failed_load_and_leaves_the_panel_alone(
 
     assert state.details is None, "a failed load must not leave a half-built Details on the state"
     interaction.edit_original_response.assert_not_awaited()
-    message = interaction.followup.send.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "Something went wrong" in message, (
         f"the failure is reported through render_error; got {message!r}"
     )

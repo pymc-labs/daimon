@@ -15,6 +15,7 @@ from daimon.core import routine_delivery
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+from daimon.core.discord_card import component_text
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import accounts, tenants, workflow_waits
 from daimon.core.stores.domain import RoutineRow
@@ -218,8 +219,12 @@ async def test_a_failed_run_sends_the_owner_a_notice_card(
 ) -> None:
     nodes = {"f": {"kind": "finish", "outcome": "failed"}}
     posted = await _delivered(db_session, nodes, monkeypatch)
-    assert posted.embed_texts[0] == "Workflow run failed", posted
-    assert posted.embed_texts[1].startswith('Run 1 of "T" failed.'), posted
+    payload = json.loads(posted.payload_json)
+    assert not payload.get("embeds"), "a notice is a card, not an embed"
+    (text,) = component_text(payload["components"])
+    assert posted.embed_texts == (text,), posted
+    assert text.startswith("### Workflow run failed\n"), posted
+    assert 'Run 1 of "T" failed.' in text, posted
 
 
 async def test_a_titled_post_finds_its_thread_active_or_archived(

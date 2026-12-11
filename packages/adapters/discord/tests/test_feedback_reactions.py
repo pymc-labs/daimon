@@ -23,6 +23,7 @@ from daimon.adapters.discord import feedback_reactions
 from daimon.adapters.discord.feedback_reactions import FeedbackReactionCog
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.config import SupportSettings
+from daimon.core.discord_card import component_text
 from daimon.core.message_feedback import CUSTOM_ID_PATTERN
 from daimon.core.stores.domain import RecordVoteResult
 from daimon.core.stores.identity import find_platform_principal
@@ -38,10 +39,8 @@ _GUILD_ID = 555555555555555555
 
 
 def test_support_prompt_uses_singular_request_count() -> None:
-    embed = feedback_reactions.support_prompt_embed(
-        "https://discord.com/channels/1/2/3", remaining=1
-    )
-    assert embed.footer.text == "1 request left"
+    card = feedback_reactions.support_prompt_card("https://discord.com/channels/1/2/3", remaining=1)
+    assert component_text(card.to_components())[-1] == "-# 1 request left"
 
 
 async def test_application_webhook_post_counts_as_bot_authored(
@@ -804,13 +803,15 @@ async def test_first_thumbs_down_sends_exactly_one_private_message(
 
     recipient.send.assert_awaited_once()
     kwargs = recipient.send.call_args.kwargs
-    content = kwargs["embed"].description
+    assert set(kwargs) == {"view"}, "one card: no content, no embed"
+    view = kwargs["view"]
+    content = "\n".join(component_text(view.to_components()))
     assert str(_GUILD_ID) in content, "the link must carry the guild id"
     assert "3001" in content, "the link must carry the channel id"
     assert "2001" in content, "the link must carry the message id"
-    view = kwargs["view"]
-    assert len(view.children) == 1, "the view must carry exactly one item"
-    button = view.children[0]
+    buttons = [item for item in view.walk_children() if hasattr(item, "custom_id")]
+    assert len(buttons) == 1, "the card must carry exactly one button, inside it"
+    button = buttons[0]
     assert CUSTOM_ID_PATTERN.fullmatch(button.custom_id) is not None, (
         "the button's custom_id must fullmatch the feedback grammar"
     )
@@ -1032,7 +1033,7 @@ async def test_the_prompt_says_the_text_is_shared_only_when_the_tenant_routes_it
                 message_author_id=_BOT_USER_ID,
             )
         )
-        contents.append(str(recipient.send.call_args.kwargs["embed"].to_dict()))
+        contents.append(str(recipient.send.call_args.kwargs["view"].to_components()))
 
     assert "support team" not in contents[0]
     assert (

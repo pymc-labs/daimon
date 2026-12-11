@@ -6,6 +6,7 @@ from typing import Literal
 
 import discord
 from daimon.adapters.mcp.tools._untrusted import UntrustedMarker, UntrustedResult
+from daimon.core.discord_card import component_text
 from pydantic import BaseModel
 
 
@@ -85,7 +86,8 @@ def _to_message_row(m: discord.Message) -> MessageRow:  # pyright: ignore[report
         id=str(m.id),
         channel_id=str(m.channel.id),
         author_id=str(m.author.id),
-        content=m.content,
+        # A card of Daimon's own has no content; its words are in its components.
+        content=m.content or "\n".join(component_text(m.components)),
         timestamp=m.created_at.isoformat(),
         attachments=[
             AttachmentRow(id=str(a.id), filename=a.filename, url=a.url, size=a.size)

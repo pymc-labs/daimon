@@ -8,7 +8,7 @@ detected by body shape and raise a retry hint.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 import discord
 import discord.http
@@ -34,6 +34,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core.discord_card import component_text
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -79,6 +80,22 @@ class _SearchHit(BaseModel):
     # be withheld when the thread it references is sealed.
     type: int = 0
     message_reference: _SearchReference | None = None
+    # A card of Daimon's own has no content: its words are in its components
+    # (a card) or its embeds (one posted before cards).
+    components: list[dict[str, Any]] = []
+    embeds: list[dict[str, Any]] = []
+
+    def text(self) -> str:
+        """The hit's words: its content, else the card's text."""
+        if self.content:
+            return self.content
+        embed_text = [
+            str(part)
+            for embed in self.embeds
+            for part in (embed.get("title"), embed.get("description"))
+            if part
+        ]
+        return "\n".join([*component_text(self.components), *embed_text])
 
 
 _THREAD_CREATED = 18
@@ -364,7 +381,7 @@ async def _search_messages_impl(  # pyright: ignore[reportUnusedFunction]
                     author_id=hit.author.id,
                     author_username=hit.author.username,
                     role="assistant" if hit.author.bot else "user",
-                    content=hit.content,
+                    content=hit.text(),
                     timestamp=hit.timestamp,
                     attachments=[
                         AttachmentRow(

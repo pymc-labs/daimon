@@ -10,6 +10,7 @@ import pytest
 from daimon.adapters.discord.commands import direct_messages
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.core.channel_audience import ChannelAudience
+from daimon.core.discord_card import component_text
 from daimon.core.turn_hold import RequesterOrg
 
 
@@ -68,7 +69,9 @@ async def test_dm_move_from_a_sealed_channel_refuses_before_history(
     start_dm.assert_not_called()
     interaction.followup.send.assert_awaited_once()
     assert "Only conversations inside" in (
-        interaction.followup.send.await_args.kwargs["embed"].description
+        "\n".join(
+            component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
+        )
     )
 
 
@@ -184,4 +187,6 @@ async def test_dm_move_from_a_contained_room_is_refused_before_history(
 
     admit.assert_not_awaited()
     channel.history.assert_not_called()
-    assert "outside the team" in interaction.followup.send.await_args.kwargs["embed"].description
+    assert "outside the team" in "\n".join(
+        component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
+    )

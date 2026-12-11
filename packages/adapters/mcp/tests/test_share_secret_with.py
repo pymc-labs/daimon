@@ -109,7 +109,10 @@ async def _call(recipient_id: str | None) -> tool.ShareSecretResult:
 
 def _card(wired: dict[str, Any], uid: str) -> str:
     sent = wired["members"][uid].create_dm.return_value.send.await_args.kwargs
-    return str(sent["embed"].to_dict()) + str(sent["view"].children[0].custom_id)
+    assert set(sent) == {"view"}, "a card carries no content or embed"
+    (container,) = sent["view"].to_components()
+    assert container.get("accent_color") is None, "a card draws no stripe"
+    return str(container)
 
 
 async def test_it_goes_to_the_asker_and_the_result_holds_no_value(wired: dict[str, Any]) -> None:

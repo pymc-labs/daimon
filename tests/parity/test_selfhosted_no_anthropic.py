@@ -18,6 +18,7 @@ from daimon.adapters.teams.participation import TeamsParticipation
 from daimon.adapters.teams.thread_reader import ThreadReader
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import ThreadParticipationSettings
+from daimon.core.discord_card import component_text
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.participation_gates import ParticipationGates
 from daimon.core.scope import DeploymentDefault
@@ -226,8 +227,8 @@ async def test_selfhosted_timer_dispatch_never_resolves_at_anthropic(
             require_anthropic_allowed()
         seeds.append(str(decision))
 
-    async def post(text: str | None = None, *, embed: discord.Embed | None = None) -> None:
-        notices.append(str(embed.description if embed is not None else text))
+    async def post(text: str | None = None, *, view: discord.ui.LayoutView | None = None) -> None:
+        notices.append("\n".join(component_text(view.to_components())) if view else str(text))
 
     client = cast(AsyncAnthropic, NoAnthropic())
     if platform == "discord":

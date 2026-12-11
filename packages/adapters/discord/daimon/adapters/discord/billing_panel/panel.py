@@ -38,9 +38,9 @@ from daimon.adapters.discord.billing_panel.read import (
     load_billing_snapshot,
 )
 from daimon.adapters.discord.billing_panel.redeem import RedeemCodeModal
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import refuse_if_not_platform_admin
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.ui_render import Container, Text, panel_container
 from daimon.core.billing_panel import (
@@ -166,16 +166,15 @@ class _TopUpSelect(discord.ui.Select["BillingPanelView"]):
                 amount=amount,
             )
             await interaction.response.send_message(
-                embed=build_notice_embed(
+                view=notice_card(
                     f"Top up ${amount}: complete payment here (link is private):\n{url}",
-                    neutral=True,
                 ),
                 ephemeral=True,
             )
         except (DaimonError, discord.HTTPException, httpx.HTTPStatusError) as exc:
             rid = generate_request_id()
             await interaction.response.send_message(
-                embed=build_notice_embed(render_error(exc, request_id=rid)), ephemeral=True
+                view=notice_card(render_error(exc, request_id=rid)), ephemeral=True
             )
 
 
@@ -237,7 +236,7 @@ class _MemberLookupSelect(discord.ui.UserSelect["BillingPanelView"]):
         except (DaimonError, discord.HTTPException) as exc:
             rid = generate_request_id()
             await interaction.response.send_message(
-                embed=build_notice_embed(render_error(exc, request_id=rid)), ephemeral=True
+                view=notice_card(render_error(exc, request_id=rid)), ephemeral=True
             )
 
 
@@ -252,7 +251,7 @@ class _InvokerOnly(discord.ui.LayoutView):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:  # type: ignore[override]  # base uses broader Interaction[Client] type
         if interaction.user.id != self.allowed_user_id:
             await interaction.response.send_message(
-                embed=build_notice_embed("Only the command invoker can use these buttons."),
+                view=notice_card("Only the command invoker can use these buttons."),
                 ephemeral=True,
             )
             return False

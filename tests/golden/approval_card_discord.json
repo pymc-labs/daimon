@@ -11,7 +11,7 @@
           },
           "view": [
             {
-              "accent_color": 16705372,
+              "accent_color": null,
               "components": [
                 {
                   "content": "**Approve a write?**",
@@ -76,7 +76,7 @@
           },
           "view": [
             {
-              "accent_color": 5763719,
+              "accent_color": null,
               "components": [
                 {
                   "content": "**Approved**",

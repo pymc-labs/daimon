@@ -1,15 +1,18 @@
 """Discord adapter implementation of the TurnLifecycle protocol.
 
-Created fresh per turn. Accumulates embed state via SSE events,
+Created fresh per turn. Accumulates card state via SSE events,
 debounces Discord API calls, and performs a clean replace on terminal success.
 
 Design decisions:
 - send/edit callables injected at construction (no discord.py imports required
   for testing)
-- 10s debounce between intermediate embed edits
-- First SSE event causes immediate embed post
-- Terminal success replaces embed with plain text
-- Terminal failure shows red error embed that stays visible
+- The turn card is an ordinary message (`embed.card_content`), never an embed,
+  so the answer it becomes keeps its link previews; every edit clears embeds,
+  so a card posted as an embed before this changed loses it
+- 10s debounce between intermediate card edits
+- First SSE event causes immediate card post
+- Terminal success replaces the card with the answer, the summary as its last line
+- Terminal failure shows the error card, which stays visible
 """
 
 from __future__ import annotations
@@ -24,22 +27,25 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import structlog
 from anthropic.types import RawMessageStreamEvent
+from daimon.adapters.discord.card import card_edit, notice_card
 from daimon.adapters.discord.embed import (
-    EmbedData,
+    ANSWER_CHUNK_LIMIT,
     EmbedEvent,
     TurnPhase,
-    embed_fields,
+    card_content,
     format_termination_notice,
+    summary_line,
     to_embed_data,
     update,
     update_activity,
+    with_summary,
 )
 from daimon.adapters.discord.errors import bound_request_id
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.output_delivery import AnswerMessage
 from daimon.adapters.discord.reactions import (
     DONE,
@@ -330,30 +336,45 @@ def _has_visible_output(state: TurnState) -> bool:
     )
 
 
-def build_discord_embed(data: EmbedData) -> discord.Embed:
-    """Convert EmbedData to a discord.Embed.
+def _card_write(content: str, *, mention: int | None = None) -> dict[str, Any]:
+    """Keyword arguments that write ``content`` as the turn card's text.
 
-    Empty title/description (the collapsed terminal state) are passed as None so
-    Discord renders just the colored bar + footer — no blank title/body element.
+    ``embeds=[]`` takes the embed off a card posted before cards became text.
+    The card quotes the model's drafts, so nobody is pinged unless ``mention``
+    names the asker.
     """
-    embed = discord.Embed(
-        title=data.title or None, description=data.description or None, color=data.color
-    )
-    if data.footer is not None:
-        embed.set_footer(text=data.footer)
-    if data.notice is not None:
-        embed.add_field(name="Notice", value=data.notice[:1024], inline=False)
-    for name, value in embed_fields(data):
-        embed.add_field(name=name, value=value, inline=False)
-    return embed
+    return {
+        "content": content,
+        "embeds": [],
+        "allowed_mentions": discord.AllowedMentions(
+            users=[discord.Object(id=mention)], roles=False, everyone=False
+        )
+        if mention is not None
+        else discord.AllowedMentions.none(),
+    }
 
 
-def _split_with_name_prefix(text: str, agent_name: str) -> list[str]:
+def _split_with_name_prefix(
+    text: str, agent_name: str, *, limit: int = ANSWER_CHUNK_LIMIT
+) -> list[str]:
     """Keep the fallback sender label attached to the first answer chunk."""
     prefix = fallback_name_prefix(agent_name, "")
-    chunks = split_for_discord_safe(text, limit=1900 - len(prefix))
+    chunks = split_for_discord_safe(text, limit=limit - len(prefix))
     chunks[0] = prefix + chunks[0]
     return chunks
+
+
+def _split_answer(
+    text: str, agent_name: str, *, name_prefix: bool, limit: int = ANSWER_CHUNK_LIMIT
+) -> list[str]:
+    """An answer in chunks of at most ``limit``, which leaves room for what ends it.
+
+    `ANSWER_CHUNK_LIMIT` leaves room for the summary line; a stopped answer's
+    chunks leave room for the stop's own lines as well.
+    """
+    if name_prefix:
+        return _split_with_name_prefix(text, agent_name, limit=limit)
+    return split_for_discord_safe(text, limit=limit)
 
 
 _BLOCK_START = re.compile(r"\||```|#|>|[-*+] |\d+[.)] ")
@@ -479,7 +500,7 @@ class DiscordTurnLifecycle(OutputGate):
         self._notice_edit = notice_edit
         self._delete = delete
         # Nobody asked for an unprompted turn, so it stays invisible until it
-        # has something to show: no up-front thinking embed, no "Turn
+        # has something to show: no up-front thinking card, no "Turn
         # cancelled." left behind, and every message it does post suppresses
         # the push notification.
         self._unprompted = unprompted
@@ -499,10 +520,10 @@ class DiscordTurnLifecycle(OutputGate):
         )
         # Seeded only by dead-session recovery, which hands over the message the
         # failed attempt already posted. Without this the recovery lifecycle
-        # sends a SECOND message and the first attempt's ❌ embed stays in the
+        # sends a SECOND message and the first attempt's error card stays in the
         # thread forever — the user sees a scary upstream error immediately
         # followed by a working answer, and cannot tell that the error was
-        # retracted. Adopting the ref means the recovered turn edits that embed
+        # retracted. Adopting the ref means the recovered turn edits that card
         # into the real answer, so a recovered turn looks like a normal one.
         self._message_ref: discord.Message | None = adopt_message_ref
         self._card_message_ref: discord.Message | None = adopt_message_ref
@@ -511,7 +532,14 @@ class DiscordTurnLifecycle(OutputGate):
             if adopt_pending_progress is not None
             else adopt_message_ref
         )
-        self._terminal_embed: discord.Embed | None = None
+        # The finished card's text, its body without the summary line, and that line.
+        self._terminal_card: str | None = None
+        self._terminal_body: str = ""
+        self._summary: str | None = None
+        # Who the finished card pinged, so a later edit of it keeps the mention.
+        self._card_mention: int | None = None
+        # What the message carrying the summary shows above it, for a late debit.
+        self._summary_body: str = ""
         # When the terminal card rendered, and the card when it carries the summary.
         self._terminal_at: float | None = None
         self._summary_card: discord.Message | None = None
@@ -562,7 +590,8 @@ class DiscordTurnLifecycle(OutputGate):
                 else None,
                 epoch=self._card_epoch,
             )
-        self._terminal_card_embeds: list[discord.Embed] | None = None
+        # The card's last terminal render (text, embeds, view), for a stale replacement.
+        self._terminal_card_render: dict[str, Any] = {}
         self._terminal_reassert_task: asyncio.Task[None] | None = None
         # A terminal render reached Discord (or there was by design nothing to
         # show), so the card is no longer a pending card with a Stop button.
@@ -638,7 +667,7 @@ class DiscordTurnLifecycle(OutputGate):
         return self._message_ref
 
     async def post_initial(self) -> None:
-        """Post the initial thinking embed immediately, before the turn starts.
+        """Post the initial thinking card immediately, before the turn starts.
 
         Called before session setup so the user gets instant feedback --
         MA sessions.create can hold its response for minutes while it
@@ -647,7 +676,7 @@ class DiscordTurnLifecycle(OutputGate):
         deliberately flushes directly instead of waiting on `on_render`.
 
         An unprompted turn posts nothing here: the render path posts the
-        embed once the turn has content or tool activity.
+        card once the turn has content or tool activity.
         """
         if self._unprompted:
             return
@@ -692,7 +721,7 @@ class DiscordTurnLifecycle(OutputGate):
     async def on_sse_event(self, event: RawMessageStreamEvent) -> None:
         # Cheap local tap per the hardened TurnLifecycle contract:
         # the pump awaits this hook inline, so it stays a local reducer
-        # call only. The embed flush (chat-API I/O) rides the render tick
+        # call only. The card flush (chat-API I/O) rides the render tick
         # instead, where a slow or rate-limited edit only delays the
         # render task, never the consume loop.
         if self._provider_draft is not None:
@@ -788,9 +817,7 @@ class DiscordTurnLifecycle(OutputGate):
                 return
             await self._edit_message(
                 self._message_ref,
-                content=None,
-                embed=build_notice_embed(text),
-                view=None,
+                **card_edit(notice_card(text)),
                 _allow_replacement=False,
                 recover_missing=False,
                 missing_is_error=True,
@@ -979,11 +1006,15 @@ class DiscordTurnLifecycle(OutputGate):
                 return not self._card_writes.owns_terminal_replacement(terminal_token, message)
             return may_outlive_terminal and (self._terminal or self._message_ref is not message)
 
-        if self._terminal and not progress and message is self._card_message_ref:
-            if "embeds" in kwargs:
-                self._terminal_card_embeds = kwargs["embeds"]
-            elif "embed" in kwargs:
-                self._terminal_card_embeds = [kwargs["embed"]] if kwargs["embed"] else []
+        if (
+            self._terminal
+            and not progress
+            and message is self._card_message_ref
+            and {"content", "view"} & kwargs.keys()
+        ):
+            self._terminal_card_render = {
+                key: kwargs[key] for key in ("content", "embeds", "view") if key in kwargs
+            }
         try:
             replacement = await edit(message, **kwargs)
         except discord.HTTPException as err:
@@ -1001,11 +1032,12 @@ class DiscordTurnLifecycle(OutputGate):
             attachments = send_kwargs.pop("attachments", None)
             if attachments:
                 send_kwargs["files"] = [a for a in attachments if isinstance(a, discord.File)]
-            for key in ("embed", "view"):
-                if send_kwargs.get(key) is None:
+            for key in ("content", "embed", "embeds", "view"):
+                if not send_kwargs.get(key):
                     send_kwargs.pop(key, None)
-            if self._terminal_embed is not None and not {"embed", "embeds"} & kwargs.keys():
-                send_kwargs["embeds"] = [self._terminal_embed]
+            if self._terminal_card is not None and not {"content", "view"} & send_kwargs.keys():
+                send_kwargs.update(_card_write(self._terminal_card))
+                send_kwargs.pop("embeds")
 
             async def send_replacement() -> bool:
                 # Another missing-card edit may already have replaced this ref.
@@ -1065,6 +1097,7 @@ class DiscordTurnLifecycle(OutputGate):
                 log.warning("turn.stale_replacement_delete_failed", exc_info=True)
         # The adapter may lack delete permission. At least remove the pending
         # control; a terminal render is preferable when one is available.
+        render: dict[str, Any] = {"embeds": [], "view": None, **owner._terminal_card_render}
         try:
             self._card_writes.track(replacement)
             await owner._edit_message(
@@ -1072,28 +1105,31 @@ class DiscordTurnLifecycle(OutputGate):
                 terminal_override=True,
                 recover_missing=False,
                 _allow_replacement=False,
-                embeds=owner._terminal_card_embeds or [],
-                view=None,
+                **render,
             )
         except Exception:
             log.warning("turn.stale_replacement_reconcile_failed", exc_info=True)
         return True
 
-    def _build_embeds(self, now: float) -> list[discord.Embed]:
-        """Render the one status embed: headline, the last few draft lines, plan and tool lines."""
-        embed = build_discord_embed(to_embed_data(self._state, now=now))
-        return [embed]
+    def _progress_content(self, now: float) -> str:
+        """The working card's text: headline, the last few draft lines, plan and tool lines."""
+        return card_content(to_embed_data(self._state, now=now))
 
     async def _maybe_flush(self) -> None:
-        """Post or edit the embeds, subject to debounce. No-op after terminal."""
+        """Post or edit the card, subject to debounce. No-op after terminal."""
         if self._terminal or self._thread_stopped():
             return
         now = self._clock()
         if self._message_ref is None:
             # First post — immediate, no debounce
             self._first_post_attempted = True
-            embeds = self._build_embeds(now)
-            message = await self._send_message(embeds=embeds, view=self._cancel_view, role="status")
+            content = self._progress_content(now)
+            message = await self._send_message(
+                content=content,
+                allowed_mentions=discord.AllowedMentions.none(),
+                view=self._cancel_view,
+                role="status",
+            )
             self._message_ref = message
             self._card_message_ref = message
             self._card_writes.track(message)
@@ -1110,11 +1146,11 @@ class DiscordTurnLifecycle(OutputGate):
             await self._on_first_post(self._message_ref)
             self._on_first_post = None
         elif now - self._last_flush >= _DEBOUNCE_S:
-            embeds = self._build_embeds(now)
+            content = self._progress_content(now)
             # Keep every on-wire edit alive when the render loop is cancelled.
             # Its completion reconciles the card if terminal delivery overtook it.
             task = asyncio.create_task(
-                self._edit_progress(self._message_ref, embeds),
+                self._edit_progress(self._message_ref, content),
                 name="discord.progress_edit",
             )
             self._progress_edits.add(task)
@@ -1143,7 +1179,7 @@ class DiscordTurnLifecycle(OutputGate):
     async def _edit_progress(
         self,
         message: discord.Message,
-        embeds: list[discord.Embed],
+        content: str,
     ) -> None:
         try:
             if not self._terminal and not self._thread_stopped():
@@ -1151,7 +1187,7 @@ class DiscordTurnLifecycle(OutputGate):
                 # briefly for the room's facts, and the render skips it (`on_render`).
                 with replaceable_output():
                     await self._edit_message(
-                        message, progress=True, embeds=embeds, view=self._cancel_view
+                        message, progress=True, view=self._cancel_view, **_card_write(content)
                     )
         except AdmissionDenied as refusal:
             if refusal.detail not in _GATE_STOPS:
@@ -1184,7 +1220,7 @@ class DiscordTurnLifecycle(OutputGate):
                 pass
 
     def _apply_usage(self, state: TurnState) -> None:
-        """Price the turn's accumulated token totals onto the embed state before a
+        """Price the turn's accumulated token totals onto the card state before a
         terminal flush.
 
         Price the short and long prompt request totals at their respective rates.
@@ -1241,8 +1277,7 @@ class DiscordTurnLifecycle(OutputGate):
     async def _flush_terminal(
         self, *, summary_on_card: bool = True, mention: int | None = None
     ) -> None:
-        """Unconditionally flush terminal state as a single collapsed embed,
-        bypassing debounce.
+        """Unconditionally flush the terminal card, bypassing debounce.
 
         ``summary_on_card=False`` is for an answer posted as a fresh message:
         that message carries the summary, so the card shows "Done." without it.
@@ -1253,40 +1288,41 @@ class DiscordTurnLifecycle(OutputGate):
         self._terminal = True
         now = self._terminal_at = self._clock()
         data = to_embed_data(self._state, now=now)
+        self._summary = summary_line(data)
+        self._terminal_body = card_content(dataclasses.replace(data, footer=None))
         # A finished turn with its footer hidden has no summary to carry: the
-        # answer goes up bare, as an empty embed would be refused.
-        self._terminal_embed = (
-            build_discord_embed(data) if data.footer or data.title or data.description else None
+        # answer goes up bare, and the card says "Done." rather than nothing.
+        self._terminal_card = with_summary(self._terminal_body, self._summary) or None
+        on_card = summary_on_card and self._terminal_card is not None
+        body = (
+            self._terminal_body
+            if on_card
+            else card_content(dataclasses.replace(data, footer=None, description="Done."))
         )
-        embed = (
-            self._terminal_embed
-            if summary_on_card and self._terminal_embed is not None
-            else build_discord_embed(dataclasses.replace(data, footer=None, description="Done."))
-        )
-        pinged: dict[str, Any] = (
-            {
-                "content": f"<@{mention}>",
-                "allowed_mentions": discord.AllowedMentions(
-                    users=[discord.Object(id=mention)], roles=False, everyone=False
-                ),
-            }
-            if mention is not None
-            else {}
-        )
+        self._card_mention = mention
+        content = self._card_text(body, self._summary if on_card else None)
         if mention is not None:
-            await self._discard_embed()  # an edit never notifies, so a pinged card goes up anew
+            await self._discard_card()  # an edit never notifies, so a pinged card goes up anew
         if self._message_ref is None:
-            self._message_ref = await self._send_message(
-                embeds=[embed], view=None, role="status", **pinged
-            )
+            write = _card_write(content, mention=mention)
+            write.pop("embeds")  # a new message has none to clear
+            self._message_ref = await self._send_message(view=None, role="status", **write)
             self._card_message_ref = self._message_ref
             self._card_writes.track(self._message_ref)
             self._initial_card_message_ref = self._message_ref
         else:
-            await self._edit_message(self._message_ref, embeds=[embed], view=None, **pinged)
+            await self._edit_message(
+                self._message_ref, view=None, **_card_write(content, mention=mention)
+            )
         self._terminal_shown = True
-        if summary_on_card and data.footer is not None:
+        if on_card and self._summary is not None:
             self._summary_card = self._message_ref
+            self._summary_body = self._card_text(body, None)
+
+    def _card_text(self, body: str, summary: str | None) -> str:
+        """The finished card's text: the asker's mention, ``body``, then ``summary``."""
+        mention = f"<@{self._card_mention}>" if self._card_mention is not None else ""
+        return with_summary("\n".join(part for part in (mention, body) if part), summary)
 
     async def _asker_to_mention(self) -> int | None:
         """The asker, mentioned on a thread's stop or error card; never in a DM."""
@@ -1299,7 +1335,7 @@ class DiscordTurnLifecycle(OutputGate):
         return f"{body}\n\n-# {ended_label(reason, self._clock() - self._state.started_at)}"
 
     async def _show_card_error(self, title: str, body: str | None = None) -> None:
-        """End the turn's card as the red error card; `body` defaults to the usual retry step."""
+        """End the turn's card as the error card; `body` defaults to the usual retry step."""
         if body is None:
             body = "Send your message again." if self._in_dm else "@mention Daimon to try again."
         self._state = update(self._state, EmbedEvent(kind="error", label=title))
@@ -1337,11 +1373,7 @@ class DiscordTurnLifecycle(OutputGate):
                     and self._fallback_active()
                     and not self._name_prefix_sent
                 )
-                chunks = (
-                    _split_with_name_prefix(text, self._agent_name)
-                    if use_name_prefix
-                    else split_for_discord_safe(text)
-                )
+                chunks = _split_answer(text, self._agent_name, name_prefix=use_name_prefix)
                 # Defer a whole block rather than split it across the live
                 # thread and attachment. Count actual Discord messages.
                 if (
@@ -1455,7 +1487,7 @@ class DiscordTurnLifecycle(OutputGate):
             # watched the tools run); sealed text already posted stays.
             self._terminal = True
             self._terminal_shown = True
-            await self._discard_embed()
+            await self._discard_card()
             log.info("turn.terminal_success", has_text=False, unprompted=True)
             return
         cancelled = state.termination == TerminationReason.INTERRUPTED
@@ -1491,18 +1523,19 @@ class DiscordTurnLifecycle(OutputGate):
             log.info("turn.terminal_success", has_text=False, cancelled=True)
             return
         if not response_text:
-            # If tools ran but no final text, leave done embed visible.
+            # If tools ran but no final text, the card says "Done." over the summary.
             # If content is entirely empty, show "Turn cancelled."
             has_tool_activity = any(isinstance(block, ToolUseBlock) for block in state.content)
             if has_tool_activity:
                 self._was_answered = True
-                done_data = dataclasses.replace(
-                    to_embed_data(self._state, now=self._terminal_at), description="Done."
+                self._terminal_body = "Done."
+                self._terminal_card = with_summary(self._terminal_body, self._summary)
+                await self._edit_message(
+                    self._message_ref, view=None, **_card_write(self._terminal_card)
                 )
-                self._terminal_embed = build_discord_embed(done_data)
-                await self._edit_message(self._message_ref, embed=self._terminal_embed, view=None)
                 # The "Done." card carries the summary, so the turn's files go on it.
                 self._summary_ref = self._message_ref
+                self._summary_body = self._terminal_body
                 log.info("turn.terminal_success", has_text=False, tool_only=True)
                 return
             await self._show_card_error(
@@ -1537,11 +1570,17 @@ class DiscordTurnLifecycle(OutputGate):
             collapsed_notice = fallback_name_prefix(self._agent_name, collapsed_notice)
         overflow_files: list[discord.File] = []
         remaining = self._answer_message_cap - self._sealed_message_count
-        preview_chunks = (
-            _split_with_name_prefix(response_text, self._agent_name)
-            if use_name_prefix
-            else split_for_discord_safe(response_text)
+        # What ends the answer's last message: a stopped turn's own lines, then the summary.
+        # The stop's lines are fixed words, and the summary line has a maximum, so the
+        # chunks leave room for both, and for a later debit's summary too.
+        stop = f"\n{self._terminal_body}" if cancelled else ""
+        tail = with_summary(stop, self._summary) if stop or self._summary else None
+        split = partial(
+            _split_answer,
+            agent_name=self._agent_name,
+            limit=ANSWER_CHUNK_LIMIT - (len(stop) + 1 if stop else 0),
         )
+        preview_chunks = split(response_text, name_prefix=use_name_prefix)
         if self._deferred_sealed_text or len(preview_chunks) > remaining:
             self._log_output_limit()
             overflow_files = [self._overflow_file(response_text)]
@@ -1553,11 +1592,7 @@ class DiscordTurnLifecycle(OutputGate):
             response_text, table_files = await render_discord_tables(
                 response_text, enabled=self._render_tables
             )
-        chunks = (
-            _split_with_name_prefix(response_text, self._agent_name)
-            if use_name_prefix
-            else split_for_discord_safe(response_text)
-        )
+        chunks = split(response_text, name_prefix=use_name_prefix)
 
         # Table links can expand a short source beyond the remaining budget.
         if len(chunks) > remaining:
@@ -1568,19 +1603,19 @@ class DiscordTurnLifecycle(OutputGate):
             overflow_files = [self._overflow_file(original_response_text)]
             chunks = [collapsed_notice]
 
-        summary = self._terminal_embed
         # A pinged answer's card shows no summary until the answer carries it.
         summary_posted = not notify
 
         async def deliver_first(content: str, files: list[discord.File]) -> None:
             nonlocal summary_posted
+            # A long answer ends on its last chunk, so the summary goes there.
+            shown = with_summary(content, tail) if len(chunks) == 1 else content
             if notify:
                 self._message_ref = await self._send_message(
                     role="answer",
-                    content=content,
+                    content=shown,
                     allowed_mentions=mentions,
                     **({"files": files} if files else {}),
-                    **({"embeds": [summary]} if summary and len(chunks) == 1 else {}),
                 )
                 summary_posted = len(chunks) == 1
                 if hasattr(self._message_ref, "id"):
@@ -1589,12 +1624,11 @@ class DiscordTurnLifecycle(OutputGate):
                 file_kwargs: dict[str, Any] = {"attachments": files} if files else {}
                 edited = await self._edit_message(
                     self._message_ref,
-                    content=content,
+                    content=shown,
                     view=None,
                     allowed_mentions=mentions,
                     **file_kwargs,
-                    # A long answer ends on its last chunk, so the summary moves there.
-                    embeds=[summary] if summary and len(chunks) == 1 else [],
+                    embeds=[],
                 )
                 if edited:  # a dropped edit left the card as it was
                     await self._label_answer(self._message_ref)
@@ -1623,22 +1657,18 @@ class DiscordTurnLifecycle(OutputGate):
                         ),
                         logged=False,
                     )
-                chunks = (
-                    _split_with_name_prefix(original_response_text, self._agent_name)
-                    if use_name_prefix
-                    else split_for_discord_safe(original_response_text)
-                )
+                chunks = split(original_response_text, name_prefix=use_name_prefix)
                 await deliver_first(chunks[0], overflow_files)
             self._revealed_first_chunk = chunks[0]
             self._summary_ref = self._message_ref
+            self._summary_body = with_summary(chunks[0], stop) if len(chunks) == 1 else chunks[0]
             # Overflow: subsequent chunks posted as new messages, the summary under the last.
             for i, chunk in enumerate(chunks[1:], start=2):
-                last = summary is not None and i == len(chunks)
+                last = tail is not None and i == len(chunks)
                 sent = await self._send_message(
                     role="answer",
-                    content=chunk,
+                    content=with_summary(chunk, tail) if last else chunk,
                     allowed_mentions=discord.AllowedMentions.none(),
-                    **({"embeds": [summary]} if last else {}),
                 )
                 # Discord sends return messages with IDs. Lightweight lifecycle
                 # recorders may return opaque refs when they do not test history.
@@ -1646,6 +1676,7 @@ class DiscordTurnLifecycle(OutputGate):
                     self._delivered_answer_chunk_ids.append(str(sent.id))
                 if last:
                     self._summary_ref = sent
+                    self._summary_body = with_summary(chunk, stop)
                     summary_posted = True
         except Exception:
             if not summary_posted:
@@ -1659,19 +1690,21 @@ class DiscordTurnLifecycle(OutputGate):
 
     async def _show_late_debit(self, debit: float) -> bool:
         """Edit a debit priced after the turn ended into the summary the turn posted."""
-        message, embed = self._summary_ref or self._summary_card, self._terminal_embed
-        if message is None or embed is None or embed.footer.text is None or self._thread_stopped():
+        message = self._summary_ref or self._summary_card
+        if message is None or self._summary is None or self._thread_stopped():
             return False
         self._state = dataclasses.replace(self._state, cost_str=format_cost(debit))
         await self._apply_balance()
-        footer = to_embed_data(self._state, now=self._terminal_at).footer
-        if footer is None:
+        summary = summary_line(to_embed_data(self._state, now=self._terminal_at))
+        if summary is None:
             return False
-        self._terminal_embed = embed = embed.copy().set_footer(text=footer)
-        # A card keeps the rest of its terminal render (content, view), which a repair re-sends.
+        self._summary = summary
+        if self._terminal_card is not None:
+            self._terminal_card = with_summary(self._terminal_body, summary)
+        # A card keeps the rest of its terminal render (view), which a repair re-sends.
         render: dict[str, Any] = {
             **self._card_writes.terminal.get(self._card_writes.key(message), {}),
-            "embeds": [embed],
+            **_card_write(with_summary(self._summary_body, summary)),
         }
         return await self._edit_message(
             message, terminal_override=True, recover_missing=False, **render
@@ -1685,21 +1718,22 @@ class DiscordTurnLifecycle(OutputGate):
         effort; the delivery error is what the caller reports.
         """
         card = self._card_message_ref
-        if card is None or self._terminal_embed is None or self._thread_stopped():
+        if card is None or self._terminal_card is None or self._thread_stopped():
             return
         try:
             restored = await self._edit_message(
                 card,
                 terminal_override=True,
                 recover_missing=False,
-                embeds=[self._terminal_embed],
                 view=None,
+                **_card_write(self._card_text(self._terminal_body, self._summary)),
             )
         except Exception:
             log.warning("turn.card_summary_restore_failed", exc_info=True)
             return
         if restored:
             self._summary_ref = self._card_message_ref
+            self._summary_body = self._card_text(self._terminal_body, None)
 
     @property
     def feedback_message_id(self) -> str | None:
@@ -1783,7 +1817,7 @@ class DiscordTurnLifecycle(OutputGate):
         label = "Something went wrong."
         body = "Send your message again." if self._in_dm else "@mention Daimon to try again."
         reason = request_id = None
-        # The notice is words on top of the red card, never a reason not to
+        # The notice is words on top of the error card, never a reason not to
         # draw it: if building it fails, the card keeps the plain fallback copy.
         try:
             reason = state.termination or termination_reason(err)
@@ -1808,11 +1842,11 @@ class DiscordTurnLifecycle(OutputGate):
         self._state = dataclasses.replace(self._state, notice=body, notice_title=label)
         await self._flush_terminal(mention=await self._asker_to_mention())
         if self._deferred_sealed_text:
+            body = f"{self._terminal_body}\n\n{_OUTPUT_COLLAPSED_NOTICE}"
             await self._edit_message(
                 self._message_ref,
-                content=_OUTPUT_COLLAPSED_NOTICE,
                 attachments=[self._overflow_file("\n\n".join(self._deferred_sealed_text))],
-                allowed_mentions=discord.AllowedMentions.none(),
+                **_card_write(self._card_text(body, self._summary)),
             )
         log.warning(
             "turn.terminal_failure",
@@ -1822,9 +1856,9 @@ class DiscordTurnLifecycle(OutputGate):
         )
 
     async def on_render(self, state: TurnState) -> None:
-        # Sole delivery path. Sealed answers first, then the embed
+        # Sole delivery path. Sealed answers first, then the card
         # flush -- matches on_terminal_success's existing order, so a sealed
-        # answer never trails behind an embed that already moved past it.
+        # answer never trails behind a card that already moved past it.
         if self._terminal or self._thread_stopped() or self._output_refused:
             return
         self._state = update_activity(self._state, state)
@@ -1853,8 +1887,8 @@ class DiscordTurnLifecycle(OutputGate):
             self._progress_resumes_at = self._clock() + _DEBOUNCE_S
             log.info("turn.progress_deferred", reason="audience_unconfirmed")
 
-    async def _discard_embed(self) -> None:
-        """Delete the embed this turn posted, if any, and forget it. Best effort."""
+    async def _discard_card(self) -> None:
+        """Delete the card this turn posted, if any, and forget it. Best effort."""
         if self._message_ref is None or self._delete is None or self._thread_stopped():
             return
         try:

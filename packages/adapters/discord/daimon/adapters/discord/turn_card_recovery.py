@@ -17,6 +17,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import structlog
+from daimon.adapters.discord.card import card_edit, notice_card
+from daimon.adapters.discord.embed import is_working_content, is_working_headline
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle, edit_recovered_card
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.stores.discord_message_admissions import finish_messages, release_unposted_messages
@@ -300,6 +302,30 @@ def turn_card_ids_from_message(message: discord.Message) -> frozenset[UUID]:
     return frozenset(turn_ids)
 
 
+#: The in-progress colour of turn cards posted as embeds, before cards lost their stripe.
+OLD_WORKING_COLOUR = 0x3498DB
+
+
+def is_working_card(message: discord.Message) -> bool:
+    """Whether ``message`` is a turn card still showing work in progress.
+
+    Two shapes: an old embed card (posted before the cards lost their stripe,
+    and still in flight at deploy) in the working colour with a working
+    headline, and today's plain card (`embed.card_content`). A finished
+    answer, a stop or error card, or a notice card is never one.
+    """
+    for embed in message.embeds:
+        title = embed.title or ""
+        colour = embed.colour.value if embed.colour is not None else None
+        if colour == OLD_WORKING_COLOUR and (
+            is_working_headline(title, markup=False)
+            or "Working on it" in title
+            or "Thinking" in title
+        ):
+            return True
+    return not message.embeds and is_working_content(message.content or "")
+
+
 async def find_turn_card_message(
     thread: discord.Thread,
     *,
@@ -542,10 +568,9 @@ async def _mark_card_interrupted(
             message_id=str(message.id),
             source="intent_recovery",
         )
-        embed = discord.Embed(
-            color=0xE74C3C,
+        card = notice_card(
+            "@mention Daimon with your request to try again.",
             title="Daimon restarted before this request finished." if restarted else "Stopped.",
-            description="@mention Daimon with your request to try again.",
         )
         if client is not None and message.webhook_id is not None:
             transport = DiscordPostTransport(
@@ -566,7 +591,7 @@ async def _mark_card_interrupted(
                 return await card.edit(**kwargs)
 
         if not await edit_recovered_card(
-            message, turn_id=intent_id, edit=edit_card, embed=embed, view=None
+            message, turn_id=intent_id, edit=edit_card, **card_edit(card)
         ):
             return False
         log.info(

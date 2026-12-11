@@ -6,8 +6,8 @@ for some signatures, so this module does NOT enable annotations futures.
 
 from typing import cast
 
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import require_registered_guild
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.workflow_cards import workflows_panel
 from daimon.core.platform_words import DESCRIPTIONS
@@ -32,7 +32,7 @@ class WorkflowsCog(commands.Cog):
         runtime = cast(DiscordRuntime, interaction.client.runtime)  # type: ignore[attr-defined]  # DaimonBot.runtime not on Bot type
         view, refusal = await workflows_panel(runtime.sessionmaker, runtime.settings, interaction)
         if view is None:
-            await interaction.followup.send(embed=build_notice_embed(refusal or ""), ephemeral=True)
+            await interaction.followup.send(view=notice_card(refusal or ""), ephemeral=True)
             return
         await interaction.followup.send(
             view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()

@@ -8,7 +8,7 @@ from daimon.adapters.discord.agent_setup.stale_picture import (
     STALE_CHANGE_ID,
     StalePictureChangeButton,
 )
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.core.discord_card import component_text
 
 _REFUSAL = "Custom pictures are turned off."
 
@@ -27,7 +27,8 @@ async def test_old_change_button_click_only_sends_the_refusal() -> None:
     with patch("daimon.core.stores.agent_avatars.replace_avatar") as replace_avatar:
         await item.callback(interaction)
 
-    interaction.response.send_message.assert_awaited_once_with(
-        embed=build_notice_embed(_REFUSAL), ephemeral=True
-    )
+    interaction.response.send_message.assert_awaited_once()
+    sent = interaction.response.send_message.await_args.kwargs
+    assert sent["ephemeral"] is True
+    assert "\n".join(component_text(sent["view"].to_components())) == _REFUSAL
     replace_avatar.assert_not_called()

@@ -245,15 +245,15 @@ def _text_channel(**allowed: bool) -> Any:
 @pytest.mark.parametrize(
     ("allowed", "expected"),
     [
-        ({"view_channel": True, "send_messages": True, "embed_links": True}, None),
-        ({"view_channel": True, "send_messages": True}, NEEDS_PERMISSIONS),
+        ({"view_channel": True, "send_messages": True}, None),
         ({"view_channel": True, "embed_links": True}, NEEDS_PERMISSIONS),
+        ({"send_messages": True, "embed_links": True}, NEEDS_PERMISSIONS),
     ],
 )
 async def test_post_blocker_when_permissions_vary_then_names_what_is_missing(
     allowed: dict[str, bool], expected: str | None
 ) -> None:
-    """View Channel, Send Messages and Embed Links are each required."""
+    """View Channel and Send Messages are each required; a card needs no Embed Links."""
     got = await post_blocker(_channel_bot(_text_channel(**allowed)), "1")
     assert got == expected, f"{allowed} reads as {expected}"
 

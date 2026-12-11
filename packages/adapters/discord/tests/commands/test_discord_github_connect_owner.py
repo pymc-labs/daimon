@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.discord.commands import github as github_command
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import agent_owners
@@ -79,6 +80,15 @@ async def _run(
     return interaction.followup.send
 
 
+def _link_url(card) -> str:
+    """The link button's URL inside the card's container."""
+    for part in card.to_components()[0]["components"]:
+        for button in part.get("components", []):
+            if button.get("url"):
+                return button["url"]
+    raise AssertionError("the card has no link button")
+
+
 @pytest.fixture
 async def people(db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]):
     tenant = await make_tenant(db_session, platform="discord", workspace_id=_GUILD)
@@ -120,7 +130,7 @@ async def test_an_owner_gets_a_link_for_their_agent_and_stays_a_member(
     send = await _run(monkeypatch, db_session_factory, tenant_id, user=user, agent="ResearchBot")
     kwargs = send.await_args.kwargs
     assert kwargs["ephemeral"] is True
-    assert kwargs["view"].children[0].url.startswith("https://mcp.test/oauth/github/connect/")
+    assert _link_url(kwargs["view"]).startswith("https://mcp.test/oauth/github/connect/")
     role, invitations = await _role_and_invitations(db_session_factory, accounts[user])
     assert role == Role.USER, "an owner is never promoted to admin"
     [invitation] = invitations
@@ -138,8 +148,8 @@ async def test_an_owner_is_refused_for_another_agent_and_a_member_for_any(
     tenant_id, accounts, _ = people
     for user, agent in ((1, "OtherBot"), (3, "ResearchBot")):
         send = await _run(monkeypatch, db_session_factory, tenant_id, user=user, agent=agent)
-        assert (
-            "Only an admin or an owner of this agent" in send.await_args.kwargs["embed"].description
+        assert "Only an admin or an owner of this agent" in "\n".join(
+            component_text(send.await_args.kwargs["view"].to_components())
         )
         role, invitations = await _role_and_invitations(db_session_factory, accounts[user])
         assert role == Role.USER and invitations == []
@@ -155,6 +165,6 @@ async def test_an_admin_is_still_promoted_and_may_connect_any_agent(
     send = await _run(
         monkeypatch, db_session_factory, tenant_id, user=4, agent="OtherBot", admin=True
     )
-    assert send.await_args.kwargs["view"].children[0].url
+    assert _link_url(send.await_args.kwargs["view"])
     role, invitations = await _role_and_invitations(db_session_factory, accounts[4])
     assert role == Role.ADMIN and len(invitations) == 1

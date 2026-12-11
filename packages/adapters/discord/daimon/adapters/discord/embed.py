@@ -1,20 +1,28 @@
-"""Pure embed state machine for Discord turn UX.
+"""Pure state machine and text layout for Discord's turn card.
 
 Converts EmbedEvents and the turn's content into EmbedState and EmbedData with
-zero I/O dependencies. The in-progress card's words come from
-`daimon.core.turn.status_lines`, shared with Slack; this module adds the
-Discord markup and the phase colors. No discord or anthropic imports.
+zero I/O dependencies, and lays EmbedData out as the card's message text. The
+in-progress card's words come from `daimon.core.turn.status_lines`, shared
+with Slack; this module adds the Discord markup. No discord or anthropic
+imports.
+
+The card is an ordinary message, not an embed and not a Components V2 card:
+it becomes the answer, and an answer must keep its link previews. So the whole
+card is message text within Discord's 2,000 characters: a bold headline, the
+quoted draft lines, the Plan and Details blocks, and one small `-# ` line for
+the time and money. A finished answer carries that line as its last line
+(`summary_line`), which is why answers split at `ANSWER_CHUNK_LIMIT`.
 """
 
 from __future__ import annotations
 
+import functools
+import itertools
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Final
 
-from daimon.adapters.discord.theme import (
-    COLOR_GREEN,
-    COLOR_IN_PROGRESS,
-    COLOR_RED,
-)
 from daimon.core.turn.card_state import (
     CardEvent as _CardEvent,
 )
@@ -50,41 +58,44 @@ EmbedEvent = _CardEvent
 
 @dataclass(frozen=True, slots=True)
 class EmbedData:
-    """Rendered embed data ready for Discord. No discord.py types."""
+    """The card's parts, ready to lay out as message text. No discord.py types.
+
+    ``title`` is the headline as plain words; ``headline`` is the same line in
+    Discord markup, as the card shows it. ``footer`` is the small last line,
+    already escaped for markdown.
+    """
 
     phase: TurnPhase
     title: str
     description: str
-    color: int
     footer: str | None
     plan: str | None = None
     details: str | None = None
-    notice: str | None = None
+    headline: str = ""
 
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
 
-_EMOJI_CROSS = "❌"  # ❌
-
-_PHASE_COLOR: dict[TurnPhase, int] = {
-    TurnPhase.THINKING: COLOR_IN_PROGRESS,
-    TurnPhase.TOOL_RUNNING: COLOR_IN_PROGRESS,
-    TurnPhase.DONE: COLOR_GREEN,
-    TurnPhase.ERROR: COLOR_RED,
-}
-
 _TERMINAL_PHASES = frozenset({TurnPhase.DONE, TurnPhase.ERROR})
+
+#: Discord caps a message's text at 2,000 characters.
+CONTENT_LIMIT: Final = 2000
+#: The summary line (`-# ` and the footer) never runs longer than this.
+SUMMARY_LINE_MAX: Final = 99
+#: An answer chunk leaves room for a line break and the summary line under it.
+ANSWER_CHUNK_LIMIT: Final = CONTENT_LIMIT - 1 - SUMMARY_LINE_MAX
+
+_NOTICE_MAX_CHARS = 950
+_TITLE_MAX_CHARS = 256
+_SUBTEXT = "-# "
+# The footer's words, after the subtext marker, so the line stays within its maximum.
+_FOOTER_MAX_CHARS = SUMMARY_LINE_MAX - len(_SUBTEXT)
 
 # ---------------------------------------------------------------------------
 # Pure functions
 # ---------------------------------------------------------------------------
-
-# Discord caps an embed description at 4,096 characters.
-_NOTICE_MAX_CHARS = 950
-# Discord caps an embed footer at 2,048 characters.
-_FOOTER_MAX_CHARS = 2048
 
 
 def _escape_markdown(text: str) -> str:
@@ -93,6 +104,22 @@ def _escape_markdown(text: str) -> str:
     for char in r"\`*_~|>[]()#":
         text = text.replace(char, f"\\{char}")
     return text
+
+
+def _one_line(text: str) -> str:
+    """``text`` on one line: a line break would end the small footer line early."""
+    return text.replace("\r", " ").replace("\n", " ")
+
+
+def _clip(text: str, limit: int) -> str:
+    """``text`` within ``limit``; a cut never leaves an escape hanging before the ellipsis."""
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip("\\") + "…"
+
+
+def _bold(word: str) -> str:
+    return f"**{word}**"
 
 
 def _code_lines(lines: tuple[str, ...]) -> str | None:
@@ -106,80 +133,178 @@ def to_embed_data(state: EmbedState, *, now: float | None = None) -> EmbedData:
     now: current monotonic time (pass time.monotonic() from caller).
     Terminal phases put name, time, cost and money left on one footer line.
     """
-    color = _PHASE_COLOR[state.phase]
-
     if state.phase in _TERMINAL_PHASES:
-        # Terminal turns drop the activity trail. The coloured edge signals
-        # outcome; the footer carries the numbers on one quiet line.
+        # Terminal turns drop the activity trail; the footer carries the
+        # numbers on one quiet line.
         elapsed = now - state.started_at if now is not None else 0
         numbers = format_summary(
             agent_name=None, elapsed_seconds=elapsed, cost=state.cost_str, left=state.balance_str
         )
-        # The name gives way so the numbers always fit the footer.
+        # The name gives way so the numbers always fit the footer line.
         room = _FOOTER_MAX_CHARS - len(numbers) - len(SUMMARY_GAP)
-        name = state.agent_name
-        if len(name) > room:
-            name = name[: room - 1] + "…"
+        name = _clip(_escape_markdown(_one_line(state.agent_name)), room) if room > 1 else ""
         footer = format_summary(
-            agent_name=name, elapsed_seconds=elapsed, cost=state.cost_str, left=state.balance_str
+            agent_name=name or None,
+            elapsed_seconds=elapsed,
+            cost=state.cost_str,
+            left=state.balance_str,
         )
         description = ""
         title = ""
-        notice_text: str | None = None
         if state.phase is TurnPhase.ERROR:
-            title = _escape_markdown(state.notice_title or "Something went wrong.")
+            title = _clip(
+                _escape_markdown(_one_line(state.notice_title or "Something went wrong.")),
+                _TITLE_MAX_CHARS,
+            )
             description = state.notice or "@mention Daimon to try again."
-            if state.notice:
-                description = state.notice
         return EmbedData(
             phase=state.phase,
             title=title,
             description=description,
-            color=color,
-            footer=None if state.footer_hidden else footer,
-            details=None,
-            notice=notice_text,
+            footer=None if state.footer_hidden else _clip(_one_line(footer), _FOOTER_MAX_CHARS),
         )
 
-    # In progress: one embed. The latest draft lines are the description; the
-    # plan and the tool lines ride the Plan and Details fields under it
-    # (`embed_fields`), each line inline code so their emoji look alike.
+    # In progress: the latest draft lines under the headline, then the plan
+    # and the tool lines (`embed_fields`), each line inline code so their
+    # emoji look alike.
     elapsed_seconds = now - state.started_at if now is not None and state.started_at else None
-    title = format_headline(
-        is_working=state.phase is TurnPhase.TOOL_RUNNING,
-        elapsed_seconds=elapsed_seconds,
-        bold=lambda word: word,
-        waiting=state.waiting,
-        timed=state.timed,
-    )
+
+    def headline(bold: Callable[[str], str]) -> str:
+        return format_headline(
+            is_working=state.phase is TurnPhase.TOOL_RUNNING,
+            elapsed_seconds=elapsed_seconds,
+            bold=bold,
+            waiting=state.waiting,
+            timed=state.timed,
+        )
+
     draft_lines = draft_log(state.earlier_drafts, state.text_preview)
+    model = _escape_markdown(_one_line(state.model_label))
     if state.timed:
-        footer = f"{state.model_label}{SUMMARY_GAP}/model to change" if state.model_label else None
+        footer = f"{model}{SUMMARY_GAP}/model to change" if model else None
     else:
         elapsed = format_duration(elapsed_seconds) if elapsed_seconds is not None else None
-        footer = SUMMARY_GAP.join(part for part in (elapsed, state.model_label) if part) or None
+        footer = SUMMARY_GAP.join(part for part in (elapsed, model) if part) or None
     return EmbedData(
         phase=state.phase,
-        title=title,
+        title=headline(lambda word: word),
+        headline=headline(_bold),
         description="\n".join(f"> {_escape_markdown(line)}" for line in draft_lines),
-        color=color,
-        footer=footer,
+        footer=_clip(footer, _FOOTER_MAX_CHARS) if footer else None,
         plan=_code_lines(state.plan_lines),
         details=_code_lines(state.tool_lines),
     )
 
 
 def embed_fields(data: EmbedData) -> list[tuple[str, str]]:
-    """The Plan and Details fields as ``(name, value)``, in `CARD_SECTIONS` order.
+    """The Plan and Details blocks as ``(name, value)``, in `CARD_SECTIONS` order.
 
-    Both stay well under Discord's 1,024-character field value: at most
-    ``MAX_PLAN_LINES`` and ``MAX_TOOL_LINES`` short lines.
+    Both stay short: at most ``MAX_PLAN_LINES`` and ``MAX_TOOL_LINES`` short lines.
     """
     return in_card_order(
         {
             "plan": (SECTION_LABELS["plan"], data.plan) if data.plan is not None else None,
             "tools": (SECTION_LABELS["tools"], data.details) if data.details is not None else None,
         }
+    )
+
+
+def summary_line(data: EmbedData) -> str | None:
+    """The small last line with the time and money, or None when there is none to show."""
+    return f"{_SUBTEXT}{data.footer}" if data.footer else None
+
+
+def with_summary(text: str, summary: str | None) -> str:
+    """``text`` with ``summary`` as its last line; an answer chunk leaves room for it."""
+    return "\n".join(part for part in (text, summary) if part)
+
+
+_DURATION = r"\d+s|\d+m \d+s|\d+h \d+m"
+_GAP = re.escape(SUMMARY_GAP)
+# A finished card's or answer's summary line: an optional name, the time, then the money.
+_SUMMARY_LINE = re.compile(
+    rf"\n?{re.escape(_SUBTEXT)}(?:[^\n]*{_GAP})?(?:{_DURATION})(?:{_GAP}[^\n]*)?\Z"
+)
+
+
+def without_summary_line(text: str) -> str:
+    """``text`` without the summary line a finished answer or card ends with.
+
+    The line is for the person reading the thread; an agent reading the thread
+    back sees the answer as it was written.
+    """
+    return _SUMMARY_LINE.sub("", text)
+
+
+def card_content(data: EmbedData) -> str:
+    """The whole card as message text, within `CONTENT_LIMIT`.
+
+    In progress: the bold headline, the quoted draft lines, the Plan and
+    Details blocks, and the small footer line. The headline and the footer
+    never give way; the oldest draft lines do first, then the last lines of
+    the blocks. Finished: the error's bold title and notice, or the body
+    (``Done.``, or nothing), over the summary line.
+    """
+    foot = summary_line(data)
+    if data.phase is TurnPhase.ERROR:
+        return with_summary(f"{_bold(data.title)}\n{data.description}", foot)
+    if data.phase is TurnPhase.DONE:
+        return with_summary(data.description, foot)
+    drafts = data.description.splitlines()
+    blocks = [
+        line for name, value in embed_fields(data) for line in (_bold(name), *value.split("\n"))
+    ]
+
+    def render() -> str:
+        return "\n".join([data.headline, *drafts, *blocks, *([foot] if foot else [])])
+
+    while len(render()) > CONTENT_LIMIT and drafts:
+        drafts.pop(0)
+    while len(render()) > CONTENT_LIMIT and blocks:
+        blocks.pop()
+    return render()
+
+
+def _headline_pattern(bold: Callable[[str], str]) -> re.Pattern[str]:
+    """Every headline `format_headline` draws with ``bold``, with or without its time."""
+    shapes: set[str] = set()
+    for waiting, is_working in itertools.product((False, True), repeat=2):
+        draw = functools.partial(format_headline, is_working=is_working, bold=bold, waiting=waiting)
+        shapes.add(re.escape(draw(elapsed_seconds=None)))
+        bare, zero = draw(elapsed_seconds=None, timed=True), draw(elapsed_seconds=0, timed=True)
+        gap = zero[len(bare) : len(zero) - len(format_duration(0))]
+        shapes.add(f"{re.escape(bare)}(?:{re.escape(gap)}(?:{_DURATION}))?")
+    return re.compile("|".join(sorted(shapes)))
+
+
+_HEADLINE = _headline_pattern(_bold)
+_PLAIN_HEADLINE = _headline_pattern(lambda word: word)
+_SECTION_HEADS = frozenset(_bold(label) for label in SECTION_LABELS.values())
+
+
+def is_working_headline(text: str, *, markup: bool = True) -> bool:
+    """Whether ``text`` is an in-progress card's headline; ``markup=False`` for plain words."""
+    return (_HEADLINE if markup else _PLAIN_HEADLINE).fullmatch(text) is not None
+
+
+def is_working_content(text: str) -> bool:
+    """Whether ``text`` is an in-progress card (`card_content`), never a finished answer.
+
+    The first line is a working headline and every other line is one the
+    in-progress card draws: a quoted draft, a block's name, an inline-code
+    line, or the small footer line. A ``-# name`` byline above the headline
+    (`fallback_name_prefix`, when the agent's webhook can't be used) is allowed.
+    """
+    lines = text.split("\n")
+    if len(lines) > 1 and lines[0].startswith(_SUBTEXT) and is_working_headline(lines[1]):
+        lines = lines[1:]
+    first, *rest = lines
+    return is_working_headline(first) and all(
+        not line
+        or line.startswith(("> ", _SUBTEXT))
+        or line in _SECTION_HEADS
+        or (len(line) >= 2 and line[0] == line[-1] == "`")
+        for line in rest
     )
 
 

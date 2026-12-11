@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from daimon.core.confirmation import (
     ToolRuleCardReference,
     prompt_for_tool_call,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.posted_controls.confirmation import (
     NOT_YOURS_MESSAGE,
     ConfirmationCardState,
@@ -41,6 +43,12 @@ _tool_rule_card_reference = partial(
     tool_key="linear/create_issue",
     server_url="https://example.test/mcp",
 )
+
+
+def _said(kwargs: Mapping[str, Any]) -> str:
+    """The words of the card a call sent; a card carries no content or embed."""
+    assert "embed" not in kwargs and "content" not in kwargs
+    return "\n".join(component_text(kwargs["view"].to_components()))
 
 
 def _prompt(*, expires_in: timedelta = timedelta(minutes=10)) -> ConfirmationPrompt:
@@ -112,7 +120,7 @@ async def test_tool_words_stay_literal_in_title_and_details(value: str, safe: st
     click = _interaction(999)
     await _buttons(view)[2].callback(click)
     kwargs = click.response.send_message.await_args.kwargs
-    assert click.response.send_message.await_args.kwargs["embed"].description == (f"File: {safe}")
+    assert _said(click.response.send_message.await_args.kwargs) == (f"File: {safe}")
     assert kwargs["ephemeral"] is True
     assert kwargs["allowed_mentions"].to_dict() == {"parse": []}
 
@@ -175,9 +183,9 @@ async def _post_and_click(
     stranger = _interaction(999)
     await (approve if choice == "approve" else deny).callback(stranger)
     stranger.response.send_message.assert_awaited_once()
-    assert stranger.response.send_message.await_args.kwargs[
-        "embed"
-    ].description == NOT_YOURS_MESSAGE.format(requester="<@111>")
+    assert _said(stranger.response.send_message.await_args.kwargs) == NOT_YOURS_MESSAGE.format(
+        requester="<@111>"
+    )
     assert stranger.response.send_message.await_args.kwargs["ephemeral"] is True
     assert stranger.response.send_message.await_args.kwargs["allowed_mentions"].users is False
     assert not waiting.done(), "a stranger's click answers nothing"
@@ -249,7 +257,7 @@ async def test_always_button_refuses_requester_without_admin_rights(
     monkeypatch.setattr(confirmation_module, "save_always_allow", save)
     click = _interaction(111)
     await _buttons(view)[2].callback(click)
-    assert click.followup.send.await_args.kwargs["embed"].description == (
+    assert _said(click.followup.send.await_args.kwargs) == (
         "Only an admin can allow this for everyone.\n"
         "Ask an admin, or use Approve for just this time."
     )
@@ -399,7 +407,7 @@ async def test_turn_cancel_after_always_settle_keeps_stopped_card(
     assert _texts(message.edit.await_args.kwargs["view"])[0] == "**Stopped**"
     assert interaction.edit_original_response.await_count == 1
     if save_result == "stale":
-        assert interaction.followup.send.await_args.kwargs["embed"].description.startswith(
+        assert _said(interaction.followup.send.await_args.kwargs).startswith(
             "Approved this time only."
         )
     else:
@@ -616,8 +624,8 @@ async def test_upload_card_and_details_are_scannable() -> None:
     await _buttons(view)[2].callback(click)
     click.response.send_message.assert_awaited_once()
     assert click.response.send_message.await_args.kwargs["ephemeral"] is True
-    assert click.response.send_message.await_args.kwargs["embed"].description == "Title: Bug"
-    assert "```" not in click.response.send_message.await_args.kwargs["embed"].description
+    assert _said(click.response.send_message.await_args.kwargs) == "Title: Bug"
+    assert "```" not in _said(click.response.send_message.await_args.kwargs)
 
 
 async def test_admin_confirmation_rechecks_each_click_before_settlement() -> None:
@@ -642,7 +650,7 @@ async def test_admin_confirmation_rechecks_each_click_before_settlement() -> Non
         denied = _interaction(111)
         await _buttons(view)[0].callback(denied)
         assert (
-            denied.response.send_message.await_args.kwargs["embed"].description
+            _said(denied.response.send_message.await_args.kwargs)
             == "Current admin permission required."
         )
         denied.response.edit_message.assert_not_awaited()
@@ -850,7 +858,7 @@ async def test_lead_details_send_max_escape_heavy_evidence_in_bounded_pages() ->
     click = _interaction(222)
     await _buttons(_lead_view(prompt))[-1].callback(click)
     click.response.defer.assert_awaited_once()
-    pages = [sent.kwargs["embed"].description for sent in click.followup.send.await_args_list]
+    pages = [_said(sent.kwargs) for sent in click.followup.send.await_args_list]
     assert 1 < len(pages) <= confirmation_module.DETAILS_MAX_PAGES
     assert all(len(page) <= confirmation_module.DETAILS_PAGE_LIMIT for page in pages)
     assert all(not page.endswith("\\") or page.endswith("\\\\") for page in pages)
@@ -871,7 +879,7 @@ async def test_lead_details_are_refused_to_a_clicker_who_cannot_read_the_lead() 
     prompt = _lead_prompt("Private enquirer evidence that must stay hidden.")
     click = _interaction(333)
     await _buttons(_lead_view(prompt, allowed=False))[-1].callback(click)
-    sent = [call.kwargs["embed"].description for call in click.followup.send.await_args_list]
+    sent = [_said(call.kwargs) for call in click.followup.send.await_args_list]
     assert sent == [confirmation_module.LEAD_DETAILS_REFUSED_MESSAGE]
     click.response.send_message.assert_not_awaited()
 
@@ -881,7 +889,7 @@ async def test_lead_details_without_a_reader_check_are_refused() -> None:
     card = build_confirmation_card(prompt, state="pending", token="tok_abcdefgh")
     click = _interaction(333)
     await _buttons(build_confirmation_view(card, prompt))[-1].callback(click)
-    sent = [call.kwargs["embed"].description for call in click.followup.send.await_args_list]
+    sent = [_said(call.kwargs) for call in click.followup.send.await_args_list]
     assert sent == [confirmation_module.LEAD_DETAILS_REFUSED_MESSAGE]
 
 
@@ -908,9 +916,7 @@ async def test_lead_details_reload_on_every_click_and_ignore_cached_prompt_lines
     for version in (1, 2):
         click = _interaction(222)
         await _buttons(view)[-1].callback(click)
-        assert click.followup.send.await_args.kwargs["embed"].description == (
-            f"live evidence v{version}"
-        )
+        assert _said(click.followup.send.await_args.kwargs) == (f"live evidence v{version}")
     assert load.await_count == 2
 
 
@@ -1013,8 +1019,10 @@ async def test_a_card_still_open_replies_once_mentioning_only_its_requester(monk
     answer = await discord_confirmation_hook(channel)(prompt)
     assert answer == "expired"
     (call,) = message.reply.await_args_list
-    assert call.args == (f"<@{prompt.requester_platform_user_id}>",)
-    assert call.kwargs["embed"].description == "This is still waiting for your click."
+    assert call.args == (), "a card carries no content: the mention rides in its text"
+    assert _said(call.kwargs) == (
+        f"<@{prompt.requester_platform_user_id}> This is still waiting for your click."
+    )
     mentions = call.kwargs["allowed_mentions"].to_dict()
     assert mentions.get("parse") == ["users"] and call.kwargs["mention_author"] is False
 

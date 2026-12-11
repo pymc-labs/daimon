@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import discord
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.post_transport import DiscordPostTransport
+from daimon.core.discord_card import component_text
 from daimon.core.turn.state import TurnState
 from discord.http import HTTPClient, MultipartParameters
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -85,7 +86,11 @@ class DiscordSurfaceCapture(SurfaceModel):
 
 
 def _embed_texts(payload: dict[str, Any]) -> tuple[str, ...]:
-    # Keep raw markdown and the payload; never substitute image pixels/alt text.
+    """The text of a message's embeds and of its card (a Components V2 container).
+
+    Daimon's own messages are cards; embeds stay readable for older payloads.
+    Keep raw markdown and the payload; never substitute image pixels/alt text.
+    """
     texts: list[str] = []
     for embed in payload.get("embeds", []):
         for key in ("author", "title", "description", "fields", "footer"):
@@ -103,6 +108,7 @@ def _embed_texts(payload: dict[str, Any]) -> tuple[str, ...]:
             elif isinstance(value, list):
                 for field in cast(list[dict[str, Any]], value):
                     texts.extend((str(field.get("name", "")), str(field.get("value", ""))))
+    texts.extend(component_text(payload.get("components") or []))
     return tuple(text for text in texts if text)
 
 

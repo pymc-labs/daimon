@@ -19,8 +19,8 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import structlog
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.document_versions import DocumentVersions
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.media.filenames import display_filename_for, sanitize_title
 from daimon.core.output_delivery import (
@@ -193,7 +193,7 @@ async def deliver_session_outputs(
             log.info("discord.output_delivery.skipped_already_posted", filename=name)
             return
         await thread.send(
-            embed=build_notice_embed(
+            view=notice_card(
                 render_oversize_notice(skipped, max_bytes=max_bytes, for_whom=mention)
             ),
             **attributed,
@@ -254,7 +254,7 @@ async def _notify_unavailable(
         return
     try:
         await thread.send(
-            embed=build_notice_embed(_ATTACH_NOTICE),
+            view=notice_card(_ATTACH_NOTICE),
             allowed_mentions=discord.AllowedMentions.none(),
         )
     except discord.HTTPException:

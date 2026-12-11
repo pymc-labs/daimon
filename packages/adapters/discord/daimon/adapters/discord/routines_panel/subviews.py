@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from daimon.adapters.discord import layout
-from daimon.adapters.discord.notice_card import build_notice_embed
-from daimon.adapters.discord.routines_panel.state import derive_state, state_label
+from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.routines_panel.state import state_label
+from daimon.core.routines import derive_glyph
 from daimon.core.stores.domain import RoutineRow
 
 import discord
@@ -22,7 +23,7 @@ def build_last_output_container(
     - hairline separator
     - fenced code block TextDisplay (truncated to ``_MAX_OUTPUT_CHARS``)
     """
-    glyph, _color = derive_state(routine)
+    glyph = derive_glyph(routine)
     label = routine.trigger_message.strip()[:60] or routine.id.hex[:8]
     subtext = f"{glyph} {state_label(glyph)}\n\n{label}"
 
@@ -67,7 +68,7 @@ class ViewLastOutputSubView(discord.ui.LayoutView):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:  # type: ignore[override]  # base uses broader Interaction[Client] type
         if interaction.user.id != self.allowed_user_id:
             await interaction.response.send_message(
-                embed=build_notice_embed("Only the person who opened this can use it."),
+                view=notice_card("Only the person who opened this can use it."),
                 ephemeral=True,
             )
             return False

@@ -102,7 +102,8 @@ Errors and notices are never hardcoded text in or beside the agent's reply:
 - A failure while a turn runs goes to the agent (`daimon.core.turn.agent_notices`,
   the turn controls), which decides whether and how to tell the person.
 - A failure that stops or prevents a turn, or happens with no turn running, is
-  the platform's error card (Discord embed, Slack blocks, Teams card), never plain text.
+  the platform's error card (a Discord card, or the stopped turn's own status
+  message; Slack blocks; a Teams card), never plain text beside the reply.
 - Any other message of Daimon's own (a confirmation, information, a pointer) is a
   neutral card. News the agent carries on from, like a hand-over, goes to the agent.
 

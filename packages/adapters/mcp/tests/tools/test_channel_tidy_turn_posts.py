@@ -28,6 +28,7 @@ from daimon.adapters.mcp.tools.discord._tidy import (
     _edit_message_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.channel_tidy import PER_TURN_LIMIT, record_turn_post
+from daimon.core.discord_card import card_message_body, component_text
 from daimon.core.stores.agent_posts import AgentPostRow, get_post
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
@@ -183,10 +184,38 @@ async def test_editing_a_turn_reply_replaces_the_text_and_clears_the_card(
     assert fake.messages[card]["embeds"] == [], "the stale card embed does not linger under it"
 
 
+async def test_editing_a_turn_card_that_became_a_notice_card_keeps_it_a_card(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], fake: Any
+) -> None:
+    world = await _world(committing_sessionmaker)
+    await _auto_thread(world)
+    card = await _turn_post(world, fake, card=True)
+    ended = card_message_body("Daimon restarted before this request finished.")
+    fake.messages[card].update(ended)  # what `end_card` and the restart check leave
+    auth, origin = await world.turn(thread=_THREAD)
+
+    await _edit_message_impl(
+        world.runtime,
+        auth,
+        channel_id=_THREAD,
+        message_id=card,
+        content="Summary: all items closed.",
+        origin_context_id=origin,
+    )
+
+    edited = fake.messages[card]
+    assert component_text(edited["components"]) == ["Summary: all items closed."], (
+        "Discord refuses plain text on a card, so the new words go into the card"
+    )
+    assert edited["content"] is None and edited["embeds"] == []
+
+
+@pytest.mark.parametrize("card", [False, True], ids=["answer", "card"])
 async def test_an_edit_that_replaces_a_turn_post_keeps_it_in_its_reply_group(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     fake: Any,
     monkeypatch: pytest.MonkeyPatch,
+    card: bool,
 ) -> None:
     """A deleted webhook makes the edit post anew; the new post still belongs to the turn."""
     from daimon.adapters.mcp.tools.discord import _post_transport
@@ -197,6 +226,8 @@ async def test_an_edit_that_replaces_a_turn_post_keeps_it_in_its_reply_group(
     fake.messages[old_id].update(
         webhook_id="900", application_id=_BOT, author=_user("900", bot=True)
     )
+    if card:  # a turn card `end_card` left as a card; its edit sends no content
+        fake.messages[old_id].update(card_message_body("Daimon restarted."))
     hook = MagicMock(spec=discord.Webhook)
     hook.id = 900
     hook.edit_message = AsyncMock(
@@ -217,6 +248,7 @@ async def test_an_edit_that_replaces_a_turn_post_keeps_it_in_its_reply_group(
     )
 
     assert result.message_id != old_id, "the edit went out as a new message"
+    assert fake.messages[result.message_id]["content"].endswith("\nfixed"), "with the new words"
     async with committing_sessionmaker() as session:
         new = await get_post(
             session,

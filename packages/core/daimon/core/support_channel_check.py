@@ -2,9 +2,9 @@
 
 Shells fetch the platform's facts (Discord permission bits, Slack's channel record, a
 Teams pick) and pass them in. The rules mirror what each chat adapter needs at post time:
-Discord needs View Channel, Send Messages and Embed Links; Slack needs the channel to
-exist and not be archived, and Daimon in a private one (a public channel is joined at post
-time); Teams needs the pick's team id and service URL.
+Discord needs View Channel and Send Messages (a card needs no Embed Links); Slack needs
+the channel to exist and not be archived, and Daimon in a private one (a public channel is
+joined at post time); Teams needs the pick's team id and service URL.
 """
 
 from __future__ import annotations
@@ -14,7 +14,6 @@ from typing import Final, Literal
 
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
-    DISCORD_EMBED_LINKS,
     DISCORD_SEND_MESSAGES,
     DISCORD_VIEW_CHANNEL,
 )
@@ -24,7 +23,6 @@ UNVERIFIED_DETAIL: Final = "Couldn't check. Try again."
 _DISCORD_NEEDS: Final = (
     (DISCORD_VIEW_CHANNEL, "View Channel"),
     (DISCORD_SEND_MESSAGES, "Send Messages"),
-    (DISCORD_EMBED_LINKS, "Embed Links"),
 )
 
 

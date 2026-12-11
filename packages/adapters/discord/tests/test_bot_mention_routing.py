@@ -21,6 +21,7 @@ import discord
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import ThreadNamingSettings
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid as _derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError, new_resolver_cache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
@@ -152,7 +153,9 @@ class TestAgentResolveMiss:
         mock_create_session.assert_not_called()
         mock_run_turn.assert_not_called()
         message.channel.send.assert_called_once()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        sent_text: str = message.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         assert sent_text == (
             "This channel's setup is out of date.\n\nAsk an admin to check `/agent-setup`."
         ), "should render the plain 'out of date' notice"
@@ -231,7 +234,9 @@ class TestPerMessageTenantResolution:
 
         mock_resolve_config.assert_not_called()
         message.channel.send.assert_awaited_once()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        sent_text: str = message.channel.send.await_args.kwargs["embed"].description  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.await_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         assert "setting up" in sent_text.lower(), "pending guild must reply 'setting up'"  # pyright: ignore[reportUnknownMemberType]
 
 
@@ -281,7 +286,7 @@ class TestNonReadySelfHealGate:
                 await release_status_update.wait()
             return result_
 
-        async def wait_for_background_status(*, embed: object) -> None:
+        async def wait_for_background_status(*, view: object) -> None:
             await asyncio.wait_for(status_update_open.wait(), timeout=2)
 
         async def finish_messages_during_status_update(
@@ -319,7 +324,9 @@ class TestNonReadySelfHealGate:
         )
         mock_reconcile.assert_awaited(), "failed guild must trigger a background re-seed"  # pyright: ignore[reportUnusedExpression]
         message.channel.send.assert_awaited_once()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        sent_text: str = message.channel.send.await_args.kwargs["embed"].description  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.await_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         assert "setting up" in sent_text.lower()  # pyright: ignore[reportUnknownMemberType]
         assert "failed" not in sent_text.lower(), "'failed' must never be shown to the user"  # pyright: ignore[reportUnknownMemberType]
 
@@ -361,7 +368,9 @@ class TestNonReadySelfHealGate:
         mock_reconcile.assert_awaited()
         mock_resolve_config.assert_not_called()
         message.channel.send.assert_awaited_once()  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-        sent_text: str = message.channel.send.await_args.kwargs["embed"].description  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.await_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportUnknownVariableType]
         assert "setting up" in sent_text.lower()  # pyright: ignore[reportUnknownMemberType]
 
 

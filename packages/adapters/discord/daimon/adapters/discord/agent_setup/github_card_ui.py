@@ -1,23 +1,27 @@
-"""Embeds for private GitHub status and request cards."""
+"""Cards for private GitHub status and request messages."""
 
 from __future__ import annotations
 
-from daimon.adapters.discord.theme import COLOR_AMBER, COLOR_BLURPLE, COLOR_GREEN, COLOR_RED
+from collections.abc import Sequence
+from typing import Any
+
+from daimon.adapters.discord.card import card_view
 
 import discord
 
 
-def github_embed(text: str, *, state: str = "info") -> discord.Embed:
+def github_card(
+    text: str, *, controls: Sequence[discord.ui.Item[Any]] = ()
+) -> discord.ui.LayoutView:
+    """``text``'s first line as the title, the rest as one named block.
+
+    The words carry the state ("Declined.", "Waiting for GitHub"); a card has
+    no colour to carry it.
+    """
     title, _, detail = text.partition("\n")
-    color = {
-        "waiting": COLOR_AMBER,
-        "success": COLOR_GREEN,
-        "danger": COLOR_RED,
-    }.get(state, COLOR_BLURPLE)
-    embed = discord.Embed(title=title[:256], color=color)
-    if detail:
-        if detail.startswith("Can: "):
-            embed.add_field(name="Can", value=detail.removeprefix("Can: ")[:1024], inline=False)
-        else:
-            embed.add_field(name="Details", value=detail[:1024], inline=False)
-    return embed
+    fields: list[tuple[str, str]] = []
+    if detail.startswith("Can: "):
+        fields.append(("Can", detail.removeprefix("Can: ")))
+    elif detail:
+        fields.append(("Details", detail))
+    return card_view(title=title, fields=fields, controls=controls)

@@ -14,13 +14,13 @@ from daimon.adapters.discord.agent_setup.github_removal import (
 )
 from daimon.adapters.discord.agent_setup.hydrate import load_roster_state
 from daimon.adapters.discord.agent_setup.roster_view import RosterView
+from daimon.adapters.discord.card import card_edit, notice_card
 from daimon.adapters.discord.checks import (
     is_guild_admin,
     require_registered_guild,
     resolve_tenant_for_interaction,
 )
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_identity import CUSTOM_PICTURES_OFF
@@ -84,7 +84,7 @@ class AgentSetupCog(commands.Cog):
     ) -> None:
         if _has_stale_picture_options(interaction):
             await interaction.response.send_message(
-                embed=build_notice_embed(CUSTOM_PICTURES_OFF), ephemeral=True
+                view=notice_card(CUSTOM_PICTURES_OFF), ephemeral=True
             )
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -100,7 +100,7 @@ class AgentSetupCog(commands.Cog):
             assert tenant_row is not None, "require_registered_guild guarantees a tenant row"
             if tenant_row.provision_status != "ready":
                 await interaction.edit_original_response(
-                    embed=build_notice_embed(_not_ready_message(tenant_row.provision_status)),
+                    **card_edit(notice_card(_not_ready_message(tenant_row.provision_status))),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
@@ -120,5 +120,5 @@ class AgentSetupCog(commands.Cog):
                 await send_pending_removal_notice(runtime, interaction, tenant_id=tenant_id)
         except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
             await interaction.followup.send(
-                embed=build_notice_embed(render_error(exc, request_id=rid)), ephemeral=True
+                view=notice_card(render_error(exc, request_id=rid)), ephemeral=True
             )

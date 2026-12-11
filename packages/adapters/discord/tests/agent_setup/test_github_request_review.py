@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 from daimon.adapters.discord.agent_setup import github_requests as module
 from daimon.core import github_request_decisions as decisions
+from daimon.core.discord_card import component_text
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.stores.github_access import InstallationLimitError
+
+
+def _said(kwargs: Mapping[str, Any]) -> str:
+    """The words of the card an edit or send carried; a card edit clears any embed."""
+    assert kwargs.get("embeds", []) == [] and "embed" not in kwargs
+    return "\n".join(component_text(kwargs["view"].to_components()))
 
 
 class _Sessions:
@@ -85,20 +95,20 @@ async def test_shared_review_requires_live_admin_and_returns_ephemeral_detail(
     interaction.edit_original_response = AsyncMock()
     runtime = SimpleNamespace(sessionmaker=_Sessions())
     assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
-    assert (
-        "Only a server admin"
-        in interaction.edit_original_response.await_args.kwargs["embed"].description
-    )
+    assert "Only a server admin" in _said(interaction.edit_original_response.await_args.kwargs)
     sync.assert_not_awaited()
     admin.return_value = True
     interaction.edit_original_response.reset_mock()
     assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
     interaction.response.defer.assert_awaited()
     sent = interaction.edit_original_response.await_args.kwargs
-    assert "private/connected" in sent["embed"].description
-    assert "private/unconnected" not in sent["embed"].description
-    assert "1 other repo(s) not connected yet" in sent["embed"].description
-    assert {button.label for button in sent["view"].children} >= {"Approve", "Decline"}
+    assert "private/connected" in _said(sent)
+    assert "private/unconnected" not in _said(sent)
+    assert "1 other repo(s) not connected yet" in _said(sent)
+    labels = {
+        item.label for item in sent["view"].walk_children() if isinstance(item, discord.ui.Button)
+    }
+    assert labels >= {"Approve", "Decline"}, "the decisions ride inside the private card"
     sync.assert_awaited_once()
 
 
@@ -230,12 +240,10 @@ async def test_uncached_member_decision_edits_requester_thread_card(
     interaction.response.defer.assert_awaited_once_with(thinking=False)
     interaction.response.edit_message.assert_not_awaited()
     if cap_error:
-        assert (
-            "Remove one first." in interaction.followup.send.await_args.kwargs["embed"].description
-        )
+        assert "Remove one first." in _said(interaction.followup.send.await_args.kwargs)
         interaction.edit_original_response.assert_not_awaited()
     else:
-        assert interaction.edit_original_response.await_args.kwargs["embed"] is not None
+        assert _said(interaction.edit_original_response.await_args.kwargs)
 
 
 @pytest.mark.asyncio
@@ -305,3 +313,41 @@ async def test_requester_link_defers_before_mint_and_card_resolution(
     assert await module.handle_request_card(interaction, runtime)  # type: ignore[arg-type]
     assert events == ["defer", "mint", "resolve", "followup"]
     interaction.response.send_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_requester_thread_card_is_edited_into_a_card_with_its_buttons_inside(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The asker's thread card (an embed before cards) becomes a card on its next edit."""
+    request_id, account_id = uuid.uuid4(), uuid.uuid4()
+    request = SimpleNamespace(
+        id=request_id, tenant_id=uuid.uuid4(), thread_id="200", requester_account_id=account_id
+    )
+    monkeypatch.setattr(module, "lookup_request", AsyncMock(return_value=request))
+    monkeypatch.setattr(
+        module, "get_delivery", AsyncMock(return_value=SimpleNamespace(message_id="42"))
+    )
+    thread = MagicMock(spec=discord.Thread)
+    card = thread.get_partial_message.return_value
+    card.edit = AsyncMock()
+    client = MagicMock()
+    client.fetch_channel = AsyncMock(return_value=thread)
+
+    await module.update_requester_card(
+        client,
+        SimpleNamespace(sessionmaker=_Sessions()),  # type: ignore[arg-type]
+        request_id,
+        text=decisions.WAITING.text,
+        can_cancel=True,
+    )
+
+    thread.get_partial_message.assert_called_once_with(42)
+    kwargs = card.edit.await_args.kwargs
+    assert decisions.WAITING.text.partition("\n")[0] in _said(kwargs)
+    (container,) = kwargs["view"].to_components()
+    assert container.get("accent_color") is None, "no stripe"
+    buttons = [i for i in kwargs["view"].walk_children() if isinstance(i, discord.ui.Button)]
+    assert [b.custom_id for b in buttons] == [f"github_request:{request_id}:cancel"], (
+        "the persistent button rides inside the card"
+    )

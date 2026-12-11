@@ -186,9 +186,10 @@ def answers(msg):
     ]
     card = msg.channel.send.return_value
     edited = [
-        call.kwargs["content"]
+        "private answer"
         for call in getattr(getattr(card, "edit", None), "await_args_list", [])
-        if call.kwargs.get("content") == "private answer"
+        # The answer is plain text; its cost footer rides on a `-# ` line below it.
+        if (call.kwargs.get("content") or "").split("\n-# ")[0] == "private answer"
     ]
     return sent + edited
 

@@ -4,7 +4,7 @@ Run by the bot's delivery poller next to the routine poster. The channel (or thr
 a channel too) must be in the workflow's own, live server, and the speaker (the run-as
 person, or the owner for a notice) must be able to post there themselves; a DM goes to
 the person core named. The rules every workflow post passes come from
-`daimon.core.workflows.delivery`. A notice is a red notice card; a result is markdown, with
+`daimon.core.workflows.delivery`. A notice is a notice card; a result is markdown, with
 only the people it tags pinged; its files go on its last message while they fit the upload
 limit together, the rest after it (`prepare_files`). An ask carries its buttons on its last message,
 opens its thread when asked to, and records where it landed; a reminder replies there and
@@ -22,7 +22,7 @@ from typing import cast
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.output_delivery import (
     DEFAULT_MAX_BYTES_PER_FILE,
     discord_file,
@@ -122,11 +122,9 @@ def _unplaceable(why: str, channel: object, **fields: object) -> str:
     return "destination_unavailable"
 
 
-def bot_lacks(
-    source: object, channel: object, *, threads: bool, files: bool, embeds: bool
-) -> list[str]:
+def bot_lacks(source: object, channel: object, *, threads: bool, files: bool) -> list[str]:
     """What the bot may not do in `channel` that the post needs: see, send, make threads,
-    attach files, embed links. `source` is the channel whose permissions apply."""
+    attach files. `source` is the channel whose permissions apply."""
     guild = getattr(channel, "guild", None)
     me = getattr(guild, "me", None)  # None before the bot is logged in
     if me is None or not isinstance(source, discord.TextChannel | discord.ForumChannel):
@@ -138,7 +136,6 @@ def bot_lacks(
         "send messages": perms.send_messages_in_threads if in_thread else perms.send_messages,
         "create threads": not threads or perms.create_public_threads,
         "attach files": not files or perms.attach_files,
-        "embed links": not embeds or perms.embed_links,
     }
     return [what for what, ok in needs.items() if not ok]
 
@@ -237,7 +234,6 @@ def make_discord_workflow_poster(
             channel,
             threads=post.title is not None or post.open_on is not None,
             files=bool(job_payload(post.row).files),
-            embeds=post.notice,
         )
         if lacking:
             log.warning("workflow.discord_bot_missing_permissions", lacks=lacking)
@@ -385,7 +381,7 @@ def make_discord_workflow_poster(
         )
         if post.notice:
             await channel.send(
-                embed=build_notice_embed(rendered.text, title=NOTICE_TITLE),
+                view=notice_card(rendered.text, title=NOTICE_TITLE),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return DeliveryOutcome(status="delivered")

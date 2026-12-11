@@ -5,7 +5,7 @@ from __future__ import annotations
 import anthropic
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_pins import request_pin_refusal
 from daimon.core.channel_backend import backend_refusal_causes
@@ -77,7 +77,7 @@ async def resolve_credential_target(
             causes=backend_refusal_causes(error),
         )
         await interaction.followup.send(
-            embed=build_notice_embed(
+            view=notice_card(
                 "I couldn't verify this agent. Nothing was saved; please try submitting again."
             ),
             ephemeral=True,
@@ -85,7 +85,7 @@ async def resolve_credential_target(
         return None
     if agent is None:
         await interaction.followup.send(
-            embed=build_notice_embed(
+            view=notice_card(
                 "This request's agent no longer exists. Nothing was saved. "
                 "Ask Daimon for a new request for the intended agent."
             ),
@@ -114,5 +114,5 @@ async def refuse_if_pinned_elsewhere(
         )
     if refusal is None:
         return False
-    await interaction.followup.send(embed=build_notice_embed(refusal), ephemeral=True)
+    await interaction.followup.send(view=notice_card(refusal), ephemeral=True)
     return True

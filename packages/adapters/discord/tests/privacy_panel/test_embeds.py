@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import discord
 import pytest
-from daimon.adapters.discord import theme
 from daimon.adapters.discord.privacy_panel.embeds import (
     build_deleted_state_container,
     build_post_delete_container,
@@ -27,8 +26,8 @@ def _make_result(**purge_kwargs: int) -> AccountPurgeResult:
     return AccountPurgeResult(db=PurgeReport(**purge_kwargs))
 
 
-def test_post_delete_container_is_green() -> None:
-    """Post-delete container must have green accent (D-COLOR-01)."""
+def test_post_delete_container_has_no_stripe() -> None:
+    """No accent colour: "Account deleted" says the outcome."""
     result = AccountPurgeResult(
         db=PurgeReport(
             routines=2,
@@ -40,10 +39,7 @@ def test_post_delete_container_is_green() -> None:
         )
     )
     container = build_post_delete_container(result)
-    assert container.accent_colour == theme.COLOR_GREEN, (
-        f"Post-delete container accent must be brand green 0x{theme.COLOR_GREEN:06X};"
-        f" got {container.accent_colour}"
-    )
+    assert container.accent_colour is None, "a Daimon card draws no stripe; the title says it"
 
 
 def test_post_delete_container_header_starts_with_deleted() -> None:
@@ -212,13 +208,9 @@ def test_post_delete_container_carveout_github_grant_always_present() -> None:
     )
 
 
-def test_deleted_state_container_is_grey() -> None:
-    """Deleted-state container must have greyple accent (D-COLOR-01)."""
+def test_deleted_state_container_has_no_stripe() -> None:
     container = build_deleted_state_container("carlos")
-    assert container.accent_colour == theme.COLOR_GREYPLE, (
-        f"Deleted-state accent must be greyple 0x{theme.COLOR_GREYPLE:06X};"
-        f" got {container.accent_colour}"
-    )
+    assert container.accent_colour is None, "a Daimon card draws no stripe"
 
 
 def test_deleted_state_container_has_no_account_copy() -> None:

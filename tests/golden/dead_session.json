@@ -429,17 +429,10 @@
       "payload": {
         "args": [],
         "kwargs": {
-          "embeds": [
-            {
-              "color": 3447003,
-              "flags": 0,
-              "footer": {
-                "text": "0s\u2003\u2003Sonnet 4.6"
-              },
-              "title": "Working on it\u2026",
-              "type": "rich"
-            }
-          ],
+          "allowed_mentions": {
+            "parse": []
+          },
+          "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
           "view": [
             {
               "components": [
@@ -689,16 +682,11 @@
       "payload": {
         "args": [],
         "kwargs": {
-          "embeds": [
-            {
-              "color": 5763719,
-              "flags": 0,
-              "footer": {
-                "text": "test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
-              },
-              "type": "rich"
-            }
-          ],
+          "allowed_mentions": {
+            "parse": []
+          },
+          "content": "-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
+          "embeds": [],
           "view": null
         },
         "receiver": {
@@ -716,17 +704,8 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "Hello from the agent!",
-          "embeds": [
-            {
-              "color": 5763719,
-              "flags": 0,
-              "footer": {
-                "text": "test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
-              },
-              "type": "rich"
-            }
-          ],
+          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
+          "embeds": [],
           "view": null
         },
         "receiver": {

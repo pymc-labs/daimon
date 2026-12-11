@@ -13,9 +13,9 @@ import discord
 import pytest
 from daimon.adapters.discord.commands import direct_messages as dm_module
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
-from daimon.adapters.discord.theme import COLOR_RED
 from daimon.core.authz import AgentRef
 from daimon.core.defaults.provisioning import provision_tenant
+from daimon.core.discord_card import component_text
 from daimon.core.dm_access import DmAgent
 from daimon.core.stores import web_audit
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
@@ -72,10 +72,12 @@ async def test_dm_policy_replies_use_server_words(
     await cog.dm.callback.__wrapped__(cog, interaction, action)  # pyright: ignore[reportFunctionMemberAccess]
     sent = interaction.followup.send.await_args
     if admin:
-        assert sent.kwargs["embed"].description == expected
+        assert "\n".join(component_text(sent.kwargs["view"].to_components())) == expected
     else:
-        assert sent.args == () and sent.kwargs["embed"].description == expected
-        assert sent.kwargs["embed"].color.value == COLOR_RED
+        assert (
+            sent.args == ()
+            and "\n".join(component_text(sent.kwargs["view"].to_components())) == expected
+        )
     assert sent.kwargs["ephemeral"] is True
     assert save.await_count == (1 if admin else 0)
 
@@ -118,7 +120,9 @@ async def test_dm_me_agent_goes_through_the_default_agent_writer_and_is_audited(
 
     interaction = _admin_interaction(runtime)
     await call(cog, interaction, "agent", "nobody")
-    refusal = interaction.followup.send.await_args.kwargs["embed"].description
+    refusal = "\n".join(
+        component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
+    )
     assert "nobody" in refusal, f"an unknown agent is refused, as elsewhere: {refusal}"
     async with db_session_factory() as session:
         assert await get_dm_agent_name(session, tenant_id=result.tenant_id) is None
@@ -164,8 +168,9 @@ async def test_dm_from_somewhere_without_history_is_a_red_card() -> None:
     cog = DirectMessageCog(MagicMock())
     await cog.dm.callback.__wrapped__(cog, interaction, "move")  # pyright: ignore[reportFunctionMemberAccess]
     sent = interaction.followup.send.await_args
-    assert sent.kwargs["embed"].color.value == COLOR_RED
-    assert sent.kwargs["embed"].description.startswith("You can't start a private conversation")
+    assert "\n".join(component_text(sent.kwargs["view"].to_components())).startswith(
+        "You can't start a private conversation"
+    )
 
 
 async def _no_history(*, limit: int) -> AsyncIterator[discord.Message]:
@@ -228,13 +233,18 @@ async def test_dm_from_a_thread_admits_and_records_its_parent_channel(
         "admitted against the thread's parent channel"
     )
     if over_budget:
-        reply = interaction.followup.send.await_args.kwargs["embed"].description
+        reply = "\n".join(
+            component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
+        )
         assert reply == _OVER_BUDGET, "the member is told why"
         start_dm.assert_not_awaited()
         member.create_dm.assert_not_awaited()
     else:
         assert (
-            interaction.followup.send.await_args.kwargs["embed"].description == "Ready in your DMs."
+            "\n".join(
+                component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
+            )
+            == "Ready in your DMs."
         ), "a channel within its budget opens the DM"
         assert start_dm.await_args.kwargs["source_channel_id"] == str(_PARENT), (
             "the DM records its source channel"
@@ -294,7 +304,9 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
 
     await cog.on_message(message)
 
-    reply = message.channel.send.await_args.kwargs["embed"].description
+    reply = "\n".join(
+        component_text(message.channel.send.await_args.kwargs["view"].to_components())
+    )
     assert reply == _OVER_BUDGET, "the member is told why the DM stopped"
     assert bot.turn_queue.in_flight() == 0, "the slot is returned"
 

@@ -35,15 +35,16 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.card import card_rows, card_view, notice_card
 from daimon.adapters.discord.feedback_button import FeedbackButton
 from daimon.adapters.discord.feedback_modal import support_channel_for
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.post_transport import DiscordPostTransport, known_webhook_ids
 from daimon.adapters.discord.support_escalation import (
     AnswerOrigin,
@@ -75,10 +76,7 @@ from daimon.core.support import (
     ended_text,
     offer_refusal,
 )
-from daimon.core.support_escalation import (
-    ALREADY_REQUESTED,
-    is_escalation_reaction,
-)
+from daimon.core.support_escalation import is_escalation_reaction
 from sqlalchemy.exc import SQLAlchemyError
 
 import discord
@@ -88,39 +86,47 @@ log = structlog.get_logger()
 _WEBHOOK_LOOKUP_TTL_SECONDS = 600
 
 
-def feedback_prompt_embed(link: str, *, shared: bool = False) -> discord.Embed:
-    embed = discord.Embed(
+def feedback_prompt_card(
+    link: str, *, shared: bool = False, controls: Sequence[discord.ui.Item[Any]] = ()
+) -> discord.ui.LayoutView:
+    """The DM after a down-vote: which answer, who sees the feedback, and its button."""
+    return card_view(
+        f"What went wrong with [this answer]({link})?",
         title="Feedback",
-        description=f"What went wrong with [this answer]({link})?",
-        colour=discord.Colour.blurple(),
+        fields=[
+            (
+                "Shared with support team",
+                "Support gets your feedback and a link to the answer, not the answer itself.",
+            )
+        ]
+        if shared
+        else (),
+        controls=controls,
     )
-    if shared:
-        embed.add_field(
-            name="Shared with support team",
-            value="Support gets your feedback and a link to the answer, not the answer itself.",
-            inline=False,
-        )
-    return embed
 
 
-def _prompt_embed(link: str, footer: str | None) -> discord.Embed:
-    embed = discord.Embed(
+def _prompt_card(
+    link: str, footer: str | None, controls: Sequence[discord.ui.Item[Any]] = ()
+) -> discord.ui.LayoutView:
+    return card_view(
+        f"Need help with [this answer]({link})?",
         title="Ask a person",
-        description=f"Need help with [this answer]({link})?",
-        colour=discord.Colour.blurple(),
+        footer=footer,
+        controls=controls,
     )
-    if footer:
-        embed.set_footer(text=footer)
-    return embed
 
 
-def support_prompt_embed(link: str, *, remaining: int) -> discord.Embed:
-    return _prompt_embed(link, f"{remaining} {'request' if remaining == 1 else 'requests'} left")
+def support_prompt_card(
+    link: str, *, remaining: int, controls: Sequence[discord.ui.Item[Any]] = ()
+) -> discord.ui.LayoutView:
+    return _prompt_card(
+        link, f"{remaining} {'request' if remaining == 1 else 'requests'} left", controls
+    )
 
 
 def support_offer(
     origin: AnswerOrigin, view: LimitView, *, asked: AbstractSet[str] = frozenset()
-) -> tuple[discord.Embed, discord.ui.View] | str:
+) -> discord.ui.LayoutView | str:
     """The direct message an escalate reaction sends: a menu, the note button, or why not."""
     if not view.active:
         return ended_text(view, now=datetime.now(UTC))
@@ -128,19 +134,19 @@ def support_offer(
         return refused
     if view.menu is not None:
         return menu_message(origin, view)
+    # Persistent: the button dispatches by its custom_id (`SupportEscalateButton`).
+    controls = card_rows(
+        [
+            SupportEscalateButton(
+                guild_id=origin.guild_id, channel_id=origin.channel_id, message_id=origin.message_id
+            )
+        ]
+    )
     available = view.available
     if view.charged_to == "default" and available is not None:
-        embed = support_prompt_embed(origin.link, remaining=int(available))
-    else:
-        footer = EXEMPT_OFFER if view.exempt else balance_text(view.balance, view.period)
-        embed = _prompt_embed(origin.link, footer)
-    button: discord.ui.View = discord.ui.View(timeout=None)
-    button.add_item(
-        SupportEscalateButton(
-            guild_id=origin.guild_id, channel_id=origin.channel_id, message_id=origin.message_id
-        )
-    )
-    return embed, button
+        return support_prompt_card(origin.link, remaining=int(available), controls=controls)
+    footer = EXEMPT_OFFER if view.exempt else balance_text(view.balance, view.period)
+    return _prompt_card(origin.link, footer, controls)
 
 
 # Cap on the per-process memo of resolved author verdicts. The fallback is
@@ -491,11 +497,7 @@ class FeedbackReactionCog(commands.Cog):
             user = self._bot.get_user(payload.user_id)
             if user is None:
                 user = await self._bot.fetch_user(payload.user_id)
-            if isinstance(offer, str):
-                neutral = offer.startswith(ALREADY_REQUESTED)
-                await user.send(embed=build_notice_embed(offer, neutral=neutral))
-            else:
-                await user.send(embed=offer[0], view=offer[1])
+            await user.send(view=notice_card(offer) if isinstance(offer, str) else offer)
         except discord.HTTPException as exc:
             # Closed DMs are the common case and there is no other channel to
             # reach this person on. Nothing has been spent, so this costs them
@@ -526,10 +528,9 @@ class FeedbackReactionCog(commands.Cog):
             f"https://discord.com/channels/{payload.guild_id or '@me'}"
             f"/{payload.channel_id}/{payload.message_id}"
         )
-        # A live View exists only to carry the item onto the wire -- dispatch
+        # The card exists only to carry the item onto the wire -- dispatch
         # happens via class registration (FeedbackButton), never this instance.
-        view: discord.ui.View = discord.ui.View(timeout=None)
-        view.add_item(FeedbackButton(feedback_id=str(feedback_id)))
+        controls = card_rows([FeedbackButton(feedback_id=str(feedback_id))])
         try:
             user = self._bot.get_user(payload.user_id)
             if user is None:
@@ -544,7 +545,7 @@ class FeedbackReactionCog(commands.Cog):
                 )
                 is not None
             )
-            await user.send(embed=feedback_prompt_embed(link, shared=shared), view=view)
+            await user.send(view=feedback_prompt_card(link, shared=shared, controls=controls))
         except discord.HTTPException as exc:
             # discord.Forbidden (closed DMs) is the common case -- there is no
             # other channel to reach this person on, so this must never raise.

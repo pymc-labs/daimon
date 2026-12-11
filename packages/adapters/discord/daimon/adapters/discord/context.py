@@ -14,7 +14,9 @@ from xml.sax.saxutils import escape, quoteattr
 
 import structlog
 from daimon.adapters.discord.button_message import ButtonMessage
+from daimon.adapters.discord.embed import without_summary_line
 from daimon.adapters.discord.vision import is_oversized_image, is_vision_image_attachment
+from daimon.core.discord_card import component_text
 from daimon.core.features.model_input import CHANNEL_BACKFILL
 from daimon.core.media.vision import MAX_VISION_IMAGE_DIMENSION
 from daimon.core.turn_keys import render_keys_element
@@ -135,12 +137,13 @@ def _reply_target_id(msg: discord.Message) -> int | None:
 
 
 def _embed_text(msg: discord.Message | discord.MessageSnapshot) -> str:
-    """Title and description text of ``msg``'s embeds.
+    """The text of a Daimon card in ``msg``: its card's text displays, or an older embed's.
 
-    A bot answer or status card is an embed with no message text; without this a
-    reply to it would show the agent an empty message.
+    A Daimon card has no message text: today it is a Components V2 card, and
+    before that it was an embed's title and description. Without this a reply
+    to one would show the agent an empty message.
     """
-    parts: list[str] = []
+    parts = component_text(getattr(msg, "components", None) or [])
     for embed in msg.embeds:
         for piece in (embed.title, embed.description):
             if isinstance(piece, str) and piece.strip():
@@ -436,6 +439,8 @@ def _render_message(
         + (f" reply_to={quoteattr(str(reply_to))}" if reply_to is not None else "")
     )
     text = _strip_bot_mention(msg.content, bot_user_id, bot_display_name=bot_display_name)
+    if msg.author.bot:
+        text = without_summary_line(text)
     if not text.strip():
         text = _embed_text(msg)
     if max_content_chars is not None and len(text) > max_content_chars:

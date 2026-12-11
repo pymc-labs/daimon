@@ -21,6 +21,7 @@ import structlog.testing
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
+from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
@@ -31,6 +32,11 @@ from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def _words(card: discord.ui.LayoutView) -> str:
+    """A card's text, as a reader sees it."""
+    return "\n".join(component_text(card.to_components()))
 
 
 def _make_runtime(
@@ -133,9 +139,9 @@ async def test_seed_flips_ready_when_report_succeeds_and_default_agent_resolves(
     assert tr is not None and tr.provision_status == "ready", (
         "a non-failing report with the default agent present on MA must flip to ready"
     )
-    posted_embed = guild.system_channel.send.await_args.kwargs["embed"]
-    assert posted_embed.title == "👋 Daimon is ready", "the ready embed is posted when ready"
-    assert "credit" not in (posted_embed.description or ""), "no credit, no credit line"
+    posted_embed = _words(guild.system_channel.send.await_args.kwargs["view"])
+    assert "👋 Daimon is ready" in posted_embed, "the ready embed is posted when ready"
+    assert "credit" not in posted_embed, "no credit, no credit line"
 
 
 async def test_seed_flips_failed_when_default_agent_missing_from_ma(
@@ -166,8 +172,8 @@ async def test_seed_flips_failed_when_default_agent_missing_from_ma(
         "a non-failing report whose configured default agent is absent from MA "
         "must NOT flip to ready"
     )
-    posted_embed = guild.system_channel.send.await_args.kwargs["embed"]
-    assert posted_embed.title == "⚠️ Setup hit a snag", (
+    posted_embed = _words(guild.system_channel.send.await_args.kwargs["view"])
+    assert "⚠️ Setup hit a snag" in posted_embed, (
         "the snag embed (not the ready embed) must be posted when the default agent is missing"
     )
     missing_events = [e for e in logs if e["event"] == "guild_seed_default_agent_missing"]
@@ -217,8 +223,8 @@ async def test_seed_flips_failed_when_report_fails_regardless_of_roster(
     assert tr is not None and tr.provision_status == "failed", (
         "a failing report must flip to failed, unchanged from prior behavior"
     )
-    posted_embed = guild.system_channel.send.await_args.kwargs["embed"]
-    assert posted_embed.title == "⚠️ Setup hit a snag"
+    posted_embed = _words(guild.system_channel.send.await_args.kwargs["view"])
+    assert "⚠️ Setup hit a snag" in posted_embed
     assert list_calls == 0, (
         "a failing report already determines the outcome; the roster lookup must be skipped"
     )
@@ -293,9 +299,9 @@ async def test_seed_stays_ready_without_promo_line_when_promo_lookup_fails(
     assert tr is not None and tr.provision_status == "ready", (
         "a failed promo lookup must not flip a ready guild to failed"
     )
-    posted_embed = guild.system_channel.send.await_args.kwargs["embed"]
-    assert posted_embed.title == "👋 Daimon is ready", "the ready embed must still be posted"
-    assert "promo" not in (posted_embed.description or ""), "the promo line should be left out"
+    posted_embed = _words(guild.system_channel.send.await_args.kwargs["view"])
+    assert "👋 Daimon is ready" in posted_embed, "the ready embed must still be posted"
+    assert "promo" not in posted_embed, "the promo line should be left out"
 
 
 async def test_seed_keeps_ready_tenant_ready_when_reconcile_report_fails(
@@ -407,8 +413,8 @@ async def test_seed_ma_error_during_roster_check_flips_failed_via_existing_bound
         "an API error from the roster lookup must flip status to failed via the "
         "existing typed except clause"
     )
-    posted_embed = guild.system_channel.send.await_args.kwargs["embed"]
-    assert posted_embed.title == "⚠️ Setup hit a snag"
+    posted_embed = _words(guild.system_channel.send.await_args.kwargs["view"])
+    assert "⚠️ Setup hit a snag" in posted_embed
 
 
 def _guild_with_welcome_message(guild_id: int) -> tuple[MagicMock, MagicMock]:
@@ -450,11 +456,11 @@ async def test_seed_edits_the_setting_up_message_into_the_ready_message(
     await _seed_after_welcome(bot, tenant_id, guild, report=ApplyReport())
 
     guild.system_channel.send.assert_awaited_once()
-    setting_up = guild.system_channel.send.await_args.kwargs["embed"]
-    assert setting_up.description == "Getting ready. This takes a moment."
+    setting_up = _words(guild.system_channel.send.await_args.kwargs["view"])
+    assert "Getting ready. This takes a moment." in setting_up
     message.edit.assert_awaited_once()
-    ready = message.edit.await_args.kwargs["embed"]
-    assert ready.title == "👋 Daimon is ready"
+    ready = _words(message.edit.await_args.kwargs["view"])
+    assert "👋 Daimon is ready" in ready
 
 
 async def test_ready_message_names_credit_when_the_tenant_has_some(
@@ -473,7 +479,7 @@ async def test_ready_message_names_credit_when_the_tenant_has_some(
 
     await _seed_after_welcome(bot, tenant_id, guild, report=ApplyReport())
 
-    description = message.edit.await_args.kwargs["embed"].description
+    description = "\n".join(component_text(message.edit.await_args.kwargs["view"].to_components()))
     assert "You have $10.00 of credit. Each answer shows what's left." in description
 
 
@@ -493,8 +499,8 @@ async def test_ready_message_is_posted_fresh_when_the_welcome_cannot_be_edited(
     await _seed_after_welcome(bot, tenant_id, guild, report=ApplyReport())
 
     assert guild.system_channel.send.await_count == 2, "the ready message is posted instead"
-    ready = guild.system_channel.send.await_args.kwargs["embed"]
-    assert ready.title == "👋 Daimon is ready"
+    ready = _words(guild.system_channel.send.await_args.kwargs["view"])
+    assert "👋 Daimon is ready" in ready
 
 
 async def test_snag_edits_the_setting_up_message_too(
@@ -514,4 +520,4 @@ async def test_snag_edits_the_setting_up_message_too(
     await _seed_after_welcome(bot, tenant_id, guild, report=failing)
 
     guild.system_channel.send.assert_awaited_once()
-    assert "snag" in message.edit.await_args.kwargs["embed"].title.lower()
+    assert "snag" in _words(message.edit.await_args.kwargs["view"]).lower()

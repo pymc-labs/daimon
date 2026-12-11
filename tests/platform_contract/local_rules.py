@@ -21,6 +21,7 @@ from .registry import Built
 Rule = Callable[[Built], list[str]]
 
 SLACK_OPTION_TEXT_LIMIT = 75
+IS_COMPONENTS_V2 = 1 << 15
 
 
 def _walk(node: Any, path: str = "$") -> Iterator[tuple[str, dict[str, Any]]]:
@@ -161,6 +162,23 @@ def discord_unique_custom_ids(built: Built) -> list[str]:
     return [f"duplicate custom_id {value!r} at {paths}" for value, paths in _duplicates(custom_ids)]
 
 
+def discord_cards_draw_no_stripe(built: Built) -> list[str]:
+    """Daimon's Discord messages carry no embed and no accent colour: either draws a stripe.
+
+    A V2 card also may not carry `content` or `embeds`; Discord rejects them with the flag.
+    """
+    problems = [
+        f"accent colour at {path}"
+        for path, node in _walk(built.payload)
+        if node.get("accent_color") is not None
+    ]
+    if built.payload.get("embeds"):
+        problems.append("message carries an embed")
+    if built.payload.get("flags", 0) & IS_COMPONENTS_V2 and built.payload.get("content"):
+        problems.append("a Components V2 card carries content")
+    return problems
+
+
 SLACK_RULES: tuple[Rule, ...] = (
     slack_unique_ids,
     slack_input_elements_have_action_id,
@@ -169,7 +187,7 @@ SLACK_RULES: tuple[Rule, ...] = (
     slack_button_urls_are_http,
     slack_message_has_no_top_level_text,
 )
-DISCORD_RULES: tuple[Rule, ...] = (discord_unique_custom_ids,)
+DISCORD_RULES: tuple[Rule, ...] = (discord_unique_custom_ids, discord_cards_draw_no_stripe)
 
 
 def check(built: Built) -> list[str]:

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from daimon.adapters.discord.commands.memory import MemoryCog
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.testing.factories import make_tenant
@@ -143,7 +144,7 @@ async def test_memory_empty_state(db_session, db_session_factory) -> None:
     await cog.memory.callback(cog, interaction, path=None)
 
     sent = interaction.followup.send.call_args
-    text = sent.kwargs["embed"].description
+    text = "\n".join(component_text(sent.kwargs["view"].to_components()))
     assert "no memory to show here." in text.lower()
 
 
@@ -164,7 +165,9 @@ async def test_memory_hides_an_agent_isolation_keeps_out(db_session, db_session_
 
     await cog.memory.callback(cog, interaction, path=None)
 
-    text = interaction.followup.send.call_args.kwargs["embed"].description
+    text = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "no memory to show here." in text.lower(), "the deployment default answers elsewhere too"
 
 
@@ -209,7 +212,11 @@ async def _say(runtime, *, user_id: int, path: str | None) -> str:
     sent = interaction.followup.send.call_args
     assert sent.kwargs.get("ephemeral") is True
     # Memory itself is plain text; Daimon's own words come as a card.
-    return sent.args[0] if sent.args else sent.kwargs["embed"].description
+    return (
+        sent.args[0]
+        if sent.args
+        else "\n".join(component_text(sent.kwargs["view"].to_components()))
+    )
 
 
 async def test_memory_mine_shows_only_the_invokers_own_personal_memory(
@@ -286,8 +293,10 @@ async def _hold_channel(db_session, runtime, *, shared_files: dict[str, str]) ->
 
 def _sent_text(interaction: MagicMock) -> str:
     sent = interaction.followup.send.call_args
-    embed = sent.kwargs.get("embed")
-    return embed.description if embed is not None else sent.args[0]
+    view = sent.kwargs.get("view")
+    if view is None:
+        return sent.args[0]
+    return "\n".join(component_text(view.to_components()))
 
 
 async def test_memory_in_a_shared_channel_shows_the_channel_store_not_the_agent_wide_one(

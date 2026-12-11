@@ -13,6 +13,7 @@ from daimon.adapters.discord.agent_setup.roster_view import RosterView
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import Settings
+from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import DeploymentDefault
@@ -126,9 +127,11 @@ async def test_setup_entry_binds_exact_target_before_ready_without_a_billed_turn
                 thread_id="333",
             )
         assert binding is not None, "the binding must be committed before the opener is visible"
-        assert (
-            "specialist" in kwargs["embed"].description and "<@123>" in kwargs["embed"].description
-        ), "opener names target and reply mention"
+        assert "specialist" in "\n".join(
+            component_text(kwargs["view"].to_components())
+        ) and "<@123>" in "\n".join(component_text(kwargs["view"].to_components())), (
+            "opener names target and reply mention"
+        )
 
     thread.send = AsyncMock(side_effect=send_opener)
     view = RosterView(state, runtime=runtime, allowed_user_id=42)
@@ -161,9 +164,9 @@ async def test_setup_entry_binds_exact_target_before_ready_without_a_billed_turn
         assert binding.configuration_target_ma_agent_id == "agent_specialist", (
             "target stores exact MA identity"
         )
-        assert thread.jump_url in interaction.followup.send.call_args.kwargs["embed"].description, (
-            "entry returns a clickable link"
-        )
+        assert thread.jump_url in "\n".join(
+            component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+        ), "entry returns a clickable link"
         thread.delete.assert_not_awaited()
     assert requests, "entry validates live agent identities"
 
@@ -177,6 +180,6 @@ async def test_setup_entry_refuses_unsupported_channel_before_platform_creation(
         runtime=MagicMock(spec=DiscordRuntime),
         state=PanelState(roster=[], selected=None, account_id=uuid.uuid4()),
     )
-    assert (
-        "server text channel" in interaction.followup.send.call_args.kwargs["embed"].description
+    assert "server text channel" in "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
     ), "unsupported channels need a concrete remedy"

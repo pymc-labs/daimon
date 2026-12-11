@@ -27,9 +27,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import httpx
-from daimon.adapters.discord import theme
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.embed import without_summary_line
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.turn_card_recovery import OLD_WORKING_COLOUR
 from daimon.core.config import McpSettings
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -225,10 +226,10 @@ async def test_discord_mention_delivers_agent_reply_via_edit(
     edit_calls = [c for c in message_ref.edit.call_args_list if "content" in c.kwargs]
     assert edit_calls, (
         "expected at least one message_ref.edit call with content kwarg "
-        "(terminal success should edit the thinking embed)"
+        "(terminal success should edit the working card)"
     )
-    assert edit_calls[-1].kwargs["content"] == _AGENT_TEXT, (
-        "terminal success edits the embed message to the final text, unlabelled "
+    assert without_summary_line(edit_calls[-1].kwargs["content"]) == _AGENT_TEXT, (
+        "terminal success edits the card to the final text, unlabelled "
         "because the agent is the deployment default"
     )
 
@@ -337,7 +338,7 @@ async def test_a_drain_during_mention_recovery_leaves_the_replacement_recoverabl
         card = cast(MagicMock, thread.send.return_value)
         card.webhook_id = None
         card.embeds = [
-            discord.Embed(title="Working on it…", color=discord.Color(theme.COLOR_IN_PROGRESS))
+            discord.Embed(title="Working on it…", color=discord.Color(OLD_WORKING_COLOUR))
         ]
         card.attachments = []
         card.edit = AsyncMock(return_value=card)

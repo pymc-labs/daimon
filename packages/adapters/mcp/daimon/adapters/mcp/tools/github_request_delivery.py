@@ -6,6 +6,7 @@ import uuid
 
 import discord
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.discord._card import card_edit, card_rows, card_view
 from daimon.adapters.mcp.tools.discord._client import rest_client
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.core.github_request_cards import RequestCard, slack_mrkdwn_escape
@@ -40,13 +41,14 @@ def _card_parts(text: str) -> tuple[str, str]:
     return title, detail
 
 
-def _discord_view(
+def _discord_card(
     card: RequestCard, *, request_id: uuid.UUID, link_url: str | None
-) -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
+) -> discord.ui.LayoutView:
+    """The request as a card with its buttons inside; the bot answers their persistent ids."""
+    buttons: list[discord.ui.Item[discord.ui.LayoutView]] = []
     for label in ((card.primary,) if card.primary else ()) + card.secondary:
         if label in _LINK_LABELS and link_url:
-            view.add_item(
+            buttons.append(
                 discord.ui.Button(
                     label=label,
                     style=discord.ButtonStyle.primary,
@@ -54,7 +56,7 @@ def _discord_view(
                 )
             )
         elif label in _DECISIONS:
-            view.add_item(
+            buttons.append(
                 discord.ui.Button(
                     label=label,
                     custom_id=f"github_request:{request_id}:{_DECISIONS[label]}",
@@ -65,7 +67,13 @@ def _discord_view(
                     ),
                 )
             )
-    return view
+    # A thread message is public to its readers. The renderer marks cards
+    # that name repositories before delivery.
+    if card.names_repos:
+        title, detail = "GitHub request", "Only the requester can use this card."
+    else:
+        title, detail = _card_parts(card.text)
+    return card_view(detail or None, title=title, controls=card_rows(buttons))
 
 
 async def deliver_shared_admin_card(
@@ -111,7 +119,7 @@ async def deliver_shared_admin_card(
                 if runtime.settings.discord is None:
                     return False
                 ids = [int(user_id) for user_id in admin_user_ids if user_id not in skip]
-                content = (
+                mentions = (
                     untag(
                         " ".join(f"<@{user_id}>" for user_id in admin_user_ids),
                         "discord",
@@ -121,11 +129,17 @@ async def deliver_shared_admin_card(
                     if mention
                     else None
                 )
-                view = discord.ui.View(timeout=None)
-                view.add_item(
-                    discord.ui.Button(
-                        label="Review", custom_id=f"github_request:{request_id}:review"
-                    )
+                # The admins' mentions ride in the card's text; allowed_mentions decides the ping.
+                view = card_view(
+                    mentions,
+                    title=title,
+                    controls=card_rows(
+                        [
+                            discord.ui.Button(
+                                label="Review", custom_id=f"github_request:{request_id}:review"
+                            )
+                        ]
+                    ),
                 )
                 async with rest_client(
                     runtime.settings.discord.bot_token.get_secret_value()
@@ -136,16 +150,11 @@ async def deliver_shared_admin_card(
                     if request.admin_card_message_id:
                         message = channel.get_partial_message(int(request.admin_card_message_id))
                         await message.edit(
-                            content=content,
-                            embed=discord.Embed(title=title),
-                            view=view,
-                            allowed_mentions=discord.AllowedMentions.none(),
+                            **card_edit(view), allowed_mentions=discord.AllowedMentions.none()
                         )
                         message_id = request.admin_card_message_id
                     else:
                         sent = await channel.send(
-                            content=content,
-                            embed=discord.Embed(title=title),
                             view=view,
                             allowed_mentions=discord.AllowedMentions(
                                 users=[discord.Object(id=i) for i in ids],
@@ -283,30 +292,15 @@ async def deliver_private_request_card(
                     channel = await client.fetch_channel(int(request.thread_id))
                     if not isinstance(channel, discord.Thread):
                         return False
-                    view = _discord_view(card, request_id=request_id, link_url=link_url)
-                    # A thread message is public to its readers. The renderer
-                    # marks cards that name repositories before delivery.
-                    if card.names_repos:
-                        embed = discord.Embed(
-                            title="GitHub request",
-                            description="Only the requester can use this card.",
-                        )
-                    else:
-                        title, detail = _card_parts(card.text)
-                        embed = discord.Embed(title=title, description=detail or None)
+                    view = _discord_card(card, request_id=request_id, link_url=link_url)
                     if delivery is not None and delivery.message_id is not None:
                         message = channel.get_partial_message(int(delivery.message_id))
                         await message.edit(
-                            content=None,
-                            embed=embed,
-                            view=view,
-                            allowed_mentions=discord.AllowedMentions.none(),
+                            **card_edit(view), allowed_mentions=discord.AllowedMentions.none()
                         )
                         return True
                     message = await channel.send(
-                        embed=embed,
-                        view=view,
-                        allowed_mentions=discord.AllowedMentions.none(),
+                        view=view, allowed_mentions=discord.AllowedMentions.none()
                     )
                     message_id = str(message.id)
             elif platform == "slack":

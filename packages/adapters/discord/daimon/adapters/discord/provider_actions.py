@@ -9,8 +9,7 @@ from datetime import UTC, datetime
 from typing import TypedDict
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
-from daimon.adapters.discord.theme import COLOR_AMBER, COLOR_GREYPLE
+from daimon.adapters.discord.card import notice_card
 from daimon.core.posted_controls.lifecycle import edit_card_within
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.provider_actions import (
@@ -63,9 +62,8 @@ class ProviderActionView(discord.ui.LayoutView):
         self.answer = answer
         self.choice: str | None = None
         title, choices = _words(prompt)
-        container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
-            accent_colour=discord.Colour(COLOR_AMBER if answer is not None else COLOR_GREYPLE)
-        )
+        # No accent: the bold status line ("Approved", "Expired") says the state.
+        container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
         container.add_item(discord.ui.TextDisplay(f"**{status or title}**"))
         if status is not None:
             container.add_item(discord.ui.TextDisplay(title))
@@ -115,7 +113,7 @@ class ProviderActionView(discord.ui.LayoutView):
             refusal = "This request expired."
         if refusal is not None:
             await interaction.response.send_message(
-                embed=build_notice_embed(refusal),
+                view=notice_card(refusal),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )

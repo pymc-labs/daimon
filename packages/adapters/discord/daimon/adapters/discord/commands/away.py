@@ -11,9 +11,9 @@ from datetime import UTC, datetime
 from typing import cast
 
 import structlog
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import require_registered_guild
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.away import AwayKind, AwaySpan, SpanProblem, plan_span
 from daimon.core.errors import DaimonError
@@ -60,7 +60,7 @@ async def _failed(interaction: BotInteraction, command: str, exc: Exception) -> 
     rid = generate_request_id()
     log.warning("away.command_failed", command=command, rid=rid, error=str(exc))
     await interaction.response.send_message(
-        embed=build_notice_embed(render_error(exc, request_id=rid)), ephemeral=True
+        view=notice_card(render_error(exc, request_id=rid)), ephemeral=True
     )
 
 
@@ -91,7 +91,7 @@ class AwayCog(commands.Cog):
         planned = plan_span(until, start, now=now)
         if isinstance(planned, SpanProblem):
             await interaction.response.send_message(
-                embed=build_notice_embed(_PROBLEMS[planned]), ephemeral=True
+                view=notice_card(_PROBLEMS[planned]), ephemeral=True
             )
             return
         kind = AwayKind.LIMITED if limited else AwayKind.AWAY
@@ -112,7 +112,7 @@ class AwayCog(commands.Cog):
             await _failed(interaction, "away", exc)
             return
         await interaction.response.send_message(
-            embed=build_notice_embed(away_notice(planned, kind), neutral=True), ephemeral=True
+            view=notice_card(away_notice(planned, kind)), ephemeral=True
         )
 
     @app_commands.command(name="back", description=DESCRIPTIONS["back"])
@@ -131,11 +131,10 @@ class AwayCog(commands.Cog):
             await _failed(interaction, "back", exc)
             return
         await interaction.response.send_message(
-            embed=build_notice_embed(
+            view=notice_card(
                 "Welcome back. Your away status has ended."
                 if ended
                 else "You had no away status to end.",
-                neutral=True,
             ),
             ephemeral=True,
         )
