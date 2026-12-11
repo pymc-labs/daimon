@@ -7,7 +7,12 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.access_policy import (
+    AgentRule,
+    ChannelRule,
+    TenantAccessPolicy,
+    attach_automatic_rules,
+)
 from daimon.core.authz import AgentRef, Place
 from daimon.core.lead_intake import (
     IntakeConfig,
@@ -194,6 +199,22 @@ async def test_the_thread_is_checked_even_when_the_parent_passes(
 async def test_a_private_thread_member_reads_it() -> None:
     native = FakeNative(_channel(), _thread(private_thread=True, in_thread_or_manages=True))
     assert await _reason(_target(thread_id=THREAD), _reader(), native) is None
+
+
+async def test_a_sibling_thread_reads_a_new_public_dossier_thread_of_a_narrow_channel() -> None:
+    # The sales channel is narrow; the dossier thread is too new for the room facts.
+    # A turn in another thread of the channel is in its room; a private thread is its own.
+    narrow = attach_automatic_rules(
+        TenantAccessPolicy(invoker_role_ids=("42",)),
+        {SALES: ChannelRule(readers="inside")},
+        unknown_narrow=True,
+    )
+    sibling = _reader(policy=narrow, origin_channel_ids=frozenset({SALES, "50"}))
+    native = FakeNative(_channel(), _thread())
+    assert await _reason(_target(thread_id=THREAD), sibling, native) is None
+    private = FakeNative(_channel(), _thread(private_thread=True))
+    reason = await _reason(_target(thread_id=THREAD), sibling, private)
+    assert reason == "lead_read_not_a_reader"
 
 
 async def test_channel_rules_apply_to_parent_and_thread() -> None:

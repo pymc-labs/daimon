@@ -39,6 +39,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
+    is_public_thread,
 )
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 from daimon.core.authz import Action, Place, Surface, authorize, build_agent_ref
@@ -314,6 +315,7 @@ async def poll_read_place(
                 channel_id=str(channel.id),
                 parent_channel_id=str(parent.id),
                 category_id=str(parent.category_id) if parent.category_id else None,
+                public_thread=is_public_thread(channel),
             )
         else:
             _check_view_permission(channel, member)

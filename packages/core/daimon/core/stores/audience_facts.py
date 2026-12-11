@@ -18,7 +18,12 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 from daimon.core._models import DiscordAudienceState, DiscordChannelAudience
-from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
+from daimon.core.audience_facts import (
+    PUBLIC_THREAD_TYPES,
+    UNKNOWN_FACTS,
+    AudienceChannel,
+    RoomFacts,
+)
 from sqlalchemy import and_, delete, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,10 +34,29 @@ _BATCH = 1000
 
 @dataclass(frozen=True)
 class StoredRoom:
-    """A room's facts with its parent, for a thread."""
+    """A room's facts with its parent, for a thread, and whether it is a public thread."""
 
     facts: RoomFacts
     parent_id: str | None = None
+    public_thread: bool = False
+
+
+def stored_rooms(
+    facts: Mapping[str, RoomFacts], channels: Collection[AudienceChannel]
+) -> dict[str, StoredRoom]:
+    """The rooms `publish_facts` takes: each room's facts with its parent and whether it is
+    a public thread, from the channels the facts were computed from."""
+    by_id = {c.id: c for c in channels}
+    return {
+        cid: StoredRoom(
+            room,
+            channel.parent_id if (channel := by_id.get(cid)) is not None else None,
+            public_thread=channel is not None
+            and channel.parent_id is not None
+            and channel.type in PUBLIC_THREAD_TYPES,
+        )
+        for cid, room in facts.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -72,6 +96,7 @@ async def publish_facts(
             "contained": room.facts.contained,
             "narrow": room.facts.narrow,
             "team_by_mark": room.facts.team_by_mark,
+            "public_thread": room.public_thread,
             "generation": generation,
             "computed_at": now,
         }
@@ -468,6 +493,7 @@ class StoredChannelFact:
     contained: bool
     narrow: bool
     team_by_mark: bool = False
+    public_thread: bool = False
 
 
 async def list_channel_facts(
@@ -488,6 +514,8 @@ async def list_channel_facts(
         .order_by(DiscordChannelAudience.channel_id)
     )
     return [
-        StoredChannelFact(r.channel_id, r.parent_id, r.contained, r.narrow, r.team_by_mark)
+        StoredChannelFact(
+            r.channel_id, r.parent_id, r.contained, r.narrow, r.team_by_mark, r.public_thread
+        )
         for r in rows.scalars()
     ]

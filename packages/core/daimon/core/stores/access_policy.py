@@ -277,8 +277,9 @@ async def audience_mode(session: AsyncSession, tenant_id: uuid.UUID) -> str:
     return await read_mode(session, FeaturePlace(tenant_id, "discord"))
 
 
-_Automatic = tuple[dict[str, ChannelRule], bool, bool]
-"""The rules, whether a room with no fact is narrow, and whether the facts are missing."""
+_Automatic = tuple[dict[str, ChannelRule], bool, bool, dict[str, str]]
+"""The rules, whether a room with no fact is narrow, whether the facts are missing, and each
+public thread's parent."""
 _CACHE_KEY = "audience_automatic_rules"
 _Held = tuple[object, dict[uuid.UUID, _Automatic | None]]
 """A transaction and what was read inside it."""
@@ -304,9 +305,13 @@ async def _with_automatic_rules(
     automatic = cache[tenant_id]
     if automatic is None:
         return policy
-    rules, unknown_narrow, facts_missing = automatic
+    rules, unknown_narrow, facts_missing, public_threads = automatic
     return attach_automatic_rules(
-        policy, rules, unknown_narrow=unknown_narrow, facts_missing=facts_missing
+        policy,
+        rules,
+        unknown_narrow=unknown_narrow,
+        facts_missing=facts_missing,
+        public_threads=public_threads,
     )
 
 
@@ -331,8 +336,18 @@ async def _automatic_rules(session: AsyncSession, tenant_id: uuid.UUID) -> _Auto
                 _log_shadow(tenant_id, narrow=sum(room.narrow for room in rooms), usable=usable)
         return None
     rooms, usable = await _stored_rooms(session, tenant_id)
-    rules = {room.channel_id: _INSIDE_RULE if room.narrow else OPEN_RULE for room in rooms}
-    return rules, True, not usable  # a room with no fact is narrow
+    # A public thread has its parent's audience: its parent's rule decides, so it has none.
+    public_threads = {
+        room.channel_id: room.parent_id
+        for room in rooms
+        if room.public_thread and room.parent_id is not None
+    }
+    rules = {
+        room.channel_id: _INSIDE_RULE if room.narrow else OPEN_RULE
+        for room in rooms
+        if room.channel_id not in public_threads
+    }
+    return rules, True, not usable, public_threads  # a room with no fact is narrow
 
 
 async def _stored_rooms(

@@ -5836,6 +5836,8 @@ class DiscordChannelAudience(Base):
     contained: Mapped[bool]
     narrow: Mapped[bool]
     team_by_mark: Mapped[FalseFlag]
+    # A public thread or forum post: its readers are its parent room's.
+    public_thread: Mapped[FalseFlag]
     generation: Mapped[int] = mapped_column(BigInteger)
     computed_at: Mapped[datetime]
 

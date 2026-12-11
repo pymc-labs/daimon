@@ -474,6 +474,8 @@ class Check:
     parent_channel_id: str | None
     category_id: str | None
     sealed: list[tuple[str, str | None]]
+    # The platform's word that `channel_id` is a public thread, read in its parent's room.
+    public_thread: bool = False
 
 
 def policy_recheck(
@@ -482,8 +484,9 @@ def policy_recheck(
     parent_channel_id: str | None = None,
     category_id: str | None = None,
     sealed: list[tuple[str, str | None]],
+    public_thread: bool = False,
 ) -> Check:
-    return Check(channel_id, parent_channel_id, category_id, sealed)
+    return Check(channel_id, parent_channel_id, category_id, sealed, public_thread)
 
 
 PLATFORM_WRITE_TIMEOUT = 15.0
@@ -576,7 +579,11 @@ async def run_action(
                     hold=read.hold,
                 )
                 for channel, parent in check.sealed:
-                    fresh_read.require(channel, parent)
+                    fresh_read.require(
+                        channel,
+                        parent,
+                        public_thread=check.public_thread and channel == check.channel_id,
+                    )
                 await require_channel_writable(
                     runtime,
                     ctx.auth,

@@ -11,6 +11,7 @@ object and conversation ids) for the tenant's own platform. Channels are named b
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any, Final, Literal, cast
 
 from mux.contracts.ids import Provider
@@ -176,6 +177,9 @@ class TenantAccessPolicy(BaseModel):
     automatic_channel_rules: dict[str, ChannelRule] = Field(
         default_factory=dict, exclude=True, repr=False
     )
+    # Discord public thread id -> its parent channel id, from the same room facts. A public
+    # thread has its parent's audience, so it has no rule above: its parent's rule decides.
+    automatic_public_threads: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     # Whether a Discord room with no entry above is narrow: its facts are unknown.
     automatic_unknown_narrow: bool = Field(default=False, exclude=True, repr=False)
     # Whether the room facts are missing, incomplete or expired: no room is known.
@@ -266,7 +270,12 @@ class TenantAccessPolicy(BaseModel):
 
 
 _AUTOMATIC_KEYS: Final = frozenset(
-    {"automatic_channel_rules", "automatic_unknown_narrow", "automatic_facts_missing"}
+    {
+        "automatic_channel_rules",
+        "automatic_public_threads",
+        "automatic_unknown_narrow",
+        "automatic_facts_missing",
+    }
 )
 
 
@@ -276,12 +285,17 @@ def attach_automatic_rules(
     *,
     unknown_narrow: bool,
     facts_missing: bool = False,
+    public_threads: Mapping[str, str] | None = None,
 ) -> TenantAccessPolicy:
     """The policy with computed rules. The one way to set them: they never pass validation,
-    so a stored payload cannot carry them, and a rebuilt policy starts without them."""
+    so a stored payload cannot carry them, and a rebuilt policy starts without them.
+
+    `public_threads` maps each public thread to its parent channel: such a thread takes no
+    rule of its own, since its parent's rule decides who reads it."""
     return policy.model_copy(
         update={
             "automatic_channel_rules": dict(rules),
+            "automatic_public_threads": dict(public_threads or {}),
             "automatic_unknown_narrow": unknown_narrow,
             "automatic_facts_missing": facts_missing,
         }
@@ -293,14 +307,16 @@ def with_public_thread_room(
 ) -> TenantAccessPolicy:
     """The policy with a public thread that has no room fact of its own judged by its parent.
 
-    Only for a thread the platform says is public: the next reconcile writes its parent's
-    rule for it. A parent with no fact leaves the thread unknown, so nothing changes then.
+    Only for a thread the platform says is public, such as a new one or an archived one the
+    room facts do not list. A parent with no fact leaves the thread unknown, so nothing
+    changes then.
     """
     rules = policy.automatic_channel_rules
-    if thread_id is None or thread_id in rules or channel_id not in rules:
+    threads = policy.automatic_public_threads
+    if thread_id is None or thread_id in rules or thread_id in threads or channel_id not in rules:
         return policy
     return policy.model_copy(
-        update={"automatic_channel_rules": {**rules, thread_id: rules[channel_id]}}
+        update={"automatic_public_threads": {**threads, thread_id: channel_id}}
     )
 
 
