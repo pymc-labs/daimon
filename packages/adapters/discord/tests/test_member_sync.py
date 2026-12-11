@@ -176,6 +176,61 @@ async def test_a_stuck_or_failing_server_leaves_the_rest_to_load(
     assert set(synced) == {tenant_of(fine.id)}, "only the healthy server loaded, and it did"
 
 
+async def _roles(factory: async_sessionmaker[AsyncSession], user: int) -> tuple[str, ...] | None:
+    async with factory() as session:
+        return await members_store.member_role_ids(
+            session, tenant_id=tenant_of(_GUILD), user_id=str(user)
+        )
+
+
+def _with_role(member: Any, role: int) -> Any:
+    held = MagicMock()
+    held.id = role
+    held.is_default.return_value = False
+    member.roles = [held]
+    return member
+
+
+async def test_stored_roles_are_unknown_from_a_reload_until_it_lands(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Events may have been lost before a ready: no reader trusts a role stored before it
+    while the members chunk, nor after the load timed out, until a later load lands. An
+    event during the wait restores that one member's roles."""
+    factory = db_session_factory
+    await make_tenant(db_session, platform="discord", workspace_id=str(_GUILD))
+    await db_session.commit()
+    for user in (_PLAIN, _MOD):
+        async with factory.begin() as session:
+            await members_store.upsert_member(
+                session, tenant_id=tenant_of(_GUILD), platform_user_id=str(user),
+                is_admin=False, now=datetime.now(UTC), role_ids=("900",),
+            )  # fmt: skip
+    seen_while_chunking: list[object] = []
+
+    async def chunking(**_: object) -> None:
+        seen_while_chunking.append(await _roles(factory, _PLAIN))
+        await asyncio.Event().wait()
+
+    stuck = _guild()
+    stuck.chunk.side_effect = chunking
+    monkeypatch.setattr("daimon.adapters.discord.member_sync.CHUNK_TIMEOUT_S", 0.05)
+    sync = MemberSync(factory)
+    await sync.reload_all([stuck])
+    assert seen_while_chunking == [None], "unknown before the members are replaced"
+    assert await _roles(factory, _PLAIN) is None, "and after the load timed out"
+    await sync.joined(_with_role(_member(stuck, _MOD), 900))
+    assert await _roles(factory, _MOD) == ("900",), "an event restores its member at once"
+    assert await _roles(factory, _PLAIN) is None
+
+    fine = _guild()
+    _with_role(fine.members[2], 900)  # _PLAIN
+    await sync.reload_all([fine])
+    assert await _roles(factory, _PLAIN) == ("900",), "a later load restores the list"
+
+
 async def _with_room_facts(
     db_session: AsyncSession, factory: async_sessionmaker[AsyncSession]
 ) -> tuple[AudienceSync, MemberSync, asyncio.Event]:

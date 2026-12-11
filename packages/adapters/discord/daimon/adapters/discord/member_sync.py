@@ -114,7 +114,20 @@ class MemberSync:
 
     async def reload_all(self, guilds: Iterable[discord.Guild]) -> None:
         """One server at a time, so chunking never floods the gateway; one failure
-        leaves the rest to load."""
+        leaves the rest to load.
+
+        Every server's stored roles are made unknown first (`forget_role_ids`): events
+        may have been lost before this ready, so no reader trusts an old role while a
+        server waits its turn, while its members chunk, or after its load failed. Its
+        roles come back with its whole list, or one member's with their next event."""
+        guilds = list(guilds)
+        try:
+            async with self._sessionmaker.begin() as session:
+                await members_store.forget_role_ids(
+                    session, tenant_ids=[tenant_of(guild.id) for guild in guilds]
+                )
+        except SQLAlchemyError as err:
+            log.warning("discord.members.roles_not_forgotten", err_type=type(err).__name__)
         for guild in guilds:
             try:
                 await self.reload(guild)

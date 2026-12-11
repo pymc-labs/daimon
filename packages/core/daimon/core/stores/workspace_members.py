@@ -188,6 +188,19 @@ async def update_member_states(
         await session.execute(statement, rows[start : start + _BATCH])
 
 
+async def forget_role_ids(session: AsyncSession, *, tenant_ids: Collection[uuid.UUID]) -> None:
+    """Make every stored member's roles unknown in these workspaces: their list reloads
+    because events may have been lost. Each reader then gets None (`member_role_ids`)
+    until `replace_members` writes the whole list, or an event writes one member's roles.
+    A reload that fails leaves them unknown until a later one succeeds."""
+    if tenant_ids:
+        await session.execute(
+            update(WorkspaceMember)
+            .where(WorkspaceMember.tenant_id.in_(list(tenant_ids)))
+            .values(role_ids=None)
+        )
+
+
 async def member_role_ids(
     session: AsyncSession, *, tenant_id: uuid.UUID, user_id: str
 ) -> tuple[str, ...] | None:
