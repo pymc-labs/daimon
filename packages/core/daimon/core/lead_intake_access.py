@@ -280,7 +280,10 @@ async def authorize_lead_write(
             subject=Subject(),
             action=Action.READ_CHANNEL,
             place=Place(
-                channel_id=target.id, parent_channel_id=parent_id, category_id=parent.category_id
+                channel_id=target.id,
+                parent_channel_id=parent_id,
+                category_id=parent.category_id,
+                public_thread=target.is_thread and not target.private_thread,
             ),
             origin_channel_ids=origin_channel_ids,
         ):

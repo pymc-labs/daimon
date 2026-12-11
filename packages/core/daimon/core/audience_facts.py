@@ -44,6 +44,8 @@ NARROW_TEAM_THRESHOLD = 3
 _CATEGORY = 4
 _PRIVATE_THREAD = 12
 _THREADS = frozenset({10, 11, 12})
+PUBLIC_THREAD_TYPES = frozenset({10, 11})
+"""Announcement threads, public threads and forum posts: their audience is their parent's."""
 _ROOMS = frozenset({0, 2, 5, 13, 15, 16})
 """Text, voice, announcement, stage, forum and media rooms: each has its own overwrites."""
 TEAM_ROOM_TYPES = frozenset({0})

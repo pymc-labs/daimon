@@ -32,7 +32,7 @@ import structlog
 from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings
-from daimon.core.stores.audience_facts import StoredRoom
+from daimon.core.stores.audience_facts import StoredRoom, stored_rooms
 from pydantic import SecretStr
 
 log = structlog.get_logger(__name__)
@@ -369,8 +369,7 @@ def rooms_from_snapshot(
         team_role_ids=team_role_ids,
         team_room_ids=team_room_ids,
     )
-    parents = {c.id: c.parent_id for c in snapshot.channels}
-    return {cid: StoredRoom(room, parents.get(cid)) for cid, room in facts.items()}
+    return stored_rooms(facts, snapshot.channels)
 
 
 def channel_from_payload(raw: object) -> AudienceChannel:

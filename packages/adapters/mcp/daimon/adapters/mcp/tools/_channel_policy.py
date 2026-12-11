@@ -667,7 +667,12 @@ class ChannelReadPolicy:
     reached: set[str] = field(default_factory=set[str], compare=False)
 
     def _decide(
-        self, channel_id: str, parent_channel_id: str | None, *, caller_checked: bool = False
+        self,
+        channel_id: str,
+        parent_channel_id: str | None,
+        *,
+        caller_checked: bool = False,
+        public_thread: bool = False,
     ) -> Decision:
         inside = self.origin_channel_ids
         if self.hold is not None and self.hold.contains(channel_id, parent_channel_id):
@@ -683,7 +688,11 @@ class ChannelReadPolicy:
                 subject=self.subject,
                 action=Action.READ_CHANNEL,
                 agent=self.agent,
-                place=Place(channel_id=channel_id, parent_channel_id=parent_channel_id),
+                place=Place(
+                    channel_id=channel_id,
+                    parent_channel_id=parent_channel_id,
+                    public_thread=public_thread,
+                ),
                 origin_channel_ids=inside,
                 origin=self.origin_place,
                 hold=self.hold,
@@ -734,10 +743,20 @@ class ChannelReadPolicy:
         parent_channel_id: str | None = None,
         *,
         caller_checked: bool = False,
+        public_thread: bool = False,
     ) -> bool:
         """`caller_checked` is the adapter's evidence that it checked the caller's own live
-        View, History and thread membership for exactly this `channel_id` in this call."""
-        return bool(self._decide(channel_id, parent_channel_id, caller_checked=caller_checked))
+        View, History and thread membership for exactly this `channel_id` in this call.
+        `public_thread` is the platform's live word that `channel_id` is a public thread
+        under `parent_channel_id`."""
+        return bool(
+            self._decide(
+                channel_id,
+                parent_channel_id,
+                caller_checked=caller_checked,
+                public_thread=public_thread,
+            )
+        )
 
     def lists(self, channel_id: str, parent_channel_id: str | None = None) -> bool:
         """Whether a channel list may name this channel: a call held to a channel
@@ -754,12 +773,19 @@ class ChannelReadPolicy:
         parent_channel_id: str | None = None,
         *,
         caller_checked: bool = False,
+        public_thread: bool = False,
     ) -> None:
         """Raise ToolError for a target whose readers exclude the calling turn, or
         any target outside the channel the call is held to.
 
-        Call after the platform's caller-permission check. `caller_checked` is as in `allows`."""
-        decision = self._decide(channel_id, parent_channel_id, caller_checked=caller_checked)
+        Call after the platform's caller-permission check. `caller_checked` and
+        `public_thread` are as in `allows`."""
+        decision = self._decide(
+            channel_id,
+            parent_channel_id,
+            caller_checked=caller_checked,
+            public_thread=public_thread,
+        )
         if decision:
             return
         if decision.reason in _HELD_REASONS:

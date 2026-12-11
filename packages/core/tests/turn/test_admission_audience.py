@@ -221,7 +221,7 @@ async def test_a_thread_under_a_contained_room_is_held_to_the_room(
     ("parent", "public", "read_only", "seals"),
     [
         (OPEN, True, False, set[str]()),
-        (NARROW, True, True, {ROOM, THREAD}),
+        (NARROW, True, True, {ROOM}),  # a public thread lies in its parent's room
         (OPEN, False, True, {THREAD}),  # private, or a kind the adapter did not know
         (None, True, True, {ROOM, THREAD}),  # the parent has no fact: unknown, narrow
     ],

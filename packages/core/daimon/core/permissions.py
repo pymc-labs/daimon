@@ -19,7 +19,7 @@ and `with_agent_rule`. Pure.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -67,6 +67,10 @@ def _automatic_readers(policy: TenantAccessPolicy, channel_id: str) -> ChannelRe
     automatic = policy.automatic_channel_rules.get(channel_id)
     if automatic is not None:
         return automatic.readers
+    parent = policy.automatic_public_threads.get(channel_id)
+    if parent is not None:
+        # A public thread has its parent's audience, so its parent's readers.
+        return _automatic_readers(policy, parent)
     if policy.automatic_unknown_narrow and is_discord_snowflake(channel_id):
         return "inside"
     return "any"
@@ -235,6 +239,10 @@ class LimitedRooms:
     with no fact is a member too, and a set operation or a loop would drop it.
 
     Test membership with `in` and emptiness with `bool`. `listed` holds the known ids only.
+
+    A Discord public thread with no rule set by hand on it lies in its parent's room
+    (`room`): it is limited exactly when its parent is, and a turn inside that room is
+    inside it.
     """
 
     def __init__(
@@ -243,14 +251,23 @@ class LimitedRooms:
         *,
         unknown_narrow: bool = False,
         known: frozenset[str] = frozenset(),
+        rooms: Mapping[str, str] | None = None,
     ) -> None:
         self.listed: frozenset[str] = frozenset(listed)
         self._unknown_narrow = unknown_narrow
         self._known = known
+        self._rooms: Mapping[str, str] = rooms or {}
+
+    def room(self, item: str) -> str:
+        """The id whose inside a turn must be in to read `item`: a public thread's parent,
+        else `item` itself."""
+        return self._rooms.get(item, item)
 
     def __contains__(self, item: object) -> bool:
         if item in self.listed:
             return True
+        if isinstance(item, str) and item in self._rooms:
+            return self._rooms[item] in self
         return (
             self._unknown_narrow
             and isinstance(item, str)
@@ -271,9 +288,19 @@ def _limited(policy: TenantAccessPolicy) -> LimitedRooms:
         if rule.readers != "any" and channel_rule(policy, i).readers == "any"
     }
     # A stored rule that leaves readers open (writers set) takes the automatic `inside`.
-    known = frozenset(policy.automatic_channel_rules)
+    known = frozenset(policy.automatic_channel_rules) | frozenset(policy.automatic_public_threads)
+    # A public thread lies in its parent's room unless a rule set by hand keeps it to itself.
+    rooms = {
+        thread: parent
+        for thread, parent in policy.automatic_public_threads.items()
+        if channel_rule(policy, thread).readers == "any"
+    }
+    listed = stored | automatic
     return LimitedRooms(
-        stored | automatic, unknown_narrow=policy.automatic_unknown_narrow, known=known
+        listed | {thread for thread, parent in rooms.items() if parent in listed},
+        unknown_narrow=policy.automatic_unknown_narrow,
+        known=known,
+        rooms=rooms,
     )
 
 
@@ -354,14 +381,15 @@ def limiting_ids_at(
 ) -> frozenset[str]:
     """Every id limiting who reads a turn there: its channel, its thread, and a
     Slack thread's ``channel:ts``. Recorded, so opening one later leaves the
-    others holding."""
+    others holding. A public thread records its parent's room, not itself
+    (`LimitedRooms.room`), so a turn anywhere in that room reads it."""
     limited = _limited(policy)
     candidates = (
         channel_id,
         thread_id,
         f"{channel_id}:{thread_id}" if thread_id is not None else None,
     )
-    return frozenset(c for c in candidates if c is not None and c in limited)
+    return frozenset(limited.room(c) for c in candidates if c is not None and c in limited)
 
 
 def dm_source_limited(
@@ -694,13 +722,17 @@ def readable_from(
     parent_channel_id: str | None = None,
 ) -> bool:
     """Whether a channel (or a thread under it) is readable from a turn whose ids
-    are `origin_ids`: one whose readers are limited only from inside it."""
+    are `origin_ids`: one whose readers are limited only from inside it.
+
+    A public thread is inside its parent's room (`LimitedRooms.room`), so a turn in
+    that channel or any of its threads reads it, whether or not the caller names
+    the parent."""
     limited = _limited(policy)
-    if channel_id in limited:
+    room = limited.room(channel_id)
+    if room == channel_id and channel_id in limited:
         return channel_id in origin_ids
-    if parent_channel_id is not None and parent_channel_id in limited:
-        return parent_channel_id in origin_ids
-    return True
+    parents = {p for p in (room, parent_channel_id) if p is not None and p != channel_id}
+    return all(p in origin_ids for p in parents if p in limited)
 
 
 def readers_set_by_hand(

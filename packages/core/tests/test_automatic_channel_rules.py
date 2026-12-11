@@ -22,8 +22,9 @@ from daimon.core.access_policy import (
     ChannelRule,
     TenantAccessPolicy,
     attach_automatic_rules,
+    with_public_thread_room,
 )
-from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
+from daimon.core.audience_facts import UNKNOWN_FACTS, AudienceChannel, RoomFacts
 from daimon.core.authz import AgentRef, Subject
 from daimon.core.channel_audience import AudienceMode
 from daimon.core.channel_changes import ChannelActor, Expected, set_access
@@ -53,7 +54,13 @@ from daimon.core.permissions import (
 )
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import access_policy as store
-from daimon.core.stores.audience_facts import StoredRoom, mark_unknown, publish_facts, read_status
+from daimon.core.stores.audience_facts import (
+    StoredRoom,
+    mark_unknown,
+    publish_facts,
+    read_status,
+    stored_rooms,
+)
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.turn.deps import TurnDeps
 from daimon.testing.factories import make_tenant
@@ -94,6 +101,7 @@ def test_a_stored_payload_with_an_automatic_key_is_rejected() -> None:
     for key, value in (
         ("automatic_channel_rules", {NARROW: {"readers": "inside"}}),
         ("automatic_unknown_narrow", True),
+        ("automatic_public_threads", {"6" * 17: NARROW}),
     ):
         with pytest.raises(ValueError, match="never stored"):
             TenantAccessPolicy.model_validate({key: value})
@@ -195,6 +203,102 @@ def test_check_7_memory_written_in_a_narrow_room_is_read_only_there() -> None:
         here = channel_permissions(policy, channel_id=room)
         assert memory_writable(agent, here) is writable
         assert bool(limiting_ids_at(policy, channel_id=room, thread_id=None)) is not writable
+
+
+# --- check 8: a public thread is part of its channel's room ----------------------------
+
+THREAD_A = "61" + "0" * 15
+THREAD_B = "62" + "0" * 15
+PRIVATE = "63" + "0" * 15
+OPEN_THREAD = "64" + "0" * 15
+
+
+def _rooms(**stored: object) -> TenantAccessPolicy:
+    """NARROW with two public threads and a private one; OPEN with a public thread."""
+    return attach_automatic_rules(
+        TenantAccessPolicy.model_validate(stored),
+        {OPEN: OPEN_RULE, NARROW: INSIDE, PRIVATE: INSIDE},
+        unknown_narrow=True,
+        public_threads={THREAD_A: NARROW, THREAD_B: NARROW, OPEN_THREAD: OPEN},
+    )
+
+
+def test_check_8_a_turn_anywhere_in_a_narrow_room_reads_its_public_threads() -> None:
+    policy = _rooms()
+    in_b = {NARROW, THREAD_B}
+    assert readable_from(policy, in_b, THREAD_A, parent_channel_id=NARROW), "a sibling thread"
+    assert readable_from(policy, in_b, THREAD_A), "the parent need not be named"
+    assert readable_from(policy, {NARROW}, THREAD_A), "from the channel itself"
+    assert not readable_from(policy, {OPEN, OPEN_THREAD}, THREAD_A), "outside the room"
+    assert not readable_from(policy, {OPEN}, THREAD_A, parent_channel_id=NARROW)
+    assert not readable_from(policy, in_b, PRIVATE, parent_channel_id=NARROW), "private: itself"
+    assert readable_from(policy, {NARROW, PRIVATE}, PRIVATE, parent_channel_id=NARROW)
+    assert readable_from(policy, {"8" * 17}, OPEN_THREAD), "an open room's thread"
+
+
+def test_check_8_a_public_thread_counts_as_limited_wherever_only_its_id_is_known() -> None:
+    """A check given the thread alone (a forward, a DM's source) still sees it limited."""
+    policy = _rooms()
+    assert limited_among(policy, [THREAD_A, OPEN_THREAD]) == {THREAD_A}
+    assert THREAD_A in limited_ids(policy) and OPEN_THREAD not in limited_ids(policy)
+    assert effective_channel_rule(policy, THREAD_A).readers == "inside"
+    assert effective_channel_rule(policy, OPEN_THREAD).readers == "any"
+    unknown_parent = attach_automatic_rules(
+        TenantAccessPolicy(), {}, unknown_narrow=True, public_threads={THREAD_A: UNLISTED}
+    )
+    assert limited_among(unknown_parent, [THREAD_A]) == {THREAD_A}, "a parent with no fact"
+    assert not readable_from(unknown_parent, {OPEN}, THREAD_A)
+    assert readable_from(unknown_parent, {UNLISTED, THREAD_B}, THREAD_A)
+
+
+def test_check_8_a_rule_set_by_hand_on_a_public_thread_keeps_it_to_itself() -> None:
+    policy = _rooms(channel_rules={THREAD_A: {"readers": "inside"}})
+    assert not readable_from(policy, {NARROW, THREAD_B}, THREAD_A, parent_channel_id=NARROW)
+    assert readable_from(policy, {NARROW, THREAD_A}, THREAD_A, parent_channel_id=NARROW)
+    assert limiting_ids_at(policy, channel_id=NARROW, thread_id=THREAD_A) == {NARROW, THREAD_A}
+
+
+def test_check_8_a_public_threads_new_sessions_read_across_the_room_and_old_seals_stay() -> None:
+    policy = _rooms()
+    seal = limiting_ids_at(policy, channel_id=NARROW, thread_id=THREAD_A)
+    assert seal == {NARROW}, "a public thread stamps its room, not itself"
+    new = {"channel": NARROW, "thread": THREAD_A, "seal_ids": seal, "legacy_thread_id": None}
+    assert session_readable_from(policy, {NARROW, THREAD_B}, **new)
+    assert not session_readable_from(policy, {OPEN}, **new)
+    # A session stamped before the thread was known public keeps its thread seal: its
+    # provenance is not recorded, so it is never weakened.
+    old = {**new, "seal_ids": frozenset({NARROW, THREAD_A})}
+    assert not session_readable_from(policy, {NARROW, THREAD_B}, **old)
+    assert session_readable_from(policy, {NARROW, THREAD_A}, **old)
+    private = limiting_ids_at(policy, channel_id=NARROW, thread_id=PRIVATE)
+    assert private == {NARROW, PRIVATE}
+
+
+def test_check_8_a_thread_the_platform_says_is_public_joins_its_room_before_its_fact() -> None:
+    """A new or archived public thread with no fact yet: admission and live reads."""
+    policy = _rooms()
+    unlisted = "65" + "0" * 15
+    # Deliberate: with no word from the platform (a thread-created notice names only an id),
+    # a thread the facts do not list stays its own room, so an archived one stays withheld.
+    assert not readable_from(policy, {NARROW, THREAD_B}, unlisted, parent_channel_id=NARROW)
+    joined = with_public_thread_room(policy, channel_id=NARROW, thread_id=unlisted)
+    assert readable_from(joined, {NARROW, THREAD_B}, unlisted, parent_channel_id=NARROW)
+    assert not readable_from(joined, {OPEN}, unlisted)
+    assert with_public_thread_room(policy, channel_id=UNLISTED, thread_id=unlisted) is policy
+    assert with_public_thread_room(policy, channel_id=NARROW, thread_id=PRIVATE) is policy
+
+
+def test_stored_rooms_marks_public_threads_and_forum_posts_only() -> None:
+    channels = [
+        AudienceChannel(NARROW, 0, "room"),
+        AudienceChannel(THREAD_A, 11, "public", parent_id=NARROW),
+        AudienceChannel(THREAD_B, 10, "announcement", parent_id=NARROW),
+        AudienceChannel(PRIVATE, 12, "private", parent_id=NARROW),
+    ]
+    facts = dict.fromkeys((c.id for c in channels), RoomFacts(contained=False, narrow=True))
+    rooms = stored_rooms(facts, channels)
+    assert {i for i, room in rooms.items() if room.public_thread} == {THREAD_A, THREAD_B}
+    assert rooms[PRIVATE].parent_id == NARROW and rooms[NARROW].parent_id is None
 
 
 def test_the_display_and_token_callers_see_the_automatic_rule() -> None:
@@ -308,6 +412,32 @@ async def test_mode_on_fills_narrow_rooms_from_the_stored_facts(
     assert limited_ids(policy) == {NARROW}
     assert effective_channel_rule(policy, "8" * 17).readers == "inside", "no fact: narrow"
     assert effective_channel_rule(policy, OPEN).readers == "any"
+
+
+async def test_mode_on_judges_a_public_thread_by_its_parent_room(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mode(monkeypatch, "on")
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="4105")
+    now = datetime.now(UTC)
+    narrow = RoomFacts(contained=False, narrow=True)
+    await publish_facts(
+        db_session,
+        tenant_id=tenant.id,
+        rooms={
+            NARROW: StoredRoom(narrow),
+            THREAD_A: StoredRoom(narrow, NARROW, public_thread=True),
+            PRIVATE: StoredRoom(narrow, NARROW),
+        },
+        now=now,
+        fresh_until=now + timedelta(minutes=10),
+    )
+    await db_session.commit()
+    policy = await store.load_access_policy(db_session, tenant_id=tenant.id)
+    assert policy.automatic_channel_rules == {NARROW: INSIDE, PRIVATE: INSIDE}
+    assert policy.automatic_public_threads == {THREAD_A: NARROW}
+    assert readable_from(policy, {NARROW, PRIVATE}, THREAD_A)
+    assert not readable_from(policy, {NARROW, THREAD_A}, PRIVATE)
 
 
 async def test_mode_on_with_lapsed_facts_makes_every_discord_room_narrow(
