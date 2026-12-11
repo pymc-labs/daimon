@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -257,13 +257,28 @@ async def test_a_second_ready_replaces_a_still_running_member_sweep(
         SimpleNamespace(
             _member_reload_lock=asyncio.Lock(),
             _member_reload=None,
+            _member_reloads=set(),
+            _member_reload_epoch=1,
             _member_sync=MemberSync(db_session_factory),
             _spawn=asyncio.create_task,
         ),
     )
-    await DaimonBot._reload_members_on_ready(bot, [old_a, old_b])  # pyright: ignore[reportPrivateUsage]
+    bot._spawn_member_reload = MethodType(DaimonBot._spawn_member_reload, bot)  # pyright: ignore[reportPrivateUsage]
+    await DaimonBot._reload_members_on_ready(bot, [old_a, old_b], epoch=1)  # pyright: ignore[reportPrivateUsage]
     await asyncio.wait_for(old_b_started.wait(), 1)
     assert await _roles(db_session_factory, _PLAIN) == ("900",)
+
+    old_single = _guild()
+    _with_role(old_single.members[2], 902)
+    old_single_started = asyncio.Event()
+
+    async def hold_old_single(**_: object) -> None:
+        old_single_started.set()
+        await asyncio.Event().wait()
+
+    old_single.chunk.side_effect = hold_old_single
+    stale = bot._spawn_member_reload([old_single])  # pyright: ignore[reportPrivateUsage]
+    await asyncio.wait_for(old_single_started.wait(), 1)
 
     new_a, new_b = _guild(), _guild()
     new_b.id = other_guild
@@ -275,8 +290,10 @@ async def test_a_second_ready_replaces_a_still_running_member_sweep(
         await finish_new_a.wait()
 
     new_a.chunk.side_effect = hold_new_a
-    await DaimonBot._reload_members_on_ready(bot, [new_a, new_b])  # pyright: ignore[reportPrivateUsage]
+    bot._member_reload_epoch = 2  # pyright: ignore[reportPrivateUsage]
+    await DaimonBot._reload_members_on_ready(bot, [new_a, new_b], epoch=2)  # pyright: ignore[reportPrivateUsage]
     await asyncio.wait_for(new_a_started.wait(), 1)
+    assert stale.cancelled(), "the prior connection's single-guild load cannot commit later"
     assert await _roles(db_session_factory, _PLAIN) is None
     finish_new_a.set()
     await bot._member_reload  # pyright: ignore[reportPrivateUsage]

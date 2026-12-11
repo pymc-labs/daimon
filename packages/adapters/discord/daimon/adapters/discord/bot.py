@@ -927,7 +927,9 @@ class DaimonBot(commands.Bot):
         self._audience_renewal: asyncio.Task[None] | None = None
         self._member_sync = MemberSync(self.runtime.sessionmaker, audience=self._audience_sync)
         self._member_reload: asyncio.Task[None] | None = None
+        self._member_reloads: set[asyncio.Task[None]] = set()
         self._member_reload_lock = asyncio.Lock()
+        self._member_reload_epoch = 0
         self._orphan_sweep_lock = asyncio.Lock()
         self._orphan_retry_rows: list[ThreadSessionRow] = []
         self._boot_turn_card_intents: list[TurnCardIntentRow] | None = None
@@ -954,14 +956,23 @@ class DaimonBot(commands.Bot):
         task.add_done_callback(_log_bg_task_exception)
         return task
 
-    async def _reload_members_on_ready(self, guilds: list[discord.Guild]) -> None:
+    def _spawn_member_reload(self, guilds: list[discord.Guild]) -> asyncio.Task[None]:
+        """Track every full or single-server reload so a later READY can drain it."""
+        task = self._spawn(self._member_sync.reload_all(guilds))
+        self._member_reloads.add(task)
+        task.add_done_callback(self._member_reloads.discard)
+        return task
+
+    async def _reload_members_on_ready(self, guilds: list[discord.Guild], *, epoch: int) -> None:
         """A fresh READY supersedes a sweep that still uses the prior connection's guilds."""
         async with self._member_reload_lock:
-            previous = self._member_reload
-            if previous is not None and not previous.done():
-                previous.cancel()
-                await asyncio.gather(previous, return_exceptions=True)
-            self._member_reload = self._spawn(self._member_sync.reload_all(guilds))
+            previous = tuple(self._member_reloads)
+            for task in previous:
+                task.cancel()
+            if previous:
+                await asyncio.gather(*previous, return_exceptions=True)
+            if epoch == self._member_reload_epoch:
+                self._member_reload = self._spawn_member_reload(guilds)
 
     def _report_shed(self, tenant_id: uuid.UUID, thread_id: int, reason: str) -> None:
         """Record a turn turned away at the process-wide cap; the caller logs its own line."""
@@ -2446,6 +2457,8 @@ class DaimonBot(commands.Bot):
     async def on_ready(self) -> None:
         """Forward-only reconcile sweep: provision-if-missing, re-seed pending/failed,
         sync the command tree. NO archive-on-absence."""
+        self._member_reload_epoch += 1
+        reload_epoch = self._member_reload_epoch
         log.info("bot_ready", user=str(self.user))
         environment_name = self.runtime.settings.environment.name
         command_guild_ids = (
@@ -2474,7 +2487,7 @@ class DaimonBot(commands.Bot):
         # guild objects from the old connection after this ready begins.
         if self.intents.members:
             await self._reload_members_on_ready(
-                [g for g in self.guilds if self._allows_guild(g.id)]
+                [g for g in self.guilds if self._allows_guild(g.id)], epoch=reload_epoch
             )
         await self._retire_orphaned_turns()
         if not self._startup_replay_started:
@@ -2801,6 +2814,7 @@ class DaimonBot(commands.Bot):
     async def on_guild_join(self, guild: discord.Guild) -> None:
         """Async two-phase provisioning: provision (pending) → immediate welcome →
         per-guild tree sync → background seed that flips ready/failed + posts the follow-up."""
+        reload_epoch = self._member_reload_epoch
         if not self._allows_guild(guild.id):
             return
         guild_id = str(guild.id)
@@ -2835,8 +2849,8 @@ class DaimonBot(commands.Bot):
             return
         # Background seed → flips status + posts the ✅/⚠️ follow-up.
         self._spawn(self._seed_tenant_defaults(tenant_id=tenant_id, guild=guild, was_ready=False))
-        if self.intents.members:
-            self._spawn(self._member_sync.reload_all([guild]))
+        if self.intents.members and reload_epoch == self._member_reload_epoch:
+            self._spawn_member_reload([guild])
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """Soft-archive: stamp archived_at=now(). NO row delete."""
@@ -5454,7 +5468,7 @@ class DaimonBot(commands.Bot):
         # After an outage the server's members must load again before its facts are
         # published. At startup on_ready's full reload covers every server.
         if self.is_ready() and self.intents.members and self._allows_guild(guild.id):
-            self._spawn(self._member_sync.reload_all([guild]))
+            self._spawn_member_reload([guild])
 
     def _audience_event(self, event: str, guild_id: int, data: Mapping[str, Any]) -> None:
         if self._allows_guild(guild_id):
