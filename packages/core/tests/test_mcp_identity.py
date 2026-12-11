@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import json
 import uuid
+from pathlib import Path
 from typing import Any
 
 import jwt as pyjwt
@@ -131,6 +133,74 @@ def test_continuation_without_a_message_keeps_channel_and_omits_msg() -> None:
     payload = _decode_with(_claims("slack", "U1", "T1", TurnPlace("C1", None)))
     assert payload["channel"] == "C1" and "msg" not in payload, "empty claims are left out"
     assert payload["sub"] == "slack:U1", "the person who asked is still named"
+
+
+def test_an_asker_claim_stands_only_beside_the_person_asking() -> None:
+    """`asker` comes with the person of a turn or an agent chat. A routine's, a step's or
+    a report's owner is `sub` with nobody asking, so the claim is refused there."""
+    base: dict[str, Any] = {
+        "issuer": "i", "audience": "https://tools.example.com", "agent_id": "ag",
+        "platform": "discord", "workspace_id": "1", "agent_name": "Agent",
+        "platform_user_id": "42",
+    }  # fmt: skip
+    turn = caller_claims(**base, place=TurnPlace("789", "1011"), asker="internal")
+    assert (_decode_with(turn)["sub"], _decode_with(turn)["asker"]) == ("discord:42", "internal")
+    assert "asker" not in _decode_with(caller_claims(**base, place=TurnPlace("789", "1011")))
+    assert caller_claims(**base, place=TurnPlace("789", "1011"), wake="turn", asker="internal")
+    assert caller_claims(**base, place=None, agent_chat=True, asker="internal").asker
+    dm = TurnPlace("77", None)
+    refused: dict[str, dict[str, Any]] = {
+        "dm-routine": {"place": dm, "room": "dm", "routine": "r-1"},
+        "dm-report": {"place": dm, "room": "dm", "wake": "watch_report"},
+        "dm-step": {"place": dm, "room": "dm", "workflow": str(uuid.uuid4())},
+        "nobody": {"place": None},
+        "another-value": {"place": TurnPlace("789", "1011"), "asker": "outsider"},
+    }
+    for fields in refused.values():
+        with pytest.raises(ValueError, match="asker"):
+            call: dict[str, Any] = {**base, "asker": "internal", **fields}
+            caller_claims(**call)
+
+
+_ROOT = Path(__file__).resolve().parents[3]
+
+
+#: Signers of an identity token, by file, and why each may leave `asker` out. Each is a
+#: deliberate gap: a new signer must be listed here, or pass `asker`.
+SIGNERS_WITHOUT_ASKER: dict[str, str] = {
+    # Skill downloads sign one token for a whole download, with no room and no asker,
+    # and reuse it for every request; a server that judges place, or accepts each token
+    # once, refuses it. Fixing it means a fresh token per request (not done here).
+    "packages/adapters/mcp/daimon/adapters/mcp/tools/skill_uploads.py": (
+        "signs no room and no asker; a server that judges place refuses it"
+    ),
+}
+
+
+def test_every_signer_passes_the_asker_it_read() -> None:
+    """One rule, every path: each call of `caller_claims` outside the tests names `asker`,
+    or its file is a listed, explained gap (`SIGNERS_WITHOUT_ASKER`). So a new signer can
+    neither leave the claim out nor put it in silently. Found by AST."""
+    signers: dict[str, bool] = {}
+    for base in (_ROOT / "packages/core/daimon", *(_ROOT / "packages/adapters").glob("*/daimon")):
+        for path in base.rglob("*.py"):
+            text = path.read_text()
+            if "caller_claims(" not in text:
+                continue
+            for node in ast.walk(ast.parse(text)):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "caller_claims"
+                ):
+                    name = str(path.relative_to(_ROOT))
+                    passes = any(k.arg == "asker" for k in node.keywords)
+                    signers[name] = signers.get(name, True) and passes
+    relay = "packages/adapters/mcp/daimon/adapters/mcp/identity_relay.py"
+    assert signers.pop(relay), "the relay passes the asker it read"
+    assert signers == dict.fromkeys(SIGNERS_WITHOUT_ASKER, False), (
+        f"every other signer is a listed gap that passes no asker: {signers}"
+    )
 
 
 def _decode_with(claims: IdentityClaims) -> dict[str, Any]:

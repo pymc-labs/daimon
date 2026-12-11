@@ -482,6 +482,10 @@ class IdentityClaims:
     #: `agent` for an agent-chat turn its signed-in person drives: with `sub` and `ws` and
     #: no `channel`, `msg`, `room`, `routine` or `wake`.
     chat: str | None = None
+    #: `internal` with the `sub` of a person asking live (`live_person_turn`, or an agent
+    #: chat) who holds an internal role when the call is signed (`daimon.core.signed_room.
+    #: asker_claim`). Never on a routine, step, wake, report or helper, whatever the settings.
+    asker: str | None = None
 
     def payload(self, *, now: datetime, ttl: timedelta = TOKEN_TTL) -> dict[str, str | int]:
         issued = int(now.timestamp())
@@ -509,6 +513,7 @@ class IdentityClaims:
             ("workflow_name", self.workflow_name),
             ("owner", self.owner),
             ("chat", self.chat),
+            ("asker", self.asker),
         ):
             if value:
                 claims[name] = value
@@ -535,6 +540,7 @@ def caller_claims(
     workflow_name: str | None = None,
     routine_owner: str | None = None,
     agent_chat: bool = False,
+    asker: str | None = None,
 ) -> IdentityClaims:
     """Claims for one relayed request.
 
@@ -567,6 +573,9 @@ def caller_claims(
     `agent_chat` signs an agent-chat turn its signed-in person drives: that person as
     `sub`, `chat: agent`, and no place, room, routine or wake. The server has no message
     to check, so the caller passes it only for a driver Daimon itself established.
+
+    `asker` (`daimon.core.signed_room.asker_claim`) comes only with the person of a turn
+    or an agent chat: never with a routine, a workflow or a wake other than `turn`.
     """
     if agent_chat and not (
         platform_user_id
@@ -626,6 +635,11 @@ def caller_claims(
             and bool(platform_user_id)
         )
     )
+    if asker is not None and not (
+        asker == "internal" and person and not owned and routine is None
+        and wake in (None, "turn")
+    ):  # fmt: skip
+        raise ValueError("an asker claim is `internal`, only with the person asking")
     channel = place.channel_id if place is not None else None
     return IdentityClaims(
         iss=issuer,
@@ -654,6 +668,7 @@ def caller_claims(
         ),
         owner=f"{platform}:{routine_owner}" if routine_owner else None,
         chat="agent" if agent_chat else None,
+        asker=asker,
     )
 
 
@@ -756,6 +771,17 @@ def matching_turn(
 
 def origin_turn_place(origin: TurnOriginRow) -> TurnPlace:
     return TurnPlace(channel_id=origin.platform_channel_id, message_id=origin.platform_message_id)
+
+
+def live_person_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
+    """Whether `origin` is a person's own turn still running: started by their message,
+    not a helper's, and not expired. It proves the turn runs, not how old its message is."""
+    return (
+        origin.human_invocation is True
+        and bool(origin.platform_message_id)
+        and origin.helper_of is None
+        and origin.expires_at > now
+    )
 
 
 #: `params._meta` keys a requester-aware server reads. Only the relay writes them.

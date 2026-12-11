@@ -1,4 +1,5 @@
-"""The `room` claim of a signed MCP call: what kind of place the answer goes to.
+"""The `room` claim of a signed MCP call: what kind of place the answer goes to. Also
+the `asker` claim (`asker_claim`), read under the same facts.
 
 A server that knows the claim can limit what it returns to what that place may read. The
 claim states only the kind of place, from Daimon's own room facts
@@ -29,8 +30,9 @@ from typing import Final, Literal
 import structlog
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.audience_gate import read_audience_mode
-from daimon.core.channel_audience import requester_standing
-from daimon.core.stores.audience_facts import read_place_facts, settle_facts
+from daimon.core.channel_audience import person_standing, requester_standing
+from daimon.core.mcp_identity import live_person_turn
+from daimon.core.stores.audience_facts import read_place_facts, read_status, settle_facts
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import origin_place
@@ -239,3 +241,44 @@ async def routine_room(
         now=now,
     )
     return channel, room
+
+
+async def asker_claim(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    origin: TurnOriginRow | None,
+    *,
+    chatting: bool,
+    tenant_id: uuid.UUID,
+    platform: str,
+    person: str | None,
+    now: datetime,
+) -> Literal["internal"] | None:
+    """The `asker` claim of a call signed for `person`, read when the call is signed.
+
+    Only for a person asking live: the call's own turn is theirs and still running
+    (`live_person_turn`), or `chatting` (an agent chat they drive). Never for a routine,
+    a workflow step, a wake, a watch report or a helper, whatever a server signs for them.
+
+    Then `internal` when the member list says the person holds an internal role, under the
+    bound Daimon's own team-room decision reads roles under (`_room_in_one_snapshot`): the
+    server's room facts must be usable (complete and within `fresh_until`, so the gateway
+    owner is connected and renewing them), read in the same snapshot as the roles. The
+    mode changes nothing (`person_standing`). Off Discord, with no internal roles, for a
+    person the list does not show, with facts unknown or lapsed, or on a failed read: None.
+    """
+    live = chatting or (origin is not None and live_person_turn(origin, now=now))
+    if not live or platform not in ROOM_PLATFORMS or not person:
+        return None
+    try:
+        async with sessionmaker() as session:
+            await session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
+            status = await read_status(session, tenant_id=tenant_id, now=now)
+            if status is None or not status.usable:
+                return None
+            standing = await person_standing(session, tenant_id=tenant_id, user_id=person)
+    except Exception as err:  # boundary: an unreadable standing vouches for nobody
+        log.warning("signed_room.asker_unreadable", error_type=type(err).__name__)
+        return None
+    return "internal" if standing == "internal" else None

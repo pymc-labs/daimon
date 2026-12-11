@@ -55,6 +55,7 @@ from daimon.core.mcp_identity import (
     WakeReason,
     called_tool,
     caller_claims,
+    live_person_turn,
     matching_turn,
     origin_turn_place,
     parse_relay_claim,
@@ -71,7 +72,7 @@ from daimon.core.mcp_identity import (
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
-from daimon.core.signed_room import SignedRoom, routine_room, turn_room
+from daimon.core.signed_room import SignedRoom, asker_claim, routine_room, turn_room
 from daimon.core.stores import watches
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.domain import (
@@ -344,17 +345,6 @@ def _methods(parsed: object) -> str | None:
     if len(names) > len(shown):
         shown.append(f"+{len(names) - len(shown)}")
     return ",".join(shown) or None
-
-
-def _live_person_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
-    """Whether `origin` is a person's own turn still running: started by their message,
-    not a helper's, and not expired. It proves the turn runs, not how old its message is."""
-    return (
-        origin.human_invocation is True
-        and bool(origin.platform_message_id)
-        and origin.helper_of is None
-        and origin.expires_at > now
-    )
 
 
 async def _thread_wake(
@@ -1155,7 +1145,7 @@ def build_identity_relay_route(
                 # keeps everything it signs; a continuation signs its thread as a routine
                 # posting there would; a watch report to its owner's DM signs that DM as a
                 # DM routine does. Anything else signs what it signs without the setting.
-                if _live_person_turn(origin, now=now):
+                if live_person_turn(origin, now=now):
                     wake = "turn"
                 elif (
                     server.dm_routine_claims
@@ -1198,6 +1188,11 @@ def build_identity_relay_route(
                 and workspace is not None
                 and await driver_signed_in(sessionmaker, managed_session_id=chat, unplaced=True)
             )
+            # From the turn itself, never from which claims this server signs.
+            asker = await asker_claim(
+                sessionmaker, origin, chatting=chatting, tenant_id=tenant_id,
+                platform=platform, person=signed_for, now=now,
+            )  # fmt: skip
             identity = caller_claims(
                 issuer=server.issuer,
                 audience=server.audience,
@@ -1228,6 +1223,7 @@ def build_identity_relay_route(
                 if (owned := signed_routine or (signed_step.subject if signed_step else None))
                 and room != "dm"
                 else None,
+                asker=asker,
             )
             headers["authorization"] = f"Bearer {tokens.token(identity, now=now)}"
         if request.method in ("GET", "DELETE"):
