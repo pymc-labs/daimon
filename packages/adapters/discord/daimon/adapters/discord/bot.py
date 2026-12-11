@@ -2814,7 +2814,6 @@ class DaimonBot(commands.Bot):
     async def on_guild_join(self, guild: discord.Guild) -> None:
         """Async two-phase provisioning: provision (pending) → immediate welcome →
         per-guild tree sync → background seed that flips ready/failed + posts the follow-up."""
-        reload_epoch = self._member_reload_epoch
         if not self._allows_guild(guild.id):
             return
         guild_id = str(guild.id)
@@ -2849,8 +2848,11 @@ class DaimonBot(commands.Bot):
             return
         # Background seed → flips status + posts the ✅/⚠️ follow-up.
         self._spawn(self._seed_tenant_defaults(tenant_id=tenant_id, guild=guild, was_ready=False))
-        if self.intents.members and reload_epoch == self._member_reload_epoch:
-            self._spawn_member_reload([guild])
+        # Provisioning can cross a new READY. Reload the guild in the current cache,
+        # rather than skip its first member list or use the prior connection's object.
+        current_guild = self.get_guild(guild.id)
+        if self.intents.members and current_guild is not None:
+            self._spawn_member_reload([current_guild])
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """Soft-archive: stamp archived_at=now(). NO row delete."""
@@ -5467,8 +5469,14 @@ class DaimonBot(commands.Bot):
     async def on_guild_available(self, guild: discord.Guild) -> None:
         # After an outage the server's members must load again before its facts are
         # published. At startup on_ready's full reload covers every server.
-        if self.is_ready() and self.intents.members and self._allows_guild(guild.id):
-            self._spawn_member_reload([guild])
+        current_guild = self.get_guild(guild.id)
+        if (
+            self.is_ready()
+            and self.intents.members
+            and self._allows_guild(guild.id)
+            and current_guild is not None
+        ):
+            self._spawn_member_reload([current_guild])
 
     def _audience_event(self, event: str, guild_id: int, data: Mapping[str, Any]) -> None:
         if self._allows_guild(guild_id):

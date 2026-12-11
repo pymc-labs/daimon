@@ -2338,6 +2338,67 @@ async def test_credential_expiry_bot_companion_returns_verified_ack(monkeypatch)
 
 
 class TestGuildInstallLifecycle:
+    async def test_join_after_ready_reloads_the_current_guild(
+        self, db_session_factory: async_sessionmaker[AsyncSession]
+    ) -> None:
+        """Provisioning can finish after READY's sweep skipped an uninstalled tenant."""
+        from daimon.adapters.discord import bot as bot_module
+        from daimon.adapters.discord.member_sync import MemberSync, tenant_of
+        from daimon.core.stores.workspace_members import member_role_ids
+        from daimon.testing.factories import make_tenant
+
+        guild_id = 900000112
+        old, current = _make_sweep_guild(guild_id), _make_sweep_guild(guild_id)
+        current.chunked = False
+        current.chunk = AsyncMock()
+        role = MagicMock()
+        role.id = 901
+        role.is_default.return_value = False
+        member = MagicMock(spec=discord.Member)
+        member.id, member.bot, member.guild = 42, False, current
+        member.guild_permissions.administrator = False
+        member.guild_permissions.manage_guild = False
+        member.roles = [role]
+        current.members = [member]
+
+        bot = make_bot(_make_runtime(db_session_factory))
+        bot._connection._intents.members = True  # pyright: ignore[reportPrivateUsage]
+        assert bot.intents.members
+        bot._member_sync = MemberSync(db_session_factory)  # pyright: ignore[reportPrivateUsage]
+        bot._connection._guilds[guild_id] = old  # pyright: ignore[reportPrivateUsage]
+        provisioning, finish_provisioning = asyncio.Event(), asyncio.Event()
+
+        async def provision(_guild: discord.Guild) -> uuid.UUID:
+            provisioning.set()
+            await finish_provisioning.wait()
+            async with db_session_factory.begin() as session:
+                await make_tenant(session, platform="discord", workspace_id=str(guild_id))
+            return tenant_of(guild_id)
+
+        with (
+            patch.object(bot, "_provision_joined_guild", side_effect=provision),
+            patch.object(bot, "_post_welcome", new_callable=AsyncMock),
+            patch.object(bot, "_seed_tenant_defaults", new_callable=AsyncMock),
+            patch.object(bot.tree, "sync", new_callable=AsyncMock),
+            patch.object(bot_module, "alert_ops"),
+        ):
+            joining = asyncio.create_task(bot.on_guild_join(old))
+            await asyncio.wait_for(provisioning.wait(), 1)
+            bot._connection._guilds[guild_id] = current  # pyright: ignore[reportPrivateUsage]
+            assert bot.get_guild(guild_id) is current
+            bot._member_reload_epoch += 1  # pyright: ignore[reportPrivateUsage]
+            await bot._reload_members_on_ready([current], epoch=bot._member_reload_epoch)  # pyright: ignore[reportPrivateUsage]
+            await bot._member_reload  # pyright: ignore[reportPrivateUsage]
+            finish_provisioning.set()
+            await joining
+            assert bot._member_reloads  # pyright: ignore[reportPrivateUsage]
+            await asyncio.gather(*bot._member_reloads)  # pyright: ignore[reportPrivateUsage]
+
+        async with db_session_factory() as session:
+            assert await member_role_ids(session, tenant_id=tenant_of(guild_id), user_id="42") == (
+                "901",
+            )
+
     async def test_delayed_remove_cannot_archive_after_rejoin(
         self,
         db_session_factory: async_sessionmaker[AsyncSession],
