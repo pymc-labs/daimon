@@ -46,6 +46,9 @@ PROMPT = "Reply with the single word: done"
 CHANNELS: dict[str, str] = json.loads(os.environ.get("CANARY_CHANNELS") or "{}")
 """QA channels, each bound to one backend's agent."""
 
+CARD_FLAG = 1 << 15
+"""Discord's flag on a card (a Components V2 message)."""
+
 PROGRESS = ("thinking", "working", "waiting", "queued")
 """How Daimon's working card's headline starts, before the answer settles."""
 
@@ -129,9 +132,24 @@ def body(text: str) -> str:
     return "\n".join(line for line in text.split("\n") if not line.startswith("-# ")).strip()
 
 
-def in_progress(text: str) -> bool:
-    """Daimon's working card, which the answer replaces."""
-    return body(text).strip("*").lower().startswith(PROGRESS)
+def working(message: dict[str, Any]) -> bool:
+    """Daimon's working card, which the answer follows."""
+    return body(words(message)).strip("*").lower().startswith(PROGRESS)
+
+
+def finishing(message: dict[str, Any]) -> bool:
+    """The finished card the answer usually lands below: a "Done." box or a bare summary.
+
+    The answer posts below the card, then the card is deleted. A tool-only turn keeps
+    its "Done." box, so this is the reply only when nothing follows it in time.
+    """
+    text = body(words(message))
+    boxed = int(str(message.get("flags") or 0)) & CARD_FLAG
+    return not text or bool(boxed and text == "Done.")
+
+
+FINISH_GRACE_S = 20.0
+"""How long a finished card may stand alone before the canary judges it as the reply."""
 
 
 def answered(text: str) -> bool:
@@ -152,6 +170,7 @@ def ask(discord: Discord, check: Check, label: str, wait_s: float) -> None:
     assert isinstance(sent, dict)
     check.sent = str(sent["id"])
     check.thread = check.sent
+    finished_at: float | None = None
     while time.time() - check.started < wait_s:
         time.sleep(5)
         try:
@@ -161,14 +180,25 @@ def ask(discord: Discord, check: Check, label: str, wait_s: float) -> None:
                 continue
             raise
         assert isinstance(replies, list)
-        for reply in reversed(cast(list[dict[str, Any]], replies)):
-            text = words(reply)
-            if reply["author"]["id"] != DAIMON_BOT or not text or in_progress(text):
-                continue
-            check.reply, check.seconds = text[:200], round(time.time() - check.started, 1)
-            if not answered(text):
-                check.problem = "Daimon's reply is not the requested answer"
-            return
+        shown = [
+            reply
+            for reply in reversed(cast(list[dict[str, Any]], replies))  # oldest first
+            if reply["author"]["id"] == DAIMON_BOT and words(reply) and not working(reply)
+        ]
+        reply = next((r for r in shown if not finishing(r)), None)
+        if reply is None and shown:
+            finished_at = finished_at or time.time()
+            if time.time() - finished_at >= FINISH_GRACE_S:
+                reply = shown[-1]
+        if reply is None:
+            continue
+        text = words(reply)
+        check.reply, check.seconds = text[:200], round(time.time() - check.started, 1)
+        if finishing(reply):
+            check.problem = "Daimon finished without posting an answer"
+        elif not answered(text):
+            check.problem = "Daimon's reply is not the requested answer"
+        return
     check.problem = f"no answer within {wait_s:.0f} s"
 
 
