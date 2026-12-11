@@ -9,6 +9,7 @@ a sibling thread's turn. This test finds the checks from the code.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[4]
@@ -21,7 +22,8 @@ _FILES = [
     _REPO / "packages/core/daimon/core/lead_intake_access.py",
 ]
 
-#: (file name, enclosing function) -> why that check needs no flag.
+#: (file name, enclosing function) -> why its one unflagged check needs no flag. Any other
+#: check in the same function must pass the flag.
 _EXEMPT = {
     # A THREAD_CREATED notice carries only the thread's id: no live word about its
     # type, so an unlisted thread stays withheld (the safe side).
@@ -54,7 +56,7 @@ def _missing_flag(call: ast.Call) -> bool:
     if "public_thread" in keywords:
         return False
     func = call.func
-    if isinstance(func, ast.Name) and func.id == "Place":
+    if isinstance(func, ast.Name) and func.id in {"Place", "policy_recheck"}:
         return "parent_channel_id" in keywords
     # `read_policy.require(channel, parent)` / `.allows(channel, parent)`.
     return (
@@ -65,15 +67,14 @@ def _missing_flag(call: ast.Call) -> bool:
 
 
 def test_every_discord_read_check_passes_the_public_thread_word() -> None:
+    found = [(path, func, line) for path in _FILES for func, line in _checks(path)]
+    per_function = Counter((path.name, func) for path, func, _ in found)
     missing = [
         f"{path.relative_to(_REPO)}:{line} in {func}"
-        for path in _FILES
-        for func, line in _checks(path)
-        if (path.name, func) not in _EXEMPT
+        for path, func, line in found
+        if (path.name, func) not in _EXEMPT or per_function[path.name, func] > 1
     ]
     assert not missing, "pass public_thread= (or exempt with a reason):\n" + "\n".join(missing)
-
-
-def test_every_exemption_is_still_a_read_check() -> None:
-    present = {(path.name, func) for path in _FILES for func, _ in _checks(path)}
-    assert set(_EXEMPT) <= present, set(_EXEMPT) - present
+    assert set(_EXEMPT) <= set(per_function), "a stale exemption: " + str(
+        set(_EXEMPT) - set(per_function)
+    )
