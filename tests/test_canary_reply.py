@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -36,7 +37,8 @@ GAP = "  "
 )
 def test_the_answer_counts_with_or_without_its_small_lines(text: str) -> None:
     assert canary.answered(text)
-    assert not canary.in_progress(text)
+    assert not canary.working({"content": text})
+    assert not canary.finishing({"content": text})
 
 
 @pytest.mark.parametrize(
@@ -50,7 +52,7 @@ def test_the_answer_counts_with_or_without_its_small_lines(text: str) -> None:
     ids=["plain-card", "plain-card-name-line", "old-placeholder", "queued"],
 )
 def test_the_working_card_is_skipped_not_judged(text: str) -> None:
-    assert canary.in_progress(text)
+    assert canary.working({"content": text})
 
 
 def test_a_card_is_read_from_its_components() -> None:
@@ -77,5 +79,71 @@ def test_the_working_card_as_a_card_is_skipped_not_judged() -> None:
     }
     words = canary.words(card)
     assert "Stop" not in words, "a button's label is not the card's words"
-    assert canary.in_progress(words)
+    assert canary.working(card)
     assert not canary.answered(words)
+
+
+def _box(text: str) -> dict[str, object]:
+    block = {"type": 10, "content": text}
+    return {"content": "", "flags": 1 << 15, "components": [{"type": 17, "components": [block]}]}
+
+
+DONE_BOX = _box("Done.")
+SUMMARY = {"content": f"-# qa-openai{GAP}12s{GAP}$146.28 left"}
+
+
+def test_a_finished_card_is_not_an_answer() -> None:
+    assert canary.finishing(DONE_BOX) and canary.finishing(SUMMARY)
+    assert not canary.working(DONE_BOX)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _Thread:
+    """A Discord thread whose messages change on each poll (newest first, as Discord sends)."""
+
+    def __init__(self, polls: list[list[dict[str, Any]]]) -> None:
+        self.polls = polls
+
+    def call(self, method: str, path: str, payload: object = None) -> object:
+        if method == "POST":
+            return {"id": "1"}
+        shown = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+        return [{"author": {"id": canary.DAIMON_BOT}, **m} for m in reversed(shown)]
+
+
+def _ask(polls: list[list[dict[str, Any]]], monkeypatch: pytest.MonkeyPatch) -> Any:
+    clock = _Clock()
+    monkeypatch.setattr(canary, "time", clock)
+    check = canary.Check("anthropic", "9")
+    canary.ask(_Thread(polls), check, "t", wait_s=180)
+    return check
+
+
+def test_the_answer_after_a_finished_card_is_judged(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = {"content": f"done\n-# qa{GAP}2s"}
+    check = _ask([[DONE_BOX], [SUMMARY], [DONE_BOX, answer]], monkeypatch)
+    assert check.problem is None and check.reply == answer["content"]
+
+
+@pytest.mark.parametrize("card", [DONE_BOX, SUMMARY], ids=["done-box", "bare-summary"])
+def test_a_finished_card_alone_is_judged_after_the_grace(
+    card: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    check = _ask([[card]], monkeypatch)
+    assert check.problem == "Daimon finished without posting an answer"
+    assert check.seconds is not None and check.seconds < 60, "fails well before the timeout"
+
+
+def test_an_error_card_fails_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    check = _ask([[_box("Daimon couldn't do it.\nRef X")]], monkeypatch)
+    assert check.problem and check.seconds == 5
