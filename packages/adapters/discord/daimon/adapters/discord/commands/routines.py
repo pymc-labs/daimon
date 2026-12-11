@@ -9,13 +9,13 @@ from typing import cast
 import anthropic
 import structlog
 from daimon.adapters.discord.billing_panel.read import invoking_channel_id, invoking_thread_id
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import (
     is_guild_admin,
     require_registered_guild,
     resolve_tenant_for_interaction,
 )
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.routines_panel.panel import RoutinesPanelView
 from daimon.adapters.discord.routines_panel.read import load_guild_routines
 from daimon.adapters.discord.routines_panel.state import RoutinesPanelState
@@ -101,6 +101,6 @@ class RoutinesCog(commands.Cog):
             )
         except (DaimonError, anthropic.APIError, discord.HTTPException, SQLAlchemyError) as exc:
             await interaction.followup.send(
-                embed=build_notice_embed(render_error(exc, request_id=rid)),
+                view=notice_card(render_error(exc, request_id=rid)),
                 ephemeral=True,
             )

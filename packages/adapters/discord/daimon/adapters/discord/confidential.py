@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+from daimon.adapters.discord.card import card_edit, card_view
 from daimon.adapters.discord.checks import refuse_if_not_admin
 from daimon.adapters.discord.origin import interaction_origin
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -56,9 +57,8 @@ class MakeConfidentialView(discord.ui.View):
         except DaimonError as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
             return
+        # The /here card is a card for good: its last edit is a card too.
         await interaction.edit_original_response(
-            content="\n".join(change.notes),
-            embed=None,
-            view=None,
+            **card_edit(card_view("\n".join(change.notes))),
             allowed_mentions=discord.AllowedMentions.none(),
         )

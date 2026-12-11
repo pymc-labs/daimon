@@ -77,6 +77,7 @@ from daimon.adapters.discord.bot import (
     _resolve_category,  # pyright: ignore[reportPrivateUsage]  # the same category lookup the mention path passes to admit()
     admission_refusal_message,
 )
+from daimon.adapters.discord.card import card_edit, notice_card
 from daimon.adapters.discord.checks import is_member_guild_admin, member_role_ids
 from daimon.adapters.discord.errors import (
     NOT_SET_UP_NOTICE,
@@ -85,7 +86,6 @@ from daimon.adapters.discord.errors import (
     render_error,
 )
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle, SendFn
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.outsiders import is_public_thread
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.provider_actions import (
@@ -353,9 +353,9 @@ async def _render_wizard_turn_error(
     if channel is None or not isinstance(channel, discord.abc.Messageable):
         return
     if isinstance(channel, discord.Thread):
-        await safe_thread_send(channel, embed=build_notice_embed(error_text))
+        await safe_thread_send(channel, view=notice_card(error_text))
     else:
-        await channel.send(embed=build_notice_embed(error_text))
+        await channel.send(view=notice_card(error_text))
 
 
 async def run_wizard_submit_turn(
@@ -470,7 +470,7 @@ async def run_wizard_submit_turn_observed(
             _log.info(
                 "wizard_submit.skipped.over_cap", tenant_id=str(row.tenant_id), reason="queue_full"
             )
-            await channel.send(embed=build_notice_embed(_OVER_CAP))
+            await channel.send(view=notice_card(_OVER_CAP))
             return
 
         # --- Stage one: admission -- admit(). Same four branches
@@ -519,7 +519,7 @@ async def run_wizard_submit_turn_observed(
                 short_id=row.id,
                 missing=list(err.missing),
             )
-            await channel.send(embed=build_notice_embed(NOT_SET_UP_NOTICE))
+            await channel.send(view=notice_card(NOT_SET_UP_NOTICE))
             return
         except MAResolverMissError as err:
             _log.warning(
@@ -528,7 +528,7 @@ async def run_wizard_submit_turn_observed(
                 daimon_tag=err.daimon_tag,
                 tenant_id=str(err.tenant_id),
             )
-            await channel.send(embed=build_notice_embed(SETUP_OUT_OF_DATE_NOTICE))
+            await channel.send(view=notice_card(SETUP_OUT_OF_DATE_NOTICE))
             return
         except AdmissionDenied as err:
             if err.reason == "writers_none":
@@ -554,7 +554,7 @@ async def run_wizard_submit_turn_observed(
                 _log.info("wizard_submit.skipped.over_cap", user_id=str(interaction.user.id))
             if err.reason != "writers_none":
                 await channel.send(
-                    embed=build_notice_embed(
+                    view=notice_card(
                         "Your answers were recorded.\n\n"
                         + admission_refusal_message(
                             err.reason,
@@ -691,11 +691,11 @@ async def run_wizard_submit_turn_observed(
 
         async def _end_card(text: str, *, title: str | None = None) -> None:
             """Collapse the card of a turn that never ran, and retire its intent."""
-            ended = build_notice_embed(text, title=title)
+            ended = notice_card(text, title=title)
             if lifecycle.message_ref is not None:
-                await _edit_message(lifecycle.message_ref, content=None, embed=ended, view=None)
+                await _edit_message(lifecycle.message_ref, **card_edit(ended))
             else:
-                await channel.send(embed=ended)
+                await channel.send(view=ended)
             await retire_terminal_turn_card(
                 bot.runtime.sessionmaker,
                 intent_id=turn_card_intent.id,
@@ -793,7 +793,7 @@ async def run_wizard_submit_turn_observed(
                     turn_id=turn_card_intent.id,
                 ),
                 # Take over the failed attempt's message so its upstream-error
-                # embed is edited into this turn's answer rather than left
+                # notice is edited into this turn's answer rather than left
                 # standing next to a second, successful message.
                 adopt_message_ref=lifecycle.release_message_ref(),
                 on_replacement=_on_replacement(turn_card_intent.id),

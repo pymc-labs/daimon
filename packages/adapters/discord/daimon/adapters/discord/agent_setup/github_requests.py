@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from daimon.adapters.discord.agent_setup.github_card_ui import github_embed
-from daimon.adapters.discord.agent_setup.github_connect_card import connect_embed
+from daimon.adapters.discord.agent_setup.github_card_ui import github_card
+from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
+from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_reach import load_target_facts
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
@@ -68,29 +69,24 @@ async def update_requester_card(
         thread = await client.fetch_channel(int(request.thread_id))
         if not isinstance(thread, discord.Thread):
             return
-        view = discord.ui.View(timeout=None) if can_cancel or link_url else None
-        if view is not None and link_url:
-            view.add_item(
+        buttons: list[discord.ui.Item[discord.ui.LayoutView]] = []
+        if link_url:
+            buttons.append(
                 discord.ui.Button(
                     label="Connect GitHub",
                     emoji=CONNECT_GITHUB_EMOJI,
                     custom_id=f"github_request:{request.id}:link",
                 )
             )
-        if view is not None and can_cancel:
-            view.add_item(
+        if can_cancel:
+            buttons.append(
                 discord.ui.Button(
                     label="Cancel request",
                     custom_id=f"github_request:{request.id}:cancel",
                 )
             )
-        state = (
-            "danger"
-            if "declined" in text.casefold() or "cancelled" in text.casefold()
-            else "waiting"
-            if can_cancel
-            else "success"
-        )
+        # Persistent ids: the bot's listener answers these after any restart.
+        controls = card_rows(buttons)
         card = (
             await resolve_connect_card(
                 runtime.sessionmaker,
@@ -104,11 +100,11 @@ async def update_requester_card(
             if link_url
             else None
         )
+        view = (
+            connect_card(card, controls=controls) if card else github_card(text, controls=controls)
+        )
         await thread.get_partial_message(int(delivery.message_id)).edit(
-            content=None,
-            embed=connect_embed(card) if card else github_embed(text, state=state),
-            view=view,
-            allowed_mentions=discord.AllowedMentions.none(),
+            **card_edit(view), allowed_mentions=discord.AllowedMentions.none()
         )
     except (discord.HTTPException, ValueError):
         return
@@ -130,14 +126,14 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         "link",
     }:
         await interaction.response.send_message(
-            embed=build_notice_embed("This request is unavailable."), ephemeral=True
+            view=notice_card("This request is unavailable."), ephemeral=True
         )
         return True
     try:
         request_id = uuid.UUID(parts[1])
     except ValueError:
         await interaction.response.send_message(
-            embed=build_notice_embed("This request is unavailable."), ephemeral=True
+            view=notice_card("This request is unavailable."), ephemeral=True
         )
         return True
     async with runtime.sessionmaker() as session:
@@ -170,30 +166,27 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         or str(interaction.channel_id) != request.thread_id
     ):
         await interaction.response.send_message(
-            embed=build_notice_embed("This request is unavailable."), ephemeral=True
+            view=notice_card("This request is unavailable."), ephemeral=True
         )
         return True
     action = parts[2]
     shared_action = action == "review" or len(parts) == 4
     deferred = False
 
-    async def reply(text: str, *, view: discord.ui.View | None = None) -> None:
+    async def reply(text: str) -> None:
         if deferred and not shared_action:
-            await interaction.followup.send(embed=build_notice_embed(text), ephemeral=True)
+            await interaction.followup.send(view=notice_card(text), ephemeral=True)
         elif deferred:
-            await interaction.edit_original_response(embed=build_notice_embed(text), view=view)
-        elif view is None:
-            await interaction.response.send_message(embed=build_notice_embed(text), ephemeral=True)
+            # The private review card itself becomes the answer.
+            await interaction.edit_original_response(**card_edit(notice_card(text)))
         else:
-            await interaction.response.send_message(
-                embed=build_notice_embed(text), ephemeral=True, view=view
-            )
+            await interaction.response.send_message(view=notice_card(text), ephemeral=True)
 
-    async def edit_card(*, embed: discord.Embed, view: discord.ui.View | None = None) -> None:
+    async def edit_card(view: discord.ui.LayoutView) -> None:
         if deferred:
-            await interaction.edit_original_response(content=None, embed=embed, view=view)
+            await interaction.edit_original_response(**card_edit(view))
         else:
-            await interaction.response.edit_message(content=None, embed=embed, view=view)
+            await interaction.response.edit_message(**card_edit(view))
 
     if shared_action:
         if (
@@ -202,13 +195,13 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             != request.admin_card_message_id
         ):
             await interaction.response.send_message(
-                embed=build_notice_embed("This request is unavailable."), ephemeral=True
+                view=notice_card("This request is unavailable."), ephemeral=True
             )
             return True
         guild = interaction.client.get_guild(int(tenant.external_id))
         if guild is None:
             await interaction.response.send_message(
-                embed=build_notice_embed("This request is unavailable."), ephemeral=True
+                view=notice_card("This request is unavailable."), ephemeral=True
             )
             return True
         # Review opens a private response; a decision updates its existing
@@ -262,23 +255,24 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             repo_lines = [f"Repo: {name}" for name in connected_names]
             if other_count:
                 repo_lines.append(f"{other_count} other repo(s) not connected yet")
-            detail = discord.Embed(
-                title=f"{request.agent_name} needs GitHub access",
-                description="\n".join(repo_lines),
-            )
-            view = discord.ui.View(timeout=900)
-            for label, decision in (
-                ("Approve", "approve"),
-                ("Decline", "decline"),
-                ("Connect and add", "connect"),
-            ):
-                view.add_item(
-                    discord.ui.Button(
-                        label=label,
-                        custom_id=f"github_request:{request_id}:{decision}:{request.admin_card_message_id}",
-                    )
+            # Persistent ids: the bot's listener answers these, not this view.
+            decisions: list[discord.ui.Item[Any]] = [
+                discord.ui.Button[Any](
+                    label=label,
+                    custom_id=f"github_request:{request_id}:{decision}:{request.admin_card_message_id}",
                 )
-            await interaction.edit_original_response(embed=detail, view=view)
+                for label, decision in (
+                    ("Approve", "approve"),
+                    ("Decline", "decline"),
+                    ("Connect and add", "connect"),
+                )
+            ]
+            detail = card_view(
+                "\n".join(repo_lines),
+                title=f"{request.agent_name} needs GitHub access",
+                controls=card_rows(decisions),
+            )
+            await interaction.edit_original_response(**card_edit(detail))
             return True
     elif (
         principal is None
@@ -287,7 +281,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         or delivery.message_id != str(interaction.message.id)
     ):
         await interaction.response.send_message(
-            embed=build_notice_embed("This request is unavailable."), ephemeral=True
+            view=notice_card("This request is unavailable."), ephemeral=True
         )
         return True
     if principal is None:
@@ -311,7 +305,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 platform_user_id=str(interaction.user.id),
                 root_url=root,
             )
-        from daimon.adapters.discord.agent_setup.github_home import connect_button_view
+        from daimon.adapters.discord.agent_setup.github_home import connect_button
 
         card = await resolve_connect_card(
             runtime.sessionmaker,
@@ -323,7 +317,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             agent_id=request.ma_agent_id,
         )
         await interaction.followup.send(
-            embed=connect_embed(card), view=connect_button_view(url), ephemeral=True
+            view=connect_card(card, controls=card_rows([connect_button(url)])), ephemeral=True
         )
         return True
     if action == "cancel":
@@ -335,9 +329,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 account_id=principal.account_id,
             )
         await edit_card(
-            embed=github_embed(
-                "Request cancelled." if cancelled else "This request is unavailable."
-            ),
+            github_card("Request cancelled." if cancelled else "This request is unavailable.")
         )
         return True
     guild = interaction.client.get_guild(int(tenant.external_id))
@@ -366,7 +358,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
                 account_id=principal.account_id,
             )
         await edit_card(
-            embed=github_embed("Hidden for you." if hidden else "This request is unavailable."),
+            github_card("Hidden for you." if hidden else "This request is unavailable.")
         )
         return True
     if not is_admin:
@@ -405,11 +397,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         return True
     if action == "decline":
         declined = await decline(runtime.sessionmaker, tenant_id=request.tenant_id, request=request)
-        await edit_card(
-            embed=github_embed(
-                "Declined." if declined else "This request is unavailable.", state="danger"
-            ),
-        )
+        await edit_card(github_card("Declined." if declined else "This request is unavailable."))
         if declined:
             await update_requester_card(
                 interaction.client,
@@ -432,10 +420,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
             await reply(safe_github_error(error))
             return True
         await edit_card(
-            embed=github_embed(
-                added_text(request.agent_name) if approved else "This request is unavailable.",
-                state="success" if approved else "info",
-            ),
+            github_card(
+                added_text(request.agent_name) if approved else "This request is unavailable."
+            )
         )
         if approved:
             await update_requester_card(
@@ -469,9 +456,9 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
     except ValueError as error:
         await reply(safe_github_error(error))
         return True
-    from daimon.adapters.discord.agent_setup.github_home import connect_button_view
+    from daimon.adapters.discord.agent_setup.github_home import connect_button
 
-    await edit_card(embed=github_embed(WAITING.text, state="waiting"))
+    await edit_card(github_card(WAITING.text))
     card = await resolve_connect_card(
         runtime.sessionmaker,
         runtime.settings,
@@ -482,7 +469,7 @@ async def handle_request_card(interaction: discord.Interaction, runtime: Discord
         agent_id=request.ma_agent_id,
     )
     await interaction.followup.send(
-        embed=connect_embed(card), view=connect_button_view(url), ephemeral=True
+        view=connect_card(card, controls=card_rows([connect_button(url)])), ephemeral=True
     )
     await update_requester_card(
         interaction.client,

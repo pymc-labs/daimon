@@ -5,16 +5,16 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import anthropic
-from daimon.adapters.discord.agent_setup.github_connect_card import connect_embed
-from daimon.adapters.discord.agent_setup.github_home import connect_button_view, load_home
+from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
+from daimon.adapters.discord.agent_setup.github_home import connect_controls, load_home
 from daimon.adapters.discord.agent_setup.hydrate import load_roster_state
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import (
     admin_caller,
     is_platform_admin,
     require_registered_guild,
     resolve_tenant_for_interaction,
 )
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid, list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
@@ -62,7 +62,7 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
     async def home(self, interaction: BotInteraction) -> None:
         if interaction.guild_id is None:
             await interaction.response.send_message(
-                embed=build_notice_embed("GitHub only works in a server channel."), ephemeral=True
+                view=notice_card("GitHub only works in a server channel."), ephemeral=True
             )
             return
         runtime = cast(DiscordRuntime, interaction.client.runtime)  # type: ignore[attr-defined]
@@ -70,7 +70,7 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
         tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
         if tenant_id is None:
             await interaction.followup.send(
-                embed=build_notice_embed("GitHub is unavailable here."), ephemeral=True
+                view=notice_card("GitHub is unavailable here."), ephemeral=True
             )
             return
         state = await load_roster_state(
@@ -81,7 +81,6 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
         )
         home = await load_home(state, runtime=runtime, user_id=interaction.user.id)
         message = await interaction.edit_original_response(
-            embed=home.embed,
             view=home.bind_render_interaction(interaction, panel=state),
             allowed_mentions=discord.AllowedMentions.none(),
         )
@@ -107,13 +106,13 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
         root = connect_root(runtime.settings)
         if root is None:
             await interaction.followup.send(
-                embed=build_notice_embed("GitHub setup is unavailable."), ephemeral=True
+                view=notice_card("GitHub setup is unavailable."), ephemeral=True
             )
             return
         tenant_id = await resolve_tenant_for_interaction(interaction.client, interaction)
         if tenant_id is None:
             await interaction.followup.send(
-                embed=build_notice_embed("This server is not set up yet."), ephemeral=True
+                view=notice_card("This server is not set up yet."), ephemeral=True
             )
             return
         try:
@@ -124,9 +123,7 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
                 selected = state.selected_agent
                 if selected is None:
                     await interaction.followup.send(
-                        embed=build_notice_embed(
-                            "Choose an agent with /github connect.", neutral=True
-                        ),
+                        view=notice_card("Choose an agent with /github connect."),
                         ephemeral=True,
                     )
                     return
@@ -138,7 +135,7 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
                 matches = [row for row in agents if row.name.casefold() == agent.casefold()]
                 if len(matches) != 1:
                     await interaction.followup.send(
-                        embed=build_notice_embed("Choose one current agent."), ephemeral=True
+                        view=notice_card("Choose one current agent."), ephemeral=True
                     )
                     return
                 target_name, target_ma_id = matches[0].name, str(matches[0].id)
@@ -146,7 +143,7 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
                 runtime, interaction, tenant_id=tenant_id, ma_agent_id=target_ma_id
             ):
                 await interaction.followup.send(
-                    embed=build_notice_embed(
+                    view=notice_card(
                         "Only an admin or an owner of this agent can connect repos. "
                         "Ask one to run /github."
                     ),
@@ -215,16 +212,17 @@ class GitHubCog(commands.GroupCog, group_name="github", group_description="GitHu
                 agent_id=target_ma_id,
             )
             await interaction.followup.send(
-                embed=connect_embed(card),
-                view=connect_button_view(f"{root}/oauth/github/connect/{token}"),
+                view=connect_card(
+                    card, controls=connect_controls(f"{root}/oauth/github/connect/{token}")
+                ),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except PinnedAgentConnectionError as exc:
-            await interaction.followup.send(embed=build_notice_embed(str(exc)), ephemeral=True)
+            await interaction.followup.send(view=notice_card(str(exc)), ephemeral=True)
         except (anthropic.APIError, discord.HTTPException, ValueError):
             await interaction.followup.send(
-                embed=build_notice_embed("GitHub setup is unavailable. Try again."), ephemeral=True
+                view=notice_card("GitHub setup is unavailable. Try again."), ephemeral=True
             )
 
     @staticmethod

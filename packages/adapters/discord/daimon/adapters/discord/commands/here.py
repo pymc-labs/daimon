@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from typing import cast
+import uuid
+from collections.abc import Sequence
+from typing import Any, cast
 
+from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import (
     is_guild_admin,
     is_platform_admin,
@@ -12,7 +15,6 @@ from daimon.adapters.discord.checks import (
 )
 from daimon.adapters.discord.confidential import MakeConfidentialView
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.outsiders import channel_outsiders
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
@@ -32,21 +34,32 @@ from discord.ext import commands
 BotInteraction = Interaction[commands.Bot]
 
 
-def build_here_embed(card: HereCard) -> discord.Embed:
-    """Render the shared card as a compact Discord embed."""
+def build_here_card(
+    card: HereCard, *, controls: Sequence[discord.ui.Item[Any]] = ()
+) -> discord.ui.LayoutView:
+    """Render the shared card as a Discord card; its title says the state."""
     shown = render_here_card(card)
-    embed = discord.Embed(
-        title=shown.title,
-        description=shown.subline,
-        colour=discord.Colour(int(shown.colour.removeprefix("#"), 16)),
+    parts = [
+        shown.subline,
+        f"**Reading**\n{shown.reading}" if shown.reading is not None else None,
+        f"**Publishing**\n{shown.publishing}" if shown.publishing is not None else None,
+        "\n".join(shown.extras) if shown.extras else None,
+    ]
+    text = "\n\n".join(part for part in parts if part)
+    return card_view(text or None, title=shown.title, controls=controls, timeout=300)
+
+
+def _confidential_button(
+    runtime: DiscordRuntime, tenant_id: uuid.UUID, channel_id: str
+) -> discord.ui.Button[discord.ui.LayoutView]:
+    """The "Make confidential" button inside the card; `MakeConfidentialView` does the work."""
+    (item,) = MakeConfidentialView(runtime, tenant_id, channel_id).children
+    shortcut = cast("discord.ui.Button[MakeConfidentialView]", item)
+    button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
+        label=shortcut.label, style=shortcut.style
     )
-    if shown.reading is not None:
-        embed.add_field(name="Reading", value=shown.reading, inline=True)
-    if shown.publishing is not None:
-        embed.add_field(name="Publishing", value=shown.publishing, inline=True)
-    if shown.extras:
-        embed.add_field(name="\u200b", value="\n".join(shown.extras), inline=False)
-    return embed
+    button.callback = shortcut.callback  # type: ignore[method-assign]
+    return button
 
 
 @app_commands.guild_only()
@@ -169,31 +182,28 @@ class HereCog(commands.Cog):
                 }
             )
             card = card.model_copy(update={"text": render_here_card_text(card)})
-            view = (
-                MakeConfidentialView(runtime, tenant_id, str(channel.id))
-                if visibility.outsiders_can_view
+            controls: list[discord.ui.Item[Any]] = []
+            if (
+                visibility.outsiders_can_view
                 and card.effective_readers != "own"
                 and (
                     is_platform_admin(interaction)
                     or await is_guild_admin(interaction, action=DelegatedAction.CHANNEL_PERMISSIONS)
                 )
-                else None
-            )
+            ):
+                controls.append(_confidential_button(runtime, tenant_id, str(channel.id)))
             if card.web_url is not None:
-                view = view or discord.ui.View()
-                view.add_item(
+                controls.append(
                     discord.ui.Button(
                         label=OPEN_IN_WEB, style=discord.ButtonStyle.link, url=card.web_url
                     )
                 )
             await interaction.edit_original_response(
-                embed=build_here_embed(card),
-                view=view,
+                **card_edit(build_here_card(card, controls=card_rows(controls))),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except (DaimonError, discord.HTTPException) as exc:
             await interaction.edit_original_response(
-                content=None,
-                embed=build_notice_embed(render_error(exc, request_id=generate_request_id())),
+                **card_edit(notice_card(render_error(exc, request_id=generate_request_id()))),
                 allowed_mentions=discord.AllowedMentions.none(),
             )

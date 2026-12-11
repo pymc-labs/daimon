@@ -195,10 +195,8 @@ async def _finish(platform: str, totals: ProviderUsageTotals) -> Callable[[], li
 
         discord = DiscordTurnLifecycle(send=send, edit=edit, in_dm=False, **_common())
         await discord.on_terminal_success(state)
-        return lambda: [
-            " ".join(str(embed.footer.text) for embed in write.get("embeds") or [])
-            for write in writes
-        ]
+        # The answer's last line is its summary line (`embed.summary_line`).
+        return lambda: [str(write.get("content") or "").rsplit("\n", 1)[-1] for write in writes]
     if platform == "slack":
         client = _Slack()
         slack = SlackTurnLifecycle(

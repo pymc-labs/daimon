@@ -11,6 +11,7 @@ import discord
 import pytest
 import structlog
 from daimon.adapters.discord import post_transport
+from daimon.adapters.discord.card import card_edit, notice_card
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.post_transport import (
     DiscordPostTransport,
@@ -610,7 +611,20 @@ async def test_recovery_edit_does_not_replace_unknown_webhook_card() -> None:
     channel.send.assert_not_awaited()
 
 
-async def test_missing_webhook_token_posts_edit_as_replacement() -> None:
+_CARD = notice_card("Stopped.")
+
+
+@pytest.mark.parametrize(
+    ("edit", "sent"),
+    [
+        ({"content": "updated"}, {"content": "-# Research\nupdated"}),
+        # A card's edit clears content and embeds; its replacement is a new card alone.
+        (card_edit(_CARD), {"view": _CARD}),
+    ],
+)
+async def test_missing_webhook_token_posts_edit_as_replacement(
+    edit: dict[str, object], sent: dict[str, object]
+) -> None:
     client, channel, hook = _world()
     message = MagicMock(spec=discord.Message)
     message.id = 40
@@ -621,9 +635,9 @@ async def test_missing_webhook_token_posts_edit_as_replacement() -> None:
     transport = _discord_post_transport(client, channel)
     channel.permissions_for.return_value.manage_webhooks = False
     client.http.channel_webhooks = AsyncMock(return_value=[])
-    replacement = await transport.edit(message, content="updated")
+    replacement = await transport.edit(message, **edit)
     assert replacement is channel.send.return_value
-    channel.send.assert_awaited_once_with(content="-# Research\nupdated")
+    channel.send.assert_awaited_once_with(**sent)
     hook.edit_message.assert_not_awaited()
 
 

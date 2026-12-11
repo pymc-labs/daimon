@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import card_rows, card_view
 from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.lead_intake_notices import LeadNotice, Outcome, SendNotice
 
@@ -43,14 +43,15 @@ def discord_lead_notifier(
             if notice.channel_id and not await can_read(guild, int(notice.channel_id), user):
                 log.info("lead_intake.notice_refused", why="cannot_read_sales_channel")
                 return "refused"
-            view = discord.ui.View()
+            controls = []
             if notice.link:
                 label, url = notice.link
-                view.add_item(discord.ui.Button(label=label, url=url))
+                controls = card_rows(
+                    [discord.ui.Button[discord.ui.LayoutView](label=label, url=url)]
+                )
             dm = await open_dm(guild, user)
             await dm.send(
-                embed=build_notice_embed(notice.text, neutral=not notice.failure),
-                view=view,
+                view=card_view(notice.text, controls=controls),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return "sent"

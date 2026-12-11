@@ -14,6 +14,7 @@ import mux.profiles as profiles
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord import lifecycle as discord_lifecycle
+from daimon.adapters.discord.embed import without_summary_line
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.tool_confirmation import build_confirmation_view
 from daimon.core.confirmation import ConfirmationPrompt
@@ -349,7 +350,10 @@ async def test_actual_driver_to_discord_surface_finalizes_without_synthetic_mete
     assert lifecycle._provider_draft is not None
     assert lifecycle._terminal and lifecycle._state.cost_str is None
     assert posts.edited[-1]["view"] is None
-    assert any(row.get("content") == "Actual answer" for row in posts.sent + posts.edited)
+    assert any(
+        without_summary_line(row.get("content") or "") == "Actual answer"
+        for row in posts.sent + posts.edited
+    )
 
 
 @pytest.mark.parametrize("state", ["pending", "approved", "denied", "expired"])

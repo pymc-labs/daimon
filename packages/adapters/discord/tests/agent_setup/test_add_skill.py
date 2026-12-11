@@ -28,6 +28,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_details import AgentDetails
 from daimon.core.agent_pins import PIN_WRITE_REFUSAL
 from daimon.core.defaults.metadata import tenant_scoped_display_title
+from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -199,7 +200,9 @@ def _shown(interaction: MagicMock) -> Any:
 
 def _followups(interaction: MagicMock) -> list[str]:
     return [
-        call.args[0] if call.args else call.kwargs["embed"].description
+        call.args[0]
+        if call.args
+        else "\n".join(component_text(call.kwargs["view"].to_components()))
         for call in interaction.followup.send.await_args_list
     ]
 
@@ -268,9 +271,8 @@ async def test_an_unbound_agent_refuses_a_members_form(
     await view._on_add_skill(interaction)
 
     interaction.response.send_modal.assert_not_awaited()
-    assert (
-        "needs a Daimon admin"
-        in interaction.response.send_message.await_args.kwargs["embed"].description
+    assert "needs a Daimon admin" in "\n".join(
+        component_text(interaction.response.send_message.await_args.kwargs["view"].to_components())
     )
 
 
@@ -285,7 +287,12 @@ async def test_a_built_in_agent_is_refused_with_the_fork_route(
 
     interaction.response.send_modal.assert_not_awaited()
     assert (
-        interaction.response.send_message.await_args.kwargs["embed"].description == BUILT_IN_MESSAGE
+        "\n".join(
+            component_text(
+                interaction.response.send_message.await_args.kwargs["view"].to_components()
+            )
+        )
+        == BUILT_IN_MESSAGE
     )
 
 
@@ -298,9 +305,8 @@ async def test_a_server_default_needs_a_server_admin(
     member = _interaction()
     await _details_view(world, agent)._on_add_skill(member)
     member.response.send_modal.assert_not_awaited()
-    assert (
-        "needs a Daimon admin"
-        in member.response.send_message.await_args.kwargs["embed"].description
+    assert "needs a Daimon admin" in "\n".join(
+        component_text(member.response.send_message.await_args.kwargs["view"].to_components())
     )
 
     admin = _interaction(admin=True)
@@ -459,7 +465,12 @@ async def test_a_pinned_agent_opens_add_skill_only_inside_its_channels_or_for_an
     outside = _interaction()
     await _details_view(world, agent)._on_add_skill(outside)
     outside.response.send_modal.assert_not_awaited()
-    assert outside.response.send_message.await_args.kwargs["embed"].description == PIN_WRITE_REFUSAL
+    assert (
+        "\n".join(
+            component_text(outside.response.send_message.await_args.kwargs["view"].to_components())
+        )
+        == PIN_WRITE_REFUSAL
+    )
 
     inside = _interaction(channel_id=OTHER_CHANNEL_ID)
     await _details_view(world, agent)._on_add_skill(inside)

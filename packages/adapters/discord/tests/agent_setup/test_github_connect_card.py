@@ -1,4 +1,4 @@
-"""Discord connection card payloads."""
+"""Discord connection cards."""
 
 from __future__ import annotations
 
@@ -6,12 +6,13 @@ from typing import Literal
 
 import discord
 import pytest
-from daimon.adapters.discord.agent_setup.github_connect_card import connect_embed
+from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
+from daimon.core.discord_card import component_text
 from daimon.core.github_connect_cards import build_connect_card
 
 
 @pytest.mark.parametrize("variant", ["A", "B", "B_NO_FOOTER"])
-def test_connect_embed_variants(variant: Literal["A", "B", "B_NO_FOOTER"]) -> None:
+def test_connect_card_variants(variant: Literal["A", "B", "B_NO_FOOTER"]) -> None:
     card = build_connect_card(
         agent_name="ResearchBot",
         identity_enabled=True,
@@ -19,21 +20,20 @@ def test_connect_embed_variants(variant: Literal["A", "B", "B_NO_FOOTER"]) -> No
         public_base_url="https://mcp.test",
         variant=variant,
     )
-    payload = connect_embed(card).to_dict()
-    assert payload["author"] == {
-        "name": "ResearchBot",
-        "icon_url": "https://mcp.test/avatars/research.png",
-    }
-    assert payload["title"] == "Connect GitHub"
-    assert payload["thumbnail"]["url"] == "https://mcp.test/web/github-mark.png"
-    assert payload["color"] == 0x0C1F40
-    assert payload["description"].startswith("Nothing is connected yet.")
-    assert "Default access: Read and write" not in payload["description"]
-    assert ("footer" in payload) == (variant == "B")
-    assert " · " not in str(payload)
+    button = discord.ui.Button(label="Connect GitHub", url="https://mcp.test/connect")
+    (container,) = connect_card(card, controls=[discord.ui.ActionRow(button)]).to_components()
+    assert container.get("accent_color") is None, "a card draws no stripe"
+    blocks = component_text([container])
+    assert blocks[0].startswith("### Connect GitHub\n-# ResearchBot\nNothing is connected yet.")
+    assert "Default access: Read and write" not in blocks[0]
+    assert (blocks[-1] == "-# Only you can see the link.") == (variant == "B")
+    assert container["components"][-1]["components"][0]["url"] == "https://mcp.test/connect", (
+        "the link rides inside the card, as a button"
+    )
+    assert " · " not in str(container)
 
 
-def test_connect_embed_escapes_agent_name_markdown() -> None:
+def test_connect_card_escapes_agent_name_markdown() -> None:
     name = "*Research_Bot*"
     card = build_connect_card(
         agent_name=name,
@@ -41,8 +41,11 @@ def test_connect_embed_escapes_agent_name_markdown() -> None:
         avatar_url=None,
         public_base_url="https://mcp.test",
     )
-    embed = connect_embed(card)
-    assert embed.description == discord.utils.escape_markdown(
-        "Nothing is connected yet.\n\n"
-        + f"Tap the button and tick the repos for {name}. They stay until you remove them."
+    (text,) = component_text(connect_card(card).to_components())
+    assert text.endswith(
+        discord.utils.escape_markdown(
+            "Nothing is connected yet.\n\n"
+            + f"Tap the button and tick the repos for {name}. They stay until you remove them."
+        )
     )
+    assert f"-# {discord.utils.escape_markdown(name)}\n" in text

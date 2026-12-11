@@ -16,6 +16,7 @@ from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import DatabaseSettings, Settings
+from daimon.core.discord_card import component_text
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_account, make_tenant
@@ -84,8 +85,9 @@ async def test_here_command_resolves_local_card_without_anthropic(
         interaction.edit_original_response = AsyncMock()
         await HereCog.here.callback(HereCog(interaction.client), interaction)  # pyright: ignore[reportCallIssue]
         interaction.edit_original_response.assert_awaited_once()
-        embed = interaction.edit_original_response.await_args.kwargs["embed"]
-        assert embed.title == "Local Researcher answers here"
+        view = interaction.edit_original_response.await_args.kwargs["view"]
+        (head, *_) = component_text(view.to_components())
+        assert head.startswith("### Local Researcher answers here"), head
     elif platform == "slack":
         client = MagicMock()
         client.conversations_info = AsyncMock(return_value={"channel": {"is_member": True}})

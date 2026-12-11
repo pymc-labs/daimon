@@ -1,4 +1,4 @@
-"""Tests for DiscordTurnLifecycle — embed state machine, debounce, clean replace.
+"""Tests for DiscordTurnLifecycle — card state machine, debounce, clean replace.
 
 Uses plain async recorder functions. No AsyncMock, no MagicMock,
 no FakeMessage for lifecycle send/edit mocks. The edit callable receives the
@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import dataclasses
 import json
+import re
 import time
 import types
 import uuid
@@ -37,8 +38,13 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_usage import (
     BetaManagedAgentsSpanModelUsage,
 )
 from daimon.adapters.discord.context import build_delta_xml
+from daimon.adapters.discord.embed import (
+    ANSWER_CHUNK_LIMIT,
+    is_working_content,
+    without_summary_line,
+)
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
-from daimon.adapters.discord.theme import COLOR_RED
+from daimon.core.discord_card import component_text
 from daimon.core.errors import TurnError, UserFacingError
 from daimon.core.pricing import MODEL_PRICING, cost_of, format_cost
 from daimon.core.scope import ResolvedConfig
@@ -71,6 +77,28 @@ _tool_use_block = partial(ToolUseBlock, kind="tool_use", type="agent.tool_use")
 _SENTINEL_REF = object()  # opaque message reference
 
 
+def _card(kwargs: dict[str, Any]) -> types.SimpleNamespace:
+    """A turn card write read back as the thread shows it.
+
+    ``title`` is the bold first line (the headline or the error's title), ``footer`` the
+    small summary line's words (None without one), ``description`` what lies between,
+    after the asker's mention.
+    """
+    content = kwargs.get("content") or ""
+    body = without_summary_line(content)
+    footer = content[len(body) :].removeprefix("\n").removeprefix("-# ") or None
+    lines = body.split("\n") if body else []
+    if lines and re.fullmatch(r"<@\d+>", lines[0]):
+        lines.pop(0)
+    title = None
+    if lines and (bold := re.fullmatch(r"\*\*(.+?)\*\*", lines[0])):
+        title = bold[1]
+        lines.pop(0)
+    return types.SimpleNamespace(
+        title=title, description="\n".join(lines), footer=footer, content=content
+    )
+
+
 class _VisibleMessage:
     """A posted message as the thread shows it: its content and embeds."""
 
@@ -82,6 +110,8 @@ class _VisibleMessage:
     def apply(self, kwargs: dict[str, Any]) -> None:
         if "content" in kwargs:
             self.content = kwargs["content"]
+        if "view" in kwargs and isinstance(kwargs["view"], discord.ui.LayoutView):
+            self.content = None  # a notice card holds no text
         if "embeds" in kwargs:
             self.embeds = list(kwargs["embeds"] or [])
         if "embed" in kwargs:
@@ -111,10 +141,9 @@ class _VisibleThread:
     def summary_footers(self) -> list[tuple[int, str]]:
         """Each visible finished-turn summary, by the message carrying it."""
         return [
-            (message.id, embed.footer.text)
+            (message.id, footer)
             for message in self.messages.values()
-            for embed in message.embeds
-            if embed.footer.text and GAP in embed.footer.text
+            if (footer := _card({"content": message.content}).footer) and GAP in footer
         ]
 
 
@@ -180,7 +209,7 @@ async def test_terminal_waits_for_missing_card_replacement_across_handover(
     await successor.on_terminal_success(_make_success_state("Recovered answer"))
     assert len(cards) == 1
     card = next(iter(cards.values()))
-    assert card["content"] == "Recovered answer"
+    assert _answer(card) == "Recovered answer"
     assert card["view"] is None
 
 
@@ -208,8 +237,7 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
 
     async def edit(ref: Any, **kwargs: Any) -> None:
         nonlocal progress_count
-        embeds = kwargs.get("embeds", [])
-        if embeds and embeds[0].title and "Working" in embeds[0].title:
+        if (_card(kwargs).title or "").startswith("Working"):
             index = progress_count
             progress_count += 1
             started[index].set()
@@ -250,7 +278,10 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
         finish = asyncio.create_task(lc.on_terminal_success(state))
     await asyncio.wait_for(finish, 1)
     delivered = dict(current)
-    assert delivered.get("view") is None
+    if ending == "external":
+        assert isinstance(delivered.get("view"), discord.ui.LayoutView), "the notice card"
+    else:
+        assert delivered.get("view") is None
     assert not releases[0].is_set(), "terminal delivery must precede held progress"
     releases[0].set()
     await asyncio.wait_for(asyncio.gather(*pending), 1)
@@ -264,9 +295,6 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
             adopt_pending_progress=lc,
         )
         assert successor.message_ref is _SENTINEL_REF
-    final_embeds = current.get("embeds", [])
-    if "embed" in current:
-        final_embeds = [current["embed"]] if current["embed"] else []
     final_content = current.get("content")
     post_count = len(sends)
     if lc._terminal_reassert_task is not None:
@@ -274,18 +302,16 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
     if ending == "recovered":
         assert lc._terminal_reassert_task is None or lc._terminal_reassert_task.done()
         await successor.on_terminal_success(_make_success_state("Recovered answer"))
-        assert current.get("content") == "Recovered answer"
+        assert _answer(current) == "Recovered answer"
         assert len(sends) == post_count
         return
-    if "embed" in current and ending == "external":
-        assert current["embed"].description == "Outer turn failure", (
+    if ending == "external":
+        assert component_text(current["view"].to_components()) == ["Outer turn failure"], (
             "an outer failure ends the card on the error card"
         )
-    elif "embed" in current:
-        assert current["embed"] is None
     else:
-        assert current["embeds"] == final_embeds
-    assert current["view"] is None
+        assert current["view"] is None
+    assert current["embeds"] == [], "the card never carries an embed"
     assert current.get("content") == final_content
     assert len(sends) == post_count
     assert not lc._progress_edits
@@ -600,8 +626,7 @@ async def test_uncertain_terminal_repairs_late_progress(
 
     async def edit(ref: Any, **kwargs: Any) -> None:
         nonlocal terminal_edits
-        embeds = kwargs.get("embeds", [])
-        if embeds and embeds[0].title and "Working" in embeds[0].title:
+        if (_card(kwargs).title or "").startswith("Working"):
             progress_started.set()
             await release_progress.wait()
             current.update(kwargs)
@@ -634,8 +659,10 @@ async def test_uncertain_terminal_repairs_late_progress(
         await asyncio.wait_for(asyncio.gather(*pending), 1)
     if lc._terminal_reassert_task is not None:
         await asyncio.wait_for(lc._terminal_reassert_task, 1)
-    assert current["embed"].description == "Done", "the terminal card is the notice"
-    assert current["view"] is None
+    assert component_text(current["view"].to_components()) == ["Done"], (
+        "the terminal card is the notice"
+    )
+    assert current["content"] is None and current["embeds"] == []
     assert terminal_edits == 2
     assert sends == 1
 
@@ -711,23 +738,40 @@ def _make_success_state(text: str = "Hello response") -> TurnState:
     return TurnState(content=[TextBlock(kind="text", text=text)])
 
 
-def _all_embeds(sends: list[Any], edits: list[Any]) -> list[discord.Embed]:
-    found: list[discord.Embed] = []
-    for kwargs in [*sends, *[kw for _, kw in edits]]:
-        found.extend(kwargs.get("embeds") or [])
-        if kwargs.get("embed") is not None:
-            found.append(kwargs["embed"])
-    return found
+def _notice(kwargs: dict[str, Any]) -> str:
+    """The words of a notice card that replaced the turn card."""
+    assert kwargs["content"] is None and kwargs["embeds"] == [], "a card holds no text or embed"
+    return "\n".join(component_text(kwargs["view"].to_components()))
+
+
+def _posted(sends: list[dict[str, Any]]) -> list[str]:
+    """The text of each message sent as part of the answer: no turn card among them."""
+    return [
+        kwargs["content"]
+        for kwargs in sends
+        if kwargs.get("content")
+        and not is_working_content(kwargs["content"])
+        and _answer(kwargs) not in ("", "Done.")  # the finished card: summary alone, or Done.
+    ]
+
+
+def _answer(kwargs: dict[str, Any]) -> str:
+    """An answer message's text without its summary line."""
+    return without_summary_line(kwargs.get("content") or "")
+
+
+def _all_cards(sends: list[Any], edits: list[Any]) -> list[types.SimpleNamespace]:
+    return [_card(kwargs) for kwargs in [*sends, *[kw for _, kw in edits]]]
 
 
 def _assert_stopped_card(edit_kwargs: dict[str, Any]) -> None:
-    """The last card write is the red Stopped embed with its next step, and no reply text."""
+    """The last card write is the Stopped card with its next step, and no reply text."""
     content = edit_kwargs.get("content") or ""
-    assert content in ("", "<@123>"), "no plain text past the asker's mention: the card is it"
-    (card,) = edit_kwargs["embeds"]
+    assert content.startswith(("**Stopped.**", "<@123>\n**Stopped.**")), "the card is it"
+    card = _card(edit_kwargs)
     assert card.title == "Stopped."
     assert card.description.startswith("Send a message to start again.\n\n-# Stopped after ")
-    assert card.colour is not None and card.colour.value == COLOR_RED
+    assert edit_kwargs.get("embeds", []) == [], "no embed and no stripe"
     assert edit_kwargs.get("view") is None, "the Stop button is gone"
 
 
@@ -787,13 +831,13 @@ async def test_interrupted_turn_keeps_partial_answer_and_shows_stopped_on_the_re
         if kwargs.get("content")
     ]
     assert answers, "the partial answer is posted"
-    assert all("Stopped." not in text for text in answers), "the reply text carries no system line"
-    assert all("Send a message to start again" not in text for text in answers)
-    assert any(text.strip() == partial_text for text in answers), "partial text is untouched"
-    stopped = [e for e in _all_embeds(sends, edits) if e.title == "Stopped."]
+    reply = next(text for text in answers if text.startswith(partial_text))
+    assert reply.startswith(f"{partial_text}\n\n**Stopped.**\n"), (
+        "the partial text is untouched, and the stop's lines follow it"
+    )
+    stopped = [card for card in _all_cards(sends, edits) if card.title == "Stopped."]
     assert stopped, "the turn's card says it stopped"
-    assert stopped[-1].colour is not None and stopped[-1].colour.value == COLOR_RED
-    assert "Send a message to start again." in (stopped[-1].description or "")
+    assert "Send a message to start again." in stopped[-1].description
     assert not lc.was_answered
 
 
@@ -830,10 +874,10 @@ async def test_spend_limit_posts_notice_and_error_log(
     with structlog.testing.capture_logs() as logs:
         await lc.on_terminal_failure(TurnState(error=turn_error), turn_error)
     assert alerts == [f"spend_limit:{'org_cap' if status == 429 else 'user_limit'}"]
-    embed = edits[-1][1]["embeds"][0]
-    assert embed.title == "Daimon has reached its usage limit."
-    assert embed.description.startswith("Ask the team running it to check the limit.")
-    assert str(tenant_id) not in str(embed.to_dict()), "no tenant id in chat"
+    card = _card(edits[-1][1])
+    assert card.title == "Daimon has reached its usage limit."
+    assert card.description.startswith("Ask the team running it to check the limit.")
+    assert str(tenant_id) not in card.content, "no tenant id in chat"
     assert {
         "event": "anthropic.spend_limit_reached",
         "log_level": "error",
@@ -847,10 +891,10 @@ async def test_spend_limit_posts_notice_and_error_log(
 # ---------------------------------------------------------------------------
 
 
-class TestFirstEventSendsEmbed:
+class TestFirstEventSendsCard:
     async def test_on_sse_event_alone_produces_no_io(self) -> None:
         """on_sse_event is a cheap local tap (D-11): folding an SSE event into
-        embed state performs no network I/O by itself. The embed post is
+        card state performs no network I/O by itself. The card post is
         delivered by the render tick, not the event."""
         lc, sends, edits = _make_lifecycle()
 
@@ -859,15 +903,17 @@ class TestFirstEventSendsEmbed:
         assert sends == [], "on_sse_event alone must not send"
         assert edits == [], "on_sse_event alone must not edit"
 
-    async def test_on_render_posts_embed_folded_by_sse_event(self) -> None:
-        """on_render delivers the embed state on_sse_event folded."""
+    async def test_on_render_posts_card_folded_by_sse_event(self) -> None:
+        """on_render delivers the card state on_sse_event folded."""
         lc, sends, edits = _make_lifecycle()
 
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
 
-        assert len(sends) == 1, "render tick should post embed"
-        assert "embeds" in sends[0], "post should include embeds kwarg"
+        assert len(sends) == 1, "render tick should post the card"
+        assert _card(sends[0]).title == "Working on it…", "the card is message text"
+        assert "embeds" not in sends[0] and "embed" not in sends[0], "no embed, no stripe"
+        assert not sends[0]["allowed_mentions"].users, "a quoted draft pings nobody"
 
     async def test_render_tick_within_debounce_does_not_edit(self) -> None:
         """A render tick within the 10s debounce window after the first post
@@ -883,24 +929,23 @@ class TestFirstEventSendsEmbed:
 
 
 class TestPostInitial:
-    async def test_post_initial_sends_thinking_embed_immediately(self) -> None:
-        """post_initial posts the thinking embed without waiting for SSE events,
+    async def test_post_initial_sends_thinking_card_immediately(self) -> None:
+        """post_initial posts the thinking card without waiting for SSE events,
         giving instant feedback while session setup (a potentially minutes-long
         sessions.create) runs."""
         lc, sends, edits = _make_lifecycle()
 
         await lc.post_initial()
 
-        assert len(sends) == 1, "post_initial should post the embed immediately"
-        embed: discord.Embed = sends[0]["embeds"][0]
-        assert embed.title == "Working on it…", (
-            "initial embed should lead with the Thinking headline"
+        assert len(sends) == 1, "post_initial should post the card immediately"
+        assert _card(sends[0]).title == "Working on it…", (
+            "initial card should lead with the Thinking headline"
         )
         assert len(edits) == 0, "no edits before any SSE event"
 
     async def test_render_after_sse_event_edits_instead_of_resending(self) -> None:
-        """The initial embed message is adopted as the lifecycle's message ref —
-        the render tick edits it in place rather than posting a second embed."""
+        """The initial card message is adopted as the lifecycle's message ref —
+        the render tick edits it in place rather than posting a second card."""
         lc, sends, edits = _make_lifecycle()
 
         await lc.post_initial()
@@ -908,9 +953,10 @@ class TestPostInitial:
         lc._last_flush = time.monotonic() - 11.0  # pyright: ignore[reportPrivateUsage]  # backdating debounce is the established idiom in TestDebounce
         await lc.on_render(_running_tool_turn())
 
-        assert len(sends) == 1, "initial embed should be adopted, not re-posted"
-        assert len(edits) == 1, "render tick should edit the initial embed in place"
-        assert edits[0][0] is _SENTINEL_REF, "edit should target the initial embed's message ref"
+        assert len(sends) == 1, "initial card should be adopted, not re-posted"
+        assert len(edits) == 1, "render tick should edit the initial card in place"
+        assert edits[0][0] is _SENTINEL_REF, "edit should target the initial card's message ref"
+        assert edits[0][1]["embeds"] == [], "a card posted as an embed loses it"
 
 
 # ---------------------------------------------------------------------------
@@ -947,7 +993,7 @@ class TestDebounce:
         await lc.on_render(running)
 
         assert len(sends) == 1
-        footers = [e[1]["embeds"][0].footer.text for e in edits]
+        footers = [_card(e[1]).footer or "" for e in edits]
         assert [text.split("\u2003")[0] for text in footers] == ["12s", "24s"]
 
     async def test_terminal_flushes_immediately_with_no_render_tick(self) -> None:
@@ -961,7 +1007,7 @@ class TestDebounce:
         await lc.on_terminal_success(state)
 
         # message_ref is unset (on_sse_event alone performs no I/O), so
-        # _flush_terminal posts the done embed via send; the clean-replace
+        # _flush_terminal posts the done card via send; the clean-replace
         # step then edits that same message with the final text.
         assert len(sends) == 1, "flush_terminal posts since no message_ref exists yet"
         assert len(edits) == 1, "clean replace edits the just-posted message"
@@ -973,23 +1019,25 @@ class TestDebounce:
 
 
 class TestCleanReplace:
-    async def test_terminal_success_replaces_embed_with_text(self) -> None:
-        """Terminal success replaces embed with plain text (clean replace)."""
+    async def test_terminal_success_replaces_card_with_text(self) -> None:
+        """Terminal success replaces the card with the answer (clean replace)."""
         lc, sends, edits = _make_lifecycle()
 
         await lc.on_sse_event(_thinking_event())
         state = _make_success_state("Hello response")
         await lc.on_terminal_success(state)
 
-        # Last edit should be clean replace: content=text, embed=None, view=None
+        # Last edit should be clean replace: the answer over its summary, no embed, no view
         replace_edit = edits[-1]
         assert replace_edit[0] is _SENTINEL_REF, "edit should use stored message ref"
-        assert replace_edit[1].get("content") == "Hello response"
-        assert replace_edit[1].get("embed") is None
+        answer = _card(replace_edit[1])
+        assert answer.description == "Hello response"
+        assert answer.footer is not None and answer.footer.startswith("test-agent")
+        assert replace_edit[1].get("embeds") == []
         assert replace_edit[1].get("view") is None
 
     async def test_long_response_splits_into_overflow(self) -> None:
-        """Long response: first chunk replaces embed, overflow chunks are new sends."""
+        """Long response: first chunk replaces the card, overflow chunks are new sends."""
         lc, sends, edits = _make_lifecycle()
 
         await lc.on_sse_event(_thinking_event())
@@ -1003,9 +1051,9 @@ class TestCleanReplace:
 
         # The clean replace edit must have a content kwarg
         replace_edit = edits[-1]
-        assert replace_edit[1].get("embed") is None, "clean replace: no embed"
+        assert replace_edit[1].get("embeds") == [], "clean replace: no embed"
 
-        # Overflow chunks posted as new sends (beyond the initial embed send)
+        # Overflow chunks posted as new sends (beyond the initial card send)
         overflow_sends = len(sends) - initial_sends
         assert overflow_sends >= 1, "overflow chunks should be posted as new sends"
 
@@ -1021,14 +1069,15 @@ class TestCleanReplace:
 
         first = edits[-1][1]
         assert first.get("content", "").startswith("x"), "the first chunk replaces the card"
-        assert first.get("embeds") == [], "the first chunk drops the summary"
+        assert _card(first).footer is None, "the first chunk drops the summary"
         overflow = sends[initial_sends:]
         assert len(overflow) >= 2, "4,000 characters overflow into at least two more messages"
-        assert all("embeds" not in send for send in overflow[:-1]), "middle chunks stay bare"
-        footer = overflow[-1]["embeds"][0].footer.text
+        assert all(_card(send).footer is None for send in overflow[:-1]), "middle chunks stay bare"
+        footer = _card(overflow[-1]).footer
         assert footer is not None and footer.startswith("test-agent"), (
             "the last chunk carries the summary"
         )
+        assert all(len(kw["content"]) <= 2000 for kw in [first, *overflow]), "each fits"
 
     async def test_long_answer_takes_the_vote_emoji_on_its_last_message(self) -> None:
         sent = iter(range(1, 10))
@@ -1141,7 +1190,7 @@ class TestCleanReplace:
 
         await lc.on_terminal_success(_make_success_state())
 
-        assert edits[-1][1]["embeds"] == [lc._terminal_embed], (
+        assert edits[-1][1]["content"] == f"Hello response\n{lc._summary}", (
             "the answer reasserts the summary if a progress edit landed in between"
         )
 
@@ -1173,7 +1222,7 @@ class TestCleanReplace:
         await lc.on_render(TurnState())
         await lc.on_terminal_success(_make_success_state())
 
-        footer = sends[-1]["embeds"][0].footer.text
+        footer = _card(sends[-1]).footer
         assert footer is not None and footer.startswith("test-agent"), "the answer has it"
         assert deleted == [card], "the card above the answer is removed"
         assert lc.watermark_message_id == "1"
@@ -1261,7 +1310,7 @@ class TestCleanReplace:
 
         card_id = 1
         assert [message_id for message_id, _ in thread.summary_footers()] == [card_id]
-        assert lc._card_writes.terminal[card_id]["embeds"] == [lc._terminal_embed]
+        assert lc._card_writes.terminal[card_id]["content"] == lc._terminal_card
         assert lc.feedback_message_id == str(card_id)
 
     async def test_final_answer_with_everyone_disables_all_mention_channels(self) -> None:
@@ -1304,7 +1353,7 @@ class TestCleanReplace:
 
 
 # ---------------------------------------------------------------------------
-# SPEC-R7: Error embed on terminal failure
+# SPEC-R7: Error card on terminal failure
 # ---------------------------------------------------------------------------
 
 
@@ -1324,7 +1373,7 @@ _NOTICE_REASONS = [
 async def test_terminal_failure_card_carries_the_termination_notice(
     reason: TerminationReason,
 ) -> None:
-    """The red card shows the same two lines as the shared notice."""
+    """The error card shows the same two lines as the shared notice."""
     lc, _, edits = _make_lifecycle()
     await lc.on_render(TurnState())
     state = TurnState(
@@ -1334,14 +1383,14 @@ async def test_terminal_failure_card_carries_the_termination_notice(
 
     await lc.on_terminal_failure(state, Exception("x" * 300))
 
-    embed = edits[-1][1]["embeds"][0]
+    card = _card(edits[-1][1])
     notice = render_termination_notice(reason, state=state)
     assert notice is not None
-    assert embed.title == notice.title
-    assert embed.description.startswith(notice.next_step)
-    assert "\n\n-# Ref " in embed.description
-    assert "fit\\_model" in embed.description
-    assert "xxx" not in str(embed.to_dict()), "raw error stays in the logs"
+    assert card.title == notice.title
+    assert card.description.startswith(notice.next_step)
+    assert "\n\n-# Ref " in card.description
+    assert "fit\\_model" in card.description
+    assert "xxx" not in card.content, "raw error stays in the logs"
 
 
 @pytest.mark.parametrize(
@@ -1355,7 +1404,7 @@ async def test_terminal_notice_shows_the_ref_to_admins_only(reason: TerminationR
         await lc.on_render(TurnState())
         with structlog.contextvars.bound_contextvars(rid="01BOUNDRID"):
             await lc.on_terminal_failure(TurnState(termination=reason), Exception("x"))
-        descriptions[admin] = edits[-1][1]["embeds"][0].description
+        descriptions[admin] = _card(edits[-1][1]).description
 
     assert "-# Ref UNDRID" in descriptions[True]
     assert "Ref" not in descriptions[False]
@@ -1378,12 +1427,12 @@ async def test_a_lifecycle_defaults_to_no_ref_when_admin_status_is_unknown() -> 
     with structlog.contextvars.bound_contextvars(rid="01BOUNDRID"):
         await lc.on_terminal_failure(TurnState(), Exception("x"))
 
-    assert "Ref" not in edits[-1]["embeds"][0].description
+    assert "Ref" not in _card(edits[-1]).description
 
 
 async def test_terminal_failure_notice_fits_discord_limits_with_many_long_names() -> None:
     """45 failed servers and 45 running tools, every name 100 characters: the
-    card still fits an embed description (4,096) and footer (2,048)."""
+    card still fits one message (2,000 characters)."""
     lc, _, edits = _make_lifecycle()
     await lc.on_render(TurnState())
     state = TurnState(
@@ -1404,14 +1453,14 @@ async def test_terminal_failure_notice_fits_discord_limits_with_many_long_names(
 
     await lc.on_terminal_failure(state, Exception("x"))
 
-    embed = edits[-1][1]["embeds"][0]
-    assert len(embed.description) <= 4096
-    assert len(embed.footer.text) <= 2048
-    assert "and 42 more" in embed.title
-    assert "Ref " in embed.description
+    card = _card(edits[-1][1])
+    assert len(card.content) <= 2000
+    assert card.footer is not None
+    assert card.title is not None and "and 42 more" in card.title
+    assert "Ref " in card.description
 
 
-async def test_a_notice_that_fails_to_build_still_turns_the_card_red(
+async def test_a_notice_that_fails_to_build_still_ends_the_card_as_an_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def _broken(*_args: object, **_kwargs: object) -> NoReturn:
@@ -1423,12 +1472,10 @@ async def test_a_notice_that_fails_to_build_still_turns_the_card_red(
 
     await lc.on_terminal_failure(TurnState(), Exception("upstream timeout"))
 
-    embed = edits[-1][1]["embeds"][0]
-    assert embed.colour.value == COLOR_RED
-    assert embed.title == "Something went wrong."
-    # The fallback joins its lines with a blank line; Discord drops the trailing one.
-    assert embed.description == "@mention Daimon to try again."
-    assert "upstream timeout" not in str(embed.to_dict())
+    card = _card(edits[-1][1])
+    assert card.title == "Something went wrong."
+    assert card.description == "@mention Daimon to try again."
+    assert "upstream timeout" not in card.content
 
 
 async def test_the_card_reuses_the_rid_bound_for_the_turn() -> None:
@@ -1440,7 +1487,7 @@ async def test_the_card_reuses_the_rid_bound_for_the_turn() -> None:
     with capture_logs() as logs, structlog.contextvars.bound_contextvars(rid="01BOUNDRID"):
         await lc.on_terminal_failure(TurnState(), Exception("x"))
 
-    assert "01BOUNDRID" not in str(edits[-1][1]["embeds"][0].to_dict())
+    assert "01BOUNDRID" not in _card(edits[-1][1]).content
     assert any(entry.get("request_id") == "01BOUNDRID" for entry in logs)
 
 
@@ -1450,7 +1497,7 @@ async def test_terminal_failure_without_a_reason_on_the_state_maps_the_error() -
 
     await lc.on_terminal_failure(TurnState(), TurnError(kind="connection_lost"))
 
-    assert edits[-1][1]["embeds"][0].title == "Lost the connection. Daimon may still be working."
+    assert _card(edits[-1][1]).title == "Lost the connection. Daimon may still be working."
 
 
 async def test_dm_terminal_notice_asks_for_a_message() -> None:
@@ -1459,12 +1506,12 @@ async def test_dm_terminal_notice_asks_for_a_message() -> None:
     await lc.on_terminal_failure(
         TurnState(termination=TerminationReason.UPSTREAM), RuntimeError("private")
     )
-    assert edits[-1][1]["embeds"][0].description.startswith("Send your message again.")
+    assert _card(edits[-1][1]).description.startswith("Send your message again.")
 
 
-class TestErrorEmbed:
-    async def test_terminal_failure_shows_error_embed(self) -> None:
-        """Terminal failure shows a red error embed that stays visible (not clean replaced)."""
+class TestErrorCard:
+    async def test_terminal_failure_shows_error_card(self) -> None:
+        """Terminal failure shows an error card that stays visible (not clean replaced)."""
         lc, sends, edits = _make_lifecycle()
 
         await lc.on_sse_event(_thinking_event())
@@ -1472,30 +1519,13 @@ class TestErrorEmbed:
         state = TurnState()
         await lc.on_terminal_failure(state, Exception("timeout"))
 
-        # Failure flushes terminal as embed (edit with embed=...), no content= key
+        # Failure ends the card as the error card: a bold title, the notice, the summary
         last_edit = edits[-1]
         assert last_edit[0] is _SENTINEL_REF, "edit should use stored message ref"
-        assert "embeds" in last_edit[1], "error embed should be present"
-        assert last_edit[1].get("content") in (None, "<@123>"), (
-            "error path should NOT clean replace (embed stays visible); it only pings the asker"
-        )
-
-    async def test_error_embed_has_red_color(self) -> None:
-        """Error embed color is 0xED4245 (red)."""
-        lc, sends, edits = _make_lifecycle()
-
-        await lc.on_sse_event(_thinking_event())
-        await lc.on_render(TurnState())
-        state = TurnState()
-        await lc.on_terminal_failure(state, Exception("boom"))
-
-        last_edit = edits[-1]
-        embeds = last_edit[1].get("embeds")
-        assert embeds, "error embed must be present"
-        embed = embeds[0]
-        assert embed.colour.value == COLOR_RED, (  # type: ignore[union-attr]
-            f"error embed color must be {COLOR_RED:#x}"
-        )
+        card = _card(last_edit[1])
+        assert card.title == "Something went wrong.", "the error card stays visible"
+        assert card.footer is not None and card.footer.startswith("test-agent")
+        assert last_edit[1]["embeds"] == [], "no embed and no stripe"
 
 
 # ---------------------------------------------------------------------------
@@ -1593,11 +1623,12 @@ class TestSealedResponsePersistence:
 
         async def send(**kwargs: Any) -> Any:
             content = kwargs.get("content")
-            if content is not None and cut == "send" and not entered.is_set():
+            if content is None or is_working_content(content):
+                return _SENTINEL_REF  # the turn card
+            if cut == "send" and not entered.is_set():
                 entered.set()
                 await release.wait()  # cancelled here, before Discord has it
-            if content is not None:
-                delivered.append(content)
+            delivered.append(content)
             return _SENTINEL_REF
 
         async def authorize() -> None:
@@ -1629,7 +1660,7 @@ class TestSealedResponsePersistence:
         lc, sends, _ = _make_lifecycle()
         lc._fallback_active = lambda: True  # pyright: ignore[reportPrivateUsage]
         await lc.on_render(_sealed_state("x" * 2100))
-        chunks = [sent["content"] for sent in sends if "content" in sent]
+        chunks = _posted(sends)
         assert len(chunks) > 1
         assert chunks[0].startswith("-# test-agent\nx")
         assert all(not chunk.startswith("-# test-agent\n") for chunk in chunks[1:])
@@ -1648,9 +1679,9 @@ class TestSealedResponsePersistence:
         await lc.on_render(state)
         await lc.on_render(state)
 
-        content_sends = [s for s in sends[initial_sends:] if "content" in s]
+        content_sends = _posted(sends[initial_sends:])
         assert len(content_sends) == 1, "sealed answer should post exactly once across ticks"
-        assert content_sends[0]["content"] == answer, "the sealed text posts verbatim"
+        assert content_sends[0] == answer, "the sealed text posts verbatim"
 
     async def test_sealed_answer_disables_all_mention_channels(self) -> None:
         """T-22-01: the sealed pre-tool answer send (reachable via prompt
@@ -1663,7 +1694,7 @@ class TestSealedResponsePersistence:
         state = _sealed_state(answer)
         await lc.on_render(state)
 
-        content_sends = [s for s in sends[initial_sends:] if "content" in s]
+        content_sends = [s for s in sends[initial_sends:] if s.get("content") == answer]
         assert len(content_sends) == 1
         mentions = content_sends[0].get("allowed_mentions")
         assert mentions is not None, "sealed answer send must carry allowed_mentions"
@@ -1673,14 +1704,13 @@ class TestSealedResponsePersistence:
 
     async def test_on_render_keeps_short_narration_suppressed(self) -> None:
         """Sealed text under the threshold is narration and never posts as a
-        standalone message (on_render's own embed flush is unrelated)."""
+        standalone message (on_render's own card flush is unrelated)."""
         lc, sends, edits = _make_lifecycle()
         await lc.on_sse_event(_thinking_event())
 
         await lc.on_render(_sealed_state("Let me check the ArviZ summary."))
 
-        content_sends = [s for s in sends if "content" in s]
-        assert content_sends == [], "short pre-tool narration must not post"
+        assert _posted(sends) == [], "short pre-tool narration must not post"
 
     async def test_terminal_success_posts_unflushed_sealed_answer_before_final(self) -> None:
         """A sealed answer the render loop never flushed still posts at terminal,
@@ -1693,11 +1723,11 @@ class TestSealedResponsePersistence:
         state = _sealed_state(answer, trailing="I've delivered the full diagnosis above.")
         await lc.on_terminal_success(state)
 
-        content_sends = [s["content"] for s in sends[initial_sends:] if "content" in s]
+        content_sends = _posted(sends[initial_sends:])
         assert content_sends == [answer], "unflushed sealed answer posts at terminal"
         replace_edit = edits[-1]
-        assert replace_edit[1].get("content") == "I've delivered the full diagnosis above.", (
-            "final recap still replaces the embed"
+        assert _card(replace_edit[1]).description == "I've delivered the full diagnosis above.", (
+            "final recap still replaces the card"
         )
 
     @pytest.mark.parametrize("already_flushed", [False, True])
@@ -1731,7 +1761,7 @@ class TestSealedResponsePersistence:
         assert len(sealed) == 1, "last-window sealed answer posts once even on failure"
         assert sealed[0] < len(operations) - 1
         assert operations[-1][0] == "edit"
-        assert operations[-1][1]["embeds"][0].to_dict()["color"] == COLOR_RED
+        assert _card(operations[-1][1]).title, "the error card: its bold title"
 
     async def test_terminal_success_does_not_repost_already_flushed_answer(self) -> None:
         """A sealed answer posted by on_render is not re-posted at terminal."""
@@ -1744,13 +1774,13 @@ class TestSealedResponsePersistence:
         await lc.on_render(state)
         await lc.on_terminal_success(state)
 
-        content_sends = [s["content"] for s in sends[initial_sends:] if "content" in s]
+        content_sends = _posted(sends[initial_sends:])
         assert content_sends == [answer], "sealed answer posts exactly once end-to-end"
 
-    async def test_terminal_success_with_sealed_answer_and_no_final_text_keeps_done_embed(
+    async def test_terminal_success_with_sealed_answer_and_no_final_text_keeps_done_card(
         self,
     ) -> None:
-        """Tool-only ending after a flushed sealed answer keeps the done embed
+        """Tool-only ending after a flushed sealed answer keeps the done card
         (no 'Turn cancelled' replace)."""
         lc, sends, edits = _make_lifecycle()
         await lc.on_sse_event(_thinking_event())
@@ -1759,7 +1789,7 @@ class TestSealedResponsePersistence:
         state = _sealed_state("w" * 700)
         await lc.on_terminal_success(state)
 
-        assert edits, "the done embed flush must still land"
+        assert edits, "the done card flush must still land"
         assert all(e[1].get("content") != "Turn cancelled." for e in edits), (
             "a turn that posted a sealed answer is not a cancellation"
         )
@@ -1772,7 +1802,7 @@ class TestSealedResponsePersistence:
 
 class TestCancelViewWiring:
     async def test_first_send_includes_cancel_view(self) -> None:
-        """When cancel_view is set, first embed send passes view= kwarg."""
+        """When cancel_view is set, first card send passes view= kwarg."""
         fake_view = discord.ui.View()
         lc, sends, edits = _make_lifecycle(cancel_view=fake_view)
         await lc.on_sse_event(_thinking_event())
@@ -1821,7 +1851,7 @@ class TestCancelViewWiring:
         assert sends[0].get("view") is None, "no cancel_view means view=None on send"
 
     async def test_terminal_success_with_empty_content_sends_turn_cancelled(self) -> None:
-        """Cancelled turn with no content replaces embed with 'Turn cancelled.'."""
+        """Cancelled turn with no content replaces the card with the Stopped card."""
         fake_view = discord.ui.View()
         lc, sends, edits = _make_lifecycle(cancel_view=fake_view)
         await lc.on_sse_event(_thinking_event())
@@ -1833,11 +1863,11 @@ class TestCancelViewWiring:
 
 
 # ---------------------------------------------------------------------------
-# One status embed, built from the turn state on each render
+# One status card, built from the turn state on each render
 # ---------------------------------------------------------------------------
 
 
-class TestStatusEmbedFromTurnState:
+class TestStatusCardFromTurnState:
     async def test_render_lists_every_tool_kind_from_turn_state(self) -> None:
         """Tool lines come from the render's TurnState, so MCP calls show too,
         not only the agent.tool_use events the SSE tap sees."""
@@ -1854,16 +1884,14 @@ class TestStatusEmbedFromTurnState:
         )
         await lc.on_render(TurnState(content=[mcp_call]))
 
-        embeds = edits[-1][1]["embeds"]
-        assert len(embeds) == 1, "the whole status is one embed"
-        description = embeds[0].description or ""
-        assert embeds[0].title == "Working on it…"
-        assert "🔍 Search issues (tracker)" in embeds[0].fields[0].value
-        assert "private words" not in description, "a tool line never shows its arguments"
+        card = _card(edits[-1][1])
+        assert card.title == "Working on it…"
+        assert "**Details**\n`🔍 Search issues (tracker)`" in card.description
+        assert "private words" not in card.content, "a tool line never shows its arguments"
 
-    async def test_message_draft_shares_the_status_embed(self) -> None:
+    async def test_message_draft_shares_the_status_card(self) -> None:
         """The latest agent.message text is quoted under the headline, in the
-        same embed rather than a second one."""
+        same card rather than a second one."""
         lc, sends, edits = _make_lifecycle()
 
         await lc.on_render(TurnState())
@@ -1871,10 +1899,8 @@ class TestStatusEmbedFromTurnState:
         await lc.on_sse_event(_message_event("Let me check the workspace config"))
         await lc.on_render(TurnState())
 
-        embeds = edits[-1][1]["embeds"]
-        assert len(embeds) == 1, "the draft rides the status embed"
-        assert (embeds[0].description or "").endswith("> Let me check the workspace config"), (
-            "agent.message text must end the status embed's description"
+        assert _card(edits[-1][1]).description.endswith("> Let me check the workspace config"), (
+            "agent.message text must follow the status card's headline"
         )
 
 
@@ -1900,8 +1926,8 @@ class TestFilteredExtraction:
 
         # Clean replace should contain only "Here is the answer."
         replace_edit = edits[-1]
-        assert replace_edit[1].get("content") == "Here is the answer."
-        assert replace_edit[1].get("embed") is None
+        assert _card(replace_edit[1]).description == "Here is the answer."
+        assert replace_edit[1].get("embeds") == []
 
     async def test_no_tool_turn_shows_all_text(self) -> None:
         """No-tool turn: all text is final, shown in clean replace."""
@@ -1916,7 +1942,7 @@ class TestFilteredExtraction:
         await lc.on_terminal_success(state)
 
         replace_edit = edits[-1]
-        assert replace_edit[1].get("content") == "Hello world"
+        assert _card(replace_edit[1]).description == "Hello world"
 
 
 # ---------------------------------------------------------------------------
@@ -1925,8 +1951,8 @@ class TestFilteredExtraction:
 
 
 class TestZeroMessageBehavior:
-    async def test_zero_message_with_tools_leaves_done_embed_visible(self) -> None:
-        """tools ran but no final text -> done embed stays, no clean-replace."""
+    async def test_zero_message_with_tools_leaves_done_card_visible(self) -> None:
+        """tools ran but no final text -> done card stays, no clean-replace."""
         lc, sends, edits = _make_lifecycle()
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
@@ -1940,10 +1966,10 @@ class TestZeroMessageBehavior:
         )
         await lc.on_terminal_success(state)
 
-        # Only the terminal flush edit (done embed), no clean-replace edit
-        # The flush_terminal edit sets embed= (done embed). No subsequent content= edit.
-        assert "embeds" in edits[0][1], "terminal flush should have embed"
-        assert edits[-1][1]["embed"].description == "Done."
+        # The terminal flush, then the card says "Done." over its summary.
+        done = _card(edits[-1][1])
+        assert done.description == "Done."
+        assert done.footer is not None and done.footer.startswith("test-agent")
 
     async def test_truly_cancelled_turn_shows_turn_cancelled(self) -> None:
         """Empty content (no blocks at all) still shows 'Turn cancelled.'."""
@@ -1963,14 +1989,12 @@ class TestZeroMessageBehavior:
 
 class TestMessageEventMapping:
     async def test_message_event_produces_draft(self) -> None:
-        """agent.message SSE events surface their text as the status embed's draft."""
+        """agent.message SSE events surface their text as the status card's draft."""
         lc, sends, edits = _make_lifecycle()
         await lc.on_sse_event(_message_event(text="I'll look that up for you and check"))
         await lc.on_render(TurnState())
 
-        embeds = sends[0].get("embeds")
-        assert embeds is not None and len(embeds) == 1, "one status embed"
-        assert "> I'll look that up" in embeds[0].description, "message text is the draft"
+        assert "> I'll look that up" in _card(sends[0]).description, "message text is the draft"
 
     async def test_thinking_event_adds_nothing_to_the_card(self) -> None:
         """agent.thinking carries no text; the headline already says Thinking."""
@@ -1978,11 +2002,9 @@ class TestMessageEventMapping:
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
 
-        embeds: list[discord.Embed] | None = sends[0].get("embeds")
-        assert embeds is not None
-        description = embeds[0].description or ""
-        assert embeds[0].title == "Working on it…"
-        assert "\n" not in description, "no tool lines and no draft for a bare thinking ping"
+        card = _card(sends[0])
+        assert card.title == "Working on it…"
+        assert card.description == "", "no tool lines and no draft for a bare thinking ping"
 
     async def test_message_event_truncates_long_text(self) -> None:
         """Long agent.message text is capped at 300 chars in the draft."""
@@ -1991,9 +2013,7 @@ class TestMessageEventMapping:
         await lc.on_sse_event(_message_event(text=long_text))
         await lc.on_render(TurnState())
 
-        embeds = sends[0].get("embeds")
-        assert embeds is not None and len(embeds) == 1, "the draft rides the one status embed"
-        description = embeds[0].description
+        description = _card(sends[0]).description
         assert len(description) < 400, "draft must be truncated, not the full text"
         assert "…" in description, "truncated text should end with ellipsis"
 
@@ -2026,20 +2046,13 @@ def _span_usage_event(
     )
 
 
-def _terminal_embed(edits: list[tuple[Any, dict[str, Any]]]) -> discord.Embed:
-    """The discord.Embed flushed at the terminal hook (first edit carrying embeds)."""
-    for _ref, kwargs in edits:
-        embeds = kwargs.get("embeds")
-        if embeds:
-            return embeds[0]
-    raise AssertionError("no terminal embed was flushed")
-
-
 def _terminal_footer(edits: list[tuple[Any, dict[str, Any]]]) -> str:
-    """The terminal embed's one summary line."""
-    text = _terminal_embed(edits).footer.text
-    assert text is not None
-    return text
+    """The summary line the terminal hook flushed (the first edit carrying one)."""
+    for _ref, kwargs in edits:
+        footer = _card(kwargs).footer
+        if footer is not None and GAP in footer:
+            return footer
+    raise AssertionError("no terminal summary was flushed")
 
 
 @pytest.mark.asyncio
@@ -2094,13 +2107,12 @@ async def test_hidden_cost_footer_leaves_the_answer_bare(
     await lc.on_render(TurnState())
     await lc.on_terminal_success(_make_success_state())
 
-    terminal_embeds = [kw["embeds"] for _ref, kw in edits if "embeds" in kw]
-    assert all(embed.footer.text is None for embeds in terminal_embeds for embed in embeds), (
+    assert all(GAP not in (_card(kw).footer or "") for _ref, kw in edits), (
         "no card the turn leaves behind may carry the footer"
     )
     _ref, answer = edits[-1]
-    assert answer["content"] == "Hello response"
-    assert answer["embeds"] == [], "the answer replaces the card with no summary embed"
+    assert answer["content"] == "Hello response", "the answer replaces the card with no summary"
+    assert answer["embeds"] == []
 
 
 def _window_fixture(
@@ -2137,9 +2149,7 @@ async def test_the_answer_keeps_its_summary_and_takes_the_files() -> None:
     assert answer is not None
     assert answer.message_id == 100, "a one-chunk answer is the card, edited in place"
     assert lc.feedback_message_id == "100", "the vote emoji go on the same message"
-    assert all(kwargs.get("embeds") != [] for _ref, kwargs in edits), (
-        "nothing takes the summary off the answer"
-    )
+    assert _card(edits[-1][1]).footer is not None, "nothing takes the summary off the answer"
 
     await answer.edit(types.SimpleNamespace(id=100), attachments=[])
     assert edits[-1][1] == {"attachments": []}, "the sweep edits through the turn's own edit"
@@ -2166,9 +2176,11 @@ async def test_a_tool_only_turn_takes_its_files_on_the_done_card() -> None:
 
     answer = lc.answer_message
     assert answer is not None and answer.message_id == 100
-    card = edits[-1][1]["embed"]
+    card = _card(edits[-1][1])
     assert card.description == "Done.", "the card stays as Done."
-    assert card.footer.text.startswith("test-agent"), "and keeps its summary line"
+    assert card.footer is not None and card.footer.startswith("test-agent"), (
+        "and keeps its summary line"
+    )
 
 
 @pytest.mark.asyncio
@@ -2289,7 +2301,7 @@ class TestWasAnswered:
         await lc.on_terminal_success(state)
 
         assert lc.was_answered is True, "visible tool activity must report an answer"
-        assert edits, "the done embed flush must still land"
+        assert edits, "the done card flush must still land"
         assert all(e[1].get("content") != "Turn cancelled." for e in edits), (
             "a turn with tool activity must not be rendered as a cancellation"
         )
@@ -2441,7 +2453,8 @@ async def test_footer_cost_is_the_debit_with_markup() -> None:
         MODEL_PRICING["claude-sonnet-4-6"],
     )
     debit = format_cost(float(debit_amount(raw, markup=Decimal("1.1"))))
-    footer = [kw["embeds"][0].footer.text for kw in sends if kw.get("embeds")][-1]
+    footer = [_card(kw).footer for kw in sends if _card(kw).footer][-1]
+    assert footer is not None
     assert f"{GAP}{debit} used" in footer, f"footer must show the debit {debit}"
     assert format_cost(raw) != debit, "the raw cost would understate it"
 
@@ -2451,10 +2464,10 @@ async def test_adopted_message_ref_edits_instead_of_posting_a_second_message() -
     """Dead-session recovery must reuse the failed attempt's message.
 
     Without this the recovery lifecycle posts a SECOND message and the first
-    attempt's upstream-error embed is left standing in the thread — the user
+    attempt's upstream-error card is left standing in the thread — the user
     sees a red failure immediately followed by a working answer, with no way to
     tell the failure was retracted. Observed on staging after the recovery fix
-    landed: the turn ran fine but the 400 embed stayed above it.
+    landed: the turn ran fine but the 400 card stayed above it.
     """
     sent: list[object] = []
     edited: list[object] = []
@@ -2481,7 +2494,7 @@ async def test_adopted_message_ref_edits_instead_of_posting_a_second_message() -
     assert sent == [], "must not post a second message when one was adopted"
     assert edited, "the recovered answer must be written somewhere"
     assert {ref for ref, _ in edited} == {"failed-attempt-message"}, (
-        "every write must target the failed attempt's message, overwriting its error embed"
+        "every write must target the failed attempt's message, overwriting its error card"
     )
 
 
@@ -2524,7 +2537,7 @@ def _make_unprompted_lifecycle() -> tuple[
 
 class TestUnpromptedTurn:
     async def test_post_initial_posts_nothing(self) -> None:
-        """Nobody asked, so the thinking embed does not go up before the turn."""
+        """Nobody asked, so the thinking card does not go up before the turn."""
         lc, sends, edits, _ = _make_unprompted_lifecycle()
 
         await lc.post_initial()
@@ -2532,7 +2545,7 @@ class TestUnpromptedTurn:
         assert sends == [] and edits == [], "an unprompted turn announces nothing up front"
 
     async def test_a_turn_that_ends_empty_leaves_nothing_behind(self) -> None:
-        """No text and no tool activity: no embed, and no 'Turn cancelled.' notice."""
+        """No text and no tool activity: no card, and no 'Turn cancelled.' notice."""
         lc, sends, edits, deletes = _make_unprompted_lifecycle()
 
         await lc.post_initial()
@@ -2541,21 +2554,21 @@ class TestUnpromptedTurn:
         await lc.on_terminal_success(TurnState())
 
         assert sends == [], "thinking alone is not something to say"
-        assert edits == [], "there is no embed to edit into 'Turn cancelled.'"
+        assert edits == [], "there is no card to edit into 'Turn cancelled.'"
         assert deletes == [], "nothing was posted, so nothing needs deleting"
         assert lc.was_answered is False, "a silent turn did not answer"
 
-    async def test_an_embed_posted_before_a_silent_end_is_deleted(self) -> None:
-        """Text that streams and then vanishes (a cancel) takes its embed with it."""
+    async def test_a_card_posted_before_a_silent_end_is_deleted(self) -> None:
+        """Text that streams and then vanishes (a cancel) takes its card with it."""
         lc, sends, _, deletes = _make_unprompted_lifecycle()
 
         await lc.on_sse_event(_message_event("thinking out loud"))
         await lc.on_render(TurnState(content=[TextBlock(kind="text", text="partial")]))
         await lc.on_terminal_success(TurnState())
 
-        assert len(sends) == 1, "the embed went up while there was content"
-        assert deletes == [_SENTINEL_REF], "the embed is removed once the turn says nothing"
-        assert lc.final_message_id is None, "a deleted embed is not a watermark"
+        assert len(sends) == 1, "the card went up while there was content"
+        assert deletes == [_SENTINEL_REF], "the card is removed once the turn says nothing"
+        assert lc.final_message_id is None, "a deleted card is not a watermark"
 
     async def test_failed_delete_keeps_card_intent_recoverable(self) -> None:
         lc, sends, _, _ = _make_unprompted_lifecycle()
@@ -2617,7 +2630,7 @@ class TestUnpromptedTurn:
         assert lc.card_discard_failed
 
     async def test_a_tool_trail_with_no_answer_is_removed_too(self) -> None:
-        """Tools ran, nothing was said: a mention would keep the done embed, an
+        """Tools ran, nothing was said: a mention would keep the done card, an
         unprompted turn deletes it, since nobody watched those tools run."""
         lc, sends, edits, deletes = _make_unprompted_lifecycle()
         tool_only = TurnState(content=[_tool_use_block(id="tu_1", name="bash", input={})])
@@ -2625,13 +2638,13 @@ class TestUnpromptedTurn:
         await lc.on_render(tool_only)
         await lc.on_terminal_success(tool_only)
 
-        assert len(sends) == 1, "the embed went up when the tool ran"
-        assert deletes == [_SENTINEL_REF], "no final answer means the embed comes down"
+        assert len(sends) == 1, "the card went up when the tool ran"
+        assert deletes == [_SENTINEL_REF], "no final answer means the card comes down"
         assert not any("content" in kwargs for kwargs in edits), "no 'done' state is left behind"
         assert lc.was_answered is False, "a tool trail is not an answer to an unasked question"
 
-    async def test_the_embed_appears_once_content_arrives(self) -> None:
-        """The first render carrying real output is what posts the embed."""
+    async def test_the_card_appears_once_content_arrives(self) -> None:
+        """The first render carrying real output is what posts the card."""
         lc, sends, _, _ = _make_unprompted_lifecycle()
 
         await lc.on_sse_event(_thinking_event())
@@ -2640,8 +2653,8 @@ class TestUnpromptedTurn:
 
         await lc.on_render(TurnState(content=[_tool_use_block(id="tu_1", name="bash", input={})]))
 
-        assert len(sends) == 1, "tool activity is visible work, so the embed goes up"
-        assert "embeds" in sends[0], "the post carries the activity embed"
+        assert len(sends) == 1, "tool activity is visible work, so the card goes up"
+        assert _card(sends[0]).title == "Working on it…", "the post carries the activity card"
 
     async def test_every_send_suppresses_the_notification(self) -> None:
         """`silent=True` is Discord's suppress-notification flag: no ping for a reply
@@ -2657,12 +2670,12 @@ class TestUnpromptedTurn:
         )
 
     async def test_a_mention_turn_keeps_sending_with_no_silent_flag(self) -> None:
-        """The mention path is unchanged: no silent kwarg, embed up front."""
+        """The mention path is unchanged: no silent kwarg, card up front."""
         lc, sends, _ = _make_lifecycle()
 
         await lc.post_initial()
 
-        assert len(sends) == 1, "a mention still gets its thinking embed immediately"
+        assert len(sends) == 1, "a mention still gets its thinking card immediately"
         assert "silent" not in sends[0], "mention turns notify as they always have"
 
 
@@ -2687,8 +2700,8 @@ class TestDegradedTurnReply:
         )
         await lc.on_terminal_success(state)
 
-        assert edits[-1][1]["content"] == "Here is the board.", (
-            "no system line is appended to the reply"
+        assert _answer(edits[-1][1]) == "Here is the board.", (
+            "no system line is appended to the reply, only the summary"
         )
         assert lc.was_answered, "a degraded turn still counts as answered"
 
@@ -2719,7 +2732,7 @@ async def test_completion_ping_posts_fresh_answer_and_limits_mentions():
     await lifecycle.post_initial()
     await lifecycle.on_terminal_success(_make_success_state("Done <@456> @everyone"))
     assert len(sends) == 2
-    assert sends[-1]["content"] == "<@123> Done <@456> @everyone"
+    assert _answer(sends[-1]) == "<@123> Done <@456> @everyone"
     mentions = sends[-1]["allowed_mentions"].to_dict()
     assert mentions["users"] == [123]
     assert "everyone" not in mentions["parse"]
@@ -2842,9 +2855,11 @@ async def test_rejected_table_upload_retries_original_answer_as_text(status, not
     await lifecycle.post_initial()
     with capture_logs() as logs:
         await lifecycle.on_terminal_success(_make_success_state(text))
-    assert [part["content"] for part in delivered] == split_for_discord_safe(
-        ("<@123>\n" if notify else "") + text
+    delivered = [part for part in delivered if part["content"] in _posted([part])]
+    assert [_answer(part) for part in delivered] == split_for_discord_safe(
+        ("<@123>\n" if notify else "") + text, limit=ANSWER_CHUNK_LIMIT
     )
+    assert _card(delivered[-1]).footer is not None, "the last chunk carries the summary"
     assert all("attachments" not in part and "files" not in part for part in delivered)
     assert all(part["allowed_mentions"].to_dict()["parse"] == [] for part in delivered)
     assert (
@@ -2908,11 +2923,11 @@ async def test_answer_keeps_the_channel_budget_footer_on_the_visible_message(
     await lc.on_terminal_success(_make_success_state())
 
     assert _terminal_footer(edits).endswith(f"{GAP}$25.00 left")
-    final_edit = edits[-1][1]
-    assert final_edit["content"] == "Hello response"
-    assert "embed" not in final_edit, "editing the answer must retain the terminal embed"
-    await lc.edit_card(content="Hello response")
-    assert "embed" not in edits[-1][1], "a later answer edit must retain the footer too"
+    final = _card(edits[-1][1])
+    assert final.description == "Hello response"
+    assert final.footer is not None and final.footer.endswith(f"{GAP}$25.00 left"), (
+        "the answer carries the budget's summary line"
+    )
 
 
 @pytest.mark.parametrize("missing_at", ["render", "terminal", "answer"])
@@ -2925,6 +2940,7 @@ async def test_missing_card_is_replaced_before_answer_delivery(missing_at, rende
     refs = iter([types.SimpleNamespace(id=1000), types.SimpleNamespace(id=1001)])
     clock = [0.0]
     missing = [False]
+    terminal_writes = [0]
 
     async def send(**kwargs):
         ref = next(refs)
@@ -2932,10 +2948,13 @@ async def test_missing_card_is_replaced_before_answer_delivery(missing_at, rende
         return ref
 
     async def edit(ref, **kwargs):
+        # The first terminal write is the card's flush; the answer edit follows it.
+        terminal_writes[0] += lifecycle._terminal
+        flush = terminal_writes[0] == 1
         is_target = (
             (missing_at == "render" and not lifecycle._terminal)
-            or (missing_at == "terminal" and lifecycle._terminal and "content" not in kwargs)
-            or (missing_at == "answer" and "content" in kwargs)
+            or (missing_at == "terminal" and lifecycle._terminal and flush)
+            or (missing_at == "answer" and lifecycle._terminal and not flush)
         )
         if is_target and not missing[0]:
             missing[0] = True
@@ -2976,7 +2995,8 @@ async def test_missing_card_is_replaced_before_answer_delivery(missing_at, rende
     if not render_tables:
         assert text in answer["content"]
     if missing_at == "answer":
-        assert answer["embeds"], "a replacement answer must keep its summary"
+        assert _card(answer).footer is not None, "a replacement answer must keep its summary"
+        assert "embeds" not in answer, "a new message has no embed to clear"
         assert "attachments" not in answer and "view" not in answer
         if render_tables:
             assert answer["files"][0].filename == "table-1.png"
@@ -3074,8 +3094,8 @@ async def test_terminal_overload_is_plain_and_allows_for_later_file_delivery(
     await lc.on_terminal_failure(
         TurnState(termination=TerminationReason.UPSTREAM), TurnError(kind="upstream", cause=error)
     )
-    card = edits[-1][1]["embeds"][0]
-    text = str(card.to_dict())
+    card = _card(edits[-1][1])
+    text = card.content
     assert card.title == "Daimon's AI service failed on this reply."
     assert card.description.startswith("@mention Daimon to try again.")
     assert "req_private" not in text
@@ -3093,12 +3113,12 @@ async def test_terminal_failure_keeps_authored_setup_guidance(wrapped: bool) -> 
     if wrapped:
         error = TurnError(kind="connection_lost", cause=error)
     await lc.on_terminal_failure(TurnState(), error)
-    card = edits[-1][1]["embeds"][0]
+    card = _card(edits[-1][1])
     assert card.description.startswith(
         "@mention Daimon to ask what it finished." if wrapped else "@mention Daimon to try again."
     )
-    assert "Try again in a minute" not in str(card.to_dict())
-    assert "request id" not in str(card.to_dict())
+    assert "Try again in a minute" not in card.content
+    assert "request id" not in card.content
 
 
 async def test_ended_only_once_the_terminal_render_reached_discord() -> None:
@@ -3140,13 +3160,10 @@ async def test_r20_captured_final_markup_flood_is_one_notice(notify):
         requester_id=123,
     )
     await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text=text)]))
-    visible = [m.content for m in thread.messages.values() if m.content]
-    assert visible == [], "the markup is never shown as reply text"
-    cards = [embed for m in thread.messages.values() for embed in m.embeds]
+    cards = [_card({"content": m.content}) for m in thread.messages.values() if m.content]
     assert len(cards) == 1, "one error card is the whole notice"
     assert cards[0].title == "The model returned tool-call markup without an answer."
-    assert cards[0].colour is not None and cards[0].colour.value == COLOR_RED
-    assert "<invoke_fleet_check>" not in (cards[0].description or "")
+    assert "<invoke_fleet_check>" not in cards[0].content, "the markup is never shown"
 
 
 async def test_repeated_and_markup_sealed_blocks_do_not_post():
@@ -3164,7 +3181,7 @@ async def test_repeated_and_markup_sealed_blocks_do_not_post():
         )
         await lc.on_render(state)
     await lc.on_terminal_success(state)
-    assert [s["content"] for s in sends if "content" in s] == [answer]
+    assert _posted(sends) == [answer]
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -3186,8 +3203,7 @@ async def test_sealed_flood_caps_actual_messages_and_attaches_all_excess(failure
             await lc.on_terminal_failure(state, RuntimeError("failed"))
         else:
             await lc.on_terminal_success(state)
-    content_sends = [s["content"] for s in sends if "content" in s]
-    assert content_sends == answers[:4]
+    assert _posted(sends) == answers[:4]
     final = edits[-1][1]
     assert "answer.txt" in final["content"]
     attached = final["attachments"][0].fp.read().decode()
@@ -3232,7 +3248,7 @@ async def test_answer_message_cap_decides_inline_or_attached():
     for cap, attached in ((10, False), (5, True)):
         lc, sends, edits = _make_lifecycle(answer_message_cap=cap)
         await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text=text)]))
-        posted = [s for s in sends if s.get("content")]
+        posted = _posted(sends)
         edited = [e[1] for e in edits if e[1].get("attachments")]
         assert bool(edited) == attached, f"answer.txt only past the cap of {cap}"
         if attached:
@@ -3272,7 +3288,7 @@ async def test_huge_sealed_block_is_deferred_without_using_message_budget():
     text = "Useful prose. " * 1000
     state = _sealed_state(text, trailing="Final answer.")
     await lc.on_render(state)
-    assert not [s for s in sends if "content" in s]
+    assert not _posted(sends)
     await lc.on_terminal_success(state)
     assert text in edits[-1][1]["attachments"][0].fp.read().decode()
 
@@ -3288,7 +3304,7 @@ async def test_huge_sealed_block_is_deferred_without_using_message_budget():
 async def test_markup_filter_preserves_prose_and_examples(text):
     lc, _, edits = _make_lifecycle()
     await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text=text)]))
-    assert edits[-1][1]["content"] == text
+    assert _answer(edits[-1][1]) == text
 
 
 async def test_consecutive_final_blocks_collapse_but_distinct_answers_survive():
@@ -3302,7 +3318,7 @@ async def test_consecutive_final_blocks_collapse_but_distinct_answers_survive():
             ]
         )
     )
-    assert edits[-1][1]["content"] == "First.\nSecond."
+    assert _answer(edits[-1][1]) == "First.\nSecond."
 
 
 async def test_final_response_preserves_whitespace_between_distinct_blocks():
@@ -3316,7 +3332,7 @@ async def test_final_response_preserves_whitespace_between_distinct_blocks():
             ]
         )
     )
-    assert edits[-1][1]["content"] == "Hello world."
+    assert _answer(edits[-1][1]) == "Hello world."
 
 
 def _repeated_run_state() -> tuple[TurnState, str]:
@@ -3333,7 +3349,7 @@ async def test_an_answer_repeated_after_a_tool_is_not_posted_twice():
     state, first = _repeated_run_state()
     await lc.on_render(state)
     await lc.on_terminal_success(state)
-    posted = [s["content"] for s in sends if "content" in s]
+    posted = _posted(sends)
     posted += [e[1]["content"] for e in edits if e[1].get("content")]
     assert sum(text.count(first) for text in posted) == 1, "the repeated answer posts once"
 
@@ -3346,9 +3362,11 @@ async def test_overflow_cancel_shows_stopped_on_the_card_not_in_the_text():
     )
     await lc.on_terminal_success(state)
     last = edits[-1][1]
-    assert "Stopped." not in last["content"], "the collapsed notice carries no system line"
+    notice, stop = last["content"].split("\n\n**Stopped.**\n")
+    assert notice == "Additional output was combined into the attached answer.txt."
+    assert stop.startswith("Send a message to start again."), "the stop follows the notice"
+    assert len(last["content"]) <= 2000
     assert "Stopped." not in last["attachments"][0].fp.read().decode()
-    assert [e.title for e in last["embeds"]] == ["Stopped."], "the card carries it"
 
 
 async def test_unprompted_markup_only_output_stays_silent():
@@ -3374,7 +3392,7 @@ async def test_overflow_keeps_fallback_identity_on_the_visible_notice():
     assert visible.startswith("-# test-agent\n")
     assert "answer.txt" in visible
     assert len(visible) <= 2000
-    assert not [sent for sent in sends if "content" in sent]
+    assert not _posted(sends)
 
 
 async def test_rendered_table_expansion_respects_last_answer_slot(monkeypatch, tmp_path):
@@ -3397,7 +3415,7 @@ async def test_rendered_table_expansion_respects_last_answer_slot(monkeypatch, t
 
     monkeypatch.setattr(lifecycle_module, "render_discord_tables", expanded_render)
     await lc.on_terminal_success(state)
-    assert len([sent for sent in sends if "content" in sent]) == 4
+    assert len(_posted(sends)) == 4
     assert "answer.txt" in edits[-1][1]["content"]
     assert "A compact table." in edits[-1][1]["attachments"][0].fp.read().decode()
     assert file.fp.closed
@@ -3645,9 +3663,9 @@ async def test_an_answer_whose_room_stays_unconfirmed_ends_the_turn_and_posts_no
     with pytest.raises(AdmissionDenied):
         await lc.on_terminal_success(state)
     await lc.end_card(render_error(refused.value, request_id="01TESTRID"))
-    assert [s for s in sends if "content" in s] == [], "no chunk of the answer, nothing after"
+    assert [s for s in sends[1:] if "content" in s] == [], "no chunk of the answer, nothing after"
     assert lc.ended
-    description = edits[-1][1]["embed"].description
+    description = _notice(edits[-1][1])
     assert description.startswith("\n\n".join(AUDIENCE_UNCONFIRMED_LINES))
     assert "outside the team" not in description
 
@@ -3687,12 +3705,12 @@ async def test_the_ceiling_ends_a_refused_turns_card_with_the_refusals_own_text(
     assert not lc.ended and len(calls) == 1
     await asyncio.wait_for(end_card_refused_by_the_room(lc, lc.end_card), 1)
     assert lc.ended and len(calls) == 1, "ended through the exemption: no check, no wait"
-    description = edits[-1][1]["embed"].description
+    description = _notice(edits[-1][1])
     if room == "unconfirmed":
         assert description.startswith("\n\n".join(AUDIENCE_UNCONFIRMED_LINES))
     else:
         assert description == AUDIENCE_STOPPED
-    assert [s for s in sends if "content" in s] == []
+    assert [s for s in sends[1:] if "content" in s] == [], "only the working card was sent"
     assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("discord.")]
 
 
@@ -3720,7 +3738,7 @@ async def test_a_turn_whose_answer_the_room_refused_still_ends_its_card_with_the
     await lc.end_card(render_error(refused.value, request_id="01TESTRID"))
     assert lc.ended, "the card ended, so its record is retired, not left for recovery"
     [(_, card)] = edits
-    assert card["embed"].description == AUDIENCE_STOPPED and card["view"] is None
+    assert _notice(card) == AUDIENCE_STOPPED, "the card is the reason, as a notice card"
     assert "private answer" not in str(sends) + str(edits)
 
 
@@ -3733,7 +3751,8 @@ async def test_a_stop_card_that_pings_the_asker_is_a_new_message() -> None:
         TurnState(content=_running_tool_turn().content, termination=TerminationReason.INTERRUPTED)
     )
     lc._delete.assert_awaited_once()  # pyright: ignore[reportPrivateUsage]
-    assert sends[-1]["content"] == "<@123>"
+    assert sends[-1]["content"].startswith("<@123>\n"), "the asker's mention leads the card"
+    assert sends[-1]["allowed_mentions"].users[0].id == 123, "and pings them"
     _assert_stopped_card(sends[-1])
 
 

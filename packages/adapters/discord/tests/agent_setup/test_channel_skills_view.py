@@ -16,6 +16,7 @@ from daimon.adapters.discord.agent_setup.channel_skills_view import (
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.metadata import tenant_scoped_display_title
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -147,7 +148,9 @@ async def test_an_unknown_skill_is_refused_with_its_reason(
     modal.skill._value = "missing"  # pyright: ignore[reportPrivateUsage]
     admin = _interaction(admin=True)
     await modal.on_submit(admin)
-    message = admin.response.send_message.await_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(admin.response.send_message.await_args.kwargs["view"].to_components())
+    )
     assert "No skill here" in message
     async with db_session_factory() as session:
         assert await list_channel_skills(session, tenant_id=tenant_id, platform="discord") == []

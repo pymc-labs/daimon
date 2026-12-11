@@ -16,9 +16,9 @@ from typing import cast
 import anthropic
 import structlog
 from daimon.adapters.discord import layout
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import resolve_tenant_for_interaction
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.privacy_panel.embeds import build_deleted_state_container
 from daimon.adapters.discord.privacy_panel.panel import PrivacyPanelView
 from daimon.adapters.discord.privacy_panel.read import resolve_privacy_account
@@ -123,6 +123,6 @@ class PrivacyCog(commands.Cog):
                 causes=backend_refusal_causes(exc),
             )
             await interaction.followup.send(
-                embed=build_notice_embed(render_error(exc, request_id=rid)),
+                view=notice_card(render_error(exc, request_id=rid)),
                 ephemeral=True,
             )

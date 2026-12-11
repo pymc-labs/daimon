@@ -42,7 +42,6 @@ from daimon.adapters.discord.private_answer import (
     press_private_answer,
     show_private_offer,
 )
-from daimon.adapters.discord.theme import COLOR_BLURPLE
 from daimon.adapters.discord.thread_handoff import HandOverButton
 from daimon.adapters.discord.thread_handoff import build_custom_id as handover_id
 from daimon.core.access_policy import TenantAccessPolicy
@@ -50,6 +49,7 @@ from daimon.core.audience_facts import RoomFacts
 from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.authz import AgentRef, Subject
 from daimon.core.config import DirectMessagePolicy
+from daimon.core.discord_card import component_text
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -140,13 +140,13 @@ def _member(user_id: int, *roles: str) -> Any:
 class _Response:
     def __init__(self) -> None:
         self.done = False
-        self.sent: list[tuple[discord.Embed, bool]] = []
+        self.sent: list[tuple[discord.ui.LayoutView, bool]] = []
 
     def is_done(self) -> bool:
         return self.done
 
-    async def send_message(self, *, embed: discord.Embed, ephemeral: bool) -> None:
-        self.sent.append((embed, ephemeral))
+    async def send_message(self, *, view: discord.ui.LayoutView, ephemeral: bool) -> None:
+        self.sent.append((view, ephemeral))
         self.done = True
 
     async def defer(self, *, ephemeral: bool, thinking: bool) -> None:
@@ -165,17 +165,17 @@ def _interaction(bot: Any, user: Any) -> Any:
     return interaction
 
 
-def _neutral(embed: discord.Embed) -> bool:
-    return embed.color is not None and embed.color.value == COLOR_BLURPLE
+def _text(card: discord.ui.LayoutView) -> str:
+    return "\n".join(component_text(card.to_components()))
 
 
-def _told(interaction: Any) -> list[tuple[str, bool, bool]]:
-    """(text, ephemeral, neutral) of every answer to the presser."""
-    sent = [(embed, ephemeral) for embed, ephemeral in interaction.response.sent]
+def _told(interaction: Any) -> list[tuple[str, bool]]:
+    """(text, ephemeral) of every answer to the presser."""
+    sent = [(view, ephemeral) for view, ephemeral in interaction.response.sent]
     sent += [
-        (c.kwargs["embed"], c.kwargs["ephemeral"]) for c in interaction.followup.send.mock_calls
+        (c.kwargs["view"], c.kwargs["ephemeral"]) for c in interaction.followup.send.mock_calls
     ]
-    return [(e.description or "", eph, _neutral(e)) for e, eph in sent]
+    return [(_text(v), eph) for v, eph in sent]
 
 
 # The offer ------------------------------------------------------------------------------
@@ -191,10 +191,12 @@ async def test_the_offer_card_shows_for_an_internal_asker_only_and_never_in_shad
 
     assert await show_private_offer(bot, _offer(tenant_id), send=send, refused=False)
     assert await show_private_offer(bot, _offer(tenant_id), send=send, refused=True)
-    answer_card, view = send.await_args_list[0].args
-    assert answer_card.description == OFFER_AFTER_ANSWER and _neutral(answer_card)
-    assert send.await_args_list[1].args[0].description == OFFER_AFTER_REFUSAL
-    (button,) = view.children
+    (answer_card,) = send.await_args_list[0].args
+    assert component_text(answer_card.to_components()) == [OFFER_AFTER_ANSWER]
+    assert component_text(send.await_args_list[1].args[0].to_components()) == [OFFER_AFTER_REFUSAL]
+    (container,) = answer_card.children
+    (row,) = (item for item in container.children if isinstance(item, discord.ui.ActionRow))
+    (button,) = row.children
     assert isinstance(button, PrivateAnswerButton)
     assert button.item.label == "Private answer (only me)"
     assert PrivateAnswerButton.__discord_ui_compiled_template__.fullmatch(button.custom_id)
@@ -266,7 +268,7 @@ async def test_a_follow_up_without_a_mention_gets_the_offer(
     send = AsyncMock()
     thread_offer = replace(offer, thread_id=THREAD)
     assert await show_private_offer(bot, thread_offer, send=send, refused=False)
-    assert send.await_args.args[0].description == OFFER_AFTER_ANSWER
+    assert _text(send.await_args.args[0]) == OFFER_AFTER_ANSWER
 
     other_bot = MagicMock(spec=discord.Message)
     other_bot.author = _member(SOMEONE_ELSE, INTERNAL)
@@ -307,8 +309,8 @@ async def test_a_press_by_someone_else_or_after_expiry_is_refused_privately(
     expired = _interaction(bot, _member(ASKER, INTERNAL))
     await press_private_answer(expired, "0" * 16)
 
-    assert _told(by_other) == [(NOT_ASKER, True, False)]
-    assert _told(expired) == [(EXPIRED, True, False)]
+    assert _told(by_other) == [(NOT_ASKER, True)]
+    assert _told(expired) == [(EXPIRED, True)]
     other.create_dm.assert_not_awaited()
     by_other.channel.send.assert_not_awaited()
 
@@ -336,7 +338,7 @@ async def test_a_press_is_checked_again_and_refused_privately(
 
     await press_private_answer(interaction, token)
 
-    assert _told(interaction) == [(expected, True, False)]
+    assert _told(interaction) == [(expected, True)]
     asker.create_dm.assert_not_awaited()
     interaction.channel.send.assert_not_awaited()
 
@@ -388,7 +390,7 @@ async def test_a_closed_dm_says_so_privately_and_posts_nothing_in_the_room(
 
     await press_private_answer(interaction, token)
 
-    assert _told(interaction) == [(DM_CLOSED, True, False)]
+    assert _told(interaction) == [(DM_CLOSED, True)]
     fakes["start_cold_dm"].assert_not_awaited()
     fakes["turn"].assert_not_awaited()
     interaction.channel.send.assert_not_awaited()
@@ -406,7 +408,7 @@ async def test_a_press_while_the_dm_is_answering_is_refused_as_busy(
     async with cog._lock((ASKER, DM_CHANNEL)):  # pyright: ignore[reportPrivateUsage]
         await press_private_answer(interaction, token)
 
-    assert _told(interaction) == [(BUSY, True, False)]
+    assert _told(interaction) == [(BUSY, True)]
     fakes["start_cold_dm"].assert_not_awaited()
 
 
@@ -428,7 +430,7 @@ async def test_a_press_during_an_existing_dm_conversation_starts_a_fresh_private
 
     await press_private_answer(interaction, token)
 
-    assert _told(interaction) == [(SENT, True, True)], "only the asker is told, privately"
+    assert _told(interaction) == [(SENT, True)], "only the asker is told, privately"
     assert order == ["told", "turn"], "the asker is told before the turn runs"
     admitted = fakes["admit_cold_dm"].await_args.kwargs
     assert (admitted["dm_no_source"], admitted["agent_name"]) == (True, "helper")
@@ -439,8 +441,6 @@ async def test_a_press_during_an_existing_dm_conversation_starts_a_fresh_private
     request, conversation, batch = fakes["turn"].await_args.args
     assert isinstance(request, _DmRequest) and request.content == QUESTION
     assert conversation.scope_id == "dm:private" and batch == ()
-    dm = asker.create_dm.return_value
-    assert _neutral(dm.send.await_args.kwargs["embed"])
     interaction.channel.send.assert_not_awaited()
 
 
@@ -532,9 +532,9 @@ async def test_an_answer_gets_the_offer_through_the_turns_sender(
 
     assert shown.await_args.kwargs["refused"] is False
     assert shown.await_args.args[1].thread_id == THREAD
-    card = discord.Embed(description="x")
-    await shown.await_args.kwargs["send"](card, discord.ui.View())
-    assert turn_send.await_args.kwargs["embed"] is card
+    card = discord.ui.LayoutView()
+    await shown.await_args.kwargs["send"](card)
+    assert turn_send.await_args.kwargs["view"] is card
 
 
 def test_the_button_template_overlaps_no_other_button() -> None:

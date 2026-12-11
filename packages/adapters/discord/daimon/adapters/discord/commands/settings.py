@@ -11,15 +11,14 @@ import uuid
 from collections.abc import Callable, Coroutine
 from typing import Any, cast
 
+from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import (
     is_guild_admin,
     require_registered_guild,
     resolve_tenant_for_interaction,
 )
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.adapters.discord.theme import COLOR_BLURPLE, COLOR_RED
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.features.service import FeatureActor
@@ -62,9 +61,9 @@ def place_of(interaction: BotInteraction, tenant_id: uuid.UUID) -> FeaturePlace:
     return FeaturePlace.of(tenant_id, "discord", str(channel.id), None)
 
 
-class SettingsView(discord.ui.View):
-    """One screen of the panel: its selects (each one control), a way back and, on a long
-    list, Previous and Next."""
+class SettingsView(discord.ui.LayoutView):
+    """One screen of the panel, as a card: its words, then its selects (each one control),
+    a way back and, on a long list, Previous and Next."""
 
     def __init__(
         self,
@@ -74,8 +73,9 @@ class SettingsView(discord.ui.View):
     ) -> None:
         super().__init__(timeout=300)
         self.runtime, self.place = runtime, place
+        controls: list[discord.ui.Item[discord.ui.LayoutView]] = []
         for control in screen.selects:
-            select: discord.ui.Select[SettingsView] = discord.ui.Select(
+            select: discord.ui.Select[discord.ui.LayoutView] = discord.ui.Select(
                 placeholder=control.placeholder,
                 options=[
                     discord.SelectOption(
@@ -84,12 +84,17 @@ class SettingsView(discord.ui.View):
                     for o in control.options
                 ],
             )
-            select.callback = self.change
-            self.add_item(select)
+            select.callback = self.change  # type: ignore[method-assign]
+            controls.append(select)
         for option in (*([screen.back] if screen.back else []), *screen.paging):
-            button: discord.ui.Button[SettingsView] = discord.ui.Button(label=option.label)
+            button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(label=option.label)
             button.callback = self._go(option.value)  # type: ignore[method-assign]
-            self.add_item(button)
+            controls.append(button)
+        text = "\n".join(screen.lines)
+        if screen.notice:
+            # The notice says what went wrong; a card has no colour to say it.
+            text = f"{text}\n\n{screen.notice}"
+        card_view(text, title=screen.title, controls=card_rows(controls), view=self)
 
     def _go(self, op: str) -> Callable[[BotInteraction], Coroutine[Any, Any, None]]:
         async def go(interaction: BotInteraction) -> None:
@@ -107,7 +112,7 @@ class SettingsView(discord.ui.View):
             await resolve_tenant_for_interaction(interaction.client, interaction)
             != self.place.tenant_id
         ):
-            await interaction.followup.send(embed=build_notice_embed(OTHER_SERVER), ephemeral=True)
+            await interaction.followup.send(view=notice_card(OTHER_SERVER), ephemeral=True)
             return
         screen = await press(
             self.runtime.sessionmaker,
@@ -123,24 +128,14 @@ class SettingsView(discord.ui.View):
             await _draw(interaction, self.runtime, self.place, screen)
 
 
-def screen_embed(screen: PanelScreen) -> discord.Embed:
-    text = "\n".join(screen.lines)
-    if screen.notice:
-        text = f"{text}\n\n{screen.notice}"
-    color = COLOR_BLURPLE if screen.ok else COLOR_RED
-    return discord.Embed(title=screen.title, description=text[:4096], color=color)
-
-
 async def _draw(
     interaction: BotInteraction,
     runtime: DiscordRuntime,
     place: FeaturePlace,
     screen: PanelScreen,
 ) -> None:
-    view = SettingsView(runtime, place, screen)
     await interaction.edit_original_response(
-        embed=screen_embed(screen),
-        view=view if view.children else None,
+        **card_edit(SettingsView(runtime, place, screen)),
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
@@ -172,7 +167,6 @@ class SettingsCog(commands.Cog):
             await _draw(interaction, runtime, place, screen)
         except (DaimonError, discord.HTTPException) as exc:
             await interaction.edit_original_response(
-                content=None,
-                embed=build_notice_embed(render_error(exc, request_id=generate_request_id())),
+                **card_edit(notice_card(render_error(exc, request_id=generate_request_id()))),
                 allowed_mentions=discord.AllowedMentions.none(),
             )

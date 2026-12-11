@@ -10,9 +10,9 @@ from datetime import UTC, datetime
 from typing import Any, Self, cast
 
 import structlog
+from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import require_registered_guild, resolve_tenant_for_interaction
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import secret_share_flow as flow
 from daimon.core import secret_shares as words
@@ -33,14 +33,14 @@ def _runtime(interaction: discord.Interaction[Any]) -> DiscordRuntime:
     return cast(DiscordRuntime, interaction.client.runtime)
 
 
-def _reply(text: str, *, neutral: bool = False) -> dict[str, Any]:
-    return {"embed": build_notice_embed(text, neutral=neutral), "ephemeral": True}
+def _reply(text: str) -> dict[str, Any]:
+    return {"view": notice_card(text), "ephemeral": True}
 
 
-def _reveal_view(tenant_id: uuid.UUID, share_id: uuid.UUID) -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
-    view.add_item(SecretShareRevealButton(tenant_id=str(tenant_id), share_id=str(share_id)))
-    return view
+def _reveal_card(text: str, tenant_id: uuid.UUID, share_id: uuid.UUID) -> discord.ui.LayoutView:
+    """The share card: its text, then the one Reveal button (persistent, no timeout)."""
+    button = SecretShareRevealButton(tenant_id=str(tenant_id), share_id=str(share_id))
+    return card_view(text, controls=card_rows([button]))
 
 
 class _ShareButton(
@@ -130,7 +130,7 @@ async def reveal(
             reply = words.reveal_reply(
                 sender=got.share.sender, label=got.share.label, value=got.value
             )
-            await interaction.followup.send(**_reply(reply, neutral=True))
+            await interaction.followup.send(**_reply(reply))
     if got is None or got.value is None or got.share is None:
         text = refusal or words.REVEAL_REFUSALS[(got and got.refusal) or "gone"]
         await interaction.followup.send(**_reply(text))
@@ -190,9 +190,7 @@ async def confirm(
             label=view_of.label,
             expires_at=view_of.expires_at,
         )
-        sent = await user.send(
-            embed=build_notice_embed(text, neutral=True), view=_reveal_view(tenant_id, view_of.id)
-        )
+        sent = await user.send(view=_reveal_card(text, tenant_id, view_of.id))
         return str(sent.channel.id), str(sent.id)
 
     try:
@@ -201,7 +199,7 @@ async def confirm(
         await interaction.followup.send(**_reply(words.dm_closed_text(share.recipient)))
         return
     done = words.shared_text(recipient=share.recipient, label=share.label)
-    await interaction.followup.send(**_reply(done, neutral=True))
+    await interaction.followup.send(**_reply(done))
     await _retire(interaction, done)
 
 
@@ -210,7 +208,7 @@ async def _retire(interaction: discord.Interaction[commands.Bot], text: str) -> 
     if interaction.message is None:
         return
     try:
-        await interaction.message.edit(embed=build_notice_embed(text, neutral=True), view=None)
+        await interaction.message.edit(**card_edit(notice_card(text)))
     except discord.HTTPException as err:
         _log.warning("secret_share.card_edit_failed", err_type=type(err).__name__)
 
@@ -244,9 +242,7 @@ async def share(
         text = words.card_text(
             sender=sender, recipient=view_of.recipient, label=label, expires_at=view_of.expires_at
         )
-        sent = await recipient.send(
-            embed=build_notice_embed(text, neutral=True), view=_reveal_view(tenant_id, view_of.id)
-        )
+        sent = await recipient.send(view=_reveal_card(text, tenant_id, view_of.id))
         return str(sent.channel.id), str(sent.id)
 
     try:
@@ -291,7 +287,7 @@ class ShareSecretModal(discord.ui.Modal, title="Share a secret"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
-        text, ok = await share(
+        text, _ok = await share(
             self._runtime,
             self._tenant_id,
             sender=str(interaction.user.id),
@@ -300,15 +296,14 @@ class ShareSecretModal(discord.ui.Modal, title="Share a secret"):
             value=str(self.secret.value or ""),
             agent_id=self._agent_id,
         )
-        await interaction.followup.send(embed=build_notice_embed(text, neutral=ok), ephemeral=True)
+        await interaction.followup.send(view=notice_card(text), ephemeral=True)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, /) -> None:
         _log.exception("secret_share.submit_failed", err_type=type(error).__name__)
-        embed = build_notice_embed(_FAILED)
         if interaction.response.is_done():
-            await interaction.followup.send(embed=embed, ephemeral=True)
+            await interaction.followup.send(view=notice_card(_FAILED), ephemeral=True)
         else:
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+            await interaction.response.send_message(view=notice_card(_FAILED), ephemeral=True)
 
 
 @app_commands.guild_only()
@@ -343,4 +338,4 @@ class ShareSecretCog(commands.Cog):
             modal = ShareSecretModal(runtime, tenant_id, recipient, cleaned, agent_id)
             await interaction.response.send_modal(modal)
             return
-        await interaction.response.send_message(embed=build_notice_embed(refusal), ephemeral=True)
+        await interaction.response.send_message(view=notice_card(refusal), ephemeral=True)

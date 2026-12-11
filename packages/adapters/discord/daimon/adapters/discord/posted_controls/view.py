@@ -23,7 +23,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from daimon.adapters.discord.theme import COLOR_AMBER
 from daimon.core.posted_controls import CardButton, PostedCard
 
 import discord
@@ -76,16 +75,14 @@ def build_card_view(
     subtext block, then — only when the card has buttons — one action row,
     then the footer as subtext. An invisible separator sits between each
     pair, so the title, body, buttons and footer each get their own gap.
-    Every state wears the same amber accent: the headline emoji is the state
-    marker, so nothing here ever turns green on success.
+    No state wears an accent colour (a Daimon card has no stripe): the
+    headline emoji and words are the state marker.
 
     The optional factory wraps persistent buttons owned by a registered SDK
     dynamic item and batches them into rows of five. The renderer binds no
     closures or authority to those buttons; ordinary cards retain one row.
     """
-    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
-        accent_colour=discord.Colour(COLOR_AMBER)
-    )
+    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
     container.add_item(discord.ui.TextDisplay(f"**{card.headline}**"))
     if card.facts:
         container.add_item(discord.ui.Separator(visible=False))

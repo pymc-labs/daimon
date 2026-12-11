@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import aiohttp
 import structlog
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.security_audit import append_event
 
@@ -251,9 +252,9 @@ class _ClickAdapter(AsyncWebhookAdapter):
         return {}
 
     def _keep(self, kind: str, data: dict[str, Any]) -> None:
-        # System notices are cards now: their words live in the embed description.
-        embeds = cast(list[dict[str, Any]], data.get("embeds") or [])
-        words = [str(data.get("content") or ""), *(str(e.get("description") or "") for e in embeds)]
+        # System notices are cards: their words live in the card's text displays.
+        components = cast(list[dict[str, Any]], data.get("components") or [])
+        words = [str(data.get("content") or ""), *component_text(components)]
         self.replies.append({"kind": kind, "content": "\n".join(w for w in words if w)})
 
     async def _edit_card(self, data: dict[str, Any]) -> dict[str, Any]:

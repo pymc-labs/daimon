@@ -30,8 +30,8 @@ from typing import Any, Final, Self, cast
 import structlog
 from cachetools import TTLCache
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.card import card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import member_role_ids
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.core.authz import AgentRef
 from daimon.core.private_answer import (
     PrivateAnswerRefusal,
@@ -135,7 +135,7 @@ async def show_private_offer(
     bot: DaimonBot,
     offer: PrivateOffer,
     *,
-    send: Callable[[discord.Embed, discord.ui.View], Awaitable[object]],
+    send: Callable[[discord.ui.LayoutView], Awaitable[object]],
     refused: bool,
 ) -> bool:
     """Post the offer card when the room, the mode and the asker call for it.
@@ -166,10 +166,13 @@ async def show_private_offer(
             )
         if not show:
             return False
-        view = discord.ui.View(timeout=None)
-        view.add_item(PrivateAnswerButton(token=offers.add(offer)))
         line = OFFER_AFTER_REFUSAL if refused else OFFER_AFTER_ANSWER
-        await send(build_notice_embed(line, neutral=True), view)
+        card = card_view(
+            line,
+            controls=card_rows([PrivateAnswerButton(token=offers.add(offer))]),
+            timeout=None,
+        )
+        await send(card)
         return True
     except Exception as err:  # the offer is best effort; the turn already ended
         _log.warning("private_answer.offer_failed", err_type=type(err).__name__)
@@ -212,16 +215,14 @@ class PrivateAnswerButton(
             await _tell(interaction, FAILED)
 
 
-async def _tell(
-    interaction: discord.Interaction[commands.Bot], text: str, *, neutral: bool = False
-) -> None:
+async def _tell(interaction: discord.Interaction[commands.Bot], text: str) -> None:
     """Answer the presser alone; never in the room."""
-    card = build_notice_embed(text, neutral=neutral)
+    card = notice_card(text)
     with contextlib.suppress(discord.HTTPException):
         if interaction.response.is_done():
-            await interaction.followup.send(embed=card, ephemeral=True)
+            await interaction.followup.send(view=card, ephemeral=True)
         else:
-            await interaction.response.send_message(embed=card, ephemeral=True)
+            await interaction.response.send_message(view=card, ephemeral=True)
 
 
 async def press_private_answer(interaction: discord.Interaction[commands.Bot], token: str) -> None:
@@ -262,7 +263,7 @@ async def press_private_answer(interaction: discord.Interaction[commands.Bot], t
         return
 
     async def started() -> None:
-        await _tell(interaction, SENT, neutral=True)
+        await _tell(interaction, SENT)
 
     outcome = await cog.start_private_answer(
         user,

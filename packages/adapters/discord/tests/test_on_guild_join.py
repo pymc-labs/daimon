@@ -26,6 +26,7 @@ from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.report import ApplyReport
+from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -110,8 +111,8 @@ async def test_fifty_joins_seed_after_skills_api_429() -> None:
         embeds = guild.system_channel.shown
         assert guild.system_channel.send.await_count == 1, "one message per install, edited"
         assert len(embeds) == 2, "each guild needs a welcome and terminal follow-up"
-        assert "setting up" in (embeds[0].title or "").lower()
-        assert "ready" in ((embeds[1].title or "") + (embeds[1].description or "")).lower()
+        assert "setting up" in embeds[0].lower()
+        assert "ready" in embeds[1].lower()
 
 
 def _make_runtime(
@@ -170,14 +171,15 @@ def _make_guild(
         perms.send_messages = sendable
         ch.permissions_for = MagicMock(return_value=perms)
         # Everything a reader saw, in order: each post, then each edit of it.
-        shown: list[discord.Embed] = []
+        shown: list[str] = []
 
-        async def send(*, embed: discord.Embed) -> MagicMock:
-            shown.append(embed)
+        async def send(*, view: discord.ui.LayoutView) -> MagicMock:
+            shown.append("\n".join(component_text(view.to_components())))
             message = MagicMock(spec=discord.Message)
 
-            async def edit(*, embed: discord.Embed) -> None:
-                shown.append(embed)
+            async def edit(*, view: discord.ui.LayoutView, **cleared: object) -> None:
+                assert cleared == {"content": None, "embeds": []}, "a card edit clears the message"
+                shown.append("\n".join(component_text(view.to_components())))
 
             message.edit = AsyncMock(side_effect=edit)
             return message
@@ -252,12 +254,12 @@ async def test_on_guild_join_provisions_pending_then_seeds_ready(
     welcome_ch = guild.system_channel
     assert len(welcome_ch.shown) >= 1, "immediate welcome must be posted"
     welcome_embed = welcome_ch.shown[0]
-    welcome_text = (welcome_embed.title or "") + (welcome_embed.description or "")
+    welcome_text = welcome_embed
     assert "setting up" in welcome_text.lower(), "welcome embed must say 'setting up'"
 
     # Follow-up "Ready" embed posted after the bg task.
     followup_embed = welcome_ch.shown[-1]
-    followup_text = (followup_embed.title or "") + (followup_embed.description or "")
+    followup_text = followup_embed
     assert "ready" in followup_text.lower(), "terminal follow-up must say 'Ready'"
 
     # Commands sync at GLOBAL scope only; the per-guild step CLEARS guild-scoped
@@ -413,7 +415,7 @@ async def test_on_guild_join_failed_posts_snag_followup(
 
     welcome_ch = guild.system_channel
     followup_embed = welcome_ch.shown[-1]
-    followup_text = (followup_embed.title or "") + (followup_embed.description or "")
+    followup_text = followup_embed
     assert "snag" in followup_text.lower(), "failed seed must post the 'snag' follow-up"
     assert "failed" not in followup_text.lower(), "'failed' must never be shown to users"
 
@@ -443,7 +445,7 @@ async def test_on_guild_join_welcome_channel_fallback(
     first_ch.send.assert_not_called()
     assert len(second_ch.shown) >= 1, "welcome must fall back to the first sendable channel"
     welcome_embed = second_ch.shown[0]
-    welcome_text = (welcome_embed.title or "") + (welcome_embed.description or "")
+    welcome_text = welcome_embed
     assert "setting up" in welcome_text.lower()
 
 
@@ -477,7 +479,7 @@ async def test_seed_pre_write_exception_flips_failed_and_posts_snag(
     # Snag embed posted on the failure path.
     welcome_ch = guild.system_channel
     assert len(welcome_ch.shown) >= 2, "at least welcome + snag embed expected"  # pyright: ignore[reportUnknownMemberType]
-    embed_texts = [(e.title or "") + (e.description or "") for e in welcome_ch.shown]
+    embed_texts = list(welcome_ch.shown)
     assert any("snag" in t.lower() for t in embed_texts), (
         "pre-write failure must post the snag embed so the operator is informed"
     )
@@ -501,8 +503,7 @@ async def test_seed_pre_write_exception_never_shows_failed_word(
         await _drain_bg_tasks(bot)
 
     welcome_ch = guild.system_channel
-    for embed in welcome_ch.shown:
-        embed_text = (embed.title or "") + (embed.description or "")
+    for embed_text in welcome_ch.shown:
         assert "failed" not in embed_text.lower(), (
             f"'failed' must never be shown to users; embed text was: {embed_text!r}"
         )
@@ -598,7 +599,7 @@ async def test_seed_unexpected_oserror_flips_failed_and_posts_snag(
     # Snag embed posted; word 'failed' must never appear in guild-visible embed text.
     welcome_ch = guild.system_channel
     assert len(welcome_ch.shown) >= 2, "at least welcome + snag embed expected"  # pyright: ignore[reportUnknownMemberType]
-    embed_texts = [(e.title or "") + (e.description or "") for e in welcome_ch.shown]
+    embed_texts = list(welcome_ch.shown)
     assert any("snag" in t.lower() for t in embed_texts), (
         "unexpected seed failure must post the snag embed so the operator is informed"
     )
@@ -645,7 +646,7 @@ async def test_seed_unexpected_sqlalchemyerror_flips_failed_and_posts_snag(
 
     welcome_ch = guild.system_channel
     assert len(welcome_ch.shown) >= 2, "at least welcome + snag embed expected"  # pyright: ignore[reportUnknownMemberType]
-    embed_texts = [(e.title or "") + (e.description or "") for e in welcome_ch.shown]
+    embed_texts = list(welcome_ch.shown)
     assert any("snag" in t.lower() for t in embed_texts), (
         "unexpected seed failure must post the snag embed so the operator is informed"
     )
@@ -702,7 +703,7 @@ async def test_seed_catchall_flip_failure_is_best_effort_and_logged(
 
     # Snag embed still posted despite the flip failure.
     welcome_ch = guild.system_channel
-    embed_texts = [(e.title or "") + (e.description or "") for e in welcome_ch.shown]
+    embed_texts = list(welcome_ch.shown)
     assert any("snag" in t.lower() for t in embed_texts), (
         "snag embed must still be posted even when the status flip fails"
     )
@@ -753,7 +754,7 @@ async def test_seed_typed_branch_flip_failure_is_best_effort_and_logged(
 
     # Snag embed still posted despite the flip failure.
     welcome_ch = guild.system_channel
-    embed_texts = [(e.title or "") + (e.description or "") for e in welcome_ch.shown]
+    embed_texts = list(welcome_ch.shown)
     assert any("snag" in t.lower() for t in embed_texts), (
         "snag embed must still be posted even when the typed-branch flip fails"
     )

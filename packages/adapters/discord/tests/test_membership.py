@@ -10,6 +10,7 @@ import discord
 import pytest
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.membership import GatewayMembershipResolver, member_facts
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.membership import Membership
 
@@ -131,7 +132,6 @@ async def test_queued_member_snapshot_cannot_restore_a_removed_role(
     await bot._orchestrate(message, "123456", tenant.id)  # pyright: ignore[reportPrivateUsage]
     config.assert_not_awaited()
     message.channel.send.assert_awaited_once()
-    assert (
-        "can't accept your request here"
-        in message.channel.send.await_args.kwargs["embed"].description
+    assert "can't accept your request here" in "\n".join(
+        component_text(message.channel.send.await_args.kwargs["view"].to_components())
     )

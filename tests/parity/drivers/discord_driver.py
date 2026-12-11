@@ -44,6 +44,7 @@ from daimon.adapters.discord.credential_modals import (
     EnvFileModal,
     McpCredentialModal,
 )
+from daimon.adapters.discord.embed import is_working_content, without_summary_line
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -64,6 +65,7 @@ from daimon.core.config import (
     ThreadNamingSettings,
 )
 from daimon.core.credential_requests import CUSTOM_ID_PATTERN, CUSTOM_ID_PREFIX
+from daimon.core.discord_card import component_text
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -448,17 +450,14 @@ class DiscordDriver:
 
         message_ref = cast(MagicMock, thread.send.return_value)
         posted: list[str] = []
-        for call in thread.send.call_args_list:
-            if call.args and isinstance(call.args[0], str):
-                posted.append(call.args[0])
-            if embed := call.kwargs.get("embed"):
-                posted.append(embed.description)
-        for call in message_ref.edit.call_args_list:
-            content = call.kwargs.get("content")
-            if isinstance(content, str):
-                posted.append(content)
-            if embed := call.kwargs.get("embed"):
-                posted.append(embed.description)
+        for call in [*thread.send.call_args_list, *message_ref.edit.call_args_list]:
+            content = call.args[0] if call.args else call.kwargs.get("content")
+            # The person reads the answer: not the working card, nor the summary line.
+            text = without_summary_line(content) if isinstance(content, str) else ""
+            if text and not is_working_content(text):
+                posted.append(text)
+            if isinstance(view := call.kwargs.get("view"), discord.ui.LayoutView):
+                posted.extend(component_text(view.to_components()))
         return posted
 
     def expected_blocked_text(self, kind: Literal["balance", "cap", "allowance"]) -> str:
@@ -805,7 +804,8 @@ class DiscordDriver:
             interaction, MagicMock(spec=discord.ui.Item), match
         )
         if not await button.interaction_check(interaction):
-            return str(interaction.response.send_message.call_args.kwargs["embed"].description)
+            view = interaction.response.send_message.call_args.kwargs["view"]
+            return "\n".join(component_text(view.to_components()))
         await button.callback(interaction)
         return None
 

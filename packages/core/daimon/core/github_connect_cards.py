@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 
 from daimon.core.agent_identity import (
     agent_display_name,
@@ -243,21 +244,30 @@ def teams_connect_card(url: str, *, card: ConnectCard) -> dict[str, object]:
     }
 
 
-def discord_embed_payload(card: ConnectCard) -> dict[str, Any]:
-    """The shared Discord embed data, without an adapter dependency in core."""
+class DiscordCardParts(TypedDict):
+    title: str
+    text: str
+    footer: str | None
+
+
+def discord_card_parts(
+    card: ConnectCard, *, escape: Callable[[str], str] = str
+) -> DiscordCardParts:
+    """The card's words for Discord's one card layout (`daimon.core.discord_card`).
+
+    Keyword arguments for `card_blocks`/`card_components` and the adapters'
+    `card_view`: the title, who asks (as small text) over the description,
+    and the footer. ``escape`` keeps an agent's name literal (Discord markdown).
+    A Discord card draws no stripe, so the colour is Slack's alone.
+    """
     description = card.description
     if card.detail:
         description += f"\n{card.detail}"
-    payload: dict[str, Any] = {
+    return {
         "title": card.title,
-        "description": description,
-        "color": int(CONNECT_CARD_COLOUR.removeprefix("#"), 16),
-        "author": {"name": card.author_name, "icon_url": card.author_icon_url},
-        "thumbnail": {"url": card.github_mark_url},
+        "text": f"-# {escape(card.author_name)}\n{escape(description)}",
+        "footer": card.footer,
     }
-    if card.footer:
-        payload["footer"] = {"text": card.footer}
-    return payload
 
 
 # Words for an agent's own repos, shared by Discord, Slack, Teams and the web

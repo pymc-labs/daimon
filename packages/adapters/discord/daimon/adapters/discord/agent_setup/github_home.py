@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-from daimon.adapters.discord.agent_setup.github_card_ui import github_embed
-from daimon.adapters.discord.agent_setup.github_embed_panel import (
-    EmbedActionRow,
+from daimon.adapters.discord.agent_setup.github_card_ui import github_card
+from daimon.adapters.discord.agent_setup.github_screen import (
+    CardActionRow,
 )
-from daimon.adapters.discord.agent_setup.github_embed_panel import (
-    GitHubEmbedPanel as PanelViewBase,
+from daimon.adapters.discord.agent_setup.github_screen import (
+    GitHubScreen as PanelViewBase,
 )
 from daimon.adapters.discord.agent_setup.roster_view import RosterView
 from daimon.adapters.discord.agent_setup.state import PanelState
+from daimon.adapters.discord.card import card_rows, notice_card
 from daimon.adapters.discord.checks import is_platform_admin
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.github_connect_cards import (
     CONNECT_GITHUB_EMOJI,
@@ -35,18 +35,9 @@ def connect_button(url: str) -> discord.ui.Button[discord.ui.View]:
     )
 
 
-def connect_button_view(url: str, *, timeout: float | None = None) -> discord.ui.View:
-    view = discord.ui.View(timeout=timeout)
-    view.add_item(connect_button(url))
-    return view
-
-
-class GitHubLinkView(discord.ui.View):
-    """A private browser link displayed as a button."""
-
-    def __init__(self, url: str) -> None:
-        super().__init__(timeout=600)
-        self.add_item(connect_button(url))
+def connect_controls(url: str) -> list[discord.ui.ActionRow[discord.ui.LayoutView]]:
+    """The private connection link as a button row, for the inside of a card."""
+    return card_rows([connect_button(url)])
 
 
 HOME_AGENT_LIMIT = 10
@@ -83,7 +74,7 @@ class GitHubHomeView(PanelViewBase):
         )
         status = f"Linked as @{linked_login}" if linked_login else "GitHub isn't linked."
         container.add_item(discord.ui.TextDisplay(f"Personal link\n{status}"))
-        actions: EmbedActionRow = EmbedActionRow()
+        actions: CardActionRow = CardActionRow()
         personal: discord.ui.Button[GitHubHomeView] = discord.ui.Button(
             label="Connect GitHub",
             style=discord.ButtonStyle.secondary,
@@ -104,7 +95,7 @@ class GitHubHomeView(PanelViewBase):
             or interaction.user.id != self.allowed_user_id
         ):
             await interaction.response.send_message(
-                embed=build_notice_embed("This panel is private."), ephemeral=True
+                view=notice_card("This panel is private."), ephemeral=True
             )
             return
         await self.swap_to(
@@ -122,12 +113,12 @@ class GitHubHomeView(PanelViewBase):
             or interaction.user.id != self.allowed_user_id
         ):
             await interaction.response.send_message(
-                embed=build_notice_embed("This panel is private."), ephemeral=True
+                view=notice_card("This panel is private."), ephemeral=True
             )
             return
         if not is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]
             await interaction.response.send_message(
-                embed=build_notice_embed("Ask a server admin to connect GitHub."), ephemeral=True
+                view=notice_card("Ask a server admin to connect GitHub."), ephemeral=True
             )
             return
         tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(self.state.guild_id))
@@ -152,14 +143,12 @@ class GitHubHomeView(PanelViewBase):
                 )
         except ValueError:
             await interaction.response.send_message(
-                embed=build_notice_embed("GitHub didn't answer. Try again in a minute."),
+                view=notice_card("GitHub didn't answer. Try again in a minute."),
                 ephemeral=True,
             )
             return
-        view = connect_button_view(url, timeout=600)
         await interaction.response.send_message(
-            embed=github_embed("Connect GitHub."),
-            view=view,
+            view=github_card("Connect GitHub.", controls=connect_controls(url)),
             ephemeral=True,
         )
 

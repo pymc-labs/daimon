@@ -16,6 +16,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._owner import caller_owns_agent, may_own
+from daimon.adapters.mcp.tools.discord._card import card_rows, card_view
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _require_guild_id,  # pyright: ignore[reportPrivateUsage]
@@ -50,13 +51,12 @@ _WHO_MAY: Final = (
 )
 
 
-def share_card(text: str, custom_id: str, label: str) -> tuple[discord.Embed, discord.ui.View]:
-    """A DM card: the core's words and one button the bot process dispatches."""
-    view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(label=label, style=discord.ButtonStyle.primary, custom_id=custom_id)
+def share_card(text: str, custom_id: str, label: str) -> discord.ui.LayoutView:
+    """A DM card: the core's words and, inside it, one button the bot process dispatches."""
+    button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
+        label=label, style=discord.ButtonStyle.primary, custom_id=custom_id
     )
-    return discord.Embed(color=words.CARD_COLOR, description=text), view
+    return card_view(text, controls=card_rows([button]))
 
 
 async def share_secret_with_impl(
@@ -143,7 +143,7 @@ async def share_secret_with_impl(
                 )
                 card = share_card(text, words.build_custom_id(tenant, share_id), "Reveal")
             dm = await card_to.create_dm()
-            sent = await dm.send(embed=card[0], view=card[1])
+            sent = await dm.send(view=card)
             return str(dm.id), str(sent.id)
 
         try:

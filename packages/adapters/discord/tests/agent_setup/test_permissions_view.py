@@ -348,6 +348,9 @@ async def test_here_confidential_shortcut_rechecks_admin(
         assert (await load_access_policy(session, tenant_id=tenant.id)).channel_rules[
             str(CHANNEL_ID)
         ].readers == "own"
+    edit = admin.edit_original_response.await_args.kwargs
+    assert isinstance(edit["view"], discord.ui.LayoutView), "the /here card stays a card"
+    assert edit["content"] is None and edit["embeds"] == []
 
 
 async def test_team_role_picker_saves_internal_roles_only_and_follows_the_internal_set(

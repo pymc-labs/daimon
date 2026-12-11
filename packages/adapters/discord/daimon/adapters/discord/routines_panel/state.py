@@ -1,6 +1,6 @@
 """RoutinesPanelState — per-View state for /routines.
 
-Pure logic only: a glyph/color reducer and two frozen-ish dataclasses.
+Pure logic only: labels for a routine's state and two frozen-ish dataclasses.
 No I/O, no clock, no DB.
 """
 
@@ -10,8 +10,7 @@ import dataclasses
 import uuid
 from typing import Literal
 
-from daimon.adapters.discord import theme
-from daimon.core.routines import Glyph, derive_glyph
+from daimon.core.routines import Glyph
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.web_links import TenantLinks
 
@@ -19,23 +18,9 @@ __all__ = [
     "Glyph",
     "RoutineEntry",
     "RoutinesPanelState",
-    "derive_state",
     "picker_label",
     "state_label",
 ]
-
-_COLOR: dict[Glyph, int] = {
-    "⏸": theme.COLOR_PAUSED,
-    "⏳": theme.COLOR_BLURPLE,
-    "❌": theme.COLOR_RED,
-    "✅": theme.COLOR_GREEN,
-}
-
-
-def derive_state(row: RoutineRow) -> tuple[Glyph, int]:
-    """`derive_glyph`'s state glyph and the embed accent color that goes with it."""
-    glyph = derive_glyph(row)
-    return glyph, _COLOR[glyph]
 
 
 def picker_label(row: RoutineRow) -> str:
@@ -47,7 +32,7 @@ def picker_label(row: RoutineRow) -> str:
 
 
 def state_label(glyph: Glyph) -> str:
-    """Human label for a state glyph (used in the embed Status field)."""
+    """Human label for a state glyph (used in the card's Status field)."""
     return {
         "⏸": "Paused",
         "⏳": "Not run yet",
@@ -61,7 +46,6 @@ class RoutineEntry:
     routine: RoutineRow
     agent_name: str
     glyph: Glyph
-    color: int
     label: str
     #: The opt-in that turns sandbox tools on for its runs, if any.
     sandbox_by: Literal["agent", "routine"] | None = None

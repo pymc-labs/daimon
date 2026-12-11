@@ -5,15 +5,15 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from daimon.adapters.discord.agent_setup.github_embed_panel import (
-    EmbedActionRow,
+from daimon.adapters.discord.agent_setup.github_screen import (
+    CardActionRow,
 )
-from daimon.adapters.discord.agent_setup.github_embed_panel import (
-    GitHubEmbedPanel as PanelViewBase,
+from daimon.adapters.discord.agent_setup.github_screen import (
+    GitHubScreen as PanelViewBase,
 )
 from daimon.adapters.discord.agent_setup.state import PanelState
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import is_platform_admin
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.github_panel import safe_github_error
@@ -121,9 +121,9 @@ class GitHubWaitingView(PanelViewBase):
                     ],
                 )
                 select.callback = self._on_select  # type: ignore[method-assign]
-                container.add_item(EmbedActionRow(select))
+                container.add_item(CardActionRow(select))
                 if len(requests) > 20:
-                    paging: EmbedActionRow = EmbedActionRow()
+                    paging: CardActionRow = CardActionRow()
                     previous: discord.ui.Button[GitHubWaitingView] = discord.ui.Button(
                         label="Previous requests", disabled=self.page == 0
                     )
@@ -149,9 +149,9 @@ class GitHubWaitingView(PanelViewBase):
                     ],
                 )
                 select_own.callback = self._on_cancel_select  # type: ignore[method-assign]
-                container.add_item(EmbedActionRow(select_own))
+                container.add_item(CardActionRow(select_own))
                 if len(own_requests) > 20:
-                    own_paging: EmbedActionRow = EmbedActionRow()
+                    own_paging: CardActionRow = CardActionRow()
                     own_previous: discord.ui.Button[GitHubWaitingView] = discord.ui.Button(
                         label="Previous your requests", disabled=self.own_page == 0
                     )
@@ -183,7 +183,7 @@ class GitHubWaitingView(PanelViewBase):
                 ability=selected.required_ability,
             )
             container.add_item(discord.ui.TextDisplay(card.text))
-            actions_row: EmbedActionRow = EmbedActionRow()
+            actions_row: CardActionRow = CardActionRow()
             choices = [
                 (
                     label,
@@ -203,7 +203,7 @@ class GitHubWaitingView(PanelViewBase):
             container.add_item(actions_row)
         back: discord.ui.Button[GitHubWaitingView] = discord.ui.Button(label="◀ Back")
         back.callback = self._on_back  # type: ignore[method-assign]
-        container.add_item(EmbedActionRow(back))
+        container.add_item(CardActionRow(back))
         self.add_item(container)
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
@@ -301,13 +301,13 @@ class GitHubWaitingView(PanelViewBase):
             or interaction.guild_id != self.state.guild_id
         ):
             await interaction.response.send_message(
-                embed=build_notice_embed("This panel is private."), ephemeral=True
+                view=notice_card("This panel is private."), ephemeral=True
             )
             return False
         server_admin = is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
         if admin and not server_admin:
             await interaction.response.send_message(
-                embed=build_notice_embed("This request is unavailable."), ephemeral=True
+                view=notice_card("This request is unavailable."), ephemeral=True
             )
             return False
         if admin and self.selected_id is not None:
@@ -316,14 +316,14 @@ class GitHubWaitingView(PanelViewBase):
             guild = interaction.guild
             if row is None or guild is None or not isinstance(member, discord.Member):
                 await interaction.response.send_message(
-                    embed=build_notice_embed("This request is unavailable."), ephemeral=True
+                    view=notice_card("This request is unavailable."), ephemeral=True
                 )
                 return False
             if not await _may_manage_request(
                 self.runtime, row=row, member=member, is_admin=server_admin
             ):
                 await interaction.response.send_message(
-                    embed=build_notice_embed("This request is unavailable."), ephemeral=True
+                    view=notice_card("This request is unavailable."), ephemeral=True
                 )
                 return False
             if not server_admin and not all(
@@ -336,7 +336,7 @@ class GitHubWaitingView(PanelViewBase):
                 for name in row.repo_names
             ):
                 await interaction.response.send_message(
-                    embed=build_notice_embed("Only a server admin can connect repos."),
+                    view=notice_card("Only a server admin can connect repos."),
                     ephemeral=True,
                 )
                 return False
@@ -349,7 +349,7 @@ class GitHubWaitingView(PanelViewBase):
                         raise ValueError("channel unavailable")
                 except (ValueError, discord.HTTPException):
                     await interaction.response.send_message(
-                        embed=build_notice_embed("This request is unavailable."), ephemeral=True
+                        view=notice_card("This request is unavailable."), ephemeral=True
                     )
                     return False
         return True
@@ -392,7 +392,7 @@ class GitHubWaitingView(PanelViewBase):
                 )
         except ValueError as error:
             await interaction.response.send_message(
-                embed=build_notice_embed(safe_github_error(error)), ephemeral=True
+                view=notice_card(safe_github_error(error)), ephemeral=True
             )
             return
         if changed:
@@ -422,11 +422,10 @@ class GitHubWaitingView(PanelViewBase):
         )
         await self.swap_to(interaction, refreshed)
         if url is not None:
-            from daimon.adapters.discord.agent_setup.github_connect_card import connect_embed
-            from daimon.adapters.discord.agent_setup.github_home import connect_button_view
+            from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
+            from daimon.adapters.discord.agent_setup.github_home import connect_controls
             from daimon.core.github_connect_cards import resolve_connect_card
 
-            link_view = connect_button_view(url, timeout=600)
             card = await resolve_connect_card(
                 self.runtime.sessionmaker,
                 self.runtime.settings,
@@ -437,7 +436,7 @@ class GitHubWaitingView(PanelViewBase):
                 agent_id=request.ma_agent_id,
             )
             await interaction.followup.send(
-                embed=connect_embed(card), view=link_view, ephemeral=True
+                view=connect_card(card, controls=connect_controls(url)), ephemeral=True
             )
 
     async def _on_decline(self, interaction: discord.Interaction) -> None:

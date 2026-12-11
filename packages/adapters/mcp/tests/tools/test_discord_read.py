@@ -29,6 +29,7 @@ from daimon.core.config import (
     DiscordSettings,
     Settings,
 )
+from daimon.core.discord_card import card_message_body
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import Role
 from daimon.core.untrusted import UNTRUSTED_NOTE
@@ -475,6 +476,10 @@ async def test_read_channel_bot_author_has_assistant_role(
         if route.path == "/channels/{channel_id}/messages":
             return [
                 _message_payload(message_id="2001", author_bot=True, content="bot says hi"),
+                {
+                    **_message_payload(message_id="2002", author_bot=True, content=""),
+                    **card_message_body("Nothing is connected yet.", title="Connect GitHub"),
+                },
             ]
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
@@ -482,9 +487,13 @@ async def test_read_channel_bot_author_has_assistant_role(
     result = await _read_channel_impl(
         _runtime_with_discord_token(), _auth(), channel_id="222", limit=50
     )
-    assert len(result.rows) == 1
+    assert len(result.rows) == 2
     assert result.rows[0].role == "assistant", "bot author must have role 'assistant'"
     assert result.rows[0].author_username == "caller"
+    card = next(row for row in result.rows if row.id == "2002")
+    assert card.content == "### Connect GitHub\nNothing is connected yet.", (
+        "a card of Daimon's own reads as its words, not as an empty message"
+    )
 
 
 async def test_read_channel_rejects_thread_id(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -15,6 +15,7 @@ from anthropic.types.beta.beta_managed_agents_skill_params import BetaManagedAge
 from daimon.adapters.discord import credential_modals as credentials
 from daimon.adapters.discord.agent_setup import add_skill
 from daimon.core.defaults.report import Action, ResourceOutcome
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
@@ -32,8 +33,8 @@ async def test_a_foreign_reread_keeps_the_existing_refusal_and_does_not_upload()
     async def defer() -> None:
         pass
 
-    async def send(*, embed: discord.Embed, **kwargs: object) -> None:
-        sent.append((str(embed.description), kwargs))
+    async def send(*, view: discord.ui.LayoutView, **kwargs: object) -> None:
+        sent.append(("\n".join(component_text(view.to_components())), kwargs))
 
     async with before.client() as old, after.client() as new:
         native = await old.beta.agents.retrieve("agent1")

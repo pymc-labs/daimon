@@ -35,6 +35,7 @@ from daimon.adapters.discord.credential_repo_bind import (
     resolve_repo_binding_credential,
 )
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -178,7 +179,11 @@ def _repo_probe_transport(
 def _sent_message(interaction: MagicMock) -> Any:
     """Return the ephemeral message text an interaction was sent, on whichever half fired."""
     if interaction.response.send_message.called:
-        return interaction.response.send_message.call_args.kwargs["embed"].description
+        return "\n".join(
+            component_text(
+                interaction.response.send_message.call_args.kwargs["view"].to_components()
+            )
+        )
     return interaction.followup.send.call_args.args[0]
 
 

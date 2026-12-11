@@ -15,13 +15,13 @@ from daimon.adapters.discord.routines_panel import embeds, forms, panel
 from daimon.adapters.discord.routines_panel.state import (
     RoutineEntry,
     RoutinesPanelState,
-    derive_state,
 )
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_budget import is_over_channel_budget
 from daimon.core.routine_service import ROLES_REQUIRED_REFUSAL
+from daimon.core.routines import derive_glyph
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_budgets import set_channel_budget
 from daimon.core.stores.routines import (
@@ -240,14 +240,10 @@ async def seed_selected(view, tenant, factory, *, creator="42"):
             cron_expr="0 9 * * *",
             trigger_message="summary",
         )
-    glyph, color = derive_state(row)
+    glyph = derive_glyph(row)
     view = panel.RoutinesPanelView(
         RoutinesPanelState.initial(
-            rows=[
-                RoutineEntry(
-                    routine=row, agent_name="daimon", glyph=glyph, color=color, label="summary"
-                )
-            ],
+            rows=[RoutineEntry(routine=row, agent_name="daimon", glyph=glyph, label="summary")],
             over_cap_count=0,
             agent_name_map={},
         ),

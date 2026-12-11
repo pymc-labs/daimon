@@ -212,6 +212,7 @@ async def submit_mcp_token(
     from daimon.adapters.discord.credential_modals import McpCredentialModal
     from daimon.adapters.discord.runtime import DiscordRuntime
     from daimon.core.credential_requests import mint_request_token
+    from daimon.core.discord_card import component_text
     from daimon.core.github_credentials import build_multifernet
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.ma_resolver import new_resolver_cache
@@ -311,7 +312,8 @@ async def submit_mcp_token(
     async with sessionmaker() as session:
         after = await peek_credential_request(session, token=row.token)
     replies = tuple(
-        str(call.kwargs["embed"].description) for call in interaction.followup.send.call_args_list
+        "\n".join(component_text(call.kwargs["view"].to_components()))
+        for call in interaction.followup.send.call_args_list
     )
     return McpTokenSubmitReceipt(
         request_key=row.idempotency_key,

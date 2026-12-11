@@ -27,11 +27,11 @@ import discord
 import httpx
 import pytest
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.adapters.discord.theme import COLOR_BLURPLE, COLOR_RED
 from daimon.core.config import McpSettings, ThreadNamingSettings
 from daimon.core.continuity.messages import (
     render_current_work_must_finish,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.stores import tenant_ledger
@@ -91,6 +91,17 @@ def _run_turn_revealing_answer(outcome: RunOutcome, *, answer: str = _ANSWER) ->
         return outcome
 
     return _run
+
+
+def _card_words(card: discord.ui.LayoutView) -> str:
+    return "\n".join(component_text(card.to_components()))
+
+
+def _answer_without_footer(text: str) -> str:
+    """The answer's text with the one `-#` footer line the turn adds below it removed."""
+    body, _, footer = text.rpartition("\n")
+    assert footer.startswith("-# "), f"the turn's footer line is last, got {footer!r}"
+    return body
 
 
 def _final_answer_text(message: MagicMock) -> str:
@@ -288,9 +299,9 @@ async def test_session_preparation_failed_posts_copy_and_runs_no_turn(
 
     mock_run_prepared_turn.assert_not_called()
     posted = [
-        c.kwargs["embed"].description
+        "\n".join(component_text(c.kwargs["view"].to_components()))
         for c in message.channel.send.return_value.edit.call_args_list
-        if c.kwargs.get("embed") is not None
+        if c.kwargs.get("view") is not None
     ]
     assert any("could not get test-agent ready" in p.lower() for p in posted), (
         f"expected the preparation-failed copy, got {posted}"
@@ -344,16 +355,21 @@ async def test_responder_changed_without_handoff_posts_offer_and_runs_no_turn(
         await bot.on_message(message)
 
     mock_run_prepared_turn.assert_not_called()
-    posted = [c.kwargs.get("embed") for c in message.channel.send.return_value.edit.call_args_list]
+    views = [c.kwargs.get("view") for c in message.channel.send.return_value.edit.call_args_list]
+    posted = [_card_words(view) for view in views if view is not None]
     assert any(
-        p is not None
-        and "test-agent answers new conversations" in p.description
-        and "owner-bot is still handling" in p.description
+        "test-agent answers new conversations" in p and "owner-bot is still handling" in p
         for p in posted
     ), f"expected the responder-changed-without-handoff offer, got {posted}"
-    assert any(p is not None and p.fields[0].name == "New thread" for p in posted)
-    views = [c.kwargs.get("view") for c in message.channel.send.return_value.edit.call_args_list]
-    buttons = [item for view in views if view is not None for item in view.children]
+    assert any("**New thread**" in p for p in posted)
+    assert all(view.to_components()[0].get("accent_color") is None for view in views if view)
+    buttons = [
+        item
+        for view in views
+        if view is not None
+        for item in view.walk_children()
+        if getattr(item, "custom_id", None)
+    ]
     assert [getattr(b, "custom_id", None) for b in buttons] == ["tho:ag_test"], (
         "the notice carries the Hand over button for the agent the channel answers with"
     )
@@ -474,7 +490,7 @@ async def test_outcome_replaced_after_loss_leaves_the_reply_as_the_agents_text(
     ):
         await bot.on_message(message)
 
-    assert _final_answer_text(message) == f"-# test-agent\n{_ANSWER}", (
+    assert _answer_without_footer(_final_answer_text(message)) == f"-# test-agent\n{_ANSWER}", (
         "the reply must be exactly the agent's text, with no system line"
     )
     sent_texts = [c.args[0] for c in message.channel.send.call_args_list if c.args]
@@ -575,15 +591,12 @@ async def test_pending_change_posts_must_finish_copy_after_the_answer(
     ):
         await bot.on_message(message)
 
-    cards = [c.kwargs["embed"] for c in message.channel.send.call_args_list if "embed" in c.kwargs]
-    sent_texts = [card.description or "" for card in cards]
+    cards = [c.kwargs["view"] for c in message.channel.send.call_args_list if "view" in c.kwargs]
+    sent_texts = [_card_words(card) for card in cards]
     assert any(
         "still working on the previous message here" in t and "picks it up on the next message" in t
         for t in sent_texts
     ), f"expected the must-finish copy posted as a card after the answer, got {sent_texts}"
-    assert {card.color.value for card in cards} == {COLOR_BLURPLE}, (
-        "information is a neutral card, not the red error card"
-    )
 
 
 @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
@@ -637,7 +650,7 @@ async def test_replaced_leaves_the_reply_as_the_agents_text_and_tells_the_agent(
     ):
         await bot.on_message(message)
 
-    assert _final_answer_text(message) == f"-# test-agent\n{_ANSWER}", (
+    assert _answer_without_footer(_final_answer_text(message)) == f"-# test-agent\n{_ANSWER}", (
         "the reply must be exactly the agent's text, with no replacement summary"
     )
     sent_texts = [c.args[0] for c in message.channel.send.call_args_list if c.args]
@@ -741,19 +754,13 @@ async def test_session_busy_posts_must_finish_copy_and_runs_no_turn(
 
     mock_run_prepared_turn.assert_not_called()
     edited = [
-        c.kwargs["embed"].description
+        "\n".join(component_text(c.kwargs["view"].to_components()))
         for c in message.channel.send.return_value.edit.call_args_list
-        if c.kwargs.get("embed") is not None
+        if c.kwargs.get("view") is not None
     ]
     assert render_current_work_must_finish("test-agent", handoff=True) in edited, (
         f"expected the busy copy edited into the status embed, got {edited}"
     )
-    colors = {
-        c.kwargs["embed"].color.value
-        for c in message.channel.send.return_value.edit.call_args_list
-        if c.kwargs.get("embed") is not None and c.kwargs["embed"].description in edited
-    }
-    assert colors == {COLOR_BLURPLE}, "must-finish is information, a neutral card"
     await _assert_no_recoverable_cards(db_session_factory)
 
 
@@ -792,14 +799,11 @@ async def test_session_busy_for_a_seal_says_to_send_again(
 
     mock_run_prepared_turn.assert_not_called()
     edited = [
-        c.kwargs["embed"].description
+        "\n".join(component_text(c.kwargs["view"].to_components()))
         for c in message.channel.send.return_value.edit.call_args_list
-        if c.kwargs.get("embed") is not None
+        if c.kwargs.get("view") is not None
     ]
     assert render_access_changed_try_again() in edited, edited
-    assert (
-        message.channel.send.return_value.edit.call_args.kwargs["embed"].color.value == COLOR_RED
-    ), "a sealed change is a refusal, the red card"
     await _assert_no_recoverable_cards(db_session_factory)
 
 

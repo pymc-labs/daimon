@@ -27,9 +27,10 @@ from typing import Any, Final, Self, cast
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.button_message import ButtonMessage
+from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import admin_caller
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.post_transport import DiscordPostTransport
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.thread_handoff import handover_seed, switch_thread_on_request
 
@@ -79,17 +80,17 @@ class HandOverButton(
             # Dynamic-item dispatch is an adapter boundary: discord.py swallows
             # anything raised here, so log it and tell the clicker.
             _log.exception("thread_handoff.callback_failed", err_type=type(err).__name__)
-            card = build_notice_embed(_FAILED)
+            card = notice_card(_FAILED)
             if interaction.response.is_done():
-                await interaction.followup.send(embed=card, ephemeral=True)
+                await interaction.followup.send(view=card, ephemeral=True)
             else:
-                await interaction.response.send_message(embed=card, ephemeral=True)
+                await interaction.response.send_message(view=card, ephemeral=True)
 
     async def _hand_over(self, interaction: discord.Interaction[commands.Bot]) -> None:
         thread, notice = interaction.channel, interaction.message
         if interaction.guild_id is None or not isinstance(thread, discord.Thread) or notice is None:
             await interaction.response.send_message(
-                embed=build_notice_embed("This button only works in a conversation thread."),
+                view=notice_card("This button only works in a conversation thread."),
                 ephemeral=True,
             )
             return
@@ -126,7 +127,7 @@ class HandOverButton(
             agent_id=self.agent_id,
         )
         if not outcome.switched:
-            await interaction.followup.send(embed=build_notice_embed(outcome.text), ephemeral=True)
+            await interaction.followup.send(view=notice_card(outcome.text), ephemeral=True)
             return
         message = ButtonMessage(
             notice,
@@ -144,13 +145,26 @@ class HandOverButton(
             avatar_url=None,
             builtin=False,
         )
-        await transport.edit(notice, view=None)
+        await transport.edit(notice, **_without_button(notice))
         # The retired button is the answer; drop the private "thinking".
         await interaction.delete_original_response()
 
 
-def hand_over_view(*, agent_id: str, agent_name: str) -> discord.ui.View:
-    """A one-button view for the responder-changed notice."""
-    view = discord.ui.View(timeout=None)
-    view.add_item(HandOverButton(agent_id=agent_id, agent_name=agent_name))
-    return view
+def hand_over_controls(
+    *, agent_id: str, agent_name: str
+) -> list[discord.ui.ActionRow[discord.ui.LayoutView]]:
+    """The responder-changed notice's one button, as the action row that goes inside its card."""
+    return card_rows([HandOverButton(agent_id=agent_id, agent_name=agent_name)])
+
+
+def _without_button(notice: discord.Message) -> dict[str, Any]:
+    """Edit arguments that retire the notice's button and keep its words.
+
+    A card stays a card (a Components V2 message can never go back to a classic one), so
+    it is rebuilt from its own text without the button. A notice posted as an embed
+    before cards existed only loses its button.
+    """
+    blocks = component_text(notice.components)
+    if not blocks:
+        return {"view": None}
+    return card_edit(card_view("\n\n".join(blocks)))

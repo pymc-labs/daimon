@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -10,11 +11,18 @@ import discord
 import pytest
 import structlog
 from daimon.adapters.discord import views
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.views import (
     CancelView,
     GuardedView,
 )
+from daimon.core.discord_card import component_text
+
+
+def _assert_notice_sent(send: Any, text: str) -> None:
+    """The one call to `send` was a private card with exactly `text` and no embed."""
+    (call,) = send.call_args_list
+    assert "embed" not in call.kwargs and call.kwargs["ephemeral"] is True
+    assert "\n".join(component_text(call.kwargs["view"].to_components())) == text
 
 
 def test_module_docstring_names_both_persistent_button_exceptions() -> None:
@@ -80,9 +88,8 @@ class TestGuardedView:
         interaction = _mock_interaction(user_id=456)
         result = await view.interaction_check(interaction)
         assert result is False, "should reject non-authorized user"
-        interaction.response.send_message.assert_called_once_with(
-            embed=build_notice_embed("Only the command invoker can use these buttons."),
-            ephemeral=True,
+        _assert_notice_sent(
+            interaction.response.send_message, "Only the command invoker can use these buttons."
         )
 
     @pytest.mark.asyncio
@@ -92,10 +99,7 @@ class TestGuardedView:
         interaction = _mock_interaction(user_id=123)
         result = await view.interaction_check(interaction)
         assert result is False, "should reject already-handled interaction"
-        interaction.response.send_message.assert_called_once_with(
-            embed=build_notice_embed("Already handled."),
-            ephemeral=True,
-        )
+        _assert_notice_sent(interaction.response.send_message, "Already handled.")
 
     def test_finalize_disables_children_and_sets_handled(self) -> None:
         view = GuardedView(allowed_user_id=123, timeout=60.0)
@@ -165,10 +169,7 @@ class TestCancelView:
         interaction2 = _mock_interaction(user_id=123)
         result = await view.interaction_check(interaction2)
         assert result is False, "second press should be rejected"
-        interaction2.response.send_message.assert_called_once_with(
-            embed=build_notice_embed("Already handled."),
-            ephemeral=True,
-        )
+        _assert_notice_sent(interaction2.response.send_message, "Already handled.")
 
     @pytest.mark.asyncio
     async def test_wrong_user_rejected(self) -> None:
@@ -215,11 +216,9 @@ class TestCancelView:
         view = CancelView(allowed_user_id=123, cancel=cancel)
         interaction = _member_interaction(user_id=456)
         assert await view.interaction_check(interaction) is False
-        interaction.response.send_message.assert_called_once_with(
-            embed=build_notice_embed(
-                "Only the person who asked, or a Daimon admin, can stop this reply."
-            ),
-            ephemeral=True,
+        _assert_notice_sent(
+            interaction.response.send_message,
+            "Only the person who asked, or a Daimon admin, can stop this reply.",
         )
         assert not cancel.is_set()
 
@@ -229,9 +228,7 @@ class TestCancelView:
         await _find_button(view, "Stop").callback(_mock_interaction(user_id=123))
         interaction = _member_interaction(user_id=456, administrator=True)
         assert await view.interaction_check(interaction) is False
-        interaction.response.send_message.assert_called_once_with(
-            embed=build_notice_embed("Already handled."), ephemeral=True
-        )
+        _assert_notice_sent(interaction.response.send_message, "Already handled.")
 
     def test_timeout_is_none(self) -> None:
         cancel = asyncio.Event()

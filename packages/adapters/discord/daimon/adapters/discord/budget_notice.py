@@ -11,7 +11,7 @@ from typing import cast
 
 import aiohttp
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_gate import audience_fact
@@ -138,7 +138,7 @@ def discord_budget_alerter(
             guild = client.get_guild(int(alert.workspace_id))
             ref = alert.channel_ref(f"<#{alert.channel_id}>", guild.name if guild else None)
             await channel.send(
-                embed=build_notice_embed(alert.text(ref), neutral=True),
+                view=notice_card(alert.text(ref)),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except (discord.Forbidden, discord.NotFound, ValueError) as exc:
@@ -216,9 +216,7 @@ async def _deliver_notice(
 ) -> bool:
     try:
         dm = await open_dm(int(workspace_id), int(recipient_id))
-        await dm.send(
-            embed=build_notice_embed(text), allowed_mentions=discord.AllowedMentions.none()
-        )
+        await dm.send(view=notice_card(text), allowed_mentions=discord.AllowedMentions.none())
         return True
     except (discord.HTTPException, LookupError, ValueError):
         return False

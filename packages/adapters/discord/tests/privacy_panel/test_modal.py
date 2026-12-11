@@ -5,17 +5,25 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.privacy_panel.modal import DeleteConfirmModal
+from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.ma import SessionDeletionReport
 from daimon.core.purge import AccountPurgeResult, PurgeReport
 
 from .conftest import _make_runtime
+
+
+def _assert_notice_sent(send: Any, text: str) -> None:
+    """The one call to `send` was a private card with exactly `text` and no embed."""
+    (call,) = send.call_args_list
+    assert "embed" not in call.kwargs and call.kwargs["ephemeral"] is True
+    assert "\n".join(component_text(call.kwargs["view"].to_components())) == text
 
 
 def _make_modal(*, user_name: str = "carlos") -> DeleteConfirmModal:
@@ -33,12 +41,10 @@ async def test_paused_modal_does_not_purge(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge)
     interaction = _make_interaction_with_response()
     await modal.on_submit(interaction)
-    interaction.response.send_message.assert_awaited_once_with(
-        embed=build_notice_embed(
-            "Deleting your account is paused during the event.\n\n"
-            "Ask the team running Daimon if you need it deleted now."
-        ),
-        ephemeral=True,
+    _assert_notice_sent(
+        interaction.response.send_message,
+        "Deleting your account is paused during the event.\n\n"
+        "Ask the team running Daimon if you need it deleted now.",
     )
     purge.assert_not_awaited()
 
@@ -378,6 +384,8 @@ async def test_a_purge_that_rolled_back_tells_the_person_nothing_was_deleted(
     monkeypatch.setattr("daimon.adapters.discord.privacy_panel.modal.purge_account", purge)
     interaction = _make_interaction_with_response()
     await modal.on_submit(interaction)
-    sent = interaction.followup.send.await_args.kwargs["embed"].description
+    sent = "\n".join(
+        component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
+    )
     assert "nothing was deleted" in sent
     interaction.edit_original_response.assert_not_awaited()

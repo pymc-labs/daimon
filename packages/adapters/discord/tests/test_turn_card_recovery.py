@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 import discord
 import pytest
 from daimon.adapters.discord import turn_card_recovery
+from daimon.adapters.discord.embed import card_content, summary_line, to_embed_data, with_summary
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.turn_card_recovery import (
@@ -20,6 +21,7 @@ from daimon.adapters.discord.turn_card_recovery import (
     UnrecoverableTurnCardError,
     expire_unrecoverable_turn_card,
     find_turn_card_message,
+    is_working_card,
     post_initial_turn_card,
     reconcile_turn_card_intent,
     retire_terminal_turn_card,
@@ -27,6 +29,8 @@ from daimon.adapters.discord.turn_card_recovery import (
     turn_card_ids_from_message,
 )
 from daimon.adapters.discord.views import CancelView
+from daimon.core.agent_post_identity import fallback_name_prefix
+from daimon.core.discord_card import component_text
 from daimon.core.stores.domain import TurnCardIntentRow
 from daimon.core.stores.turn_card_intents import (
     create_turn_card_intent,
@@ -34,6 +38,7 @@ from daimon.core.stores.turn_card_intents import (
     record_turn_card_message,
     turn_card_intent_is_active,
 )
+from daimon.core.turn.card_state import CardState, TurnPhase
 from daimon.core.turn.state import TurnState
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
@@ -340,7 +345,10 @@ async def test_periodic_recovery_uses_stopped_card_text(
     assert await turn_card_recovery._mark_card_interrupted(  # pyright: ignore[reportPrivateUsage]
         message, intent_id=_TURN_ID, restarted=False
     )
-    assert edit.await_args.kwargs["embed"].title == "Stopped."
+    kwargs = edit.await_args.kwargs
+    assert kwargs["content"] is None and kwargs["embeds"] == [], "the old card loses its embed"
+    assert isinstance(kwargs["view"], discord.ui.LayoutView), "the stop notice is a card"
+    assert component_text(kwargs["view"].to_components())[0].startswith("### Stopped.")
 
 
 async def test_recovery_keeps_pending_card_when_webhook_token_is_gone(
@@ -416,6 +424,101 @@ def _fetched_message(message_id: int, *turn_ids: UUID) -> discord.Message:
         "components": components,
     }
     return discord.Message(state=MagicMock(), channel=channel, data=payload)  # type: ignore[arg-type]
+
+
+def _posted(content: str = "", *, embeds: Sequence[dict[str, Any]] = (), v2: bool = False) -> Any:
+    """A fetched Daimon message, built from its REST payload."""
+    payload: dict[str, Any] = {
+        "id": "901",
+        "type": 0,
+        "content": content,
+        "channel_id": "456",
+        "author": {"id": "123", "username": "Daimon", "discriminator": "0"},
+        "embeds": list(embeds),
+    }
+    if v2:
+        payload["flags"] = 1 << 15
+        payload["components"] = [
+            {"type": 17, "components": [{"type": 10, "content": "### Working on it…"}]}
+        ]
+    channel = MagicMock()
+    channel.id = 456
+    channel.guild = None
+    return discord.Message(state=MagicMock(), channel=channel, data=payload)  # type: ignore[arg-type]
+
+
+def _plain_card(phase: TurnPhase, **fields: Any) -> str:
+    state = CardState(phase=phase, agent_name="Atlas", started_at=100.0, **fields)
+    return card_content(to_embed_data(state, now=165.0))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        _posted(embeds=[{"title": "Working on it…", "color": 0x3498DB}]),
+        _posted(embeds=[{"title": "Thinking\u2003\u20031m 5s", "color": 0x3498DB}]),
+        _posted(embeds=[{"title": "Working\u2003\u200312s", "color": 0x3498DB}]),
+        _posted(_plain_card(TurnPhase.THINKING)),
+        _posted(_plain_card(TurnPhase.THINKING, timed=True, model_label="Opus 5.5")),
+        _posted(
+            _plain_card(
+                TurnPhase.TOOL_RUNNING,
+                timed=True,
+                waiting=True,
+                earlier_drafts=("Reading *the* issues",),
+                text_preview="Now `checking` > tests",
+                plan_lines=("☑️ Read the issues",),
+                tool_lines=("🔍 Search issues",),
+            )
+        ),
+        _posted(fallback_name_prefix("Research", _plain_card(TurnPhase.THINKING, timed=True))),
+    ],
+    ids=[
+        "old-working",
+        "old-thinking",
+        "old-timed-tool",
+        "plain",
+        "plain-timed",
+        "plain-full",
+        "plain-under-name-line",
+    ],
+)
+def test_working_cards_old_and_new_are_recognised(message: discord.Message) -> None:
+    assert is_working_card(message), "the startup check must retire this pending card"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        _posted(embeds=[{"footer": {"text": "Atlas  12s"}, "color": 0x57F287}]),
+        _posted(embeds=[{"title": "Something went wrong.", "color": 0xED4245}]),
+        _posted(embeds=[{"title": "Working on it…", "color": 0x5865F2}]),
+        _posted(
+            with_summary(
+                "**Working on it…**\nHere is what I found.",
+                summary_line(to_embed_data(CardState(phase=TurnPhase.DONE), now=1.0)),
+            )
+        ),
+        _posted(_plain_card(TurnPhase.DONE)),
+        _posted(_plain_card(TurnPhase.ERROR, notice="Send your message again.")),
+        _posted("Here is the answer."),
+        _posted(fallback_name_prefix("Research", "Here is the answer.")),
+        _posted(v2=True),
+    ],
+    ids=[
+        "old-done",
+        "old-error",
+        "other-colour",
+        "answer-opening-like-a-headline",
+        "plain-done",
+        "plain-error",
+        "answer",
+        "answer-under-name-line",
+        "notice-card",
+    ],
+)
+def test_finished_messages_are_never_working_cards(message: discord.Message) -> None:
+    assert not is_working_card(message), "a finished message must keep its answer"
 
 
 class _HistoryThread:
@@ -878,7 +981,8 @@ async def test_initial_card_intent_is_committed_before_send_and_retired_after_ca
 
     await lifecycle.on_terminal_success(TurnState())
     assert any(
-        [embed.title for embed in edit.get("embeds") or []] == ["Stopped."] for edit in edits
+        (edit.get("content") or "").startswith("**Stopped.**") and edit.get("embeds") == []
+        for edit in edits
     ), "empty terminal success should render the existing cancellation state"
     assert await retire_terminal_turn_card(
         db_session_factory, intent_id=intent.id, expected_message_id="900"
