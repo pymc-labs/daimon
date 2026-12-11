@@ -56,6 +56,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_send_permission,  # pyright: ignore[reportPrivateUsage]
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
     _require_discord_channel_writable,  # pyright: ignore[reportPrivateUsage]
+    is_public_thread,
 )
 from daimon.adapters.mcp.tools.setup_target import HELPER_REFUSAL
 from daimon.core.agent_identity import identity_enabled_for
@@ -87,6 +88,7 @@ def _recheck(runtime: McpRuntime, ctx: TidyContext, auth: AuthIdentity, target: 
         parent_channel_id=target.parent_id,
         category_id=str(channel.category_id) if channel.category_id else None,
         sealed=[(str(channel.id), target.parent_id)],
+        public_thread=is_public_thread(channel),
     )
 
 
@@ -116,7 +118,7 @@ async def _resolve_target(
     _check_send_permission(channel, member)
     require_not_escalation_channel(runtime, channel_id=str(channel.id), parent_channel_id=parent_id)
     await _require_discord_channel_writable(runtime, auth, channel, origin=ctx.origin)
-    ctx.read_policy.require(str(channel.id), parent_id)
+    ctx.read_policy.require(str(channel.id), parent_id, public_thread=is_public_thread(channel))
     if c.user is None:
         raise ToolError("internal: discord client has no user")
     return _Target(

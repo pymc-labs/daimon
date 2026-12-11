@@ -44,6 +44,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
+    is_public_thread,
 )
 from daimon.core.permissions import any_readers_limited
 from fastmcp.exceptions import ToolError
@@ -75,15 +76,6 @@ def _before_object(before: str | None) -> discord.Object | None:
     if not 0 < value < 1 << 64:
         raise ToolError("before must be a numeric discord message id")
     return discord.Object(id=value)
-
-
-def _is_public_thread(channel: object) -> bool:
-    """Discord's live word that this is a public thread (a forum post and an announcement
-    thread included): it lies in its parent's room. A private thread is False."""
-    return isinstance(channel, discord.Thread) and channel.type in (
-        discord.ChannelType.public_thread,
-        discord.ChannelType.news_thread,
-    )
 
 
 def _sealed_thread_named(
@@ -295,7 +287,7 @@ async def _get_message_impl(  # pyright: ignore[reportUnusedFunction]
                 str(channel.id),
                 str(channel.parent_id),
                 caller_checked=_history_allowed(channel, member),
-                public_thread=_is_public_thread(channel),
+                public_thread=is_public_thread(channel),
             )
         else:
             _check_view_permission(channel, member)
@@ -415,7 +407,7 @@ async def _read_thread_impl(  # pyright: ignore[reportUnusedFunction]
             str(channel.id),
             str(channel.parent_id),
             caller_checked=_history_allowed(channel, member),
-            public_thread=_is_public_thread(channel),
+            public_thread=is_public_thread(channel),
         )
 
         _check_history_permission(channel, member)
@@ -494,7 +486,7 @@ async def _list_threads_impl(  # pyright: ignore[reportUnusedFunction]
                 str(t.id),
                 str(parent.id),
                 caller_checked=history,
-                public_thread=_is_public_thread(t),
+                public_thread=is_public_thread(t),
             ):
                 result.append(_to_thread_row(t))
 
@@ -504,7 +496,7 @@ async def _list_threads_impl(  # pyright: ignore[reportUnusedFunction]
                 str(t.id),
                 str(parent.id),
                 caller_checked=history,
-                public_thread=_is_public_thread(t),
+                public_thread=is_public_thread(t),
             ):
                 result.append(_to_thread_row(t))
 
@@ -544,7 +536,7 @@ async def _list_visible_threads_impl(  # pyright: ignore[reportUnusedFunction]
                 str(t.id),
                 str(parent.id),
                 caller_checked=history,
-                public_thread=_is_public_thread(t),
+                public_thread=is_public_thread(t),
             ):
                 result.append(_to_thread_row(t))
         # Archived public threads, as `_list_threads_impl` adds them under one parent: a
@@ -561,7 +553,7 @@ async def _list_visible_threads_impl(  # pyright: ignore[reportUnusedFunction]
                     str(t.id),
                     str(parent.id),
                     caller_checked=history,
-                    public_thread=_is_public_thread(t),
+                    public_thread=is_public_thread(t),
                 ):
                     result.append(_to_thread_row(t))
         return result

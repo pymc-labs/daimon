@@ -136,6 +136,15 @@ def _check_rename_thread_permission(  # pyright: ignore[reportUnusedFunction]
         raise ToolError("missing send_messages_in_threads permission")
 
 
+def is_public_thread(channel: object) -> bool:
+    """Discord's live word that this is a public thread (a forum post and an announcement
+    thread included): it lies in its parent's room. A private thread is False."""
+    return isinstance(channel, discord.Thread) and channel.type in (
+        discord.ChannelType.public_thread,
+        discord.ChannelType.news_thread,
+    )
+
+
 async def _ensure_thread_parent_cached(  # pyright: ignore[reportUnusedFunction]
     thread: discord.Thread,
 ) -> discord.TextChannel | discord.ForumChannel:

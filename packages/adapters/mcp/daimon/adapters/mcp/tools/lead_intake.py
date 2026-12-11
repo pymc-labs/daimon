@@ -40,6 +40,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
+    is_public_thread,
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, authorize
@@ -653,7 +654,11 @@ async def service(
                     live.policy,
                     subject=Subject(),
                     action=Action.READ_CHANNEL,
-                    place=Place(channel_id=str(source.id), parent_channel_id=parent_id),
+                    place=Place(
+                        channel_id=str(source.id),
+                        parent_channel_id=parent_id,
+                        public_thread=is_public_thread(source),
+                    ),
                     origin_channel_ids=frozenset(
                         value
                         for origin in live.origins

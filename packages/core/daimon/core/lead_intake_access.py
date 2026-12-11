@@ -223,6 +223,7 @@ async def authorize_lead_read(
             channel_id=thread.id,
             parent_channel_id=target.channel_id,
             category_id=parent.category_id,
+            public_thread=not thread.private_thread,
         ),
     )
 
