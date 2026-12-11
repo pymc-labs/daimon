@@ -33,9 +33,10 @@ from qa.live.types import (
     Usage,
     WatchTimeout,
     component_text,
+    footer_texts,
+    is_v2_card,
     obj,
     objects,
-    text_of,
     utcnow,
 )
 
@@ -710,7 +711,13 @@ class DiscordBackend:
             turn.progress_observed_until_s = observed_s
             for message, verdict in zip(messages, turn.verdicts, strict=True):
                 snapshot = fingerprint(message)
-                unknown_components = bool(component_text(message)) and not message.get("embeds")
+                # A V2 card the driver read (notice, error, stop) has a known
+                # state; an unread one ("empty") or an unflagged one does not.
+                unknown_components = (
+                    bool(component_text(message))
+                    and not message.get("embeds")
+                    and not (is_v2_card(message) and verdict != "empty")
+                )
                 if (
                     verdict in {"working", "other_embed"} or unknown_components
                 ) and snapshot not in progress_snapshots:
@@ -1460,7 +1467,7 @@ class DiscordBackend:
         # Older deployments retain tokens and price in the footer. Current ones only carry price.
         import re
 
-        footers = "\n".join(text_of(m) for m in turn.messages)
+        footers = "\n".join(text for m in turn.messages for text in footer_texts(m))
         cost = re.search(r"\$(\d+(?:\.\d+)?)\s+used", footers)
         tokens = re.search(r"([\d.]+)(k?) in / ([\d.]+)(k?) out", footers)
         old_cost = re.search(r"·\s*\$(\d+(?:\.\d+)?)", footers)
