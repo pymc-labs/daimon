@@ -116,7 +116,7 @@ The token carries these claims:
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
 | `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
 | `chat` | with `"agent_chat_claims": true`: `agent`, in [an agent chat](unattended.md#an-agent-chat) |
-| `asker` | on Discord, with `sub` while that person's own message is answered, or in an agent chat: `internal` when the call is signed if the member list shows them with an [internal role](permissions.md#warn-about-outsiders) and the server's room facts are current; never on routines, workflow steps, wakes, reports or helpers |
+| `asker` | on Discord, with `sub` while that person's own message is answered, or in an agent chat with `"agent_chat_claims": true`: `internal` when the call is signed if the member list shows them with an [internal role](permissions.md#warn-about-outsiders) and the server's room facts are current; never on routines, workflow steps, wakes, reports or helpers |
 
 `room` is `dm` for a direct message. In a room it is `contained` or `narrow` as
 [Rooms with outside people](outside-people.md#contained-and-narrow-rooms) defines them,

@@ -259,7 +259,7 @@ async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> 
     audience mode is `on`. Writers save without them: they are never dumped.
     """
     return await _with_automatic_rules(
-        session, tenant_id, await _load_stored_policy(session, tenant_id=tenant_id)
+        session, tenant_id, await load_stored_access_policy(session, tenant_id=tenant_id)
     )
 
 
@@ -361,7 +361,10 @@ def _log_shadow(tenant_id: uuid.UUID, *, narrow: int, usable: bool) -> None:
     )
 
 
-async def _load_stored_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
+async def load_stored_access_policy(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> TenantAccessPolicy:
+    """The saved policy without computed room rules, for checks that use only its role lists."""
     # Select the row, not just its payload: a JSON `null` payload would
     # otherwise read as "no row" and fall open.
     record = (

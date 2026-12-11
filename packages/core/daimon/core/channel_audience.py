@@ -31,7 +31,7 @@ import structlog
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import load_access_policy, load_stored_access_policy
 from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
 from daimon.core.stores.channel_directory import list_shared_channel_ids
 from daimon.core.stores.feature_values import MODE_READS_KEY
@@ -365,7 +365,8 @@ async def person_standing(
     `internal_role_ids` cannot tell anyone apart: everyone is `not_internal`, as `on` holds
     them. The GitHub rule reads this (`daimon.core.outside_access`).
     """
-    internal_roles = (await load_access_policy(session, tenant_id=tenant_id)).internal_role_ids
+    stored = await load_stored_access_policy(session, tenant_id=tenant_id)
+    internal_roles = stored.internal_role_ids
     if not internal_roles:
         return "not_internal"
     internal = await _is_internal(

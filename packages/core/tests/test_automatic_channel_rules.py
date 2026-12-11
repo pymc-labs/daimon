@@ -624,7 +624,7 @@ async def _queries(session: AsyncSession, tenant_id: uuid.UUID, *, whole: bool) 
         if whole:
             await store.load_access_policy(session, tenant_id=tenant_id)
         else:
-            await store._load_stored_policy(session, tenant_id=tenant_id)  # pyright: ignore[reportPrivateUsage]
+            await store.load_stored_access_policy(session, tenant_id=tenant_id)
     finally:
         counter.close()
     return counter.statements
