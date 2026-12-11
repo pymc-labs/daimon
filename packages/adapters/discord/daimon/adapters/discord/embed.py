@@ -6,12 +6,12 @@ in-progress card's words come from `daimon.core.turn.status_lines`, shared
 with Slack; this module adds the Discord markup. No discord or anthropic
 imports.
 
-The card is an ordinary message, not an embed and not a Components V2 card:
-it becomes the answer, and an answer must keep its link previews. So the whole
-card is message text within Discord's 2,000 characters: a bold headline, the
-quoted draft lines, the Plan and Details blocks, and one small `-# ` line for
-the time and money. A finished answer carries that line as its last line
-(`summary_line`), which is why answers split at `ANSWER_CHUNK_LIMIT`.
+The card's text is one block within Discord's 2,000 characters: a bold
+headline, the quoted draft lines, the Plan and Details blocks, and one small
+`-# ` line for the time and money. A Components V2 card with no stripe shows it
+(`card.LiveCardView`). The answer is plain message text, so its links keep
+their previews; it carries that line as its last line (`summary_line`), which
+is why answers split at `ANSWER_CHUNK_LIMIT`.
 """
 
 from __future__ import annotations

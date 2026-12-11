@@ -15,6 +15,7 @@ from decimal import Decimal, localcontext
 from typing import Any, cast
 
 from daimon.adapters.discord.embed import without_summary_line
+from daimon.core.discord_card import component_text
 from daimon.core.pricing import ModelRates, ProviderPrice, cost_of, provider_cost_of
 from daimon.core.stores.domain import TenantLedgerRow
 from daimon.core.stores.turn_usage import read_accounting_revisions
@@ -561,10 +562,15 @@ def discord_summary(payload: dict[str, Any]) -> str | None:
     """The words of a Discord answer's or turn card's summary line, without its `-# `.
 
     The time and money ride as the last line of the message text
-    (`embed.summary_line`); an answer without one has none.
+    (`embed.summary_line`), or of a finished turn card's text, which is a card;
+    an answer without one has none.
     """
     content = payload.get("content")
-    if not isinstance(content, str):
+    if not isinstance(content, str) or not content:
+        components: object = payload.get("components")
+        shown = cast("list[Any]", components) if isinstance(components, list) else []
+        content = "\n".join(component_text(shown))
+    if not content:
         return None
     line = content[len(without_summary_line(content)) :].lstrip("\n")
     return line.removeprefix("-# ") or None

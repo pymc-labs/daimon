@@ -105,13 +105,11 @@ def _answer_without_footer(text: str) -> str:
 
 
 def _final_answer_text(message: MagicMock) -> str:
-    """The content of the last edit that carried answer text."""
+    """The content of the last message posted with answer text: the answer goes up under the card."""
     contents = [
-        c.kwargs["content"]
-        for c in message.channel.send.return_value.edit.call_args_list
-        if c.kwargs.get("content")
+        c.kwargs["content"] for c in message.channel.send.call_args_list if c.kwargs.get("content")
     ]
-    assert contents, "the answer must have replaced the embed"
+    assert contents, "the answer must have been posted"
     return str(contents[-1])
 
 

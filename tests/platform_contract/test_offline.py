@@ -172,8 +172,9 @@ def test_rule_message_with_top_level_text_fires() -> None:
 
 def test_rule_discord_duplicate_custom_id_fires() -> None:
     def mutate(body: Any) -> None:
-        buttons = body["components"][0]["components"]
-        buttons.append(copy.deepcopy(buttons[0]))
+        container = body["components"][0]["components"]
+        row = next(item for item in container if item["type"] == 1)  # the action row
+        row["components"].append(copy.deepcopy(row["components"][0]))
 
     assert discord_unique_custom_ids(broken("discord/stop_button_view", mutate))
 

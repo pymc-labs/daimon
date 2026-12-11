@@ -335,10 +335,11 @@ async def test_recovery_edit_uses_terminal_card_queue(monkeypatch: pytest.Monkey
     assert "turn.card_orphan_retirement_completed" in events
 
 
+@pytest.mark.parametrize("card", [False, True], ids=["older-card", "card"])
 async def test_periodic_recovery_uses_stopped_card_text(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, card: bool
 ) -> None:
-    message = _fetched_message(123, _TURN_ID)
+    message = _fetched_message(123, _TURN_ID, card=card)
     edit = AsyncMock()
     monkeypatch.setattr(discord.Message, "edit", edit)
 
@@ -396,12 +397,17 @@ async def test_recovery_defers_webhook_card_without_resolved_parent() -> None:
     )
 
 
-def _fetched_message(message_id: int, *turn_ids: UUID) -> discord.Message:
-    """Build the SDK model from a Discord REST message payload."""
+def _fetched_message(message_id: int, *turn_ids: UUID, card: bool = False) -> discord.Message:
+    """Build the SDK model from a Discord REST message payload.
+
+    ``card`` posts it as today's working card: the Stop row inside the card's
+    container, under its text. Otherwise the row is top-level, as on a card
+    posted before cards became boxes.
+    """
     channel = MagicMock()
     channel.id = 456
     channel.guild = None
-    components = [
+    components: list[dict[str, Any]] = [
         {
             "type": 1,
             "components": [
@@ -423,11 +429,24 @@ def _fetched_message(message_id: int, *turn_ids: UUID) -> discord.Message:
         "author": {"id": "123", "username": "Daimon", "discriminator": "0"},
         "components": components,
     }
+    if card:
+        text = {"type": 10, "content": _plain_card(TurnPhase.THINKING)}
+        payload.update(
+            content="",
+            flags=1 << 15,
+            components=[{"type": 17, "components": [text, {"type": 14}, *components]}],
+        )
     return discord.Message(state=MagicMock(), channel=channel, data=payload)  # type: ignore[arg-type]
 
 
-def _posted(content: str = "", *, embeds: Sequence[dict[str, Any]] = (), v2: bool = False) -> Any:
-    """A fetched Daimon message, built from its REST payload."""
+def _posted(
+    content: str = "",
+    *,
+    embeds: Sequence[dict[str, Any]] = (),
+    v2: bool = False,
+    card: str | None = None,
+) -> Any:
+    """A fetched Daimon message, built from its REST payload; ``card`` is a card's text."""
     payload: dict[str, Any] = {
         "id": "901",
         "type": 0,
@@ -440,6 +459,17 @@ def _posted(content: str = "", *, embeds: Sequence[dict[str, Any]] = (), v2: boo
         payload["flags"] = 1 << 15
         payload["components"] = [
             {"type": 17, "components": [{"type": 10, "content": "### Working on it…"}]}
+        ]
+    if card is not None:
+        stop = {
+            "type": 1,
+            "components": [
+                {"type": 2, "style": 2, "label": "Stop", "custom_id": turn_card_custom_id(_TURN_ID)}
+            ],
+        }
+        payload["flags"] = 1 << 15
+        payload["components"] = [
+            {"type": 17, "components": [{"type": 10, "content": card}, {"type": 14}, stop]}
         ]
     channel = MagicMock()
     channel.id = 456
@@ -472,6 +502,15 @@ def _plain_card(phase: TurnPhase, **fields: Any) -> str:
             )
         ),
         _posted(fallback_name_prefix("Research", _plain_card(TurnPhase.THINKING, timed=True))),
+        _posted(card=_plain_card(TurnPhase.THINKING)),
+        _posted(
+            card=_plain_card(
+                TurnPhase.TOOL_RUNNING,
+                timed=True,
+                earlier_drafts=("Reading the issues",),
+                tool_lines=("🔍 Search issues",),
+            )
+        ),
     ],
     ids=[
         "old-working",
@@ -481,6 +520,8 @@ def _plain_card(phase: TurnPhase, **fields: Any) -> str:
         "plain-timed",
         "plain-full",
         "plain-under-name-line",
+        "card",
+        "card-full",
     ],
 )
 def test_working_cards_old_and_new_are_recognised(message: discord.Message) -> None:
@@ -504,6 +545,8 @@ def test_working_cards_old_and_new_are_recognised(message: discord.Message) -> N
         _posted("Here is the answer."),
         _posted(fallback_name_prefix("Research", "Here is the answer.")),
         _posted(v2=True),
+        _posted(card=_plain_card(TurnPhase.DONE, cost_str="$0.01")),
+        _posted(card=_plain_card(TurnPhase.ERROR, notice_title="Stopped.", notice="Send again.")),
     ],
     ids=[
         "old-done",
@@ -515,6 +558,8 @@ def test_working_cards_old_and_new_are_recognised(message: discord.Message) -> N
         "answer",
         "answer-under-name-line",
         "notice-card",
+        "card-done",
+        "card-stopped",
     ],
 )
 def test_finished_messages_are_never_working_cards(message: discord.Message) -> None:
@@ -550,8 +595,25 @@ class _HistoryThread:
         return iterate()
 
 
-def test_fetched_message_exposes_custom_id_through_action_row_button() -> None:
-    message = _fetched_message(900, _TURN_ID)
+@pytest.mark.parametrize("card", [False, True], ids=["older-card", "card"])
+def test_a_long_recovered_reply_is_attached_where_the_card_shows_it(card: bool) -> None:
+    """A card shows an attachment only through a file item; an older card shows it as is."""
+    message = _fetched_message(900, _TURN_ID, card=card)
+    kwargs = turn_card_recovery.recovered_reply_edit(message, "x" * 5000)
+    (file,) = kwargs["attachments"]
+    assert file.filename == turn_card_recovery.RECOVERED_REPLY_FILE
+    if card:
+        assert kwargs["content"] is None and kwargs["embeds"] == []
+        (container,) = kwargs["view"].to_components()
+        assert container["components"][0]["content"] == "Recovered reply attached."
+        assert container["components"][-1]["file"]["url"] == "attachment://recovered-reply.txt"
+    else:
+        assert kwargs["content"] == "Recovered reply attached." and kwargs["view"] is None
+
+
+@pytest.mark.parametrize("card", [False, True], ids=["top-level-row", "inside-card"])
+def test_fetched_message_exposes_custom_id_through_action_row_button(card: bool) -> None:
+    message = _fetched_message(900, _TURN_ID, card=card)
 
     assert turn_card_ids_from_message(message) == frozenset({_TURN_ID}), (
         "discord.py should retain a posted button custom_id when rebuilding Message from REST data"
@@ -559,11 +621,12 @@ def test_fetched_message_exposes_custom_id_through_action_row_button() -> None:
 
 
 @pytest.mark.asyncio
-async def test_history_lookup_finds_turn_card_across_pages() -> None:
+@pytest.mark.parametrize("card", [False, True], ids=["older-card", "card"])
+async def test_history_lookup_finds_turn_card_across_pages(card: bool) -> None:
     thread = _HistoryThread(
         [
-            [_fetched_message(899)],
-            [_fetched_message(900, _TURN_ID)],
+            [_fetched_message(899, card=card)],
+            [_fetched_message(900, _TURN_ID, card=card)],
         ]
     )
 
@@ -981,9 +1044,12 @@ async def test_initial_card_intent_is_committed_before_send_and_retired_after_ca
 
     await lifecycle.on_terminal_success(TurnState())
     assert any(
-        (edit.get("content") or "").startswith("**Stopped.**") and edit.get("embeds") == []
+        isinstance(view := edit.get("view"), discord.ui.LayoutView)
+        and component_text(view.to_components())[0].startswith("**Stopped.**")
+        and edit.get("content") is None
+        and edit.get("embeds") == []
         for edit in edits
-    ), "empty terminal success should render the existing cancellation state"
+    ), "empty terminal success should edit the card into the existing cancellation state"
     assert await retire_terminal_turn_card(
         db_session_factory, intent_id=intent.id, expected_message_id="900"
     ), "a clean cancellation terminal should retire the matching card intent"

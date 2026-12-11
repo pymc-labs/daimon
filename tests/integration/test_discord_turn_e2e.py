@@ -158,7 +158,7 @@ def _make_thread_message(*, guild_id: int = 123456) -> discord.Message:
 
 @patch("daimon.core.turn.prepare.create_session")
 @patch("daimon.adapters.discord.bot.build_context_xml")
-async def test_discord_mention_delivers_agent_reply_via_edit(
+async def test_discord_mention_delivers_agent_reply_under_the_card(
     mock_build_context_xml: AsyncMock,
     mock_create_session: AsyncMock,
     db_session: AsyncSession,
@@ -167,9 +167,8 @@ async def test_discord_mention_delivers_agent_reply_via_edit(
 ) -> None:
     """Discord mention drives real on_message→run_turn→lifecycle with fake MA SSE.
 
-    The agent's final text "Hello from the agent!" is delivered by editing the
-    thinking-embed message (message_ref.edit), NOT by a fresh thread.send. This
-    asserts the complete on_message→_orchestrate→run_turn→on_terminal_success
+    The agent's final text "Hello from the agent!" is a plain thread.send under
+    the working card, never an edit of the card. This asserts the complete on_message→_orchestrate→run_turn→on_terminal_success
     chain without stubbing run_turn (TC-1).
     """
     # Seed the tenant so the liveness gate passes (provision_status='ready' by default).
@@ -221,16 +220,16 @@ async def test_discord_mention_delivers_agent_reply_via_edit(
         await bot.on_message(message)
     assert len(tracked_intents) == 1
 
-    # Assertion: the final agent text arrives via message_ref.edit(content=...)
-    # not via a fresh thread.send (verified lifecycle.py:215-220).
-    edit_calls = [c for c in message_ref.edit.call_args_list if "content" in c.kwargs]
-    assert edit_calls, (
-        "expected at least one message_ref.edit call with content kwarg "
-        "(terminal success should edit the working card)"
+    # Assertion: the final agent text arrives as a plain thread.send under the
+    # working card, which is a card and so can never become the answer.
+    answers = [c for c in thread.send.call_args_list if c.kwargs.get("content")]
+    assert answers, "terminal success posts the answer under the working card"
+    assert without_summary_line(answers[-1].kwargs["content"]) == _AGENT_TEXT, (
+        "the answer is the final text, unlabelled because the agent is the deployment default"
     )
-    assert without_summary_line(edit_calls[-1].kwargs["content"]) == _AGENT_TEXT, (
-        "terminal success edits the card to the final text, unlabelled "
-        "because the agent is the deployment default"
+    assert "view" not in answers[-1].kwargs, "the answer is plain text, not a card"
+    assert all(c.kwargs.get("content") is None for c in message_ref.edit.call_args_list), (
+        "every edit of the working card keeps it a card"
     )
 
 

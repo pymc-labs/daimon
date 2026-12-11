@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal, cast
 
 from daimon.adapters.discord.embed import is_working_content
+from daimon.core.discord_card import component_text
 from daimon.testing.discord_surface import DiscordSurfaceCapture
 from daimon.testing.outcome_oracle import (
     CardExpectation,
@@ -63,9 +64,10 @@ def _copy_surface(surface: Surface) -> Surface:
 def _delivered_state(payload_json: str, phase: Phase, deleted: bool) -> str | None:
     """The turn card's phase, read from its shape, never from model words.
 
-    The turn card is plain message text: a working headline while the turn
-    runs (`is_working_content`), then the answer or the error card, which end
-    with the small summary line. A message with embeds is not a turn card.
+    The turn card is a card whose first text is a working headline while the
+    turn runs (`is_working_content`), then the finished card; the answer under
+    it is plain text. A plain-text working card from before cards became boxes
+    reads the same. A message with embeds is not a turn card.
     """
     value: object = json.loads(payload_json)
     if not isinstance(value, dict):
@@ -80,6 +82,10 @@ def _delivered_state(payload_json: str, phase: Phase, deleted: bool) -> str | No
         raise ValueError("card embeds have an unknown wire shape")
     content = payload.get("content")
     text = content if isinstance(content, str) else ""
+    if not text.strip():
+        components: object = payload.get("components")
+        blocks = component_text(cast(list[Any], components) if isinstance(components, list) else [])
+        text = blocks[0] if blocks else ""
     if embeds or not text.strip():
         return None
     if is_working_content(text):

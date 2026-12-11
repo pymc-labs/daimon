@@ -178,20 +178,14 @@ async def active(harness):
 
 
 def answers(msg):
-    """Answers the person saw: a text send, or the progress card edited into the answer."""
-    sent = [
-        call.args[0]
-        for call in msg.channel.send.await_args_list
-        if call.args and call.args[0] == "private answer"
-    ]
-    card = msg.channel.send.return_value
-    edited = [
+    """Answers the person saw: a plain text send, under the turn's card when there is one."""
+    return [
         "private answer"
-        for call in getattr(getattr(card, "edit", None), "await_args_list", [])
+        for call in msg.channel.send.await_args_list
         # The answer is plain text; its cost footer rides on a `-# ` line below it.
-        if (call.kwargs.get("content") or "").split("\n-# ")[0] == "private answer"
+        if (call.args[0] if call.args else call.kwargs.get("content") or "").split("\n-# ")[0]
+        == "private answer"
     ]
-    return sent + edited
 
 
 def model_prompts(provider):

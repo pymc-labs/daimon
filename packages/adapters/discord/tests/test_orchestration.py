@@ -443,8 +443,8 @@ class TestNewThreadCreation:
         mock_thread.parent_id = 789
         mock_thread.send = AsyncMock(
             side_effect=[
-                types.SimpleNamespace(id=1000, edit=AsyncMock()),
-                types.SimpleNamespace(id=1001, edit=AsyncMock()),
+                types.SimpleNamespace(id=message_id, edit=AsyncMock(), delete=AsyncMock())
+                for message_id in (1000, 1001, 1002)
             ]
         )
         message.create_thread.return_value = mock_thread  # pyright: ignore[reportAttributeAccessIssue]
@@ -452,7 +452,7 @@ class TestNewThreadCreation:
         from daimon.core.turn.state import TextBlock, TurnState
 
         async def finish_turn(*, lifecycle, **kwargs):
-            # Long enough to overflow the card into a second message.
+            # Long enough for an answer of two messages under the card.
             state = TurnState(content=[TextBlock(kind="text", text="word " * 500)])
             await lifecycle.on_terminal_success(state)
             return state
@@ -473,17 +473,17 @@ class TestNewThreadCreation:
                 tenant_id=tenant.id,
                 platform="discord",
                 channel_id="9999",
-                message_ids=["1000", "1001"],
+                message_ids=["1000", "1001", "1002"],
             )
             assert thread_row is not None, "the auto-opened thread is recorded under its parent"
             by_id = {r.message_id: r for r in turn_rows}
-            assert set(by_id) == {"1000", "1001"}, "the status card and the overflow are recorded"
+            assert set(by_id) == {"1000", "1001", "1002"}, "the card and both answer messages"
             rows = [thread_row, *turn_rows]
             agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_test")
             assert {r.agent_id for r in rows} == {agent_uuid}, "keyed by the turn's agent"
             assert {r.requester_platform_user_id for r in rows} == {"111"}, "and who asked"
             assert (thread_row.source, thread_row.kind) == ("auto_thread", "thread")
-            for message_id in ("1000", "1001"):
+            for message_id in ("1000", "1001", "1002"):
                 row = by_id[message_id]
                 assert (row.source, row.kind, row.channel_id) == ("turn", "message", "9999")
                 assert row.turn_card_intent_id is not None, "each names its turn"
@@ -571,9 +571,9 @@ class TestNewThreadCreation:
         await bot.on_message(message)
 
         message.create_thread.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        assert any(c.kwargs.get("content") for c in mock_thread.send.call_args_list), (
-            "the status card should have been posted before the session create failed"
-        )
+        assert any(
+            isinstance(c.kwargs.get("view"), CancelView) for c in mock_thread.send.call_args_list
+        ), "the status card should have been posted before the session create failed"
         message.channel.send.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         card.edit.assert_awaited_once()
         error_text = _card_words(card.edit.call_args.kwargs)
@@ -687,10 +687,11 @@ class TestNewThreadCreation:
         await bot.on_message(message)
 
         message.channel.send.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        contents = [c.kwargs.get("content") for c in card.edit.call_args_list]
+        contents = [c.kwargs.get("content") for c in mock_thread.send.call_args_list]
         assert any(c is not None and "The answer" in c for c in contents)
         db_error = "Something went wrong on our side."
-        assert not any(c is not None and db_error in c for c in contents), "answer overwritten"
+        edits = [_card_words(c.kwargs) for c in card.edit.call_args_list if "view" in c.kwargs]
+        assert not any(db_error in c for c in edits), "answer overwritten"
         error_text: str = "\n".join(
             component_text(mock_thread.send.call_args.kwargs["view"].to_components())
         )
@@ -2522,7 +2523,9 @@ class TestOverCapQueue:
         mock_create_session.return_value = ma_session(id="sess-queued")
         bot, held, thread, _card, turn = await self._queued_turn(db_session, db_session_factory)
 
-        card_text: str = thread.send.await_args.kwargs["content"]
+        card_text: str = "\n".join(
+            component_text(thread.send.await_args.kwargs["view"].to_components())
+        )
         assert card_text.startswith("**Working on it…**"), (
             "the same card as any turn; no queue words"
         )

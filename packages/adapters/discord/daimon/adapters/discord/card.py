@@ -18,7 +18,16 @@ from daimon.core.discord_card import card_blocks
 
 import discord
 
-__all__ = ["CardView", "card_container", "card_edit", "card_rows", "card_view", "notice_card"]
+__all__ = [
+    "CardView",
+    "LiveCardView",
+    "card_container",
+    "card_edit",
+    "card_rows",
+    "card_view",
+    "is_card_message",
+    "notice_card",
+]
 
 Container = discord.ui.Container[discord.ui.LayoutView]
 Row = discord.ui.ActionRow[discord.ui.LayoutView]
@@ -86,6 +95,39 @@ def card_view(
     return target
 
 
+class LiveCardView(CardView):
+    """A card whose text is rewritten in place while its controls stay: the turn's working card.
+
+    The one instance stays on the message through every edit, so its buttons
+    keep working. The card is `card_container`'s: its text, then ``controls``
+    after a separator.
+    """
+
+    def __init__(
+        self,
+        text: str = "…",
+        *,
+        controls: Sequence[discord.ui.Item[Any]] = (),
+        timeout: float | None = None,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        container = card_container(text, controls=controls)
+        self._text = next(
+            item for item in container.children if isinstance(item, discord.ui.TextDisplay)
+        )
+        self.add_item(container)
+
+    @property
+    def text(self) -> str:
+        """The card's text, as it shows now."""
+        return self._text.content
+
+    def show(self, text: str) -> LiveCardView:
+        """Set the card's text, laid out as `card_container` lays out a body; returns the view."""
+        self._text.content = "\n".join(card_blocks(text)) or "…"
+        return self
+
+
 def notice_card(text: str, *, title: str | None = None) -> discord.ui.LayoutView:
     """One system notice, sent on its own, so it never reads as the agent's words."""
     return card_view(text, title=title)
@@ -98,3 +140,9 @@ def card_edit(view: discord.ui.LayoutView) -> dict[str, Any]:
     were unless told, so the edit clears them.
     """
     return {"view": view, "content": None, "embeds": []}
+
+
+def is_card_message(message: object) -> bool:
+    """Whether ``message`` is a card (a Components V2 message), which only a card can replace."""
+    flags = getattr(message, "flags", None)
+    return getattr(flags, "components_v2", False) is True

@@ -179,9 +179,27 @@ class _InterruptRecorder:
         )
 
 
-def _reachable_thread() -> MagicMock:
+def _working_text() -> str:
+    return card_content(
+        to_embed_data(
+            CardState(phase=TurnPhase.THINKING, agent_name="Atlas", started_at=100.0), now=165.0
+        )
+    )
+
+
+def _as_card(message: MagicMock) -> None:
+    """Make ``message`` today's working card: a card whose text is the working text."""
+    message.embeds = []
+    message.content = ""
+    message.flags = discord.MessageFlags(components_v2=True)
+    message.components = [{"type": 17, "components": [{"type": 10, "content": _working_text()}]}]
+
+
+def _reachable_thread(*, card: bool = False) -> MagicMock:
     message = MagicMock(spec=discord.Message)
     message.embeds = [discord.Embed(title="Working on it…", color=OLD_WORKING_COLOUR)]
+    if card:
+        _as_card(message)
     message.edit = AsyncMock()
     thread = MagicMock(spec=discord.Thread)
     thread.fetch_message = AsyncMock(return_value=message)
@@ -239,9 +257,9 @@ async def test_a_failed_interrupt_does_not_stop_the_sweep(
     assert interrupted is not None and interrupted.status == "live"
 
 
-@pytest.mark.parametrize("plain_card", [False, True], ids=["old-embed-card", "plain-text-card"])
+@pytest.mark.parametrize("shape", ["old-embed-card", "plain-text-card", "card"])
 async def test_sweep_marks_the_working_card_interrupted_and_clears_the_row(
-    plain_card: bool,
+    shape: str,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -251,14 +269,11 @@ async def test_sweep_marks_the_working_card_interrupted_and_clears_the_row(
     log = MagicMock()
     monkeypatch.setattr("daimon.adapters.discord.bot.log", log)
     message = MagicMock(spec=discord.Message)
-    if plain_card:
+    if shape == "plain-text-card":
         message.embeds = []
-        message.content = card_content(
-            to_embed_data(
-                CardState(phase=TurnPhase.THINKING, agent_name="Atlas", started_at=100.0),
-                now=165.0,
-            )
-        )
+        message.content = _working_text()
+    elif shape == "card":
+        _as_card(message)
     else:
         message.embeds = [discord.Embed(title="Working on it…", color=OLD_WORKING_COLOUR)]
     message.edit = AsyncMock()
@@ -1052,9 +1067,11 @@ async def test_two_workers_close_an_orphan_card_once(
     assert await list_orphaned_turns(db_session, platform="discord") == []
 
 
+@pytest.mark.parametrize("card", [False, True], ids=["older-card", "card"])
 async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    card: bool,
 ) -> None:
     from daimon.testing.turn_router import turn_events
     from mux.testing.drivers.anthropic.ma import MARouter, list_response
@@ -1075,12 +1092,17 @@ async def test_restart_delivers_a_completed_current_turn_in_the_existing_card(
     router.add("GET", r"/v1/sessions/sesn_completed/events", lambda _r, _m: list_response(events))
     anthropic = build_fake_anthropic(router.dispatch)
     bot = _make_bot(db_session_factory, anthropic=anthropic)
-    thread = _reachable_thread()
+    thread = _reachable_thread(card=card)
     bot.get_channel = MagicMock(return_value=thread)
     await bot._retire_orphaned_turns()
     kwargs = thread.fetch_message.return_value.edit.await_args.kwargs
-    assert kwargs["content"] == "Recovered current answer"
-    assert kwargs["embeds"] == [] and kwargs["view"] is None
+    if card:
+        # A card can never become plain text again, so the answer goes into the card.
+        assert kwargs["content"] is None and kwargs["embeds"] == []
+        assert component_text(kwargs["view"].to_components()) == ["Recovered current answer"]
+    else:
+        assert kwargs["content"] == "Recovered current answer"
+        assert kwargs["embeds"] == [] and kwargs["view"] is None
     thread.send.assert_not_called()
     assert await list_orphaned_turns(db_session, platform="discord") == []
 

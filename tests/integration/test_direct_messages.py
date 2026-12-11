@@ -875,7 +875,7 @@ async def test_discord_move_command_seeds_and_runs_a_real_private_turn(
     message.content = "Please continue"
     await cog.on_message(message)
     assert streams == ["ses_dm_1"]
-    assert dm.send.await_count == 2
+    assert dm.send.await_count == 3, "the hand-over card, then the turn's card and its answer"
     assert "Please continue" in json.dumps(sent[-1])
 
 

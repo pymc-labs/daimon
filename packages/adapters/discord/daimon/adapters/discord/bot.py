@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import io
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -102,6 +101,7 @@ from daimon.adapters.discord.turn_card_recovery import (
     is_working_card,
     post_initial_turn_card,
     reconcile_turn_card_intent,
+    recovered_reply_edit,
     retire_terminal_turn_card,
 )
 from daimon.adapters.discord.turn_posts import TurnPostRecorder, archive_thread_quietly
@@ -1990,24 +1990,7 @@ class DaimonBot(commands.Bot):
                             # Discord accepted it but before the DB commit.
                             kwargs: dict[str, Any] = card_edit(restarted)
                             if result:
-                                kwargs = {
-                                    "content": result
-                                    if len(result) <= 2000
-                                    else "Recovered reply attached.",
-                                    "embeds": [],
-                                    "view": None,
-                                }
-                                if len(result) > 2000:
-                                    kwargs["attachments"] = [
-                                        attachment
-                                        for attachment in message.attachments
-                                        if attachment.filename != "recovered-reply.txt"
-                                    ] + [
-                                        discord.File(
-                                            io.BytesIO(result.encode()),
-                                            filename="recovered-reply.txt",
-                                        )
-                                    ]
+                                kwargs = recovered_reply_edit(message, result)
                             if transport._destination() is not None:  # pyright: ignore[reportPrivateUsage]
 
                                 async def edit_card(
@@ -6760,7 +6743,7 @@ class DaimonBot(commands.Bot):
                     turn_id=turn_card_intent.id,
                 ),
                 # Take over the failed attempt's message so its upstream-error
-                # embed is edited into this turn's answer rather than left
+                # card is edited into this turn's card rather than left
                 # standing next to a second, successful message.
                 adopt_message_ref=lifecycle.release_message_ref(),
                 adopt_pending_progress=lifecycle,
