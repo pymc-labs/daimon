@@ -30,7 +30,7 @@ from decimal import Decimal
 from itertools import count
 from types import SimpleNamespace
 from typing import Any, ClassVar, Literal, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import DEFAULT, AsyncMock, MagicMock, patch
 
 import discord
 import discord.http
@@ -405,7 +405,23 @@ class DiscordDriver:
         message_ref = MagicMock()
         message_ref.id = 42
         message_ref.edit = AsyncMock()
-        thread.send = AsyncMock(return_value=message_ref)
+        message_ref.delete = AsyncMock()  # the card goes once the answer is up under it
+        posts: list[object] = []
+
+        def sent(*_args: object, **_kwargs: object) -> object:
+            # The first post is the card (`return_value`); the answer posts under it.
+            if not posts:
+                posts.append(message_ref)
+                return DEFAULT
+            ref = MagicMock()
+            ref.id = 42 + len(posts)
+            ref.edit = AsyncMock()
+            ref.delete = AsyncMock()
+            ref.add_reaction = AsyncMock()
+            posts.append(ref)
+            return ref
+
+        thread.send = AsyncMock(return_value=message_ref, side_effect=sent)
 
         message.channel = thread
         message.add_reaction = AsyncMock()
@@ -449,15 +465,22 @@ class DiscordDriver:
             await bot.on_message(message)
 
         message_ref = cast(MagicMock, thread.send.return_value)
+        # A deleted card's edits are gone: the person reads the answer under it.
+        edits = [] if message_ref.delete.await_count else message_ref.edit.call_args_list
         posted: list[str] = []
-        for call in [*thread.send.call_args_list, *message_ref.edit.call_args_list]:
+        for call in [*thread.send.call_args_list, *edits]:
             content = call.args[0] if call.args else call.kwargs.get("content")
             # The person reads the answer: not the working card, nor the summary line.
             text = without_summary_line(content) if isinstance(content, str) else ""
             if text and not is_working_content(text):
                 posted.append(text)
             if isinstance(view := call.kwargs.get("view"), discord.ui.LayoutView):
-                posted.extend(component_text(view.to_components()))
+                # The working card is a card too; the person reads the cards after it.
+                posted.extend(
+                    block
+                    for block in component_text(view.to_components())
+                    if not is_working_content(block)
+                )
         return posted
 
     def expected_blocked_text(self, kind: Literal["balance", "cap", "allowance"]) -> str:

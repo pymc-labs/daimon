@@ -7,8 +7,8 @@
         "claimed_at": "<time:epoch+0s>",
         "created_at": "<time:epoch+0s>",
         "delivered_at": "<time:epoch+0s>",
-        "id": "<id:31>",
-        "idempotency_key": "<id:32>",
+        "id": "<id:34>",
+        "idempotency_key": "<id:35>",
         "lease_expires_at": null,
         "lease_owner": "0000000000000000000000000000001c",
         "parent_channel_id": "299999",
@@ -30,7 +30,7 @@
       {
         "channel_id": "299999",
         "delta_usd": "-0.001050",
-        "id": "<id:23>",
+        "id": "<id:26>",
         "idempotency_key": "turn:<id:5>:<id:7>",
         "occurred_at": "<time:epoch+0s>",
         "payment_event_id": null,
@@ -41,8 +41,8 @@
       {
         "channel_id": "299999",
         "delta_usd": "-0.001050",
-        "id": "<id:24>",
-        "idempotency_key": "turn:<id:5>:<id:12>",
+        "id": "<id:27>",
+        "idempotency_key": "turn:<id:5>:<id:13>",
         "occurred_at": "<time:epoch+0s>",
         "payment_event_id": null,
         "payment_intent": null,
@@ -52,8 +52,8 @@
       {
         "channel_id": "299999",
         "delta_usd": "-0.001050",
-        "id": "<id:25>",
-        "idempotency_key": "turn:<id:5>:<id:17>",
+        "id": "<id:28>",
+        "idempotency_key": "turn:<id:5>:<id:19>",
         "occurred_at": "<time:epoch+0s>",
         "payment_event_id": null,
         "payment_intent": null,
@@ -63,7 +63,7 @@
       {
         "channel_id": null,
         "delta_usd": "100.000000",
-        "id": "<id:26>",
+        "id": "<id:29>",
         "idempotency_key": "trial:c79ee749-2199-5db9-854a-2971a0d1b7f7",
         "occurred_at": "<time:epoch+0s>",
         "payment_event_id": null,
@@ -111,7 +111,7 @@
         },
         "fresh_start_requested_at": null,
         "github_key_restart_notice": false,
-        "id": "<id:30>",
+        "id": "<id:33>",
         "identity_fingerprint": "8639abaf0d0c210bba6d386caf80206edc6850cc593c508e5dedbab409c5ec34",
         "ma_agent_id": "<id:1>",
         "ma_session_id": "<id:5>",
@@ -127,7 +127,7 @@
         "transfer_file_id": null,
         "transfer_kind": null,
         "updated_at": "<time:epoch+0s>",
-        "watermark_message_id": "<id:4>"
+        "watermark_message_id": "<id:17>"
       }
     ],
     "turn_outcomes": [
@@ -142,7 +142,7 @@
         "duration_ms": 0,
         "ended_at": "<time:epoch+0s>",
         "error_class": null,
-        "id": "<id:27>",
+        "id": "<id:30>",
         "input_tokens": 100,
         "model_calls": 1,
         "model_ids": [
@@ -177,7 +177,7 @@
         "duration_ms": 0,
         "ended_at": "<time:epoch+0s>",
         "error_class": null,
-        "id": "<id:28>",
+        "id": "<id:31>",
         "input_tokens": 100,
         "model_calls": 1,
         "model_ids": [
@@ -196,7 +196,7 @@
         "unpriced_calls": 0,
         "usage_refs": [
           {
-            "event_id": "<id:12>",
+            "event_id": "<id:13>",
             "session_id": "<id:5>"
           }
         ]
@@ -212,7 +212,7 @@
         "duration_ms": 0,
         "ended_at": "<time:epoch+0s>",
         "error_class": null,
-        "id": "<id:29>",
+        "id": "<id:32>",
         "input_tokens": 100,
         "model_calls": 1,
         "model_ids": [
@@ -231,7 +231,7 @@
         "unpriced_calls": 0,
         "usage_refs": [
           {
-            "event_id": "<id:17>",
+            "event_id": "<id:19>",
             "session_id": "<id:5>"
           }
         ]
@@ -243,7 +243,7 @@
         "cache_read_input_tokens": 0,
         "channel_id": "299999",
         "event_id": "<id:7>",
-        "id": "<id:20>",
+        "id": "<id:23>",
         "input_tokens": 100,
         "managed_session_id": "<id:5>",
         "model": "claude-sonnet-4-6",
@@ -256,8 +256,8 @@
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": 0,
         "channel_id": "299999",
-        "event_id": "<id:12>",
-        "id": "<id:21>",
+        "event_id": "<id:13>",
+        "id": "<id:24>",
         "input_tokens": 100,
         "managed_session_id": "<id:5>",
         "model": "claude-sonnet-4-6",
@@ -270,8 +270,8 @@
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": 0,
         "channel_id": "299999",
-        "event_id": "<id:17>",
-        "id": "<id:22>",
+        "event_id": "<id:19>",
+        "id": "<id:25>",
         "input_tokens": 100,
         "managed_session_id": "<id:5>",
         "model": "claude-sonnet-4-6",
@@ -547,19 +547,34 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
           "view": [
             {
+              "accent_color": null,
               "components": [
                 {
-                  "custom_id": "<id:3>",
-                  "disabled": false,
-                  "label": "Stop",
-                  "style": 2,
-                  "type": 2
+                  "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
+                  "type": 10
+                },
+                {
+                  "divider": true,
+                  "spacing": 1,
+                  "type": 14
+                },
+                {
+                  "components": [
+                    {
+                      "custom_id": "<id:3>",
+                      "disabled": false,
+                      "label": "Stop",
+                      "style": 2,
+                      "type": 2
+                    }
+                  ],
+                  "type": 1
                 }
               ],
-              "type": 1
+              "spoiler": false,
+              "type": 17
             }
           ]
         },
@@ -656,9 +671,21 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
+          "content": null,
           "embeds": [],
-          "view": null
+          "view": [
+            {
+              "accent_color": null,
+              "components": [
+                {
+                  "content": "Done.",
+                  "type": 10
+                }
+              ],
+              "spoiler": false,
+              "type": 17
+            }
+          ]
         },
         "receiver": {
           "id": "42"
@@ -668,17 +695,29 @@
       "result": null
     },
     {
-      "operation": "edit",
+      "operation": "send",
       "payload": {
         "args": [],
         "kwargs": {
           "allowed_mentions": {
             "parse": []
           },
-          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
-          "embeds": [],
-          "view": null
+          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
         },
+        "receiver": {
+          "id": "300000"
+        }
+      },
+      "platform": "platform_client",
+      "result": {
+        "message_id": "<id:10>"
+      }
+    },
+    {
+      "operation": "delete",
+      "payload": {
+        "args": [],
+        "kwargs": {},
         "receiver": {
           "id": "42"
         }
@@ -998,19 +1037,34 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
           "view": [
             {
+              "accent_color": null,
               "components": [
                 {
-                  "custom_id": "<id:10>",
-                  "disabled": false,
-                  "label": "Stop",
-                  "style": 2,
-                  "type": 2
+                  "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
+                  "type": 10
+                },
+                {
+                  "divider": true,
+                  "spacing": 1,
+                  "type": 14
+                },
+                {
+                  "components": [
+                    {
+                      "custom_id": "<id:11>",
+                      "disabled": false,
+                      "label": "Stop",
+                      "style": 2,
+                      "type": 2
+                    }
+                  ],
+                  "type": 1
                 }
               ],
-              "type": 1
+              "spoiler": false,
+              "type": 17
             }
           ]
         },
@@ -1048,7 +1102,7 @@
       },
       "platform": "ma_http",
       "result": {
-        "body": "event: agent.message\ndata: {\"id\": \"<id:11>\", \"content\": [{\"text\": \"Hello from the agent!\", \"type\": \"text\"}], \"processed_at\": \"2026-10-09T00:00:00Z\", \"type\": \"agent.message\"}\n\nevent: span.model_request_end\ndata: {\"id\": \"<id:12>\", \"is_error\": false, \"model_request_start_id\": \"<id:13>\", \"model_usage\": {\"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"input_tokens\": 100, \"output_tokens\": 50, \"speed\": null}, \"processed_at\": \"2026-10-09T00:00:00Z\", \"type\": \"span.model_request_end\"}\n\nevent: session.status_idle\ndata: {\"id\": \"<id:14>\", \"processed_at\": \"2026-10-09T00:00:00Z\", \"stop_reason\": {\"type\": \"end_turn\"}, \"type\": \"session.status_idle\"}\n\n",
+        "body": "event: agent.message\ndata: {\"id\": \"<id:12>\", \"content\": [{\"text\": \"Hello from the agent!\", \"type\": \"text\"}], \"processed_at\": \"2026-10-09T00:00:00Z\", \"type\": \"agent.message\"}\n\nevent: span.model_request_end\ndata: {\"id\": \"<id:13>\", \"is_error\": false, \"model_request_start_id\": \"<id:14>\", \"model_usage\": {\"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"input_tokens\": 100, \"output_tokens\": 50, \"speed\": null}, \"processed_at\": \"2026-10-09T00:00:00Z\", \"type\": \"span.model_request_end\"}\n\nevent: session.status_idle\ndata: {\"id\": \"<id:15>\", \"processed_at\": \"2026-10-09T00:00:00Z\", \"stop_reason\": {\"type\": \"end_turn\"}, \"type\": \"session.status_idle\"}\n\n",
         "status": 200
       }
     },
@@ -1107,9 +1161,21 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
+          "content": null,
           "embeds": [],
-          "view": null
+          "view": [
+            {
+              "accent_color": null,
+              "components": [
+                {
+                  "content": "Done.",
+                  "type": 10
+                }
+              ],
+              "spoiler": false,
+              "type": 17
+            }
+          ]
         },
         "receiver": {
           "id": "42"
@@ -1119,17 +1185,29 @@
       "result": null
     },
     {
-      "operation": "edit",
+      "operation": "send",
       "payload": {
         "args": [],
         "kwargs": {
           "allowed_mentions": {
             "parse": []
           },
-          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
-          "embeds": [],
-          "view": null
+          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
         },
+        "receiver": {
+          "id": "300000"
+        }
+      },
+      "platform": "platform_client",
+      "result": {
+        "message_id": "<id:10>"
+      }
+    },
+    {
+      "operation": "delete",
+      "payload": {
+        "args": [],
+        "kwargs": {},
         "receiver": {
           "id": "42"
         }
@@ -1191,9 +1269,9 @@
               "type": "span.model_request_end"
             },
             {
-              "id": "<id:12>",
+              "id": "<id:13>",
               "is_error": false,
-              "model_request_start_id": "<id:13>",
+              "model_request_start_id": "<id:14>",
               "model_usage": {
                 "cache_creation_input_tokens": 0,
                 "cache_read_input_tokens": 0,
@@ -1356,19 +1434,34 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
           "view": [
             {
+              "accent_color": null,
               "components": [
                 {
-                  "custom_id": "<id:15>",
-                  "disabled": false,
-                  "label": "Stop",
-                  "style": 2,
-                  "type": 2
+                  "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
+                  "type": 10
+                },
+                {
+                  "divider": true,
+                  "spacing": 1,
+                  "type": 14
+                },
+                {
+                  "components": [
+                    {
+                      "custom_id": "<id:16>",
+                      "disabled": false,
+                      "label": "Stop",
+                      "style": 2,
+                      "type": 2
+                    }
+                  ],
+                  "type": 1
                 }
               ],
-              "type": 1
+              "spoiler": false,
+              "type": 17
             }
           ]
         },
@@ -1378,7 +1471,7 @@
       },
       "platform": "platform_client",
       "result": {
-        "message_id": "<id:4>"
+        "message_id": "<id:17>"
       }
     },
     {
@@ -1406,7 +1499,7 @@
       },
       "platform": "ma_http",
       "result": {
-        "body": "event: agent.message\ndata: {\"id\": \"<id:16>\", \"content\": [{\"text\": \"Hello from the agent!\", \"type\": \"text\"}], \"processed_at\": \"2026-10-09T00:00:00Z\", \"type\": \"agent.message\"}\n\nevent: span.model_request_end\ndata: {\"id\": \"<id:17>\", \"is_error\": false, \"model_request_start_id\": \"<id:18>\", \"model_usage\": {\"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"input_tokens\": 100, \"output_tokens\": 50, \"speed\": null}, \"processed_at\": \"2026-10-09T00:00:00Z\", \"type\": \"span.model_request_end\"}\n\nevent: session.status_idle\ndata: {\"id\": \"<id:19>\", \"processed_at\": \"2026-10-09T00:00:00Z\", \"stop_reason\": {\"type\": \"end_turn\"}, \"type\": \"session.status_idle\"}\n\n",
+        "body": "event: agent.message\ndata: {\"id\": \"<id:18>\", \"content\": [{\"text\": \"Hello from the agent!\", \"type\": \"text\"}], \"processed_at\": \"2026-10-09T00:00:00Z\", \"type\": \"agent.message\"}\n\nevent: span.model_request_end\ndata: {\"id\": \"<id:19>\", \"is_error\": false, \"model_request_start_id\": \"<id:20>\", \"model_usage\": {\"cache_creation_input_tokens\": 0, \"cache_read_input_tokens\": 0, \"input_tokens\": 100, \"output_tokens\": 50, \"speed\": null}, \"processed_at\": \"2026-10-09T00:00:00Z\", \"type\": \"span.model_request_end\"}\n\nevent: session.status_idle\ndata: {\"id\": \"<id:21>\", \"processed_at\": \"2026-10-09T00:00:00Z\", \"stop_reason\": {\"type\": \"end_turn\"}, \"type\": \"session.status_idle\"}\n\n",
         "status": 200
       }
     },
@@ -1465,31 +1558,55 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
+          "content": null,
           "embeds": [],
-          "view": null
+          "view": [
+            {
+              "accent_color": null,
+              "components": [
+                {
+                  "content": "Done.",
+                  "type": 10
+                }
+              ],
+              "spoiler": false,
+              "type": 17
+            }
+          ]
         },
         "receiver": {
-          "id": "42"
+          "id": "44"
         }
       },
       "platform": "platform_client",
       "result": null
     },
     {
-      "operation": "edit",
+      "operation": "send",
       "payload": {
         "args": [],
         "kwargs": {
           "allowed_mentions": {
             "parse": []
           },
-          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
-          "embeds": [],
-          "view": null
+          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
         },
         "receiver": {
-          "id": "42"
+          "id": "300000"
+        }
+      },
+      "platform": "platform_client",
+      "result": {
+        "message_id": "<id:22>"
+      }
+    },
+    {
+      "operation": "delete",
+      "payload": {
+        "args": [],
+        "kwargs": {},
+        "receiver": {
+          "id": "44"
         }
       },
       "platform": "platform_client",
@@ -1549,9 +1666,9 @@
               "type": "span.model_request_end"
             },
             {
-              "id": "<id:12>",
+              "id": "<id:13>",
               "is_error": false,
-              "model_request_start_id": "<id:13>",
+              "model_request_start_id": "<id:14>",
               "model_usage": {
                 "cache_creation_input_tokens": 0,
                 "cache_read_input_tokens": 0,
@@ -1563,9 +1680,9 @@
               "type": "span.model_request_end"
             },
             {
-              "id": "<id:17>",
+              "id": "<id:19>",
               "is_error": false,
-              "model_request_start_id": "<id:18>",
+              "model_request_start_id": "<id:20>",
               "model_usage": {
                 "cache_creation_input_tokens": 0,
                 "cache_read_input_tokens": 0,

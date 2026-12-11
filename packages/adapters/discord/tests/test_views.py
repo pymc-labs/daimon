@@ -66,8 +66,10 @@ def _member_interaction(
     return interaction
 
 
-def _find_button(view: discord.ui.View, label: str) -> discord.ui.Button[GuardedView]:
-    for child in view.children:
+def _find_button(
+    view: discord.ui.View | discord.ui.LayoutView, label: str
+) -> discord.ui.Button[GuardedView]:
+    for child in view.walk_children():
         if isinstance(child, discord.ui.Button) and child.label == label:
             return child  # type: ignore[return-value]  # generic Button
     msg = f"No button with label {label!r}"
@@ -229,6 +231,26 @@ class TestCancelView:
         interaction = _member_interaction(user_id=456, administrator=True)
         assert await view.interaction_check(interaction) is False
         _assert_notice_sent(interaction.response.send_message, "Already handled.")
+
+    @pytest.mark.asyncio
+    async def test_it_is_the_working_card_with_stop_inside_and_no_stripe(self) -> None:
+        """One box, no accent colour: the card's text, a separator, then Stop in a row."""
+        view = CancelView(allowed_user_id=123, cancel=asyncio.Event())
+        stop = _find_button(view, "Stop")
+        assert view.show("**Thinking**\n-# Haiku 5.5") is view, "the same view stays on the card"
+        assert view.show("**Working on it…**\n> drafting") is view
+        (container,) = view.children
+        assert isinstance(container, discord.ui.Container)
+        assert container.accent_colour is None, "no stripe"
+        text, separator, row = container.children
+        assert isinstance(text, discord.ui.TextDisplay)
+        assert text.content == "**Working on it…**\n> drafting", "the text is rewritten in place"
+        assert isinstance(separator, discord.ui.Separator)
+        assert isinstance(row, discord.ui.ActionRow) and row.children == [stop]
+
+        await stop.callback(_mock_interaction(user_id=123))
+        assert stop.disabled, "a pressed Stop greys out"
+        assert view.text == "**Working on it…**\n> drafting", "and the card keeps its words"
 
     def test_timeout_is_none(self) -> None:
         cancel = asyncio.Event()

@@ -793,7 +793,7 @@ async def run_wizard_submit_turn_observed(
                     turn_id=turn_card_intent.id,
                 ),
                 # Take over the failed attempt's message so its upstream-error
-                # notice is edited into this turn's answer rather than left
+                # notice is edited into this turn's card rather than left
                 # standing next to a second, successful message.
                 adopt_message_ref=lifecycle.release_message_ref(),
                 on_replacement=_on_replacement(turn_card_intent.id),

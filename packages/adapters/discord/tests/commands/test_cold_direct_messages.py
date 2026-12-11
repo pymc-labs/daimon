@@ -913,15 +913,16 @@ async def test_dm_turn_card_rechecks_delivery_access_before_every_write(
 
 
 @pytest.mark.parametrize(
-    ("dm_pings", "pings", "expected"),
-    [(False, True, False), (True, False, False), (True, True, True)],
+    ("dm_pings", "pings"),
+    [(False, True), (True, False), (True, True)],
     ids=["dm-off", "pings-off", "both-on"],
 )
-async def test_dm_answer_pings_only_where_dm_completion_pings_and_completion_pings_are_on(
-    db_session_factory, monkeypatch, dm_pings, pings, expected
+async def test_a_dm_answer_is_a_new_message_that_never_mentions_the_asker(
+    db_session_factory, monkeypatch, dm_pings, pings
 ):
-    """On, the answer is a new message, which notifies by itself, and the card is deleted;
-    off, the answer edits the card in place. A DM answer never mentions the asker."""
+    """Whatever the completion pings, the answer is a new plain message under the card,
+    which is then deleted: a card can never become the answer. A DM answer never
+    mentions the asker, since a new DM notifies by itself."""
     from daimon.core.turn.state import TextBlock, TurnState
 
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
@@ -953,11 +954,9 @@ async def test_dm_answer_pings_only_where_dm_completion_pings_and_completion_pin
     card_message = posted[-1]
     await card.on_terminal_success(TurnState(content=[TextBlock(kind="text", text="The answer")]))
     fresh = posted[posted.index(card_message) + 1 :]
-    assert bool(fresh) is expected, "a ping is a new answer message, only when on"
+    assert [m.kwargs["content"].split("\n")[0] for m in fresh] == ["The answer"]
     assert not any("<@999>" in str(m.kwargs.get("content", "")) for m in posted)
-    assert (card_message.delete.await_count == 1) is expected, (
-        "the card is deleted behind a pinged answer and kept otherwise"
-    )
+    assert card_message.delete.await_count == 1, "the card goes once the answer is up"
 
 
 async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owner_id: int):

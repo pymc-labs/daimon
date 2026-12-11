@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import discord
+from daimon.adapters.discord.card import LiveCardView
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.discord_card import component_text
@@ -306,7 +307,7 @@ class DiscordSurfaceHarness:
         render_tables: bool = False,
         unprompted: bool = False,
         notify_on_completion: bool = False,
-        cancel_view: discord.ui.View | None = None,
+        cancel_view: LiveCardView | None = None,
     ) -> None:
         self._evidence_id = evidence_id
         self._session_id = session_id

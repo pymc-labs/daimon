@@ -44,6 +44,7 @@ from daimon.adapters.discord.embed import (
     without_summary_line,
 )
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
+from daimon.adapters.discord.views import CancelView
 from daimon.core.discord_card import component_text
 from daimon.core.errors import TurnError, UserFacingError
 from daimon.core.pricing import MODEL_PRICING, cost_of, format_cost
@@ -77,14 +78,45 @@ _tool_use_block = partial(ToolUseBlock, kind="tool_use", type="agent.tool_use")
 _SENTINEL_REF = object()  # opaque message reference
 
 
+def _shown(kwargs: dict[str, Any]) -> str:
+    """What a send or edit shows: a card's text, or a plain message's."""
+    view = kwargs.get("view")
+    if isinstance(view, discord.ui.LayoutView):
+        return "\n".join(component_text(view.to_components()))
+    return kwargs.get("content") or ""
+
+
+def _is_card(kwargs: dict[str, Any]) -> bool:
+    """Whether a send or edit writes a card: no text, no embeds, a card view."""
+    return (
+        isinstance(kwargs.get("view"), discord.ui.LayoutView)
+        and not kwargs.get("content")
+        and not kwargs.get("embeds")
+    )
+
+
+def _has_stop(kwargs: dict[str, Any]) -> bool:
+    """Whether a write's card carries a button (the working card's Stop)."""
+    view = kwargs.get("view")
+    return isinstance(view, discord.ui.LayoutView) and any(
+        isinstance(item, discord.ui.Button) for item in view.walk_children()
+    )
+
+
+def _card_files(kwargs: dict[str, Any]) -> list[str]:
+    """The attachments a card shows, by its file items' URLs."""
+    view = kwargs["view"]
+    return [item.media.url for item in view.walk_children() if isinstance(item, discord.ui.File)]
+
+
 def _card(kwargs: dict[str, Any]) -> types.SimpleNamespace:
     """A turn card write read back as the thread shows it.
 
     ``title`` is the bold first line (the headline or the error's title), ``footer`` the
     small summary line's words (None without one), ``description`` what lies between,
-    after the asker's mention.
+    after the asker's mention. A card's text is read from its view.
     """
-    content = kwargs.get("content") or ""
+    content = _shown(kwargs)
     body = without_summary_line(content)
     footer = content[len(body) :].removeprefix("\n").removeprefix("-# ") or None
     lines = body.split("\n") if body else []
@@ -106,12 +138,14 @@ class _VisibleMessage:
         self.id = message_id
         self.content: str | None = None
         self.embeds: list[discord.Embed] = []
+        self.card = False
 
     def apply(self, kwargs: dict[str, Any]) -> None:
         if "content" in kwargs:
             self.content = kwargs["content"]
         if "view" in kwargs and isinstance(kwargs["view"], discord.ui.LayoutView):
-            self.content = None  # a notice card holds no text
+            self.card = True  # a card shows its view's text
+            self.content = _shown(kwargs)
         if "embeds" in kwargs:
             self.embeds = list(kwargs["embeds"] or [])
         if "embed" in kwargs:
@@ -181,7 +215,12 @@ async def test_terminal_waits_for_missing_card_replacement_across_handover(
         cards.pop(ref.id, None)
 
     old = DiscordTurnLifecycle(
-        send=send, edit=edit, delete=delete, agent_name="test", model_id="m", cancel_view="STOP"
+        send=send,
+        edit=edit,
+        delete=delete,
+        agent_name="test",
+        model_id="m",
+        cancel_view=_stop_view(),
     )
     await old.post_initial()
     del cards[1000]
@@ -207,10 +246,10 @@ async def test_terminal_waits_for_missing_card_replacement_across_handover(
         adopt_pending_progress=old,
     )
     await successor.on_terminal_success(_make_success_state("Recovered answer"))
-    assert len(cards) == 1
+    assert len(cards) == 1, "the answer is up and the card is gone"
     card = next(iter(cards.values()))
     assert _answer(card) == "Recovered answer"
-    assert card["view"] is None
+    assert card.get("view") is None
 
 
 @pytest.mark.parametrize("extra_render", [False, True])
@@ -278,10 +317,8 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
         finish = asyncio.create_task(lc.on_terminal_success(state))
     await asyncio.wait_for(finish, 1)
     delivered = dict(current)
-    if ending == "external":
-        assert isinstance(delivered.get("view"), discord.ui.LayoutView), "the notice card"
-    else:
-        assert delivered.get("view") is None
+    assert _is_card(delivered), "the card stays a card"
+    assert not _has_stop(delivered), "a finished card has no Stop"
     assert not releases[0].is_set(), "terminal delivery must precede held progress"
     releases[0].set()
     await asyncio.wait_for(asyncio.gather(*pending), 1)
@@ -295,24 +332,24 @@ async def test_late_progress_edits_cannot_overwrite_terminal_delivery(
             adopt_pending_progress=lc,
         )
         assert successor.message_ref is _SENTINEL_REF
-    final_content = current.get("content")
+    final_content = _shown(current)
     post_count = len(sends)
     if lc._terminal_reassert_task is not None:
         await asyncio.wait_for(lc._terminal_reassert_task, 1)
     if ending == "recovered":
         assert lc._terminal_reassert_task is None or lc._terminal_reassert_task.done()
         await successor.on_terminal_success(_make_success_state("Recovered answer"))
-        assert _answer(current) == "Recovered answer"
-        assert len(sends) == post_count
+        assert _answer(sends[-1]) == "Recovered answer", "the answer is a message of its own"
+        assert len(sends) == post_count + 1
         return
     if ending == "external":
         assert component_text(current["view"].to_components()) == ["Outer turn failure"], (
             "an outer failure ends the card on the error card"
         )
     else:
-        assert current["view"] is None
-    assert current["embeds"] == [], "the card never carries an embed"
-    assert current.get("content") == final_content
+        assert not _has_stop(current)
+    assert _is_card(current), "the card never carries an embed or text"
+    assert _shown(current) == final_content
     assert len(sends) == post_count
     assert not lc._progress_edits
 
@@ -364,7 +401,7 @@ async def test_progress_settled_before_terminal_or_missing_needs_no_repair(
     else:
         await lc.on_terminal_success(_make_success_state("Answer"))
     assert lc._terminal_reassert_task is None
-    assert edit_count == 3, "one progress edit, terminal summary, answer; no repair"
+    assert edit_count == 2, "one progress edit and the finished card; the answer is a send"
 
 
 async def test_abandoned_render_does_not_leave_a_progress_task_waiting_for_terminal() -> None:
@@ -667,9 +704,14 @@ async def test_uncertain_terminal_repairs_late_progress(
     assert sends == 1
 
 
+def _stop_view() -> CancelView:
+    """The working card's Stop view, as the bot builds it."""
+    return CancelView(allowed_user_id=123, cancel=asyncio.Event())
+
+
 def _make_lifecycle(
     agent_name: str = "test-agent",
-    cancel_view: discord.ui.View | None = None,
+    cancel_view: CancelView | None = None,
     model_id: str = "claude-sonnet-4-6",
     notify_on_completion: bool = False,
     render_tables: bool = False,
@@ -766,13 +808,13 @@ def _all_cards(sends: list[Any], edits: list[Any]) -> list[types.SimpleNamespace
 
 def _assert_stopped_card(edit_kwargs: dict[str, Any]) -> None:
     """The last card write is the Stopped card with its next step, and no reply text."""
-    content = edit_kwargs.get("content") or ""
+    content = _shown(edit_kwargs)
     assert content.startswith(("**Stopped.**", "<@123>\n**Stopped.**")), "the card is it"
     card = _card(edit_kwargs)
     assert card.title == "Stopped."
     assert card.description.startswith("Send a message to start again.\n\n-# Stopped after ")
-    assert edit_kwargs.get("embeds", []) == [], "no embed and no stripe"
-    assert edit_kwargs.get("view") is None, "the Stop button is gone"
+    assert _is_card(edit_kwargs), "a card, with no embed and no stripe"
+    assert not _has_stop(edit_kwargs), "the Stop button is gone"
 
 
 async def test_a_reply_tagging_many_people_pings_only_the_asker() -> None:
@@ -1006,11 +1048,10 @@ class TestDebounce:
         state = _make_success_state("done")
         await lc.on_terminal_success(state)
 
-        # message_ref is unset (on_sse_event alone performs no I/O), so
-        # _flush_terminal posts the done card via send; the clean-replace
-        # step then edits that same message with the final text.
-        assert len(sends) == 1, "flush_terminal posts since no message_ref exists yet"
-        assert len(edits) == 1, "clean replace edits the just-posted message"
+        # message_ref is unset (on_sse_event alone performs no I/O), so no card
+        # is up: none is posted just to be deleted, and the answer is the one post.
+        assert len(sends) == 1 and _answer(sends[0]) == "done", "the answer posts at once"
+        assert edits == [], "there is no card to edit"
 
 
 # ---------------------------------------------------------------------------
@@ -1019,22 +1060,23 @@ class TestDebounce:
 
 
 class TestCleanReplace:
-    async def test_terminal_success_replaces_card_with_text(self) -> None:
-        """Terminal success replaces the card with the answer (clean replace)."""
+    async def test_terminal_success_posts_the_answer_under_the_finished_card(self) -> None:
+        """The card can't become plain text again: it ends as "Done.", the answer goes under it."""
         lc, sends, edits = _make_lifecycle()
 
         await lc.on_sse_event(_thinking_event())
+        await lc.on_render(TurnState())
         state = _make_success_state("Hello response")
         await lc.on_terminal_success(state)
 
-        # Last edit should be clean replace: the answer over its summary, no embed, no view
-        replace_edit = edits[-1]
-        assert replace_edit[0] is _SENTINEL_REF, "edit should use stored message ref"
-        answer = _card(replace_edit[1])
+        card_edit = edits[-1]
+        assert card_edit[0] is _SENTINEL_REF, "edit should use stored message ref"
+        assert _is_card(card_edit[1]) and not _has_stop(card_edit[1])
+        assert _shown(card_edit[1]) == "Done.", "the card shows no summary; the answer has it"
+        answer = _card(sends[-1])
         assert answer.description == "Hello response"
         assert answer.footer is not None and answer.footer.startswith("test-agent")
-        assert replace_edit[1].get("embeds") == []
-        assert replace_edit[1].get("view") is None
+        assert "view" not in sends[-1] and "embeds" not in sends[-1], "a plain message"
 
     async def test_long_response_splits_into_overflow(self) -> None:
         """Long response: first chunk replaces the card, overflow chunks are new sends."""
@@ -1067,10 +1109,10 @@ class TestCleanReplace:
         state = TurnState(content=[TextBlock(kind="text", text="x" * 4000)])
         await lc.on_terminal_success(state)
 
-        first = edits[-1][1]
-        assert first.get("content", "").startswith("x"), "the first chunk replaces the card"
+        first = sends[initial_sends]
+        assert first.get("content", "").startswith("x"), "the first chunk is a new message"
         assert _card(first).footer is None, "the first chunk drops the summary"
-        overflow = sends[initial_sends:]
+        overflow = sends[initial_sends + 1 :]
         assert len(overflow) >= 2, "4,000 characters overflow into at least two more messages"
         assert all(_card(send).footer is None for send in overflow[:-1]), "middle chunks stay bare"
         footer = _card(overflow[-1]).footer
@@ -1093,8 +1135,8 @@ class TestCleanReplace:
         await lc.on_render(TurnState())
         await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text="x" * 4000)]))
 
-        assert lc.final_message_id == "1", "the answer still starts on the card"
-        assert lc.feedback_message_id == "3", "the vote emoji go on the last chunk"
+        assert lc.final_message_id == "2", "the answer starts on its own message under the card"
+        assert lc.feedback_message_id == "4", "the vote emoji go on the last chunk"
 
     async def test_long_answer_keeps_card_watermark_and_records_overflow(self) -> None:
         """Keep the consumed-input boundary and filter delivered chunks separately."""
@@ -1110,9 +1152,10 @@ class TestCleanReplace:
         await lc.post_initial()
         await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text="x" * 4000)]))
 
-        assert lc.final_message_id == "1", "active-turn and recovery bookkeeping keep the card"
-        assert lc.watermark_message_id == "1", "unread human replies may precede overflow"
-        assert lc.delivered_answer_chunk_ids == ("2", "3")
+        assert lc.final_message_id == "2", "active-turn bookkeeping points at the answer"
+        assert lc.card_message_id == "1", "the card intent retires by the card's own id"
+        assert lc.watermark_message_id == "1", "unread human replies may precede the answer"
+        assert lc.delivered_answer_chunk_ids == ("2", "3", "4"), "every chunk, the first too"
 
     async def test_single_chunk_watermark_stays_on_the_card(self) -> None:
         async def send(**kwargs: Any) -> object:
@@ -1128,7 +1171,7 @@ class TestCleanReplace:
         assert lc.final_message_id == lc.watermark_message_id == "1"
 
     async def test_human_correction_between_card_and_overflow_survives_next_delta(self) -> None:
-        """Card 1, human 2, answer chunks 3/4, next trigger 5."""
+        """Card 1, human 2, answer chunks 3/4/5, next trigger 6."""
         history: list[discord.Message] = []
 
         def message(msg_id: int, content: str, *, is_bot: bool) -> discord.Message:
@@ -1158,8 +1201,8 @@ class TestCleanReplace:
             TurnState(content=[TextBlock(kind="text", text="x" * 4000)])
         )
         assert lifecycle.watermark_message_id == "1", "the answer must not skip human message 2"
-        assert lifecycle.delivered_answer_chunk_ids == ("3", "4")
-        trigger = message(5, "Please use the correction above", is_bot=False)
+        assert lifecycle.delivered_answer_chunk_ids == ("3", "4", "5")
+        trigger = message(6, "Please use the correction above", is_bot=False)
         history.append(trigger)
 
         async def after_history(after: discord.Object, oldest_first: bool) -> Any:
@@ -1184,14 +1227,14 @@ class TestCleanReplace:
         assert "x" * 100 not in xml
 
     async def test_short_answer_keeps_the_summary_on_its_one_message(self) -> None:
-        lc, _sends, edits = _make_lifecycle()
+        lc, sends, _edits = _make_lifecycle()
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
 
         await lc.on_terminal_success(_make_success_state())
 
-        assert edits[-1][1]["content"] == f"Hello response\n{lc._summary}", (
-            "the answer reasserts the summary if a progress edit landed in between"
+        assert sends[-1]["content"] == f"Hello response\n{lc._summary}", (
+            "the one-message answer ends with the summary"
         )
 
     async def test_completion_ping_answer_carries_the_summary_and_the_card_goes(self) -> None:
@@ -1228,15 +1271,17 @@ class TestCleanReplace:
         assert lc.watermark_message_id == "1"
         assert lc.delivered_answer_chunk_ids == ("2",)
 
+    @pytest.mark.parametrize("notify", [True, False], ids=["pinged", "unpinged"])
     @pytest.mark.parametrize("delete_fails", [False, True], ids=["card_deleted", "delete_fails"])
     @pytest.mark.parametrize("answer", ["short answer", "x " * 2500], ids=["one_chunk", "split"])
     async def test_completion_ping_never_shows_the_summary_twice(
-        self, delete_fails: bool, answer: str
+        self, delete_fails: bool, answer: str, notify: bool
     ) -> None:
         """#787: the summary footer sits on one message, even when the card stays.
 
-        The card is deleted only after the answer is posted, best effort. Until
-        then, and for good if the delete fails, it is on screen above the answer.
+        Every answer is posted under the card, pinged or not. The card is
+        deleted only after the answer is posted, best effort. Until then, and
+        for good if the delete fails, it is on screen above the answer.
         """
         thread = _VisibleThread()
         most_footers = 0
@@ -1259,23 +1304,25 @@ class TestCleanReplace:
             agent_name="test-agent",
             model_id="claude-sonnet-4-6",
             requester_id=123,
-            notify_on_completion=True,
+            notify_on_completion=notify,
         )
         await lc.post_initial()
         await lc.on_terminal_success(_make_success_state(answer))
 
+        assert (1 in thread.messages) is delete_fails, "the card goes once the answer is up"
         assert len(thread.summary_footers()) == 1, thread.summary_footers()
         assert most_footers <= 1, "the card and the answer showed the summary at once"
         assert lc.feedback_message_id is not None
         assert thread.summary_footers()[0][0] == int(lc.feedback_message_id)
 
+    @pytest.mark.parametrize("notify", [True, False], ids=["pinged", "unpinged"])
     @pytest.mark.parametrize(
         ("answer", "failing_send"),
         [("short answer", 2), ("x " * 2500, 2), ("x " * 2500, 3)],
         ids=["one_chunk_first_send", "split_first_send", "split_later_send"],
     )
     async def test_completion_ping_keeps_the_summary_when_the_answer_fails(
-        self, answer: str, failing_send: int
+        self, answer: str, failing_send: int, notify: bool
     ) -> None:
         """#787: a pinged answer that fails before its summary is up leaves it on the card.
 
@@ -1302,7 +1349,7 @@ class TestCleanReplace:
             agent_name="test-agent",
             model_id="claude-sonnet-4-6",
             requester_id=123,
-            notify_on_completion=True,
+            notify_on_completion=notify,
         )
         await lc.post_initial()
         with pytest.raises(discord.HTTPException):
@@ -1310,7 +1357,8 @@ class TestCleanReplace:
 
         card_id = 1
         assert [message_id for message_id, _ in thread.summary_footers()] == [card_id]
-        assert lc._card_writes.terminal[card_id]["content"] == lc._terminal_card
+        assert thread.messages[card_id].card, "the summary goes back on the card, as a card"
+        assert _shown(lc._card_writes.terminal[card_id]) == lc._terminal_card
         assert lc.feedback_message_id == str(card_id)
 
     async def test_final_answer_with_everyone_disables_all_mention_channels(self) -> None:
@@ -1323,9 +1371,8 @@ class TestCleanReplace:
         state = _make_success_state("@everyone check this out")
         await lc.on_terminal_success(state)
 
-        replace_edit = edits[-1]
-        mentions = replace_edit[1].get("allowed_mentions")
-        assert mentions is not None, "clean-replace edit must carry allowed_mentions"
+        mentions = sends[-1].get("allowed_mentions")
+        assert mentions is not None, "the answer must carry allowed_mentions"
         assert not mentions.everyone, "everyone mentions must be disabled"
         assert not mentions.roles, "role mentions must be disabled"
         assert not mentions.users, "user mentions must be disabled"
@@ -1651,10 +1698,12 @@ class TestSealedResponsePersistence:
         release.set()
         await lc.on_terminal_success(state)
 
+        *sealed, final = [without_summary_line(content) for content in delivered]
+        assert final == "The final words.", "the answer posts under the card"
         if cut == "room_check":
-            assert delivered == split_for_discord_safe(answer), "every chunk once, in order"
+            assert sealed == split_for_discord_safe(answer), "every chunk once, in order"
         else:
-            assert delivered == [], "the cut send is not sent again, as on main"
+            assert sealed == [], "the cut send is not sent again, as on main"
 
     async def test_early_answer_labels_only_first_chunk_on_bot_fallback(self) -> None:
         lc, sends, _ = _make_lifecycle()
@@ -1723,11 +1772,9 @@ class TestSealedResponsePersistence:
         state = _sealed_state(answer, trailing="I've delivered the full diagnosis above.")
         await lc.on_terminal_success(state)
 
-        content_sends = _posted(sends[initial_sends:])
-        assert content_sends == [answer], "unflushed sealed answer posts at terminal"
-        replace_edit = edits[-1]
-        assert _card(replace_edit[1]).description == "I've delivered the full diagnosis above.", (
-            "final recap still replaces the card"
+        content_sends = [without_summary_line(c) for c in _posted(sends[initial_sends:])]
+        assert content_sends == [answer, "I've delivered the full diagnosis above."], (
+            "the unflushed sealed answer posts at terminal, then the final recap"
         )
 
     @pytest.mark.parametrize("already_flushed", [False, True])
@@ -1774,8 +1821,8 @@ class TestSealedResponsePersistence:
         await lc.on_render(state)
         await lc.on_terminal_success(state)
 
-        content_sends = _posted(sends[initial_sends:])
-        assert content_sends == [answer], "sealed answer posts exactly once end-to-end"
+        content_sends = [without_summary_line(c) for c in _posted(sends[initial_sends:])]
+        assert content_sends == [answer, "Recap."], "sealed answer posts exactly once end-to-end"
 
     async def test_terminal_success_with_sealed_answer_and_no_final_text_keeps_done_card(
         self,
@@ -1802,58 +1849,56 @@ class TestSealedResponsePersistence:
 
 class TestCancelViewWiring:
     async def test_first_send_includes_cancel_view(self) -> None:
-        """When cancel_view is set, first card send passes view= kwarg."""
-        fake_view = discord.ui.View()
-        lc, sends, edits = _make_lifecycle(cancel_view=fake_view)
+        """The first post is the working card itself: the Stop view, holding the card's text."""
+        stop = _stop_view()
+        lc, sends, edits = _make_lifecycle(cancel_view=stop)
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
-        assert sends[0].get("view") is fake_view, "first send must include cancel_view"
+        assert sends[0].get("view") is stop, "first send must include cancel_view"
+        assert "content" not in sends[0] and "embeds" not in sends[0], "a new card sends neither"
+        assert is_working_content(_shown(sends[0])), "the card's text is the working card's"
 
     async def test_debounced_edit_includes_cancel_view(self) -> None:
-        """Debounced edit passes view= kwarg."""
-        fake_view = discord.ui.View()
-        lc, sends, edits = _make_lifecycle(cancel_view=fake_view)
+        """A progress edit sends the same Stop view, its text rewritten, so Stop keeps working."""
+        stop = _stop_view()
+        lc, sends, edits = _make_lifecycle(cancel_view=stop)
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
         lc._last_flush = time.monotonic() - 11.0
         await lc.on_render(_running_tool_turn())
-        assert edits[0][1].get("view") is fake_view, "debounced edit must include cancel_view"
+        assert edits[0][1].get("view") is stop, "debounced edit must include cancel_view"
+        assert _is_card(edits[0][1]) and _card(edits[0][1]).title == "Working on it…"
 
     async def test_terminal_success_removes_cancel_view(self) -> None:
-        """Terminal success clean-replace passes view=None."""
-        fake_view = discord.ui.View()
-        lc, sends, edits = _make_lifecycle(cancel_view=fake_view)
+        """The card ends without Stop; the answer is a plain message of its own."""
+        lc, sends, edits = _make_lifecycle(cancel_view=_stop_view())
         await lc.on_sse_event(_thinking_event())
-        state = _make_success_state("Hello")
-        await lc.on_terminal_success(state)
-        # The clean-replace edit (last one) must pass view=None
-        replace_edit = edits[-1]
-        assert replace_edit[1].get("view") is None, "clean-replace must remove cancel_view"
+        await lc.on_render(TurnState())
+        await lc.on_terminal_success(_make_success_state("Hello"))
+        assert _is_card(edits[-1][1]) and not _has_stop(edits[-1][1]), "the card loses its Stop"
+        assert _answer(sends[-1]) == "Hello" and "view" not in sends[-1], "the answer is plain"
 
     async def test_terminal_failure_removes_cancel_view(self) -> None:
-        """Terminal failure flush passes view=None."""
-        fake_view = discord.ui.View()
-        lc, sends, edits = _make_lifecycle(cancel_view=fake_view)
+        """Terminal failure edits the card into the error card, without Stop."""
+        lc, sends, edits = _make_lifecycle(cancel_view=_stop_view())
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
         state = TurnState()
         await lc.on_terminal_failure(state, Exception("boom"))
-        # _flush_terminal edit must pass view=None
         last_edit = edits[-1]
-        assert last_edit[1].get("view") is None, "error flush must remove cancel_view"
+        assert _is_card(last_edit[1]) and not _has_stop(last_edit[1]), "error card has no Stop"
 
-    async def test_no_cancel_view_sends_without_view_kwarg(self) -> None:
-        """When cancel_view is None (default), send passes view=None."""
+    async def test_no_cancel_view_sends_a_card_without_stop(self) -> None:
+        """Without a Stop view the working card is still a card, with no button."""
         lc, sends, edits = _make_lifecycle()  # no cancel_view
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
-        # view kwarg should be None (or absent) -- no view attached
-        assert sends[0].get("view") is None, "no cancel_view means view=None on send"
+        assert isinstance(sends[0].get("view"), discord.ui.LayoutView)
+        assert not _has_stop(sends[0]), "no cancel_view means no Stop"
 
     async def test_terminal_success_with_empty_content_sends_turn_cancelled(self) -> None:
         """Cancelled turn with no content replaces the card with the Stopped card."""
-        fake_view = discord.ui.View()
-        lc, sends, edits = _make_lifecycle(cancel_view=fake_view)
+        lc, sends, edits = _make_lifecycle(cancel_view=_stop_view())
         await lc.on_sse_event(_thinking_event())
         # Empty state -- no TextBlock content (simulates cancel before any output)
         state = TurnState()
@@ -1924,10 +1969,8 @@ class TestFilteredExtraction:
         )
         await lc.on_terminal_success(state)
 
-        # Clean replace should contain only "Here is the answer."
-        replace_edit = edits[-1]
-        assert _card(replace_edit[1]).description == "Here is the answer."
-        assert replace_edit[1].get("embeds") == []
+        # The answer contains only "Here is the answer."
+        assert _card(sends[-1]).description == "Here is the answer."
 
     async def test_no_tool_turn_shows_all_text(self) -> None:
         """No-tool turn: all text is final, shown in clean replace."""
@@ -1941,8 +1984,7 @@ class TestFilteredExtraction:
         )
         await lc.on_terminal_success(state)
 
-        replace_edit = edits[-1]
-        assert _card(replace_edit[1]).description == "Hello world"
+        assert _card(sends[-1]).description == "Hello world"
 
 
 # ---------------------------------------------------------------------------
@@ -2046,9 +2088,13 @@ def _span_usage_event(
     )
 
 
-def _terminal_footer(edits: list[tuple[Any, dict[str, Any]]]) -> str:
-    """The summary line the terminal hook flushed (the first edit carrying one)."""
-    for _ref, kwargs in edits:
+def _terminal_footer(
+    edits: list[tuple[Any, dict[str, Any]]], sends: tuple[dict[str, Any], ...] | list[Any] = ()
+) -> str:
+    """The summary line the terminal hook flushed: on the first card edit or answer carrying one."""
+    for kwargs in [*(kwargs for _ref, kwargs in edits), *sends]:
+        if is_working_content(_shown(kwargs)):
+            continue  # the working card's small line is its time and model
         footer = _card(kwargs).footer
         if footer is not None and GAP in footer:
             return footer
@@ -2074,7 +2120,7 @@ async def test_terminal_footer_shows_prepaid_balance_only(
     await lc.on_sse_event(_thinking_event())
     await lc.on_render(TurnState())
     await lc.on_terminal_success(_make_success_state())
-    assert _terminal_footer(edits).endswith(f"{GAP}$12.50 left")
+    assert _terminal_footer(edits, _sends).endswith(f"{GAP}$12.50 left")
 
     async with db_session_factory() as s, s.begin():
         await set_funding_mode(s, tenant_id=tenant.id, funding_mode="operator_funded")
@@ -2082,7 +2128,7 @@ async def test_terminal_footer_shows_prepaid_balance_only(
     await lc.on_sse_event(_thinking_event())
     await lc.on_render(TurnState())
     await lc.on_terminal_success(_make_success_state())
-    assert "left" not in _terminal_footer(edits)
+    assert "left" not in _terminal_footer(edits, _sends)
 
 
 @pytest.mark.asyncio
@@ -2102,7 +2148,7 @@ async def test_hidden_cost_footer_leaves_the_answer_bare(
             set_by=None,
             surface="web",
         )
-    lc, _sends, edits = _make_lifecycle(sessionmaker=db_session_factory, tenant_id=tenant.id)
+    lc, sends, edits = _make_lifecycle(sessionmaker=db_session_factory, tenant_id=tenant.id)
     await lc.on_sse_event(_thinking_event())
     await lc.on_render(TurnState())
     await lc.on_terminal_success(_make_success_state())
@@ -2110,9 +2156,8 @@ async def test_hidden_cost_footer_leaves_the_answer_bare(
     assert all(GAP not in (_card(kw).footer or "") for _ref, kw in edits), (
         "no card the turn leaves behind may carry the footer"
     )
-    _ref, answer = edits[-1]
-    assert answer["content"] == "Hello response", "the answer replaces the card with no summary"
-    assert answer["embeds"] == []
+    assert _shown(edits[-1][1]) == "Done.", "the card says Done. rather than nothing"
+    assert sends[-1]["content"] == "Hello response", "the answer goes up with no summary"
 
 
 def _window_fixture(
@@ -2143,15 +2188,16 @@ async def test_the_answer_keeps_its_summary_and_takes_the_files() -> None:
     """The summary, the vote emoji and the turn's files all sit on the answer."""
     lc, edits = _window_fixture()
     await lc.on_sse_event(_thinking_event())
+    await lc.on_render(TurnState())
     await lc.on_terminal_success(_make_success_state())
 
     answer = lc.answer_message
     assert answer is not None
-    assert answer.message_id == 100, "a one-chunk answer is the card, edited in place"
-    assert lc.feedback_message_id == "100", "the vote emoji go on the same message"
-    assert _card(edits[-1][1]).footer is not None, "nothing takes the summary off the answer"
+    assert answer.message_id == 101, "a one-chunk answer is a new message under the card"
+    assert lc.feedback_message_id == "101", "the vote emoji go on the same message"
+    assert all(ref.id == 100 for ref, _ in edits), "nothing takes the summary off the answer"
 
-    await answer.edit(types.SimpleNamespace(id=100), attachments=[])
+    await answer.edit(types.SimpleNamespace(id=101), attachments=[])
     assert edits[-1][1] == {"attachments": []}, "the sweep edits through the turn's own edit"
 
 
@@ -2168,14 +2214,15 @@ async def test_a_long_answers_files_go_on_its_last_chunk() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_tool_only_turn_takes_its_files_on_the_done_card() -> None:
+async def test_a_tool_only_turn_posts_its_files_apart_from_the_done_card() -> None:
+    """A card shows no attachment, so the sweep posts the files on their own."""
     lc, edits = _window_fixture()
     await lc.on_sse_event(_thinking_event())
     tool = _tool_use_block(id="tu_1", name="bash", input={}, status="complete")
     await lc.on_terminal_success(TurnState(content=[tool]))
 
-    answer = lc.answer_message
-    assert answer is not None and answer.message_id == 100
+    assert lc.answer_message is None, "the sweep posts the files on their own"
+    assert lc.feedback_message_id == "100", "the vote emoji go on the Done. card"
     card = _card(edits[-1][1])
     assert card.description == "Done.", "the card stays as Done."
     assert card.footer is not None and card.footer.startswith("test-agent"), (
@@ -2235,9 +2282,12 @@ async def test_an_unstamped_terminal_falls_back_to_the_host_clock() -> None:
     """With no Discord stamp at the end (edits that return nothing), the host clock
     closes the window, so a file the agent posted mid-turn still counts as the turn's."""
     card = types.SimpleNamespace(id=100)
+    sent = 0
 
     async def send(**kwargs: Any) -> object:
-        return card
+        nonlocal sent
+        sent += 1
+        return card if sent == 1 else object()  # the answer: a send that returns no stamp
 
     async def edit(ref: Any, **kwargs: Any) -> None:
         pass
@@ -2346,8 +2396,8 @@ class TestTurnSummaryFooter:
         )
         state = dataclasses.replace(state, content=[TextBlock(kind="text", text="hi")])
         await lc.on_terminal_success(state)
-        assert f"{GAP}$" in _terminal_footer(edits)
-        assert _terminal_footer(edits).endswith(" used")
+        assert f"{GAP}$" in _terminal_footer(edits, _sends)
+        assert _terminal_footer(edits, _sends).endswith(" used")
 
     async def test_unpriced_model_omits_cost(self) -> None:
         lc, _sends, edits = _make_lifecycle(model_id="unknown-model")
@@ -2364,7 +2414,7 @@ class TestTurnSummaryFooter:
             ),
         )
         await lc.on_terminal_failure(state, Exception("boom"))
-        assert "used" not in _terminal_footer(edits)
+        assert "used" not in _terminal_footer(edits, _sends)
 
     async def test_footer_cost_equals_billing_ledger_with_cache_reads(self) -> None:
         # The whole point: footer cost == cost_of for the same 4 cache-split ints.
@@ -2395,7 +2445,7 @@ class TestTurnSummaryFooter:
         )
         expected = format_cost(ledger_cost)
         assert expected is not None
-        assert f"{GAP}{expected} used" in _terminal_footer(edits), (
+        assert f"{GAP}{expected} used" in _terminal_footer(edits, _sends), (
             f"footer cost must equal the billing-ledger cost {expected} to the cent"
         )
 
@@ -2418,7 +2468,7 @@ async def test_haiku_footer_adds_cost_of_each_short_request() -> None:
             ),
         )
     await lc.on_terminal_success(state)
-    assert f"{GAP}$0.012 used" in _terminal_footer(edits), (
+    assert f"{GAP}$0.012 used" in _terminal_footer(edits, _sends), (
         "two 60k-token requests must each pay the short-prompt rate"
     )
 
@@ -2469,19 +2519,24 @@ async def test_adopted_message_ref_edits_instead_of_posting_a_second_message() -
     tell the failure was retracted. Observed on staging after the recovery fix
     landed: the turn ran fine but the 400 card stayed above it.
     """
-    sent: list[object] = []
+    sent: list[dict[str, object]] = []
     edited: list[object] = []
+    deleted: list[object] = []
 
     async def _send(**kwargs: object) -> object:
         sent.append(kwargs)
-        return "new-message"
+        return "answer-message"
 
     async def _edit(ref: object, **kwargs: object) -> None:
         edited.append((ref, kwargs))
 
+    async def _delete(ref: object) -> None:
+        deleted.append(ref)
+
     lifecycle = DiscordTurnLifecycle(
         send=_send,
         edit=_edit,
+        delete=_delete,
         agent_name="content-daimon",
         model_id="claude-sonnet-5",
         adopt_message_ref="failed-attempt-message",
@@ -2491,11 +2546,11 @@ async def test_adopted_message_ref_edits_instead_of_posting_a_second_message() -
 
     await lifecycle.on_terminal_success(_make_success_state())
 
-    assert sent == [], "must not post a second message when one was adopted"
-    assert edited, "the recovered answer must be written somewhere"
+    assert [_answer(kwargs) for kwargs in sent] == ["Hello response"], "only the answer posts"
     assert {ref for ref, _ in edited} == {"failed-attempt-message"}, (
-        "every write must target the failed attempt's message, overwriting its error card"
+        "every card write must target the failed attempt's message, overwriting its error card"
     )
+    assert deleted == ["failed-attempt-message"], "and that card goes once the answer is up"
 
 
 # ---------------------------------------------------------------------------
@@ -2700,7 +2755,7 @@ class TestDegradedTurnReply:
         )
         await lc.on_terminal_success(state)
 
-        assert _answer(edits[-1][1]) == "Here is the board.", (
+        assert _answer(_sends[-1]) == "Here is the board.", (
             "no system line is appended to the reply, only the summary"
         )
         assert lc.was_answered, "a degraded turn still counts as answered"
@@ -2806,12 +2861,11 @@ async def test_final_table_is_attached_to_answer(notify):
     await lifecycle.on_terminal_success(
         _make_success_state("| Name | Value |\n| --- | ---: |\n| Example | 42 |")
     )
-    answer = sends[-1] if notify else edits[-1][1]
-    attachment_key = "files" if notify else "attachments"
+    answer = sends[-1]
     assert "| ---" not in answer["content"] and "table-1.png" not in answer["content"]
-    assert len(answer[attachment_key]) == 1
-    assert answer[attachment_key][0].fp.read(8) == b"\x89PNG\r\n\x1a\n"
-    assert len(sends) == (2 if notify else 1)
+    assert len(answer["files"]) == 1
+    assert answer["files"][0].fp.read(8) == b"\x89PNG\r\n\x1a\n"
+    assert len(sends) == 2, "the card, then the answer under it, pinged or not"
 
 
 @pytest.mark.parametrize("status", [403, 413, 500])
@@ -2898,7 +2952,7 @@ async def test_terminal_footer_shows_an_active_channel_budgets_remainder(
         await lc.on_sse_event(_thinking_event())
         await lc.on_render(TurnState())
         await lc.on_terminal_success(_make_success_state())
-        footers[channel] = _terminal_footer(edits)
+        footers[channel] = _terminal_footer(edits, _sends)
     assert footers["C1"].endswith(f"{GAP}$3.75 left"), "the budget's remainder"
     for channel in ("C2", "C3", None):
         assert footers[channel].endswith(f"{GAP}$11.25 left"), (
@@ -2922,22 +2976,48 @@ async def test_answer_keeps_the_channel_budget_footer_on_the_visible_message(
     await lc.post_initial()
     await lc.on_terminal_success(_make_success_state())
 
-    assert _terminal_footer(edits).endswith(f"{GAP}$25.00 left")
-    final = _card(edits[-1][1])
+    assert _terminal_footer(edits, _sends).endswith(f"{GAP}$25.00 left")
+    final = _card(_sends[-1])
     assert final.description == "Hello response"
     assert final.footer is not None and final.footer.endswith(f"{GAP}$25.00 left"), (
         "the answer carries the budget's summary line"
     )
 
 
-@pytest.mark.parametrize("missing_at", ["render", "terminal", "answer"])
+@pytest.mark.parametrize("ending", ["answer", "tool_only", "failure"])
+async def test_a_late_debit_edits_the_summary_where_it_sits(ending: str) -> None:
+    """A plain answer stays plain text; a finished card (Done., an error) stays a card."""
+    lc, _sends, edits = _make_lifecycle()
+    await lc.on_render(TurnState())
+    if ending == "answer":
+        await lc.on_terminal_success(_make_success_state())
+    elif ending == "tool_only":
+        tool = _tool_use_block(id="tu_1", name="bash", input={}, status="complete")
+        await lc.on_terminal_success(TurnState(content=[tool]))
+    else:
+        await lc.on_terminal_failure(TurnState(), RuntimeError("boom"))
+
+    assert await lc._show_late_debit(0.5)  # pyright: ignore[reportPrivateUsage]
+    _ref, debit = edits[-1]
+    assert (_card(debit).footer or "").endswith(f"{GAP}$0.5 used"), "the debit shows"
+    if ending == "answer":
+        assert debit["content"].startswith("Hello response\n-# "), "the answer's own text"
+        assert "view" not in debit, "an answer is never edited into a card"
+    else:
+        assert _is_card(debit) and not _has_stop(debit), "a card is edited as a card"
+        opening = "Done." if ending == "tool_only" else "<@123>\n**Something went wrong.**"
+        assert _shown(debit).startswith(opening), "the card keeps its words and its mention"
+
+
+@pytest.mark.parametrize("missing_at", ["render", "terminal"])
 @pytest.mark.parametrize("render_tables", [False, True])
 async def test_missing_card_is_replaced_before_answer_delivery(missing_at, render_tables):
+    """A card deleted mid-turn is replaced once; the answer then posts under the replacement."""
     from structlog.testing import capture_logs
 
     sent = []
     replacements = []
-    refs = iter([types.SimpleNamespace(id=1000), types.SimpleNamespace(id=1001)])
+    refs = iter([types.SimpleNamespace(id=message_id) for message_id in (1000, 1001, 1002)])
     clock = [0.0]
     missing = [False]
     terminal_writes = [0]
@@ -2948,13 +3028,11 @@ async def test_missing_card_is_replaced_before_answer_delivery(missing_at, rende
         return ref
 
     async def edit(ref, **kwargs):
-        # The first terminal write is the card's flush; the answer edit follows it.
+        # The first terminal write is the card's flush; the answer is a send after it.
         terminal_writes[0] += lifecycle._terminal
         flush = terminal_writes[0] == 1
-        is_target = (
-            (missing_at == "render" and not lifecycle._terminal)
-            or (missing_at == "terminal" and lifecycle._terminal and flush)
-            or (missing_at == "answer" and lifecycle._terminal and not flush)
+        is_target = (missing_at == "render" and not lifecycle._terminal) or (
+            missing_at == "terminal" and lifecycle._terminal and flush
         )
         if is_target and not missing[0]:
             missing[0] = True
@@ -2986,20 +3064,21 @@ async def test_missing_card_is_replaced_before_answer_delivery(missing_at, rende
         clock[0] = 11.0
         await lifecycle.on_render(_make_success_state(text))
         await lifecycle.on_terminal_success(_make_success_state(text))
-    assert len(sent) == 2, "replace the missing card once, without posting an error"
+    assert len(sent) == 3, "replace the missing card once, then the answer; no error"
     assert replacements == [1001], "record the replacement for reply routing"
-    assert lifecycle.final_message_id == lifecycle.feedback_message_id == "1001"
+    replacement = sent[1][1]
+    assert isinstance(replacement["view"], discord.ui.LayoutView), "the replacement is a card"
+    assert "content" not in replacement and "embeds" not in replacement
+    assert lifecycle.final_message_id == lifecycle.feedback_message_id == "1002"
     assert lifecycle.card_message_id == "1000", "retire the original durable card intent"
     assert lifecycle.was_answered
-    answer = sent[-1][1] if missing_at == "answer" else sent[-1][0].kwargs
+    answer = sent[-1][1]
     if not render_tables:
         assert text in answer["content"]
-    if missing_at == "answer":
-        assert _card(answer).footer is not None, "a replacement answer must keep its summary"
-        assert "embeds" not in answer, "a new message has no embed to clear"
-        assert "attachments" not in answer and "view" not in answer
-        if render_tables:
-            assert answer["files"][0].filename == "table-1.png"
+    assert _card(answer).footer is not None, "the answer keeps its summary"
+    assert "embeds" not in answer and "view" not in answer, "a plain new message"
+    if render_tables:
+        assert answer["files"][0].filename == "table-1.png"
     assert any(
         entry["event"] == "turn.message_missing" and not entry["delivered"] for entry in logs
     )
@@ -3031,7 +3110,7 @@ async def test_missing_message_after_answer_delivery_is_a_logged_noop():
     missing[0] = True
     with capture_logs() as logs:
         await lifecycle.edit_card(content="Late edit.")
-    assert len(sent) == 1, "a stale edit must not duplicate an already delivered answer"
+    assert len(sent) == 2, "a stale edit must not duplicate an already delivered answer"
     assert any(entry["event"] == "turn.message_missing" and entry["delivered"] for entry in logs)
 
 
@@ -3203,14 +3282,31 @@ async def test_sealed_flood_caps_actual_messages_and_attaches_all_excess(failure
             await lc.on_terminal_failure(state, RuntimeError("failed"))
         else:
             await lc.on_terminal_success(state)
-    assert _posted(sends) == answers[:4]
-    final = edits[-1][1]
-    assert "answer.txt" in final["content"]
-    attached = final["attachments"][0].fp.read().decode()
+    posted = _posted(sends)
+    assert posted[:4] == answers[:4]
+    if failure:
+        assert len(posted) == 4, "the error card carries the notice"
+        final = edits[-1][1]
+        shown, files = _shown(final), final["attachments"]
+        assert _card_files(final) == ["attachment://answer.txt"], "a card shows a file by item"
+    else:
+        assert len(posted) == 5, "the notice is the answer, under the card"
+        final = sends[-1]
+        shown, files = final["content"], final["files"]
+    assert "answer.txt" in shown
+    attached = files[0].fp.read().decode()
     assert all(answer in attached for answer in answers[4:])
     if not failure:
         assert "Final answer." in attached
     assert sum(x["event"] == "turn.answer_message_limit" for x in logs) == 1
+
+    assert await lc._show_late_debit(0.5)  # pyright: ignore[reportPrivateUsage]
+    debit = edits[-1][1]
+    assert (_card(debit).footer or "").endswith(f"{GAP}$0.5 used"), "the late debit shows"
+    assert "answer.txt" in (_shown(debit) if failure else debit["content"]), "the notice stays"
+    if failure:
+        assert _card_files(debit) == ["attachment://answer.txt"], "the card still offers the file"
+        assert "attachments" not in debit, "the file already up is kept, not uploaded again"
 
 
 @pytest.mark.parametrize("notify", [False, True])
@@ -3249,10 +3345,10 @@ async def test_answer_message_cap_decides_inline_or_attached():
         lc, sends, edits = _make_lifecycle(answer_message_cap=cap)
         await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text=text)]))
         posted = _posted(sends)
-        edited = [e[1] for e in edits if e[1].get("attachments")]
-        assert bool(edited) == attached, f"answer.txt only past the cap of {cap}"
+        with_file = [kwargs for kwargs in sends if kwargs.get("files")]
+        assert bool(with_file) == attached, f"answer.txt only past the cap of {cap}"
         if attached:
-            assert not posted, "the whole answer moves to the file"
+            assert posted == [with_file[0]["content"]], "the whole answer moves to the file"
         else:
             assert len(posted) >= 6, f"the answer stays inline under a cap of {cap}"
 
@@ -3279,8 +3375,8 @@ async def test_sealed_posts_shrink_the_answer_message_budget():
             await lc.on_render(state)
         state.content.append(TextBlock(kind="text", text=text))
         await lc.on_terminal_success(state)
-        edited = [e[1] for e in edits if e[1].get("attachments")]
-        assert bool(edited) == attached, f"{sealed} sealed posts and a four-chunk answer"
+        with_file = [kwargs for kwargs in sends if kwargs.get("files")]
+        assert bool(with_file) == attached, f"{sealed} sealed posts and a four-chunk answer"
 
 
 async def test_huge_sealed_block_is_deferred_without_using_message_budget():
@@ -3290,7 +3386,7 @@ async def test_huge_sealed_block_is_deferred_without_using_message_budget():
     await lc.on_render(state)
     assert not _posted(sends)
     await lc.on_terminal_success(state)
-    assert text in edits[-1][1]["attachments"][0].fp.read().decode()
+    assert text in sends[-1]["files"][0].fp.read().decode()
 
 
 @pytest.mark.parametrize(
@@ -3302,13 +3398,13 @@ async def test_huge_sealed_block_is_deferred_without_using_message_budget():
     ],
 )
 async def test_markup_filter_preserves_prose_and_examples(text):
-    lc, _, edits = _make_lifecycle()
+    lc, sends, _ = _make_lifecycle()
     await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text=text)]))
-    assert _answer(edits[-1][1]) == text
+    assert _answer(sends[-1]) == text
 
 
 async def test_consecutive_final_blocks_collapse_but_distinct_answers_survive():
-    lc, _, edits = _make_lifecycle()
+    lc, sends, _ = _make_lifecycle()
     await lc.on_terminal_success(
         TurnState(
             content=[
@@ -3318,11 +3414,11 @@ async def test_consecutive_final_blocks_collapse_but_distinct_answers_survive():
             ]
         )
     )
-    assert _answer(edits[-1][1]) == "First.\nSecond."
+    assert _answer(sends[-1]) == "First.\nSecond."
 
 
 async def test_final_response_preserves_whitespace_between_distinct_blocks():
-    lc, _, edits = _make_lifecycle()
+    lc, sends, _ = _make_lifecycle()
     await lc.on_terminal_success(
         TurnState(
             content=[
@@ -3332,7 +3428,7 @@ async def test_final_response_preserves_whitespace_between_distinct_blocks():
             ]
         )
     )
-    assert _answer(edits[-1][1]) == "Hello world."
+    assert _answer(sends[-1]) == "Hello world."
 
 
 def _repeated_run_state() -> tuple[TurnState, str]:
@@ -3355,18 +3451,18 @@ async def test_an_answer_repeated_after_a_tool_is_not_posted_twice():
 
 
 async def test_overflow_cancel_shows_stopped_on_the_card_not_in_the_text():
-    lc, _, edits = _make_lifecycle()
+    lc, sends, _ = _make_lifecycle()
     state = TurnState(
         content=[TextBlock(kind="text", text="Useful answer. " * 1000)],
         termination=TerminationReason.INTERRUPTED,
     )
     await lc.on_terminal_success(state)
-    last = edits[-1][1]
+    last = sends[-1]
     notice, stop = last["content"].split("\n\n**Stopped.**\n")
     assert notice == "Additional output was combined into the attached answer.txt."
     assert stop.startswith("Send a message to start again."), "the stop follows the notice"
     assert len(last["content"]) <= 2000
-    assert "Stopped." not in last["attachments"][0].fp.read().decode()
+    assert "Stopped." not in last["files"][0].fp.read().decode()
 
 
 async def test_unprompted_markup_only_output_stays_silent():
@@ -3388,11 +3484,11 @@ async def test_overflow_keeps_fallback_identity_on_the_visible_notice():
     await lc.on_terminal_success(
         TurnState(content=[TextBlock(kind="text", text="Answer. " * 2000)])
     )
-    visible = edits[-1][1]["content"]
+    visible = sends[-1]["content"]
     assert visible.startswith("-# test-agent\n")
     assert "answer.txt" in visible
     assert len(visible) <= 2000
-    assert not _posted(sends)
+    assert _posted(sends) == [visible], "the notice is the one message"
 
 
 async def test_rendered_table_expansion_respects_last_answer_slot(monkeypatch, tmp_path):
@@ -3415,9 +3511,9 @@ async def test_rendered_table_expansion_respects_last_answer_slot(monkeypatch, t
 
     monkeypatch.setattr(lifecycle_module, "render_discord_tables", expanded_render)
     await lc.on_terminal_success(state)
-    assert len(_posted(sends)) == 4
-    assert "answer.txt" in edits[-1][1]["content"]
-    assert "A compact table." in edits[-1][1]["attachments"][0].fp.read().decode()
+    assert len(_posted(sends)) == 5, "four sealed posts, then the notice"
+    assert "answer.txt" in sends[-1]["content"]
+    assert "A compact table." in sends[-1]["files"][0].fp.read().decode()
     assert file.fp.closed
 
 
@@ -3427,7 +3523,7 @@ async def test_refused_watch_final_ends_card_and_stops_cancel(ending, monkeypatc
 
     from daimon.core.turn.run import _DeferredFailureLifecycle
 
-    cancel_view = discord.ui.View(timeout=None)
+    cancel_view = _stop_view()
     inner, sends, edits = _make_lifecycle(cancel_view=cancel_view)
     await inner.post_initial()
     before = (len(sends), len(edits))
@@ -3751,7 +3847,7 @@ async def test_a_stop_card_that_pings_the_asker_is_a_new_message() -> None:
         TurnState(content=_running_tool_turn().content, termination=TerminationReason.INTERRUPTED)
     )
     lc._delete.assert_awaited_once()  # pyright: ignore[reportPrivateUsage]
-    assert sends[-1]["content"].startswith("<@123>\n"), "the asker's mention leads the card"
+    assert _shown(sends[-1]).startswith("<@123>\n"), "the asker's mention leads the card"
     assert sends[-1]["allowed_mentions"].users[0].id == 123, "and pings them"
     _assert_stopped_card(sends[-1])
 

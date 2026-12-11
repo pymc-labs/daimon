@@ -289,7 +289,8 @@ def _channel() -> dict[str, Any]:
 
 def _text(post: Any) -> str:
     message = post.message
-    return "\n".join([message.content, *message.embed_texts, *message.component_labels])
+    parts = [message.content, *message.embed_texts, *message.component_labels]
+    return "\n".join(part for part in parts if part)  # a card has no content
 
 
 def _user(user_id: int, *, bot: bool = False) -> dict[str, Any]:

@@ -306,6 +306,6 @@ async def test_dm_reply_delivery_and_deduplication(
         await cog.on_message(message(2, "private follow-up"))
     assert len(streams) == 2
     assert len(created) == 1
-    assert channel.send.await_count == 2
+    assert channel.send.await_count == 4, "each of the two turns: its card, then its answer"
     assert bot.turn_queue.in_flight() == 0
     assert bot.turn_queue.depth() == 0

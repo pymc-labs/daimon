@@ -439,10 +439,11 @@ def _render_message(
         + (f" reply_to={quoteattr(str(reply_to))}" if reply_to is not None else "")
     )
     text = _strip_bot_mention(msg.content, bot_user_id, bot_display_name=bot_display_name)
-    if msg.author.bot:
-        text = without_summary_line(text)
     if not text.strip():
         text = _embed_text(msg)
+    if msg.author.bot:
+        # An answer's or a finished card's small time-and-cost line is for the reader.
+        text = without_summary_line(text)
     if max_content_chars is not None and len(text) > max_content_chars:
         text = text[:max_content_chars] + _TRUNCATION_MARK
         attrs += ' truncated="true"'

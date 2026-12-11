@@ -8,19 +8,21 @@ should be edited.
 from __future__ import annotations
 
 import asyncio
+import io
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import structlog
-from daimon.adapters.discord.card import card_edit, notice_card
+from daimon.adapters.discord.card import card_edit, card_view, is_card_message, notice_card
 from daimon.adapters.discord.embed import is_working_content, is_working_headline
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle, edit_recovered_card
 from daimon.adapters.discord.post_transport import DiscordPostTransport
+from daimon.core.discord_card import CARD_TEXT_BUDGET, component_text
 from daimon.core.stores.discord_message_admissions import finish_messages, release_unposted_messages
 from daimon.core.stores.domain import TurnCardIntentRow
 from daimon.core.stores.turn_card_intents import (
@@ -34,7 +36,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import discord
-from discord.components import ActionRow, Button
+from discord.components import Button
 
 log = structlog.get_logger()
 
@@ -287,18 +289,27 @@ def _turn_id_from_custom_id(custom_id: str | None) -> UUID | None:
     return turn_id
 
 
+def _buttons(components: Sequence[object]) -> Iterator[Button]:
+    """Every button in ``components``, in a top-level action row or inside a card."""
+    for component in components:
+        if isinstance(component, Button):
+            yield component
+        children: object = getattr(component, "children", None)
+        if isinstance(children, list | tuple):
+            yield from _buttons(cast(Sequence[object], children))
+
+
 def turn_card_ids_from_message(message: discord.Message) -> frozenset[UUID]:
-    """Extract turn IDs from standard action-row buttons on a fetched message."""
+    """Extract turn IDs from the Stop button on a fetched message.
+
+    The working card holds its Stop inside its container; a card posted before
+    cards became boxes holds it in a top-level action row.
+    """
     turn_ids: set[UUID] = set()
-    for component in message.components:
-        if not isinstance(component, ActionRow):
-            continue
-        for child in component.children:
-            if not isinstance(child, Button):
-                continue
-            turn_id = _turn_id_from_custom_id(child.custom_id)
-            if turn_id is not None:
-                turn_ids.add(turn_id)
+    for button in _buttons(getattr(message, "components", None) or []):
+        turn_id = _turn_id_from_custom_id(button.custom_id)
+        if turn_id is not None:
+            turn_ids.add(turn_id)
     return frozenset(turn_ids)
 
 
@@ -309,11 +320,14 @@ OLD_WORKING_COLOUR = 0x3498DB
 def is_working_card(message: discord.Message) -> bool:
     """Whether ``message`` is a turn card still showing work in progress.
 
-    Two shapes: an old embed card (posted before the cards lost their stripe,
-    and still in flight at deploy) in the working colour with a working
-    headline, and today's plain card (`embed.card_content`). A finished
-    answer, a stop or error card, or a notice card is never one.
+    Three shapes: today's card, whose first text holds `embed.card_content`'s
+    working text, and two still in flight at a deploy: the plain-text card, and
+    the old embed card in the working colour with a working headline. A
+    finished answer, a stop or error card, or a notice card is never one.
     """
+    blocks = component_text(getattr(message, "components", None) or [])
+    if blocks and is_working_content(blocks[0]):
+        return True
     for embed in message.embeds:
         title = embed.title or ""
         colour = embed.colour.value if embed.colour is not None else None
@@ -324,6 +338,36 @@ def is_working_card(message: discord.Message) -> bool:
         ):
             return True
     return not message.embeds and is_working_content(message.content or "")
+
+
+#: A recovered reply too long for a message goes up as this file.
+RECOVERED_REPLY_FILE = "recovered-reply.txt"
+_RECOVERED_ATTACHED = "Recovered reply attached."
+
+
+def recovered_reply_edit(message: discord.Message, reply: str) -> dict[str, Any]:
+    """Edit keyword arguments that turn an orphaned working card into the reply a restart saved.
+
+    A plain-text or embed card becomes the reply as text. A card can never
+    become plain text again, so its reply goes into the card. A reply too long
+    for either is attached as a file, which a card shows through a file item.
+    """
+    kept = [a for a in message.attachments if a.filename != RECOVERED_REPLY_FILE]
+
+    def attached() -> list[discord.Attachment | discord.File]:
+        return [*kept, discord.File(io.BytesIO(reply.encode()), filename=RECOVERED_REPLY_FILE)]
+
+    if is_card_message(message):
+        if len(reply) <= CARD_TEXT_BUDGET:
+            return card_edit(card_view(reply))
+        card = card_view(
+            _RECOVERED_ATTACHED,
+            controls=[discord.ui.File(f"attachment://{RECOVERED_REPLY_FILE}")],
+        )
+        return {**card_edit(card), "attachments": attached()}
+    if len(reply) <= 2000:
+        return {"content": reply, "embeds": [], "view": None}
+    return {"content": _RECOVERED_ATTACHED, "embeds": [], "view": None, "attachments": attached()}
 
 
 async def find_turn_card_message(

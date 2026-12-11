@@ -17,7 +17,9 @@ from daimon.adapters.discord import lifecycle as discord_lifecycle
 from daimon.adapters.discord.embed import without_summary_line
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.tool_confirmation import build_confirmation_view
+from daimon.adapters.discord.views import CancelView
 from daimon.core.confirmation import ConfirmationPrompt
+from daimon.core.discord_card import component_text
 from daimon.core.posted_controls.confirmation import (
     ConfirmationCardState,
     build_confirmation_card,
@@ -84,6 +86,14 @@ def preview(
     )
 
 
+def _shown(write: dict[str, object]) -> str:
+    """What a send or edit shows: its text, or its card's text."""
+    view = write.get("view")
+    if isinstance(view, discord.ui.LayoutView):
+        return "\n".join(component_text(view.to_components()))
+    return str(write.get("content") or "")
+
+
 @dataclass(frozen=True)
 class MessageRef:
     id: int = 42
@@ -105,8 +115,7 @@ class Posts:
         return self.ref
 
     def lifecycle(self) -> DiscordTurnLifecycle:
-        cancel = discord.ui.View()
-        cancel.add_item(discord.ui.Button(label="Cancel"))
+        cancel = CancelView(allowed_user_id=1, cancel=asyncio.Event())
         return DiscordTurnLifecycle(
             send=self.send,
             edit=self.edit,
@@ -237,12 +246,16 @@ async def test_actual_terminal_callbacks_retire_provider_progress_card(
         await lifecycle.on_terminal_success(state)
     assert lifecycle._terminal
     assert lifecycle._state.cost_str is None
-    assert posts.edited and posts.edited[-1]["view"] is None
+    last = posts.edited[-1]["view"] if posts.edited else None
+    assert isinstance(last, discord.ui.LayoutView), "the card ends as a card"
+    assert not any(isinstance(item, discord.ui.Button) for item in last.walk_children()), (
+        "the finished card has no Stop"
+    )
     before = (len(posts.sent), len(posts.edited))
     await lifecycle.on_provider_event(preview(provider, "late final draft", sequence=2))
     await lifecycle.on_render(state)
     assert before == (len(posts.sent), len(posts.edited)), "a finalized card cannot reopen"
-    rendered = "\n".join(str(row.get("content", "")) for row in posts.sent + posts.edited)
+    rendered = "\n".join(_shown(row) for row in posts.sent + posts.edited)
     if outcome in {"completed", "interrupted"}:
         assert "Actual answer" in rendered
     assert "speculative draft" not in rendered
@@ -349,11 +362,12 @@ async def test_actual_driver_to_discord_surface_finalizes_without_synthetic_mete
         assert not isinstance(final.usage_totals, ProviderUsageTotals)
     assert lifecycle._provider_draft is not None
     assert lifecycle._terminal and lifecycle._state.cost_str is None
-    assert posts.edited[-1]["view"] is None
+    last = posts.edited[-1]["view"]
+    assert isinstance(last, discord.ui.LayoutView)
+    assert not any(isinstance(item, discord.ui.Button) for item in last.walk_children())
     assert any(
-        without_summary_line(row.get("content") or "") == "Actual answer"
-        for row in posts.sent + posts.edited
-    )
+        without_summary_line(row.get("content") or "") == "Actual answer" for row in posts.sent
+    ), "the answer is a plain message of its own"
 
 
 @pytest.mark.parametrize("state", ["pending", "approved", "denied", "expired"])

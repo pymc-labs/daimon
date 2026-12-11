@@ -64,3 +64,18 @@ def test_a_card_is_read_from_its_components() -> None:
     text = canary.words(card)
     assert text == "Daimon couldn't do it.\nRef X", "an error card is a reply, not silence"
     assert not canary.answered(text)
+
+
+def test_the_working_card_as_a_card_is_skipped_not_judged() -> None:
+    """The working card is a card: its text and Stop sit in a container, with no content."""
+    stop = {"type": 1, "components": [{"type": 2, "style": 2, "label": "Stop", "custom_id": "x"}]}
+    text = {"type": 10, "content": f"**Working on it…**{GAP}12s\n> drafting\n-# Haiku 5.5"}
+    card = {
+        "content": "",
+        "flags": 1 << 15,
+        "components": [{"type": 17, "components": [text, {"type": 14}, stop]}],
+    }
+    words = canary.words(card)
+    assert "Stop" not in words, "a button's label is not the card's words"
+    assert canary.in_progress(words)
+    assert not canary.answered(words)

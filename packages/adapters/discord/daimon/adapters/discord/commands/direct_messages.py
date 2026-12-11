@@ -1464,7 +1464,7 @@ class DirectMessageCog(commands.Cog):
                 return await sent.edit(**kwargs)
 
             async def delete(sent: discord.Message) -> None:
-                # A pinged answer is posted below its card, which then goes.
+                # The answer is posted below its card, which then goes.
                 await sent.delete()
 
             pings = admission.shown("dm_completion_pings") and admission.shown("completion_pings")
@@ -1472,8 +1472,7 @@ class DirectMessageCog(commands.Cog):
             card = DiscordTurnLifecycle(
                 send=channel.send,
                 edit=edit,
-                # With no delete a late replacement edits the card, as before the toggle.
-                delete=delete if pings else None,
+                delete=delete,
                 agent_name=admission.display_name(admission.agent.name),
                 model_id=shown_model(admission).id,
                 markup=runtime.turn_deps.markup,

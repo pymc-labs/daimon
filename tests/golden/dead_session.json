@@ -5,7 +5,7 @@
       {
         "channel_id": "199999",
         "delta_usd": "-0.001050",
-        "id": "<id:12>",
+        "id": "<id:13>",
         "idempotency_key": "turn:<id:6>:<id:8>",
         "occurred_at": "<time:epoch+0s>",
         "payment_event_id": null,
@@ -16,7 +16,7 @@
       {
         "channel_id": null,
         "delta_usd": "100.000000",
-        "id": "<id:13>",
+        "id": "<id:14>",
         "idempotency_key": "trial:b11bdbb5-c9e8-5c8a-8ae3-55f8c15ed157",
         "occurred_at": "<time:epoch+0s>",
         "payment_event_id": null,
@@ -64,14 +64,14 @@
         },
         "fresh_start_requested_at": null,
         "github_key_restart_notice": false,
-        "id": "<id:15>",
+        "id": "<id:16>",
         "identity_fingerprint": "8639abaf0d0c210bba6d386caf80206edc6850cc593c508e5dedbab409c5ec34",
         "ma_agent_id": "<id:1>",
         "ma_session_id": "<id:6>",
         "mutable_fingerprint": "4095edf754051cfcb314c64fa5fe8e77959e78aa96ae5dadda8d54d77a735f43",
         "pending_unsaved_work": null,
         "platform": "discord",
-        "predecessor_id": "<id:16>",
+        "predecessor_id": "<id:17>",
         "replaced_by_id": null,
         "seal_ids": [
           "200000"
@@ -94,7 +94,7 @@
         "effective_config": null,
         "fresh_start_requested_at": null,
         "github_key_restart_notice": false,
-        "id": "<id:16>",
+        "id": "<id:17>",
         "identity_fingerprint": null,
         "ma_agent_id": "<id:1>",
         "ma_session_id": "<id:5>",
@@ -102,7 +102,7 @@
         "pending_unsaved_work": null,
         "platform": "discord",
         "predecessor_id": null,
-        "replaced_by_id": "<id:15>",
+        "replaced_by_id": "<id:16>",
         "seal_ids": null,
         "status": "dead",
         "tenant_id": "b11bdbb5-c9e8-5c8a-8ae3-55f8c15ed157",
@@ -110,7 +110,7 @@
         "transfer_file_id": null,
         "transfer_kind": null,
         "updated_at": "<time:epoch+0s>",
-        "watermark_message_id": "<id:17>"
+        "watermark_message_id": "<id:18>"
       }
     ],
     "turn_outcomes": [
@@ -125,7 +125,7 @@
         "duration_ms": 0,
         "ended_at": "<time:epoch+0s>",
         "error_class": null,
-        "id": "<id:14>",
+        "id": "<id:15>",
         "input_tokens": 100,
         "model_calls": 1,
         "model_ids": [
@@ -156,7 +156,7 @@
         "cache_read_input_tokens": 0,
         "channel_id": "199999",
         "event_id": "<id:8>",
-        "id": "<id:11>",
+        "id": "<id:12>",
         "input_tokens": 100,
         "managed_session_id": "<id:6>",
         "model": "claude-sonnet-4-6",
@@ -432,19 +432,34 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
           "view": [
             {
+              "accent_color": null,
               "components": [
                 {
-                  "custom_id": "<id:3>",
-                  "disabled": false,
-                  "label": "Stop",
-                  "style": 2,
-                  "type": 2
+                  "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
+                  "type": 10
+                },
+                {
+                  "divider": true,
+                  "spacing": 1,
+                  "type": 14
+                },
+                {
+                  "components": [
+                    {
+                      "custom_id": "<id:3>",
+                      "disabled": false,
+                      "label": "Stop",
+                      "style": 2,
+                      "type": 2
+                    }
+                  ],
+                  "type": 1
                 }
               ],
-              "type": 1
+              "spoiler": false,
+              "type": 17
             }
           ]
         },
@@ -685,9 +700,21 @@
           "allowed_mentions": {
             "parse": []
           },
-          "content": "-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
+          "content": null,
           "embeds": [],
-          "view": null
+          "view": [
+            {
+              "accent_color": null,
+              "components": [
+                {
+                  "content": "Done.",
+                  "type": 10
+                }
+              ],
+              "spoiler": false,
+              "type": 17
+            }
+          ]
         },
         "receiver": {
           "id": "42"
@@ -697,17 +724,29 @@
       "result": null
     },
     {
-      "operation": "edit",
+      "operation": "send",
       "payload": {
         "args": [],
         "kwargs": {
           "allowed_mentions": {
             "parse": []
           },
-          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left",
-          "embeds": [],
-          "view": null
+          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
         },
+        "receiver": {
+          "id": "200000"
+        }
+      },
+      "platform": "platform_client",
+      "result": {
+        "message_id": "<id:11>"
+      }
+    },
+    {
+      "operation": "delete",
+      "payload": {
+        "args": [],
+        "kwargs": {},
         "receiver": {
           "id": "42"
         }

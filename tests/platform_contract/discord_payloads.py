@@ -3,7 +3,8 @@
 Each payload is the REST body for `POST /channels/{id}/messages`, serialized the way
 discord.py sends it (`view.to_components()`). Every card of Daimon's own is a Components
 V2 container with no accent colour: it carries the `IS_COMPONENTS_V2` flag and no
-`content` or `embeds`. The turn card and the answer stay plain message text.
+`content` or `embeds`. The turn card is one too, with Stop inside while it works; the
+answer stays plain message text.
 
 Not covered: modals, which Discord accepts only as an interaction response and so cannot be
 posted to a channel (the repo's `scripts/lint_discord_modals.py` covers them statically), and
@@ -45,8 +46,15 @@ def _stop_view() -> Any:
     return CancelView(allowed_user_id=1, cancel=asyncio.Event(), turn_id=uuid.uuid4())
 
 
+def _finished_card(text: str) -> dict[str, Any]:
+    """A finished turn card: its text in a card, with no controls."""
+    from daimon.adapters.discord.card import card_view
+
+    return _layout_body(card_view(text))
+
+
 def _turn_text(phase: str, **fields: Any) -> str:
-    """The turn card's message text: it becomes the answer, so it stays plain text."""
+    """The turn card's text, which its card shows."""
     from daimon.adapters.discord.embed import card_content, to_embed_data
     from daimon.core.turn.card_state import CardState, TurnPhase
 
@@ -58,7 +66,7 @@ def _turn_text(phase: str, **fields: Any) -> str:
 
 @entry("stop_button_view", "discord", "message")
 def stop_button_view() -> Any:
-    return call_in_event_loop(lambda: _classic_body(view=_stop_view()))
+    return call_in_event_loop(lambda: _layout_body(_stop_view()))
 
 
 @entry("turn_card_working_with_stop", "discord", "message")
@@ -70,17 +78,19 @@ def turn_card_working_with_stop() -> Any:
         text_preview="Preview text.",
         cost_str="$0.04",
     )
-    return call_in_event_loop(lambda: _classic_body(content=text, view=_stop_view()))
+    return call_in_event_loop(lambda: _layout_body(_stop_view().show(text)))
 
 
 @entry("turn_card_done", "discord", "message")
 def turn_card_done() -> Any:
-    return _classic_body(content=_turn_text("DONE", cost_str="$0.04"))
+    return call_in_event_loop(lambda: _finished_card(_turn_text("DONE", cost_str="$0.04")))
 
 
 @entry("turn_card_error", "discord", "message")
 def turn_card_error() -> Any:
-    return _classic_body(content=_turn_text("ERROR", error_reason="rate limited"))
+    return call_in_event_loop(
+        lambda: _finished_card(_turn_text("ERROR", error_reason="rate limited"))
+    )
 
 
 @entry("help_view_v2", "discord", "message")
