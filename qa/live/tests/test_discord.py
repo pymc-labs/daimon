@@ -466,6 +466,15 @@ def test_unpriced_model_preserves_larger_rounded_footer_cost(
     usage = backend.usage(turn)
     assert usage.models == ["claude-haiku-4-5-20251001"]
     assert usage.usd == 0.5 and usage.source == "turn_outcomes+footer_rounded"
+    # The plain summary line counts; spend quoted in the answer does not.
+    gap = "\u2003\u2003"
+    turn.messages = [
+        {"content": "It cost $9 used before."},
+        {"content": f"Answer\n-# Haiku{gap}12s{gap}$0.500 used{gap}$8.00 left"},
+    ]
+    assert backend.usage(turn).usd == 0.5
+    turn.messages = [{"content": "It cost $9 used before."}]
+    assert backend.usage(turn).usd is None
     ledger.reserve("rounded", 0.1)
     ledger.receipt("rounded", [usage], 0.1)
     receipt = json.loads(ledger.path.read_text())
@@ -1118,6 +1127,15 @@ def test_component_only_progress_retains_unknown_state_instead_of_inventing_work
     with suppress(WatchTimeout):
         backend.collect(turn, 0.1)
     assert turn.progress_text_history[0]["classification"] == "component_state_unknown"
+    # A flagged V2 card the driver reads (a notice) is a known state, not progress;
+    # one the driver cannot read ("empty") stays unknown.
+    driver.current[0]["flags"] = 1 << 15
+    for verdict, history in (("card", []), ("empty", ["component_state_unknown"])):
+        driver.classify = lambda message, verdict=verdict: verdict  # type: ignore[method-assign]
+        turn = Turn(1, "trigger", "parent", utcnow())
+        with suppress(WatchTimeout):
+            backend.collect(turn, 0.1)
+        assert [row["classification"] for row in turn.progress_text_history] == history
 
 
 class SharedThread:

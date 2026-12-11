@@ -9,10 +9,23 @@ from typing import TYPE_CHECKING
 from qa.live.errors import redact
 from qa.live.report import Result
 from qa.live.schema import CatalogScenario
-from qa.live.types import Backend, Check, Pending, objects, utcnow
+from qa.live.types import Backend, Check, Message, Pending, component_text, objects, utcnow
 
 if TYPE_CHECKING:
     from qa.live.runner import Executor
+
+
+RESTART_TITLE = "Daimon restarted before this request finished."
+
+
+def is_restart_card(message: Message) -> bool:
+    """The card a restarted worker leaves: a V2 card titled ``### ...``, or an old embed."""
+    return any(
+        embed.get("title") == RESTART_TITLE for embed in objects(message.get("embeds"))
+    ) or any(
+        block.split("\n", 1)[0].removeprefix("### ").strip() == RESTART_TITLE
+        for block in component_text(message)
+    )
 
 
 def finish_observation(result: Result, backend: Backend) -> None:
@@ -24,10 +37,7 @@ def finish_observation(result: Result, backend: Backend) -> None:
         return
     for turn in result.turns:
         for message in turn.messages:
-            if any(
-                embed.get("title") == "Daimon restarted before this request finished."
-                for embed in objects(message.get("embeds"))
-            ):
+            if is_restart_card(message):
                 observation.events.append(
                     {
                         "event": "restart_card",
@@ -36,6 +46,7 @@ def finish_observation(result: Result, backend: Backend) -> None:
                         "thread_id": turn.thread_id,
                         "timestamp": message.get("edited_timestamp") or message.get("timestamp"),
                         "embeds": message.get("embeds"),
+                        "components": message.get("components"),
                         "affects_turn": True,
                     }
                 )
