@@ -29,7 +29,6 @@ from .test_meetings_source import (
     HELD,
     NOW,
     OTHER,
-    URL,
     FakeRecorder,
     Meet,
     clock,
@@ -322,9 +321,7 @@ async def _recording(world: World, monkeypatch: pytest.MonkeyPatch) -> _Recordin
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     await _near_its_end(world)
-    return _Recording(
-        fake, tokens, Recorders(world.sessions, http, url=URL, timeout_s=5.0, clock=clock)
-    )
+    return _Recording(fake, tokens, Recorders(world.sessions, http, timeout_s=5.0, clock=clock))
 
 
 async def _near_its_end(world: World) -> None:

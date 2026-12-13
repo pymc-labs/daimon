@@ -25,11 +25,13 @@ from daimon.adapters.history_sync.meetings_source import (
 )
 from daimon.adapters.history_sync.recorder import (
     RECONNECT,
+    RECORDER_URL,
     RENEWING,
     Connection,
     RateLimited,
     ReconnectNeeded,
     RecorderError,
+    Recorders,
     RenewalBusy,
     SignIn,
     SignInMissing,
@@ -45,8 +47,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 NOW = datetime(2026, 4, 1, 9, 0, tzinfo=UTC)
-URL = "https://recorder.example.test/mcp"
-TOKEN_URL = "https://auth.example.test/token"
+URL = RECORDER_URL
+TOKEN_URL = "https://auth.bluedothq.com/token"
 HELD = "col-a"
 OTHER = "col-b"
 
@@ -994,6 +996,49 @@ async def test_no_saved_sign_in_ends_the_pass_quietly(
     assert result.failed == "no_sign_in" and fake.calls == []
     with pytest.raises(SignInMissing):
         await signin.access()
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "http://app.bluedothq.com/api/v1/mcp",
+        "https://recorder.example.test/mcp",
+        "https://app.bluedothq.com.example.test/mcp",
+        "https://evilbluedothq.com/mcp",
+        "https://app.bluedothq.com:8443/mcp",
+        "https://user@app.bluedothq.com/mcp",
+    ],
+    ids=["plain-http", "another-host", "suffixed-host", "lookalike", "another-port", "userinfo"],
+)
+async def test_the_sign_in_s_secrets_go_to_the_recorder_s_https_hosts_alone(
+    home: Home, monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    """A call anywhere but HTTPS to the recorder's domain is refused before the bearer
+    token is put on it. A saved sign-in whose `token_url` is anywhere else is one Daimon
+    can't use: when it next needs renewing no refresh token is sent, the renewal mark is
+    cleared, and it is marked as needing connecting again, once."""
+    fake = FakeRecorder(meetings={"m1": Meet(HELD)})
+    api = Connection(
+        httpx.AsyncClient(transport=httpx.MockTransport(fake.handler)),
+        address,
+        StubSignIn(),  # pyright: ignore[reportArgumentType]
+        5.0,
+    )
+    result = await run(FakeStore(), fake, api=api)
+    assert result.failed == "recorder_failed" and fake.calls == []
+
+    await home.put(saved("old-a", "old-r", 0.5) | {"token_url": address})
+    signin, seen = sign_in(home, renewal, monkeypatch)
+    with pytest.raises(ReconnectNeeded):
+        await signin.access()
+    kept = await home.values()
+    assert seen == [] and RENEWING not in kept and kept[RECONNECT] is True
+    # The next pass reads "connect again" from the saved sign-in: no claim, no call.
+    with pytest.raises(ReconnectNeeded):
+        await signin.access()
+    assert seen == [] and await home.values() == kept
+    with pytest.raises(ValueError):
+        Recorders(home.sessions, httpx.AsyncClient(follow_redirects=True), timeout_s=5.0)
 
 
 async def test_a_pass_renews_through_the_copy_key_and_uses_the_new_token(

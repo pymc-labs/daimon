@@ -202,10 +202,8 @@ pages and
 [`DAIMON_HISTORY_SYNC__MEETING_READS_PER_PASS`](configuration.md#daimon_history_sync__meeting_reads_per_pass)
 meetings. A copied meeting is read again a day after its last read, as the passes reach it.
 
-The sign-in's token goes to the address in
-[`DAIMON_HISTORY_SYNC__RECORDER_URL`](configuration.md#daimon_history_sync__recorder_url),
-whatever host it names. When the recorder refuses it, copying stops and `history_status`
-says the recorder needs connecting again.
+The sign-in's tokens go only to the recorder's own HTTPS hosts. When the recorder refuses
+it, copying stops and `history_status` says the recorder needs connecting again.
 
 A meeting moved or made private leaves its old collection's search once the listing reads
 its page, even when reading that page's meetings fails. A deleted meeting leaves when the

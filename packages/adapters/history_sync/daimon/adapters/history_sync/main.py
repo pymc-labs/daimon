@@ -104,16 +104,8 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
         allow_plaintext=settings.crypto.allow_plaintext,
     )
-    recorder_http = None
-    recorders = None
-    if sync.recorder_url.strip():
-        recorder_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.recorder_timeout_s))
-        recorders = Recorders(
-            sessions,
-            recorder_http,
-            url=sync.recorder_url.strip(),
-            timeout_s=sync.recorder_timeout_s,
-        )
+    recorder_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.recorder_timeout_s))
+    recorders = Recorders(sessions, recorder_http, timeout_s=sync.recorder_timeout_s)
     posts_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.posts_timeout_s))
     company_page = CompanyPage(posts_http, version=sync.posts_api_version.strip())
     worker = HistorySync(
@@ -145,8 +137,7 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         await discord.aclose()
         if meaning is not None:
             await meaning.aclose()
-        if recorder_http is not None:
-            await recorder_http.aclose()
+        await recorder_http.aclose()
         await posts_http.aclose()
         await writer.dispose()
         await engine.dispose()
