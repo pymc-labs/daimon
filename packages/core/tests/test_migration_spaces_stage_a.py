@@ -9,6 +9,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -100,12 +101,23 @@ def _upgrade_in_this_transaction() -> None:
     MIGRATION.build_indexes(concurrently=False)
 
 
-async def _migrated(db_session: AsyncSession) -> None:
+# The later migration that replaces this one's room-pin function bodies. The pin tests run on
+# both: with no named Space, a workspace behaves exactly as before it.
+LATER = load_migration("named_space_pins_stay")
+THEN = pytest.mark.parametrize(
+    "then", [(), (LATER,)], ids=["spaces_stage_a", "named_space_pins_stay"]
+)
+
+
+async def _migrated(db_session: AsyncSession, *, then: tuple[ModuleType, ...] = ()) -> None:
     """The schema as the migration leaves it: the models' schema has its tables and
-    columns but none of its triggers, so take them away and put them back."""
+    columns but none of its triggers, so take them away and put them back. `then`: later
+    migrations run after it, in order."""
     connection = await db_session.connection()
     await connection.run_sync(_run(MIGRATION.downgrade))
     await connection.run_sync(_run(_upgrade_in_this_transaction))
+    for later in then:
+        await connection.run_sync(_run(later.upgrade))
 
 
 async def _with_triggers(db_session: AsyncSession) -> str:
@@ -179,11 +191,12 @@ async def test_every_agent_keyed_table_with_a_space_key_has_its_fill_trigger(
     assert all(tgtype & 7 == 7 for _, _, tgtype in rows), "BEFORE INSERT, for each row"
 
 
+@THEN
 async def test_with_no_workspace_prepared_writes_keep_today_s_shape(
-    db_session: AsyncSession,
+    db_session: AsyncSession, then: tuple[ModuleType, ...]
 ) -> None:
     before = await make_tenant(db_session, workspace_id="g-1")
-    await _migrated(db_session)
+    await _migrated(db_session, then=then)
     after = await make_tenant(db_session, workspace_id="g-2")
     spaces = await _all(db_session, "SELECT id, tenant_id, kind FROM spaces ORDER BY label, id")
     assert sorted(spaces) == sorted(
@@ -211,10 +224,12 @@ async def test_with_no_workspace_prepared_writes_keep_today_s_shape(
     assert await _all(db_session, "SELECT * FROM space_rooms") == []
 
 
-async def _prepared(db_session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+async def _prepared(
+    db_session: AsyncSession, *, then: tuple[ModuleType, ...] = ()
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
     """A prepared workspace whose `helper` agent was given a room set: (tenant, agent, set)."""
     tenant = await make_tenant(db_session)
-    await _migrated(db_session)
+    await _migrated(db_session, then=then)
     agent, room_set = uuid.uuid4(), room_set_id(tenant.id, "helper")
     for sql in (
         "INSERT INTO spaces (id, tenant_id, kind, label, pinned_agent_name)"
@@ -269,10 +284,11 @@ async def test_a_grant_written_by_space_records_no_app_mode_for_its_stand_in(
     ], "the agent is filled before the visibility trigger reads it, and a stand-in is no agent"
 
 
+@THEN
 async def test_pins_made_by_any_release_keep_a_prepared_workspace_s_rooms(
-    db_session: AsyncSession,
+    db_session: AsyncSession, then: tuple[ModuleType, ...]
 ) -> None:
-    tenant, _, _ = await _prepared(db_session)
+    tenant, _, _ = await _prepared(db_session, then=then)
     late, late_set = uuid.uuid4(), room_set_id(tenant, "late")
     for sql in (
         "INSERT INTO space_move_agents (tenant_id, agent_uuid, agent_name, ma_agent_id)"
@@ -549,10 +565,11 @@ async def test_both_keys_stay_in_step_for_older_and_newer_writers(
         assert write.pair(kept) == (other, set_b), "a Space named for the place stays"
 
 
+@THEN
 async def test_the_triggers_read_and_write_the_migrated_schema_whatever_the_search_path(
-    db_session: AsyncSession,
+    db_session: AsyncSession, then: tuple[ModuleType, ...]
 ) -> None:
-    tenant, agent, room_set = await _prepared(db_session)
+    tenant, agent, room_set = await _prepared(db_session, then=then)
     schema = await _one(db_session, "SELECT quote_ident(current_schema())")
     path = await _one(db_session, "SHOW search_path")
     # `public` holds the same tables and functions, migrated to head, without these rows.
