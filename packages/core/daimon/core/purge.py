@@ -130,7 +130,7 @@ from anthropic import APIError, AsyncAnthropic
 from daimon.core import platform_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.erasure import ERASABLE, Principal, Subject
+from daimon.core.erasure import ERASABLE, Principal, subject_of
 from daimon.core.errors import UserFacingError
 from daimon.core.ma import SessionDeletionReport, delete_sessions_for_account
 from daimon.core.memory_resource import (
@@ -364,10 +364,10 @@ async def _purge_account_transaction(
     await privacy_deletes_store.lock_account(session, account_id=account_id)
     watches_count = await watches_store.delete_for_account(session, account_id=account_id)
     await security_audit_store.erase_account_for_privacy(session, account_id=account_id)
-    cli_list = await identity_store.list_cli_principals_for_account(session, account_id=account_id)
-    pp_list = await identity_store.list_platform_principals_for_account(
-        session, account_id=account_id
-    )
+    # Who the person is, read once before anything goes: the account pass gets it whole,
+    # though the principal passes and earlier entries remove parts of it.
+    subject = await subject_of(session, account_id)
+    cli_list, pp_list = list(subject.cli), list(subject.platform)
     # The erasure locks, after the account lock above: from here no mux writer of this
     # account or its principals can start, and those already running have finished.
     await mux_erasure_store.lock_for_erasure(
@@ -408,7 +408,6 @@ async def _purge_account_transaction(
     # What the principal passes left: account-keyed rows, and rows keyed by any of the
     # account's platform users (a vote cast before the account existed). All of them
     # reference accounts.id, so they go before the account row.
-    subject = Subject(account_id, tuple(cli_list), tuple(pp_list))
     counts = {e.key: await e.account(session, subject) for e in ERASABLE if e.account}
     # An admin's account id stays in the DM settings they set; the settings are the workspace's.
     await dm_access_store.clear_setter(session, setter=str(account_id))

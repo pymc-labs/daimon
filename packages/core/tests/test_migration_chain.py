@@ -194,6 +194,7 @@ AFTER_MERGE_COLUMNS = {
     ("routines", "last_problem_claim_at"),
     ("lead_intake_executions", "workflow_run_id"),
     ("lead_intake_executions", "routine_id"),
+    ("lead_intake_executions", "routine_revision"),
     ("compute_tasks", "wait_until"),
     ("compute_sessions", "wake_turns"),
     ("mcp_tokens", "renewal_root"),

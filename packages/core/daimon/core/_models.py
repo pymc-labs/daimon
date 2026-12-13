@@ -5626,6 +5626,8 @@ class LeadIntakeExecution(Base):
     workflow_run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("workflow_runs.id", ondelete="CASCADE")
     )
+    #: `mcp_identity.routine_revision` of the routine as its fire claimed it; a routine's only.
+    routine_revision: Mapped[str | None]
 
 
 class LeadOpportunityRecord(Base):

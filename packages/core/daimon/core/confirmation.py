@@ -48,6 +48,7 @@ from daimon.core.tool_safety import (
     COMPUTE_APPROVAL_TOOLS,
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
+    INTEGRATION_CONFIRMED_TOOLS,
     PUBLISH_TOOLS,
     REACH_APPROVAL_TOOLS,
     WATCH_APPROVAL_TOOLS,
@@ -870,6 +871,7 @@ def confirmed_tools_for_turn(deps: TurnDeps) -> frozenset[str]:
         | frozenset(CARDED_TOOLS)
         | REACH_APPROVAL_TOOLS
         | DELETE_APPROVAL_TOOLS
+        | INTEGRATION_CONFIRMED_TOOLS
         | backend_switch_tools(enabled=deps.backend_selection_enabled)
         | microsoft_send_tools(enabled=deps.microsoft_send, tool_safety_on=deps.tool_safety.enabled)
     )

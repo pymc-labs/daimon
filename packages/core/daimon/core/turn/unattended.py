@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.authz import AgentRef, Subject
     from daimon.core.membership import MembershipResolver
+    from daimon.core.routine_approval import ApprovalCheck
     from daimon.core.routine_sandbox import RoutineSandbox
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.turn.admission import Admission
@@ -383,6 +384,7 @@ def unattended_posture(
     relay_token: RelayToken | None = None,
     step_tools: StepTools | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approval: ApprovalCheck | None = None,
 ) -> PolicyApproval:
     """How an unattended turn on `session` answers its pauses.
 
@@ -397,6 +399,7 @@ def unattended_posture(
     can be opted in. `owner_tools` are protected tools whose owner a verified rule counts
     as present (`compute_sessions.agent_chat_owner`); every deny and ask still decides
     them, and the session keeps asking on each, so this posture sees every call.
+    `routine_approval` is a routine fire's approved writes (`daimon.core.routine_approval`).
     """
     posture = PolicyApproval(
         decide=unattended_decider(
@@ -417,6 +420,7 @@ def unattended_posture(
             else None,
             daimon_rules=True,
             owner_tools=owner_tools,
+            routine_approval=routine_approval,
             annotations_for=annotations_for
             or session_annotations(
                 policy,

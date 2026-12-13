@@ -7,11 +7,11 @@ or destination gives the routine a new revision, and the old approval no longer 
 A routine holds at most one live approval per tool (a partial unique index); approving it
 again marks the earlier one removed.
 
-The approval port asks `live_approval`; the rewording step moves approvals to a reworded
-routine's revision (`move_revision`); the cutover's importer copies the source system's
-approvals (`approve` with `imported_from`, safe to run again). Approval checks, imports and
-rewording have no callers yet; the privacy preview and erasure already count and clear the
-table (`daimon.core.erasure`).
+A fire's tool call asks `fire_approval` (`daimon.core.routine_approval`), one decision under
+the routine's row lock; the rewording step moves approvals to a reworded routine's revision
+(`move_revision`); the cutover's importer copies the source system's approvals (`approve`
+with `imported_from`, safe to run again). Imports and rewording have no callers yet; the
+privacy preview and erasure already count and clear the table (`daimon.core.erasure`).
 
 Every change to a routine's approvals first locks the routine's row, so two changes to one
 routine run one after the other. Every function runs in the caller's session and transaction.
@@ -20,13 +20,15 @@ routine run one after the other. Every function runs in the caller's session and
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, cast
 
 from daimon.core._models import Routine, RoutineToolApproval
 from daimon.core.errors import StoreError
+from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.lead_intake import fire_revision
 from sqlalchemy import ColumnElement, CursorResult, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -91,6 +93,38 @@ async def live_approval(
         )
     )
     return _of(row) if row is not None else None
+
+
+async def fire_approval(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    execution_id: uuid.UUID,
+    tool: str,
+    revision_of: Callable[[RoutineRow], str],
+) -> RoutineApproval | None:
+    """The approval a live fire of the routine may use for `tool`; None: not approved.
+
+    One decision under the routine's row lock (FOR SHARE, held to the end of the caller's
+    transaction): the fire's grant names the revision it started under, the routine is still
+    enabled at that revision (`revision_of` the locked row), and an approval names that
+    revision and who gave it. An edit, an approval or a withdrawal of this routine waits for
+    the decision, so none lands between its reads."""
+    orm = await session.scalar(
+        select(Routine)
+        .where(Routine.id == routine_id, Routine.tenant_id == tenant_id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    if orm is None or not orm.enabled:
+        return None
+    started = await fire_revision(session, tenant_id, routine_id, execution_id)
+    if started is None or revision_of(RoutineRow.model_validate(orm)) != started:
+        return None
+    return await live_approval(
+        session, tenant_id=tenant_id, routine_id=routine_id, tool=tool, routine_revision=started
+    )
 
 
 async def _lock_routine(session: AsyncSession, tenant_id: uuid.UUID, routine_id: uuid.UUID) -> None:

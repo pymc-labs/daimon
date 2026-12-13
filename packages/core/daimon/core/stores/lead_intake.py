@@ -1114,6 +1114,7 @@ async def _grant(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: UUID,
     lifetime_s: float,
+    routine_revision: str | None = None,
     **holder: UUID,
 ) -> AsyncIterator[UUID]:
     """A grant row for `holder` (a routine or a workflow run) while the block runs."""
@@ -1124,6 +1125,7 @@ async def _grant(
                 tenant_id=tenant_id,
                 id=identity,
                 expires_at=datetime.now(UTC) + timedelta(seconds=lifetime_s),
+                routine_revision=routine_revision,
                 **holder,
             )
         )
@@ -1146,14 +1148,18 @@ async def routine_execution(
     routine_id: UUID,
     *,
     lifetime_s: float,
+    revision: str | None = None,
 ) -> AsyncIterator[None]:
     """A live grant ends with the scheduler fire, including cancellation.
 
     Every fire holds one: lead intake tools and `report_routine_problem` check it
     (`execution_is_active`). `lifetime_s` is the fire's own outer bound, so a grant
     a dead process left behind expires no later than its fire would have been stopped.
+    `revision` is the routine's revision as the fire claimed it (`fire_revision`).
     """
-    async with _grant(sessions, tenant_id, lifetime_s, routine_id=routine_id) as identity:
+    async with _grant(
+        sessions, tenant_id, lifetime_s, routine_revision=revision, routine_id=routine_id
+    ) as identity:
         token = current_intake_execution.set((routine_id, identity))
         try:
             yield
@@ -1199,6 +1205,17 @@ async def execution_is_active(
 ) -> bool:
     row = await session.get(LeadIntakeExecution, (tenant_id, execution_id))
     return row is not None and row.routine_id == routine_id and row.expires_at > datetime.now(UTC)
+
+
+async def fire_revision(
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
+) -> str | None:
+    """The routine revision a live fire of `routine_id` started under; None when the grant
+    is gone, expired, another's, or recorded none."""
+    row = await session.get(LeadIntakeExecution, (tenant_id, execution_id))
+    if row is None or row.routine_id != routine_id or row.expires_at <= datetime.now(UTC):
+        return None
+    return row.routine_revision
 
 
 async def workflow_execution_is_active(

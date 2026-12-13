@@ -939,6 +939,7 @@ async def run_turn_impl(
             session_relay_token,
             tenant_relay_catalogues,
         )
+        from daimon.core.routine_approval import approval_for
 
         posture = unattended_posture(
             tool_safety,
@@ -952,6 +953,21 @@ async def run_turn_impl(
             entry_point=entry_point,
             routine_sandbox_tools=sandbox_tools,
             step_tools=step_tools,
+            # A routine's approved writes run, for the revision this fire started under;
+            # any other refuses as before.
+            routine_approval=approval_for(
+                session_factory,
+                tenant_id=tenant_id,
+                routine_id=routine_id,
+                execution_id=fire[1],
+            )
+            if entry_point == "routine"
+            and routine_id is not None
+            and session_factory is not None
+            and fire is not None
+            and not isinstance(fire, WorkflowExecution)
+            and fire[0] == routine_id
+            else None,
             # A signed relay server is read as this run, with a twin of the relay
             # credential its session mounts.
             relays=None

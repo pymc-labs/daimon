@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
-from contextlib import AbstractAsyncContextManager
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
@@ -59,6 +59,9 @@ _NOTICES: set[asyncio.Task[None]] = set()
 #: (`_record_cut_unless_given_back`). Past both, two log lines are what is left.
 SLOT_RELEASE_TIMEOUT_S: Final = 1.0
 CUT_RECORD_TIMEOUT_S: Final = 1.0
+#: How long a fire waits to read its routine's revision before it fires with none
+#: (`RoutineFireStore._claimed_revision`): one lookup by key, outside the turn's own bound.
+REVISION_READ_S: Final = 1.0
 
 
 def starts_streak(row: RoutineRow, reason: str) -> bool:
@@ -248,7 +251,41 @@ class RoutineFireStore:
         self._record, self._heal = record, heal
 
     def execution(self, lifetime_s: float) -> AbstractAsyncContextManager[None]:
-        return routine_execution(self._sm, self._row.tenant_id, self._row.id, lifetime_s=lifetime_s)
+        return self._execution(lifetime_s)
+
+    @asynccontextmanager
+    async def _execution(self, lifetime_s: float) -> AsyncIterator[None]:
+        """The fire's grant, holding the routine's revision as claimed: its tool calls are
+        placed and approved only while the routine still has it."""
+        async with routine_execution(
+            self._sm,
+            self._row.tenant_id,
+            self._row.id,
+            lifetime_s=lifetime_s,
+            revision=await self._claimed_revision(),
+        ):
+            yield
+
+    async def _claimed_revision(self) -> str | None:
+        """The claimed row's revision, read within `REVISION_READ_S`. It only adds what a
+        fire's tool calls may do, so a read that fails or is slow fires as before with none:
+        that fire is then placed nowhere and uses no approval."""
+        from daimon.core.routine_approval import revision_now
+
+        async def read() -> str:
+            async with self._sm() as session:
+                return await revision_now(session, self._row)
+
+        try:
+            return await asyncio.wait_for(read(), timeout=REVISION_READ_S)
+        except Exception:
+            log.warning(
+                "routine.revision_unread",
+                tenant_id=str(self._row.tenant_id),
+                routine_id=str(self._row.id),
+                exc_info=True,
+            )
+            return None
 
     async def refuse(
         self,

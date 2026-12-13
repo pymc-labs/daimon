@@ -73,6 +73,7 @@ __all__ = [
     "DELETE_APPROVAL_TOOLS",
     "RENAMED_DAIMON_TOOLS",
     "WATCH_APPROVAL_TOOLS",
+    "INTEGRATION_CONFIRMED_TOOLS",
     "WATCH_CONFIRMED_TOOLS",
     "DAIMON_SERVER_NAME",
     "OPEN_TOOL_SAFETY",
@@ -148,6 +149,9 @@ VerdictReason = Literal[
     #: A confirmed write in a run nobody watches, whose owner the agent-chat rule counts as
     #: present (`owner_tools`), after every deny and ask rule had its say.
     "agent_chat_owner",
+    #: A built-in integration's confirmed write in a routine whose approval at its revision
+    #: covers it (`daimon.core.routine_approval`), after every deny and ask rule.
+    "routine_approved",
 ]
 
 
@@ -293,6 +297,10 @@ COMPUTE_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
 #: `confirmation.confirmed_tools_for_tenant` leaves a skipped one out of a turn's set.
 APPROVAL_SKIPPABLE_TOOLS: Final[frozenset[str]] = WATCH_APPROVAL_TOOLS | COMPUTE_APPROVAL_TOOLS
 
+
+#: The built-in integrations' writes that wait for a press (`integration_registry`). Every
+#: session asks on them; a routine runs one only under its approval (`routine_approval`).
+INTEGRATION_CONFIRMED_TOOLS: Final[frozenset[str]] = frozenset(CONFIRMED_INTEGRATION_TOOLS)
 
 #: Asked on every turn: the requester approves a reach over the budget (`daimon.core.outbound`).
 REACH_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"approve_reach"})
@@ -1134,6 +1142,7 @@ def decide_tool_call(
     confirmed_tools: frozenset[str] = frozenset(),
     agent_rule: ResolvedAgentToolRule | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approved: bool = False,
 ) -> ToolVerdict:
     """Provider permission can tighten a host verdict, never grant consent."""
     verdict = _decide_tool_call(
@@ -1145,6 +1154,7 @@ def decide_tool_call(
         confirmed_tools=confirmed_tools,
         agent_rule=agent_rule,
         owner_tools=owner_tools,
+        routine_approved=routine_approved,
     )
     if call.permission == "deny":
         return ToolVerdict(outcome="deny", effect=verdict.effect, reason="agent_rule_deny")
@@ -1173,6 +1183,7 @@ def _decide_tool_call(
     confirmed_tools: frozenset[str] = frozenset(),
     agent_rule: ResolvedAgentToolRule | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approved: bool = False,
 ) -> ToolVerdict:
     """Decide one blocked call.
 
@@ -1195,6 +1206,10 @@ def _decide_tool_call(
     `owner_tools` are daimon's own confirmed tools whose owner a verified rule counts as
     present in a run nobody watches (`compute_sessions.agent_chat_owner`). Such a call is
     decided by `_owner_verdict`, with the policy on or off.
+
+    `routine_approved` says a routine's approval at its revision covers the call
+    (`daimon.core.routine_approval`). It counts only for a built-in integration's confirmed
+    write in a run nobody watches, which `_owner_verdict` then decides as for an owner.
     """
     trusted = call.server_name is not None and call.server_name in trusted_servers
     if (
@@ -1219,6 +1234,16 @@ def _decide_tool_call(
         )
     ):
         return _owner_verdict(policy, call, agent_rule)
+    if (
+        not attended
+        and routine_approved
+        and trusted
+        and call.tool_name in CONFIRMED_INTEGRATION_TOOLS
+        and _confirmed_daimon_write(
+            call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
+        )
+    ):
+        return _owner_verdict(policy, call, agent_rule, allowed="routine_approved")
     trusted_rule = agent_rule if trusted and policy.enabled and policy.agent_rules else None
     if trusted_rule is not None and trusted_rule.rule == "deny":
         confirmed = _confirmed_daimon_write(
@@ -1323,7 +1348,11 @@ def _decide_tool_call(
 
 
 def _owner_verdict(
-    policy: ToolSafetyPolicy, call: ToolCall, agent_rule: ResolvedAgentToolRule | None
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    agent_rule: ResolvedAgentToolRule | None,
+    *,
+    allowed: VerdictReason = "agent_chat_owner",
 ) -> ToolVerdict:
     """A confirmed write in a run nobody watches whose owner a verified rule counts as
     present (`owner_tools`), with the policy on or off. It stays a write through every
@@ -1334,7 +1363,7 @@ def _owner_verdict(
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_deny")
     if agent_rule is not None and agent_rule.rule == "ask":
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_ask")
-    return ToolVerdict(outcome="allow", effect="write", reason="agent_chat_owner")
+    return ToolVerdict(outcome="allow", effect="write", reason=allowed)
 
 
 def toolset_permission_policy(

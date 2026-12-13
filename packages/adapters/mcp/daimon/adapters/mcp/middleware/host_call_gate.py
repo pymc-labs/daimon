@@ -167,6 +167,7 @@ class HostCallGate:
         does a call that only an agent tool rule sent here, where the rule allows it."""
         from daimon.adapters.mcp.tools._own_card import post_own_card
         from daimon.core.confirmation import reach_title
+        from daimon.core.routine_approval import approval_for
         from daimon.core.turn.approvals import (
             origin_rule_lookup,
             read_error_verdict,
@@ -239,6 +240,18 @@ class HostCallGate:
                 also_urls={DAIMON_SERVER_NAME: self._server},
             ),
         )
+        # A routine's fire signed this credential: its approved writes run unattended.
+        routine_approved = (
+            not origin.attended
+            and identity.routine_id is not None
+            and identity.execution_id is not None
+            and await approval_for(
+                self._runtime.session_factory,
+                tenant_id=identity.tenant_id,
+                routine_id=identity.routine_id,
+                execution_id=identity.execution_id,
+            )(call)
+        )
         verdict = await tool_call_verdict(
             policy,
             call,
@@ -247,6 +260,7 @@ class HostCallGate:
             # As a chat turn's (`confirmed_tools_for_turn`): a reach and a delete always ask.
             confirmed_tools=protected_tools(policy) | {"approve_reach"} | DELETE_APPROVAL_TOOLS,
             agent_rule=rule,
+            routine_approved=routine_approved,
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=origin.attended)
