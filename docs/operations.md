@@ -75,14 +75,10 @@ those tables.
 
 ## Deploy without dropping turns
 
-When a worker stops, it refuses new mentions and waits up to 60 seconds for
-turns in progress. After that it cancels what is left and allows five seconds
-for cleanup. Cancelling ends only this process's delivery. The provider
-session stays recoverable, not abandoned: the next process delivers the answer
-if the session finished, or marks the card interrupted and stops the session.
-
-In your Compose files, set `stop_grace_period: 90s` on Discord, Slack, Teams
-and the scheduler. Recreate with a CLI timeout above that:
+Compose gives workers 90 seconds to stop. They refuse new mentions, wait up
+to 60 seconds for active turns, then cancel remaining deliveries. On restart
+Daimon recovers finished answers or marks interrupted cards. Allow extra
+time when recreating services.
 
 ```bash
 docker compose up -d --remove-orphans --timeout 95
@@ -98,16 +94,21 @@ avoid the gap, start the new container beside the old one:
 docker compose up -d --no-deps --no-recreate --scale discord=2 discord
 ```
 
-Wait until the new container answers its liveness port, then stop and remove
-the old one with a 95-second timeout, and recreate the other services. Compose
-numbers the new container one higher than the highest existing one, so do not
-assume the name `daimon-discord-1`.
+Wait for the replacement's liveness port, then stop and remove the old
+container with a 95-second timeout. Check container names before stopping
+one. Both must share a database. The replacement waits for the old process
+to release its gateway lease after draining, or for its heartbeat to expire.
 
-Only one process holds the Discord gateway. The new process starts fully, then
-waits on a database lease. The old process keeps handling buttons for its
-in-flight turns while it drains, then releases the lease, and the new process
-connects at once. If the old process dies, the new one waits until its
-heartbeat expires. Both processes must share the same database.
+To catch missed mentions and replies, first run with replay off (the default)
+for a full replay window to record handled messages. For example, after
+five minutes set [`DAIMON_DISCORD__STARTUP_REPLAY_MINUTES=5`](configuration.md#daimon_discord__startup_replay_minutes)
+and recreate Discord. Repeat the warm-up after running a version without
+message receipts.
+
+At startup, Daimon scans only channels and threads where it recorded activity
+within that same window. With a five-minute window, it skips a channel last
+used six minutes earlier. To cover more channels, choose a longer window
+(up to 60 minutes) and warm up for the same length of time.
 
 ## Back up and recover
 
