@@ -24,10 +24,12 @@ MCP adapter for the documented trade.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import anthropic
+from daimon.adapters.slack.admin import resolve_is_admin
 from daimon.adapters.slack.credential_forms import (
     CRED_CALLBACK_PREFIX,
     CredentialSubmissionDecision,
@@ -52,11 +54,13 @@ from daimon.core.agent_pins import (
     FormPinRefused,
     request_pin_refusal,
 )
+from daimon.core.continuity.messages import UNSURE
 from daimon.core.credential_requests import (
     CredentialRequestKind,
 )
-from daimon.core.credential_submit import begin_oauth_submit
+from daimon.core.credential_submit import FormAsk, begin_oauth_submit, form_ask
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
+from daimon.core.key_saves import KeySaveRefused
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL, invite_copy, start_url
 from daimon.core.posted_controls import (
@@ -81,6 +85,10 @@ __all__ = [
     "run_repo_bind_credential_submission",
     "run_skill_repo_credential_submission",
 ]
+
+#: How long a key form waits for "Who can use this key" before it opens without it: Slack's
+#: trigger id lasts three seconds.
+_CHOICES_TIMEOUT_SECONDS: Final[float] = 1.5
 
 _WRONG_WORKSPACE = (
     "This request isn't for this workspace — ask again from the workspace it was posted in."
@@ -302,6 +310,31 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
     ):
         return
 
+    ask = FormAsk()
+    if row.kind in ("env", "env_file"):
+        # "Who can use this key", for a person in two or more Spaces, and who can use it; a
+        # form that would save nowhere, or in a room's Space the person is not in, says so
+        # instead of opening. A slow answer opens the form without the choice, and says
+        # nothing of who can use the key: its submission asks again.
+
+        async def admin() -> bool:
+            return await resolve_is_admin(
+                client, user_id=user_id, host_team_id=team_id, action=None
+            )
+
+        try:
+            ask = await asyncio.wait_for(
+                form_ask(runtime.sessionmaker, row, admin=admin),
+                timeout=_CHOICES_TIMEOUT_SECONDS,
+            )
+        except KeySaveRefused as refused:
+            await post_ephemeral(
+                client, channel_id=channel_id, user_id=user_id, text=str(refused), error=True
+            )
+            return
+        except TimeoutError:
+            ask = FormAsk(audience=UNSURE)
+
     await client.views_open(  # pyright: ignore[reportUnknownMemberType]
         trigger_id=trigger_id,
         view=build_credential_modal(
@@ -312,5 +345,7 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
             target=row.target,
             agent_name=row.target_name or "the agent",
             mcp_server_url=row.mcp_server_url,
+            choices=[(c.label, str(c.space_id)) for c in ask.choices],
+            audience=ask.audience,
         ),
     )

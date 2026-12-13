@@ -142,6 +142,23 @@ describe("a card answer whose response is lost", () => {
   })
 })
 
+describe("a refused key card answer", () => {
+  it("says why and brings the card back as the server holds it, with its choices", async () => {
+    const sid = "s-key-refused"
+    const key = (choices: { space: string; label: string }[]): Msg => ({ ...user, id: "m0", role: "assistant", content: "", card: { id: "k1", kind: "credential", state: "pending", headline: "Helper needs API_KEY", fact: "You choose who can use it when you save. The value isn't shown in chat.", key: "API_KEY", choices } })
+    hydrate(sid, { messages: [key([])] })
+    const spaces = [{ space: "a", label: "People in core" }, { space: "b", label: "People in ops" }]
+    server({
+      [`POST /api/chat/sessions/${sid}/cards/k1`]: [() => json({ detail: "Choose who can use this key. Pick one of your Spaces, then save." }, 409)],
+      [`GET /api/chat/sessions/${sid}`]: [() => json(detail([key(spaces)]))],
+    })
+    const { result } = renderHook(() => useThread(sid))
+    await answer(new QueryClient(), sid, "k1", { answer: "save", value: "v" })
+    expect(result.current.messages[0]?.card).toMatchObject({ kind: "credential", state: "pending", choices: spaces })
+    expect(result.current.messages.at(-1)?.card).toMatchObject({ kind: "refusal", body: "Choose who can use this key. Pick one of your Spaces, then save." })
+  })
+})
+
 describe("the credit meter", () => {
   it("is read from the meter after a reply, without fetching the account again", async () => {
     const qc = new QueryClient()

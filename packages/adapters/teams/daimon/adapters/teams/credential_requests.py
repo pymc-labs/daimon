@@ -14,6 +14,7 @@ the dialog has closed.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -56,10 +57,16 @@ from daimon.core.credential_requests import (
     split_skill_repo_target,
 )
 from daimon.core.credential_submit import (
+    FormAsk,
+    FormKeys,
     begin_oauth_submit,
+    chosen_space,
     consume_credential_submit,
     credential_card_edit,
     env_name_refusal,
+    form_ask,
+    form_keys,
+    form_refusal,
     guard_credential_save,
     note_credential_save_failure,
     prepare_env_submit,
@@ -80,6 +87,7 @@ from daimon.core.env_file import (
 )
 from daimon.core.github_repo_auth import normalize_owner_repo
 from daimon.core.github_visibility import pat_can_access_repo
+from daimon.core.key_saves import KeySaveRefused
 from daimon.core.mcp_attach import (
     McpConnectDecision,
     McpServerReplaceRefusedError,
@@ -135,6 +143,8 @@ from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import (
     AdaptiveCard,
     CardElement,
+    Choice,
+    ChoiceSetInput,
     OpenUrlAction,
     SubmitAction,
     SubmitData,
@@ -247,8 +257,19 @@ def _title(row: CredentialRequestRow) -> str:
     return "Keys from a file" if row.kind == "env_file" else "Your GitHub token"
 
 
-def credential_form(row: CredentialRequestRow, error: str | None = None) -> TaskModuleResponse:
-    """The private form for one request: the card's facts and one input. Never prefilled."""
+#: The one question a key form asks besides the value, for a person in two or more Spaces.
+WHO_CAN_USE = "Who can use this key"
+
+
+def credential_form(
+    row: CredentialRequestRow,
+    error: str | None = None,
+    ask: FormAsk = FormAsk(),  # noqa: B008  # frozen: one shared empty ask is safe
+) -> TaskModuleResponse:
+    """The private form for one request: the card's facts, with who can use a key
+    (`FormAsk.audience`), and one input, and "Who can use this key" when there is a Space
+    to choose (no default). Never prefilled."""
+    choices = ask.choices
     # One block per line: a TextBlock does not reliably break on a single newline.
     # A paragraph break in the error is a blank line's gap between its blocks.
     body: list[CardElement] = []
@@ -258,7 +279,16 @@ def credential_form(row: CredentialRequestRow, error: str | None = None) -> Task
             lines[0].spacing = "Medium"
         body += lines
     body.append(_secret_input(row.kind))
-    facts = teams_wording(card_for_request(row, state="requested")).facts
+    if choices:
+        body.append(
+            ChoiceSetInput(
+                id="space",
+                label=WHO_CAN_USE,
+                is_required=True,
+                choices=[Choice(title=c.label, value=str(c.space_id)) for c in choices],
+            )
+        )
+    facts = teams_wording(card_for_request(row, state="requested", audience=ask.audience)).facts
     if row.kind == "skill_repo":
         facts = ("Skill repo only — the working repo does not change.", *facts)
     if row.kind in _REPO_KINDS:
@@ -374,6 +404,18 @@ class TeamsCredentialRequests:
                 row, agent, "repo_bind", is_admin=actor.is_platform_admin
             ):
                 return _notice(_SHARED_AGENT, row)
+        if row.kind in ("env", "env_file"):
+
+            async def admin() -> bool:
+                return actor.admin_for()
+
+            try:
+                ask = await form_ask(self._runtime.sessionmaker, row, admin=admin)
+            except KeySaveRefused as refused:
+                # A form that would save nowhere, or in a room's Space the person is not
+                # in, says so instead of opening.
+                return _notice(str(refused), row)
+            return credential_form(row, ask=ask)
         return credential_form(row)
 
     async def _start_oauth(
@@ -421,12 +463,24 @@ class TeamsCredentialRequests:
         if row is None or reason is not None or row.kind not in _FORM_KINDS:
             return dialog_message(NO_LONGER_VALID_MESSAGE)
         secret = str(fields.get("secret") or "")
+        space = chosen_space(str(fields.get("space") or ""))
+
+        form_row = row
+
+        async def again(error: str) -> TaskModuleResponse:
+            """The form again with what went wrong, and its choice as it stands now."""
+            ask = FormAsk()
+            if form_row.kind in ("env", "env_file"):
+                with contextlib.suppress(KeySaveRefused):
+                    ask = await form_ask(self._runtime.sessionmaker, form_row)
+            return credential_form(form_row, error, ask)
+
         if not secret.strip():
-            return credential_form(row, "Value cannot be empty — try again.")
+            return await again("Value cannot be empty — try again.")
         if row.kind == "env_file" and len(secret.encode()) > MAX_ENV_FILE_BYTES:
-            return credential_form(row, f"That is too big. Max {MAX_ENV_FILE_BYTES // 1024} KB.")
+            return await again(f"That is too big. Max {MAX_ENV_FILE_BYTES // 1024} KB.")
         if row.kind != "env_file" and len(secret.encode()) > MAX_SECRET_VALUE_BYTES:
-            return credential_form(row, f"Value is too large. Max {MAX_SECRET_VALUE_BYTES} bytes.")
+            return await again(f"Value is too large. Max {MAX_SECRET_VALUE_BYTES} bytes.")
         mcp = self._runtime.settings.mcp
         if row.kind == "mcp" and (mcp.public_url is None or mcp.jwt_secret is None):
             return dialog_message(_UNCONFIGURED)
@@ -459,7 +513,7 @@ class TeamsCredentialRequests:
                 rejected = render_env_import_rejected(
                     err.rejection, err.problems, target_name=agent_name, pasted=True
                 )
-                return credential_form(row, rejected)
+                return await again(rejected)
         agent = await find_agent_by_derived_uuid(
             self._runtime.anthropic,
             tenant_id=row.tenant_id,
@@ -480,13 +534,26 @@ class TeamsCredentialRequests:
             if refused is not None:
                 return refused
         is_admin = actor.admin_for()
+        keys = form_keys(self._runtime.sessionmaker, row, admin=is_admin, chosen=space)
+        if row.kind in ("env", "env_file"):
+            # Spaces On: said in the dialog, which stays open, since the card is all that
+            # is left once it closes.
+            space_refused = await form_refusal(self._runtime.sessionmaker, row, keys)
+            if space_refused is not None:
+                return await again(str(space_refused))
         work: Awaitable[None]
         if row.kind == "env":
             work = self._save_env(
-                row, agent, secret, is_admin=is_admin, submitter_id=actor.user_id, service_url=url
+                row,
+                agent,
+                secret,
+                is_admin=is_admin,
+                submitter_id=actor.user_id,
+                service_url=url,
+                keys=keys,
             )
         elif row.kind == "env_file":
-            work = self._save_env_file(row, agent, entries, service_url=url)
+            work = self._save_env_file(row, agent, entries, service_url=url, keys=keys)
         elif row.kind == "mcp":
             connect = await self._decide_mcp(row, agent, is_admin=is_admin)
             if not connect.refused:
@@ -602,6 +669,7 @@ class TeamsCredentialRequests:
         refusal_lines: Sequence[str] = (),
         retry_reason: str | None = None,
         saving_notice: str | None = None,
+        audience: str | None = None,
     ) -> None:
         """Edit the posted card. Best effort: the outcome is already recorded."""
         async with credential_card_edit(row, state):
@@ -618,6 +686,7 @@ class TeamsCredentialRequests:
                 refusal_lines=refusal_lines,
                 retry_reason=retry_reason,
                 saving_notice=saving_notice,
+                audience=audience,
             )
             attachment = Attachment(
                 content_type=ADAPTIVE_CARD_TYPE,
@@ -678,6 +747,7 @@ class TeamsCredentialRequests:
         is_admin: bool,
         submitter_id: str,
         service_url: str | None,
+        keys: FormKeys,
     ) -> None:
         """Consume, write and queue the continuation in one transaction, as Slack does."""
 
@@ -687,7 +757,10 @@ class TeamsCredentialRequests:
             )
 
         plan = await prepare_env_submit(
-            self._runtime.sessionmaker, row=row, replacement_refused=replacement_refused
+            self._runtime.sessionmaker,
+            row=row,
+            replacement_refused=replacement_refused,
+            keys=keys,
         )
         await submit_env(self._port(service_url), row=row, agent=agent, value=secret, plan=plan)
 
@@ -698,9 +771,12 @@ class TeamsCredentialRequests:
         entries: Sequence[EnvEntry],
         *,
         service_url: str | None,
+        keys: FormKeys,
     ) -> None:
         """Whole-file, as on Slack: a key already held, by name or alias, writes nothing."""
-        await submit_env_file(self._port(service_url), row=row, agent=agent, entries=tuple(entries))
+        await submit_env_file(
+            self._port(service_url), row=row, agent=agent, entries=tuple(entries), keys=keys
+        )
 
     async def _consume(
         self, row: CredentialRequestRow, agent: BetaManagedAgentsAgent

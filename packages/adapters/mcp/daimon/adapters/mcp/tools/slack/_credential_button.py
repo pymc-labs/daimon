@@ -91,8 +91,10 @@ async def _post_slack_credential_button_impl(  # pyright: ignore[reportUnusedFun
     branch: str | None = None,
     thread_ts: str | None = None,
     origin: Place | None = None,
+    audience: str | None = None,
 ) -> str:
-    """Post the `requested` card for one credential request. Returns its ts.
+    """Post the `requested` card for one credential request. Returns its ts. `audience` is
+    who can use its key with Spaces On (`build_posted_card`).
 
     `purpose` is the agent's reason for asking; it is deliberately not
     rendered — the card's facts say what the value is for in the product's
@@ -114,6 +116,7 @@ async def _post_slack_credential_button_impl(  # pyright: ignore[reportUnusedFun
         mcp_server_url=mcp_server_url,
         repo=_repo_display(kind, target),
         branch=branch,
+        audience=audience,
     )
 
     try:

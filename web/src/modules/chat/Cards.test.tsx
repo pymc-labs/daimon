@@ -59,3 +59,55 @@ describe("approval card", () => {
     expect(container.querySelector("p")?.className).toBe("mt-0.5 text-sm text-muted-foreground")
   })
 })
+
+describe("key card", () => {
+  // jsdom lacks what the Space picker's popup calls.
+  Object.assign(Element.prototype, { hasPointerCapture: () => false, releasePointerCapture: () => {}, scrollIntoView: () => {} })
+  const key = (choices?: { space: string; label: string }[]): Card => ({
+    id: "k1", kind: "credential", state: "pending", headline: "Daimon needs API_KEY", fact: "The value isn't shown in chat.", key: "API_KEY", choices,
+  })
+  const answer = (c: Card) => {
+    const onAnswer = vi.fn()
+    render(<CardView card={c} busy={false} onAnswer={onAnswer} onSwitchBack={vi.fn()} />)
+    return onAnswer
+  }
+
+  it("asks who can use the key only with Spaces to choose, and saves only once one is chosen", async () => {
+    const onAnswer = answer(key([{ space: "s-core", label: "People in core" }, { space: "s-ops", label: "People in ops" }]))
+    await userEvent.type(screen.getByPlaceholderText("Paste the token"), "secret")
+    expect(screen.getByRole("button", { name: "Save" }), "no default Space").toBeDisabled()
+    await userEvent.click(screen.getByRole("combobox", { name: "Who can use this key" }))
+    await userEvent.click(await screen.findByRole("option", { name: "People in ops" }))
+    await userEvent.click(screen.getByRole("button", { name: "Save" }))
+    expect(onAnswer).toHaveBeenCalledWith({ answer: "save", value: "secret", space: "s-ops" })
+  })
+
+  it("sends the value once, and drops a Space the refreshed card no longer offers", async () => {
+    const onAnswer = vi.fn()
+    const view = (c: Card) => <CardView card={c} busy={false} onAnswer={onAnswer} onSwitchBack={vi.fn()} />
+    const { rerender } = render(view(key([{ space: "s-core", label: "People in core" }, { space: "s-ops", label: "People in ops" }])))
+    await userEvent.type(screen.getByPlaceholderText("Paste the token"), "secret")
+    await userEvent.click(screen.getByRole("combobox", { name: "Who can use this key" }))
+    await userEvent.click(await screen.findByRole("option", { name: "People in ops" }))
+    await userEvent.click(screen.getByRole("button", { name: "Save" }))
+    expect(onAnswer).toHaveBeenLastCalledWith({ answer: "save", value: "secret", space: "s-ops" })
+    expect(screen.getByPlaceholderText("Paste the token"), "the value is not kept").toHaveValue("")
+    // Refused: ops went, and the card comes back with core and dev to choose from.
+    rerender(view(key([{ space: "s-core", label: "People in core" }, { space: "s-dev", label: "People in dev" }])))
+    await userEvent.type(screen.getByPlaceholderText("Paste the token"), "secret")
+    expect(screen.getByRole("button", { name: "Save" }), "the gone Space is not chosen").toBeDisabled()
+    // Then only core is left: no choice to make, and no Space is sent.
+    rerender(view(key([])))
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole("button", { name: "Save" }))
+    expect(onAnswer).toHaveBeenLastCalledWith({ answer: "save", value: "secret" })
+  })
+
+  it("has no choice with nothing to choose", async () => {
+    const onAnswer = answer(key())
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument()
+    await userEvent.type(screen.getByPlaceholderText("Paste the token"), "secret")
+    await userEvent.click(screen.getByRole("button", { name: "Save" }))
+    expect(onAnswer).toHaveBeenCalledWith({ answer: "save", value: "secret" })
+  })
+})

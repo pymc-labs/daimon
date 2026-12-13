@@ -55,13 +55,16 @@ def setup_target_label(agent_name: str | None) -> str:
     return label if len(label) <= 30 else f"{label[:29]}…"
 
 
-def shared_keys_sentence(agent_name: str) -> str:
+def shared_keys_sentence(agent_name: str, *, by_space: bool = False) -> str:
     """Say who a stored key reaches: everyone who talks to the agent, not its owner.
 
     Keys are attached to the agent, not to the person who supplied them, and
     people reliably assume the opposite — so every surface that lists an
-    agent's keys says this next to the list.
+    agent's keys says this next to the list. Spaces On (`by_space`, the list is
+    `AgentDetails.keys_by_space`), a key reaches the people of the Space it is in.
     """
+    if by_space:
+        return "People in a key's Space can use it."
     return f"Anyone who talks to {agent_name} can use these."
 
 

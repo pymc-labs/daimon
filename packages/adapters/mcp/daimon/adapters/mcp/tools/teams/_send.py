@@ -304,12 +304,19 @@ async def _post_teams_app_install_link_impl(  # pyright: ignore[reportUnusedFunc
 
 
 async def _post_teams_credential_card_impl(  # pyright: ignore[reportUnusedFunction]  # used by tools/credential_requests.py
-    runtime: McpRuntime, auth: AuthIdentity, *, row: CredentialRequestRow, origin: Place | None
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    row: CredentialRequestRow,
+    origin: Place | None,
+    audience: str | None = None,
 ) -> str:
-    """Post the `requested` card into the request's origin conversation. Returns its id."""
+    """Post the `requested` card into the request's origin conversation. Returns its id.
+    `audience` is who can use its key with Spaces On (`card_for_request`)."""
     conversation_id = conversation_of(row.channel_id)
     client = await _authorize(runtime, auth, conversation_id, origin)
-    card = build_adaptive_card(card_for_request(row, state="requested"), token=row.token)
+    requested = card_for_request(row, state="requested", audience=audience)
+    card = build_adaptive_card(requested, token=row.token)
     try:
         return await client.send_card(conversation_id, card)
     except (httpx.HTTPError, ValueError) as err:

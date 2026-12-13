@@ -52,7 +52,7 @@ from daimon.adapters.teams.setup_conversation import (
     end_setup_conversation,
     open_setup_conversation,
 )
-from daimon.core import backend_capture, channel_backend
+from daimon.core import backend_capture, channel_backend, space_reads
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_detail_lists import DetailListName
 from daimon.core.agent_details import AgentDetails, GitHubDeploymentFacts, load_agent_details
@@ -598,6 +598,15 @@ class SetupPanel:
                     agent_id=match.ma_agent_id,
                 ),
                 records=self._runtime.sessionmaker,
+                keys_place=space_reads.speaking_as(
+                    self._runtime.sessionmaker,
+                    actor.tenant_id,
+                    platform="teams",
+                    user_id=actor.user_id,
+                    room=actor.channel_thread[0],
+                    thread=actor.channel_thread[1],
+                    dm=not actor.origin,
+                ),
             )
             details = await self._without_hidden_places(session, actor, details)
             # Only a member's ownership adds anything: an admin already gets every control.

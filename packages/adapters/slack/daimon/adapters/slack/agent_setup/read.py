@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from anthropic import AsyncAnthropic
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.web_button import web_links_at
+from daimon.core import space_reads
 from daimon.core.agent_details import AgentDetails, GitHubDeploymentFacts, load_agent_details
 from daimon.core.answering_map import AnsweringMap, load_answering_map
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
@@ -119,8 +120,10 @@ async def load_panel_details(
     channel_id: str,
     thread_id: str | None,
     is_admin: bool,
+    viewer_user_id: str | None = None,
 ) -> AgentDetails | None:
-    """Everything the Details view shows for `agent_name`, or None.
+    """Everything the Details view shows for `agent_name`, or None. Spaces On, its keys are
+    the ones the channel reaches for `viewer_user_id`, the person reading it.
 
     The roster in hand is the name→MA id map, so a click carrying a name that
     is no longer in this tenant's roster resolves to None here rather than
@@ -153,6 +156,15 @@ async def load_panel_details(
             agent_id=match.ma_agent_id,
         ),
         records=runtime.sessionmaker,
+        keys_place=space_reads.speaking_as(
+            runtime.sessionmaker,
+            tenant_id,
+            platform="slack",
+            user_id=viewer_user_id,
+            room=channel_id,
+            thread=thread_id,
+            dm=channel_id.startswith("D"),
+        ),
     )
 
 

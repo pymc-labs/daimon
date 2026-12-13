@@ -70,7 +70,7 @@ from typing import Any, Final, Self, cast
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.card import notice_card
-from daimon.adapters.discord.checks import is_platform_admin
+from daimon.adapters.discord.checks import is_guild_admin, is_platform_admin
 from daimon.adapters.discord.credential_modals import (
     EnvCredentialModal,
     EnvFileModal,
@@ -86,6 +86,7 @@ from daimon.adapters.discord.credential_repo_bind import (
 )
 from daimon.adapters.discord.posted_controls import edit_posted_card
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.continuity.messages import UNSURE
 from daimon.core.credential_requests import (
     CUSTOM_ID_TEMPLATE,
     CredentialRequestKind,
@@ -93,7 +94,9 @@ from daimon.core.credential_requests import (
     build_custom_id,
     split_skill_repo_target,
 )
+from daimon.core.credential_submit import FormAsk, form_ask
 from daimon.core.github_repo_auth import normalize_owner_repo
+from daimon.core.key_saves import KeySaveRefused
 from daimon.core.posted_controls import (
     ALREADY_USED_MESSAGE,
     NO_LONGER_VALID_MESSAGE,
@@ -275,6 +278,37 @@ class CredentialRequestButton(
             await interaction.response.send_message(view=notice_card(_CHECK_FAILED), ephemeral=True)
             return False
 
+    async def _open_key_modal(
+        self,
+        interaction: discord.Interaction[commands.Bot],
+        *,
+        runtime: DiscordRuntime,
+        row: CredentialRequestRow,
+    ) -> None:
+        """A key form, with "Who can use this key" when the requester is in two or more
+        Spaces (Spaces On, privately), and who can use the key. A form that would save
+        nowhere, or in a room's Space the requester is not in, says so instead of opening.
+        A slow answer opens the form without the choice, and says nothing of who can use
+        the key: its submission asks again."""
+
+        async def admin() -> bool:
+            return await is_guild_admin(interaction, action=None)  # pyright: ignore[reportArgumentType]
+
+        try:
+            ask = await asyncio.wait_for(
+                form_ask(runtime.sessionmaker, row, admin=admin),
+                timeout=_PRE_FILTER_TIMEOUT_SECONDS,
+            )
+        except KeySaveRefused as refused:
+            await interaction.response.send_message(view=notice_card(str(refused)), ephemeral=True)
+            return
+        except TimeoutError:
+            ask = FormAsk(audience=UNSURE)
+        modal = EnvCredentialModal if row.kind == "env" else EnvFileModal
+        await interaction.response.send_modal(
+            modal(runtime=runtime, request_row=row, choices=ask.choices, audience=ask.audience)
+        )
+
     async def callback(  # type: ignore[override]  # see from_custom_id
         self, interaction: discord.Interaction[commands.Bot]
     ) -> None:
@@ -291,16 +325,10 @@ class CredentialRequestButton(
             if request_row is None:
                 return
             bot = cast(DaimonBot, interaction.client)
-            if request_row.kind == "env":
-                await interaction.response.send_modal(
-                    EnvCredentialModal(runtime=bot.runtime, request_row=request_row)
-                )
+            if request_row.kind in ("env", "env_file"):
+                await self._open_key_modal(interaction, runtime=bot.runtime, row=request_row)
             elif request_row.kind == "repo":
                 await self._open_repo_modal(interaction, runtime=bot.runtime, row=request_row)
-            elif request_row.kind == "env_file":
-                await interaction.response.send_modal(
-                    EnvFileModal(runtime=bot.runtime, request_row=request_row)
-                )
             elif request_row.kind == "mcp_oauth":
                 # No modal: the value is a browser sign-in. The requester gets
                 # a private link and the mcp process finishes the rest.

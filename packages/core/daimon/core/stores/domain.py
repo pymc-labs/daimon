@@ -1959,6 +1959,15 @@ class WebRefusalCard(BaseModel):
     action: Literal["switch_back_to_claude"] | None = None
 
 
+class WebKeyChoice(BaseModel):
+    """One answer to a key card's "Who can use this key": a Space, by id and name."""
+
+    model_config = ConfigDict(frozen=True)
+
+    space: str
+    label: str
+
+
 class WebCredentialCard(BaseModel):
     """A key an agent asked its requester for; the value goes to the vault only."""
 
@@ -1970,6 +1979,8 @@ class WebCredentialCard(BaseModel):
     headline: str
     fact: str
     key: str
+    # "Who can use this key", for a person in two or more Spaces; empty when nothing to choose.
+    choices: tuple[WebKeyChoice, ...] = ()
 
 
 WebCard = Annotated[

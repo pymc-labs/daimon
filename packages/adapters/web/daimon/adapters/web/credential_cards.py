@@ -7,11 +7,12 @@ or a key with no work waiting, only settles the card.
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, NoReturn
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -21,10 +22,20 @@ from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.agent_pins import FormPinRefused, request_pin_refusal
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
-from daimon.core.credential_submit import apply_env_submit, env_name_refusal, prepare_env_submit
+from daimon.core.continuity.messages import who_can_use
+from daimon.core.credential_submit import (
+    FormAsk,
+    apply_env_submit,
+    chosen_space,
+    env_name_refusal,
+    form_ask,
+    form_keys,
+    prepare_env_submit,
+)
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.env_file import env_name_problem
+from daimon.core.key_saves import KeySaveRefused
 from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.posted_controls.cards import (
     ALREADY_USED_MESSAGE,
@@ -37,7 +48,9 @@ from daimon.core.stores.agent_files import AgentEnvEncryptionRequiredError, agen
 from daimon.core.stores.domain import (
     CredentialRequestRow,
     WebCredentialCard,
+    WebKeyChoice,
     WebMessageRow,
+    WebRefusalCard,
     WebThreadRow,
 )
 from daimon.core.stores.web_notices import WebCredentialNotice
@@ -65,15 +78,31 @@ class CredentialAnswered:
 
 
 def card_for(
-    row: CredentialRequestRow, *, state: Literal["pending", "saved", "skipped"] = "pending"
+    row: CredentialRequestRow,
+    *,
+    state: Literal["pending", "saved", "skipped"] = "pending",
+    ask: FormAsk = FormAsk(),  # noqa: B008  # frozen: one shared empty ask is safe
 ) -> WebCredentialCard:
+    """The key card; `ask` is what it asks and says besides the value, Spaces On."""
     agent = row.target_name or "This agent"
+    who = who_can_use(ask.audience, f"Anyone using {agent} can use it.")
     return WebCredentialCard(
         id=str(row.idempotency_key),
         state=state,
         headline=f"{agent} needs {row.target}",
-        fact=f"Anyone using {agent} can use it. The value isn't shown in chat.",
+        fact=" ".join(filter(None, (who, "The value isn't shown in chat."))),
         key=row.target,
+        choices=tuple(WebKeyChoice(space=str(c.space_id), label=c.label) for c in ask.choices),
+    )
+
+
+def _refused_card(row: CredentialRequestRow, refused: KeySaveRefused) -> WebRefusalCard:
+    """In place of a key card whose key could not be saved here (Spaces On)."""
+    return WebRefusalCard(
+        id=str(row.idempotency_key),
+        title=f"{row.target} can't be saved here.",
+        body=refused.what,
+        help=refused.step,
     )
 
 
@@ -108,7 +137,14 @@ class WebCredentialCards:
             return
         if thread_id is None:
             return
-        await show_card(self._sessionmaker, self._lifecycle_of, thread_id, card_for(row))
+        try:
+            card: WebCredentialCard | WebRefusalCard = card_for(
+                row, ask=await form_ask(self._sessionmaker, row)
+            )
+        except KeySaveRefused as refused:
+            # Changed since the agent asked: why, before anything is typed.
+            card = _refused_card(row, refused)
+        await show_card(self._sessionmaker, self._lifecycle_of, thread_id, card)
         log.info("web.credential_card.raised")
 
     async def answer(
@@ -120,12 +156,16 @@ class WebCredentialCards:
         clicker_platform: str,
         is_admin: bool,
         value: str | None,
+        space: str | None = None,
     ) -> CredentialAnswered:
-        """Save (`value` given) or skip, or raise `CredentialRefused`."""
+        """Save (`value` given; `space`, the Space chosen under "Who can use this key") or
+        skip, or raise `CredentialRefused`."""
         row = await self._open_request(thread, card_id, clicker)
         if value is None:
             return CredentialAnswered(await self._skip(row), None)
-        message = await self._save(row, value, clicker, clicker_platform, is_admin)
+        message = await self._save(
+            row, value, clicker, clicker_platform, is_admin, chosen_space(space)
+        )
         follow_up = f"[form] {row.target} was saved.\n\n{row.requested_work}"
         return CredentialAnswered(message, follow_up if row.requested_work else None)
 
@@ -175,6 +215,7 @@ class WebCredentialCards:
         clicker: str,
         clicker_platform: str,
         is_admin: bool,
+        chosen: uuid.UUID | None,
     ) -> WebMessageRow | None:
         if not value.strip():
             raise CredentialRefused("Paste the value first.")
@@ -200,8 +241,13 @@ class WebCredentialCards:
             return await self._replacement_refused(row, agent, clicker, clicker_platform, is_admin)
 
         plan = await prepare_env_submit(
-            self._sessionmaker, row=row, replacement_refused=replacement_refused
+            self._sessionmaker,
+            row=row,
+            replacement_refused=replacement_refused,
+            keys=form_keys(self._sessionmaker, row, admin=is_admin, chosen=chosen),
         )
+        if plan.refused is not None:
+            await self._refused(row, plan.refused)
         try:
             result = await apply_env_submit(
                 self._sessionmaker,
@@ -214,6 +260,8 @@ class WebCredentialCards:
             )
         except FormPinRefused as refused:
             raise CredentialRefused(refused.refusal) from None
+        except KeySaveRefused as refused:
+            await self._refused(row, refused)
         if result.consumed is None:
             raise CredentialRefused(ALREADY_USED_MESSAGE)
         log.info("web.credential_card.answered", state=result.state)
@@ -222,6 +270,18 @@ class WebCredentialCards:
             copy = _REPLACE_REFUSED if result.state == "refused" else _CHANGED
             raise CredentialRefused(copy.format(key=row.target))
         return await self._settle_card(row, "saved")
+
+    async def _refused(self, row: CredentialRequestRow, refused: KeySaveRefused) -> NoReturn:
+        """Refuse a save the form's Space refused; nothing is spent. One that needs a Space
+        chosen came from a card whose choices are out of date (posted before Spaces was on,
+        or before a membership changed): the stored card gets the choices as they stand,
+        and the web app shows it again."""
+        if refused.kind == "choose":
+            with contextlib.suppress(KeySaveRefused):
+                await self._store_card(
+                    row, card_for(row, ask=await form_ask(self._sessionmaker, row))
+                )
+        raise CredentialRefused(str(refused))
 
     async def _replacement_refused(
         self,
@@ -265,3 +325,17 @@ class WebCredentialCards:
             blocks = message.blocks.model_copy(update={"card": card_for(row, state=state)})
             await chat_store.update_blocks(session, message_id=message.id, blocks=blocks)
             return message.model_copy(update={"blocks": blocks})
+
+    async def _store_card(self, row: CredentialRequestRow, card: WebCredentialCard) -> None:
+        """Store a still-pending key card as `card`."""
+        thread_id = _thread_uuid(row.origin_thread_id or "")
+        if thread_id is None:
+            return
+        async with self._sessionmaker.begin() as session:
+            message = await chat_store.get_card_message(
+                session, thread_id=thread_id, card_id=card.id
+            )
+            if message is None:
+                return
+            blocks = message.blocks.model_copy(update={"card": card})
+            await chat_store.update_blocks(session, message_id=message.id, blocks=blocks)

@@ -548,6 +548,11 @@ async def load_here_card(
     rule_names: tuple[str | None, ...] | None = None
     mcp_urls: set[str] = set()
     grants: tuple[McpOAuthGrantRow, ...] = ()
+    switch = (
+        space_reads.Switch.read(records, settings, tenant_id=tenant_id, platform=platform)
+        if records is not None
+        else space_reads.Switch.unknown("here card without records")
+    )
     if roster.answering is not None:
         ma_agent = (
             next(
@@ -578,6 +583,16 @@ async def load_here_card(
             channel_label=channel_id,
             preloaded_agent=ma_agent,
             records=records,
+            # Where the card is asked, for the person asking: what its keys reach, Spaces On.
+            keys_place=space_reads.speaking_in(
+                tenant_id,
+                platform=platform,
+                room=channel_id,
+                thread=thread_id,
+                dm=is_dm,
+                owner=caller_account_id,
+            ),
+            switch=switch,
         )
         # Keep aliases local to this card; get_agent's response stays unchanged.
         rule_names = agent_pin_names(ma_agent.name, ma_agent.metadata)
@@ -589,11 +604,7 @@ async def load_here_card(
                 records,
                 tenant_id=tenant_id,
                 agent_id=agent_id,
-                switch=space_reads.Switch.read(
-                    records, settings, tenant_id=tenant_id, platform=platform
-                )
-                if records is not None
-                else space_reads.Switch.unknown("here card without records"),
+                switch=switch,
                 place=space_reads.speaking_in(
                     tenant_id,
                     platform=platform,

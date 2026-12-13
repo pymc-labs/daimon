@@ -32,6 +32,7 @@ fails on one that neither asks the switch, waits with a reason, nor keeps its ke
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -43,6 +44,7 @@ from daimon.core import space_access
 from daimon.core.env_file import env_alias_shadowed
 from daimon.core.spaces import UNREADABLE, WORKSPACE, Audience, SaveStanding
 from daimon.core.stores import agent_files
+from daimon.core.stores.access_policy import lock_access_policy, policy_revision
 from daimon.core.stores.domain import AgentFileRow
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -51,7 +53,7 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-RefusalKind = Literal["forbidden", "choose", "stale"]
+RefusalKind = Literal["forbidden", "choose", "stale", "unread"]
 
 #: What a list says of a key only an admin may change.
 SHARED_NOTE: Final = "Shared with every Space. Only an admin can change it."
@@ -65,6 +67,16 @@ class KeySaveRefused(Exception):
         self.what, self.step, self.kind = what, step, kind
 
 
+class SwitchUnread(KeySaveRefused):
+    """A key change or list held back because the Spaces switch had no value: the one
+    wording a person reads for it (`turn.approvals.SWITCH_UNREAD_WHAT`)."""
+
+    def __init__(self) -> None:
+        from daimon.core.turn.approvals import SWITCH_UNREAD_STEP, SWITCH_UNREAD_WHAT
+
+        super().__init__(SWITCH_UNREAD_WHAT, SWITCH_UNREAD_STEP, kind="unread")
+
+
 def _stale(key: str) -> KeySaveRefused:
     return KeySaveRefused(f"{key} changed meanwhile.", "Reload and try again.", kind="stale")
 
@@ -73,10 +85,45 @@ def _shared(key: str) -> KeySaveRefused:
     return KeySaveRefused(f"{key} is shared with every Space.", "Only an admin can change it.")
 
 
-def _exists(key: str, where: str) -> KeySaveRefused:
+def _exists(key: str, where: str, step: str) -> KeySaveRefused:
+    return KeySaveRefused(f"{key} is already saved for {where}.", step)
+
+
+#: What to do about a name a Space already holds, on the list that can replace it.
+REPLACE_FROM_LIST: Final = "To change it, replace it from the list."
+
+
+def _moved(done: str) -> KeySaveRefused:
     return KeySaveRefused(
-        f"{key} is already saved for {where}.", "To change it, replace it from the list."
+        f"Who can use keys here changed just now, so nothing was {done}.",
+        "Do it again now.",
+        kind="stale",
     )
+
+
+async def _current(session: AsyncSession, here: Here, done: str) -> None:
+    """Takes the workspace's policy lock to the end of the transaction, then refuses when
+    the policy changed since `here` was decided: a policy edit saved first is seen and
+    refuses; one saved later waits for this transaction. A place with no decision reaches
+    no Space, so there is nothing to check."""
+    if not here.decided:
+        return
+    await lock_access_policy(session, tenant_id=here.tenant_id)
+    if here.revision is None or await policy_revision(session, tenant_id=here.tenant_id) != (
+        here.revision
+    ):
+        raise _moved(done)
+
+
+async def _still_in(here: Here, space: uuid.UUID, done: str) -> None:
+    """Under the lock `_current` took, decides the place again on the stored member facts as
+    they are now (`Here.again`, the same rule) and refuses when it no longer reaches `space`,
+    which it did: a person who left a Space since saves nothing there. A role change the chat
+    app has not yet delivered to Daimon is not seen."""
+    if here.again is None or space not in here.order:
+        return
+    if space not in (await here.again()).order:
+        raise _moved(done)
 
 
 def _in_several(key: str) -> KeySaveRefused:
@@ -126,6 +173,13 @@ class Here:
     why: str
     decided: bool = True
     """Daimon proved the place and made its Spaces decision."""
+    revision: int | None = None
+    """The access policy revision the decision was made on: a change saved after it is
+    refused (`held_in`, `remove`), never acted on with a decision made before it."""
+    again: Callable[[], Awaitable[Here]] | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
+    """The same decision made again on the stored facts as they are now (`here_at`)."""
 
     def label(self, space: uuid.UUID) -> str:
         name = self.names.get(space)
@@ -189,9 +243,10 @@ async def here_at(
     from daimon.core.place_audience import save_standing_at
 
     standing, decided = SaveStanding((), (), "a place Daimon cannot prove"), False
+    revision: int | None = None
     if call.known:
         try:
-            standing = await save_standing_at(sessions, call)
+            standing, revision = await save_standing_at(sessions, call)
             decided = standing.why != UNREADABLE
         except Exception:  # named boundary: a decision that fails is nowhere
             log.warning("key_saves.decision_failed", exc_info=True)
@@ -217,7 +272,22 @@ async def here_at(
         names=names,
         why=standing.why,
         decided=decided,
+        revision=revision,
+        again=lambda: here_at(sessions, call, admin=admin),
     )
+
+
+async def form_here(
+    sessions: async_sessionmaker[AsyncSession], call: CallPlace, *, admin: bool
+) -> Here:
+    """Where a key form's person is (`call_place.of_form`). In a room, as `here_at`.
+    Privately, the Spaces they are a member of whatever their role, so the Spaces a form
+    offers and the one it saves into agree; an admin still changes a key shared with every
+    Space."""
+    if call.room_id is not None:
+        return await here_at(sessions, call, admin=admin)
+    here = await here_at(sessions, call, admin=False)
+    return dataclasses.replace(here, admin=True) if admin else here
 
 
 async def _reached(
@@ -250,6 +320,141 @@ async def listed(session: AsyncSession, here: Here, *, each_space: bool = False)
     ]
 
 
+async def asked_version(
+    sessions: async_sessionmaker[AsyncSession], here: Here, key: str
+) -> datetime | None:
+    """For a private form whose person chooses among several Spaces: the exact version of
+    the one copy of `key` among them (its change time), or None when none holds it, so the
+    form replaces that copy only as it stands now, and adds where there is none
+    (`replaces`). With a copy in two or more of them, one form cannot keep each copy's
+    version: refused, pointing at the room of the Space that holds the one to replace."""
+    async with sessions() as session:
+        found = [
+            f
+            for f in await agent_files.list_space_files(
+                session, tenant_id=here.tenant_id, space_ids=here.order, shared_from=()
+            )
+            if f.key == key
+        ]
+    if len(found) > 1:
+        raise KeySaveRefused(
+            f"{key} is saved in more than one of your Spaces.",
+            "To replace one, ask for it in a room of the Space that holds it.",
+        )
+    return found[0].updated_at if found else None
+
+
+def replaces(held: agent_files.SpaceFile | None, asked: datetime | None) -> bool:
+    """Whether a form asked for the copy that changed at `asked` (`asked_version`, or the one
+    copy's change time) replaces `held`: exactly that version. Any other copy is not the
+    one asked for: a newer one, or one added since."""
+    return held is not None and asked is not None and held.updated_at == asked
+
+
+async def held_in(
+    session: AsyncSession, here: Here, space: uuid.UUID, *, lock: bool = False
+) -> dict[str, agent_files.SpaceFile]:
+    """The keys `space` itself holds, by name, without their values. With `lock` (before a
+    write), first refuses a decision the policy has moved past (`Here.revision`) under the
+    policy lock, and a Space the person has left since (`_still_in`), then takes the
+    Space's key lock; both locks are held to the end of the transaction, so every check and
+    write after it sees the same keys and Spaces."""
+    if lock:
+        await _current(session, here, "saved")
+        await _still_in(here, space, "saved")
+        await agent_files.lock_space_keys(session, tenant_id=here.tenant_id, space_id=space)
+    found = await agent_files.list_space_files(
+        session, tenant_id=here.tenant_id, space_ids=[space], shared_from=()
+    )
+    return {f.key: f for f in found}
+
+
+def may_change(here: Here, held: agent_files.SpaceFile | None) -> None:
+    """Refuses a change to a key shared with every Space, unless an admin makes it."""
+    if held is not None and held.shared_across_spaces and not here.admin:
+        raise _shared(held.key)
+
+
+def adds_only(
+    here: Here,
+    target: uuid.UUID,
+    held: agent_files.SpaceFile | None,
+    *,
+    step: str = REPLACE_FROM_LIST,
+) -> None:
+    """Refuses a save with no version (a new name) over a key `target` already holds;
+    `step` says where it can be replaced from."""
+    if held is not None:
+        name = here.names.get(target)
+        raise _exists(held.key, f"people in {name}" if name else "everyone on the team", step)
+
+
+async def save_in(
+    session: AsyncSession,
+    here: Here,
+    *,
+    target: uuid.UUID,
+    key: str,
+    content: str,
+    set_by: uuid.UUID | None,
+    version: str | None,
+    allowed: Callable[[bool], None],
+    asked: datetime | None = None,
+    step: str = REPLACE_FROM_LIST,
+) -> AgentFileRow:
+    """`save` inside the caller's transaction, into `target` (`Here.target`): the key form
+    writes in the transaction that spends the form. A form gives `asked` for `version`: it
+    replaces exactly the copy it was asked for (`replaces`), or adds a new name; `step` is
+    what its refusal of a name already there says to do."""
+    held = await held_in(session, here, target, lock=True)
+    was = held.get(key)
+    if asked is not None:
+        if was is not None and not replaces(was, asked):
+            raise _stale(key)
+        version = None if was is None else was.version
+    may_change(here, was)
+    allowed(was is not None or env_alias_shadowed(key, held) is not None)
+    if version is None:
+        adds_only(here, target, was, step=step)
+    if version is not None and (was is None or was.version != version):
+        raise _stale(key)
+    row = await agent_files.put_space_file(
+        session,
+        tenant_id=here.tenant_id,
+        space_id=target,
+        key=key,
+        content=content,
+        set_by_account_id=set_by,
+        expected_updated_at=None if was is None else was.updated_at,
+    )
+    if row is None:
+        raise _stale(key)
+    return row
+
+
+async def add_in(
+    session: AsyncSession,
+    here: Here,
+    *,
+    target: uuid.UUID,
+    key: str,
+    content: str,
+    set_by: uuid.UUID | None,
+) -> bool:
+    """Add `key` to `target` as a new name, inside the caller's transaction, under the lock
+    `held_in(lock=True)` took; False when the name appeared there meanwhile."""
+    row = await agent_files.put_space_file(
+        session,
+        tenant_id=here.tenant_id,
+        space_id=target,
+        key=key,
+        content=content,
+        set_by_account_id=set_by,
+        expected_updated_at=None,
+    )
+    return row is not None
+
+
 async def save(
     sessions: async_sessionmaker[AsyncSession],
     here: Here,
@@ -268,33 +473,16 @@ async def save(
     none, only as a new name in that Space."""
     target = here.target(space)
     async with sessions() as session, session.begin():
-        await agent_files.lock_space_keys(session, tenant_id=here.tenant_id, space_id=target)
-        held = {
-            f.key: f
-            for f in await agent_files.list_space_files(
-                session, tenant_id=here.tenant_id, space_ids=[target], shared_from=()
-            )
-        }
-        was = held.get(key)
-        if was is not None and was.shared_across_spaces and not here.admin:
-            raise _shared(key)
-        allowed(was is not None or env_alias_shadowed(key, held) is not None)
-        if was is not None and version is None:
-            name = here.names.get(target)
-            raise _exists(key, f"people in {name}" if name else "everyone on the team")
-        if version is not None and (was is None or was.version != version):
-            raise _stale(key)
-        row = await agent_files.put_space_file(
+        row = await save_in(
             session,
-            tenant_id=here.tenant_id,
-            space_id=target,
+            here,
+            target=target,
             key=key,
             content=content,
-            set_by_account_id=set_by,
-            expected_updated_at=None if was is None else was.updated_at,
+            set_by=set_by,
+            version=version,
+            allowed=allowed,
         )
-        if row is None:
-            raise _stale(key)
         if audited is not None:
             await audited(session)
     return row
@@ -312,6 +500,7 @@ async def remove(
     that copy, in whichever of the person's Spaces holds it; without, the copy the place's
     list shows, never one of two it hides."""
     async with sessions() as session, session.begin():
+        await _current(session, here, "removed")
         if version is not None:
             copies = [e for e in await listed(session, here, each_space=True) if e.key == key]
             entry = next((e for e in copies if e.version == version), None)
@@ -328,6 +517,7 @@ async def remove(
                 return False
         if not entry.changeable:
             raise _shared(key)
+        await _still_in(here, entry.space_id, "removed")
         if not await agent_files.delete_space_file(
             session,
             tenant_id=here.tenant_id,
@@ -343,12 +533,21 @@ async def remove(
 
 __all__ = [
     "SHARED_NOTE",
+    "adds_only",
+    "asked_version",
     "Choice",
     "Here",
     "KeySaveRefused",
     "Listed",
+    "SwitchUnread",
+    "add_in",
+    "form_here",
+    "held_in",
     "here_at",
     "listed",
+    "may_change",
     "remove",
+    "replaces",
     "save",
+    "save_in",
 ]

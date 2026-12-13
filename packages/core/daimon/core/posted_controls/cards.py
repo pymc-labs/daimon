@@ -34,7 +34,11 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Final, Literal, Self, cast
 
-from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
+from daimon.core.continuity.messages import (
+    ConfigurationChange,
+    render_change_confirmation,
+    who_can_use,
+)
 from daimon.core.credential_requests import (
     build_custom_id,
     mcp_permission_message,
@@ -261,22 +265,27 @@ def _requested_content(
     branch: str | None,
     mcp_server_url: str | None,
     skill_repo_isolated: bool,
+    audience: str | None = None,
 ) -> tuple[str, tuple[str, ...]]:
+    # Spaces On, who can use the key a key card saves, as "Who can use this key" names it.
+    one = who_can_use(audience, f"Anyone using {agent_name} can use it.")
+    many = who_can_use(audience, f"Anyone using {agent_name} can use them.", many=True)
     if kind == "env":
         return (
             f"🔑 {agent_name} needs `{target}`",
-            (f"Anyone using {agent_name} can use it. The value isn't shown in chat.",),
+            (" ".join(filter(None, (one, "The value isn't shown in chat."))),),
         )
     if kind == "env_file":
         return (
             f"🔑 {agent_name} needs keys from a .env file",
-            (f"{ENV_FILE_KEPT_LINE} Anyone using {agent_name} can use them.",),
+            (" ".join(filter(None, (ENV_FILE_KEPT_LINE, many))),),
         )
     if kind == "mcp":
         if mcp_server_url is None:
             raise ValueError("kind='mcp' requires mcp_server_url")
         return (
             f"🔌 Connect {agent_name} to {target}",
+            # A token is the agent's, not a Space's, whether or not Spaces is on.
             (f"{mcp_server_url} needs a token. Anyone using {agent_name} can use it.",),
         )
     if kind == "watch_credential":
@@ -470,6 +479,7 @@ def build_posted_card(
     replaces: str | None = None,
     retry_reason: str | None = None,
     saving_notice: str | None = None,
+    audience: str | None = None,
 ) -> PostedCard:
     """Build the card for one posted control in one state.
 
@@ -478,6 +488,7 @@ def build_posted_card(
     kinds (`repo` overrides it for display when the row holds a full URL), and
     nothing meaningful for `env_file`. `replaces` names the held key an `env`
     alias would have retargeted, for a `replacement_admin_required` refusal.
+    `audience` is who can use the key it saves, Spaces On (`who_can_use`); None below On.
 
     Raises `ValueError` for a combination that cannot exist: an outcome state
     without an `outcome`, a `refused` state without a `refusal`, an `mcp`
@@ -506,6 +517,7 @@ def build_posted_card(
             branch=branch,
             mcp_server_url=mcp_server_url,
             skill_repo_isolated=skill_repo_isolated,
+            audience=audience,
         )
         if state == "received":
             return PostedCard(
@@ -576,8 +588,10 @@ def card_for_request(
     replaces: str | None = None,
     retry_reason: str | None = None,
     saving_notice: str | None = None,
+    audience: str | None = None,
 ) -> PostedCard:
-    """The card for one request row in `state`, rebuilt from the row alone.
+    """The card for one request row in `state`, rebuilt from the row alone (and, Spaces On,
+    who can use what it saves, where the caller knows it).
 
     Edits run in another process long after the post, so the durable row is
     the only input. The repo kinds pack the branch into `target`.
@@ -604,4 +618,5 @@ def card_for_request(
         replaces=replaces,
         retry_reason=retry_reason,
         saving_notice=saving_notice,
+        audience=audience,
     )

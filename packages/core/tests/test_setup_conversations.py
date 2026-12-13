@@ -190,6 +190,9 @@ def test_shared_keys_sentence_names_the_agent_whose_keys_are_shared() -> None:
     assert shared_keys_sentence("writer") == "Anyone who talks to writer can use these.", (
         "the sentence must say the keys follow the agent, not the person who added them"
     )
+    assert shared_keys_sentence("writer", by_space=True) == "People in a key's Space can use it.", (
+        "Spaces On, a listed key reaches its Space's people, not everyone who talks to the agent"
+    )
 
 
 _MEMBER_ROLE_LINE = (

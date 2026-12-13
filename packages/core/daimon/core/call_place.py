@@ -27,7 +27,7 @@ from daimon.core.turn_origin import origin_place
 
 if TYPE_CHECKING:
     from daimon.core.fire.subject import RoutineFacts
-    from daimon.core.stores.domain import TurnOriginRow
+    from daimon.core.stores.domain import CredentialRequestRow, TurnOriginRow
 
 Entry = Literal["turn", "routine", "run", "handle", "unknown"]
 """How the call came: a chat turn, a routine's run, another unattended run (a watch, a
@@ -213,6 +213,35 @@ def of_bound_key(
     return CallPlace(tenant_id, "handle", platform, "bound", person, None, room, held=held)
 
 
+def of_form(row: CredentialRequestRow) -> CallPlace:
+    """Where a key form was posted, for the one person it asks (its requester): the place
+    of the turn that asked, from the ids the form recorded. A form that recorded none is
+    unknown."""
+    platform, thread, parent = row.platform, row.origin_thread_id, row.parent_channel_id
+    if platform is None or thread is None or parent is None:
+        return CallPlace.unknown(row.tenant_id, platform or "")
+
+    @dataclass(frozen=True)
+    class _Ids:
+        platform: str
+        parent_channel_id: str
+        thread_id: str
+
+    kind = "web" if platform == "web" else origin_place(_Ids(platform, parent, thread))
+    own = kind in _OWN
+    return CallPlace(
+        row.tenant_id,
+        "turn",
+        platform,
+        kind,
+        row.account_id,
+        None if platform == "web" else row.requester_platform_user_id,
+        None if own else parent,
+        None if own or thread == parent else thread,
+        attended=True,
+    )
+
+
 def of_personal(tenant_id: uuid.UUID, *, person: uuid.UUID) -> CallPlace:
     """A person's own client, proven to be theirs alone: only they read the answer."""
     return CallPlace(tenant_id, "handle", "mcp", "personal", person, None, None)
@@ -222,6 +251,7 @@ __all__ = [
     "CallPlace",
     "Entry",
     "of_bound_key",
+    "of_form",
     "of_personal",
     "of_routine",
     "of_run",

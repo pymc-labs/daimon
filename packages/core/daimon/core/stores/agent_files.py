@@ -350,7 +350,12 @@ class SpaceFile:
     @property
     def version(self) -> str:
         """The row and when it last changed: a replace or delete by Space acts on it."""
-        return f"{self.space_id}@{self.updated_at.isoformat()}"
+        return space_file_version(self.space_id, self.updated_at)
+
+
+def space_file_version(space_id: uuid.UUID, updated_at: datetime) -> str:
+    """A key's version by Space (`SpaceFile.version`): its Space and when it last changed."""
+    return f"{space_id}@{updated_at.isoformat()}"
 
 
 async def list_space_files(

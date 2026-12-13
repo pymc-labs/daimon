@@ -74,6 +74,31 @@ def test_render_change_confirmation_renders_saved_only_lines_when_key_preparatio
     ), "preparation_failed for kind='key' should render the same two lines as 'saved'"
 
 
+def test_spaces_on_a_key_receipt_says_who_can_use_it_in_the_choice_s_words() -> None:
+    """Spaces On, a saved key's receipt names who can use it as "Who can use this key" did
+    (`ConfigurationChange.audience`); below On it reads as before."""
+    one = ConfigurationChange(
+        target_name="Ada",
+        kind="key",
+        availability="ready_now",
+        detail="TOGGL_TOKEN",
+        audience="People in core",
+    )
+    assert render_change_confirmation(one) == (
+        "TOGGL_TOKEN saved for Ada.\nAda can use it now.\nPeople in core can use it."
+    )
+    many = ConfigurationChange(
+        target_name="Ada",
+        kind="keys_bulk",
+        availability="saved",
+        count=3,
+        audience="Everyone on the team",
+    )
+    assert render_change_confirmation(many) == (
+        "3 keys saved for Ada.\nEveryone on the team can use them."
+    )
+
+
 def test_render_change_confirmation_pluralizes_bulk_keys_when_count_greater_than_one() -> None:
     change = ConfigurationChange(target_name="Ada", kind="keys_bulk", availability="saved", count=3)
     assert render_change_confirmation(change) == (

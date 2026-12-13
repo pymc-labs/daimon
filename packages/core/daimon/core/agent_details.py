@@ -20,6 +20,7 @@ from datetime import datetime
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import key_saves, space_reads
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
@@ -44,6 +45,7 @@ from daimon.core.scope import (
     answering_places,
 )
 from daimon.core.setup_conversations import get_setup_agent
+from daimon.core.space_reads import PlaceFor
 from daimon.core.stores import agent_files, scoped_config_read
 from daimon.core.stores.domain import AgentFileRow, Platform
 from daimon.core.stores.github_access import list_live_grant_repositories
@@ -137,6 +139,8 @@ class AgentDetails(BaseModel):
     skills_listing_truncated: bool = False
     mcp_servers: tuple[McpServerEntry, ...] = ()
     keys: tuple[KeyEntry, ...] = ()
+    #: Spaces On: `keys` are where the place's Spaces keep them, not the agent's.
+    keys_by_space: bool = False
     applies_note: str
     unrouted_note: str | None = None
     web_url: str | None = None
@@ -235,8 +239,15 @@ async def load_agent_details(
     preloaded_agent: BetaManagedAgentsAgent | None = None,
     web: TenantLinks | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    keys_place: PlaceFor | None = None,
+    switch: space_reads.Switch | None = None,
 ) -> AgentDetails:
     """Read everything `build_agent_details` needs, then fold it.
+
+    The keys: below Spaces On, the agent's own; Spaces On, the keys `keys_place` (where the
+    details are shown, for the person reading them) reaches, without who set them, and
+    none where that place is not given or the switch has no value (`key_saves.listed`).
+    `switch` is the request's, when the caller read it; else read here, once.
 
     At most one MA retrieve, through `get_setup_agent`, so an agent from
     another install or an archived one is refused before any of this is read.
@@ -293,7 +304,22 @@ async def load_agent_details(
         if working is not None
         else None
     )
-    files = await agent_files.list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
+    if switch is None and records is not None:
+        switch = space_reads.Switch.read(records, None, tenant_id=tenant_id, platform=platform)
+    mode = "by agent" if switch is None else await space_reads.key_mode(switch)
+    files = (
+        await agent_files.list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
+        if mode == "by agent"
+        else []
+    )
+    placed: tuple[KeyEntry, ...] = ()
+    if mode == "by place" and records is not None and keys_place is not None:
+        here = await key_saves.here_at(records, await keys_place(), admin=is_admin)
+        async with records() as keys_session:
+            placed = tuple(
+                KeyEntry(name=k.key, updated_at=k.updated_at)
+                for k in await key_saves.listed(keys_session, here)
+            )
     skill_titles, skills_truncated = await resolve_custom_skill_titles(
         anthropic, agents=[agent], tenant_id=tenant_id
     )
@@ -313,6 +339,8 @@ async def load_agent_details(
         is_admin=is_admin,
         channel_label=channel_label,
     )
+    if mode != "by agent":
+        details = details.model_copy(update={"keys": placed, "keys_by_space": True})
     if web is None:
         return details
     return details.model_copy(update={"web_url": web.agent(ma_agent_id)})

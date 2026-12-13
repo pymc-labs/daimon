@@ -87,6 +87,7 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Final, Unpack, cast
 
@@ -116,6 +117,7 @@ from daimon.core.constants import MAX_SECRET_VALUE_BYTES
 from daimon.core.continuity.messages import (
     ConfigurationChange,
     render_env_import_rejected,
+    who_can_use,
 )
 from daimon.core.credential_flow import (
     CardEdit,
@@ -130,7 +132,9 @@ from daimon.core.credential_requests import (
 )
 from daimon.core.credential_submit import (
     apply_watch_credential_submit,
+    chosen_space,
     consume_credential_submit,
+    form_keys,
     guard_credential_save,
     prepare_env_submit,
     prepare_mcp_submit,
@@ -153,6 +157,7 @@ from daimon.core.env_file import (
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.github_repo_auth import normalize_owner_repo
 from daimon.core.github_visibility import pat_can_access_repo
+from daimon.core.key_saves import Choice
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.mcp_attach import (
     McpConnectDecision,
@@ -416,17 +421,50 @@ class _DiscordCredentialPort:
         )
 
 
+#: The one question a key form asks besides the value, for a person in two or more Spaces.
+WHO_CAN_USE: Final[str] = "Who can use this key"
+
+
+def _who_can_use(
+    modal: discord.ui.Modal, choices: Sequence[Choice]
+) -> discord.ui.Select[discord.ui.Modal] | None:
+    """The required "Who can use this key" choice, one option per Space and no default, when
+    there is one to make (`credential_submit.form_ask`)."""
+    if not choices:
+        return None
+    pick: discord.ui.Select[discord.ui.Modal] = discord.ui.Select(
+        options=[discord.SelectOption(label=c.label[:100], value=str(c.space_id)) for c in choices],
+        min_values=1,
+        max_values=1,
+        required=True,
+    )
+    modal.add_item(discord.ui.Label(text=WHO_CAN_USE, component=pick))
+    return pick
+
+
+def _picked(pick: discord.ui.Select[discord.ui.Modal] | None) -> uuid.UUID | None:
+    return chosen_space((pick.values or [""])[0]) if pick is not None else None
+
+
 class EnvCredentialModal(discord.ui.Modal):
     """Add one key: one value, atomic consume, existing agent_files write."""
 
-    def __init__(self, *, runtime: DiscordRuntime, request_row: CredentialRequestRow) -> None:
+    def __init__(
+        self,
+        *,
+        runtime: DiscordRuntime,
+        request_row: CredentialRequestRow,
+        choices: Sequence[Choice] = (),
+        audience: str | None = None,
+    ) -> None:
         agent = _agent_name(request_row)
         super().__init__(title=_title(request_row.target, agent, "Add a key"))
         self._runtime = runtime
         self._row = request_row
+        who = who_can_use(audience, f"Anyone who talks to {agent} can use it.")
         self.add_item(
             discord.ui.TextDisplay(
-                f"-# Anyone who talks to {agent} can use it. The value is not shown in chat."
+                "-# " + " ".join(filter(None, (who, "The value is not shown in chat.")))
             )
         )
         value_label: discord.ui.Label[EnvCredentialModal] = discord.ui.Label(
@@ -440,6 +478,7 @@ class EnvCredentialModal(discord.ui.Modal):
         )
         self.value_input = _text_input_of(value_label)
         self.add_item(value_label)
+        self.who_input = _who_can_use(self, choices)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -481,7 +520,15 @@ class EnvCredentialModal(discord.ui.Modal):
             ) != "allow"
 
         plan = await prepare_env_submit(
-            self._runtime.sessionmaker, row=self._row, replacement_refused=replacement_refused
+            self._runtime.sessionmaker,
+            row=self._row,
+            replacement_refused=replacement_refused,
+            keys=form_keys(
+                self._runtime.sessionmaker,
+                self._row,
+                admin=is_admin,
+                chosen=_picked(self.who_input),
+            ),
         )
         await submit_env(
             _DiscordCredentialPort(self._runtime, interaction),
@@ -503,15 +550,33 @@ class EnvFileModal(discord.ui.Modal):
     silently half-applied secrets file is the failure nobody notices.
     """
 
-    def __init__(self, *, runtime: DiscordRuntime, request_row: CredentialRequestRow) -> None:
+    def __init__(
+        self,
+        *,
+        runtime: DiscordRuntime,
+        request_row: CredentialRequestRow,
+        choices: Sequence[Choice] = (),
+        audience: str | None = None,
+    ) -> None:
         agent = _agent_name(request_row)
         super().__init__(title=_title(request_row.target, agent, "Keys from a file"))
         self._runtime = runtime
         self._row = request_row
+        # Spaces On, who can use the keys; below On the file form says nothing of it, as before.
+        who = who_can_use(audience, "", many=True)
         self.add_item(
             discord.ui.TextDisplay(
-                "-# One KEY=VALUE per line. Daimon stores the keys, not a retained copy of "
-                "your uploaded file."
+                "-# "
+                + " ".join(
+                    filter(
+                        None,
+                        (
+                            "One KEY=VALUE per line.",
+                            who,
+                            "Daimon stores the keys, not a retained copy of your uploaded file.",
+                        ),
+                    )
+                )
             )
         )
         upload_label: discord.ui.Label[EnvFileModal] = discord.ui.Label(
@@ -522,6 +587,7 @@ class EnvFileModal(discord.ui.Modal):
         # FileUpload on the line above (see `_text_input_of`).
         self.file_input = cast("discord.ui.FileUpload[EnvFileModal]", upload_label.component)
         self.add_item(upload_label)
+        self.who_input = _who_can_use(self, choices)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer()
@@ -559,11 +625,9 @@ class EnvFileModal(discord.ui.Modal):
                 ephemeral=True,
             )
             return
+        is_admin = await is_guild_admin(interaction, action=None)  # pyright: ignore[reportArgumentType]
         try:
-            entries = parse_env_file(
-                decode_env_bytes(raw),
-                member_writable_only=not await is_guild_admin(interaction, action=None),  # pyright: ignore[reportArgumentType]
-            )
+            entries = parse_env_file(decode_env_bytes(raw), member_writable_only=not is_admin)
         except EnvFileRejected as rejected:
             # The request is deliberately NOT consumed: a typo in the file
             # must not cost the one click this card is good for.
@@ -586,6 +650,12 @@ class EnvFileModal(discord.ui.Modal):
             row=self._row,
             agent=agent,
             entries=entries,
+            keys=form_keys(
+                self._runtime.sessionmaker,
+                self._row,
+                admin=is_admin,
+                chosen=_picked(self.who_input),
+            ),
         )
 
 

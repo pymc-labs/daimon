@@ -88,8 +88,10 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
     branch: str | None = None,
     mcp_server_url: str | None = None,
     origin: Place | None = None,
+    audience: str | None = None,
 ) -> str:
-    """Post the `requested` card for one credential request.
+    """Post the `requested` card for one credential request; `audience` is who can use its
+    key with Spaces On (`build_posted_card`).
 
     Returns the sent message id, which the caller records on the row so the
     bot process can find this exact message to edit later.
@@ -119,6 +121,7 @@ async def _post_credential_button_impl(  # pyright: ignore[reportUnusedFunction]
         mcp_server_url=mcp_server_url,
         repo=_repo_display(kind, target),
         branch=branch,
+        audience=audience,
     )
     view = build_card_view(card)
 

@@ -299,6 +299,37 @@ def speaking_in(
     )
 
 
+def speaking_as(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *,
+    platform: str,
+    user_id: str | None,
+    room: str,
+    thread: str | None,
+    dm: bool,
+) -> PlaceFor:
+    """`speaking_in` for a person known by their user id on `platform` (a setup panel's
+    reader): their account is looked up only when a read asks for the place, so a panel
+    below On asks the database nothing it did not ask before."""
+
+    async def place() -> CallPlace:
+        from daimon.core.stores.identity import find_platform_principal
+
+        owner: uuid.UUID | None = None
+        if user_id:
+            async with sessions() as session:
+                found = await find_platform_principal(
+                    session, tenant_id=tenant_id, platform=platform, external_id=user_id
+                )
+            owner = found.account_id if found is not None else None
+        return await speaking_in(
+            tenant_id, platform=platform, room=room, thread=thread, dm=dm, owner=owner
+        )()
+
+    return place
+
+
 def run_in(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,

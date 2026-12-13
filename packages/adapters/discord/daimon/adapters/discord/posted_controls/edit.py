@@ -47,6 +47,7 @@ async def edit_posted_card(
     replaces: str | None = None,
     retry_reason: str | None = None,
     saving_notice: str | None = None,
+    audience: str | None = None,
 ) -> None:
     """Re-render the request's own message into `state`.
 
@@ -74,6 +75,7 @@ async def edit_posted_card(
                 replaces=replaces,
                 retry_reason=retry_reason,
                 saving_notice=saving_notice,
+                audience=audience,
             )
         )
         message = client.get_partial_messageable(int(row.origin_thread_id)).get_partial_message(

@@ -4,6 +4,7 @@ import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { cn } from "@/lib/utils"
 import type { Card, CardAnswer } from "./types"
 
@@ -93,13 +94,18 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
 
 function Credential({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind: "credential" }> }) {
   const [value, setValue] = useState("")
+  const [space, setSpace] = useState("")
+  const choices = card.choices ?? []
+  // A choice the card no longer offers (its Space went) is no choice; no choices, no Space sent.
+  const picked = choices.some((c) => c.space === space) ? space : ""
+  const ready = value.trim() !== "" && (!choices.length || picked !== "")
   if (card.state !== "pending") {
     return card.state === "saved"
       ? <Settled icon={Check} label="Saved" tone="ok"><span className="font-mono text-[12.5px]">{card.key}</span></Settled>
       : <Settled icon={Check} label="Skipped" tone="no"><span className="font-mono text-[12.5px]">{card.key}</span></Settled>
   }
   return (
-    <form className={frame} onSubmit={(e) => { e.preventDefault(); if (value.trim()) onAnswer({ answer: "save", value: value.trim() }) }}>
+    <form className={frame} onSubmit={(e) => { e.preventDefault(); if (ready) { onAnswer({ answer: "save", value: value.trim(), ...(picked && { space: picked }) }); setValue("") } }}>
       <div className="flex gap-3">
         <Icon icon={KeyRound} />
         <div className="min-w-0 flex-1">
@@ -107,8 +113,17 @@ function Credential({ card, busy, onAnswer }: Props & { card: Extract<Card, { ki
           <p className="mt-0.5 text-sm text-muted-foreground">{card.fact}</p>
           <label className="mt-3 block font-mono text-xs text-muted-foreground" htmlFor={card.id}>{card.key}</label>
           <Input id={card.id} type="password" autoComplete="off" value={value} onChange={(e) => setValue(e.target.value)} className="mt-1 h-8 font-mono" placeholder="Paste the token" />
+          {choices.length > 0 && (
+            <>
+              <label className="mt-3 block text-xs text-muted-foreground" htmlFor={`${card.id}-space`}>Who can use this key</label>
+              <Select value={picked} onValueChange={setSpace}>
+                <SelectTrigger id={`${card.id}-space`} className="mt-1 h-8 w-full"><SelectValue placeholder="Choose" /></SelectTrigger>
+                <SelectContent>{choices.map((c) => <SelectItem key={c.space} value={c.space}>{c.label}</SelectItem>)}</SelectContent>
+              </Select>
+            </>
+          )}
           <div className="mt-3 flex gap-2">
-            <Button size="sm" type="submit" disabled={busy || !value.trim()}>Save</Button>
+            <Button size="sm" type="submit" disabled={busy || !ready}>Save</Button>
             <Button size="sm" type="button" variant="ghost" disabled={busy} onClick={() => onAnswer({ answer: "skip" })}>Skip</Button>
           </div>
         </div>
