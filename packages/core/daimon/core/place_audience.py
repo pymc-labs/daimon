@@ -101,7 +101,7 @@ async def place_facts(
         except AccessPolicyUnreadable:
             return None, None, None
         mode = await audience_mode(session, place.tenant_id)
-        room_facts, public_threads = await _room_facts(session, place.tenant_id, mode, now)
+        room_facts, public_threads = await room_facts_for(session, place.tenant_id, mode, now)
         discord = await _asker_discord(session, place)
     facts: dict[str, Any] = {
         "now": now.isoformat(),
@@ -123,7 +123,7 @@ async def place_facts(
     return facts, base.rev, None if raw is None else raw.generation
 
 
-async def _room_facts(
+async def room_facts_for(
     session: AsyncSession, tenant_id: uuid.UUID, mode: str, now: datetime
 ) -> tuple[dict[str, bool], dict[str, str]]:
     """The automatic room rule's input while the hold is on: room to narrow, and each

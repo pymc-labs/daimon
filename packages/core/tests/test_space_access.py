@@ -19,6 +19,7 @@ from daimon.core._models import (
     AgentMcpCredential,
     AgentToolRuleRecord,
     ConnectorToken,
+    FeatureValue,
     Space,
     SpaceRoom,
 )
@@ -35,6 +36,7 @@ from daimon.core.space_access import (
     SignInRow,
     Spaces,
     Standing,
+    load_spaces,
     normalize_channel_id,
     resolve_credentials,
     resolve_place,
@@ -43,10 +45,16 @@ from daimon.core.space_access import (
     rule_for,
     visible_spaces,
 )
-from daimon.core.spaces import WORKSPACE, Audience
+from daimon.core.spaces import WORKSPACE, Audience, from_yaml_spaces
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.spaces import room_set_id, workspace_space_id
+from daimon.core.stores.spaces import (
+    named_space_id,
+    put_named_spaces,
+    room_set_id,
+    space_ids,
+    workspace_space_id,
+)
 from daimon.core.tool_safety import ResolvedAgentToolRule
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -544,3 +552,126 @@ async def test_resolve_place_reads_what_a_place_reaches_by_space(db_session: Asy
     )
     assert set(decided.credentials) == {WIKI, FILES, DIARY, FIND}
     assert set(decided.grants) == {1, 3}
+
+
+async def test_spaces_stored_while_the_switch_is_off_change_nothing_a_place_reaches(
+    db_session: AsyncSession,
+) -> None:
+    """What `daimon spaces apply --stage-only` writes (the policy's Spaces, their rows and
+    pinned rooms) changes no key, rule or grant in reach until the switch is On."""
+    tenant = await make_tenant(db_session)
+    person = (await make_account(db_session, tenant=tenant)).id
+    ws, kept = workspace_space_id(tenant.id), room_set_id(tenant.id, "helper")
+    pinned = "1300000000000000041"
+    db_session.add_all(
+        [
+            Space(id=ws, tenant_id=tenant.id, kind="workspace", label="workspace"),
+            Space(id=kept, tenant_id=tenant.id, kind="room_set", label="rooms of helper"),
+        ]
+    )
+    await db_session.flush()
+    db_session.add_all(
+        [
+            SpaceRoom(tenant_id=tenant.id, channel_id="kept", space_id=kept),
+            AgentMcpCredential(
+                tenant_id=tenant.id,
+                agent_id=ws,
+                space_id=ws,
+                mcp_server_url=WIKI,
+                encrypted_token=b"k",
+            ),
+            AgentGitHubGrant(
+                tenant_id=tenant.id,
+                agent_id=ws,
+                space_id=ws,
+                repo_id=7601,
+                baseline_access="read",
+                ceiling_access="write",
+                app_visible=True,
+            ),
+        ]
+    )
+    await db_session.flush()
+    places = [
+        Place(tenant.id, "discord", room, person, standing=standing, known=True)
+        for room in (Room(pinned), Room("kept"), Room("open-room"), NoRoom("direct message"))
+        for standing in (None, Standing((WORKSPACE,)), Standing(("north",)))
+    ]
+
+    async def reach() -> list[tuple[object, ...]]:
+        found = [await resolve_place(db_session, p) for p in places]
+        return [(a.spaces, a.place, a.credentials, a.grants, a.rows) for a in found]
+
+    before = await reach()
+    assert any(credentials and grants for _, _, credentials, grants, _ in before)
+    north = from_yaml_spaces({"north": {"member_roles": ["730000000000000002"], "rooms": [pinned]}})
+    await set_access_policy(
+        db_session, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(north)
+    )
+    await put_named_spaces(db_session, tenant_id=tenant.id, rooms={"north": (pinned,)})
+    assert await reach() == before
+    db_session.add(
+        FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli")
+    )
+    await db_session.flush()
+    assert await reach() != before, "On, the stored Spaces count"
+
+
+async def test_a_space_taken_out_of_the_policy_stops_resolving(db_session: AsyncSession) -> None:
+    """With the switch On, a Space the policy no longer names keeps its row and what is kept
+    in it, but a decision made before it was taken out reaches none of it, its room is no
+    longer pinned, and with no Space left the workspace is open again."""
+    tenant = await make_tenant(db_session)
+    person = (await make_account(db_session, tenant=tenant)).id
+    ws, north = workspace_space_id(tenant.id), named_space_id(tenant.id, "north")
+    pinned, role = "1300000000000000041", "730000000000000002"
+    db_session.add(Space(id=ws, tenant_id=tenant.id, kind="workspace", label="workspace"))
+    db_session.add(
+        FeatureValue(tenant_id=tenant.id, tier="workspace", key="spaces", value="on", surface="cli")
+    )
+    await db_session.flush()
+
+    async def write(spaces: dict[str, object]) -> None:
+        part = from_yaml_spaces(spaces)
+        await set_access_policy(
+            db_session, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(part)
+        )
+        rooms = {n: tuple(cast("dict[str, Any]", s)["rooms"]) for n, s in part["spaces"].items()}
+        await put_named_spaces(db_session, tenant_id=tenant.id, rooms=rooms)
+
+    await write(
+        {
+            "north": {"member_roles": [role], "rooms": [pinned]},
+            "south": {"member_roles": ["730000000000000003"]},
+        }
+    )
+    db_session.add_all(
+        [
+            AgentMcpCredential(
+                tenant_id=tenant.id,
+                agent_id=ws,
+                space_id=space,
+                mcp_server_url=url,
+                encrypted_token=b"k",
+            )
+            for space, url in ((ws, WIKI), (north, FIND))
+        ]
+    )
+    await db_session.flush()
+    north_standing = Standing(("north",))
+    stood = Place(tenant.id, "discord", Room(pinned), person, standing=north_standing, known=True)
+    dm = Place(
+        tenant.id, "discord", NoRoom("direct message"), person, standing=north_standing, known=True
+    )
+    assert set((await resolve_place(db_session, stood)).credentials) == {FIND}
+    assert set((await resolve_place(db_session, dm)).credentials) == {FIND}
+
+    await write({"south": {"member_roles": ["730000000000000003"]}})
+    assert (await space_ids(db_session, tenant_id=tenant.id)).named["north"] == north
+    for place in (stood, dm):
+        assert (await resolve_place(db_session, place)).credentials == {}
+    assert pinned not in (await load_spaces(db_session, tenant.id)).pinned
+
+    await write({})
+    undecided = Place(tenant.id, "discord", Room(pinned), person, known=True)
+    assert set((await resolve_place(db_session, undecided)).credentials) == {WIKI}

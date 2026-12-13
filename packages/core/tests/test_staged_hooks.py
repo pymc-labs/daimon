@@ -72,8 +72,14 @@ UNGATED: dict[tuple[str, str], Mention] = {
     ("core/daimon/core/spaces.py", "from_yaml_spaces"): Mention("the `spaces:` key"),
     ("core/daimon/core/spaces.py", "load_yaml_spaces_doc"): Mention("the `spaces:` key"),
     ("core/daimon/core/spaces.py", "spaces_of"): Mention("the `spaces:` key"),
+    ("core/daimon/core/access_policy.py", "_spaces_in_order"): Mention(
+        "the access policy's `spaces` field, put in its `space_order`"
+    ),
     ("core/daimon/core/stores/access_policy.py", "_check_spaces"): Mention(
         "the access policy's `spaces` field"
+    ),
+    ("adapters/cli/daimon/adapters/cli/commands/spaces.py", "<module>"): Mention(
+        "the Spaces file's `spaces:` key; the commands read the switch with `spaces_on`"
     ),
     ("adapters/cli/daimon/adapters/cli/main.py", "<module>"): Mention(
         "the `daimon spaces` group's name; the group runs before On on purpose "

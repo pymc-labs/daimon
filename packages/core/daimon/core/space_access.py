@@ -45,7 +45,7 @@ from daimon.core.access_policy import tells_people_apart
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.spaces import OPEN_WORKSPACE, WORKSPACE, Audience
 from daimon.core.stores import spaces as space_store
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_tool_rules import (
     _NEW_KEY,  # pyright: ignore[reportPrivateUsage]
     _OLD_KEY,  # pyright: ignore[reportPrivateUsage]
@@ -395,14 +395,27 @@ def _wider(first: str, second: str) -> str:
 
 
 async def load_spaces(session: AsyncSession, tenant_id: uuid.UUID) -> Spaces:
-    """The workspace's Space rows, and whether it tells people apart."""
+    """The workspace's Space rows, and whether it tells people apart.
+
+    While the workspace's `spaces` switch is not On, the Spaces its policy names are left
+    out: their rows, the rooms pinned to them, and their member roles as a way to tell
+    people apart. So Spaces staged before the switch (`daimon spaces apply --stage-only`)
+    change nothing a place reaches.
+
+    While it is On, only the Spaces the current policy names count. A Space taken out of the
+    policy keeps its row and what is kept in it, but nothing resolves to it any more: not a
+    decision made before it was taken out, and not a room still pinned to it. With no Space
+    named, the workspace is open again."""
     ids = await space_store.space_ids(session, tenant_id=tenant_id)
     policy = await load_access_policy(session, tenant_id=tenant_id)
+    on = await spaces_on(session, tenant_id)
+    named = {n: i for n, i in ids.named.items() if n in policy.spaces} if on else {}
+    gone = frozenset(ids.named.values()) - frozenset(named.values())
     return Spaces(
         workspace=ids.workspace,
-        pinned=ids.pinned,
-        named=ids.named,
-        fenced=tells_people_apart(policy, spaces_on=True),
+        pinned={r: s for r, s in ids.pinned.items() if s not in gone},
+        named=named,
+        fenced=tells_people_apart(policy, spaces_on=on),
     )
 
 

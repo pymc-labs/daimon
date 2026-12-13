@@ -165,6 +165,11 @@ class TenantAccessPolicy(BaseModel):
     # as plain JSON: this module stays below `spaces`, which reads it (`spaces_of`), and the
     # store checks it with `spaces_of` on every read and write.
     spaces: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    # The order of `spaces`, kept apart because the stored JSON (JSONB) does not keep key
+    # order, and where two Spaces hold a key for one tool server the first one's is used.
+    # Reading a policy puts `spaces` in this order (`_spaces_in_order`). Empty, and not
+    # stored, while no Space is named; a row stored without it keeps the order it is read in.
+    space_order: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     # Discord rooms no Space may read from or answer about.
     excluded_room_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     invoker_admin_bypass: bool = True
@@ -229,6 +234,26 @@ class TenantAccessPolicy(BaseModel):
         if "enabled_backends" in fields and "backends_explicit" not in fields:
             return {**fields, "backends_explicit": True}
         return fields
+
+    @model_validator(mode="before")
+    @classmethod
+    def _spaces_in_order(cls, data: object) -> object:
+        """`spaces` in `space_order`, which names each Space once: the named ones first, in
+        its order, then any it lacks, in the order they came. No Space, no order."""
+        if not isinstance(data, dict):
+            return data
+        fields = cast("dict[str, Any]", data)
+        spaces = fields.get("spaces")
+        if not isinstance(spaces, dict) or not spaces:
+            return {k: v for k, v in fields.items() if k != "space_order"}
+        named = cast("dict[str, Any]", spaces)
+        given: object = fields.get("space_order") or ()
+        if not isinstance(given, list | tuple):
+            raise ValueError("space_order must be a list of Space names")
+        names = cast("list[object] | tuple[object, ...]", given)
+        listed = [n for n in dict.fromkeys(names) if isinstance(n, str) and n in named]
+        order = [*listed, *(n for n in named if n not in listed)]
+        return {**fields, "spaces": {n: named[n] for n in order}, "space_order": order}
 
     @field_validator("invoker_role_ids", "internal_role_ids", "team_role_ids")
     @classmethod

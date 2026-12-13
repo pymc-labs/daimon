@@ -1,13 +1,1276 @@
-"""`daimon spaces`: see and apply a workspace's Spaces.
+"""`daimon spaces check | apply | export-yaml`: a workspace's Spaces, from a Spaces file.
 
-Hidden until it has commands. It runs whatever the `spaces` switch says: an operator checks
-and stages Spaces before switching them on.
+A Spaces file is YAML as `daimon.core.spaces.load_yaml_spaces_doc` reads it: each Space's
+roles, pinned rooms and what it holds, the rooms whose chat is never read
+(`excluded_rooms`), `resolved_repo_ids`, `why` and `approved_by`. Everything particular to a
+deployment (its Spaces, rooms, roles and repositories) comes from the file. A repository
+may be named `owner/name` when the workspace has connected it.
+
+- `check FILE [--full]` changes nothing. Totals and refusals come first, then a few
+  examples of each list (`--full` shows them all): what `apply` would change; which rooms
+  and people would reach more or less once Spaces are On, by Space, shared thing and chat
+  (from Daimon's Discord facts, when fresh, and the audience hold's room facts); rooms,
+  roles and repositories the file names that do not exist; pins that drifted from the
+  stored Spaces; and the `apply` command, bound to the settings revision it read and to
+  the policy it showed. It exits 3 when that command would be refused, 0 otherwise, and 1
+  when it cannot check. Which keys and sign-ins a person uses is not evaluated.
+- `apply FILE --base REV:DIGEST:PROPOSAL` writes the policy with `set_access_policy(base=...)`
+  as a numbered revision, with the named Spaces' rows and pinned rooms, in one transaction.
+  A change to the stored settings, the file or its repositories since `check` is refused.
+  While the workspace's spaces switch is not On it needs `--stage-only`, which stores the
+  Spaces without changing what any place reaches (`daimon.core.space_access.load_spaces`)
+  and warns of rooms and roles it cannot find; while it is On, `--stage-only` is refused,
+  and so is a room or role that cannot be found.
+- `export-yaml` writes the stored Spaces as a Spaces file that `check` reads back unchanged.
+
+Hidden: it runs whatever the switch says, because an operator checks and stages Spaces
+before switching them on. Output names rooms, roles and repositories, never a key's value
+or a token.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any, Final, Literal, NamedTuple, cast
+
 import typer
+import yaml
+from daimon.adapters.cli.errors import run_cli
+from daimon.adapters.cli.flags import GUILD_OPTION, TENANT_OPTION
+from daimon.adapters.cli.runtime import build_runtime
+from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.config import load_settings
+from daimon.core.errors import DaimonError
+from daimon.core.place_audience import room_facts_for
+from daimon.core.spaces import (
+    HELD_PATH,
+    STALE,
+    WORKSPACE,
+    Audience,
+    Call,
+    SpaceSpec,
+    canonical_policy_sha256,
+    decide,
+    load_yaml_spaces_doc,
+    spaces_of,
+)
+from daimon.core.stores import spaces as space_store
+from daimon.core.stores.access_policy import (
+    PolicyBase,
+    audience_mode,
+    load_access_policy_and_revision,
+    policy_write_transaction,
+    set_access_policy,
+    spaces_on,
+)
+from daimon.core.stores.audience_facts import read_status
+from daimon.core.stores.discord_raw_facts import StoredRawFacts, read_raw_facts
+from daimon.core.stores.identity import get_or_create_cli_principal
+from daimon.core.stores.tenants import get_tenant
+from rich.console import Console
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 spaces_app = typer.Typer(
     help="See, check and apply a workspace's Spaces.", hidden=True, no_args_is_help=True
 )
+
+_FILE = typer.Argument(help="The Spaces file (YAML).", dir_okay=False)
+_BASE = typer.Option(
+    "--base",
+    help="What `daimon spaces check` printed (REV:DIGEST:PROPOSAL). Apply refuses when the "
+    "access settings, the file or its repositories changed since.",
+)
+_STAGE_ONLY = typer.Option(
+    "--stage-only",
+    help="Store the Spaces without changing what any room or person reaches. Needed while "
+    "the spaces switch is Off; refused while it is On.",
+)
+_WHY = typer.Option("--why", help="Why the change is made; replaces the file's `why`.")
+_APPROVED_BY = typer.Option(
+    "--approved-by", help="Who approved the change; replaces the file's `approved_by`."
+)
+_FULL = typer.Option(
+    "--full", help="List every change, room and person, not only the first few of each."
+)
+_OUTPUT = typer.Option("--output", "-o", help="Write the file here instead of printing it.")
+
+_SPACES_KEY: Final = "spaces"
+"""The Spaces file's key that names the Spaces."""
+_DM_PATH: Final = ("turn", "discord", "dm")
+_NOT_ROOMS: Final = frozenset({4, 10, 11, 12})
+"""Discord channel types that are not rooms of their own: a category and the threads."""
+_EXAMPLES: Final = 5
+"""How many Discord ids a line of the report shows."""
+_ITEMS: Final = 10
+"""How many things a line of the report names before it says how many more."""
+_SHOWN: Final = 10
+"""How many lines a list in the check's report shows without --full."""
+_LABELS: Final[Mapping[str, tuple[str, str]]] = {
+    "rooms": ("pinned room", "pinned rooms"),
+    "member_roles": ("member role", "member roles"),
+    "guest_roles": ("guest role", "guest roles"),
+    "meetings": ("meeting collection", "meeting collections"),
+    "folders": ("Drive folder", "Drive folders"),
+    "integrations": ("integration", "integrations"),
+    "mcp_servers": ("tool server", "tool servers"),
+    "repos_read": ("repository to read", "repositories to read"),
+    "repos_write": ("repository to write", "repositories to write"),
+}
+_HOLDS: Final = ("meetings", "folders", "integrations", "mcp_servers", "repos_read", "repos_write")
+
+
+class SpacesRefused(DaimonError):
+    """A Spaces file or an apply that cannot go ahead; nothing was changed."""
+
+
+@spaces_app.callback()
+def spaces_callback(
+    ctx: typer.Context,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
+) -> None:
+    ctx.obj = TenantSelector(tenant_id=tenant, guild_id=guild)
+
+
+def _selector(ctx: typer.Context, tenant: str | None, guild: str | None) -> TenantSelector | None:
+    return TenantSelector(tenant_id=tenant, guild_id=guild) if tenant or guild else ctx.obj
+
+
+async def _tenant(
+    sessions: async_sessionmaker[AsyncSession], selector: TenantSelector | None
+) -> uuid.UUID:
+    async with sessions() as session:
+        override = await resolve_tenant_override(session, selector)
+        return await discover_tenant(session, override=override)
+
+
+# ---- Reading the file ------------------------------------------------------------------------
+
+
+class _Repeated(yaml.YAMLError):
+    """A key named twice in one YAML mapping."""
+
+    def __init__(self, key: object, line: int) -> None:
+        super().__init__(f"{key!r} is named twice in one mapping (line {line})")
+        self.key, self.line = key, line
+
+
+class _EachKeyOnce(yaml.SafeLoader):
+    """`yaml.safe_load`'s loader, refusing a key named twice in one mapping at any depth:
+    PyYAML keeps the last one and drops the others unseen, so a repeated Space, or a second
+    `spaces:` block, would silently lose settings."""
+
+
+def _mapping_once(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[Any, Any]:
+    seen: set[object] = set()
+    for key_node, _ in node.value:
+        if key_node.tag == "tag:yaml.org,2002:merge":
+            continue  # `<<: *anchor` may be overridden by the mapping's own keys
+        key = cast("object", loader.construct_object(key_node, deep=True))  # pyright: ignore[reportUnknownMemberType]
+        try:
+            repeated = key in seen
+        except TypeError:
+            continue  # an unhashable key: `construct_mapping` refuses it below
+        if repeated:
+            raise _Repeated(key, key_node.start_mark.line + 1)
+        seen.add(key)
+    return loader.construct_mapping(node)
+
+
+_EachKeyOnce.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping_once)
+
+
+def _read(path: Path) -> Mapping[str, object]:
+    try:
+        loader = _EachKeyOnce(path.read_text())
+        try:
+            doc: object = loader.get_single_data()
+        finally:
+            loader.dispose()  # pyright: ignore[reportUnknownMemberType]
+    except OSError as err:
+        raise SpacesRefused(f"Cannot read {path}: {err.strerror}. Nothing was changed.") from err
+    except _Repeated as err:
+        raise SpacesRefused(
+            f"{path} names {err.key!r} twice in one place (line {err.line}). Keep one and "
+            "merge what the other said. Nothing was changed."
+        ) from err
+    except yaml.YAMLError as err:
+        raise SpacesRefused(f"{path} is not valid YAML. Nothing was changed.") from err
+    if not isinstance(doc, Mapping):
+        raise SpacesRefused(f"{path} must be a YAML mapping. Nothing was changed.")
+    return cast("Mapping[str, object]", doc)
+
+
+# ---- What apply would change -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Names:
+    """How the report names rooms and repositories: by name with the id, when known."""
+
+    rooms: Mapping[str, str] = field(default_factory=dict[str, str])
+    repos: Mapping[str, str] = field(default_factory=dict[str, str])
+
+    def room(self, room: str) -> str:
+        name = self.rooms.get(room)
+        return f"#{name} ({room})" if name else f"room {room}"
+
+    def repo(self, repo: str) -> str:
+        name = self.repos.get(repo)
+        return f"{name} ({repo})" if name else f"repository {repo}"
+
+    def show(self, key: str, value: str) -> str:
+        if key == "rooms":
+            return self.room(value)
+        return self.repo(value) if key.startswith("repos_") else value
+
+
+def _many(count: int, key: str) -> str:
+    one, many = _LABELS[key]
+    return f"no {one}" if count == 0 else f"{count} {one if count == 1 else many}"
+
+
+def _describe(sp: SpaceSpec) -> str:
+    parts = [_many(len(sp.member_roles), "member_roles"), _many(len(sp.guest_roles), "guest_roles")]
+    parts.append(
+        _many(len(sp.rooms), "rooms")
+        if sp.rooms
+        else "no pinned room, so it holds each other room whose viewers all hold its roles"
+    )
+    parts += [_many(len(getattr(sp, key)), key) for key in _HOLDS if getattr(sp, key)]
+    if sp.personal_access:
+        parts.append("personal Drive access")
+    if sp.agent:
+        parts.append(f"the agent {sp.agent}")
+    return ", ".join(parts)
+
+
+def _space_changes(
+    before: Mapping[str, SpaceSpec], after: Mapping[str, SpaceSpec], names: _Names
+) -> list[str]:
+    lines: list[str] = []
+    for name, sp in after.items():
+        old = before.get(name)
+        if old is None:
+            lines.append(f'Adds the Space "{name}": {_describe(sp)}.')
+            continue
+        for item in dataclasses.fields(SpaceSpec):
+            was, now = getattr(old, item.name), getattr(sp, item.name)
+            if item.name == "name" or was == now:
+                continue
+            if item.name == "personal_access":
+                lines.append(
+                    f'The Space "{name}": personal Drive access turns {"on" if now else "off"}.'
+                )
+            elif item.name == "agent":
+                lines.append(
+                    f'The Space "{name}": its agent {was or "none"} becomes {now or "none"}.'
+                )
+            else:
+                added = [names.show(item.name, x) for x in now if x not in was]
+                gone = [names.show(item.name, x) for x in was if x not in now]
+                said = [f"adds {', '.join(added)}"] if added else []
+                said += [f"removes {', '.join(gone)}"] if gone else []
+                lines.append(
+                    f'The Space "{name}", {_LABELS[item.name][1]}: '
+                    f"{'; '.join(said) or 'changes their order'}."
+                )
+    for name in before:
+        if name not in after:
+            lines.append(
+                f'Stops naming the Space "{name}": its rooms are no longer pinned and it '
+                "opens nothing. The keys and grants kept in it stay there."
+            )
+    kept = [n for n in after if n in before]
+    if kept != [n for n in before if n in after]:
+        lines.append(
+            f"Changes the order of the Spaces to {', '.join(kept)}: where two hold a key for "
+            "one tool server, the first one's is used."
+        )
+    return lines
+
+
+def _excluded_changes(was: tuple[str, ...], now: tuple[str, ...], names: _Names) -> list[str]:
+    lines = [f"Never reads chat from {names.room(r)}." for r in now if r not in was]
+    return lines + [f"Reads chat from {names.room(r)} again." for r in was if r not in now]
+
+
+def _repo_problems(
+    doc: Mapping[str, object], after: Mapping[str, SpaceSpec], repos: Mapping[str, int]
+) -> list[str]:
+    """Repositories the file names that the workspace has not connected. The connections
+    are Daimon's own record, so this is never unknown."""
+    connected = {str(r) for r in repos.values()}
+    given = cast("Mapping[str, object]", doc.get("resolved_repo_ids") or {})
+    problems = [
+        f"resolved_repo_ids gives {name} the number {str(raw).strip()}, which is not a "
+        "repository this workspace has connected. Connect it first, or take it out."
+        for name, raw in given.items()
+        if str(int(str(raw).strip())) not in connected
+    ]
+    for sp in after.values():
+        for key in ("repos_read", "repos_write"):
+            problems += [
+                f'The Space "{sp.name}" names repository {r} in {key}, which this workspace '
+                "has not connected. Connect it first, or take it out of the Space."
+                for r in cast("tuple[str, ...]", getattr(sp, key))
+                if r not in connected
+            ]
+    return problems
+
+
+def _kept_for_agent(names: _Names, room: str, agent: str, space: str) -> str:
+    return (
+        f'{names.room(room)} is kept for the agent "{agent}". Unpin that agent from the '
+        f'room, or leave the room out of the Space "{space}".'
+    )
+
+
+def _everyone_problems(after: Mapping[str, SpaceSpec], guild: str | None) -> list[str]:
+    """The server's own id is its everyone role. The Spaces decision leaves that role out
+    of every person's roles, so a Space that names it gives nobody anything by it."""
+    return [
+        f'The Space "{sp.name}" names the server\'s everyone role ({guild}) in {key}. '
+        "Everyone holds it, so the Spaces decision ignores it and it lets nobody in. Name "
+        "the roles of the people this Space is for."
+        for sp in after.values()
+        for key in ("member_roles", "guest_roles")
+        if guild is not None and guild in cast("tuple[str, ...]", getattr(sp, key))
+    ]
+
+
+def _not_found(
+    after: Mapping[str, SpaceSpec],
+    excluded: tuple[str, ...],
+    raw: StoredRawFacts | None,
+    now: datetime,
+    names: _Names,
+) -> tuple[list[str], bool]:
+    """Rooms and roles the file names that the Discord facts lack, and whether the facts
+    could be checked at all (they are missing or stale when not)."""
+    if raw is None or not raw.usable(now):
+        return [], False
+    rooms = {c.id: c.type for c in raw.facts.channels}
+    roles = set(raw.facts.roles)
+    out: list[str] = []
+    for sp in after.values():
+        for room in sp.rooms:
+            if room not in rooms:
+                out.append(f'The Space "{sp.name}" pins room {room}, which the server lacks.')
+            elif rooms[room] in _NOT_ROOMS:
+                out.append(
+                    f'The Space "{sp.name}" pins {names.room(room)}, a category or a thread. '
+                    "Pin the room it belongs to."
+                )
+        for key in ("member_roles", "guest_roles"):
+            out += [
+                f'The Space "{sp.name}" names role {role} in {key}, which the server lacks.'
+                for role in cast("tuple[str, ...]", getattr(sp, key))
+                if role not in roles
+            ]
+    out += [
+        f"excluded_rooms names room {room}, which the server lacks."
+        for room in excluded
+        if room not in rooms
+    ]
+    return out, True
+
+
+def _pin_drift(
+    before: Mapping[str, SpaceSpec],
+    after: Mapping[str, SpaceSpec],
+    pins: Mapping[str, space_store.Pin],
+    names: _Names,
+) -> list[str]:
+    """Rooms whose stored pin differs from the file in a way the file's own change does
+    not explain. A change to an agent's pinned rooms can drop or replace a named Space's
+    pin without a new settings revision; apply puts the file's pins back."""
+    want = {room: sp.name for sp in after.values() for room in sp.rooms}
+    staged = {room: sp.name for sp in before.values() for room in sp.rooms}
+    lines: list[str] = []
+    for room in sorted({*want, *(r for r, p in pins.items() if p.kind == "space")}):
+        pin = pins.get(room)
+        if pin is not None and pin.kind == "room_set":
+            continue  # a room kept for an agent: a refusal when the file pins it
+        held = None if pin is None else pin.label
+        if held in (want.get(room), staged.get(room)):
+            continue
+        if room not in want:
+            lines.append(
+                f'{names.room(room)} is pinned to the Space "{held}", which the file does not '
+                "pin it to. Apply takes that pin away."
+            )
+        elif held is None:
+            lines.append(
+                f"{names.room(room)} is not pinned, but the stored Spaces pin it to "
+                f'"{want[room]}". Apply pins it again.'
+            )
+        else:
+            lines.append(
+                f'{names.room(room)} is pinned to "{held}", but the file pins it to '
+                f'"{want[room]}". Apply pins it to "{want[room]}".'
+            )
+    return lines
+
+
+def _two_pins(
+    after: Mapping[str, SpaceSpec],
+    before: Mapping[str, SpaceSpec],
+    pins: Mapping[str, space_store.Pin],
+    agents: Mapping[str, str],
+    default_agent: str | None,
+    names: _Names,
+) -> tuple[list[str], list[str]]:
+    """Rooms pinned to a named Space and to an agent other than the default. The Space's
+    pin wins (migration `0263_named_space_pins_stay`), so the agent pin is quietly
+    overruled there; a person should choose. Rooms the file pins are conflicts; rooms only
+    pinned now, which apply unpins, are listed apart. A room kept in an agent's room set is
+    already a refusal."""
+    want = {room: sp.name for sp in after.values() for room in sp.rooms}
+    now = {room: sp.name for sp in before.values() for room in sp.rooms}
+    now |= {room: pin.label for room, pin in pins.items() if pin.kind == "space"}
+    conflicts: list[str] = []
+    leaving: list[str] = []
+    for room in sorted({*want, *now}):
+        agent = agents.get(room)
+        pin = pins.get(room)
+        if agent is None or agent == default_agent or (pin and pin.kind == "room_set"):
+            continue
+        if room in want:
+            conflicts.append(
+                f'{names.room(room)} is pinned to the Space "{want[room]}" and to the agent '
+                f'"{agent}". Unpin the agent from the room, or leave the room out of the Space.'
+            )
+        else:
+            leaving.append(
+                f'{names.room(room)} is pinned to the Space "{now[room]}" and to the agent '
+                f'"{agent}". The file does not pin it to a Space, so apply leaves the agent.'
+            )
+    return conflicts, leaving
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """What `apply` would write for one Spaces file, read in one moment."""
+
+    tenant_id: uuid.UUID
+    base: PolicyBase
+    current: TenantAccessPolicy
+    policy: TenantAccessPolicy
+    part: dict[str, Any]
+    """The policy's Spaces part the file compiles to."""
+    why: str | None
+    approved_by: str | None
+    on: bool
+    changes: list[str]
+    problems: list[str]
+    """What apply refuses in any mode."""
+    missing: list[str]
+    """Rooms and roles the file names that the server lacks: live apply refuses them."""
+    checked: bool
+    """Whether the Discord facts were fresh enough to check the rooms and roles."""
+    drift: list[str]
+    conflicts: list[str]
+    """Rooms the file pins to a named Space that an agent other than the default is pinned
+    to as well: a person decides which. Live apply refuses them."""
+    leaving: list[str]
+    """Rooms pinned to a named Space now, and to such an agent, that the file unpins."""
+    stale: str | None
+    """Why preparing the workspace must be checked again, when it must."""
+    rooms: dict[str, tuple[str, ...]]
+    """Each named Space's pinned rooms."""
+    names: _Names
+
+    @property
+    def proposal(self) -> str:
+        """The digest of the whole policy apply would write. It holds the Spaces' order
+        (`space_order`): where two hold a key for one tool server, the first one's is used.
+        A 64-bit prefix of it binds apply: a check against accidental change, not against
+        someone forging a file."""
+        return canonical_policy_sha256(self.policy.model_dump(mode="json"))
+
+    @property
+    def token(self) -> str:
+        """What check prints for --base: the stored revision it read and what it showed."""
+        return f"{self.base.rev}:{self.base.digest[:16]}:{self.proposal[:16]}"
+
+    @property
+    def warnings(self) -> list[str]:
+        """What live apply refuses and `--stage-only` stores anyway."""
+        if self.checked:
+            return self.missing + self.conflicts
+        return [
+            "The rooms and roles the file names could not be checked: Daimon holds no fresh "
+            "Discord facts for this workspace.",
+            *self.conflicts,
+        ]
+
+    def today(self) -> TenantAccessPolicy:
+        """What decides a place today: the stored policy, without its Spaces while the
+        switch is not On."""
+        if self.on:
+            return self.current
+        rest = {k: v for k, v in self.current.model_dump(mode="json").items() if k not in self.part}
+        return TenantAccessPolicy.model_validate(rest)
+
+
+def _stored_part(policy: TenantAccessPolicy, keys: Mapping[str, object]) -> dict[str, Any]:
+    return policy.model_dump(mode="json", include=set(keys))
+
+
+async def _plan(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    doc: Mapping[str, object],
+    raw: StoredRawFacts | None,
+    now: datetime,
+    default_agent: str | None,
+) -> _Plan:
+    repos = await space_store.connected_repo_ids(session, tenant_id=tenant_id)
+    try:
+        checked = load_yaml_spaces_doc(doc, repo_ids={n: str(r) for n, r in repos.items()})
+    except ValueError as err:
+        raise SpacesRefused(f"The Spaces file has a problem: {err}. Nothing was changed.") from err
+    current, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+    part = {**checked.policy, "space_order": list(checked.policy[_SPACES_KEY])}
+    rest = {k: v for k, v in current.model_dump(mode="json").items() if k not in part}
+    policy = TenantAccessPolicy.model_validate({**rest, **part})
+    stored = _stored_part(current, part)
+    before, after = spaces_of(stored), spaces_of(part)
+    names = _Names(_room_names(raw), {str(r): n for n, r in repos.items()})
+    changes = _space_changes(before, after, names) + _excluded_changes(
+        current.excluded_room_ids, policy.excluded_room_ids, names
+    )
+    pins = await space_store.room_pins(session, tenant_id=tenant_id)
+    problems = [
+        _kept_for_agent(names, room, pin.label, sp.name)
+        for sp in after.values()
+        for room in sp.rooms
+        if (pin := pins.get(room)) is not None and pin.kind == "room_set"
+    ] + _repo_problems(doc, after, repos)
+    tenant = await get_tenant(session, tenant_id)
+    guild = raw.facts.guild_id if raw is not None else tenant.external_id if tenant else None
+    problems += _everyone_problems(after, guild)
+    missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
+    status = await space_store.status_of(session, tenant_id=tenant_id)
+    prepared = status is not None and status.prepared_at is not None
+    conflicts, leaving = _two_pins(
+        after,
+        before,
+        pins,
+        await space_store.agent_pins(session, tenant_id=tenant_id),
+        status.default_agent_name if status is not None and prepared else default_agent,
+        names,
+    )
+    return _Plan(
+        tenant_id,
+        base,
+        current,
+        policy,
+        part,
+        checked.why,
+        checked.approved_by,
+        await spaces_on(session, tenant_id),
+        changes,
+        problems,
+        missing,
+        facts_checked,
+        _pin_drift(before, after, pins, names),
+        conflicts,
+        leaving,
+        None if status is None else status.stale_reason,
+        {name: sp.rooms for name, sp in after.items()},
+        names,
+    )
+
+
+# ---- Who would reach more or less ------------------------------------------------------------
+
+
+class _Item(NamedTuple):
+    """One thing a person reaches at a place, as the Spaces decision says."""
+
+    what: str
+    which: str
+
+
+_Have = frozenset[_Item] | None
+"""What a person reaches at a place; None when Daimon cannot decide it."""
+
+NOT_COMPARED: Final = (
+    "Not compared here: which tool keys and sign-ins a person uses, a Space's agent and "
+    "personal Drive access. Those depend on where preparing the workspace puts each key and "
+    "on each person's own sign-ins, which this check does not evaluate."
+)
+
+
+def _have(found: Audience, chat: bool) -> _Have:
+    """What a decision opens: its Spaces, what they share there (repositories, folders,
+    meetings), and, when `chat` can be compared, the rooms whose chat shows."""
+    if found.place == "unknown" or found.reason == STALE:
+        return None
+    items = {_Item("space", s) for s in found.spaces}
+    items |= {_Item(s.kind, s.id) for s in found.shares}
+    if chat:
+        items |= {_Item("chat", key.rpartition(":")[2]) for key in found.chat_rooms}
+    return frozenset(items)
+
+
+_Kind = Literal["same", "less", "more", "other", "unknown"]
+_ORDER: Final = ("space", "repository", "repository:write", "folder", "meetings", "chat")
+
+
+def _sorted(items: frozenset[_Item]) -> list[_Item]:
+    return sorted(items, key=lambda i: (_ORDER.index(i.what), i.which))
+
+
+def _kind(gained: bool, lost: bool) -> _Kind:
+    if gained and lost:
+        return "other"
+    return "more" if gained else "less" if lost else "same"
+
+
+@dataclass(frozen=True)
+class _Change:
+    """What one person, or a set of people Discord treats alike, reaches at a place today
+    and once Spaces are On."""
+
+    today: _Have
+    then: _Have
+    chat: bool = True
+    """Whether chat from other rooms was compared: not while the audience hold is On and
+    its room facts are missing or stale."""
+
+    @property
+    def gained(self) -> list[_Item]:
+        return [] if self.today is None or self.then is None else _sorted(self.then - self.today)
+
+    @property
+    def lost(self) -> list[_Item]:
+        return [] if self.today is None or self.then is None else _sorted(self.today - self.then)
+
+    @property
+    def kind(self) -> _Kind:
+        if self.today is None or self.then is None:
+            return "unknown"
+        found = _kind(bool(self.gained), bool(self.lost))
+        return "unknown" if found == "same" and not self.chat else found
+
+
+def _say(item: _Item, names: _Names) -> str:
+    match item.what:
+        case "space":
+            return "the whole workspace" if item.which == WORKSPACE else f'the Space "{item.which}"'
+        case "repository":
+            return f"{names.repo(item.which)} to read"
+        case "repository:write":
+            return f"{names.repo(item.which)} to write"
+        case "folder":
+            return f"the Drive folder {item.which}"
+        case "meetings":
+            return f"the meeting collection {item.which}"
+        case _:
+            return f"chat from {names.room(item.which)}"
+
+
+def _listed(items: list[_Item], names: _Names) -> str:
+    said = [_say(i, names) for i in items[:_ITEMS]]
+    more = len(items) - _ITEMS
+    return ", ".join(said) + (f" and {more} more" if more > 0 else "")
+
+
+def _what_changes(change: _Change, names: _Names) -> str:
+    if change.today is None or change.then is None:
+        return "Daimon cannot decide what they reach"
+    said = [f"gains {_listed(change.gained, names)}"] if change.gained else []
+    said += [f"loses {_listed(change.lost, names)}"] if change.lost else []
+    if not change.chat:
+        said.append("chat from other rooms not compared")
+    return "; ".join(said)
+
+
+def _askers(raw: StoredRawFacts, now: datetime) -> dict[str, str]:
+    """Each person, by Discord id, to the one asked for in their stead. Discord gives people
+    with the same roles and time-out the same answer, unless they own the server or a room's
+    permissions name them, so each of those is asked for alone."""
+    named = {o.target_id for c in raw.facts.channels for o in c.overwrites if o.target_type == 1}
+    first: dict[object, str] = {}
+    out: dict[str, str] = {}
+    for m in sorted(raw.facts.members, key=lambda m: m.id):
+        if m.is_bot:
+            continue
+        timed_out = m.timed_out_until is not None and m.timed_out_until > now
+        alone = m.id in named or m.id == raw.facts.owner_id
+        out[m.id] = first.setdefault(m.id if alone else (frozenset(m.role_ids), timed_out), m.id)
+    return out
+
+
+@dataclass(frozen=True)
+class _Room:
+    room: str
+    viewers: int
+    changes: list[tuple[int, _Change]]
+    """Each distinct change, with how many of the room's viewers it is for."""
+
+    @property
+    def kind(self) -> _Kind:
+        kinds = {c.kind for _, c in self.changes}
+        if "unknown" in kinds:
+            return "unknown"
+        return _kind(bool(kinds & {"more", "other"}), bool(kinds & {"less", "other"}))
+
+
+@dataclass(frozen=True)
+class _Reaches:
+    rooms: list[_Room]
+    private: dict[str, _Change]
+    """Each person's own place: a direct message, the web app, their own AI app."""
+    people: dict[str, _Kind]
+    """Each person, across the rooms they view and their own place."""
+
+
+@dataclass(frozen=True)
+class _AudienceFacts:
+    """What the automatic room rule reads while the audience hold is On, read as the turn
+    path reads it: each room's `narrow` and each public thread's parent, from the stored
+    room facts while they are usable."""
+
+    hold: str
+    room_facts: dict[str, bool]
+    public_threads: dict[str, str]
+    usable: bool
+    """False while the hold is On and the room facts are missing or stale: then a room
+    with no facts reads as narrow, so chat between rooms cannot be compared."""
+
+
+async def _audience_facts(
+    session: AsyncSession, tenant_id: uuid.UUID, now: datetime
+) -> _AudienceFacts:
+    hold = await audience_mode(session, tenant_id)
+    usable = True
+    if hold == "on":
+        status = await read_status(session, tenant_id=tenant_id, now=now)
+        usable = status is not None and status.usable
+    room_facts, public_threads = await room_facts_for(session, tenant_id, hold, now)
+    return _AudienceFacts(hold, room_facts, public_threads, usable)
+
+
+def _facts(
+    raw: StoredRawFacts, now: datetime, policy: TenantAccessPolicy, audience: _AudienceFacts
+) -> dict[str, Any]:
+    return {
+        **raw.snapshot(now),
+        "policy": policy.model_dump(mode="json"),
+        "audience_hold": audience.hold,
+        "room_facts": audience.room_facts,
+        "public_threads": audience.public_threads,
+    }
+
+
+def _reaches(raw: StoredRawFacts, now: datetime, plan: _Plan, audience: _AudienceFacts) -> _Reaches:
+    """What each person reaches today and once Spaces are On, in each room they view and in
+    their own place, compared item by item."""
+    today = _facts(raw, now, plan.today(), audience)
+    then = _facts(raw, now, plan.policy, audience)
+
+    def change(call: Call) -> _Change:
+        return _Change(
+            _have(decide(today, call), audience.usable),
+            _have(decide(then, call), audience.usable),
+            audience.usable,
+        )
+
+    askers = _askers(raw, now)
+    kinds: dict[str, list[_Kind]] = {person: [] for person in askers}
+    rooms: list[_Room] = []
+    for c in raw.facts.channels:
+        if c.type in _NOT_ROOMS:
+            continue
+        readers = decide(today, Call(HELD_PATH, None, channel=c.id)).readers
+        by: dict[str | None, list[str]] = {}
+        for reader in readers:
+            by.setdefault(askers.get(reader, reader), []).append(reader)
+        counts: dict[_Change, int] = {}
+        for asker, group in (by or {None: []}).items():
+            found = change(Call(HELD_PATH, asker, channel=c.id))
+            counts[found] = counts.get(found, 0) + len(group)
+            for person in group:
+                kinds.setdefault(person, []).append(found.kind)
+        rooms.append(_Room(c.id, len(readers), [(n, ch) for ch, n in counts.items()]))
+    asked: dict[str, _Change] = {}
+    private: dict[str, _Change] = {}
+    for person, asker in askers.items():
+        if asker not in asked:
+            asked[asker] = change(Call(_DM_PATH, asker))
+        private[person] = asked[asker]
+        kinds[person].append(private[person].kind)
+    people: dict[str, _Kind] = {
+        person: "unknown"
+        if "unknown" in mine
+        else _kind(bool({"more", "other"} & set(mine)), bool({"less", "other"} & set(mine)))
+        for person, mine in kinds.items()
+    }
+    return _Reaches(rooms, private, people)
+
+
+_KIND_WORDS: Final[Mapping[_Kind, str]] = {
+    "less": "would reach less",
+    "more": "would reach more",
+    "other": "would reach more and less",
+    "unknown": "cannot be decided",
+}
+
+
+def _tally(kinds: list[_Kind]) -> str:
+    said = [f"{kinds.count(k)} {_KIND_WORDS[k]}" for k in _KIND_WORDS if kinds.count(k)]
+    return ", ".join([*said, f"{kinds.count('same')} the same as today"])
+
+
+def _no_facts(tenant_id: uuid.UUID) -> list[str]:
+    return [
+        "Daimon holds no fresh Discord facts for this workspace, so this check cannot say "
+        "which rooms or people would reach more or less, or whether the rooms and roles the "
+        "file names exist.",
+        "Daimon records these facts only while the spaces or history_search switch is at "
+        "Report only or On for this workspace. To get them:",
+        f"1. daimon features set spaces shadow --tenant {tenant_id}",
+        "2. Wait for the next Discord facts refresh (Daimon must be in the Discord server).",
+        "3. Run this check again.",
+    ]
+
+
+def _capped(lines: list[str], full: bool) -> list[str]:
+    """The lines as a list, the first `_SHOWN` of them unless `full`."""
+    if full or len(lines) <= _SHOWN:
+        return [f"- {line}" for line in lines]
+    return [f"- {line}" for line in lines[:_SHOWN]] + [
+        f"- And {len(lines) - _SHOWN} more. Run the check with --full to see them all."
+    ]
+
+
+def _reach_lines(found: _Reaches, plan: _Plan, audience: _AudienceFacts, full: bool) -> list[str]:
+    names = plan.names
+    lines = [
+        "Once Spaces are On here, compared with today (Spaces, what they share, and chat "
+        "from other rooms):"
+    ]
+    if not audience.usable:
+        lines.append(
+            "Chat from other rooms is not compared: the audience hold is On here and Daimon "
+            "holds no fresh room facts, so every room would read as kept to itself."
+        )
+    for kind in ("less", "more", "other", "unknown"):
+        mine = [r for r in found.rooms if r.kind == kind]
+        if not mine:
+            continue
+        lines.append(f"Rooms where someone {_KIND_WORDS[kind]}: {len(mine)}")
+        said = [
+            f"{names.room(r.room)}, "
+            + (f"for {count} of its {r.viewers} viewers" if r.viewers else "with no viewers")
+            + f": {_what_changes(change, names)}."
+            for r in mine
+            for count, change in r.changes
+            if change.kind != "same"
+        ]
+        lines += _capped(said, full)
+    groups: dict[_Change, list[str]] = {}
+    for person, change in found.private.items():
+        if change.kind != "same":
+            groups.setdefault(change, []).append(person)
+    if groups:
+        lines.append("People in a private place (a direct message, the web app, their own AI app):")
+        told: list[str] = []
+        for change, who in groups.items():
+            shown = ", ".join(who[:_EXAMPLES]) + (
+                f" and {len(who) - _EXAMPLES} more" if len(who) > _EXAMPLES else ""
+            )
+            told.append(
+                f"{len(who)} {_KIND_WORDS[change.kind]}: {_what_changes(change, names)}. "
+                f"Discord ids: {shown}."
+            )
+        lines += _capped(told, full)
+    return lines
+
+
+# ---- check -----------------------------------------------------------------------------------
+
+REFUSES: Final = 3
+"""`daimon spaces check`'s exit code when the apply command it would print would be refused.
+It exits 0 for a plan apply takes (with or without changes), and 1 when it cannot check."""
+
+
+def _room_names(raw: StoredRawFacts | None) -> dict[str, str]:
+    """Room names from Daimon's Discord facts, fresh or not: they only label ids."""
+    return {c.id: c.name for c in raw.facts.channels if c.name} if raw else {}
+
+
+def _command(plan: _Plan, path: Path) -> str:
+    stage = " --stage-only" if not plan.on else ""
+    return f"daimon spaces apply {path} --base {plan.token}{stage} --tenant {plan.tenant_id}"
+
+
+def _references(plan: _Plan) -> str:
+    if not plan.checked:
+        return "not checked, as Daimon holds no fresh Discord facts for this workspace"
+    if not plan.missing:
+        return "all found in the Discord server"
+    return f"{len(plan.missing)} not found (listed above)"
+
+
+def _summary(plan: _Plan, found: _Reaches | None) -> list[str]:
+    if plan.problems:
+        verdict = f"Apply would refuse, for the {len(plan.problems)} reasons below."
+    elif plan.on and plan.warnings:
+        verdict = (
+            f"Apply would refuse while the spaces switch is On, for the {len(plan.warnings)} "
+            "reasons below."
+        )
+    elif plan.warnings:
+        verdict = (
+            f"Apply --stage-only would store these Spaces with {len(plan.warnings)} warnings, "
+            "below. Apply refuses them once the spaces switch is On."
+        )
+    elif plan.on:
+        verdict = "Apply would go ahead, and take effect at once: the spaces switch is On here."
+    else:
+        verdict = (
+            "Apply --stage-only would store these Spaces. Nothing changes for any room or "
+            "person until the spaces switch is On here."
+        )
+    lines = [
+        f"- {verdict}",
+        f"- Changes to the Spaces: {len(plan.changes)}."
+        if plan.changes
+        else "- Changes to the Spaces: none, they are as stored.",
+        f"- The rooms and roles the file names: {_references(plan)}.",
+    ]
+    if found is None:
+        lines.append("- Who would reach more or less: not known (see below).")
+    else:
+        lines.append(f"- Rooms: {_tally([r.kind for r in found.rooms])}.")
+        lines.append(
+            "- People, across the rooms they view and their private place: "
+            f"{_tally(list(found.people.values()))}."
+        )
+    return lines
+
+
+async def spaces_check(
+    *,
+    sessions: async_sessionmaker[AsyncSession],
+    console: Console,
+    selector: TenantSelector | None,
+    path: Path,
+    default_agent: str | None,
+    full: bool = False,
+) -> int:
+    """Print what `apply` would change for the file at `path`; change nothing. Totals and
+    refusals first, then a few examples of each list (all of them with `full`). The exit
+    code: `REFUSES` when the apply command it prints would be refused, else 0.
+    `default_agent` is the deployment's default agent, which a room may name freely."""
+    doc = _read(path)
+    tenant_id = await _tenant(sessions, selector)
+    raw = await read_raw_facts(sessions, tenant_id=tenant_id)
+    now = datetime.now(UTC)
+    async with sessions() as session:
+        plan = await _plan(session, tenant_id, doc, raw, now, default_agent)
+        audience = await _audience_facts(session, tenant_id, now)
+    found = _reaches(raw, now, plan, audience) if raw is not None and raw.usable(now) else None
+    refuses = bool(plan.problems) or (plan.on and bool(plan.warnings))
+    lines = [
+        f"Workspace: {tenant_id}",
+        f"Access settings revision: {plan.base.rev}",
+        f"Proposed access settings digest: {plan.proposal}",
+        "",
+        "Summary:",
+        *_summary(plan, found),
+        "",
+    ]
+    if plan.problems:
+        lines += ["Apply would refuse:", *[f"- {p}" for p in plan.problems], ""]
+    if plan.warnings:
+        lines += [
+            "Apply would refuse while the spaces switch is On:"
+            if plan.on
+            else "Warnings (apply refuses these once the spaces switch is On):",
+            *[f"- {w}" for w in plan.warnings],
+            "",
+        ]
+    if plan.stale:
+        lines += [f"Preparing this workspace for Spaces must be checked again: {plan.stale}.", ""]
+    lines += [
+        "What apply would change:",
+        *(_capped(plan.changes, full) or ["- Nothing: the Spaces are as stored."]),
+        "",
+    ]
+    if plan.drift:
+        lines += [
+            "Pinned rooms that differ from the stored Spaces:",
+            *_capped(plan.drift, full),
+            "",
+        ]
+    if plan.leaving:
+        lines += [
+            "Rooms the file unpins from a Space that an agent is pinned to as well:",
+            *_capped(plan.leaving, full),
+            "",
+        ]
+    if found is None:
+        lines += [*_no_facts(plan.tenant_id), ""]
+    else:
+        lines += [*_reach_lines(found, plan, audience, full), ""]
+    lines += [NOT_COMPARED, ""]
+    if refuses:
+        lines.append("Resolve the reasons above and run the check again.")
+    elif plan.on:
+        lines += ["To apply:", _command(plan, path)]
+    else:
+        lines += ["To store these Spaces now:", _command(plan, path)]
+    for line in lines:
+        console.print(line, markup=False, highlight=False)
+    return REFUSES if refuses else 0
+
+
+# ---- apply -----------------------------------------------------------------------------------
+
+
+def _refusal(
+    plan: _Plan, *, base: str, stage_only: bool, why: str | None, approved_by: str | None
+) -> str | None:
+    stored, _, proposal = base.rpartition(":")
+    if stored != plan.token.rpartition(":")[0]:
+        return (
+            f"The access settings changed since you checked (now revision {plan.base.rev}). "
+            "Run `daimon spaces check` again and use the --base it prints."
+        )
+    if proposal != plan.proposal[:16]:
+        return (
+            "What this file would store differs from what the check showed: the file, or the "
+            "repositories it names, changed since. Run `daimon spaces check` on this file "
+            "again and use the --base it prints."
+        )
+    if plan.problems:
+        return " ".join(plan.problems)
+    if not plan.on and not stage_only:
+        return (
+            "The spaces switch is Off here, so these Spaces cannot take effect yet. Add "
+            "--stage-only to store them without changing what any room or person reaches; "
+            "they take effect when the switch is turned On."
+        )
+    if plan.on and stage_only:
+        return (
+            "The spaces switch is On here, so a stored change takes effect at once and "
+            "cannot be staged. Run apply without --stage-only to apply it."
+        )
+    if not stage_only and plan.warnings:
+        return " ".join(plan.warnings) + " Resolve these and run the check again."
+    if not why or not approved_by:
+        return (
+            "Say why and who approved this: put `why:` and `approved_by:` in the file, or "
+            "pass --why and --approved-by."
+        )
+    return None
+
+
+async def spaces_apply(
+    *,
+    sessions: async_sessionmaker[AsyncSession],
+    console: Console,
+    selector: TenantSelector | None,
+    path: Path,
+    base: str,
+    stage_only: bool,
+    why: str | None,
+    approved_by: str | None,
+    os_user: str,
+    default_agent: str | None,
+) -> int:
+    """Write the Spaces of the file at `path` as the next settings revision; that number."""
+    doc = _read(path)
+    tenant_id = await _tenant(sessions, selector)
+    raw = await read_raw_facts(sessions, tenant_id=tenant_id)
+    async with policy_write_transaction(sessions, tenant_id=tenant_id) as session:
+        plan = await _plan(session, tenant_id, doc, raw, datetime.now(UTC), default_agent)
+        why, approved_by = why or plan.why, approved_by or plan.approved_by
+        refusal = _refusal(plan, base=base, stage_only=stage_only, why=why, approved_by=approved_by)
+        if refusal is not None:
+            raise SpacesRefused(f"{refusal} Nothing was changed.")
+        principal = await get_or_create_cli_principal(session, tenant_id=tenant_id, os_user=os_user)
+        rev = await set_access_policy(
+            session,
+            tenant_id=tenant_id,
+            policy=plan.policy,
+            base=plan.base,
+            written_by=principal.account_id,
+            why=why,
+            approved_by=approved_by,
+        )
+        try:
+            await space_store.put_named_spaces(session, tenant_id=tenant_id, rooms=plan.rooms)
+        except space_store.RoomKeptForAgent as err:
+            space = next(n for n, kept in plan.rooms.items() if err.room in kept)
+            raise SpacesRefused(
+                f"{_kept_for_agent(plan.names, err.room, err.agent, space)} It was pinned to the "
+                "agent after the check. Nothing was changed."
+            ) from err
+    lines = [f"- {line}" for line in plan.changes] or ["- Nothing changed in the Spaces."]
+    lines += [f"- Pinned rooms put back as the file says: {line}" for line in plan.drift]
+    if plan.warnings:
+        lines += ["Stored with these warnings; apply refuses them once the switch is On:"]
+        lines += [f"- {w}" for w in plan.warnings]
+    lines.append(f"Stored as access settings revision {rev}.")
+    lines.append(
+        "Nothing changes for any room or person until the spaces switch is On here."
+        if stage_only
+        else "Rooms and people reach these Spaces from their next message."
+    )
+    for line in lines:
+        console.print(line, markup=False, highlight=False)
+    return rev
+
+
+# ---- export-yaml -----------------------------------------------------------------------------
+
+
+def _space_doc(sp: SpaceSpec, repo_name: Mapping[str, str]) -> dict[str, Any]:
+    entry: dict[str, Any] = {}
+    for key, value in sp.to_json().items():
+        if key.startswith("repos_"):
+            value = [repo_name.get(r, r) for r in cast("list[str]", value)]
+        if key == "drive":
+            value = {k: v for k, v in cast("dict[str, object]", value).items() if v}
+        if value:
+            entry[key] = value
+    return entry
+
+
+def export_doc(policy: TenantAccessPolicy, repos: Mapping[str, int]) -> dict[str, Any]:
+    """The stored Spaces as a Spaces file. A connected repository is named `owner/name`, with
+    its number under `resolved_repo_ids`, so reading the file back gives the same policy."""
+    repo_name = {str(r): n for n, r in sorted(repos.items())}
+    specs = spaces_of(policy.model_dump(mode="json"))
+    doc: dict[str, Any] = {}
+    if policy.excluded_room_ids:
+        doc["excluded_rooms"] = list(policy.excluded_room_ids)
+    doc[_SPACES_KEY] = {name: _space_doc(sp, repo_name) for name, sp in specs.items()}
+    used = {
+        repo_name[r]: int(r)
+        for sp in specs.values()
+        for r in (*sp.repos_read, *sp.repos_write)
+        if r in repo_name
+    }
+    if used:
+        doc["resolved_repo_ids"] = dict(sorted(used.items()))
+    return doc
+
+
+async def spaces_export(
+    *, sessions: async_sessionmaker[AsyncSession], selector: TenantSelector | None
+) -> str:
+    """The workspace's stored Spaces as the text of a Spaces file."""
+    tenant_id = await _tenant(sessions, selector)
+    async with sessions() as session:
+        policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
+        repos = await space_store.connected_repo_ids(session, tenant_id=tenant_id)
+    doc = export_doc(policy, repos)
+    head = (
+        f"# The Spaces of workspace {tenant_id}, at access settings revision {base.rev}.\n"
+        "# Add why: and approved_by: before you apply a change.\n"
+    )
+    return head + yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+
+
+# ---- The commands ----------------------------------------------------------------------------
+
+
+@spaces_app.command("check")
+def spaces_check_command(
+    ctx: typer.Context,
+    path: Annotated[Path, _FILE],
+    full: Annotated[bool, _FULL] = False,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
+) -> None:
+    """Say what apply would change, and who would reach more or less. Changes nothing.
+    Exits 3 when apply would refuse."""
+    console = Console()
+    code = 0
+
+    async def run() -> None:
+        nonlocal code
+        async with build_runtime(load_settings()) as rt:
+            code = await spaces_check(
+                sessions=rt.sessionmaker,
+                console=console,
+                selector=_selector(ctx, tenant, guild),
+                path=path,
+                default_agent=rt.deployment_default.agent_name,
+                full=full,
+            )
+
+    run_cli(run(), console=console)
+    if code:
+        raise typer.Exit(code=code)
+
+
+@spaces_app.command("apply")
+def spaces_apply_command(
+    ctx: typer.Context,
+    path: Annotated[Path, _FILE],
+    base: Annotated[str, _BASE],
+    stage_only: Annotated[bool, _STAGE_ONLY] = False,
+    why: Annotated[str | None, _WHY] = None,
+    approved_by: Annotated[str | None, _APPROVED_BY] = None,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
+) -> None:
+    """Store the file's Spaces as the next access settings revision."""
+    console = Console()
+
+    async def run() -> None:
+        settings = load_settings()
+        async with build_runtime(settings) as rt:
+            await spaces_apply(
+                sessions=rt.sessionmaker,
+                console=console,
+                selector=_selector(ctx, tenant, guild),
+                path=path,
+                base=base,
+                stage_only=stage_only,
+                why=why,
+                approved_by=approved_by,
+                os_user=settings.cli.local_user,
+                default_agent=rt.deployment_default.agent_name,
+            )
+
+    run_cli(run(), console=console)
+
+
+@spaces_app.command("export-yaml")
+def spaces_export_command(
+    ctx: typer.Context,
+    output: Annotated[Path | None, _OUTPUT] = None,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
+) -> None:
+    """Write the stored Spaces as a Spaces file that check and apply read."""
+    console = Console()
+
+    async def run() -> None:
+        async with build_runtime(load_settings()) as rt:
+            text = await spaces_export(
+                sessions=rt.sessionmaker, selector=_selector(ctx, tenant, guild)
+            )
+        if output is None:
+            console.print(text, markup=False, highlight=False, end="")
+        else:
+            output.write_text(text)
+            console.print(f"Wrote {output}.", markup=False, highlight=False)
+
+    run_cli(run(), console=console)
