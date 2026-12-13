@@ -6,8 +6,23 @@ installation, see [self-hosting](self-hosting.md).
 
 ## Upgrade an installation
 
-Check out the new release, pull or build the image, apply migrations, then
-restart the services. Read the notes below for the releases they apply to.
+[Back up](#create-a-backup), review [routine migrations](self-hosting.md#upgrade-with-private-routine-data)
+and the notes below, then check out the release. Keep your Compose project and
+Postgres volume. `init` migrates the database before workers start.
+
+| Installation | Upgrade |
+| --- | --- |
+| [Published images](self-hosting.md#run-a-published-image) | Update the override. Use the same profiles when pulling and starting the stack. |
+| Source build without profiles | Run the first command below. |
+| Source build with profiles | The second command includes Slack. Repeat `--profile` for each profile you use. Omitting a profile leaves its old containers running. |
+
+```bash
+docker compose up --build -d --timeout 95
+```
+
+```bash
+docker compose --profile slack up --build -d --timeout 95
+```
 
 `daimon smoke` verifies an Anthropic deployment: it provisions a dedicated
 smoke tenant, runs one billed turn and exits non-zero unless it was metered.
@@ -252,6 +267,21 @@ window if a busy database fails it. To roll back, stop all processes and run
 `alembic downgrade -1` with the original keys available.
 
 ## Read the logs
+
+Replace `discord` with the affected service.
+
+```bash
+docker compose ps --all
+docker compose logs init
+docker compose logs --tail 100 discord
+```
+
+| Status | What to check |
+| --- | --- |
+| `init` exited with code 0 | Setup finished. Other exit codes block startup. Read its log, fix the error and rerun the upgrade. |
+| Starting | Wait for the first successful health check. |
+| Unhealthy | Repeated probes failed. Check the service log and configured port. |
+| Healthy | The probe succeeded. Check the log for connection or sign-in errors if replies still fail. |
 
 Discord, Slack, Teams, the scheduler and MCP write one JSON line per record,
 including records from libraries. `event` is the message. Each line has
