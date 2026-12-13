@@ -30,6 +30,7 @@ from daimon.core import history_search, private_answer
 from daimon.core.call_place import CallPlace
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.features.tool_gate import gated_tools
+from daimon.core.history_copy import PersonDrive
 from daimon.core.history_search import (
     Asking,
     Filters,
@@ -419,6 +420,7 @@ STATUS = (
     RoomCopy("meetings:col-1", "copying", None, None, "Team calls"),
     RoomCopy("meetings:col-2", "sign_in", SENT, None, "Board calls"),
     RoomCopy("posts:company", "two_pages", SENT, None),
+    RoomCopy("drive:rootfolder01", "sign_in", SENT, None),
 )
 
 
@@ -476,6 +478,7 @@ async def test_the_status_names_each_room_and_says_what_its_copy_means_for_searc
         "state": chat.POSTS_STATES["two_pages"],
         "up_to_date_at": "2026-12-01 09:30 UTC",
     }
+    assert "folders" not in answer, "no Drive folder is listed while no Drive file can show"
 
 
 async def test_the_embeddings_key_alone_turns_meaning_on_with_one_client_per_application(
@@ -505,6 +508,57 @@ async def test_the_embeddings_key_alone_turns_meaning_on_with_one_client_per_app
     third = await _host.begin(runtime, cast(Any, None), "search_history")
     assert third.meaning != first.meaning, "a closed application's client is not reused"
     await runtime.history.close()
+
+
+# --- Drive as it is now --------------------------------------------------------------------
+
+WAY = PersonDrive("person-token-0123456789", SENT + dt.timedelta(hours=1), "ana@example.test")
+
+
+async def test_a_drive_file_is_opened_as_the_person_and_anything_else_is_no() -> None:
+    """One read of the file's id and trash with the person's token: open only when Drive
+    answers with that file out of the trash. In the trash, a refusal, a failure, another
+    file, a redirect (not followed), a body that is not an object, an id that is not
+    Drive's, a token that is not a token and one past its expiry are no, the last three
+    without a call."""
+    seen, client = _discord(
+        httpx.Response(200, json={"id": "docfile00001", "trashed": False}),
+        httpx.Response(200, json={"id": "docfile00001", "trashed": True}),
+        httpx.Response(404),
+        httpx.Response(500),
+        httpx.Response(200, json={"id": "docfile00009", "trashed": False}),
+        httpx.Response(302, headers={"location": "https://drive.example.test/x"}),
+        httpx.Response(200, json=[]),
+    )
+    opens = _host.DriveFiles(client, clock=lambda: SENT)
+    assert [await opens(WAY, "docfile00001") for _ in range(7)] == [True] + [False] * 6
+    assert seen[0].url.path == "/drive/v3/files/docfile00001"
+    assert dict(seen[0].url.params) == {"fields": "id,trashed", "supportsAllDrives": "true"}
+    assert seen[0].headers["Authorization"] == f"Bearer {WAY.token}"
+    assert len(seen) == 7
+    assert not await opens(WAY, "../about") and not await opens(replace(WAY, token="x"), "docfile00001")  # fmt: skip
+    late = _host.DriveFiles(client, clock=lambda: WAY.expires_at)
+    assert not await late(WAY, "docfile00001") and len(seen) == 7
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "http://www.googleapis.com/drive/v3/files",
+        "https://drive.example.test/drive/v3/files",
+        "https://www.googleapis.com.example.test/drive/v3/files",
+        "https://www.googleapis.com:8443/drive/v3/files",
+        "https://user@www.googleapis.com/drive/v3/files",
+    ],
+    ids=["plain-http", "another-host", "suffixed-host", "another-port", "userinfo"],
+)
+async def test_a_person_s_drive_token_goes_to_drive_s_https_api_alone(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    seen, client = _discord(httpx.Response(200, json={"id": "docfile00001", "trashed": False}))
+    monkeypatch.setattr(_host, "DRIVE_FILES", address)
+    assert not await _host.DriveFiles(client, clock=lambda: SENT)(WAY, "docfile00001")
+    assert seen == []
 
 
 # --- Discord as it is now ------------------------------------------------------------------

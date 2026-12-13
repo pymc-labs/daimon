@@ -3607,6 +3607,27 @@ class HistorySearchSettings(BaseModel):
             "Messages not checked by then are left out of that answer."
         ),
     )
+    drive_checks_per_call: int = Field(
+        default=20,
+        ge=0,
+        le=50,
+        description=(
+            "Most copied Drive files one search or open opens in Drive as the person "
+            "asking before showing them. Files past this are left out of that answer. 0 "
+            "shows no Drive file. No Drive file is shown yet: Daimon cannot open Drive as "
+            "a person."
+        ),
+    )
+    drive_check_seconds: float = Field(
+        default=3.0,
+        gt=0,
+        le=30,
+        description=(
+            "Most seconds one search or open waits for Drive to open its files as the "
+            "person asking, all at once. A file not opened by then is left out of that "
+            "answer."
+        ),
+    )
     embeddings_key: SecretStr | None = Field(
         default=None,
         description=(

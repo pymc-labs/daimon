@@ -13,7 +13,10 @@ them, go to the embeddings provider (`daimon.core.history_meaning`); without it 
 sent and search ranks by words alone.
 
 What is read, and what may show at the place, is `daimon.core.history_search`'s: the one
-place decision, checked again before release, inside the store's read functions.
+place decision, checked again before release, inside the store's read functions. The live
+check of a copied Drive file (`DriveFiles`) opens it in Drive as the person asking, with
+their own token, which goes to Drive's API alone. No person has a way into Drive yet
+(`history_copy.drive_person`), so the check never runs and no Drive file is shown.
 
 Results are other people's messages, marked as such (`Answer`). A tool that left something
 out because others read the place says so in `held_back` (`held_back`). Errors are a `ToolError`
@@ -24,10 +27,11 @@ anything only the agent needs is a separate sentence for it alone (`refusal`).
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, cast
 
 import httpx
@@ -41,6 +45,7 @@ from daimon.core.call_place import CallPlace
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.staged import switch_on
 from daimon.core.features.surface import ask_to_turn_on
+from daimon.core.history_copy import FOLDER_ID, PersonDrive
 from daimon.core.history_search import CHECK_PAGE, Asking, CheckFailed, Connect
 from daimon.core.private_answer import record_withheld
 from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
@@ -56,6 +61,9 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 DISCORD_API: Final = "https://discord.com/api/v10"
+DRIVE_FILES: Final = "https://www.googleapis.com/drive/v3/files"
+"""Drive's API for one file, the only address a person's Drive token is sent to."""
+DRIVE_HOST: Final = "www.googleapis.com"
 READ: Final = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 
 
@@ -136,6 +144,9 @@ async def begin(runtime: McpRuntime, ctx: Context, tool: str) -> Asking:
         meaning=None
         if settings.embeddings_key is None
         else runtime.history.embedder(settings.embeddings_key.get_secret_value()).query,
+        drive=DriveFiles(runtime.history.client()),
+        drive_budget=timedelta(seconds=settings.drive_check_seconds),
+        drive_checks=settings.drive_checks_per_call,
     )
 
 
@@ -238,6 +249,65 @@ class DiscordMessages:
         self._waits.hold(self._bot, "*" if every else channel_id, now + seconds, now)
 
 
+_TOKEN: Final = re.compile(r"[A-Za-z0-9._~+/=-]{20,4096}")
+
+
+class DriveFiles:
+    """Drive as it is now, for the live check (`history_search.DriveCheck`): one read of a
+    file's id and trash, as the person, with their own token.
+
+    The token goes to Drive's API alone: `DRIVE_FILES` is fixed in code, and each request is
+    checked to be HTTPS to `DRIVE_HOST`, on the default port and with no user name, before
+    the token is put on it. Redirects are never followed. No request is sent with a token
+    past its expiry. Anything but Drive answering with the file, out of the trash, is
+    False."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._client = client
+        self._clock = clock
+
+    async def __call__(self, person: PersonDrive, file_id: str) -> bool:
+        url = _drive_file(file_id)
+        if url is None or not _TOKEN.fullmatch(person.token):
+            return False
+        if self._clock() >= person.expires_at:
+            return False
+        try:
+            response = await self._client.get(
+                url,
+                params={"fields": "id,trashed", "supportsAllDrives": "true"},
+                headers={"Authorization": f"Bearer {person.token}"},
+                follow_redirects=False,
+            )
+        except httpx.HTTPError:
+            return False
+        if response.status_code != 200:
+            return False
+        body = _object(response)
+        return body.get("id") == file_id and body.get("trashed") is False
+
+
+def _drive_file(file_id: str) -> httpx.URL | None:
+    """The file's address at Drive's API, only when it is HTTPS to `DRIVE_HOST` on the
+    default port with no user name, and the id is a Drive id; None otherwise."""
+    if not FOLDER_ID.fullmatch(file_id):
+        return None
+    url = httpx.URL(f"{DRIVE_FILES}/{file_id}")
+    if (
+        url.scheme != "https"
+        or url.host != DRIVE_HOST
+        or url.port not in (None, 443)
+        or url.userinfo
+    ):
+        return None
+    return url
+
+
 def _object(response: httpx.Response) -> dict[str, object]:
     """The response's JSON object; empty when it is none."""
     try:
@@ -274,6 +344,7 @@ __all__ = [
     "READ",
     "Answer",
     "DiscordMessages",
+    "DriveFiles",
     "begin",
     "held_back",
     "reader",

@@ -25,7 +25,9 @@ the key exists only because an admin connected LinkedIn.
 
 Drive files are copied, under the same switch, from the Drive folders some Space holds
 (`held_folders`), read as the workspace's one Drive reader (`drive_access`). No workspace
-has one yet, so nothing of Drive is read or kept.
+has one yet, so nothing of Drive is read or kept. A stored Drive file is shown only after it
+is opened in Drive as the person it is shown for (`drive_person`); no person has a way in
+yet, so no Drive file is shown.
 """
 
 from __future__ import annotations
@@ -176,6 +178,39 @@ async def drive_access(
     Every workspace answers `"no_access"` until Google sign-in for a workspace's reader
     exists."""
     del session, tenant_id
+    return "no_access"
+
+
+@dataclass(frozen=True, slots=True)
+class PersonDrive:
+    """One person's own way into Drive, for the live check at answer time: a stored Drive
+    file is opened as them just before it is shown for them."""
+
+    token: str = field(repr=False)
+    """A bearer token for Drive's API (`https://www.googleapis.com/drive/v3`) as the person,
+    with a scope that can read a file's metadata (`drive.metadata.readonly` is enough)."""
+    expires_at: datetime
+    """When the token stops working; no check is made with it after."""
+    email: str
+    """The person's Google address, in lower case: the copy's grants name a person by it
+    (`email::<address>`)."""
+
+
+async def drive_person(
+    session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUID
+) -> PersonDrive | Literal["no_access"]:
+    """A person's own way into Drive, for the history search's live check and nothing else:
+    `history_search` is the only caller, once per search or open that may show a Drive file.
+
+    - `PersonDrive`: a token to open files as the person, and their Google address.
+    - `"no_access"`: Daimon cannot open Drive as this person (they have no Google account in
+      the workspace, or none can be had for them now). No Drive file is shown for them.
+
+    Raises when it cannot answer now: the search then shows no Drive file in that answer.
+
+    Every person answers `"no_access"` until Google sign-in as a person exists, so no Drive
+    file is shown anywhere yet."""
+    del session, tenant_id, account_id
     return "no_access"
 
 

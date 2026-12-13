@@ -53,6 +53,8 @@ MIGRATIONS = [
         "history_meaning_reads",
         "history_meetings",
         "history_company_posts",
+        "history_drive_copy",
+        "history_drive_read",
     )
 ]
 ANA, BEN = "730000000000000001", "730000000000000002"
@@ -722,7 +724,17 @@ async def test_the_read_functions_refuse_a_read_not_scoped_to_its_workspace(copy
             )
 
 
-READS = {"search", "withheld", "waiting", "candidates", "release", "listing", "status"}
+READS = {
+    "search",
+    "withheld",
+    "waiting",
+    "candidates",
+    "release",
+    "listing",
+    "status",
+    "drive_pick",
+    "drive_withheld",
+}
 WRITES = {"put_read", "unembedded", "put_vector"}
 
 

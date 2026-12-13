@@ -1,5 +1,5 @@
-"""Search and open the copied chat, meetings and company posts for a verified place: the history
-tools' one path.
+"""Search and open the copied chat, meetings, company posts and Drive files for a verified place:
+the history tools' one path.
 
 Every read starts from the call's verified place (`daimon.core.call_place.CallPlace`) and
 the one place decision (`daimon.core.place_audience.place_decision`), and runs through the
@@ -25,9 +25,23 @@ release commits, under the access policy's write fence (`_released`, which says 
 fences and what it does not). An opened window comes in parts (`OPEN_PAGE`), each confirmed
 on its own, so a long one is read to its end over several calls.
 
+A Drive file shows only once it has been opened in Drive just now, as the person it is shown
+for, within what the place reaches in the store: a file under a folder a Space opens here
+that is shared with everyone in the workspace, and in the person's own place, a file of any
+copied folder shared with them by name. Before release, the files of the ranked parts the
+place reaches (`drive_pick`) are opened as the person, all at once, under one deadline
+(`Asking.drive_budget`, at most `Asking.drive_checks` files); the release takes only the
+files every check opened, and checks what the place reaches again in its own snapshot. A
+failure, a timeout or a person Daimon cannot open Drive as (`history_copy.drive_person`)
+shows no Drive file. In a room the check is made as the person asking, for the files shared
+with everyone, and only while the folder's copy is fresh and the file's sharing was read
+recently (the store's `_drive_may`). No person has a way into Drive yet, so no Drive file is
+shown.
+
 Where the place may not show everything the person could read in their own place (a DM
 with Daimon), the answer says that something was held back (`Found.held_back`), never what
-or how much.
+or how much. For Drive that is said only when a file the person's own place finds, and this
+place does not, opened in Drive as the person in the same live check.
 """
 
 from __future__ import annotations
@@ -42,7 +56,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
 from daimon.core.call_place import CallPlace
-from daimon.core.history_copy import POSTS_UNIT
+from daimon.core.history_copy import POSTS_UNIT, PersonDrive, drive_person
 from daimon.core.place_audience import PlaceDecision, place_decision
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.spaces import Audience
@@ -54,6 +68,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionm
 SCHEMA: Final = "history"
 MEETINGS_UNIT: Final = "meetings:"
 """How the store names a recorder collection's copy: this and the collection's id."""
+DRIVE_UNIT: Final = "drive:"
+"""How the store names the copy of a Drive folder a Space holds: this and the folder's id."""
 CHECK_PAGE: Final = 100
 """The messages one Discord read returns at most."""
 OPEN_PAGE: Final = 200
@@ -78,6 +94,15 @@ class DiscordCheck(Protocol):
     ) -> Sequence[tuple[str, datetime | None]] | CheckFailed:
         """Up to `CHECK_PAGE` messages of the channel with ids after `after`, each as its id
         and its edit time, or why there are none."""
+        ...
+
+
+class DriveCheck(Protocol):
+    """Drive as it is now, for the live check of a stored file."""
+
+    async def __call__(self, person: PersonDrive, file_id: str, /) -> bool:
+        """Whether Drive opens the file for the person now and it is not in the trash. Any
+        failure, and a token past its expiry, is False; never raises."""
         ...
 
 
@@ -165,6 +190,25 @@ class PostPart:
 
 
 @dataclass(frozen=True)
+class DrivePart:
+    """One released part of a copied Drive file, opened in Drive as the person just now."""
+
+    window: uuid.UUID
+    file: str
+    """Drive's id of the file."""
+    name: str
+    at: datetime
+    """When it was last changed."""
+    text: str
+    matched: bool
+
+    @property
+    def link(self) -> str:
+        """Opens the file in Drive."""
+        return f"https://drive.google.com/open?id={self.file}"
+
+
+@dataclass(frozen=True)
 class Found:
     """What may be shown, window by window in rank order, and what the answer must say."""
 
@@ -173,6 +217,8 @@ class Found:
     """Parts of meetings, in rank order among themselves."""
     posts: tuple[PostPart, ...] = ()
     """Company posts, in rank order among themselves."""
+    drive: tuple[DrivePart, ...] = ()
+    """Parts of Drive files, in rank order among themselves."""
     held_back: bool = False
     """The person's own place would show a match this place may not."""
     waiting: bool = False
@@ -219,10 +265,10 @@ class RoomCopy:
     state: CopyState
     """`shown`: searched now; `copying`: its first copy is under way; `stale`: being
     brought up to date; `unreadable`: Daimon can't read it now; `gone`: deleted;
-    `not_copied`: nothing copied yet; `sign_in` (a meeting collection, the company posts):
-    copying stopped because the recorder's sign-in or the company page's key needs
-    connecting again; `two_pages` (the company posts): nothing is copied because the
-    workspace holds keys for two company pages."""
+    `not_copied`: nothing copied yet; `sign_in` (a meeting collection, the company posts, a
+    Drive folder): copying stopped because the recorder's sign-in, the company page's key or
+    the workspace's Drive reader needs connecting again; `two_pages` (the company posts):
+    nothing is copied because the workspace holds keys for two company pages."""
     copied_at: datetime | None
     """Its copy is complete up to this time."""
     since: datetime | None
@@ -244,6 +290,11 @@ class RoomCopy:
         """The company page's posts, not a room."""
         return self.room == POSTS_UNIT
 
+    @property
+    def drive(self) -> bool:
+        """A Drive folder a Space opens here, not a room."""
+        return self.room.startswith(DRIVE_UNIT)
+
 
 @dataclass(frozen=True)
 class Asking:
@@ -264,6 +315,22 @@ class Asking:
     out."""
     meaning: Meaning | None = None
     """Computes a search's meaning; None ranks by words alone and sends nothing."""
+    drive: DriveCheck | None = None
+    """Opens a Drive file as a person, for the live check; None shows no Drive file."""
+    drive_budget: timedelta = timedelta(seconds=3)
+    """Most time the live check takes in one call; a file not opened by then is left out."""
+    drive_checks: int = 20
+    """Most Drive files one call opens; the rest are left out."""
+
+
+@dataclass(frozen=True)
+class _People:
+    """Whom a Drive file is shown for, and how they are opened in Drive: the person asking,
+    or no one (no Drive file shows)."""
+
+    keys: tuple[str, ...] = ()
+    """As the copy's grants name them (`email::<address>`)."""
+    ways: tuple[PersonDrive, ...] = ()
 
 
 async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Found:
@@ -284,8 +351,10 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
     }
     # The words leave Daimon only when the place may read some room or meeting; elsewhere
     # the company posts are found by their words alone.
+    people = await _people(ask)
     vector = None
-    if ask.meaning is not None and (audience.chat_rooms or _meetings(audience)) and query.strip():
+    reaches = audience.chat_rooms or _meetings(audience) or people.keys
+    if ask.meaning is not None and reaches and query.strip():
         vector = await ask.meaning(query)
     async with ask.connect() as conn:
         await _scope(conn, tenant)
@@ -293,7 +362,8 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
             text(
                 f"SELECT part_id FROM {ask.schema}.search(CAST(:t AS uuid), CAST(:rooms AS text[]),"
                 " CAST(:threads AS text[]), :q, CAST(:vector AS real[]), :room, :author, :since,"
-                " :until, :n, CAST(:meetings AS text[])) ORDER BY rank"
+                " :until, :n, CAST(:meetings AS text[]), CAST(:folders AS text[]),"
+                " CAST(:people AS text[]), :own) ORDER BY rank"
             ),
             {
                 **_where(tenant, audience),
@@ -301,6 +371,7 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
                 "vector": vector,
                 "n": limit,
                 "meetings": _documents(audience),
+                **_drive_where(audience, people),
             },
         )
         windows = [row[0] for row in rows]
@@ -321,6 +392,25 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
                 **words,
             },
         )
+        # The Drive files the person's own place finds and this one does not: a notice
+        # only once the live check opens one of them as the person, below.
+        withheld: list[str] = []
+        if own is not None and not held_back and room is None and filters.author is None:
+            rows = await conn.execute(
+                text(
+                    f"SELECT file FROM {ask.schema}.drive_withheld(CAST(:t AS uuid), :q, :since,"
+                    " :until, CAST(:folders AS text[]), CAST(:people AS text[]), :own,"
+                    " CAST(:wide_folders AS text[]), CAST(:people AS text[]), :n)"
+                ),
+                {
+                    "t": tenant,
+                    **words,
+                    **_drive_where(audience, people),
+                    "wide_folders": _folders(own),
+                    "n": ask.drive_checks,
+                },
+            )
+            withheld = [str(row.file) for row in rows]
     async with ask.connect() as conn:
         await _scope(conn, tenant)
         candidates = await _candidates(
@@ -329,8 +419,10 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
             " CAST(:rooms AS text[]), CAST(:threads AS text[]), :within, NULL, NULL)",
             {**_where(tenant, audience), "parts": windows, "within": ask.within},
         )
-    found = await _release(ask, decision, windows, query, candidates)
-    return replace(found, held_back=bool(held_back), waiting=bool(waiting))
+    found = await _release(
+        ask, decision, windows, query, candidates, people=people, withheld=withheld
+    )
+    return replace(found, held_back=bool(held_back) or found.held_back, waiting=bool(waiting))
 
 
 async def open_window(ask: Asking, window: uuid.UUID, *, after: str | None = None) -> Found:
@@ -352,7 +444,10 @@ async def open_window(ask: Asking, window: uuid.UUID, *, after: str | None = Non
                 "n": OPEN_PAGE + 1,
             },
         )
-    return await _release(ask, first, [window], "", candidates, after=after, page=OPEN_PAGE)
+    people = await _people(ask)
+    return await _release(
+        ask, first, [window], "", candidates, after=after, page=OPEN_PAGE, people=people
+    )
 
 
 async def read_messages(
@@ -402,9 +497,10 @@ async def read_messages(
 
 
 async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
-    """How the copy of each room the place may read stands, of each recorder collection a
-    Space opens here (`RoomCopy.meetings`), and of the company posts (`RoomCopy.posts`)
-    unless nothing of them was ever copied or noted, and of no other. The place
+    """How the copy of each room the place may read stands, of each recorder collection and
+    Drive folder a Space opens here (`RoomCopy.meetings`, `RoomCopy.drive`), and of the
+    company posts (`RoomCopy.posts`) unless nothing of them was ever copied or noted, and of
+    no other. The place
     is decided again after the read, under the access policy's write fence, as a release's
     last decision is (`_released`)."""
     tenant = ask.place.tenant_id
@@ -418,11 +514,12 @@ async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
                     text(
                         "SELECT unit, state, copied_at, first_id, name FROM"
                         f" {ask.schema}.status(CAST(:t AS uuid), CAST(:rooms AS text[]),"
-                        " CAST(:meetings AS text[]))"
+                        " CAST(:meetings AS text[]), CAST(:folders AS text[]))"
                     ),
                     {
                         **_where(tenant, decision.audience),
                         "meetings": _documents(decision.audience),
+                        "folders": _folders(decision.audience),
                     },
                 )
             ).all()
@@ -497,8 +594,15 @@ async def _release(
     after: str | None = None,
     page: int | None = None,
     by_id: bool = False,
+    people: _People | None = None,
+    withheld: Sequence[str] = (),
 ) -> Found:
-    """Confirm older messages with Discord, decide the place again, and release.
+    """Confirm older messages with Discord, open the Drive files in Drive as `people`, decide
+    the place again, and release.
+
+    `withheld` are Drive files the person's own place finds and this one does not; they are
+    opened in the same live check, after the windows' files and within the same time and
+    count, and the answer says something was held back only when one of them opened.
 
     `candidates` are what `first` lists, in the reading's order: every message of the
     windows, or for a part (`page`) at most `page` of them past `after`, one more telling
@@ -506,9 +610,12 @@ async def _release(
     not ask Discord about, so the next part starts there. Once Discord was asked, which
     takes time, the place is decided again, and the release takes that decision's rooms
     and thread rule (`_released`). A part of a window releases its messages up to the last
-    listed (`through`); a reading (`by_id`) releases the messages listed and no other."""
+    listed (`through`); a reading (`by_id`) releases the messages listed and no other, and
+    no Drive file."""
     more = page is not None and len(candidates) > page
     candidates = list(candidates[:page])
+    people = people or _People()
+    opened = set[str]() if by_id else await _open_drive(ask, first, windows, people, withheld)
     checked = await _confirm(ask, [c for c in candidates if not c.seen])
     stop = next((i for i, c in enumerate(candidates) if checked.unasked(c)), None)
     if page is not None and stop:
@@ -518,12 +625,24 @@ async def _release(
     last = candidates[-1].id if candidates else after
     through = last if page is not None and not by_id else None
     ids = [c.id for c in candidates] if by_id else None
-    decision = await place_decision(ask.sessions, ask.place) if checked.asked else first
+    asked = checked.asked or bool(opened)
+    held_back = not opened.isdisjoint(withheld)
+    opened = opened.difference(withheld)  # never released here
+    decision = await place_decision(ask.sessions, ask.place) if asked else first
     busy = False
     for _ in range(_ATTEMPTS):
         try:
             found = await _released(
-                ask, decision, windows, query, candidates, checked, after, through, ids
+                ask,
+                decision,
+                windows,
+                query,
+                candidates,
+                checked,
+                after,
+                through,
+                ids,
+                drive=(people, opened),
             )
         except _MovedOn as moved:
             decision, busy = moved.decision, False
@@ -533,7 +652,7 @@ async def _release(
             await _pause()
             decision = await place_decision(ask.sessions, ask.place)
             continue
-        return replace(found, more_after=last if more else None)
+        return replace(found, more_after=last if more else None, held_back=held_back)
     raise Busy if busy else PlaceUnknown
 
 
@@ -573,6 +692,8 @@ async def _released(
     after: str | None,
     through: str | None,
     ids: list[str] | None = None,
+    *,
+    drive: tuple[_People, set[str]] | None = None,
 ) -> Found:
     """One release on `decision`. Its boundary is the commit of the reader transaction.
 
@@ -592,6 +713,7 @@ async def _released(
     audience = decision.audience
     if audience.place == "unknown":
         raise PlaceUnknown
+    people, opened = drive or (_People(), set[str]())
     rooms = set(audience.chat_rooms)
     # What the last decision no longer reads, and what Discord refused, is not confirmed.
     shown = {c.id for c in candidates}
@@ -613,7 +735,8 @@ async def _released(
                         " CAST(:rooms AS text[]), CAST(:threads AS text[]), :q, :within,"
                         " CAST(:checked AS text[]), CAST(:stamps AS bigint[]),"
                         " CAST(:denied AS text[]), :after, :through, CAST(:ids AS text[]),"
-                        " CAST(:meetings AS text[]))"
+                        " CAST(:meetings AS text[]), CAST(:folders AS text[]),"
+                        " CAST(:people AS text[]), :own, CAST(:opened AS text[]))"
                     ),
                     {
                         **_where(tenant, audience),
@@ -630,6 +753,8 @@ async def _released(
                         "through": through,
                         "ids": ids,
                         "meetings": _documents(audience),
+                        **_drive_where(audience, people),
+                        "opened": sorted(opened),
                     },
                 )
             ).all()
@@ -649,17 +774,21 @@ async def _released(
     grouped: dict[uuid.UUID, list[Message]] = {}
     meetings: list[MeetingPart] = []
     posts: list[PostPart] = []
+    files: list[DrivePart] = []
     for row in rows:
         if row.origin == "meetings":
             meetings.append(_meeting_part(row))
         elif row.origin == "posts":
             posts.append(_post_part(row))
+        elif row.origin == "drive":
+            files.append(_drive_part(row))
         else:
             grouped.setdefault(row.part_id, []).append(_message(row))
     return Found(
         tuple(tuple(messages) for messages in grouped.values()),
         meetings=tuple(meetings),
         posts=tuple(posts),
+        drive=tuple(files),
         unconfirmed=len(confirmed) < len(due),
         lost=bool(checked.denied & {c.room for c in candidates if c.unit in rooms}),
     )
@@ -677,6 +806,8 @@ def _basis(decision: PlaceDecision) -> tuple[object, ...]:
         tuple(audience.chat_rooms),
         tuple(audience.threads_arg()),
         tuple(_meetings(audience)),
+        tuple(_folders(audience)),
+        audience.own,
         decision.policy_rev,
         decision.facts_generation,
     )
@@ -781,6 +912,81 @@ def _meetings(audience: Audience) -> list[str]:
     return [f"{MEETINGS_UNIT}{s.id}" for s in audience.shares if s.kind == "meetings"]
 
 
+def _folders(audience: Audience) -> list[str]:
+    """The Drive folders a Space opens here, by Drive's ids."""
+    return [s.id for s in audience.shares if s.kind == "folder"]
+
+
+def _drive_where(audience: Audience, people: _People) -> dict[str, Any]:
+    """What the store's Drive reads take: the folders, whom it is shown for, and whether
+    the place is the person's own."""
+    return {"folders": _folders(audience), "people": list(people.keys), "own": audience.own}
+
+
+async def _people(ask: Asking) -> _People:
+    """The person asking, as Drive knows them, when Daimon can open Drive as them; else no
+    one, and no Drive file shows. Asked only when the call can check Drive at all."""
+    if ask.drive is None or ask.place.person is None:
+        return _People()
+    try:
+        async with ask.sessions() as session:
+            way = await drive_person(session, ask.place.tenant_id, ask.place.person)
+    except Exception:  # an answer without Drive files, never a failed call
+        return _People()
+    if way == "no_access":
+        return _People()
+    return _People((f"email::{way.email.strip().lower()}",), (way,))
+
+
+async def _open_drive(
+    ask: Asking,
+    first: PlaceDecision,
+    windows: Sequence[uuid.UUID],
+    people: _People,
+    withheld: Sequence[str] = (),
+) -> set[str]:
+    """The live check: the Drive files of `windows` the place reaches, then the `withheld`
+    files, opened in Drive as every person at once, at most `ask.drive_checks` of them under
+    `ask.drive_budget`; those every check opened. A failure or a timeout leaves a file
+    out."""
+    check = ask.drive
+    if check is None or not people.ways or not (windows or withheld):
+        return set()
+    picked: list[str] = []
+    if windows:
+        async with ask.connect() as conn:
+            await _scope(conn, ask.place.tenant_id)
+            rows = await conn.execute(
+                text(
+                    f"SELECT part_id, file FROM {ask.schema}.drive_pick(CAST(:t AS uuid),"
+                    " CAST(:parts AS uuid[]), CAST(:folders AS text[]),"
+                    " CAST(:people AS text[]), :own)"
+                ),
+                {
+                    "t": ask.place.tenant_id,
+                    "parts": list(windows),
+                    **_drive_where(first.audience, people),
+                },
+            )
+            picked = [str(row.file) for row in rows]
+    files = list(dict.fromkeys([*picked, *withheld]))[: max(ask.drive_checks, 0)]
+    if not files:
+        return set()
+    tasks = {
+        (n, file): asyncio.ensure_future(check(way, file))
+        for file in files
+        for n, way in enumerate(people.ways)
+    }
+    _, late = await asyncio.wait(tasks.values(), timeout=ask.drive_budget.total_seconds())
+    for task in late:
+        task.cancel()
+
+    def opened(task: asyncio.Future[bool]) -> bool:
+        return task.done() and not task.cancelled() and task.exception() is None and task.result()
+
+    return {f for f in files if all(opened(tasks[n, f]) for n in range(len(people.ways)))}
+
+
 def _documents(audience: Audience) -> list[str]:
     """The copies of documents a place reaches, as the store names them: the recorder
     collections a Space opens here, and the company posts, which every place reaches."""
@@ -819,11 +1025,14 @@ def _message(row: Any) -> Message:  # noqa: ANN401
 
 __all__ = [
     "CHECK_PAGE",
+    "DRIVE_UNIT",
     "OPEN_PAGE",
     "Asking",
     "Busy",
     "CheckFailed",
     "DiscordCheck",
+    "DriveCheck",
+    "DrivePart",
     "Filters",
     "Found",
     "Message",
@@ -856,6 +1065,17 @@ def _post_part(row: Any) -> PostPart:  # noqa: ANN401
         window=row.part_id,
         post=row.id,
         title=row.title or "",
+        at=row.sent_at,
+        text=row.text,
+        matched=row.matched,
+    )
+
+
+def _drive_part(row: Any) -> DrivePart:  # noqa: ANN401
+    return DrivePart(
+        window=row.part_id,
+        file=row.id,
+        name=row.title or "",
         at=row.sent_at,
         text=row.text,
         matched=row.matched,
