@@ -3501,15 +3501,6 @@ class HistorySyncSettings(BaseModel):
             "embeddings provider included. The rest wait for the next pass."
         ),
     )
-    recorder_url: str = Field(
-        default="https://app.bluedothq.com/api/v1/mcp",
-        description=(
-            "The meeting recorder's MCP endpoint. The worker copies the meetings of the "
-            "recorder collections a Space holds, using the workspace's saved sign-in to the "
-            "recorder; its token is sent to this address, whatever host it names. Empty "
-            "copies no meetings."
-        ),
-    )
     meeting_pages_per_pass: int = Field(
         default=10,
         ge=1,

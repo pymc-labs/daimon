@@ -6,9 +6,11 @@ it opens the session on its first call, keeps the session id, and asks `SignIn` 
 token before every call.
 
 The saved sign-in is the workspace's copy key `RECORDER_KEY` (`daimon.core.key_home.
-copy_key`): held for the copy, read by the workspace alone, never by a call or a place. The
-bearer token goes to the recorder address the operator sets
-(`DAIMON_HISTORY_SYNC__RECORDER_URL`); it is not tied to one host.
+copy_key`): held for the copy, read by the workspace alone, never by a call or a place. Its
+secrets go to the recorder alone: the bearer token to `RECORDER_URL`, fixed in code, and the
+refresh token to the sign-in's saved `token_url`. Each request is checked to be HTTPS to a
+host of `RECORDER_DOMAIN` before a secret is put on it, and redirects are never followed; a
+saved `token_url` anywhere else is a sign-in Daimon can't use.
 
 Its refresh token rotates on every renewal and the recorder refuses one used twice, so every
 user of the sign-in goes through one mark saved with it, never a lock in one process:
@@ -42,7 +44,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from typing import Any, NoReturn, cast
+from typing import Any, Final, NoReturn, cast
 
 import httpx
 import structlog
@@ -60,6 +62,10 @@ PAGE_SIZE = 16
 """The most meetings the recorder lists in one page."""
 PROTOCOL = "2025-03-26"
 RENEW_BEFORE = timedelta(seconds=60)
+RECORDER_URL: Final = "https://app.bluedothq.com/api/v1/mcp"
+"""The recorder's MCP endpoint, the only address its bearer token is sent to."""
+RECORDER_DOMAIN: Final = "bluedothq.com"
+"""The recorder's own domain: its endpoint's and its sign-in's hosts are this or under it."""
 RETRY_DEFAULT_S = 30 * 60.0
 """How long to wait after a 429 that says no time."""
 RETRY_MOST_S = 365 * 24 * 60 * 60.0
@@ -288,11 +294,15 @@ class SignIn:
         await session.commit()
         return won
 
-    async def _reconnect(self, session: AsyncSession, found: SavedKey) -> NoReturn:
+    async def _reconnect(
+        self, session: AsyncSession, found: SavedKey, why: str = "the recorder refused to renew it"
+    ) -> NoReturn:
         values = {k: v for k, v in found.values.items() if k != RENEWING}
         await self._swap(session, found, {**values, RECONNECT: True})
-        log.warning("history_sync.recorder_reconnect_needed", tenant_id=str(self.tenant_id))
-        raise ReconnectNeeded("the recorder refused to renew the sign-in")
+        log.warning(
+            "history_sync.recorder_reconnect_needed", tenant_id=str(self.tenant_id), why=why
+        )
+        raise ReconnectNeeded(f"the recorder's sign-in needs connecting again: {why}")
 
     async def _renew(self, session: AsyncSession, claimed: SavedKey) -> str:
         """Renew the key `claimed` (marked as being renewed by this call), save the answer,
@@ -307,8 +317,14 @@ class SignIn:
             await self._swap(session, claimed, values)
             raise SignInMissing("the saved sign-in to the recorder is incomplete")
         try:
+            address = recorder_address(url)
+        except RecorderError:
+            # Not the recorder's: nothing is sent, and the sign-in is marked as needing
+            # connecting again, so the status says so and no later pass claims it.
+            await self._reconnect(session, claimed, "its saved address is not the recorder's")
+        try:
             resp = await self._http.post(
-                url,
+                address,
                 data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client},
                 headers={"Accept": "application/json"},
                 timeout=self._timeout,
@@ -480,6 +496,7 @@ class Connection:
         return answer
 
     async def _send(self, message: dict[str, Any], token: str) -> httpx.Response:
+        address = recorder_address(self.url)
         headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/json, text/event-stream",
@@ -489,10 +506,24 @@ class Connection:
         try:
             async with asyncio.timeout(self.timeout_s):
                 return await self.http.post(
-                    self.url, json=message, headers=headers, timeout=self.timeout_s
+                    address, json=message, headers=headers, timeout=self.timeout_s
                 )
         except (httpx.HTTPError, TimeoutError) as err:
             raise RecorderError("the recorder did not answer") from err
+
+
+def recorder_address(address: str) -> httpx.URL:
+    """`address`, only when it is HTTPS to the recorder's domain (`RECORDER_DOMAIN` or a host
+    under it); `RecorderError` before any secret is put on a request to anywhere else."""
+    try:
+        url = httpx.URL(address)
+    except httpx.InvalidURL:
+        raise RecorderError("the address is not the recorder's") from None
+    host = url.host
+    ours = host == RECORDER_DOMAIN or host.endswith("." + RECORDER_DOMAIN)
+    if url.scheme != "https" or not ours or url.port not in (None, 443) or url.userinfo:
+        raise RecorderError("the address is not the recorder's")
+    return url
 
 
 def _retry_after(resp: httpx.Response, clock: Callable[[], datetime]) -> float:
@@ -552,13 +583,14 @@ class Recorders:
         sessions: async_sessionmaker[AsyncSession],
         http: httpx.AsyncClient,
         *,
-        url: str,
         timeout_s: float,
         clock: Callable[[], datetime] = _now,
     ) -> None:
+        if http.follow_redirects:
+            raise ValueError("the recorder's client must not follow redirects")
         self._sessions = sessions
         self._http = http
-        self._url = url
+        self._url = RECORDER_URL
         self._timeout = timeout_s
         self._clock = clock
 
