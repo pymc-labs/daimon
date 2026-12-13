@@ -34,13 +34,16 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from daimon.core import key_home, token_renewal
 from daimon.core.features.snapshot import FeaturePlace, feature_in_or_none
 from daimon.core.spaces import spaces_of
 from daimon.core.stores.access_policy import load_access_policy
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    import httpx
 
 COPY_SWITCHES = ("spaces", "history_search")
 """The switches that keep a copy, from Report only."""
@@ -72,6 +75,9 @@ class PageKey:
     expires_at: datetime | None = None
     """When the token stops working, when the key says; the copy renews it after that
     (`posts_source`), or notes that the page needs connecting again."""
+    saved: key_home.SavedKey | None = field(default=None, repr=False, compare=False)
+    """The saved key it was read from, with its version: what a renewal reads again and
+    writes over (`renew_page_key`). None for a key made by hand, which can't be renewed."""
 
 
 PageKeyMissing = Literal["no_key", "two_pages", "sign_in"]
@@ -94,8 +100,8 @@ async def company_page_key(session: AsyncSession, tenant_id: uuid.UUID) -> PageK
 
     - `PageKey`: the page and a token to read its posts. When the page differs from the
       one the copy was made of, the copy is removed and the new page is copied. A token
-      past its `expires_at`, or one the page refuses (401), is `sign_in`, as below, unless
-      the copy can renew it.
+      past its `expires_at`, or one the page refuses (401), is renewed when the key holds
+      a grant to renew with (`renew_page_key`), and is `sign_in`, as below, otherwise.
     - `"no_key"`: no Space holds a LinkedIn key. Nothing is read; a copy made earlier is
       removed with its state, and `history_status` lists no company posts.
     - `"two_pages"`: Spaces hold LinkedIn keys for different company pages, and the
@@ -111,19 +117,56 @@ async def company_page_key(session: AsyncSession, tenant_id: uuid.UUID) -> PageK
     found = await key_home.workspace_page_key(session, tenant_id)
     if not isinstance(found, key_home.SavedKey):
         return found
+    return _page_key(found)
+
+
+def _page_key(found: key_home.SavedKey) -> PageKey | Literal["sign_in"]:
+    """A saved LinkedIn key as the copy uses it; `"sign_in"` when it can't be used."""
     values = found.values
     page = token_renewal.linkedin_page(values)
     token, expires = values.get("access_token"), values.get("expires_at")
     if page is None or not (isinstance(token, str) and _TOKEN.fullmatch(token)):
         return "sign_in"
     if expires is None:
-        return PageKey(page, token)
+        return PageKey(page, token, saved=found)
     if isinstance(expires, bool) or not isinstance(expires, int | float):
         return "sign_in"
     try:
-        return PageKey(page, token, datetime.fromtimestamp(expires, UTC))
+        return PageKey(page, token, datetime.fromtimestamp(expires, UTC), saved=found)
     except (OverflowError, OSError, ValueError):
         return "sign_in"
+
+
+async def renew_page_key(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    key: PageKey,
+    *,
+    refused: bool,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> PageKey | Literal["sign_in"]:
+    """The page key with a token the copy can use, renewed as the LinkedIn integration
+    renews its key (`token_renewal.renew_workspace_key`, reading the key again through
+    `key_home.workspace_page_key`). `refused`: LinkedIn just refused the token, so it is
+    renewed whatever its expiry.
+
+    `"sign_in"`: the key holds no grant to renew with, or LinkedIn says the grant has ended:
+    the page needs connecting again. Raises `token_renewal.ConnectionChanged` when the key
+    saved now is for another page (the pass does nothing; the next reads the new key), and
+    `vendor_calls.Refused` when LinkedIn couldn't renew it now or the renewal couldn't be
+    saved (the next pass tries again)."""
+    if key.saved is None:
+        return "sign_in"
+    found = await token_renewal.renew_workspace_key(
+        token_renewal.LINKEDIN,
+        sessions,
+        tenant_id,
+        key.saved,
+        reread=key_home.workspace_page_key,
+        transport=transport,
+        refused=refused,
+    )
+    return _page_key(found) if isinstance(found, key_home.SavedKey) else "sign_in"
 
 
 FOLDER_ID: Final = re.compile(r"[A-Za-z0-9_-]{10,200}")

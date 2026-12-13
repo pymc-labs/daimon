@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 from daimon.adapters.history_sync import company_page as company_page_module
+from daimon.adapters.history_sync import posts_source
 from daimon.adapters.history_sync import worker as worker_module
 from daimon.adapters.history_sync.company_page import (
     PAGE_SIZE,
@@ -34,7 +35,7 @@ from daimon.adapters.history_sync.posts_source import (
 )
 from daimon.adapters.history_sync.store import DRIVE, POSTS, Writer
 from daimon.core._models import Space
-from daimon.core.history_copy import PageKey, PageKeyMissing
+from daimon.core.history_copy import PageKey, PageKeyMissing, company_page_key
 from daimon.core.stores import space_keys
 from daimon.core.stores.spaces import workspace_space_id
 from sqlalchemy import text
@@ -391,14 +392,15 @@ async def test_an_expired_token_is_renewed_after_the_wait_or_needs_connecting_ag
     world: World,
 ) -> None:
     """A token past its expiry is not sent. While LinkedIn's wait holds, no renewal is
-    tried. With no renewal (the copy's own, for now), the page needs connecting again and
-    the copy is kept, once; a renewal's new token is what the listing sends."""
+    tried. With no renewal, the page needs connecting again and the copy is kept, once; a
+    renewal's new token is what the listing sends."""
     fake = FakeLinkedIn([element(1)])
     await _pass(world, fake)
     expired = PageKey(ORG, "old-token", NOW)
     renewals: list[PageKey] = []
 
-    async def renewed(key: PageKey) -> PageKey:
+    async def renewed(key: PageKey, *, refused: bool) -> PageKey:
+        assert not refused
         renewals.append(key)
         return PageKey(ORG, "new-token", NOW + timedelta(hours=2))
 
@@ -458,6 +460,182 @@ async def test_the_worker_reads_with_the_key_an_admin_saved_whatever_builtin_int
         )
     await world.worker(at=NOW + RELIST_AFTER, company_page=_page(fake)).pass_once()
     assert len(fake.calls) == 1 and await _pass_row(world) == ("sign_in", True)
+
+
+# Made-up values in shapes the code accepts; none is LinkedIn's real token shape.
+_GRANT = {"organization": "5001", "client_id": "cid0123", "client_secret": "made-up-secret-01",
+          "refresh_token": "made-up-refresh-0123456789"}  # fmt: skip
+_OLD, _NEW = "made-up-access-0000000001", "made-up-access-0000000002"
+
+
+@dataclass
+class _Tokens:
+    """LinkedIn's token address, faked at the transport the renewal is sent on."""
+
+    answers: list[httpx.Response] = field(default_factory=list[httpx.Response])
+    """Answers given first, one per call; then a new token each call."""
+    calls: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
+    meanwhile: Callable[[], Any] | None = None
+    """Run (awaited) when a renewal is asked, before LinkedIn answers."""
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        assert (request.url.host, request.url.path) == ("www.linkedin.com", "/oauth/v2/accessToken")
+        self.calls.append(dict(httpx.QueryParams(request.content.decode())))
+        if self.meanwhile is not None:
+            await self.meanwhile()
+        if self.answers:
+            return self.answers.pop(0)
+        return httpx.Response(
+            200, json={"access_token": f"{_NEW}-{len(self.calls)}", "expires_in": 3600}
+        )
+
+
+async def _save_page_key(world: World, **values: Any) -> None:
+    """Saves the workspace's LinkedIn key as an admin saves one, in its own Space."""
+    async with world.sessions.begin() as s:
+        space = workspace_space_id(world.tenant_id)
+        if await s.get(Space, space) is None:
+            s.add(Space(id=space, tenant_id=world.tenant_id, kind="workspace", label="workspace"))
+            await s.flush()
+        await space_keys.save_shared_key(
+            s, tenant_id=world.tenant_id, space_id=space, integration="linkedin", values=values
+        )
+
+
+async def _saved_token(world: World) -> tuple[str, str] | str:
+    async with world.sessions() as s:
+        key = await company_page_key(s, world.tenant_id)
+    return (key.organization, key.token) if isinstance(key, PageKey) else key
+
+
+@pytest.fixture
+async def renewing(world: World, monkeypatch: pytest.MonkeyPatch) -> _Tokens:
+    """`history_search` Report only and a saved key whose token has expired, with a grant to
+    renew it; LinkedIn's token address faked."""
+    tokens = _Tokens()
+    monkeypatch.setattr(posts_source, "TOKEN_TRANSPORT", httpx.MockTransport(tokens.handle))
+    await world.switch("history_search", "shadow")
+    await _save_page_key(world, **_GRANT, access_token=_OLD, expires_at=1)
+    return tokens
+
+
+async def _worker_pass(world: World, fake: FakeLinkedIn, at: datetime = NOW) -> str | None:
+    """One worker pass, which logs no failed pass; what the posts pass logged as `failed`."""
+    with capture_logs() as logs:
+        await world.worker(at=at, company_page=_page(fake, at)).pass_once()
+    assert not [e for e in logs if e["event"] == "history_sync.pass_failed"]
+    [done] = [e for e in logs if e["event"] == "history_sync.posts_done"]
+    return done["failed"]
+
+
+async def test_the_worker_renews_an_expired_or_refused_token_and_saves_it_first(
+    world: World, renewing: _Tokens
+) -> None:
+    """Through the real key home and store: an expired token is renewed with the saved
+    grant, saved over the key, and the new token is what the listing sends. A token LinkedIn
+    refuses (401) is renewed once and the page read again; refused again, the page needs
+    connecting again, with no second renewal that pass."""
+    fake = FakeLinkedIn([element(1)])
+    assert await _worker_pass(world, fake) is None
+    assert set(await _stored(world)) == {_share(1)}
+    [asked] = renewing.calls
+    assert asked == {"grant_type": "refresh_token", **{k: _GRANT[k] for k in ("client_id", "client_secret", "refresh_token")}}  # fmt: skip
+    assert await _saved_token(world) == (ORG, f"{_NEW}-1")
+    assert fake.calls[-1].headers["authorization"] == f"Bearer {_NEW}-1"
+
+    fake.answers.append(httpx.Response(401))
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) is None
+    assert len(renewing.calls) == 2 and await _saved_token(world) == (ORG, f"{_NEW}-2")
+    assert [c.headers["authorization"] for c in fake.calls[-2:]] == [
+        f"Bearer {_NEW}-1", f"Bearer {_NEW}-2"
+    ]  # fmt: skip
+    assert await _pass_row(world) == (None, True)
+
+    fake.answers += [httpx.Response(401), httpx.Response(401)]
+    assert await _worker_pass(world, fake, NOW + 2 * RELIST_AFTER) == "sign_in"
+    assert len(renewing.calls) == 3 and await _pass_row(world) == ("sign_in", True)
+    assert set(await _stored(world)) == {_share(1)}
+
+
+async def test_a_403_is_not_renewed_and_a_key_with_no_grant_needs_connecting_again(
+    world: World, renewing: _Tokens
+) -> None:
+    fake = FakeLinkedIn([element(1)])
+    await _worker_pass(world, fake)
+    fake.answers.append(httpx.Response(403))
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) == "sign_in"
+    assert len(renewing.calls) == 1
+
+    await _save_page_key(world, organization="5001", access_token=_OLD)
+    fake.answers.append(httpx.Response(401))
+    assert await _worker_pass(world, fake, NOW + 2 * RELIST_AFTER) == "sign_in"
+    assert len(renewing.calls) == 1 and set(await _stored(world)) == {_share(1)}
+
+
+async def test_a_renewal_that_fails_or_finds_another_page_removes_nothing(
+    world: World, renewing: _Tokens
+) -> None:
+    """LinkedIn failing to renew ends the pass with the copy kept and nothing noted; the
+    next pass tries again. A key saved for another page while the renewal ran ends the pass
+    the same way, and the renewal's token is not saved over it. A grant LinkedIn says has
+    ended needs connecting again."""
+    fake = FakeLinkedIn([element(1)])
+    await _worker_pass(world, fake)
+    await _save_page_key(world, **_GRANT, access_token=_OLD, expires_at=1)
+    calls = len(fake.calls)
+
+    renewing.answers.append(httpx.Response(503))
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) == "renewal_failed"
+    assert len(fake.calls) == calls and await _pass_row(world) == (None, True)
+
+    async def another_page() -> None:
+        renewing.meanwhile = None
+        await _save_page_key(world, **{**_GRANT, "organization": "6002"}, access_token=_OLD)
+
+    renewing.meanwhile = another_page
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) == "key_changed"
+    assert len(fake.calls) == calls and await _pass_row(world) == (None, True)
+    assert set(await _stored(world)) == {_share(1)}
+    assert await _saved_token(world) == ("urn:li:organization:6002", _OLD)
+
+    await _save_page_key(world, **_GRANT, access_token=_OLD, expires_at=1)
+    renewing.answers.append(httpx.Response(400, json={"error": "invalid_grant"}))
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) == "sign_in"
+    assert await _pass_row(world) == ("sign_in", True) and set(await _stored(world)) == {_share(1)}
+
+
+async def test_another_page_s_key_replaces_the_copy_only_once_its_first_read_succeeds(
+    world: World, renewing: _Tokens
+) -> None:
+    """The copy is page A's, and the key read is page B's, expired. A key saved for A again
+    while B's renewal runs ends the pass with A's posts and state kept; so does B's first
+    read failing. Only once B's first page is read is A's copy replaced."""
+    fake = FakeLinkedIn([element(1)])
+    await _save_page_key(world, **_GRANT, access_token=_OLD)
+    await _worker_pass(world, fake)
+    other = {**_GRANT, "organization": "6002"}
+    await _save_page_key(world, **other, access_token=_OLD, expires_at=1)
+    calls = len(fake.calls)
+
+    async def page_a_again() -> None:
+        renewing.meanwhile = None
+        await _save_page_key(world, **_GRANT, access_token=_OLD)
+
+    renewing.meanwhile = page_a_again
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) == "key_changed"
+    assert len(fake.calls) == calls and await _pass_row(world) == (None, True)
+    assert set(await _stored(world)) == {_share(1)}
+    assert await _saved_token(world) == (ORG, _OLD)
+
+    await _save_page_key(world, **other, access_token=_OLD, expires_at=1)
+    fake.answers.append(httpx.Response(500))
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) == "page_failed"
+    assert await _pass_row(world) == (None, True) and set(await _stored(world)) == {_share(1)}
+
+    fake.posts = [element(9, author="urn:li:organization:6002")]
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) is None
+    assert set(await _stored(world)) == {_share(9)}
+    assert fake.calls[-1].url.params["author"] == "urn:li:organization:6002"
 
 
 async def test_a_stop_ends_the_pass_between_pages(world: World) -> None:
