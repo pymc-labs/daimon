@@ -19,6 +19,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.github_request_delivery import deliver_private_request_card
 from daimon.adapters.mcp.web_icons import icon
 from daimon.core.config import Settings
+from daimon.core.db_transient import retry_transaction
 from daimon.core.github_app_session import effective_repo_state
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.github_request_cards import RequestCard
@@ -32,6 +33,7 @@ from daimon.core.stores.github_access_requests import (
 from daimon.core.stores.github_links import save_verified_link, verified_platform_account
 from daimon.core.stores.github_personal_links import digest, find_by_state, get_intent, mint_link
 from daimon.core.stores.security_audit import append_event
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
@@ -40,6 +42,12 @@ RouteHandler = Callable[[Request], Awaitable[Response]]
 OptionalRouteHandler = Callable[[Request], Awaitable[Response | None]]
 ClientFactory = Callable[[], httpx.AsyncClient]
 _COOKIE = "daimon_gh_personal"
+#: The sign-in callback's one transaction runs again when Postgres picks it to lose a
+#: deadlock or a serialization conflict: another sign-in or an erasure for the same person.
+CALLBACK_RETRY_STATES = frozenset({"40P01", "40001"})
+CALLBACK_ATTEMPTS = 3
+#: Seconds, low and high, before the next attempt, times the attempt.
+CALLBACK_RETRY_PAUSE = (0.02, 0.1)
 _log = logging.getLogger(__name__)
 
 
@@ -460,48 +468,78 @@ def build_personal_link_routes(
                 status=502,
                 action=("Try again", fresh) if fresh else None,
             )
+
+        async def link(session: AsyncSession) -> Response | None:
+            """Save the link GitHub vouched for; a page instead when the invitation or the
+            person's account is gone (erasure won, or another tab used it)."""
+            held = await find_by_state(session, state=state, phase="github", lock=True)
+            if held is None or held.browser_cookie_hash != cookie_hash:
+                return _page("This link expired. Ask again in chat.")
+            if not await verified_platform_account(
+                session,
+                tenant_id=held.tenant_id,
+                account_id=held.account_id,
+                platform=held.platform,
+                platform_user_id=held.platform_user_id,
+            ):
+                return _page("This link expired. Ask again in chat.")
+            await save_verified_link(
+                session,
+                intent_account_id=held.account_id,
+                platform=held.platform,
+                platform_user_id=held.platform_user_id,
+                github_user_id=github_user_id,
+                login=login,
+                access_token=access_token,
+                refresh_token=refresh_token,
+                expires_in=expires_in,
+                refresh_expires_in=refresh_expires_in,
+                fernet=fernet,
+            )
+            held.phase = "used"
+            await append_event(
+                session,
+                tenant_id=held.tenant_id,
+                account_id=held.account_id,
+                agent_id=None,
+                platform=held.platform,
+                platform_user_id=held.platform_user_id,
+                tool_name="github_link",
+                operation="github_link",
+                outcome="allowed",
+                reason="personal GitHub account linked",
+            )
+            return None
+
+        # GitHub's code is spent by now, so a lost deadlock runs only the transaction again.
         try:
-            async with sessionmaker.begin() as session:
-                intent = await find_by_state(session, state=state, phase="github", lock=True)
-                if intent is None or intent.browser_cookie_hash != cookie_hash:
-                    return _page("This link expired. Ask again in chat.")
-                if not await verified_platform_account(
-                    session,
-                    tenant_id=intent.tenant_id,
-                    account_id=intent.account_id,
-                    platform=intent.platform,
-                    platform_user_id=intent.platform_user_id,
-                ):
-                    return _page("This link expired. Ask again in chat.")
-                await save_verified_link(
-                    session,
-                    intent_account_id=intent.account_id,
-                    platform=intent.platform,
-                    platform_user_id=intent.platform_user_id,
-                    github_user_id=github_user_id,
-                    login=login,
-                    access_token=access_token,
-                    refresh_token=refresh_token,
-                    expires_in=expires_in,
-                    refresh_expires_in=refresh_expires_in,
-                    fernet=fernet,
-                )
-                intent.phase = "used"
-                await append_event(
-                    session,
-                    tenant_id=intent.tenant_id,
-                    account_id=intent.account_id,
-                    agent_id=None,
-                    platform=intent.platform,
-                    platform_user_id=intent.platform_user_id,
-                    tool_name="github_link",
-                    operation="github_link",
-                    outcome="allowed",
-                    reason="personal GitHub account linked",
-                )
+            stopped = await retry_transaction(
+                sessionmaker,
+                link,
+                states=CALLBACK_RETRY_STATES,
+                attempts=CALLBACK_ATTEMPTS,
+                pause=CALLBACK_RETRY_PAUSE,
+                event="github_link.callback_retry",
+            )
         except ValueError:
             _log.exception("Personal GitHub link failed")
             return _page("GitHub didn't answer. Try again in a minute.", status=502)
+        except SQLAlchemyError:
+            _log.exception("Personal GitHub link not saved")
+            try:
+                fresh = await retry_link(
+                    tenant_id=intent.tenant_id,
+                    account_id=intent.account_id,
+                    platform=platform,
+                    user_id=intent.platform_user_id,
+                )
+            except SQLAlchemyError:
+                fresh = None
+            if fresh is None:
+                return _page("GitHub wasn't linked. Ask again in chat.", status=503)
+            return _page("GitHub wasn't linked.", status=503, action=("Try again", fresh))
+        if stopped is not None:
+            return stopped
         pending, resumed_ids = await _resume_linked_requests(
             sessionmaker,
             settings=settings,

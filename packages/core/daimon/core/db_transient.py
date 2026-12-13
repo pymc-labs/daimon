@@ -1,10 +1,21 @@
 """Which database failures another try may clear, read off Postgres's code: one rule for
-the turn path (`channel_backend.transient_failure`) and lead intake (`passing_failure`)."""
+the turn path (`channel_backend.transient_failure`) and lead intake (`passing_failure`),
+and the loop that runs one transaction again after such a failure (`retry_transaction`)."""
 
 from __future__ import annotations
 
+import asyncio
+import random
 import re
-from typing import Final
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Final
+
+import structlog
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger()
 
 _SQLSTATE: Final = re.compile(r"^[0-9A-Z]{5}$")
 #: Codes a retry can clear: a serialization failure or deadlock, a lock not granted, a
@@ -50,3 +61,33 @@ def database_failure_passes(error: BaseException) -> bool:
     if code is not None:
         return transient_sqlstate(code)
     return isinstance(error, OperationalError)
+
+
+async def retry_transaction[T](
+    sessions: async_sessionmaker[AsyncSession],
+    work: Callable[[AsyncSession], Awaitable[T]],
+    *,
+    states: frozenset[str],
+    attempts: int,
+    pause: tuple[float, float],
+    event: str,
+    **fields: object,
+) -> T:
+    """Run `work` in a transaction of its own, and run it again from the start, in a new
+    one, when Postgres rolls it back with a code in `states`, up to `attempts` times. Each
+    retry logs `event` with `fields` and first waits a random `pause` (seconds, low and
+    high) times the attempt. The last failure, or any other error, reaches the caller.
+    Only database work belongs in `work`: a call to another service would run again too.
+    Erasure (`purge_account`) and the personal GitHub sign-in callback use it."""
+    from sqlalchemy.exc import DBAPIError
+
+    for attempt in range(1, attempts + 1):
+        try:
+            async with sessions.begin() as session:
+                return await work(session)
+        except DBAPIError as error:
+            if sqlstate(error) not in states or attempt == attempts:
+                raise
+            log.warning(event, attempt=attempt, error=str(error), **fields)
+            await asyncio.sleep(random.uniform(*pause) * attempt)
+    raise AssertionError("unreachable")
