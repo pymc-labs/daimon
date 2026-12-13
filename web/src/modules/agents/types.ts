@@ -201,8 +201,11 @@ export type DataServerToolPut = { connection_id: string; tool_name?: string | nu
 /** A scope the signed-in person holds on the server: the only ones they may give. */
 export type DataServerScope = { id: string; kind: string; name: string }
 
-/** A stored key as the keys node lists it: its name only, never the value. */
-export type AgentKey = { key: string; updated_at: string }
+/** A stored key as the keys node lists it: its name only, never the value. With Spaces on, also the copy a change acts on (`version`), whether this person may change it, with why not (`note`), and the Space it is in (`space`, named by its effect in `space_label`); a name two of the person's Spaces hold is listed once per Space. */
+export type AgentKey = { key: string; updated_at: string; version?: string; can_change?: boolean; note?: string; space?: string; space_label?: string }
+
+/** A Space a key saved from the page can go into, named by its effect ("People in Core"). */
+export type KeySpace = { id: string; label: string }
 
 /** A coding key as listed: who made it, for which tool and when it ends, never the token. `client` is a tool id, or "token" for a key made by hand; null for a key from before tools were recorded. */
 export type CodingKey = { id: string; creator: string; created_at: string; expires_at: string | null; mine: boolean; client: string | null }

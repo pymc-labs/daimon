@@ -55,6 +55,50 @@ describe("KeysPanel", () => {
     await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remove" }))
     await waitFor(() => expect(api.del).toHaveBeenCalledWith("/api/agents/ag_w/keys/SERVICE_API_KEY"))
   })
+
+  /** Spaces on: the keys listed with their versions, and where a new one can go. */
+  function spaces(keys: unknown[], choices: unknown[]) {
+    vi.mocked(api.get).mockImplementation(async (url: string) => (url.endsWith("/key-spaces") ? choices : keys) as never)
+  }
+
+  it("asks who can use a key when the person is in two Spaces, with no default, and replaces only the copy in the Space chosen", async () => {
+    const twice = (space: string, label: string, version: string) => ({ key: "TWICE_API_KEY", updated_at: "2026-11-01T00:00:00Z", version, can_change: true, space, space_label: label })
+    spaces([twice("s-core", "People in Core", "c@1"), twice("s-ops", "People in Ops", "o@1")], [{ id: "s-core", label: "People in Core" }, { id: "s-ops", label: "People in Ops" }])
+    vi.mocked(api.put).mockResolvedValue({ key: "NEW_API_KEY", updated_at: "2026-11-01T00:00:00Z" } as never)
+    view(<KeysPanel {...props} />)
+    expect(await screen.findByRole("button", { name: "Remove TWICE_API_KEY, People in Ops" })).toBeInTheDocument()
+    const choose = async (label: string) => {
+      await userEvent.click(await screen.findByRole("combobox", { name: "Who can use this key" }))
+      await userEvent.click(await screen.findByRole("option", { name: label }))
+    }
+    await userEvent.type(screen.getByLabelText("Name"), "NEW_API_KEY")
+    await userEvent.type(screen.getByLabelText("Value"), "hunter2")
+    expect(screen.getByRole("button", { name: "Add" })).toBeDisabled()
+    await choose("People in Ops")
+    await userEvent.click(screen.getByRole("button", { name: "Add" }))
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Add" }))
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/api/agents/ag_w/keys/NEW_API_KEY", { value: "hunter2", space: "s-ops" }))
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue(""))
+    await userEvent.type(screen.getByLabelText("Name"), "TWICE_API_KEY")
+    await userEvent.type(screen.getByLabelText("Value"), "hunter3")
+    await choose("People in Ops")
+    await userEvent.click(screen.getByRole("button", { name: "Replace" }))
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Replace" }))
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/api/agents/ag_w/keys/TWICE_API_KEY", { value: "hunter3", space: "s-ops", version: "o@1" }))
+  })
+
+  it("asks nothing with one Space, and changes a key by the version listed", async () => {
+    const shared = { key: "SHARED_API_KEY", updated_at: "2026-11-01T00:00:00Z", version: "w@1", can_change: false, note: "Shared with every Space. Only an admin can change it." }
+    spaces([{ key: "SERVICE_API_KEY", updated_at: "2026-11-01T00:00:00Z", version: "s@1", can_change: true }, shared], [{ id: "s-core", label: "People in Core" }])
+    vi.mocked(api.del).mockResolvedValue({ removed: true } as never)
+    view(<KeysPanel {...props} />)
+    expect(await screen.findByText(shared.note)).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Remove SHARED_API_KEY" })).toBeNull()
+    expect(screen.queryByRole("combobox", { name: "Who can use this key" })).toBeNull()
+    await userEvent.click(screen.getByRole("button", { name: "Remove SERVICE_API_KEY" }))
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remove" }))
+    await waitFor(() => expect(api.del).toHaveBeenCalledWith("/api/agents/ag_w/keys/SERVICE_API_KEY?version=s%401"))
+  })
 })
 
 /** A batch that ends `ttlMs` from now. */

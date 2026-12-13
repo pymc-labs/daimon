@@ -124,6 +124,7 @@ def agent_names_loader(
 #: The only functions that call `require_setup(..., read_only=True)`: each only reads.
 VIEW_ONLY_READERS = frozenset(
     {
+        ("agent_keys.py", "key_spaces"),
         ("agent_keys.py", "list_key_names"),
         ("coding_keys.py", "list_agent_coding_keys"),
         ("coding_key_connect.py", "connect_status"),

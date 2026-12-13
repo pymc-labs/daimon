@@ -78,6 +78,11 @@ export const agentSetupHandlers = [
     roster.save()
     return new HttpResponse(null, { status: 204 })
   }),
+  // Spaces off: a key goes to the agent, so there is no choice of where.
+  http.get("/api/agents/:id/key-spaces", async ({ params }) => {
+    await wait()
+    return setupOf(String(params.id)).res ?? HttpResponse.json([])
+  }),
   http.get("/api/agents/:id/keys", async ({ params }) => {
     await wait()
     const s = setupOf(String(params.id))

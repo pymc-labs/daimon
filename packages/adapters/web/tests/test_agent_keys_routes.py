@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 
+import pytest
 from daimon.core.agent_editing import AgentEditDeps
 from daimon.core.coding_key_connect import claim_coding_key
 from daimon.core.config import Settings
@@ -12,6 +13,9 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_SETUP_HIDDEN
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import web_audit
 from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.spaces import workspace_space_id
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -64,6 +68,102 @@ async def test_an_owner_adds_replaces_and_removes_a_key_without_the_value_coming
         "each change is in the audit trail"
     )
     assert stored == [], "the key is deleted from the store"
+
+
+@pytest.mark.parametrize("spaces", [None, "off", "shadow"], ids=["unset", "off", "report only"])
+async def test_below_spaces_on_the_key_routes_answer_exactly_as_before(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    spaces: str | None,
+) -> None:
+    """Spaces Off or Report only, every key route answers in its old shape: no version, no
+    Space and no note, not even as nulls, and nowhere to choose."""
+    agents, owner, _other = await agent_people(db_session)
+    if spaces is not None:
+        async with db_session_factory.begin() as session:
+            await set_feature_value(
+                session,
+                tenant_id=owner.tenant_id,
+                target=FeatureTarget("workspace"),
+                key="spaces",
+                value=spaces,
+                set_by=None,
+                surface="cli",
+            )
+    token = await sign_in_token(db_session_factory, owner)
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        added = await client.put(
+            "/api/agents/ag_w/keys/SERVICE_API_KEY", json={"value": _VALUE}, headers=OWN
+        )
+        replaced = await client.put(
+            "/api/agents/ag_w/keys/SERVICE_API_KEY", json={"value": _VALUE + "2"}, headers=OWN
+        )
+        listed = await client.get("/api/agents/ag_w/keys")
+        places = await client.get("/api/agents/ag_w/key-spaces")
+        removed = await client.delete("/api/agents/ag_w/keys/SERVICE_API_KEY", headers=OWN)
+    for answer in (added.json(), replaced.json(), *listed.json()):
+        assert sorted(answer) == ["key", "updated_at"], answer
+    assert [k["key"] for k in listed.json()] == ["SERVICE_API_KEY"]
+    assert places.json() == [] and removed.json() == {"removed": True}
+
+
+async def test_spaces_on_a_removal_names_the_version_it_listed(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spaces On, a page that loaded before a key was replaced cannot remove the
+    replacement: a removal without the listed version, or with an old one, is refused and
+    the replacement stays; with the version listed now, it goes."""
+    from daimon.core import place_audience
+
+    async def no_raw_facts(*_a: object, **_k: object) -> None:
+        return None
+
+    # An open workspace decides from its policy alone. The chat app's raw facts are read in
+    # a read-only transaction of their own, a setting this suite's one shared connection
+    # would keep for the writes after it.
+    monkeypatch.setattr(place_audience, "read_raw_facts", no_raw_facts)
+    agents, owner, _other = await agent_people(db_session)
+    async with db_session_factory.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=owner.tenant_id,
+            target=FeatureTarget("workspace"),
+            key="spaces",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        # A workspace that names no Space: its one Space holds the keys saved on the page.
+        await session.execute(
+            text(
+                "INSERT INTO spaces (id, tenant_id, kind, label) VALUES (:id, :t, 'workspace', 'workspace') ON CONFLICT DO NOTHING"
+            ),
+            {"id": workspace_space_id(owner.tenant_id), "t": owner.tenant_id},
+        )
+    token = await sign_in_token(db_session_factory, owner)
+    url = "/api/agents/ag_w/keys/SERVICE_API_KEY"
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        added = await client.put(url, json={"value": _VALUE}, headers=OWN)
+        [first] = (await client.get("/api/agents/ag_w/keys")).json()
+        replaced = await client.put(
+            url, json={"value": _VALUE + "2", "version": first["version"]}, headers=OWN
+        )
+        [second] = (await client.get("/api/agents/ag_w/keys")).json()
+        unversioned = await client.delete(url, headers=OWN)
+        old = await client.delete(url, params={"version": first["version"]}, headers=OWN)
+        [kept] = (await client.get("/api/agents/ag_w/keys")).json()
+        removed = await client.delete(url, params={"version": second["version"]}, headers=OWN)
+        gone = await client.get("/api/agents/ag_w/keys")
+    assert added.status_code == 200 and replaced.status_code == 200, added.text + replaced.text
+    assert second["version"] != first["version"], "the replacement is a new version"
+    assert (unversioned.status_code, old.status_code) == (409, 409), unversioned.text + old.text
+    assert unversioned.json()["detail"] == (
+        "SERVICE_API_KEY changed, or this page is out of date. Reload and try again."
+    )
+    assert kept["version"] == second["version"], "the replacement is untouched"
+    assert removed.json() == {"removed": True} and gone.json() == []
 
 
 async def test_a_value_never_reaches_the_audit_trail(

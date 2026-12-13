@@ -954,7 +954,11 @@ def decide(facts: Mapping[str, Any], call: Call) -> Audience:
     return replace(found, spaces=(WORKSPACE,), shares=())
 
 
-def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
+def _decide(
+    facts: Mapping[str, Any], pol: _Policy, call: Call, *, asker_counts: bool = True
+) -> Audience:
+    """`decide` on a readable policy. With `asker_counts` False a room's Space is the room's
+    whoever asks: the person's own roles do not take it away (`save_standing`)."""
     row = PATHS.get(call.path)
     if row is None:
         return _nothing("unknown", NO_PATH)
@@ -967,6 +971,7 @@ def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
             replace(
                 call, path=HELD_PATH, channel=call.held, parent=None, public_thread=False, held=None
             ),
+            asker_counts=asker_counts,
         )
         if row.kind != "private" or (call.asker_discord or "") not in held.readers:
             return _nothing("unknown", HELD_ELSEWHERE)
@@ -975,7 +980,7 @@ def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         return _private(facts, pol, call)
     if row.kind != _FACTS:
         return _nothing("unknown" if row.kind == "unknown" else "outside", row.why)
-    return _room(facts, pol, call)
+    return _room(facts, pol, call, asker_counts=asker_counts)
 
 
 def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
@@ -1010,7 +1015,9 @@ def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
     )
 
 
-def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
+def _room(
+    facts: Mapping[str, Any], pol: _Policy, call: Call, *, asker_counts: bool = True
+) -> Audience:
     f = _fresh(facts)
     if f is None:
         return _nothing("unknown", STALE)
@@ -1043,7 +1050,7 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
     if sp is not None:
         if not _all_viewers_in(f, readers, sp.viewers):
             return no_space(OUTSIDE_SPACE)
-        if not _may_use(pol, f, asker, sp):
+        if asker_counts and not _may_use(pol, f, asker, sp):
             return no_space(GUEST_ONLY)
         rooms = set(sp.rooms)
         return in_space(sp, [r for r in _chat_rooms(f, asker, channel) if _room_of(r) in rooms])
@@ -1056,7 +1063,7 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         return no_space(OUTSIDE)
     if len(matched) > 1:
         return no_space(AMBIGUOUS)
-    if not _may_use(pol, f, asker, matched[0]):
+    if asker_counts and not _may_use(pol, f, asker, matched[0]):
         return no_space(GUEST_ONLY)
     return in_space(matched[0], everyone_reads)
 
@@ -1155,6 +1162,33 @@ def asker_standing(facts: Mapping[str, Any], asker_discord: str | None) -> Asker
     mine = [sp for sp in pol.spaces.values() if me.role_ids & sp.members]
     rooms = frozenset(r for sp in mine for r in sp.rooms if r in f.rooms and f.bits(me, r) & _VIEW)
     return AskerStanding(tuple(sp.name for sp in mine), rooms, MEMBER if mine else NOT_MEMBER)
+
+
+@dataclass(frozen=True)
+class SaveStanding:
+    """Where a key saved at a place may go, and which of those Spaces the person is a member
+    of: a room's one Space, whoever asks; in a private place, the Spaces the person holds
+    member roles of. A guest role never makes a member (`daimon.core.key_saves`)."""
+
+    spaces: tuple[str, ...]
+    """By name, `(WORKSPACE,)` where the workspace names none; empty is nowhere."""
+    member: tuple[str, ...]
+    """Those of `spaces` whose member roles the person holds."""
+    why: str
+
+
+def save_standing(facts: Mapping[str, Any], call: Call) -> SaveStanding:
+    """Where a key saved for `call` may go (`SaveStanding`). Fails closed as `decide` does,
+    except that a room's Space stands for a person who is not its member: an admin may save
+    there, and anyone else is told whose room it is."""
+    pol = _policy(facts)
+    if pol is None:
+        return SaveStanding((), (), UNREADABLE)
+    if not pol.spaces:
+        return SaveStanding((WORKSPACE,), (WORKSPACE,), OPEN_WORKSPACE)
+    found = _decide(facts, pol, call, asker_counts=False)
+    mine = asker_standing(facts, call.asker_discord).spaces
+    return SaveStanding(found.spaces, tuple(s for s in found.spaces if s in mine), found.reason)
 
 
 # ---- What a Drive share opens ---------------------------------------------------------------

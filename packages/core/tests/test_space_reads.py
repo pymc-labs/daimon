@@ -157,7 +157,17 @@ TODAYS_ANSWER: dict[Site, str] = {
     ("core/daimon/core/key_home.py", "_AgentKeyHome.tool_rules", "list_rules"): (
         "the key home's answer by agent (`key_home.AGENT_KEY_HOME`)"
     ),
-}
+    **{
+        site: "today's keys by agent, Off and Report only; On through `daimon.core.key_saves`"
+        for site in (
+            ("adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py", "_list_agent_keys_impl", "list_agent_files"),
+            ("adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py", "_remove_agent_key_impl", "list_agent_files"),
+            ("core/daimon/core/agent_keys.py", "list_key_names", "list_agent_file_revisions"),
+            ("core/daimon/core/agent_keys.py", "remove_key", "list_agent_file_revisions"),
+            ("core/daimon/core/agent_keys.py", "set_key", "list_agent_file_revisions"),
+        )
+    },
+}  # fmt: skip
 
 #: Reads that stay keyed by the agent, and why.
 KEEPS: dict[Site, str] = {
@@ -374,24 +384,11 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
     },
     "the .env keys": {
         (
-            "adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py",
-            "_list_agent_keys_impl",
-            "list_agent_files",
-        ): 1,
-        (
             "adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py",
             "_request_agent_key_impl",
             "get_agent_file",
         ): 1,
-        (
-            "adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py",
-            "_remove_agent_key_impl",
-            "list_agent_files",
-        ): 1,
         ("core/daimon/core/agent_details.py", "load_agent_details", "list_agent_files"): 1,
-        ("core/daimon/core/agent_keys.py", "list_key_names", "list_agent_file_revisions"): 1,
-        ("core/daimon/core/agent_keys.py", "remove_key", "list_agent_file_revisions"): 1,
-        ("core/daimon/core/agent_keys.py", "set_key", "list_agent_file_revisions"): 1,
         ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): 1,
         ("core/daimon/core/credential_submit.py", "apply_env_file_submit", "list_agent_files"): 1,
         (
@@ -447,26 +444,21 @@ AREA_COUNTS: dict[str, int] = {
     "tool rule settings": 12,
     "repository grants": 34,
     "keys and sign-ins": 12,
-    "the .env keys": 15,
+    "the .env keys": 10,
 }
 
 #: Why each `.env` key site above is not routed yet, and what it waits on. A session's
 #: `.env` is prepared before its turn's record exists, so it reads by the session's own
 #: place, which comes with the session vault's move and the replacing of a session whose
-#: place changed (not built here). A key write's own check reads what the write by agent
-#: will meet, and a view of an agent's keys pairs with those writes: both move with the
-#: `.env` writes by Space.
+#: place changed (not built here). A key form's own check reads what its write by agent will
+#: meet, and the setup panels list the keys beside those forms on the same chat apps: both
+#: move with the key forms' writes by Space (`daimon.core.key_saves`), the next change.
 _COMPOSES = "composes a session's `.env`: waits on the session's own place"
-_WRITES = "a key write's own check: moves with the `.env` writes by Space"
-_VIEWS = "shows an agent's keys beside the writes that change them: moves with those writes"
+_WRITES = "a key form's own check: moves with the key forms' writes by Space"
+_VIEWS = "the setup panels' key names, beside the key forms: move with those forms"
 ENV_WAITS: dict[Site, str] = {
-    ("adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py", "_list_agent_keys_impl", "list_agent_files"): _VIEWS,
-    ("adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py", "_remove_agent_key_impl", "list_agent_files"): _WRITES,
     ("adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py", "_request_agent_key_impl", "get_agent_file"): _WRITES,
     ("core/daimon/core/agent_details.py", "load_agent_details", "list_agent_files"): _VIEWS,
-    ("core/daimon/core/agent_keys.py", "list_key_names", "list_agent_file_revisions"): _VIEWS,
-    ("core/daimon/core/agent_keys.py", "remove_key", "list_agent_file_revisions"): _WRITES,
-    ("core/daimon/core/agent_keys.py", "set_key", "list_agent_file_revisions"): _WRITES,
     ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): _COMPOSES,
     ("core/daimon/core/credential_submit.py", "apply_env_file_submit", "list_agent_files"): _WRITES,
     ("core/daimon/core/session_preparation_stages.py", "desired_snapshot_for", "list_agent_files"): _COMPOSES,
@@ -484,9 +476,6 @@ ENV_ROUTED: dict[tuple[str, str], str] = {
         "sends a key's value to a person: only a key the place reaches"
     ),
 }
-ENV_SEAM_READS = 2
-"""The reads by agent the seam's `.env` reads make below On: `list_agent_files` and
-`get_agent_file`."""
 
 
 #: Uses of an old read inside the module that defines it, in a helper that is part of a
@@ -1477,6 +1466,9 @@ SWITCH_READS: dict[tuple[str, str], str] = {
         "the check of a watch's edited arguments (its access and its key)"
     ),
     ("core/daimon/core/here_card.py", "load_here_card"): "a here card",
+    ("core/daimon/core/agent_keys.py", "_by_place"): (
+        "an agent page's key list, where a key can go, or one key change"
+    ),
     ("core/daimon/core/agent_view.py", "_listed_tools"): "an agent page's tool lists",
     ("core/daimon/core/agent_view.py", "load_agent_facts"): "the agents list, once for all",
     ("core/daimon/core/agent_lifecycle.py", "strip_credentialed_mcp_servers"): (
@@ -4204,13 +4196,21 @@ def test_the_key_query_scanner_flags_each_unfiltered_form(
 
 
 _STORE = "daimon.core.stores.agent_files"
-_BY_AGENT_WRITER = "a writer by agent; it moves with saving keys by Space"
+_BY_AGENT_WRITER = "a writer by agent: today's, Off and Report only, and an agent's own notes"
+_BY_SPACE_WRITER = "a writer by Space, at one exact (Space, key) and version: `key_saves` alone"
 _NO_VALUE = "releases no value"
 
-#: The store's reads by place, by the units that alone call them: the seam's `.env` reads
-#: and the Space rule they apply (`space_access.env_files`).
+#: The store's reads by place, by the units that alone call them: the seam's `.env` reads,
+#: the Space rule they apply (`space_access.env_files`), and saving keys by Space
+#: (`key_saves`: a list of what the place reaches, and a save's check of its own Space).
 SEAM_STORE_READS: dict[str, frozenset[tuple[str, str]]] = {
-    "list_space_files": frozenset({("core/daimon/core/space_access.py", "env_files")}),
+    "list_space_files": frozenset(
+        {
+            ("core/daimon/core/space_access.py", "env_files"),
+            ("core/daimon/core/key_saves.py", "_reached"),
+            ("core/daimon/core/key_saves.py", "save"),
+        }
+    ),
     "files_of": frozenset({(SEAM, "env_rows"), (SEAM, "env_file")}),
 }
 
@@ -4223,6 +4223,9 @@ SAVED_KEY_QUERIES: dict[tuple[str, str], str] = {
     (_STORE, "put_agent_file"): _BY_AGENT_WRITER,
     (_STORE, "put_agent_file_if_unchanged"): _BY_AGENT_WRITER,
     (_STORE, "delete_agent_file"): _BY_AGENT_WRITER,
+    (_STORE, "put_space_file"): _BY_SPACE_WRITER,
+    (_STORE, "delete_space_file"): _BY_SPACE_WRITER,
+    (_STORE, "_next_stamp"): "a writer by Space's change time; reads no row",
     (_STORE, "count_plaintext_agent_files"): (
         f"an operator's encryption check counts plain rows per workspace; {_NO_VALUE}"
     ),
@@ -4290,8 +4293,8 @@ def test_every_query_of_the_saved_keys_is_a_tracked_read_or_says_why() -> None:
 
 
 def test_the_store_reads_by_place_are_called_only_by_the_seam() -> None:
-    """A read by place hands back whichever rows it is asked for: only the seam and the Space
-    rule it applies call one."""
+    """A read by place hands back whichever rows it is asked for: only the seam, the Space
+    rule it applies and saving keys by Space call one."""
     found: dict[str, set[tuple[str, str]]] = {read: set() for read in SEAM_STORE_READS}
     for path in _product_files():
         if not any(read in path.read_text() for read in SEAM_STORE_READS):

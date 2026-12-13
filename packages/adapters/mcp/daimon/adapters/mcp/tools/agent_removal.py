@@ -14,8 +14,10 @@ names currently set (never their values).
 
 from __future__ import annotations
 
+import time
 import uuid
-from typing import Annotated, cast
+from collections import OrderedDict
+from typing import Annotated, Final, cast
 
 import anthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
@@ -26,6 +28,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import reachability
+from daimon.adapters.mcp.tools._call_place import place_for, switch_for
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._pin_guard import require_pin_write_access
 from daimon.adapters.mcp.tools._words import admin_noun
@@ -40,7 +43,9 @@ from daimon.adapters.mcp.tools.setup_target import (
     resolve_setup_agent,
 )
 from daimon.adapters.mcp.tools.skill_uploads import require_skill_change
+from daimon.core import key_saves, space_reads
 from daimon.core.agent_mcp_credentials import forget_mirrored_mcp_token
+from daimon.core.call_place import CallPlace
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.defaults.skills import resolve_custom_skill_titles
@@ -301,10 +306,75 @@ async def _list_agent_keys_impl(
         location_channel_id=origin_channel_id(origin),
         location_thread_id=origin.thread_id if origin is not None else None,
     )
+    found = await _keys_here(runtime, auth, "the list of saved keys")
+    if found is not None:
+        here, place = found
+        async with runtime.session_factory() as session:
+            shown = await key_saves.listed(session, here)
+        _remember_listed(place, shown)
+        return [k.key for k in shown]
     agent_id: uuid.UUID = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
     async with runtime.session_factory() as session:
         rows = await list_agent_files(session, tenant_id=auth.tenant_id, agent_id=agent_id)
     return [row.key for row in rows]
+
+
+async def _keys_here(
+    runtime: McpRuntime, auth: AuthIdentity, held: str
+) -> tuple[key_saves.Here, CallPlace] | None:
+    """None Off and Report only (today's keys by agent); where the call is, Spaces On. A
+    switch with no value refuses, in the one wording, `held` being what it holds back."""
+    mode = await space_reads.key_mode(switch_for(runtime, auth))
+    if mode == "by agent":
+        return None
+    if mode == "none":
+        raise ToolError(space_reads.unknown_key_text(held))
+    place = await place_for(runtime, auth)()
+    here = await key_saves.here_at(runtime.session_factory, place, admin=auth.admin_for())
+    return here, place
+
+
+# ---- What a list showed, for the removal after it (Spaces On) -------------------------------
+
+#: How long a list's copies stand for a removal after it, and how many lists are kept.
+_LISTED_FOR: Final = 3600.0
+_LISTED_MAX: Final = 4096
+_Seen = tuple[uuid.UUID, uuid.UUID | None, tuple[str, str | None, str | None], str | None]
+#: The copies `list_agent_keys` last showed a person at a place, by key: what
+#: `remove_agent_key` removes there, so a copy replaced since is never removed unseen. Server
+#: side, so the tools' arguments and answers stay as they are; kept in this process only, and
+#: a removal with no list standing acts on the copy the place lists at the time.
+_listed: OrderedDict[_Seen, tuple[float, dict[str, key_saves.Listed]]] = OrderedDict()
+
+
+def _seen_at(place: CallPlace) -> _Seen:
+    return (place.tenant_id, place.person, place.path, place.speaks_in)
+
+
+def _remember_listed(place: CallPlace, shown: list[key_saves.Listed]) -> None:
+    at = _seen_at(place)
+    _listed.pop(at, None)
+    _listed[at] = (time.monotonic() + _LISTED_FOR, {k.key: k for k in shown})
+    while len(_listed) > _LISTED_MAX:
+        _listed.popitem(last=False)
+
+
+def _listed_copy(place: CallPlace, key: str) -> key_saves.Listed | None:
+    """The copy of `key` the last list at `place` showed, while that list stands."""
+    found = _listed.get(_seen_at(place))
+    if found is None:
+        return None
+    until, copies = found
+    if until < time.monotonic():
+        _listed.pop(_seen_at(place), None)
+        return None
+    return copies.get(key)
+
+
+def _forget_listed(place: CallPlace, key: str) -> None:
+    found = _listed.get(_seen_at(place))
+    if found is not None:
+        found[1].pop(key, None)
 
 
 async def _remove_agent_key_impl(
@@ -356,6 +426,29 @@ async def _remove_agent_key_impl(
             f"caller is not one. Tell them an admin can ask Daimon: remove {key} from "
             f"{agent_name}. The key is unchanged. Do not retry."
         )
+    found = await _keys_here(runtime, auth, key)
+    if found is not None:
+        here, place = found
+        seen = _listed_copy(place, key)
+        if seen is not None and seen.note is not None and not here.admin:
+            # The list showed this copy as one only an admin changes: say that line.
+            raise ToolError(f"{key}: {seen.note} The key is unchanged. Do not retry.")
+        try:
+            removed = await key_saves.remove(
+                runtime.session_factory,
+                here,
+                key=key,
+                version=None if seen is None else seen.version,
+            )
+        except key_saves.KeySaveRefused as exc:
+            if exc.kind == "stale":
+                raise ToolError(
+                    f"{key} changed after the keys were listed, so it was not removed. "
+                    "List the keys again and check with them before removing it."
+                ) from exc
+            raise ToolError(f"{exc} The key is unchanged. Do not retry.") from exc
+        _forget_listed(place, key)
+        return RemoveEnvCredentialResult(agent_name=agent_name, key=key, removed=removed)
     agent_id: uuid.UUID = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(agent.id))
     async with runtime.session_factory.begin() as session:
         # The store delete is idempotent (no raise when absent) — read first
