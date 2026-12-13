@@ -21,10 +21,10 @@ async def switch_on(session: AsyncSession, tenant_id: uuid.UUID, key: StagedSwit
     """Whether `key` is On for the workspace, read at its own platform in the caller's
     session. A workspace that is gone is Off. Imported here, not at the top: the feature
     modules import the stores this reads."""
-    from daimon.core._models import Tenant
     from daimon.core.features.snapshot import FeaturePlace, feature_in
+    from daimon.core.stores.tenants import get_tenant
 
-    tenant = await session.get(Tenant, tenant_id)
+    tenant = await get_tenant(session, tenant_id)
     if tenant is None:
         return False
     found = await feature_in(session, None, FeaturePlace(tenant_id, tenant.platform), key)

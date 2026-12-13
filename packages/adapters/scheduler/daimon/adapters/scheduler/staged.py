@@ -19,12 +19,11 @@ from typing import Final
 
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.core import github_user_access
-from daimon.core._models import FeatureValue, Tenant
 from daimon.core.config import Settings
 from daimon.core.features.deployment import deployment_value
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.staged import StagedSwitch, switch_on
-from sqlalchemy import exists, select
+from daimon.core.stores import staged_switches
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Step = Callable[[AsyncSession, Settings, uuid.UUID], Awaitable[None]]
@@ -52,18 +51,9 @@ LOOPS: Final[tuple[StagedLoop, ...]] = registered(_DECLARED)
 async def _maybe_on(session: AsyncSession, switch: StagedSwitch) -> list[uuid.UUID]:
     """The live workspaces whose switch may be On, in one read: every one when the server
     sets it On, else those with a workspace row set On. `switch_on` has the last word."""
-    query = select(Tenant.id).where(Tenant.retired_at.is_(None))
     server = deployment_value(None, FEATURES[switch])
-    if server is None or server.value in ("off", "shadow"):
-        query = query.where(
-            exists().where(
-                FeatureValue.tenant_id == Tenant.id,
-                FeatureValue.tier == "workspace",
-                FeatureValue.key == switch,
-                FeatureValue.value == "on",
-            )
-        )
-    return list(await session.scalars(query))
+    on_for_all = server is not None and server.value not in ("off", "shadow")
+    return await staged_switches.live_tenants_maybe_on(session, key=switch, on_for_all=on_for_all)
 
 
 @scheduler_step

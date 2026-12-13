@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
@@ -14,11 +13,25 @@ from daimon.adapters.scheduler import staged
 from daimon.adapters.scheduler.main import (
     _run_loops,  # pyright: ignore[reportPrivateUsage]  # loop-level test
 )
-from daimon.core._models import FeatureValue, Tenant
 from daimon.core.config import Settings
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
-from sqlalchemy import event, update
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+async def _set(session: AsyncSession, tenant: uuid.UUID, key: str, value: str) -> None:
+    """A server admin's workspace value; "retired" is On for a workspace then retired."""
+    await set_feature_value(
+        session,
+        tenant_id=tenant,
+        target=FeatureTarget("workspace"),
+        key=key,
+        value="on" if value == "retired" else value,
+        set_by=None,
+        surface="cli",
+    )
 
 
 async def test_a_pass_runs_only_where_the_switch_is_on(
@@ -28,17 +41,9 @@ async def test_a_pass_runs_only_where_the_switch_is_on(
     for value in ("off", "shadow", "on", "retired"):
         tenants[value] = (await make_tenant(db_session, workspace_id=value)).id
         if value != "off":
-            db_session.add(
-                FeatureValue(
-                    tenant_id=tenants[value],
-                    tier="workspace",
-                    key="github_user_access",
-                    value="shadow" if value == "shadow" else "on",
-                    surface="cli",
-                )
-            )
+            await _set(db_session, tenants[value], "github_user_access", value)
     await db_session.execute(
-        update(Tenant).where(Tenant.id == tenants["retired"]).values(retired_at=datetime.now(UTC))
+        text("UPDATE tenants SET retired_at = now() WHERE id = :t"), {"t": tenants["retired"]}
     )
     await db_session.commit()
     seen: list[uuid.UUID] = []
@@ -69,12 +74,7 @@ async def test_a_tick_while_the_switch_is_off_everywhere_is_one_read(
 ) -> None:
     for value in ("off", "shadow"):
         tenant = (await make_tenant(db_session, workspace_id=value)).id
-        db_session.add(
-            FeatureValue(
-                tenant_id=tenant, tier="workspace", key="history_search", value=value,
-                surface="cli",
-            )
-        )  # fmt: skip
+        await _set(db_session, tenant, "history_search", value)
     await db_session.commit()
     statements: list[str] = []
 

@@ -11,7 +11,8 @@ import pytest
 from daimon.adapters.mcp import staged
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.staged import StagedRoute
-from daimon.core._models import FeatureValue
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
@@ -39,14 +40,14 @@ async def test_a_staged_route_runs_only_where_its_switch_is_on(
     for value in ("off", "shadow", "on"):
         tenants[value] = (await make_tenant(db_session, workspace_id=value)).id
         if value != "off":
-            db_session.add(
-                FeatureValue(
-                    tenant_id=tenants[value],
-                    tier="workspace",
-                    key="history_search",
-                    value=value,
-                    surface="cli",
-                )
+            await set_feature_value(
+                db_session,
+                tenant_id=tenants[value],
+                target=FeatureTarget("workspace"),
+                key="history_search",
+                value=value,
+                set_by=None,
+                surface="cli",
             )
     await db_session.commit()
     runtime = cast(McpRuntime, SimpleNamespace(session_factory=db_session_factory))
