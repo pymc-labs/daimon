@@ -55,6 +55,8 @@ type ChangeReason = Literal[
     "personal_memory_store",
     "vault",
     "credential_hold",
+    # The place now reaches other tool servers' keys than the session's vault holds.
+    "key_reach",
     "memory_scope",
     "tools",
     "mcp_servers",
@@ -219,6 +221,8 @@ def identity_change_reasons(
         # The vault id above is carried over, never re-derived, so only this
         # sees a held turn arrive at an unheld session or the reverse.
         (recorded.mcp_hold != desired.mcp_hold, "credential_hold"),
+        # Which keys the vault holds is in its name, fixed when the session mounted it.
+        (recorded.mcp_reach != desired.mcp_reach, "key_reach"),
         # Independent of the store ids: a held place whose store failed to
         # provision mounts nothing, yet the session is still that place's.
         (recorded.memory_scope != desired.memory_scope, "memory_scope"),

@@ -169,6 +169,7 @@ GapReason = Literal[
     "archive_missing",
     "invoker_not_allowed",
     "checkpoint_off",
+    "keys_moved",
 ]
 
 TransferKind = Literal["full", "transcript", "history"]
@@ -219,6 +220,7 @@ _GAP_PHRASING: dict[GapReason | Literal["events_unavailable"], str] = {
     "invoker_not_allowed": "the previous working files, because the previous agent "
     "requires a human role-holder",
     "checkpoint_off": "the previous working files, because carrying them is turned off",
+    "keys_moved": "the previous working files, because the keys this place can use changed",
 }
 
 _COMMITTED_DURING_CHECKPOINT = "the agent committed to the repository during checkpoint"
@@ -467,6 +469,7 @@ async def transfer_workspace(
     fernet: MultiFernet | None = None,
     legacy_anthropic: AsyncAnthropic | None = None,
     switch: space_reads.Switch | None = None,
+    checkpoint: bool = True,
 ) -> TransferOutcome:
     """Walk the ladder for one replacement and report how far it got.
 
@@ -494,6 +497,12 @@ async def transfer_workspace(
     `switch` is the `spaces` switch of the turn that moves the session (its admitted
     features), shared by the checkpoint's gate and decider. A move with no turn behind it
     reads it once, when a rule asks.
+
+    `checkpoint` False carries the conversation alone and sends nothing to the old
+    session: a replaced session that holds a key its place no longer reaches
+    (`agent_mcp_credentials.held_keys_still_reached`) would otherwise run one more turn
+    with it. Turning its tools off is not enough, because each tool server is still
+    reached with the old key when the turn starts.
 
     `legacy_anthropic` reads a session the current key cannot find from the
     deployment's previous Anthropic workspace (`daimon.core.legacy_workspace`):
@@ -544,6 +553,9 @@ async def transfer_workspace(
         # conversation crosses, but no checkpoint turn is ever run there.
         log.info("workspace_transfer.previous_workspace", session_id=old_session_id)
         return TranscriptOnly(transcript=transcript or "", gap_reason="session_dead")
+    if not checkpoint:
+        log.info("workspace_transfer.skipped_checkpoint", session_id=old_session_id)
+        return TranscriptOnly(transcript=transcript or "", gap_reason="keys_moved")
     from daimon.core.access_policy import agent_invoker_roles
     from daimon.core.authz import build_agent_ref
     from daimon.core.mux_compat import retrieve_agent
@@ -931,6 +943,7 @@ class WorkspaceTransferRunner:
         requested_work: str | None,
         unsaved_work: UnsavedWorkChoice | None = None,
         before_send: Callable[[], Awaitable[None]] | None = None,
+        checkpoint: bool = True,
     ) -> PreparedReplacement:
         from_agent_name = self.from_agent_name or old_snapshot.agent_name
         outcome = await transfer_workspace(
@@ -961,6 +974,7 @@ class WorkspaceTransferRunner:
             before_send=before_send,
             legacy_anthropic=self.legacy_anthropic,
             switch=self.switch,
+            checkpoint=checkpoint,
         )
         prepared = as_prepared_replacement(
             outcome,

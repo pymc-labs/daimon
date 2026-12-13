@@ -36,9 +36,17 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import AsyncIterator, Collection, Mapping, MutableMapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Callable,
+    Collection,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import anthropic
 import structlog
@@ -51,10 +59,15 @@ from daimon.core.mcp_personal_servers import hidden_mcp_server_names
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.mcp_vault import (
     GITHUB_COPILOT_MCP_URL,
+    GITHUB_SOURCE,
+    KEY_REACH_METADATA_KEY,
     SHARED_VAULT_PREFIX,
+    SOURCE_METADATA_KEY,
     ensure_agent_mcp_vault,
     ensure_shared_mcp_vault,
     hold_agent_vault_lock,
+    reach_suffix,
+    refresh_agent_mcp_vault,
     shared_vault_name,
 )
 from daimon.core.mux_backend import platform_scope, resource_scope
@@ -66,6 +79,7 @@ from daimon.core.mux_compat import (
     store_credential,
     update_credential,
 )
+from daimon.core.space_reads import BY_AGENT, KeyReach
 from daimon.core.stores import agent_mcp_credentials as cred_store
 from daimon.core.stores import connector_tokens as connector_tokens_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
@@ -74,6 +88,13 @@ from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Scope
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsSession
+    from anthropic.types.beta.vaults.beta_managed_agents_credential import (
+        BetaManagedAgentsCredential,
+    )
+    from daimon.core.config import McpSettings
 
 log = structlog.get_logger(__name__)
 
@@ -85,6 +106,12 @@ log = structlog.get_logger(__name__)
 # ``add_external_mcp_credential``) reads as "unknown version" and is refreshed
 # once, which self-heals vaults already holding a stale token.
 METADATA_VERSION_KEY = "daimon_token_version"
+
+#: Beside the version, the saved row a copy was made from (`ResolvedMcpCredential.row`): which
+#: key it is. Two saved keys for one server, in different Spaces, can share a version; only
+#: the row tells their copies apart (`held_keys_still_reached`). A copy stamped before this
+#: existed has no row, and its key can't be known.
+METADATA_ROW_KEY = "daimon_token_row"
 
 # (account_id, agent_id, public_url) -> the vault ``ensure_agent_mcp_vault`` returned,
 # and (shared_owner, agent_id, SHARED_VAULT_PREFIX) -> the shared vault a reused
@@ -99,6 +126,16 @@ class ResolvedMcpCredential:
     mcp_server_url: str
     token: str
     version: str
+    row: uuid.UUID | None = None
+    """The saved row it was read from, stamped on its copy (`METADATA_ROW_KEY`)."""
+
+
+def _stamp(cred: ResolvedMcpCredential) -> dict[str, str]:
+    """A copy's metadata: the version, and the row where it is known."""
+    stamp = {METADATA_VERSION_KEY: cred.version}
+    if cred.row is not None:
+        stamp[METADATA_ROW_KEY] = str(cred.row)
+    return stamp
 
 
 async def _lock_agent_credentials(
@@ -219,6 +256,7 @@ async def _read_agent_mcp_credentials(
             mcp_server_url=row.mcp_server_url,
             token=decrypt_token(fernet, row.encrypted_token),
             version=row.updated_at.isoformat(),
+            row=row.id,
         )
         for row in rows
     )
@@ -230,8 +268,14 @@ async def mirror_credentials_into_vault(
     vault_id: str,
     credentials: tuple[ResolvedMcpCredential, ...],
     scope: Scope | None = None,
+    by_row: bool = False,
 ) -> None:
     """Bring ``vault_id`` in line with the agent's stored credentials.
+
+    ``by_row`` (On, where two Spaces' keys for one server can share a version): a copy is
+    current only when its row stamp (`METADATA_ROW_KEY`) names the same saved row too; a
+    copy without one is updated in place once, so it carries it. Below On the version alone
+    decides, as before, and the row is stamped only with a write that happens anyway.
 
     Three cases per stored credential, decided by the ``METADATA_VERSION_KEY``
     stamp on the vault's credential at that URL:
@@ -291,6 +335,7 @@ async def mirror_credentials_into_vault(
                 found=existing_by_url.get(key),
                 held_by_grant=key in held_by_grant,
                 scope=scope,
+                by_row=by_row,
             )
         except anthropic.NotFoundError:
             # The credential listed at this URL was deleted before the update
@@ -312,6 +357,7 @@ async def mirror_credentials_into_vault(
                 found=fresh_by_url.get(key),
                 held_by_grant=key in fresh_grants,
                 scope=scope,
+                by_row=by_row,
             )
 
 
@@ -320,10 +366,10 @@ async def _read_vault_slots(
     *,
     vault_id: str,
     scope: Scope,
-) -> tuple[dict[str, tuple[str, str | None]], set[str]]:
-    """One list call: static credentials by URL key (id, stamped version), and
-    the URL keys a person's `mcp_oauth` grant holds."""
-    existing_by_url: dict[str, tuple[str, str | None]] = {}
+) -> tuple[dict[str, tuple[str, str | None, str | None]], set[str]]:
+    """One list call: static credentials by URL key (id, stamped version, stamped row),
+    and the URL keys a person's `mcp_oauth` grant holds."""
+    existing_by_url: dict[str, tuple[str, str | None, str | None]] = {}
     held_by_grant: set[str] = set()
     async for existing in list_credentials(client, vault_id, scope=scope):
         if existing.auth.type == "mcp_oauth":
@@ -335,6 +381,7 @@ async def _read_vault_slots(
         existing_by_url[_url_key(existing.auth.mcp_server_url)] = (
             existing.id,
             metadata.get(METADATA_VERSION_KEY),
+            metadata.get(METADATA_ROW_KEY),
         )
     return existing_by_url, held_by_grant
 
@@ -344,9 +391,10 @@ async def _mirror_one(
     *,
     vault_id: str,
     cred: ResolvedMcpCredential,
-    found: tuple[str, str | None] | None,
+    found: tuple[str, str | None, str | None] | None,
     held_by_grant: bool,
     scope: Scope,
+    by_row: bool = False,
 ) -> None:
     """Skip, create or update one URL, per the cases `mirror_credentials_into_vault` lists."""
     if held_by_grant:
@@ -362,7 +410,7 @@ async def _mirror_one(
                         "mcp_server_url": cred.mcp_server_url,
                         "token": cred.token,
                     },
-                    "metadata": {METADATA_VERSION_KEY: cred.version},
+                    "metadata": _stamp(cred),
                 },
                 scope=scope,
             )
@@ -373,8 +421,10 @@ async def _mirror_one(
                 mcp_server_url=cred.mcp_server_url,
             )
         return
-    credential_id, stamped_version = found
-    if stamped_version == cred.version:
+    credential_id, stamped_version, stamped_row = found
+    if stamped_version == cred.version and (
+        not by_row or cred.row is None or stamped_row == str(cred.row)
+    ):
         return
     await update_credential(
         client,
@@ -382,7 +432,7 @@ async def _mirror_one(
         credential_id,
         {
             "auth": {"type": "static_bearer", "token": cred.token},
-            "metadata": {METADATA_VERSION_KEY: cred.version},
+            "metadata": _stamp(cred),
         },
         scope=scope,
     )
@@ -391,6 +441,307 @@ async def _mirror_one(
 def _url_key(url: str) -> str:
     """Dict key: the canonical form `same_server_url` compares on."""
     return canonical_mcp_url(url)
+
+
+async def held_keys_still_reached(
+    client: AsyncAnthropic,
+    *,
+    session: BetaManagedAgentsSession,
+    reach: KeyReach | None,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+    scope: Scope,
+) -> bool:
+    """Whether every tool server's key `session`'s vaults hold is one `reach` still holds:
+    the test for running a move's checkpoint turn on a replaced session, which sends with
+    the keys that session was made with (`workspace_transfer.transfer_workspace`).
+
+    Read from the data the mirror uses: the vaults' own copies, against what the resolver
+    names for `reach` (`space_reads.vault_key_revisions`, `space_reads.vault_sign_ins`).
+    Per server the session can reach, a copy of a saved key is still held when `reach`
+    holds that same saved row at the same version (`METADATA_ROW_KEY`,
+    `METADATA_VERSION_KEY`); a copy of a sign-in, when `reach` holds the person's sign-in
+    there. Left out by what they are, never by a server's address a saved key can share:
+    a GitHub App's repository tokens (environment variables), Daimon's own credentials,
+    and the GitHub credentials Daimon makes for a session (`mcp_vault.GITHUB_SOURCE`).
+    False wherever the old contents can't be known: no value for the switch, a vault the
+    provider won't list, or a copy whose key can't be told (no stamp, or no row)."""
+    from anthropic.types.beta.vaults.beta_managed_agents_environment_variable_auth_response import (
+        BetaManagedAgentsEnvironmentVariableAuthResponse,
+    )
+    from daimon.core import space_reads
+
+    if reach is None or reach.mode == "none":
+        return False
+    servers = {_url_key(server.url) for server in session.agent.mcp_servers}
+    async with sessionmaker() as db:
+        saved = {
+            (str(row), _url_key(url), at.isoformat())
+            for row, url, at in await space_reads.vault_key_revisions(
+                db, reach=reach, tenant_id=tenant_id, agent_id=agent_id
+            )
+        }
+    signed_in = {
+        _url_key(row.server_url)
+        for row in await space_reads.vault_sign_ins(
+            sessionmaker, reach=reach, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
+        )
+    }
+    try:
+        for vault_id in session.vault_ids:
+            async for held in list_credentials(client, vault_id, scope=scope):
+                if _made_by_daimon(held):
+                    continue
+                auth, metadata = held.auth, held.metadata or {}
+                assert not isinstance(auth, BetaManagedAgentsEnvironmentVariableAuthResponse)
+                url = _url_key(auth.mcp_server_url)
+                if url not in servers:
+                    continue
+                stamp = metadata.get(METADATA_VERSION_KEY)
+                if stamp is None:
+                    return False
+                if (
+                    auth.type == "static_bearer"
+                    and (metadata.get(METADATA_ROW_KEY), url, stamp) not in saved
+                ):
+                    return False
+                if auth.type == "mcp_oauth" and url not in signed_in:
+                    return False
+    except anthropic.APIError as error:
+        log.warning(
+            "mcp_credentials.held_keys_unread",
+            session_id=session.id,
+            error=type(error).__name__,
+            causes=backend_refusal_causes(error),
+        )
+        return False
+    return True
+
+
+def _made_by_daimon(held: BetaManagedAgentsCredential) -> bool:
+    """Whether a vault credential is one Daimon makes that is no saved key, by what it is:
+    a GitHub App's repository token (an environment variable), Daimon's own credential
+    (its relay's included), or a GitHub credential Daimon made for a session
+    (`mcp_vault.GITHUB_SOURCE`). Never by its server's address, which a saved key can
+    share."""
+    from anthropic.types.beta.vaults.beta_managed_agents_environment_variable_auth_response import (
+        BetaManagedAgentsEnvironmentVariableAuthResponse,
+    )
+
+    metadata = held.metadata or {}
+    return (
+        isinstance(held.auth, BetaManagedAgentsEnvironmentVariableAuthResponse)
+        or "daimon_chat_identity" in metadata
+        or metadata.get(SOURCE_METADATA_KEY) == GITHUB_SOURCE
+    )
+
+
+async def _issued_to(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    held: Sequence[BetaManagedAgentsCredential],
+    *,
+    owner: uuid.UUID,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+) -> bool:
+    """Whether the vault holding `held` carries a Daimon credential Daimon's own token
+    record (`stores.mcp_tokens`) says it issued to `owner`, for this agent and workspace."""
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+
+    for credential in held:
+        metadata = credential.metadata or {}
+        jti = metadata.get("daimon_chat_jti")
+        if metadata.get("daimon_chat_identity") != str(agent_id) or jti is None:
+            continue
+        try:
+            token_id = uuid.UUID(jti)
+        except ValueError:
+            continue
+        async with sessionmaker() as db:
+            row = await get_mcp_token(db, jti=token_id)
+        if (
+            row is not None
+            and row.account_id == owner
+            and row.tenant_id == tenant_id
+            and row.agent_id == str(agent_id)
+        ):
+            return True
+    return False
+
+
+async def _mounted_key_vaults(
+    client: AsyncAnthropic,
+    session: BetaManagedAgentsSession,
+    *,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    scope: Scope,
+) -> list[tuple[str, bool, uuid.UUID]]:
+    """Each vault `session` mounts, by the kinds Daimon makes: the ones of the agent's keys,
+    as (vault id, a shared thread's, owner), whose owner Daimon's own records confirm.
+
+    - A person's (`daimon-mcp:`): the session's own account stamp (`MA_METADATA_KEY_ACCOUNT`,
+      written when Daimon made it), or the token record of the Daimon credential inside
+      it (`_issued_to`), names the owner its name gives.
+    - A shared thread's (`daimon-shared:`): a shared thread still bound
+      (`shared_threads.bound_shared_owners`) has that owner.
+    - Any other holds no saved key, and needs no refill when keys change, when every
+      credential in it is one Daimon makes that is no saved key (`_made_by_daimon`): the
+      GitHub vault a session gets (`github_app_session.create_session_vault`: repository
+      tokens, GitHub's credential and Daimon's, renewed by the App's own rotation) and a
+      relay vault (Daimon's relay credentials, renewed by `refresh_relay_vault`).
+
+    Anything else raises `space_reads.KeysNotRefreshed`: a vault that can hold keys whose
+    owner Daimon can't confirm is never sent with. A vault gone at the provider sends
+    nothing and is left out."""
+    from daimon.core import space_reads
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
+    from daimon.core.shared_threads import bound_shared_owners
+
+    stamped = (session.metadata or {}).get(MA_METADATA_KEY_ACCOUNT)
+    shared_owners: set[str] | None = None
+    found: list[tuple[str, bool, uuid.UUID]] = []
+    for vault_id in dict.fromkeys(session.vault_ids):
+        try:
+            vault = await retrieve_vault(client, vault_id, scope=scope)
+        except anthropic.NotFoundError:
+            continue
+        held = [credential async for credential in list_credentials(client, vault_id, scope=scope)]
+        owner = _agent_vault_owner(vault.display_name, agent_id=agent_id)
+        if owner is not None and vault.display_name.startswith(SHARED_VAULT_PREFIX):
+            if shared_owners is None:
+                async with sessionmaker() as db:
+                    shared_owners = await bound_shared_owners(db, tenant_id=tenant_id)
+            if str(owner) in shared_owners:
+                found.append((vault_id, True, owner))
+                continue
+        elif owner is not None:
+            if stamped == str(owner) or await _issued_to(
+                sessionmaker, held, owner=owner, tenant_id=tenant_id, agent_id=agent_id
+            ):
+                found.append((vault_id, False, owner))
+                continue
+        elif all(_made_by_daimon(credential) for credential in held):
+            continue
+        log.warning("mcp_credentials.mounted_vault_unconfirmed", session_id=session.id)
+        raise space_reads.KeysNotRefreshed()
+    return found
+
+
+async def mirror_continued_session(
+    client: AsyncAnthropic,
+    *,
+    session: BetaManagedAgentsSession,
+    reach: KeyReach,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    fernet: MultiFernet | None,
+    mcp: McpSettings | None,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+    now: Callable[[], dt.datetime],
+    hold: TurnHold | None = None,
+    vault_ids: McpVaultIds | None = None,
+    exclude_github_copilot: bool = False,
+    below_on: bool = False,
+) -> None:
+    """Before a session is continued without being composed again (a workflow step on its
+    lane's session, an agent chat, an operator's run), make its vault hold what `reach`
+    names, as a chat thread's reuse does (`session_preparation`).
+
+    A session made for other keys (`KEY_REACH_METADATA_KEY`) is refused with
+    `space_reads.KeysMoved` before anything is sent: its vault can't change, and it must
+    never run with keys its place no longer reaches. On, every vault the session mounts is
+    classified by the kinds Daimon makes, its owner confirmed by Daimon's own records
+    (`_mounted_key_vaults`), whatever account the caller has: a shared thread's session has
+    none, and its vault is the thread's. Each vault of the agent's keys is filled again by
+    its own id, never one found by name, a person's with its Daimon credential renewed. So
+    a key removed from a Space leaves before the first send, and one added arrives. A
+    mounted vault Daimon can't classify, or can't fill (no key to open the saved keys with),
+    refuses the session (`space_reads.KeysNotRefreshed`). With no value for the switch
+    nothing is checked or written, as at a chat turn; the clock (`now`) is read only for a
+    write. Below On the path does what it did before Spaces: a mirror only where it always
+    had one (`below_on`)."""
+    from daimon.core import space_reads
+
+    if reach.mode == "none":
+        return
+    if reach.key != (session.metadata or {}).get(KEY_REACH_METADATA_KEY):
+        raise space_reads.KeysMoved()
+    signs = mcp is not None and mcp.public_url is not None and mcp.jwt_secret is not None
+    if reach.mode == "by agent":
+        if (
+            below_on
+            and fernet is not None
+            and account_id is not None
+            and signs
+            and session.vault_ids
+        ):
+            assert mcp is not None and mcp.public_url is not None and mcp.jwt_secret is not None
+            await sync_agent_mcp_credentials(
+                client,
+                sessionmaker=sessionmaker,
+                fernet=fernet,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                account_id=account_id,
+                jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
+                public_url=str(mcp.public_url),
+                now=now(),
+                exclude_github_copilot=exclude_github_copilot,
+                vault_ids=vault_ids,
+                hold=hold,
+                reach=reach,
+            )
+        return
+    mounted = await _mounted_key_vaults(
+        client,
+        session,
+        sessionmaker=sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        scope=resource_scope(
+            tenant_id=str(tenant_id),
+            account_id=str(account_id) if account_id is not None else "service",
+        ),
+    )
+    if not mounted:
+        return
+    if fernet is None:
+        raise space_reads.KeysNotRefreshed()
+    for vault_id, shared, owner in mounted:
+        # The exact vault mounted, never one found by its name: two can share a name.
+        scope = resource_scope(tenant_id=str(tenant_id), account_id=str(owner))
+        if not shared and signs:
+            assert mcp is not None and mcp.public_url is not None and mcp.jwt_secret is not None
+            await refresh_agent_mcp_vault(
+                client,
+                vault_id=vault_id,
+                account_id=owner,
+                agent_id=agent_id,
+                jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
+                public_url=str(mcp.public_url),
+                now=now(),
+                session_factory=sessionmaker,
+                scope=scope,
+                hold=hold,
+            )
+        await mirror_stored_credentials(
+            client,
+            sessionmaker=sessionmaker,
+            fernet=fernet,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            lock_account_id=owner,
+            vault_id=vault_id,
+            scope=scope,
+            exclude_github_copilot=exclude_github_copilot or shared,
+            prune=shared,
+            reach=reach,
+        )
 
 
 async def sync_agent_mcp_credentials(
@@ -408,8 +759,12 @@ async def sync_agent_mcp_credentials(
     vault_ids: McpVaultIds | None = None,
     hold: TurnHold | None = None,
     slack_turn_context_id: uuid.UUID | None = None,
+    reach: KeyReach = BY_AGENT,
 ) -> None:
     """Ensure this caller's vault holds the agent's external MCP credentials.
+
+    ``reach`` is what the vault holds and which one it is (`space_reads.key_reach`). A
+    switch with no value changes nothing: the session keeps its vault as it was.
 
     For the REUSED-session path. ``create_session`` mirrors at create time, but a
     reused thread session never calls it — so a credential added after that
@@ -431,18 +786,8 @@ async def sync_agent_mcp_credentials(
     A held or private Slack session mounts its own vault (`ensure_agent_mcp_vault`):
     ``hold`` and ``slack_turn_context_id`` select it, as at create, and skip the cache.
     """
-    credentials = await resolve_agent_mcp_credentials(
-        sessionmaker=sessionmaker,
-        fernet=fernet,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-    )
-    if exclude_github_copilot:
-        credentials = tuple(
-            credential
-            for credential in credentials
-            if credential.mcp_server_url != GITHUB_COPILOT_MCP_URL
-        )
+    if reach.mode == "none":
+        return
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
 
     async def ensure() -> str:
@@ -457,6 +802,7 @@ async def sync_agent_mcp_credentials(
             slack_turn_context_id=slack_turn_context_id,
             hold=hold,
             scope=scope,
+            reach=reach.key,
         )
 
     async def mirror(vault_id: str) -> None:
@@ -470,12 +816,13 @@ async def sync_agent_mcp_credentials(
             vault_id=vault_id,
             scope=scope,
             exclude_github_copilot=exclude_github_copilot,
+            reach=reach,
         )
 
     if vault_ids is None or hold is not None or slack_turn_context_id is not None:
         await mirror(await ensure())
         return
-    key = (account_id, agent_id, public_url)
+    key = (account_id, agent_id, public_url + reach_suffix(reach.key))
     vault_id = vault_ids.get(key)
     if vault_id is None or not await _vault_is_live(client, vault_id, scope=scope):
         vault_ids[key] = vault_id = await ensure()
@@ -491,8 +838,10 @@ async def sync_shared_mcp_credentials(
     agent_id: uuid.UUID,
     owner: uuid.UUID,
     exclude_github_copilot: bool = False,
+    reach: KeyReach = BY_AGENT,
 ) -> str:
-    """Get-or-create a shared thread's vault and fill it with the agent's shared tokens.
+    """Get-or-create a shared thread's vault and fill it with the agent's shared tokens:
+    below On the agent's, On the ones the thread's place reaches (``reach``).
 
     ``owner`` is the thread's synthetic owner. ``create_session`` calls this
     for a new shared session and mounts the vault it returns; every later turn
@@ -511,7 +860,12 @@ async def sync_shared_mcp_credentials(
     """
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(owner))
     vault_id = await ensure_shared_mcp_vault(
-        client, owner=owner, agent_id=agent_id, session_factory=sessionmaker, scope=scope
+        client,
+        owner=owner,
+        agent_id=agent_id,
+        session_factory=sessionmaker,
+        scope=scope,
+        reach=reach.key,
     )
     await mirror_stored_credentials(
         client,
@@ -524,6 +878,7 @@ async def sync_shared_mcp_credentials(
         scope=scope,
         exclude_github_copilot=exclude_github_copilot,
         prune=True,
+        reach=reach,
     )
     return vault_id
 
@@ -539,6 +894,7 @@ async def resync_mounted_shared_vault(
     mounted_vault_ids: Collection[str],
     exclude_github_copilot: bool = False,
     vault_ids: McpVaultIds | None = None,
+    reach: KeyReach = BY_AGENT,
 ) -> None:
     """Bring the shared vault a reused shared session mounts up to date.
 
@@ -553,13 +909,15 @@ async def resync_mounted_shared_vault(
     ``vault_ids`` remembers the vault found, so later turns retrieve one vault
     rather than every mounted one.
     """
+    if reach.mode == "none":
+        return
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(owner))
-    key = (owner, agent_id, SHARED_VAULT_PREFIX)
+    key = (owner, agent_id, SHARED_VAULT_PREFIX + reach_suffix(reach.key))
     mounted = tuple(dict.fromkeys(mounted_vault_ids))
     vault_id = None if vault_ids is None else vault_ids.get(key)
     if vault_id is None or vault_id not in mounted:
         vault_id = None
-        name = shared_vault_name(owner, agent_id)
+        name = shared_vault_name(owner, agent_id, reach.key)
         for candidate in mounted:
             try:
                 vault = await retrieve_vault(client, candidate, scope=scope)
@@ -583,6 +941,7 @@ async def resync_mounted_shared_vault(
         scope=scope,
         exclude_github_copilot=exclude_github_copilot,
         prune=True,
+        reach=reach,
     )
 
 
@@ -598,8 +957,10 @@ async def mirror_stored_credentials(
     scope: Scope,
     exclude_github_copilot: bool = False,
     prune: bool = False,
+    reach: KeyReach = BY_AGENT,
 ) -> None:
-    """Copy the agent's stored tokens into ``vault_id``, read under its vault lock.
+    """Copy the stored tokens ``reach`` names into ``vault_id``, read under its vault lock:
+    below On the agent's, On the ones its place reaches (`space_reads.vault_contents`).
 
     Every copy of the stored tokens into a vault goes through here
     (`test_every_mirror_reads_the_tokens_under_the_vault_lock`). A detach
@@ -614,31 +975,50 @@ async def mirror_stored_credentials(
     so a removed token stops authenticating on the thread's next turn.
 
     A caller's vault (no ``prune``) also gets the caller's own OAuth grants
-    Daimon holds (`mirror_grants_into_vault`), refreshed first when near expiry.
+    Daimon holds (`mirror_grants_into_vault`), refreshed first when near expiry. On, a
+    saved key copied there before that its place no longer reaches is deleted, so a
+    closing edit holds from the next turn. A switch with no value writes nothing.
     """
+    from daimon.core import space_reads
     from daimon.core.mcp_oauth.connector_tokens import refresh_due_grants  # import cycle
 
+    if reach.mode == "none":
+        return
     if not prune:
         await refresh_due_grants(
             sessionmaker,
             tenant_id=tenant_id,
-            agent_id=agent_id,
-            account_id=lock_account_id,
+            rows=await space_reads.vault_sign_ins(
+                sessionmaker,
+                reach=reach,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                account_id=lock_account_id,
+            ),
             fernet=fernet,
         )
     async with hold_agent_vault_lock(
         sessionmaker, account_id=lock_account_id, agent_id=agent_id
     ) as locked:
-        if not prune:
-            grants = await connector_tokens_store.list_connector_tokens(
-                locked, tenant_id=tenant_id, agent_id=agent_id, account_id=lock_account_id
-            )
-            await mirror_grants_into_vault(
-                client, vault_id=vault_id, grants=grants, fernet=fernet, scope=scope
-            )
-        credentials = await _read_agent_mcp_credentials(
-            locked, fernet=fernet, tenant_id=tenant_id, agent_id=agent_id
+        credentials, grants = await space_reads.vault_contents(
+            locked,
+            fernet,
+            reach=reach,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            account_id=None if prune else lock_account_id,
         )
+        if not prune:
+            await mirror_grants_into_vault(
+                client,
+                vault_id=vault_id,
+                grants=grants,
+                fernet=fernet,
+                scope=scope,
+                keep_saved=None
+                if reach.mode == "by agent"
+                else frozenset(c.mcp_server_url for c in credentials),
+            )
         if exclude_github_copilot:
             credentials = tuple(
                 credential
@@ -661,7 +1041,11 @@ async def mirror_stored_credentials(
                     "mcp_credentials.shared_vault_pruned", vault_id=vault_id, deleted=len(stale)
                 )
         await mirror_credentials_into_vault(
-            client, vault_id=vault_id, credentials=credentials, scope=scope
+            client,
+            vault_id=vault_id,
+            credentials=credentials,
+            scope=scope,
+            by_row=reach.mode != "by agent",
         )
 
 
@@ -672,8 +1056,12 @@ async def mirror_grants_into_vault(
     grants: Sequence[ConnectorTokenRow],
     fernet: MultiFernet,
     scope: Scope,
+    keep_saved: Collection[str] | None = None,
 ) -> None:
     """Put each of the caller's Daimon-held OAuth grants into their vault, access token only.
+
+    ``keep_saved`` (On) are the saved keys the vault's place reaches: a stamped copy of
+    any other saved key is deleted in the same pass, with no extra list call.
 
     Daimon refreshes the grant, so the copy carries no refresh token for
     Anthropic to spend. Per URL, by the copy's `METADATA_VERSION_KEY` stamp:
@@ -691,6 +1079,7 @@ async def mirror_grants_into_vault(
     from daimon.core.mcp_oauth.vault import build_mcp_oauth_auth, put_mcp_oauth_credential
 
     granted = {_url_key(grant.server_url) for grant in grants}
+    kept = None if keep_saved is None else {_url_key(url) for url in keep_saved}
     slots: dict[str, tuple[str, str, str | None]] = {}
     async for existing in list_credentials(client, vault_id, scope=scope):
         if existing.auth.type != "mcp_oauth" and existing.auth.type != "static_bearer":
@@ -698,6 +1087,15 @@ async def mirror_grants_into_vault(
         stamp = (existing.metadata or {}).get(METADATA_VERSION_KEY)
         url = _url_key(existing.auth.mcp_server_url)
         if existing.auth.type == "mcp_oauth" and stamp is not None and url not in granted:
+            await delete_credential(client, vault_id, existing.id, scope=scope)
+            continue
+        if (
+            kept is not None
+            and existing.auth.type == "static_bearer"
+            and stamp is not None
+            and url not in kept
+            and url not in granted
+        ):
             await delete_credential(client, vault_id, existing.id, scope=scope)
             continue
         slots[url] = (existing.id, existing.auth.type, stamp)

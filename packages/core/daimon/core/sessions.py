@@ -40,7 +40,6 @@ from anthropic.types.beta.session_create_params import Agent, Resource
 from cryptography.fernet import MultiFernet
 from daimon.core.agent_mcp_credentials import (
     mirror_stored_credentials,
-    resolve_hidden_mcp_server_names,
     sync_shared_mcp_credentials,
 )
 from daimon.core.caller_resources import (
@@ -97,6 +96,7 @@ from daimon.core.mcp_personal_servers import visible_mcp_servers, visible_tools
 from daimon.core.mcp_server_url import github_router_url, same_mcp_url, session_mcp_url
 from daimon.core.mcp_vault import (
     GITHUB_COPILOT_MCP_URL,
+    KEY_REACH_METADATA_KEY,
     add_github_router_credential,
     create_relay_vault,
     ensure_agent_mcp_vault,
@@ -129,8 +129,8 @@ from daimon.core.skills.unresolved import (
     skill_unavailable,
     unresolved_skill_id,
 )
+from daimon.core.space_reads import BY_AGENT, KeyReach, vault_hidden_names, vault_key_revisions
 from daimon.core.stores import agent_files, agent_memory_stores, github_router_sessions
-from daimon.core.stores import agent_mcp_credentials as credential_store
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.channel_skills import list_skill_channel_rules
 from daimon.core.stores.domain import BackendAgent
@@ -400,8 +400,12 @@ async def project_session_resources(
     origin_seal_ids: Collection[str] = (),
     extra_resources: Sequence[Resource] = (),
     caller_resources_on_credential: bool = False,
+    key_reach: KeyReach = BY_AGENT,
 ) -> BackendAgent:
     """Read the existing composer's obligations without resolving or materializing secrets.
+
+    `key_reach` is the keys the session's vault holds at its place, as `create_session`
+    mounts them (`space_reads.key_reach`).
 
     `caller_resources_on_credential`: the target host signs seals, Slack turn context
     and private DM onto its per-turn credential, so they add no native obligation.
@@ -433,8 +437,8 @@ async def project_session_resources(
             session, tenant_id=tenant_id, agent_id=agent_uuid
         )
         credentials = (
-            await credential_store.list_credential_revisions(
-                session, tenant_id=tenant_id, agent_id=agent_uuid
+            await vault_key_revisions(
+                session, reach=key_reach, tenant_id=tenant_id, agent_id=agent_uuid
             )
             if (
                 _agent_mcp_mirror_required(
@@ -472,8 +476,9 @@ async def project_session_resources(
     hidden = frozenset[str]()
     hiding_for = account_id if account_id is not None else hide_personal_for
     if hiding_for is not None:
-        hidden = await resolve_hidden_mcp_server_names(
+        hidden = await vault_hidden_names(
             session_factory,
+            reach=key_reach,
             tenant_id=tenant_id,
             agent_id=agent_uuid,
             account_id=hiding_for,
@@ -752,8 +757,13 @@ async def create_session(
     identity: SessionIdentity = DEFAULT_IDENTITY,
     workflow_run_id: uuid.UUID | None = None,
     workflow_step_id: uuid.UUID | None = None,
+    key_reach: KeyReach = BY_AGENT,
 ) -> BetaManagedAgentsSession:
     """Create an MA session. Returns the SDK session object directly.
+
+    ``key_reach`` is the tool servers' keys the caller's vault holds at the session's place
+    (`space_reads.key_reach`): which vault it mounts, what is copied into it, and which of
+    the agent's servers are left off. Below the `spaces` switch's On, today's by agent.
 
     ``workflow_run_id`` and ``workflow_step_id`` stamp a workflow lane's session.
 
@@ -1014,6 +1024,7 @@ async def create_session(
                     agent_id=agent_uuid,
                     owner=hide_personal_for,
                     exclude_github_copilot=True,
+                    reach=key_reach,
                 )
             if caller_vault:
                 assert account_id is not None and session_factory is not None
@@ -1033,6 +1044,7 @@ async def create_session(
                     slack_turn_context_id=slack_turn_context_id,
                     hold=hold,
                     scope=scope,
+                    reach=key_reach.key,
                 )
         elif caller_vault:
             assert (
@@ -1063,6 +1075,7 @@ async def create_session(
                 slack_turn_context_id=slack_turn_context_id,
                 hold=hold,
                 scope=scope,
+                reach=key_reach.key,
             )
 
         if chat_session_id is not None:
@@ -1177,6 +1190,7 @@ async def create_session(
                 vault_id=credential_vault_id,
                 scope=scope,
                 exclude_github_copilot=app_mode,
+                reach=key_reach,
             )
 
         resources: list[Resource] = list(extra_resources)
@@ -1289,8 +1303,9 @@ async def create_session(
             and agent_uuid is not None
             and session_factory is not None
         ):
-            hidden = await resolve_hidden_mcp_server_names(
+            hidden = await vault_hidden_names(
                 session_factory,
+                reach=key_reach,
                 tenant_id=tenant_id,
                 agent_id=agent_uuid,
                 account_id=hiding_for,
@@ -1416,6 +1431,9 @@ async def create_session(
             metadata[MA_METADATA_KEY_WORKFLOW_RUN] = str(workflow_run_id)
         if workflow_step_id is not None:
             metadata[MA_METADATA_KEY_WORKFLOW_STEP] = str(workflow_step_id)
+        if key_reach.key is not None:
+            # Which vault of keys it mounts, for a session no thread row records.
+            metadata[KEY_REACH_METADATA_KEY] = key_reach.key
         if chat_session_id is not None:
             metadata[MA_METADATA_KEY_CHAT_SESSION] = chat_session_id
         if github_transport == "router":

@@ -87,6 +87,7 @@ from daimon.core.session_preparation_stages import (
     recorded_snapshot,
     retry_after,
     turn_is_active,
+    turn_key_reach,
 )
 from daimon.core.session_seal import inherited_seal_ids, session_facts
 from daimon.core.session_snapshot import SessionSnapshot, fingerprint_identity, fingerprint_mutable
@@ -98,6 +99,7 @@ from daimon.core.session_update_ops import (
 )
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores.access_policy import load_access_policy, lock_access_policy
+from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import ThreadSessionRow, TransferKind
 from daimon.core.stores.github_issued_tokens import (
     session_installations_needing_rotation,
@@ -128,6 +130,7 @@ from daimon.core.turn.admission import (
     reauthorize,
     restrict_inherited_memory,
 )
+from daimon.core.turn.agent_notices import keys_out_of_reach_notice
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import (
     AdmissionDenied,
@@ -139,6 +142,7 @@ from daimon.core.turn.posture import UsageRecorder
 from daimon.core.turn.prepare import ContinuityOutcome, FreshSession, PreparedTurn
 from daimon.core.turn.session_identity import check_session_agent
 from mux.drivers.anthropic import SessionReads
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -378,6 +382,28 @@ async def _destination_may_carry(
     return allowed
 
 
+async def _tell_keys_out_of_reach(
+    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, platform: str, thread_id: str
+) -> None:
+    """Tell the agent of a new session which of its servers it goes without here, because
+    the Space keeping their key is out of this place's reach. Advisory: never blocks."""
+    lost = () if admission.key_reach is None else admission.key_reach.lost
+    if not lost:
+        return
+    try:
+        async with deps.sessionmaker.begin() as db:
+            await record_agent_notices(
+                db,
+                tenant_id=tenant_id,
+                platform=platform,
+                thread_id=thread_id,
+                agent_id=admission.agent.id,
+                texts=[keys_out_of_reach_notice(lost)],
+            )
+    except SQLAlchemyError as error:
+        log.warning("session_preparation.notice_failed", causes=backend_refusal_causes(error))
+
+
 async def _persist_refresh(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -453,6 +479,44 @@ async def _close_out(
         await mark_superseded(session, id=row.id, replaced_by_id=new_mapping_id)
 
 
+async def _may_checkpoint(
+    deps: TurnDeps,
+    admission: Admission,
+    observed: BetaManagedAgentsSession | None,
+    *,
+    reasons: tuple[ChangeReason, ...],
+    row: ThreadSessionRow,
+    tenant_id: uuid.UUID,
+    session_account_id: uuid.UUID,
+) -> bool:
+    """Whether a replaced session may run its checkpoint turn, which sends with the keys it
+    was made with. Below On, with the same keys as before, as it always did. Otherwise only
+    when every key it holds is one this turn's place still reaches
+    (`held_keys_still_reached`): a same-or-wider reach carries the working files; a
+    narrower one, or one that can't be read, carries the conversation alone."""
+    from daimon.core.agent_mcp_credentials import held_keys_still_reached
+
+    reach = admission.key_reach
+    if reach is not None and reach.mode == "by agent" and "key_reach" not in reasons:
+        return True
+    if observed is None:
+        return False
+    return await held_keys_still_reached(
+        deps.anthropic,
+        session=observed,
+        reach=reach,
+        sessionmaker=deps.sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id)),
+        account_id=session_account_id,
+        scope=session_scope(
+            tenant_id=row.tenant_id,
+            account_id=row.account_id,
+            call_site="session_preparation:held_keys",
+        ),
+    )
+
+
 async def _run_replacement(
     deps: TurnDeps,
     admission: Admission,
@@ -470,8 +534,11 @@ async def _run_replacement(
     session_account_id: uuid.UUID,
     deadline: dt.datetime,
     now: dt.datetime,
+    checkpoint: bool = True,
 ) -> _Replaced | PreparationFailure:
     """Create the successor, carry the work into it, then retire the old row.
+
+    `checkpoint` False carries the conversation alone (`_may_checkpoint`).
 
     The caller's answer about uncommitted repository changes rides on `row`
     and reaches the transfer hook from here; `_close_out` clears it, so one
@@ -522,6 +589,7 @@ async def _run_replacement(
                 requested_work=None,
                 unsaved_work=row.pending_unsaved_work,
                 before_send=decide_before_send(deps, admission, attended=False),
+                checkpoint=checkpoint,
             )
             stage = "upload"
             await _advance(
@@ -834,6 +902,9 @@ async def _prepare_session_for_turn_locked(
             dict.fromkeys((*prior_pending, *(url for url in refused if url not in prior_sent)))
         )
         continuity = _with_unavailable_notice(continuity, pending)
+        await _tell_keys_out_of_reach(
+            deps, admission, tenant_id=tenant_id, platform=platform, thread_id=thread_id
+        )
         snapshot = fresh.snapshot.model_copy(
             update={
                 "unavailable_notice_pending": (),
@@ -884,6 +955,15 @@ async def _prepare_session_for_turn_locked(
         # old session (a checkpoint) or compares memory access. A pin refuses; a
         # seal added meanwhile makes this preparation read-only.
         admission = await reauthorize(deps, admission)
+        # The keys this turn's session mounts, compared below with the session's own.
+        reach = await turn_key_reach(
+            deps.sessionmaker,
+            admission,
+            tenant_id=tenant_id,
+            platform=platform,
+            thread_id=thread_id,
+        )
+        admission = replace(admission, key_reach=reach)
         row = (
             await ops.read_live_row(
                 db,
@@ -962,6 +1042,8 @@ async def _prepare_session_for_turn_locked(
                 and admission.hold is None
                 and not admission.relay_scoped
                 and row.budget_channel_id in ("", admission.budget_channel_id)
+                # Unseen, a session mounts today's vault: only where that is still the one.
+                and (reach.key is None or reach.mode == "none")
             ):
                 # No readable configuration to compare: the session is gone or
                 # unreadable, which the turn's own recovery handles. Bind it as
@@ -1045,6 +1127,7 @@ async def _prepare_session_for_turn_locked(
             # A held place's memory is its channel's, shared thread or not.
             memory_hold=admission.hold,
             model_effort=admission.model_effort,
+            reach=reach,
         )
         if fresh_start:
             decision = ReplaceSession(reasons=())
@@ -1147,6 +1230,8 @@ async def _prepare_session_for_turn_locked(
             and (
                 "agent_identity" in decision.reasons
                 or "budget_channel" in decision.reasons
+                # Never another turn on a vault with keys this place no longer reaches.
+                or "key_reach" in decision.reasons
                 or tightening_memory
                 or leaving_memory
             )
@@ -1244,6 +1329,15 @@ async def _prepare_session_for_turn_locked(
                 desired=desired,
                 reasons=decision.reasons,
                 fresh_start=fresh_start,
+                checkpoint=await _may_checkpoint(
+                    deps,
+                    admission,
+                    observed,
+                    reasons=decision.reasons,
+                    row=row,
+                    tenant_id=tenant_id,
+                    session_account_id=session_account_id,
+                ),
                 # A checkpoint executes the old session. Never run it with
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
@@ -1301,6 +1395,7 @@ async def _prepare_session_for_turn_locked(
                 ),
                 hold=admission.hold if admission.shared_owner is None else None,
                 slack_turn_context_id=admission.slack_turn_context_id,
+                reach=reach,
             )
 
         if isinstance(decision, ReuseAsIs):

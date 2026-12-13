@@ -218,6 +218,8 @@ __all__ = [
 ]
 
 
+from daimon.core.space_reads import KeyReach
+
 if TYPE_CHECKING:
     pass
 
@@ -568,6 +570,9 @@ class Admission:
     room: ChannelAudience | None = field(default=None, compare=False, repr=False)
     # Who besides the team can read the room, for the turn controls (`room_cue`).
     room_readers: RoomReaders | None = None
+    # The tool servers' keys this turn's session mounts, decided by session preparation
+    # at the turn's place (`session_preparation_stages.turn_key_reach`); None before it.
+    key_reach: KeyReach | None = field(default=None, compare=False, repr=False)
 
     @property
     def toolset(self) -> SessionToolset:

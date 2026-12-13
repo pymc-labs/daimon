@@ -8,6 +8,7 @@ from typing import get_args
 
 import pytest
 from daimon.core.ma_resolver import MAResolverMissError
+from daimon.core.space_reads import KeysMoved
 from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied, BackendRefusalCause
 from daimon.core.workflows.step_errors import Restart, classify_step_error
 
@@ -41,6 +42,9 @@ def test_other_errors_are_named_without_their_text() -> None:
     gone = classify_step_error(miss, site="test")
     assert (gone.error_class, gone.reason) == ("fatal", "environment_gone")
     assert classify_step_error(Restart("again"), site="test").error_class == "retryable"
+    moved = classify_step_error(KeysMoved(), site="test")
+    assert (moved.error_class, moved.reason) == ("gate", "keys_moved"), "refused, never retried"
+    assert not JARGON.search(moved.message), moved.message
     bug = classify_step_error(KeyError("private detail"), site="test")
     assert (bug.error_class, bug.reason) == ("fatal", "step_error")
     assert "private detail" not in bug.message

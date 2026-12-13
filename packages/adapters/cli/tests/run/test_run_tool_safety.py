@@ -16,9 +16,16 @@ from typing import Any
 import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsSession
+from cryptography.fernet import Fernet
 from daimon.adapters.cli.run import command as cmd_mod
 from daimon.adapters.cli.runtime import CliRuntime
-from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.config import (
+    AnthropicSettings,
+    CryptoSettings,
+    DatabaseSettings,
+    McpSettings,
+    Settings,
+)
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
@@ -81,6 +88,7 @@ class _Session:
         self.tools = tools
         self.servers = servers
         self.metadata: dict[str, str] = {}
+        self.vault_ids: list[str] = []
         self.wire: list[tuple[str, Any]] = []
         self.unconstrainable: (
             Callable[[BetaManagedAgentsSession], BetaManagedAgentsSession] | None
@@ -92,6 +100,7 @@ class _Session:
             agent=ma_agent(id="ag_cli", tools=self.tools, mcp_servers=self.servers),
             status="idle",
             metadata=self.metadata,
+            vault_ids=self.vault_ids,
         )
         changed = self.unconstrainable(snapshot) if self.unconstrainable else snapshot
         return changed.model_dump(mode="json")
@@ -131,11 +140,17 @@ async def _run(
     policy: ToolSafetyPolicy,
     *,
     public_url: str | None = None,
+    signs_keys: bool = False,
 ) -> int:
     settings = Settings(
         database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
         anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
-        mcp=McpSettings(public_url=public_url, jwt_secret=None),
+        mcp=McpSettings(
+            public_url=public_url, jwt_secret=SecretStr("s" * 32) if signs_keys else None
+        ),
+        crypto=CryptoSettings(keys=(SecretStr(Fernet.generate_key().decode()),))
+        if signs_keys
+        else CryptoSettings(),
         tool_safety=policy,
     )
     client = build_fake_anthropic(session.router(events).dispatch)
@@ -429,6 +444,126 @@ async def test_an_operator_run_on_a_coordinator_session_is_refused_before_anythi
             ToolSafetyPolicy(enabled=True),
         )
     assert session.wire == []
+
+
+@pytest.mark.parametrize(
+    ("made_for", "now", "vault", "signs", "runs"),
+    [
+        (None, "off", "a person's", True, True),
+        ("core", "core", "a person's", True, True),
+        ("core", "core", "a shared room's", True, True),
+        ("core", "core", "a shared room's", False, False),
+        (None, "core", "a person's", True, False),
+        ("core", "off", "a person's", True, False),
+    ],
+    ids=[
+        "off",
+        "same keys",
+        "same keys, a shared room's session",
+        "same keys, nothing to open them with",
+        "switched on",
+        "switched off",
+    ],
+)
+async def test_an_operator_run_holds_the_session_to_its_places_keys_first(
+    made_for: str | None,
+    now: str,
+    vault: str,
+    signs: bool,
+    runs: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """`daimon run` continues a session made elsewhere without composing it again. A
+    session made for other keys than its place reaches now is refused before anything is
+    sent; one made for the same keys has the vault it mounts filled again first, as its
+    owner's, so a removed key leaves it. A shared room's session carries no account, and its
+    vault is the thread's own. One whose vault can't be filled is refused. Off does what it did: nothing is checked or written."""
+    import uuid
+
+    from daimon.core import agent_mcp_credentials, shared_threads, space_reads
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
+    from daimon.core.mcp_vault import KEY_REACH_METADATA_KEY, SHARED_VAULT_PREFIX
+    from daimon.testing.shared_helpers import vault_obj
+
+    reach = (
+        space_reads.BY_AGENT if now == "off" else space_reads.KeyReach("by place", now, saved=())
+    )
+    agents: list[uuid.UUID] = []
+
+    async def key_reach(*_: object, **kwargs: Any) -> space_reads.KeyReach:
+        agents.append(kwargs["agent_id"])
+        return reach
+
+    session = _Session([_toolset("linear")], [_LINEAR])
+    person, owner = uuid.uuid4(), uuid.uuid4()
+
+    shared = vault == "a shared room's"
+
+    async def renewed(*_: object, **kwargs: Any) -> None:
+        assert kwargs["vault_id"] == "vlt_1" and not shared
+        session.wire.append(("renew", kwargs["account_id"]))
+
+    async def mirrored(*_: object, **kwargs: Any) -> None:
+        assert kwargs["vault_id"] == "vlt_1" and kwargs["prune"] is shared
+        session.wire.append(("mirror", (kwargs["lock_account_id"], kwargs["reach"].key)))
+
+    async def bound(*_: object, **__: object) -> set[str]:
+        # The thread's binding record (`shared_threads.bound_shared_owners`).
+        return {str(owner)}
+
+    monkeypatch.setattr(space_reads, "key_reach", key_reach)
+    monkeypatch.setattr(agent_mcp_credentials, "refresh_agent_mcp_vault", renewed)
+    monkeypatch.setattr(agent_mcp_credentials, "mirror_stored_credentials", mirrored)
+    monkeypatch.setattr(shared_threads, "bound_shared_owners", bound)
+    # A shared room's session is made with no account (`turn.prepare`).
+    session.metadata = {} if shared else {MA_METADATA_KEY_ACCOUNT: str(person)}
+    if made_for is not None:
+        session.metadata[KEY_REACH_METADATA_KEY] = made_for
+    session.vault_ids = ["vlt_1"]
+
+    def named(_request: httpx.Request, _m: Any) -> httpx.Response:
+        prefix = f"{SHARED_VAULT_PREFIX}{owner}" if shared else f"daimon-mcp:{person}"
+        name = f"{prefix}:{agents[-1]}:reach:{made_for}"
+        return httpx.Response(200, json=vault_obj("vlt_1", name, "2026-12-01T00:00:00Z"))
+
+    router = session.router
+    session.router = lambda events: _with_vault(router(events), named)  # type: ignore[method-assign]
+    run = _run(
+        monkeypatch,
+        db_session_factory,
+        session,
+        _events("linear", "get_issue"),
+        ToolSafetyPolicy(enabled=True),
+        public_url="https://daimon.example/mcp",
+        signs_keys=signs,
+    )
+    if not runs:
+        with pytest.raises(space_reads.KeysMoved):
+            await run
+        assert session.wire == [], "refused before the gate's update or any send"
+        return
+    await run
+    kinds = [kind for kind, _ in session.wire]
+    assert "user.message" in kinds
+    if made_for is None:
+        assert "mirror" not in kinds, "Off writes nothing new"
+    else:
+        first = [] if shared else [("renew", person)]
+        assert session.wire[: len(first) + 1] == [
+            *first,
+            ("mirror", (owner if shared else person, made_for)),
+        ], "the mounted vault, as its owner's, filled again before the update and the message"
+
+
+def _with_vault(router: MARouter, named: Any) -> MARouter:
+    router.add("GET", r"/v1/vaults/vlt_1$", named)
+    router.add(
+        "GET",
+        r"/v1/vaults/vlt_1/credentials$",
+        lambda _r, _m: httpx.Response(200, json={"data": [], "has_more": False}),
+    )
+    return router
 
 
 async def test_an_operator_run_disables_its_sandbox_and_refuses_bash(

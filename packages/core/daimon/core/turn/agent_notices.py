@@ -19,6 +19,7 @@ __all__ = [
     "HANDED_OVER_NOTICE",
     "LOST_WORKSPACE_NOTICE",
     "dm_report_notice",
+    "keys_out_of_reach_notice",
     "mcp_failure_notices",
     "missing_skills_notice",
     "render_agent_notices",
@@ -58,6 +59,17 @@ def mcp_failure_notices(failures: Sequence[McpServerFailure]) -> tuple[str, ...]
         f"The `{_server(f.server_name)}` connection {_REASON[f.error_type]} during your last "
         "reply, so its tools were missing. The person can ask you to reconnect or disconnect it."
         for f in failures
+    )
+
+
+def keys_out_of_reach_notice(names: Sequence[str]) -> str:
+    """One notice naming the agent's servers this conversation goes without because the
+    Space that keeps their key is out of this place's reach (`space_reads.KeyReach.lost`)."""
+    listed = ", ".join(f"`{_server(name)}`" for name in names)
+    return (
+        f"The {listed} tools are missing in this conversation: their key is kept in a Space "
+        "this place can't reach. The person can ask in a room of that Space, or in a private "
+        "chat with Daimon if they are a member of it."
     )
 
 

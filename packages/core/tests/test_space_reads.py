@@ -87,15 +87,10 @@ OLD_READS: dict[str, frozenset[str]] = {
     "daimon.core.stores.agent_mcp_credentials": frozenset(
         {"list_credentials", "list_credentials_many", "list_credential_revisions"}
     ),
+    # The vault mirror (`mirror_stored_credentials` and the syncs over it) reads through
+    # the seam with the reach it is handed (`space_reads.key_reach`, `VAULT_CALLS`).
     "daimon.core.agent_mcp_credentials": frozenset(
-        {
-            "resolve_agent_mcp_credentials",
-            "resolve_hidden_mcp_server_names",
-            "sync_agent_mcp_credentials",
-            "sync_shared_mcp_credentials",
-            "resync_mounted_shared_vault",
-            "mirror_stored_credentials",
-        }
+        {"resolve_agent_mcp_credentials", "resolve_hidden_mcp_server_names"}
     ),
     "daimon.core.stores.agent_tool_rules": frozenset(
         {
@@ -197,60 +192,6 @@ KEEPS: dict[Site, str] = {
 #: Areas not yet routed through the seam, each site counted (the plan's 71 + 11 sites less
 #: the tool call rules, today's answer and the notes kept). A routed site leaves this table.
 NOT_YET_AREAS: dict[str, dict[Site, int]] = {
-    # The vault mirror and existing sessions: the next change. A session's vaults are
-    # shared by every thread of its person and agent, so what each mounts by place is
-    # decided there, with the sessions open when the switch turns On.
-    "keys and sign-ins": {
-        (
-            "adapters/mcp/daimon/adapters/mcp/tools/_session_gate.py",
-            "_recorded_as_gated_for",
-            "resolve_hidden_mcp_server_names",
-        ): 1,
-        (
-            "adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py",
-            "_mirror_shared_mcp_tokens",
-            "sync_agent_mcp_credentials",
-        ): 1,
-        (
-            "core/daimon/core/session_preparation_stages.py",
-            "desired_snapshot_for",
-            "resolve_hidden_mcp_server_names",
-        ): 1,
-        (
-            "core/daimon/core/session_update_ops.py",
-            "apply_update_ops",
-            "resolve_hidden_mcp_server_names",
-        ): 1,
-        (
-            "core/daimon/core/session_update_ops.py",
-            "apply_update_ops",
-            "resync_mounted_shared_vault",
-        ): 1,
-        (
-            "core/daimon/core/session_update_ops.py",
-            "apply_update_ops",
-            "sync_agent_mcp_credentials",
-        ): 1,
-        ("core/daimon/core/sessions.py", "create_session", "mirror_stored_credentials"): 1,
-        # The person's own sign-ins renewed before the vault mirror copies them.
-        (
-            "core/daimon/core/mcp_oauth/connector_tokens.py",
-            "refresh_due_grants",
-            "list_connector_tokens",
-        ): 1,
-        ("core/daimon/core/sessions.py", "create_session", "resolve_hidden_mcp_server_names"): 1,
-        ("core/daimon/core/sessions.py", "create_session", "sync_shared_mcp_credentials"): 1,
-        (
-            "core/daimon/core/sessions.py",
-            "project_session_resources",
-            "list_credential_revisions",
-        ): 1,
-        (
-            "core/daimon/core/sessions.py",
-            "project_session_resources",
-            "resolve_hidden_mcp_server_names",
-        ): 1,
-    },
     "repository grants": {
         (
             "core/daimon/core/stores/github_access.py",
@@ -443,7 +384,6 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
 AREA_COUNTS: dict[str, int] = {
     "tool rule settings": 12,
     "repository grants": 34,
-    "keys and sign-ins": 12,
     "the .env keys": 10,
 }
 
@@ -485,7 +425,7 @@ PART_OF_A_READ: dict[Site, str] = {
         "core/daimon/core/agent_mcp_credentials.py",
         "_read_agent_mcp_credentials",
         "list_credentials",
-    ): "the stored tokens of `resolve_agent_mcp_credentials` and `mirror_stored_credentials`",
+    ): "the stored tokens of `resolve_agent_mcp_credentials`",
     (
         "core/daimon/core/mcp_oauth/connector_tokens.py",
         "grant_access_token",
@@ -506,6 +446,9 @@ PART_OF_A_READ: dict[Site, str] = {
 #: Every read that has no place, and why (`space_reads.nowhere`). On, it is `Unplaced`: a
 #: tool rule reads the strictest rule the workspace holds anywhere.
 NO_PLACE: dict[tuple[str, str], str] = {
+    ("adapters/cli/daimon/adapters/cli/commands/sessions.py", "sessions_create"): (
+        "an operator's session in no room"
+    ),
     ("adapters/cli/daimon/adapters/cli/run/command.py", "_run_with_defaults"): (
         "an operator's run in no room"
     ),
@@ -542,16 +485,38 @@ PLACED_READS = frozenset(
         "stored_credentials",
         "agent_token",
         "live_listing",
+        # A session's vault.
+        "key_reach",
     }
 )
 
 #: Where each rule read's place comes from, found from the code.
 PLACE_SOURCES: dict[tuple[str, str, str], str] = {
+    # A session's vault: where the session's turn, run or call is.
+    ("adapters/cli/daimon/adapters/cli/commands/sessions.py", "sessions_create", "key_reach"): (
+        "nowhere"
+    ),
+    (
+        "adapters/mcp/daimon/adapters/mcp/tools/_session_gate.py",
+        "_recorded_as_gated_for",
+        "key_reach",
+    ): "place_for",
+    ("adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py", "_key_reach", "key_reach"): (
+        "place_for"
+    ),
+    ("core/daimon/core/headless_runner.py", "run_turn_impl.run_reach", "key_reach"): ("_run_place"),
+    # An operator's run: the room its session's rules come from, or none (`run_in`, `nowhere`).
+    ("adapters/cli/daimon/adapters/cli/run/command.py", "_run_with_defaults", "key_reach"): (
+        "$run_place"
+    ),
+    ("core/daimon/core/session_preparation_stages.py", "turn_key_reach", "key_reach"): (
+        "admitted_turn"
+    ),
     (
         "adapters/cli/daimon/adapters/cli/run/command.py",
         "_run_with_defaults",
         "unattended_posture",
-    ): ("run_in or nowhere"),
+    ): ("$run_place"),
     (
         "adapters/mcp/daimon/adapters/mcp/connector_relay.py",
         "ConnectorRelay._call",
@@ -694,6 +659,8 @@ PLACE_SOURCES: dict[tuple[str, str, str], str] = {
 BUILT_AS: dict[str, tuple[str, ...]] = {
     "of_origin": ("a chat room", "a DM"),
     "current_turn": ("a chat room", "a DM", "unknown in a room"),
+    # A chat turn before its record is written: the record's place (`of_admitted`).
+    "admitted_turn": ("a chat room", "a DM", "unknown in a room"),
     "of_watch": ("a watch in its thread", "a watch in a DM"),
     "run_in": ("a run in a room", "a run for nobody"),
     "nowhere": ("unknown in a room", "unknown with no room"),
@@ -1062,6 +1029,219 @@ def test_every_old_read_is_routed_or_listed() -> None:
     assert {read for path, _, read in sites if path == SEAM} >= CALL_RULES
 
 
+#: What composes or fills a session's vault, by its defining module, and the keyword that
+#: hands it the reach the seam decided (`space_reads.key_reach`). A call that leaves it out
+#: would compose today's vault, read by agent, whatever the switch.
+VAULT_CALLS: dict[str, dict[str, str]] = {
+    "daimon.core.sessions": {
+        "create_session": "key_reach",
+        "project_session_resources": "key_reach",
+    },
+    "daimon.core.session_update_ops": {"apply_update_ops": "reach"},
+    "daimon.core.session_preparation_stages": {"desired_snapshot_for": "reach"},
+    "daimon.core.agent_mcp_credentials": {
+        "sync_agent_mcp_credentials": "reach",
+        "mirror_continued_session": "reach",
+        "sync_shared_mcp_credentials": "reach",
+        "resync_mounted_shared_vault": "reach",
+        "mirror_stored_credentials": "reach",
+    },
+}
+
+
+def _vault_calls() -> list[tuple[str, int, str, bool]]:
+    """(file, line, callee, passes the reach) for each product call of a `VAULT_CALLS` name,
+    imported from its module or made inside it."""
+    found: list[tuple[str, int, str, bool]] = []
+    for path in _product_files():
+        text = path.read_text()
+        if not any(name in text for names in VAULT_CALLS.values() for name in names):
+            continue
+        tree = ast.parse(text)
+        names = dict(VAULT_CALLS.get(_module(path), {}))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in VAULT_CALLS:
+                for alias in node.names:
+                    if alias.name in VAULT_CALLS[node.module]:
+                        names[alias.asname or alias.name] = VAULT_CALLS[node.module][alias.name]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                keyword = names.get(node.func.id)
+                if keyword is not None:
+                    passed = any(k.arg == keyword for k in node.keywords)
+                    found.append((str(path.relative_to(ROOT)), node.lineno, node.func.id, passed))
+    return found
+
+
+def test_every_vault_is_composed_with_the_reach_its_place_was_given() -> None:
+    """One rule, every path: each call that composes or fills a session's vault is handed
+    the reach the seam decided at its place, never left to today's read by agent. Found
+    from the code: the turn's session, its reuse, an unattended run, an agent chat, an
+    operator's session, a move's projection, and the mirror's own layers."""
+    calls = _vault_calls()
+    missing = [(path, line, name) for path, line, name, passed in calls if not passed]
+    assert not missing, f"pass the place's reach (`space_reads.key_reach`): {missing}"
+    callers = {(path.rpartition("/")[2], name) for path, _, name, _ in calls}
+    assert {
+        ("prepare.py", "create_session"),
+        ("headless_runner.py", "create_session"),
+        ("agent_chat.py", "create_session"),
+        ("sessions.py", "create_session"),
+        ("session_preparation.py", "apply_update_ops"),
+        ("session_preparation.py", "desired_snapshot_for"),
+        ("runtime_manifest.py", "project_session_resources"),
+        ("session_update_ops.py", "sync_agent_mcp_credentials"),
+        ("session_update_ops.py", "resync_mounted_shared_vault"),
+        ("agent_mcp_credentials.py", "sync_agent_mcp_credentials"),
+        ("agent_chat.py", "mirror_continued_session"),
+        ("headless_runner.py", "mirror_continued_session"),
+        ("command.py", "mirror_continued_session"),
+    } <= callers, callers
+
+
+#: What sends into a session, by its defining module: a turn's driver, an agent chat's
+#: send, and a paused call's answer (`turn_io(...).send`).
+SENDERS: dict[str, frozenset[str]] = {
+    "daimon.core.turn.driver": frozenset({"run_turn"}),
+    "daimon.core.turn": frozenset({"run_turn"}),
+    "daimon.adapters.mcp.resource_ports": frozenset({"send_session_events"}),
+    "daimon.core.session_ports_compat": frozenset({"send_session_events"}),
+}
+
+#: Every function that sends into a session, and how that session's vault holds what its
+#: place reaches when the send happens. A session continued without being composed again
+#: names the function that holds its vault to the place first (`mirror_continued_session`,
+#: which refuses a session made for other keys); the rest say why none is needed.
+SESSION_SENDS: dict[tuple[str, str], str | tuple[str, str]] = {
+    # A chat turn's session is composed or reused by `prepare_session_for_turn`, whose
+    # calls `test_every_vault_is_composed_with_the_reach_its_place_was_given` checks.
+    ("core/daimon/core/turn/run.py", "run_prepared_turn_impl._run"): "prepared",
+    # A routine's, fire's or smoke run's new session, or a workflow step's lane session.
+    ("core/daimon/core/headless_runner.py", "run_turn_impl"): "run_turn_impl.continued",
+    # An operator's `daimon run` on a session made elsewhere.
+    ("adapters/cli/daimon/adapters/cli/run/command.py", "run_conversation_observed"): (
+        "_run_with_defaults"
+    ),
+    # An agent chat's first message goes to the session it just made (`create_session`);
+    # every later message and paused call's answer goes through the continue, which
+    # mirrors first.
+    ("adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py", "_send_billed"): (
+        "_mirror_shared_mcp_tokens"
+    ),
+    ("adapters/mcp/daimon/adapters/mcp/tools/_agent_chat_safety.py", "_answer"): (
+        "adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py",
+        "_mirror_shared_mcp_tokens",
+    ),
+    # Sends only `user.interrupt`: nothing runs, so no tool server is reached.
+    ("adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py", "_cancel_turn_impl"): "interrupt",
+    # A long job's worker is made with no tool server and no vault: it holds no key.
+    ("core/daimon/core/long_jobs_ma.py", "ManagedLongJobPort.drive"): "no keys",
+    # A move's checkpoint: never sent when the keys moved (`checkpoint`, `key_reach`).
+    ("core/daimon/core/workspace_transfer.py", "transfer_workspace"): "checkpoint",
+}
+
+
+def _functions(tree: ast.AST) -> Iterator[tuple[str, ast.AST]]:
+    """(dotted name, node) for each function and class in `tree`, nested ones included."""
+
+    def walk(node: ast.AST, prefix: str) -> Iterator[tuple[str, ast.AST]]:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                name = f"{prefix}{child.name}"
+                yield name, child
+                yield from walk(child, f"{name}.")
+            else:
+                yield from walk(child, prefix)
+
+    yield from walk(tree, "")
+
+
+def _calls(node: ast.AST, name: str) -> bool:
+    return any(
+        isinstance(call, ast.Call)
+        and (
+            (isinstance(call.func, ast.Name) and call.func.id == name)
+            or (isinstance(call.func, ast.Attribute) and call.func.attr == name)
+        )
+        for call in ast.walk(node)
+    )
+
+
+def _session_sends() -> set[tuple[str, str]]:
+    """(file, innermost function) of each product send into a session."""
+    found: set[tuple[str, str]] = set()
+    for path in _product_files():
+        text = path.read_text()
+        if not any(name in text for name in ("run_turn", "send_session_events", "turn_io(")):
+            continue
+        tree = ast.parse(text)
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in SENDERS:
+                names |= {a.asname or a.name for a in node.names if a.name in SENDERS[node.module]}
+        functions = list(_functions(tree))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            sends = (isinstance(func, ast.Name) and func.id in names) or (
+                isinstance(func, ast.Attribute)
+                and func.attr == "send"
+                and isinstance(func.value, ast.Call)
+                and isinstance(func.value.func, ast.Name)
+                and func.value.func.id == "turn_io"
+            )
+            if not sends:
+                continue
+            inner = [
+                name
+                for name, fn in functions
+                if not isinstance(fn, ast.ClassDef) and any(child is node for child in ast.walk(fn))
+            ]
+            found.add((str(path.relative_to(ROOT)), max(inner, key=len) if inner else "<module>"))
+    return found
+
+
+def test_every_session_continued_without_composing_is_held_to_its_place_first() -> None:
+    """One rule, every path, existing sessions included: a session continued without
+    being composed again (a workflow step on its lane, an operator's run, an agent chat)
+    holds only what its place reaches before anything is sent, or is refused. Found from
+    the code: every send into a session is listed, and each continuation's listed
+    function calls `mirror_continued_session`."""
+    sends = _session_sends()
+    unlisted = sends - set(SESSION_SENDS)
+    assert not unlisted, f"list how this send's session holds its place's keys: {unlisted}"
+    stale = set(SESSION_SENDS) - sends
+    assert not stale, f"no longer sends: {stale}"
+    for (file, _), holder in SESSION_SENDS.items():
+        if holder in ("prepared", "interrupt", "no keys", "checkpoint"):
+            continue
+        if isinstance(holder, tuple):
+            file, holder = holder
+        tree = ast.parse((ROOT / file).read_text())
+        bodies = [node for name, node in _functions(tree) if name == holder]
+        assert bodies, f"{file}: no function {holder}"
+        assert _calls(bodies[0], "mirror_continued_session"), (
+            f"{file}:{holder} must hold the session to its place (`mirror_continued_session`)"
+        )
+    worker = ast.parse((ROOT / "core/daimon/core/long_jobs_ma.py").read_text())
+    made = [
+        node
+        for node in ast.walk(worker)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "create_session_record"
+    ]
+    assert len(made) == 1
+    keywords = {k.arg: k.value for k in made[0].keywords}
+    vaults, agent = keywords["vault_ids"], keywords["agent"]
+    assert isinstance(vaults, ast.List) and not vaults.elts, "a long job's worker holds no key"
+    assert isinstance(agent, ast.Dict)
+    fields = {cast(ast.Constant, k).value: v for k, v in zip(agent.keys, agent.values, strict=True)}
+    servers = fields["mcp_servers"]
+    assert isinstance(servers, ast.List) and not servers.elts, "and reaches no tool server"
+
+
 #: The reads by agent the seam itself keeps, each below On only: the tool call rules
 #: (`get_for_call`, `daimon_rule_tools` and the two backstop reads), and the tool servers'
 #: keys (`shared_key_urls`, `shared_key_rows`, `shared_keys`, `agent_page_keys`,
@@ -1073,12 +1253,16 @@ SEAM_READS = Counter(
         "daimon_rule_tools": 1,
         "deny_rules_for_trusted_tool": 1,
         "gate_rules_for_trusted_tool": 1,
-        "list_credentials": 3,
+        "list_credentials": 4,
         "resolve_agent_mcp_credentials": 2,
         "connector_access_token": 1,
-        "resolve_hidden_mcp_server_names": 1,
+        "resolve_hidden_mcp_server_names": 2,
         "list_agent_files": 1,
         "get_agent_file": 1,
+        # A session's vault (`vault_contents`, `vault_key_revisions`).
+        "list_credential_revisions": 1,
+        "list_connector_tokens": 1,
+        "get_connector_token_by_id": 1,
     }
 )
 
@@ -1441,6 +1625,9 @@ async def test_a_path_with_no_snapshot_pays_one_switch_read_and_a_headless_run_n
 #: the read names none), never once per rule read. Every other path takes the switch from
 #: the snapshot it already holds (`Switch.of`) and adds no statement.
 SWITCH_READS: dict[tuple[str, str], str] = {
+    ("adapters/cli/daimon/adapters/cli/commands/sessions.py", "sessions_create"): (
+        "an operator's session"
+    ),
     ("adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py",
      "IdentityMiddleware._request_switch"): "an MCP request",
     ("adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py",
@@ -3473,8 +3660,11 @@ async def test_at_on_a_tool_servers_key_is_reached_only_through_its_places_space
     assert "space_reads.keys_unplaced" in logged, "a place not established says why"
 
 
-async def _save_shared_sign_in(world: _Named, space: str, url: str, token: str) -> None:
-    """A sign-in for everyone to the tool server at `url`, kept in `space`."""
+async def _save_shared_sign_in(
+    world: _Named, space: str, url: str, token: str, *, person: uuid.UUID | None = None
+) -> None:
+    """A sign-in for everyone to the tool server at `url`, kept in `space`; `person`'s own
+    sign-in when one is given."""
     from daimon.core._models import ConnectorToken
     from daimon.core.github_credentials import encrypt_token
     from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
@@ -3487,7 +3677,7 @@ async def _save_shared_sign_in(world: _Named, space: str, url: str, token: str) 
         s.add(
             ConnectorToken(
                 tenant_id=world.tenant,
-                account_id=None,
+                account_id=person,
                 agent_id=home,
                 space_id=home,
                 server_url=url,
@@ -3546,6 +3736,748 @@ async def test_a_saved_key_and_a_sign_in_for_everyone_that_collide_reach_nothing
     assert await dm.urls() == frozenset(), "the here card's servers with a key"
     assert await dm.token(CORE_MCP) is None, "the relay's bearer"
     assert await dm.hidden({"core": CORE_MCP}) == {"core"}, "no shared credential opens it"
+
+
+def test_a_vaults_name_covers_what_the_resolver_reads_besides_the_keys() -> None:
+    """A vault's name (`reach_key`) tells apart every place the resolver answers differently
+    for the same keys: the Spaces in reach and their order, a room kept apart, a place with
+    no room that reaches more than its room would, the person's own sign-ins. A place that
+    reaches only the workspace's own Space, where others read, keeps today's vault (None),
+    with or without a room; one that reaches no Space has the empty vault. No names."""
+    from daimon.core.space_access import WORKSPACE, NoRoom, Place, Room, Spaces, Standing
+
+    tenant, workspace, a, b = (uuid.uuid4() for _ in range(4))
+    spaces = Spaces(workspace, pinned={"kept": a}, named={"a": a, "b": b})
+
+    def key(room: Room | NoRoom, standing: tuple[str, ...], *, hide: bool = True) -> str | None:
+        place = Place(tenant, "discord", room, uuid.uuid4(), hide, Standing(standing), known=True)
+        return space_reads.reach_key(place, spaces, hide_personal=hide)
+
+    dm = NoRoom("a private chat")
+    assert key(Room("r"), (WORKSPACE,)) is None, "a room of the workspace keeps today's vault"
+    assert key(dm, (WORKSPACE,)) is None, "the resolver answers it as the room above"
+    assert key(Room("r"), ()) == key(dm, ()) == space_reads.NOTHING
+    distinct = {
+        "a then b": key(dm, ("a", "b")),
+        "b then a": key(dm, ("b", "a")),
+        "a room of a": key(Room("r"), ("a",)),
+        "a room kept apart in a": key(Room("kept"), (WORKSPACE,)),
+        "a with no room": key(dm, ("a",)),
+        "own sign-ins in a room of a": key(Room("r"), ("a",), hide=False),
+        "own sign-ins in the workspace": key(Room("r"), (WORKSPACE,), hide=False),
+        "own sign-ins and no Space": key(dm, (), hide=False),
+    }
+    assert len(set(distinct.values())) == len(distinct), distinct
+    assert None not in distinct.values() and space_reads.NOTHING not in distinct.values()
+    assert all(re.fullmatch(r"[0-9a-f]{20}", str(k)) for k in distinct.values())
+    assert key(dm, ("a", "b")) == distinct["a then b"], "the same reach, the same vault"
+
+
+async def _vault_holds(
+    world: _Named, fernet: Any, reach: space_reads.KeyReach, agent: uuid.UUID, person: Any
+) -> dict[str, str]:
+    """What a vault filled at `reach` holds, per tool server: a saved key or a sign-in."""
+    from daimon.core.github_credentials import decrypt_token
+    from daimon.core.mcp_server_url import canonical_mcp_url
+
+    async with world.sessions() as s:
+        saved, sign_ins = await space_reads.vault_contents(
+            s, fernet, reach=reach, tenant_id=world.tenant, agent_id=agent, account_id=person
+        )
+    held = {canonical_mcp_url(k.mcp_server_url): k.token for k in saved}
+    for row in sign_ins:
+        assert canonical_mcp_url(row.server_url) not in held, "one credential per server"
+        held[canonical_mcp_url(row.server_url)] = decrypt_token(fernet, row.access_token_encrypted)
+    return held
+
+
+async def _random_keys(world: _Named, fernet: Any, rng: Any) -> set[str]:
+    """Replace every key and sign-in with a random set over the four tool servers: saved
+    keys (shared across Spaces or not), sign-ins for everyone and Ana's own, in any Space.
+    The servers with a key saved in the workspace's Space: an agent's own (it moved to no
+    Space, `space_access.agent_space_keys`)."""
+    from daimon.core._models import AgentMcpCredential, ConnectorToken
+    from sqlalchemy import delete
+
+    async with world.sessions.begin() as s:
+        for model in (AgentMcpCredential, ConnectorToken):
+            await s.execute(delete(model).where(model.tenant_id == world.tenant))
+    spaces = ("core", "ops", "workspace")
+    agents: set[str] = set()
+    for url in (CORE_MCP, OPS_MCP, ALL_MCP, KEPT_MCP):
+        keys = rng.sample(spaces, rng.randint(0, 2))
+        if "workspace" in keys:
+            agents.add(url)
+        await _save_server_tokens(
+            world,
+            fernet,
+            tuple((space, url, f"key-{space}-{url}", rng.random() < 0.3) for space in keys),
+        )
+        for space in rng.sample(spaces, rng.choice((0, 0, 1))):
+            await _save_shared_sign_in(world, space, url, f"everyone-{space}-{url}")
+        if rng.random() < 0.4:
+            space = rng.choice(spaces)
+            await _save_shared_sign_in(world, space, url, f"ana-{space}-{url}", person=world.ana)
+    return agents
+
+
+@pytest.mark.parametrize("ana_in_both", [False, True])
+async def test_a_vault_holds_exactly_the_keys_a_call_at_its_place_reads(
+    named: _Named, monkeypatch: pytest.MonkeyPatch, ana_in_both: bool
+) -> None:
+    """For generated keys and places, a session's vault (`key_reach`, `vault_contents`)
+    holds, per tool server, the credential a call there sends (`server_token`), save a
+    sign-in for everyone, which the relay sends and no vault holds; its servers with a
+    shared key are the call's; and its name (`KeyReach.key`) never moves with the keys."""
+    import random
+
+    from daimon.core.mcp_server_url import canonical_mcp_url
+    from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
+
+    async with named.sessions() as s:
+        fernet = _cipher(s)  # the one the sign-ins are kept with, so a call opens them
+    agent, rng = uuid.uuid4(), random.Random(ana_in_both)
+    if ana_in_both:
+        await _ana_in_both(named)
+    urls = (CORE_MCP, OPS_MCP, ALL_MCP, KEPT_MCP)
+    servers = {"core": CORE_MCP, "ops": OPS_MCP, "all": ALL_MCP, "kept": KEPT_MCP}
+    _grants_for(monkeypatch, *urls)
+    calls = {
+        "core's room": (_call(named, room=CORE_ROOM), False),
+        "ops's room": (_call(named, room=OPS_ROOM, ben=True), False),
+        "a room outside every Space": (_call(named, room=GENERAL), False),
+        "Ana's private chat": (_call(named, room=None), False),
+        "Ben's private chat": (_call(named, room=None, ben=True), False),
+        "a thread shared in core's room": (_call(named, room=CORE_ROOM), True),
+        "unknown": (CallPlace.unknown(named.tenant, "discord"), False),
+    }
+    names: dict[str, str | None] = {}
+    seen = {"lost": False, "a sign-in": False, "a saved key": False}
+    for _ in range(4):
+        agents = await _random_keys(named, fernet, rng)
+        for name, (call, shared_only) in calls.items():
+            place, person = space_reads.at(call), call.person or named.ana
+            reach = await space_reads.key_reach(
+                named.sessions,
+                tenant_id=named.tenant,
+                agent_id=agent,
+                servers=servers,
+                switch=_switch_of(ON),
+                place=place,
+                shared_only=shared_only,
+            )
+            assert names.setdefault(name, reach.key) == reach.key, f"{name}: keys moved its name"
+            held = await _vault_holds(named, fernet, reach, agent, None if shared_only else person)
+            on = _KeyReads(named, fernet, agent, _switch_of(ON), place, person)
+            reached: set[str] = set()
+            for url in urls:
+                sent = await on.token(url, hide_personal=shared_only or call.hide_personal)
+                kept = None if sent is None or sent.startswith("everyone-") else sent
+                assert held.get(canonical_mcp_url(url)) == kept, (name, url)
+                reached |= {url} if sent is not None else set()
+            lost = {n for n, url in servers.items() if url in agents and url not in reached}
+            assert set(reach.lost) == lost, name
+            seen["lost"] |= bool(lost)
+            seen["a sign-in"] |= bool(reach.sign_ins)
+            seen["a saved key"] |= bool(reach.saved)
+            assert reach.shared_urls == await on.urls(), name
+            hidden = await space_reads.vault_hidden_names(
+                named.sessions,
+                reach=reach,
+                tenant_id=named.tenant,
+                agent_id=agent,
+                account_id=person,
+                server_urls=servers,
+            )
+            assert hidden == await on.hidden(servers) | set(reach.lost), name
+    assert all(seen.values()), f"the generated keys reached no case: {seen}"
+    assert names["unknown"] == names["a room outside every Space"] == space_reads.NOTHING
+    # A thread shared in a room reads as the room does (others read both); its vault is the
+    # owner's shared one (`mcp_vault.shared_vault_name`), never a person's.
+    assert names["a thread shared in core's room"] == names["core's room"]
+    assert len(set(names.values()) - {space_reads.NOTHING}) == 4, names
+
+
+async def test_a_reused_vault_loses_a_key_its_place_no_longer_reaches(named: _Named) -> None:
+    """At the provider (the fake vault): a session kept across a key's removal keeps its
+    vault, whose name (`KeyReach.key`) does not move with the keys. Filled again at the
+    same place before its next turn, it no longer holds the removed key, and keeps the
+    rest. This is the vault a continued session mounts (`mirror_continued_session`)."""
+    from daimon.core._models import AgentMcpCredential
+    from daimon.core.agent_mcp_credentials import mirror_stored_credentials
+    from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
+    from mux.contracts.ids import Scope
+    from sqlalchemy import delete
+
+    from .mcp_oauth.test_vault_races import FakeVault
+
+    async with named.sessions() as s:
+        fernet = _cipher(s)
+    agent, vault = uuid.uuid4(), FakeVault([])
+    await _save_server_tokens(
+        named,
+        fernet,
+        (("core", CORE_MCP, "core-token", False), ("core", ALL_MCP, "all-token", False)),
+    )
+    servers = {"core": CORE_MCP, "all": ALL_MCP}
+
+    async def fill() -> space_reads.KeyReach:
+        reach = await space_reads.key_reach(
+            named.sessions,
+            tenant_id=named.tenant,
+            agent_id=agent,
+            servers=servers,
+            switch=_switch_of(ON),
+            place=space_reads.at(_call(named, room=CORE_ROOM)),
+        )
+        await mirror_stored_credentials(
+            vault.client(),
+            sessionmaker=named.sessions,
+            fernet=fernet,
+            tenant_id=named.tenant,
+            agent_id=agent,
+            lock_account_id=named.ana,
+            vault_id="vlt_1",
+            scope=Scope.legacy_host_authorized(call_site="test"),
+            reach=reach,
+        )
+        return reach
+
+    def held() -> set[str]:
+        return {cred["auth"]["mcp_server_url"] for cred in vault.creds.values()}
+
+    before = await fill()
+    assert held() == {CORE_MCP, ALL_MCP}
+    async with named.sessions.begin() as s:
+        await s.execute(
+            delete(AgentMcpCredential).where(
+                AgentMcpCredential.tenant_id == named.tenant,
+                AgentMcpCredential.mcp_server_url == CORE_MCP,
+            )
+        )
+    after = await fill()
+    assert after.key == before.key, "the same vault: the session is kept"
+    assert held() == {ALL_MCP}, "the removed key left the reused vault; the other stayed"
+
+
+@pytest.mark.parametrize(
+    ("case", "still_reached"),
+    [
+        ("a private chat at the flip, no named Space", True),
+        ("a thread in core's room, its keys moved into core", True),
+        ("a room outside every Space", False),
+        ("a key removed since", False),
+        ("a copy Daimon did not stamp", False),
+        ("a copy stamped before its row was", False),
+        ("the provider won't list the vault", False),
+        ("no value for the switch", False),
+    ],
+)
+async def test_a_checkpoint_runs_only_where_every_key_the_old_vault_holds_is_still_reached(
+    named: _Named, case: str, still_reached: bool
+) -> None:
+    """A replaced session's checkpoint turn sends with the keys its vault holds. Read from
+    what the mirror reads (the provider's vault against the resolver's answer here,
+    `held_keys_still_reached`), per server and key: at Spaces' flip a private chat in a
+    workspace that names no Space, and a room whose keys moved with its agent into its
+    Space, still reach every key (the working files carry); a room outside every Space, a
+    removed key, or old contents Daimon can't know do not (the conversation alone)."""
+    import httpx
+    from daimon.core._models import AgentMcpCredential, ConnectorToken
+    from daimon.core.agent_mcp_credentials import (
+        METADATA_ROW_KEY,
+        held_keys_still_reached,
+        mirror_stored_credentials,
+    )
+    from daimon.core.github_credentials import encrypt_token
+    from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
+    from daimon.testing.ma_models import ma_agent
+    from mux.contracts.ids import Scope
+    from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+    from mux.testing.drivers.anthropic.ma_models import ma_session
+    from sqlalchemy import delete
+
+    from .mcp_oauth.test_vault_races import FakeVault
+
+    async with named.sessions() as s:
+        fernet = _cipher(s)
+    agent, vault = uuid.uuid4(), FakeVault([])
+    no_named = case.startswith("a private chat")
+    if no_named:
+        async with named.sessions.begin() as s:
+            await set_access_policy(s, tenant_id=named.tenant, policy=TenantAccessPolicy())
+            await put_named_spaces(s, tenant_id=named.tenant, rooms={})
+    # The agent's own keys, which the Spaces build moved beside it into a Space.
+    home = "workspace" if no_named else "core"
+    await _save_server_tokens(named, fernet, ((home, CORE_MCP, "core-token", False),), agent=agent)
+    if no_named:
+        now = datetime.now(UTC)
+        async with named.sessions.begin() as s:
+            s.add(
+                ConnectorToken(
+                    tenant_id=named.tenant,
+                    account_id=named.ana,
+                    agent_id=agent,
+                    space_id=workspace_space_id(named.tenant),
+                    server_url=ALL_MCP,
+                    access_token_encrypted=encrypt_token(fernet, "ana-all"),
+                    refresh_token_encrypted=None,
+                    token_endpoint="https://vendor.example/token",
+                    client_id="client",
+                    client_secret_encrypted=None,
+                    token_endpoint_auth_method="none",
+                    refresh_owner="daimon",
+                    expires_at=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    scope = Scope.legacy_host_authorized(call_site="test")
+    # The old session's vault, as Spaces Off filled it: the agent's keys and Ana's sign-ins.
+    await mirror_stored_credentials(
+        vault.client(),
+        sessionmaker=named.sessions,
+        fernet=fernet,
+        tenant_id=named.tenant,
+        agent_id=agent,
+        lock_account_id=named.ana,
+        vault_id="vlt_1",
+        scope=scope,
+        reach=space_reads.BY_AGENT,
+    )
+    held = {cred["auth"]["type"] for cred in vault.creds.values()}
+    assert held == ({"static_bearer", "mcp_oauth"} if no_named else {"static_bearer"})
+    if case == "a key removed since":
+        async with named.sessions.begin() as s:
+            await s.execute(
+                delete(AgentMcpCredential).where(AgentMcpCredential.tenant_id == named.tenant)
+            )
+    if case == "a copy Daimon did not stamp":
+        for cred in vault.creds.values():
+            cred["metadata"] = {}
+    if case == "a copy stamped before its row was":
+        for cred in vault.creds.values():
+            cred["metadata"].pop(METADATA_ROW_KEY, None)
+    room = {"a room outside every Space": GENERAL}.get(case, None if no_named else CORE_ROOM)
+    reach = await space_reads.key_reach(
+        named.sessions,
+        tenant_id=named.tenant,
+        agent_id=agent,
+        servers={"core": CORE_MCP, "all": ALL_MCP},
+        switch=_switch_of(ON),
+        place=space_reads.at(_call(named, room=room)),
+    )
+    if no_named:
+        assert reach.key is not None, "the own-sign-ins flag alone names another vault"
+    if case == "no value for the switch":
+        reach = space_reads.KeyReach("none", space_reads.NOTHING)
+    client = vault.client()
+    if case == "the provider won't list the vault":
+        client = build_fake_anthropic(
+            lambda _request: httpx.Response(
+                403, json={"type": "error", "error": {"type": "permission_error", "message": "no"}}
+            )
+        )
+    old = ma_session(
+        id="ses_old",
+        agent=ma_agent(
+            id="agent_x",
+            mcp_servers=[
+                {"name": "core", "type": "url", "url": CORE_MCP},
+                {"name": "all", "type": "url", "url": ALL_MCP},
+            ],
+        ),
+        vault_ids=["vlt_1"],
+    )
+
+    decided = await held_keys_still_reached(
+        client,
+        session=old,
+        reach=reach,
+        sessionmaker=named.sessions,
+        tenant_id=named.tenant,
+        agent_id=agent,
+        account_id=named.ana,
+        scope=scope,
+    )
+
+    assert decided is still_reached
+
+
+@pytest.mark.parametrize(
+    ("case", "still_reached"),
+    [
+        ("another Space's key for the server, at the same version", False),
+        ("the same key, where it is kept", True),
+        ("a saved key at GitHub's address, out of reach", False),
+        ("GitHub's credential Daimon made, beside a key still reached", True),
+    ],
+)
+async def test_a_checkpoint_tells_saved_keys_by_their_row_and_github_s_by_its_maker(
+    named: _Named, case: str, still_reached: bool
+) -> None:
+    """Which saved key a copy is, is its row (`METADATA_ROW_KEY`), never its server and
+    version: two Spaces' keys for one server saved at the same moment are told apart. A
+    saved key at GitHub's address is compared like any other; only the GitHub credential
+    Daimon made for the session is left out, by its mark (`mcp_vault.GITHUB_SOURCE`)."""
+    from daimon.core._models import AgentMcpCredential
+    from daimon.core.agent_mcp_credentials import (
+        held_keys_still_reached,
+        mirror_stored_credentials,
+    )
+    from daimon.core.mcp_vault import GITHUB_COPILOT_MCP_URL, add_github_copilot_credential
+    from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
+    from daimon.testing.ma_models import ma_agent
+    from mux.contracts.ids import Scope
+    from mux.testing.drivers.anthropic.ma_models import ma_session
+    from sqlalchemy import update
+
+    from .mcp_oauth.test_vault_races import FakeVault
+
+    async with named.sessions() as s:
+        fernet = _cipher(s)
+    agent, vault = uuid.uuid4(), FakeVault([])
+    github = "GitHub" in case
+    url = GITHUB_COPILOT_MCP_URL if case.startswith("a saved key at GitHub") else CORE_MCP
+    await _save_server_tokens(
+        named, fernet, (("core", CORE_MCP, "core-token", False), ("ops", url, "ops-token", False))
+    )
+    async with named.sessions.begin() as s:
+        # Saved at the same moment: the version alone can't tell the two keys apart.
+        await s.execute(
+            update(AgentMcpCredential)
+            .where(AgentMcpCredential.tenant_id == named.tenant)
+            .values(updated_at=datetime(2026, 12, 1, tzinfo=UTC))
+        )
+    scope = Scope.legacy_host_authorized(call_site="test")
+    servers = {"core": CORE_MCP, "github": GITHUB_COPILOT_MCP_URL}
+
+    async def reach_in(room: str) -> space_reads.KeyReach:
+        return await space_reads.key_reach(
+            named.sessions,
+            tenant_id=named.tenant,
+            agent_id=agent,
+            servers=servers,
+            switch=_switch_of(ON),
+            place=space_reads.at(_call(named, room=room, ben=room == OPS_ROOM)),
+        )
+
+    # The old session's vault, filled where it was made.
+    made_in = CORE_ROOM if case.startswith("GitHub's") else OPS_ROOM
+    await mirror_stored_credentials(
+        vault.client(),
+        sessionmaker=named.sessions,
+        fernet=fernet,
+        tenant_id=named.tenant,
+        agent_id=agent,
+        lock_account_id=named.ana,
+        vault_id="vlt_1",
+        scope=scope,
+        reach=await reach_in(made_in),
+    )
+    if case.startswith("GitHub's"):
+        await add_github_copilot_credential(
+            vault.client(), vault_id="vlt_1", token="made-token", scope=scope
+        )
+    held = {cred["auth"]["mcp_server_url"] for cred in vault.creds.values()}
+    assert (GITHUB_COPILOT_MCP_URL in held) is github
+    old = ma_session(
+        id="ses_old",
+        agent=ma_agent(
+            id="agent_x",
+            mcp_servers=[{"name": n, "type": "url", "url": u} for n, u in servers.items()],
+        ),
+        vault_ids=["vlt_1"],
+    )
+
+    decided = await held_keys_still_reached(
+        vault.client(),
+        session=old,
+        reach=await reach_in(OPS_ROOM if case.startswith("the same key") else CORE_ROOM),
+        sessionmaker=named.sessions,
+        tenant_id=named.tenant,
+        agent_id=agent,
+        account_id=named.ana,
+        scope=scope,
+    )
+
+    assert decided is still_reached
+
+
+class _Vaults:
+    """Several provider vaults, each a `FakeVault` (one credential per server) under its
+    own id and name; the session mounts some of them."""
+
+    def __init__(self, named: dict[str, str]) -> None:
+        from .mcp_oauth.test_vault_races import FakeVault
+
+        self.names = named
+        self.vaults = {vault_id: FakeVault([]) for vault_id in named}
+
+    async def handler(self, request: Any) -> Any:
+        import httpx
+        from daimon.testing.shared_helpers import vault_obj
+
+        parts = request.url.path.split("/")
+        if parts[:3] != ["", "v1", "vaults"] or len(parts) < 4:
+            raise AssertionError(f"unexpected call: {request.method} {request.url.path}")
+        vault_id = parts[3]
+        if len(parts) == 4 and request.method == "GET":
+            stamp = f"2026-12-0{sorted(self.names).index(vault_id) + 1}T00:00:00Z"
+            return httpx.Response(200, json=vault_obj(vault_id, self.names[vault_id], stamp))
+        # The fake answers for its own id: the path is read as that vault's.
+        path = "/".join(["", "v1", "vaults", "vlt_1", *parts[4:]])
+        forwarded = httpx.Request(
+            request.method, request.url.copy_with(path=path), content=request.content
+        )
+        return await self.vaults[vault_id].handler(forwarded)
+
+    def client(self) -> Any:
+        import httpx
+        from anthropic import AsyncAnthropic
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.handler), base_url="https://api.anthropic.com"
+        )
+        return AsyncAnthropic(api_key="test", http_client=http_client, max_retries=0)
+
+    def held(self, vault_id: str) -> set[str]:
+        return {c["auth"]["mcp_server_url"] for c in self.vaults[vault_id].creds.values()}
+
+
+async def _continued(
+    named: _Named, vaults: _Vaults, mounted: list[str], *, account: uuid.UUID | None, **kw: Any
+) -> tuple[Any, Any]:
+    """Core's two keys saved, a session of an agent at core's room mounting `mounted`, and
+    a call that continues it (`mirror_continued_session`)."""
+    from daimon.core.agent_mcp_credentials import mirror_continued_session
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
+    from daimon.core.mcp_vault import KEY_REACH_METADATA_KEY
+    from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
+    from daimon.testing.ma_models import ma_agent
+    from mux.testing.drivers.anthropic.ma_models import ma_session
+
+    async with named.sessions() as s:
+        fernet = _cipher(s)
+    agent: uuid.UUID = kw["agent"]
+    servers = {"core": CORE_MCP, "all": ALL_MCP}
+    reach = await space_reads.key_reach(
+        named.sessions,
+        tenant_id=named.tenant,
+        agent_id=agent,
+        servers=servers,
+        switch=_switch_of(ON),
+        place=space_reads.at(_call(named, room=CORE_ROOM)),
+    )
+    metadata = {KEY_REACH_METADATA_KEY: reach.key} if reach.key is not None else {}
+    if account is not None:
+        metadata[MA_METADATA_KEY_ACCOUNT] = str(account)
+    session = ma_session(
+        id="ses_continued",
+        agent=ma_agent(
+            id="agent_x",
+            mcp_servers=[{"name": n, "type": "url", "url": u} for n, u in servers.items()],
+        ),
+        vault_ids=mounted,
+        metadata=metadata,
+    )
+
+    async def go_on() -> None:
+        await mirror_continued_session(
+            vaults.client(),
+            session=session,
+            reach=reach,
+            sessionmaker=named.sessions,
+            fernet=fernet,
+            mcp=kw.get("mcp"),
+            tenant_id=named.tenant,
+            agent_id=agent,
+            account_id=account,
+            now=lambda: datetime.now(UTC),
+        )
+
+    return reach, go_on
+
+
+async def _remove_core_key(named: _Named) -> None:
+    from daimon.core._models import AgentMcpCredential
+    from sqlalchemy import delete
+
+    async with named.sessions.begin() as s:
+        await s.execute(
+            delete(AgentMcpCredential).where(
+                AgentMcpCredential.tenant_id == named.tenant,
+                AgentMcpCredential.mcp_server_url == CORE_MCP,
+            )
+        )
+
+
+async def _save_core_keys(named: _Named) -> None:
+    from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
+
+    async with named.sessions() as s:
+        fernet = _cipher(s)
+    await _save_server_tokens(
+        named,
+        fernet,
+        (("core", CORE_MCP, "core-token", False), ("core", ALL_MCP, "all-token", False)),
+    )
+
+
+async def test_a_shared_room_s_continued_session_loses_a_removed_key_before_it_sends(
+    named: _Named,
+) -> None:
+    """A shared room's session carries no account (`turn.prepare`), and its vault is the
+    thread's own, whose owner Daimon's binding record confirms
+    (`shared_threads.bound_shared_owners`). Continued without being composed again
+    (`daimon run`, a workflow step), the vault it mounts is filled again as its owner's
+    before anything is sent: a key removed since is gone from it, and the rest stay."""
+    from daimon.core._models import ProviderBindingSlot
+    from daimon.core.mcp_vault import shared_vault_name
+    from daimon.core.shared_threads import shared_owner, shared_slot
+
+    await _save_core_keys(named)
+    thread = ("discord", CORE_ROOM, "760000000000000099")
+    async with named.sessions.begin() as s:
+        s.add(
+            ProviderBindingSlot(
+                binding_id="b-shared",
+                tenant_id=named.tenant,
+                platform=thread[0],
+                channel_id=thread[1],
+                thread_id=thread[2],
+                account_id=None,
+                generation=1,
+            )
+        )
+    owner, agent = shared_owner(shared_slot(named.tenant, *thread)), uuid.uuid4()
+    vaults = _Vaults({"vlt_1": ""})
+    reach, go_on = await _continued(named, vaults, ["vlt_1"], account=None, agent=agent)
+    vaults.names["vlt_1"] = shared_vault_name(owner, agent, reach.key)
+
+    await go_on()
+    assert vaults.held("vlt_1") == {CORE_MCP, ALL_MCP}, "filled as the thread's, no account"
+    await _remove_core_key(named)
+    await go_on()
+    assert vaults.held("vlt_1") == {ALL_MCP}, "the removed key left before anything was sent"
+
+
+async def test_a_continued_session_s_own_vault_is_filled_not_another_of_its_name(
+    named: _Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two vaults can share a name (`mcp_vault._find_vault_by_name` picks the oldest). A
+    continued session's vault is filled by the id it mounts, its Daimon credential renewed
+    there: a key removed since leaves the vault the session sends with."""
+    from daimon.core import agent_mcp_credentials
+    from daimon.core.config import McpSettings
+    from pydantic import SecretStr
+
+    await _save_core_keys(named)
+    renewed: list[str] = []
+
+    async def renew(*_: object, **kwargs: Any) -> None:
+        renewed.append(kwargs["vault_id"])
+
+    monkeypatch.setattr(agent_mcp_credentials, "refresh_agent_mcp_vault", renew)
+    agent = uuid.uuid4()
+    vaults = _Vaults({"vlt_a_older": "", "vlt_b_mounted": ""})
+    mcp = McpSettings(public_url="https://daimon.example/mcp", jwt_secret=SecretStr("s" * 32))
+    reach, go_on = await _continued(
+        named, vaults, ["vlt_b_mounted"], account=named.ana, agent=agent, mcp=mcp
+    )
+    name = f"daimon-mcp:{named.ana}:{agent}:reach:{reach.key}"
+    vaults.names.update({"vlt_a_older": name, "vlt_b_mounted": name})
+
+    await go_on()
+    assert vaults.held("vlt_b_mounted") == {CORE_MCP, ALL_MCP}
+    await _remove_core_key(named)
+    await go_on()
+    assert vaults.held("vlt_b_mounted") == {ALL_MCP}, "the mounted one lost the removed key"
+    assert vaults.held("vlt_a_older") == set(), "the other of its name is never touched"
+    assert renewed == ["vlt_b_mounted", "vlt_b_mounted"], "its own Daimon credential renewed"
+
+
+@pytest.mark.parametrize(
+    ("beside", "refused"),
+    [
+        ("the session's GitHub vault", False),
+        ("a vault of no kind Daimon makes, holding a saved key's copy", True),
+        ("a person's vault no record of Daimon's confirms", True),
+        ("a shared thread's vault for no thread still bound", True),
+    ],
+)
+async def test_a_continued_session_is_refused_beside_a_vault_daimon_can_t_classify(
+    named: _Named, beside: str, refused: bool
+) -> None:
+    """Every vault a continued session mounts is one of the kinds Daimon makes, its owner
+    confirmed by Daimon's own records, or the session is refused before anything is
+    written to a vault or sent. The GitHub vault a session gets holds no saved key (a
+    repository token, GitHub's credential and Daimon's, each by what it is) and needs no
+    refill."""
+    from daimon.core.agent_mcp_credentials import METADATA_VERSION_KEY
+    from daimon.core.mcp_vault import GITHUB_SOURCE, SOURCE_METADATA_KEY, shared_vault_name
+
+    await _save_core_keys(named)
+    agent = uuid.uuid4()
+    vaults = _Vaults({"vlt_mine": "", "vlt_beside": ""})
+    reach, go_on = await _continued(
+        named, vaults, ["vlt_mine", "vlt_beside"], account=named.ana, agent=agent
+    )
+    vaults.names["vlt_mine"] = f"daimon-mcp:{named.ana}:{agent}:reach:{reach.key}"
+    other = vaults.vaults["vlt_beside"].creds
+
+    def put(cred_id: str, auth: dict[str, Any], metadata: dict[str, str]) -> None:
+        other[cred_id] = {
+            "id": cred_id,
+            "type": "vault_credential",
+            "vault_id": "vlt_1",
+            "auth": auth,
+            "metadata": metadata,
+            "display_name": None,
+            "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z",
+            "archived_at": None,
+        }
+
+    static = {"type": "static_bearer", "mcp_server_url": CORE_MCP}
+    if beside == "the session's GitHub vault":
+        vaults.names["vlt_beside"] = f"github-session:{uuid.uuid4()}"
+        put(
+            "c_repo",
+            {
+                "type": "environment_variable",
+                "secret_name": "GH_TOKEN",
+                "networking": {"type": "limited", "allowed_hosts": ["github.com"]},
+                "injection_location": {"header": True, "body": False},
+            },
+            {},
+        )
+        put(
+            "c_github",
+            {"type": "static_bearer", "mcp_server_url": "https://api.githubcopilot.com/mcp"},
+            {SOURCE_METADATA_KEY: GITHUB_SOURCE},
+        )
+        put(
+            "c_daimon",
+            {"type": "static_bearer", "mcp_server_url": "https://daimon.example/mcp"},
+            {"daimon_chat_identity": str(agent)},
+        )
+    elif beside.startswith("a vault of no kind"):
+        vaults.names["vlt_beside"] = "kept-by-someone"
+        put("c_copy", static, {METADATA_VERSION_KEY: "2026-12-01T00:00:00+00:00"})
+    elif beside.startswith("a person's vault"):
+        vaults.names["vlt_beside"] = f"daimon-mcp:{uuid.uuid4()}:{agent}:reach:{reach.key}"
+    else:
+        vaults.names["vlt_beside"] = shared_vault_name(uuid.uuid4(), agent, reach.key)
+
+    if refused:
+        with pytest.raises(space_reads.KeysNotRefreshed):
+            await go_on()
+        assert all(not v.writes for v in vaults.vaults.values()), "nothing written to a vault"
+        return
+    await go_on()
+    assert vaults.held("vlt_mine") == {CORE_MCP, ALL_MCP}
+    assert not vaults.vaults["vlt_beside"].writes, "the GitHub vault is left as it is"
 
 
 @pytest.mark.parametrize(

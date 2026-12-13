@@ -768,6 +768,7 @@ async def test_a_token_deleted_before_the_mirror_takes_the_lock_is_not_written_b
     from contextlib import asynccontextmanager
 
     from daimon.core import agent_mcp_credentials as module
+    from daimon.core import space_reads
     from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
     from daimon.core.mcp_oauth import connector_tokens
 
@@ -787,9 +788,11 @@ async def test_a_token_deleted_before_the_mirror_takes_the_lock_is_not_written_b
     async def lock(*_args: Any, **_kwargs: Any):
         yield "the lock's own session"
 
-    async def read_under_lock(session: Any, **_kwargs: Any) -> tuple[ResolvedMcpCredential, ...]:
+    async def read_under_lock(
+        session: Any, _fernet: Any, **_kwargs: Any
+    ) -> tuple[tuple[ResolvedMcpCredential, ...], tuple[()]]:
         assert session == "the lock's own session", "read through another connection"
-        return tuple(stored)
+        return tuple(stored), ()
 
     async def mirror(_client: Any, *, credentials: Any, **_kwargs: Any) -> None:
         mirrored.append(tuple(credentials))
@@ -797,13 +800,11 @@ async def test_a_token_deleted_before_the_mirror_takes_the_lock_is_not_written_b
     monkeypatch.setattr(module, "resolve_agent_mcp_credentials", resolve)
     monkeypatch.setattr(module, "ensure_agent_mcp_vault", ensure)
     monkeypatch.setattr(module, "hold_agent_vault_lock", lock)
-    monkeypatch.setattr(module, "_read_agent_mcp_credentials", read_under_lock)
+    monkeypatch.setattr(space_reads, "vault_contents", read_under_lock)
     monkeypatch.setattr(module, "mirror_credentials_into_vault", mirror)
     # The caller's OAuth grants (none here) are refreshed and mirrored alongside.
     monkeypatch.setattr(connector_tokens, "refresh_due_grants", AsyncMock())
-    monkeypatch.setattr(
-        module.connector_tokens_store, "list_connector_tokens", AsyncMock(return_value=())
-    )
+    monkeypatch.setattr(space_reads, "vault_sign_ins", AsyncMock(return_value=()))
     monkeypatch.setattr(module, "mirror_grants_into_vault", AsyncMock())
 
     await sync_agent_mcp_credentials(
@@ -900,10 +901,10 @@ def test_every_mirror_reads_the_tokens_under_the_vault_lock() -> None:
         f"which reads them under the vault lock: {sorted(offenders)}"
     )
     helper = (_PACKAGES / "core/daimon/core/agent_mcp_credentials.py").read_text(encoding="utf-8")
+    # `space_reads.vault_contents` reads the tokens and the grants, in the lock's session.
     assert {
-        "_read_agent_mcp_credentials",
+        "vault_contents",
         "mirror_credentials_into_vault",
-        "list_connector_tokens",
         "mirror_grants_into_vault",
     } <= _calls_inside_the_vault_lock(helper, "mirror_stored_credentials"), (
         "mirror_stored_credentials must read the tokens and grants and copy them inside the lock"

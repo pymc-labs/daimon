@@ -5,6 +5,7 @@ private one and reaches no key."""
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -12,6 +13,8 @@ import pytest
 from daimon.core import key_home, spaces
 from daimon.core.call_place import (
     CallPlace,
+    TurnIds,
+    of_admitted,
     of_bound_key,
     of_personal,
     of_routine,
@@ -154,6 +157,38 @@ def test_each_way_in_builds_a_place_spaces_knows(name: str) -> None:
         thread or room,
         room if thread else None,
     )
+
+
+#: Chat turns as their records hold them: (platform, parent, thread, public thread).
+_TURNS = {
+    "discord channel": ("discord", "C1", "C1", False),
+    "discord thread": ("discord", "C1", "T1", True),
+    "discord DM": ("discord", "D1", "dm:u-ana", False),
+    "slack DM": ("slack", "D1", "D1", False),
+    "slack thread": ("slack", "C1", "1700000000.000100", False),
+    "teams group chat": ("teams", "19:g@thread.v2", "19:g@thread.v2", False),
+    "teams channel": ("teams", "19:c@thread.tacv2", "19:c@thread.tacv2;messageid=1", False),
+    "teams 1:1 chat": ("teams", "a:1", "a:1", False),
+    "web": ("web", "w1", "w1", False),
+}
+
+
+@pytest.mark.parametrize("name", _TURNS)
+def test_a_turn_is_placed_the_same_before_and_after_its_record_is_written(name: str) -> None:
+    """A session is bound before its turn record is written, so its vault's place is read
+    from the admission (`of_admitted`); the record's place (`of_turn`), which the calls of
+    the turn read keys at, is the same but for two facts no Space depends on."""
+    platform, parent, thread, public = _TURNS[name]
+    record = of_turn(
+        _origin(platform, parent, thread, public_thread=public, own_dm_reach=True),
+        person=ANA,
+        asker_user_id=None,
+        held="C9",
+    )
+    admitted = of_admitted(
+        TurnIds(TENANT, platform, parent, thread), person=ANA, public_thread=public, held="C9"
+    )
+    assert admitted == replace(record, reach=False, attended=False), name
 
 
 def test_an_unknown_place_is_nobody_nowhere() -> None:

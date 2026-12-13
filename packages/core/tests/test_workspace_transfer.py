@@ -61,6 +61,7 @@ from daimon.core.workspace_transfer import (
     FullHandoff,
     HistoryOnly,
     TranscriptOnly,
+    WorkspaceTransferRunner,
     _checkpoint_reason,
     as_prepared_replacement,
     transfer_workspace,
@@ -470,6 +471,64 @@ async def test_transfer_skips_the_billed_turn_when_the_session_never_answered(
     assert "hierarchical model" in outcome.transcript, "the user's own words still cross"
     assert state.sent_batches == [], "no events were sent, so no turn was billed"
     assert turn_io_used.classes == [], "no checkpoint turn was driven, so no turn I/O was built"
+
+
+async def test_a_session_whose_keys_moved_is_carried_without_a_turn_on_it(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    turn_io_used: TurnIOSpy,
+) -> None:
+    """A session replaced because its place now reaches other keys (`key_reach`) is
+    never sent its checkpoint turn: that turn would reach each tool server with the keys
+    the old session was made with. Its conversation still crosses, and the successor is
+    told in plain words why its working files did not."""
+    state = FakeSessionsState(ma=FakeMAState())
+    client = _client(state)
+    old_session = await _make_session(client)
+    _seed_conversation(state, old_session, with_reply=True)
+    runner = WorkspaceTransferRunner(
+        anthropic=client,
+        sessionmaker=db_session_factory,
+        tenant_id=TENANT_ID,
+        external_user_id="U123",
+        markup=Decimal("1.0"),
+        tool_safety=ToolSafetyPolicy(enabled=True),
+        public_url=None,
+        platform="discord",
+        account_id=ACCOUNT_ID,
+    )
+
+    prepared = await runner(
+        old_session_id=old_session,
+        old_snapshot=_snapshot(),
+        transfer_id=TRANSFER_ID,
+        deadline=DEADLINE,
+        destination_model_id="claude-sonnet-5",
+        destination_agent_name="analysis-bot",
+        requested_work=None,
+        checkpoint=False,
+    )
+
+    assert state.sent_batches == [], "nothing reaches the old session, so no key is used"
+    assert turn_io_used.classes == [], "no checkpoint turn was driven"
+    assert prepared.transfer_kind == "transcript"
+    assert prepared.transfer_file_id is None
+    framing = prepared.user_prefix + "".join(
+        str(block.get("text", "")) for block in prepared.system_blocks
+    )
+    assert "hierarchical model" in framing, "the conversation still crosses"
+    assert "the keys this place can use changed" in framing
+
+
+def test_every_gap_reason_is_one_the_provider_extension_accepts() -> None:
+    """The provider's closed schema lists the gap reasons a second time: a reason only
+    core knows fails the replacement after its conversation was already read."""
+    from typing import get_args
+
+    from daimon.core.workspace_transfer import GapReason
+    from mux.drivers.anthropic.sessions_lifecycle import TranscriptWorkspaceTransfer
+
+    accepted = TranscriptWorkspaceTransfer.model_fields["gap_reason"].annotation
+    assert set(get_args(GapReason)) == set(get_args(accepted))
 
 
 async def test_transfer_degrades_to_transcript_when_the_old_session_is_archived(
@@ -1436,7 +1495,6 @@ async def test_a_checkpoint_follows_its_conversations_rules_not_its_budget_chann
     )
     from daimon.core.authz import Subject
     from daimon.core.stores import agent_tool_rules
-    from daimon.core.workspace_transfer import WorkspaceTransferRunner
 
     tenant = await make_tenant(db_session, workspace_id="guild-rules")
     state = FakeSessionsState(ma=FakeMAState())

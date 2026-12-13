@@ -16,6 +16,7 @@ from daimon.core.channel_backend import backend_refusal_causes, transient_failur
 from daimon.core.continuity.wakes import is_transient_denial
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.provider_routine import refusal_text
+from daimon.core.space_reads import KeysMoved
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.workflows import engine
@@ -77,6 +78,10 @@ def _classify(err: BaseException) -> engine.Failed:
         ):
             return engine.Failed("retryable", text, err.reason)
         return engine.Failed("gate", text, err.reason)
+    if isinstance(err, KeysMoved):
+        # The lane's session was made for other keys: its run stops, and a new run starts
+        # with what the place reaches now (`agent_mcp_credentials.mirror_continued_session`).
+        return engine.Failed("gate", str(err), "keys_moved")
     if isinstance(err, MAResolverMissError):
         return engine.Failed("fatal", _GONE[err.kind], f"{err.kind}_gone")
     if isinstance(err, Restart):

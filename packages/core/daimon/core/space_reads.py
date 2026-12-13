@@ -33,6 +33,7 @@ switch. The `.env` keys: `env_rows`, the file a session mounts, and `env_file`, 
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -61,8 +62,9 @@ if TYPE_CHECKING:
     from daimon.core.features.snapshot import FeatureSnapshot
     from daimon.core.long_job_models import LongJob
     from daimon.core.mcp_oauth.connector_tokens import HttpFactory
-    from daimon.core.stores.domain import TurnOriginRow, WatchRow
+    from daimon.core.stores.domain import ConnectorTokenRow, TurnOriginRow, WatchRow
     from daimon.core.stores.workflow_runs import RunRow
+    from daimon.core.turn.admission import Admission
 
 log = structlog.get_logger(__name__)
 
@@ -229,6 +231,24 @@ def current_turn(
         return await of_origin(origin, held=held)()
 
     return place_for
+
+
+def admitted_turn(
+    admission: Admission, *, tenant_id: uuid.UUID, platform: str, thread_id: str | None
+) -> PlaceFor:
+    """The place of a chat turn whose turn record is not written yet, as it was admitted:
+    the one its record will hold (`call_place.of_admitted`), for the person who asked. A
+    session is bound before the record exists. With no admission facts it is unknown."""
+    from daimon.core.call_place import CallPlace, TurnIds, of_admitted
+
+    grant, hold = admission.grant, admission.hold
+    held = hold.channel_id if hold is not None else None
+    if grant is None:
+        return at(CallPlace.unknown(tenant_id, platform, held=held))
+    ids = TurnIds(tenant_id, platform, grant.channel_id, thread_id or grant.channel_id)
+    return at(
+        of_admitted(ids, person=admission.account_id, public_thread=grant.public_thread, held=held)
+    )
 
 
 def of_origin(origin: TurnOriginRow, *, held: str | None) -> PlaceFor:
@@ -793,6 +813,32 @@ class KeysUnknown(ValueError):
         super().__init__(unknown_key_text(name))
 
 
+class KeysMoved(Exception):
+    """A session continued without being composed again (a workflow step on its lane's
+    session, an agent chat, an operator's run) whose place now reaches other keys than it
+    was made with (`KeyReach.key`). It is refused before anything is sent: the session's
+    vault can't change, and it must never run with keys the place no longer reaches."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The keys this place can use changed since this conversation started, so it "
+            "can't go on with the old ones. Start it again to use them as they are now."
+        )
+
+
+class KeysNotRefreshed(KeysMoved):
+    """A session continued without being composed again whose mounted vault of keys can't
+    be filled again before it sends (`agent_mcp_credentials.mirror_continued_session`): it
+    might still hold a key removed since, so it is refused, as `KeysMoved` is."""
+
+    def __init__(self) -> None:
+        Exception.__init__(
+            self,
+            "The keys this conversation holds can't be brought up to date here, so it can't "
+            "go on with the old ones. Start it again to use them as they are now.",
+        )
+
+
 def _row_of(version: str) -> uuid.UUID | None:
     """The row a key's version names (`stores.spaces.KeyRow.version`)."""
     row, at, _ = version.removeprefix("oauth:").partition("@")
@@ -816,11 +862,36 @@ async def _shared_at(
     if isinstance(found, Unplaced):
         log.info("space_reads.keys_unplaced", why=found.why)
         return ()
+    return _shared_of(found)
+
+
+def _shared_of(found: space_access.Access) -> tuple[space_access.Credential, ...]:
+    """`_shared_at` for a place already resolved."""
     keys = [k for k in found.rows.keys if not key_targets.is_integration_target(k.server_url)]
     shared = space_access.resolve_credentials(
         replace(found.place, hide_personal=True), found.spaces, keys=keys, sign_ins=()
     )
     return tuple(k for k in shared.values() if not k.version.startswith("oauth:"))
+
+
+def _resolved(
+    found: space_access.Access, *, hide_personal: bool
+) -> dict[str, space_access.Credential]:
+    """Per tool server, the one credential a call at a resolved place uses, the person's own
+    sign-ins included unless others read the answer (`hide_personal`): what the relay sends
+    (`server_token`) and what a session's vault holds (`key_reach`), read by one rule."""
+    tool_servers = [
+        k for k in found.rows.keys if not key_targets.is_integration_target(k.server_url)
+    ]
+    sign_ins = [
+        k for k in found.rows.sign_ins if not key_targets.is_integration_target(k.server_url)
+    ]
+    return space_access.resolve_credentials(
+        replace(found.place, hide_personal=True) if hide_personal else found.place,
+        found.spaces,
+        keys=tool_servers,
+        sign_ins=sign_ins,
+    )
 
 
 async def _key_rows(
@@ -844,6 +915,7 @@ def _opened(fernet: MultiFernet, rows: Sequence[AgentMcpCredentialRow]) -> tuple
             mcp_server_url=row.mcp_server_url,
             token=decrypt_token(fernet, row.encrypted_token),
             version=row.updated_at.isoformat(),
+            row=row.id,
         )
         for row in rows
     )
@@ -1028,19 +1100,7 @@ async def server_token(
     if isinstance(found, Unplaced):
         log.info("space_reads.keys_unplaced", why=found.why)
         return None
-    tool_servers = [
-        k for k in found.rows.keys if not key_targets.is_integration_target(k.server_url)
-    ]
-    sign_ins = [
-        k for k in found.rows.sign_ins if not key_targets.is_integration_target(k.server_url)
-    ]
-    reached = space_access.resolve_credentials(
-        replace(found.place, hide_personal=True) if hide_personal else found.place,
-        found.spaces,
-        keys=tool_servers,
-        sign_ins=sign_ins,
-    )
-    credential = reached.get(canonical_mcp_url(server_url))
+    credential = _resolved(found, hide_personal=hide_personal).get(canonical_mcp_url(server_url))
     row = None if credential is None else _row_of(credential.version)
     if credential is None or row is None:
         return None
@@ -1146,8 +1206,255 @@ async def env_file(
     return found[0] if found else None
 
 
+# ---- A session's vault ------------------------------------------------------------------------
+
+
+def _digest(parts: Sequence[str]) -> str:
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:20]
+
+
+#: The reach of a place that reaches no key: not established, outside every Space, or read
+#: while the switch had no value. Its vault holds no tool server's key.
+NOTHING: Final = _digest(("nothing",))
+
+
+@dataclass(frozen=True)
+class KeyReach:
+    """The tool servers' keys a person's vault holds for one agent at one place
+    (`daimon.core.mcp_vault`), and the part of the vault's name that tells reaches apart.
+
+    Below On it is today's vault, filled by agent (`BY_AGENT`). On, its contents come from
+    the one resolver the relay sends by (`_resolved`, `server_token`): per tool server, the
+    person's own sign-in where it wins, else a saved shared key; a server whose credential is
+    a sign-in for everyone is left to the relay, as before. So a session's mounted keys and
+    a call's key read never disagree. A key added to or removed from a Space changes what the
+    vault holds, on its next mirror; only a change of `key` replaces a session. A switch
+    with no value reaches no key (`NOTHING`), and never replaces a session that has one."""
+
+    mode: KeyMode
+    key: str | None
+    """`reach_key`: None for today's vault."""
+    saved: tuple[uuid.UUID, ...] = ()
+    """On: the saved keys the place reaches, by row."""
+    sign_ins: tuple[uuid.UUID, ...] = ()
+    """On: the person's own sign-ins that win here, by row."""
+    shared_urls: frozenset[str] = frozenset()
+    """On: the servers with a shared key here (`hidden_server_names`)."""
+    lost: tuple[str, ...] = ()
+    """On: the agent's servers whose key its Space keeps out of this place's reach."""
+
+
+#: Below On: today's vault, read by agent.
+BY_AGENT: Final = KeyReach("by agent", None)
+
+
+def reach_key(
+    place: space_access.Place, spaces: space_access.Spaces, *, hide_personal: bool
+) -> str | None:
+    """The part of a vault's name that tells reaches apart: a digest of exactly what the
+    resolver's answer depends on besides the rows (`space_access.resolve_credentials`): the
+    Spaces in reach in order, a room kept apart, a place with no room where that changes the
+    answer, and whether the person's own sign-ins count. Never a Space's name.
+
+    None is today's vault: the workspace's own Space alone where others read the answer, the
+    reach of every room of a workspace with no named Space, so its sessions stay as they are
+    when the switch turns On."""
+    visible = space_access.visible_spaces(place, spaces)
+    own = not hide_personal and place.person is not None
+    workspace = spaces.workspace
+    if visible.order and visible.order == (workspace,) and not visible.kept_apart and not own:
+        return None
+    parts = [str(space) for space in visible.order]
+    if visible.kept_apart:
+        parts.append(f"kept apart from {workspace}")
+    no_room = isinstance(place.room, space_access.NoRoom)
+    if no_room and (len(visible.order) > 1 or workspace not in visible.order):
+        parts.append(f"no room in {workspace}")
+    if own:
+        parts.append("own sign-ins")
+    return _digest(parts) if visible.order or own else NOTHING
+
+
+async def key_reach(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    servers: Mapping[str, str],
+    switch: Switch,
+    place: PlaceFor,
+    shared_only: bool = False,
+) -> KeyReach:
+    """What a session's vault holds at `place`, for the agent with `servers` (name to URL).
+    `shared_only` is a shared thread's vault: shared keys only. Below On it asks nothing."""
+    mode = await key_mode(switch)
+    if mode == "by agent":
+        return BY_AGENT
+    if mode == "none":
+        return KeyReach("none", NOTHING)
+    found = await access_at(sessions, place)
+    reached: dict[str, space_access.Credential] = {}
+    key, shared = NOTHING, ()
+    if isinstance(found, Unplaced):
+        log.info("space_reads.keys_unplaced", why=found.why)
+    else:
+        hide = shared_only or found.place.hide_personal
+        reached = _resolved(found, hide_personal=hide)
+        key, shared = reach_key(found.place, found.spaces, hide_personal=hide), _shared_of(found)
+    saved: list[uuid.UUID] = []
+    sign_ins: list[uuid.UUID] = []
+    for credential in reached.values():
+        row = _row_of(credential.version)
+        if row is None:
+            continue
+        if credential.whose == "person":
+            sign_ins.append(row)
+        elif not credential.version.startswith("oauth:"):
+            saved.append(row)
+    async with sessions() as session:
+        kept = {
+            canonical_mcp_url(k.server_url)
+            for k in await space_access.agent_space_keys(session, tenant_id, agent_id)
+        }
+    lost = tuple(
+        name
+        for name, url in servers.items()
+        if canonical_mcp_url(url) in kept and canonical_mcp_url(url) not in reached
+    )
+    return KeyReach(
+        "by place",
+        key,
+        tuple(saved),
+        tuple(sign_ins),
+        frozenset(k.server_url for k in shared),
+        lost,
+    )
+
+
+async def _vault_sign_ins(
+    session: AsyncSession,
+    *,
+    reach: KeyReach,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+) -> tuple[ConnectorTokenRow, ...]:
+    from daimon.core.stores import connector_tokens
+
+    if reach.mode == "none":
+        return ()
+    if reach.mode == "by agent":
+        return tuple(
+            await connector_tokens.list_connector_tokens(
+                session, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
+            )
+        )
+    found: list[ConnectorTokenRow] = []
+    for token_id in reach.sign_ins:
+        row = await connector_tokens.get_connector_token_by_id(
+            session, tenant_id=tenant_id, token_id=token_id
+        )
+        if row is not None and row.account_id == account_id:
+            found.append(row)
+    return tuple(found)
+
+
+async def vault_sign_ins(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    reach: KeyReach,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+) -> tuple[ConnectorTokenRow, ...]:
+    """The person's own sign-ins their vault holds (`vault_contents`), for renewal before
+    the mirror copies them (`connector_tokens.refresh_due_grants`)."""
+    async with sessions() as session:
+        return await _vault_sign_ins(
+            session, reach=reach, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
+        )
+
+
+async def vault_contents(
+    session: AsyncSession,
+    fernet: MultiFernet,
+    *,
+    reach: KeyReach,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+) -> tuple[tuple[ResolvedMcpCredential, ...], tuple[ConnectorTokenRow, ...]]:
+    """What a vault holds, read in `session` (the vault lock's, so a key removed meanwhile
+    is never written back): the saved keys, opened, and for a person's vault (`account_id`)
+    their own sign-ins. Below On the agent's, as before Spaces; On the rows `reach` chose,
+    read again by id; nothing for a switch with no value."""
+    if reach.mode == "none":
+        return (), ()
+    grants = (
+        ()
+        if account_id is None
+        else await _vault_sign_ins(
+            session, reach=reach, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
+        )
+    )
+    if reach.mode == "by agent":
+        rows = await agent_mcp_credentials.list_credentials(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+    else:
+        rows = await agent_mcp_credentials.list_credentials_by_id(
+            session, tenant_id=tenant_id, ids=reach.saved
+        )
+    return _opened(fernet, rows), grants
+
+
+async def vault_key_revisions(
+    session: AsyncSession, *, reach: KeyReach, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> tuple[tuple[uuid.UUID, str, datetime], ...]:
+    """The saved keys a vault holds, as their rows and generations, never a key: what a move
+    to another provider must carry (`sessions.project_session_resources`)."""
+    if reach.mode == "none":
+        return ()
+    if reach.mode == "by agent":
+        return await agent_mcp_credentials.list_credential_revisions(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+    rows = await agent_mcp_credentials.list_credentials_by_id(
+        session, tenant_id=tenant_id, ids=reach.saved
+    )
+    return tuple((row.id, row.mcp_server_url, row.updated_at) for row in rows)
+
+
+async def vault_hidden_names(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    reach: KeyReach,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+    server_urls: Mapping[str, str],
+) -> frozenset[str]:
+    """The servers a session leaves off (`resolve_hidden_mcp_server_names`): below On as
+    before Spaces; On, those that need each person's own sign-in where this place has no
+    shared key, and the agent's servers whose key is out of reach here (`KeyReach.lost`)."""
+    from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
+
+    hidden = await resolve_hidden_mcp_server_names(
+        sessions,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        server_urls=server_urls,
+        shared_urls=None if reach.mode == "by agent" else reach.shared_urls,
+    )
+    return hidden | frozenset(name for name in reach.lost if name in server_urls)
+
+
 __all__ = [
+    "BY_AGENT",
+    "NOTHING",
     "Denials",
+    "KeyReach",
     "KeyMode",
     "KeysUnknown",
     "PlaceFor",
@@ -1164,6 +1471,8 @@ __all__ = [
     "env_rows",
     "hidden_server_names",
     "key_mode",
+    "key_reach",
+    "reach_key",
     "nowhere",
     "of_workflow",
     "of_workflow_run",
@@ -1178,6 +1487,10 @@ __all__ = [
     "run_in",
     "saved_key_urls",
     "source_key_urls",
+    "vault_contents",
+    "vault_hidden_names",
+    "vault_key_revisions",
+    "vault_sign_ins",
     "server_token",
     "shared_key_rows",
     "shared_key_urls",

@@ -334,6 +334,28 @@ async def test_a_grant_mirror_deletes_a_copy_whose_grant_is_gone() -> None:
     assert vault._holder("https://legacy.example/mcp") is not None, "an unstamped sign-in stays"  # pyright: ignore[reportPrivateUsage]
 
 
+@pytest.mark.parametrize("keep", [True, False], ids=["still in reach", "out of reach"])
+async def test_a_saved_key_out_of_the_vaults_reach_is_gone_on_its_next_mirror(keep: bool) -> None:
+    """On, a vault holds the saved keys its place reaches (`space_reads.vault_contents`); a
+    key a Space no longer opens here (a closing edit, a removed key) leaves on the very next
+    mirror, in place, with no new session. A person's own pasted token stays."""
+    gone = "https://gone.example/mcp"
+    stamped = _held("static_bearer", "v1") | {"id": "vcrd_saved"}
+    stamped["auth"] = {**stamped["auth"], "mcp_server_url": gone}
+    pasted = _held("static_bearer", None) | {"id": "vcrd_pasted"}
+    vault = FakeVault([stamped, pasted])
+    await agent_mcp_credentials.mirror_grants_into_vault(
+        vault.client(),
+        vault_id=_VAULT,
+        grants=(),
+        fernet=make_fernet(),
+        scope=Scope.legacy_host_authorized(call_site="test"),
+        keep_saved=(gone,) if keep else (),
+    )
+    assert (vault._holder(gone) is not None) is keep  # pyright: ignore[reportPrivateUsage]
+    assert vault._holder(_URL) is not None, "a pasted token stays"  # pyright: ignore[reportPrivateUsage]
+
+
 # ----- Three turns mirroring a new sign-in into one vault (real Postgres) -----
 
 _PUBLIC_URL = "https://daimon.example/mcp"

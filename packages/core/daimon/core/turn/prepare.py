@@ -59,6 +59,7 @@ from daimon.core.permissions import any_readers_limited
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.relay_scope import identity_relay_server_names
 from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES, ChangeReason, MaCapabilities
+from daimon.core.session_preparation_stages import turn_key_reach
 from daimon.core.session_seal import inherited_seal_ids, origin_stamp, seal_ids
 from daimon.core.session_snapshot import (
     MaSkill,
@@ -393,6 +394,15 @@ async def create_ma_session(
         seal |= admission.origin_seal_ids
     admission = await restrict_inherited_memory(deps, admission, frozenset(seal))
     built = admission
+    # The keys the session's vault holds, as preparation decided them; a session made
+    # outside it (a lost one's successor) decides them here, by the same rule.
+    reach = admission.key_reach or await turn_key_reach(
+        deps.sessionmaker,
+        admission,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=admission.origin_thread_id,
+    )
 
     async def fence() -> None:
         # `create_session` awaits vault, credential, file and repository work
@@ -493,6 +503,7 @@ async def create_ma_session(
             # A DM routine's fire, opened DM included; a replacement session keeps it.
             relay_dm_routine=admission.dm_routine_relay,
             identity=identity,
+            key_reach=reach,
         )
 
     while True:
@@ -573,6 +584,7 @@ async def create_ma_session(
             memory_scope=memory_scope(admission.hold),
             identity_features=identity.stored(),
             model_effort=admission.model_effort,
+            mcp_reach=reach.key,
         ).model_copy(
             update={
                 "token_repo_urls": token_repo_urls,

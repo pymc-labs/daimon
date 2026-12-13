@@ -522,6 +522,131 @@ async def test_routine_read_on_a_trusted_signed_relay_server_is_listed_through_t
     assert row is not None and row.revoked_at is not None, "the twin ended with the read"
 
 
+@pytest.mark.parametrize(
+    ("made_for", "now_reaches", "sent"),
+    [
+        (None, "off", True),
+        ("core", "core, a key removed", True),
+        (None, "core", False),
+        ("core", "off", False),
+        ("core", "ops", False),
+        ("core", "unreadable", True),
+    ],
+    ids=["off", "a key removed", "switched on", "switched off", "moved", "unreadable"],
+)
+async def test_a_workflow_steps_lane_session_holds_only_what_its_place_reaches(
+    monkeypatch: pytest.MonkeyPatch,
+    made_for: str | None,
+    now_reaches: str,
+    sent: bool,
+    headless_identity: HeadlessIdentity,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A workflow step continues its lane's session without composing it again
+    (`lane_turn`). Before anything is sent the session's vault is held to the place: the
+    same keys are mirrored again, so a key removed from a Space leaves it; a session made
+    for other keys (the switch flipped either way, or the place moved) is refused with
+    nothing sent; with no value for the switch it keeps its vault. Off does what it did."""
+    from daimon.core import agent_mcp_credentials, space_reads
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
+    from daimon.core.mcp_vault import KEY_REACH_METADATA_KEY
+    from daimon.testing.crypto import make_fernet
+    from daimon.testing.shared_helpers import vault_obj
+    from pydantic import SecretStr
+
+    reaches = {
+        "off": space_reads.BY_AGENT,
+        "core": space_reads.KeyReach("by place", "core", saved=("a", "b")),
+        "core, a key removed": space_reads.KeyReach("by place", "core", saved=("b",)),
+        "ops": space_reads.KeyReach("by place", "ops"),
+        "unreadable": space_reads.KeyReach("none", None),
+    }
+    reach = reaches[now_reaches]
+    asked: list[dict[str, Any]] = []
+
+    async def key_reach(*_: object, **kwargs: Any) -> space_reads.KeyReach:
+        asked.append(kwargs)
+        return reach
+
+    order: list[str] = []
+
+    async def mirrored(*_: object, **kwargs: Any) -> None:
+        assert kwargs["vault_id"] == "vlt_1", "the vault the session mounts"
+        order.append(f"mirror {kwargs['reach'].saved}")
+
+    async def renewed(*_: object, **kwargs: Any) -> None:
+        assert kwargs["vault_id"] == "vlt_1"
+
+    monkeypatch.setattr(space_reads, "key_reach", key_reach)
+    monkeypatch.setattr(agent_mcp_credentials, "mirror_stored_credentials", mirrored)
+    monkeypatch.setattr(agent_mcp_credentials, "refresh_agent_mcp_vault", renewed)
+    sends: list[dict[str, Any]] = []
+    router = _router(creates=[], sends=sends)
+    frozen = ma_session(
+        id="ses_1",
+        agent=ma_agent(
+            id="agent_x",
+            tools=[_LINEAR_TOOLSET],
+            mcp_servers=[{"name": "linear", "type": "url", "url": "https://mcp.linear.app/mcp"}],
+        ),
+        environment_id="env_x",
+        vault_ids=["vlt_1"],
+        # Stamped with its person when it was made (`sessions._session_metadata`).
+        metadata={
+            MA_METADATA_KEY_ACCOUNT: str(headless_identity.account_id),
+            **({KEY_REACH_METADATA_KEY: made_for} if made_for else {}),
+        },
+    ).model_dump(mode="json")
+
+    def vault(_r: httpx.Request, _m: Any) -> httpx.Response:
+        # The run's person's vault of the agent's keys, as `ensure_agent_mcp_vault` names it.
+        name = f"daimon-mcp:{headless_identity.account_id}:{asked[-1]['agent_id']}:reach:core"
+        return httpx.Response(200, json=vault_obj("vlt_1", name, "2026-12-01T00:00:00Z"))
+
+    router.routes[:0] = [
+        ("GET", re.compile(r"/v1/sessions/ses_1$"), lambda r, m: httpx.Response(200, json=frozen)),
+        ("POST", re.compile(r"/v1/sessions/ses_1$"), lambda r, m: httpx.Response(200, json=frozen)),
+        ("GET", re.compile(r"/v1/vaults/vlt_1$"), vault),
+        (
+            "GET",
+            re.compile(r"/v1/vaults/vlt_1/credentials$"),
+            lambda r, m: httpx.Response(200, json={"data": [], "has_more": False}),
+        ),
+    ]
+    original = router.dispatch
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            order.append("send")
+        return original(request)
+
+    run = _run_turn(
+        anthropic=build_fake_anthropic(dispatch),
+        trigger_message="go on with the report",
+        session_id="ses_1",
+        tool_safety=ToolSafetyPolicy(enabled=True),
+        tenant_id=headless_identity.tenant_id,
+        account_id=headless_identity.account_id,
+        agent_uuid=uuid.uuid4(),
+        session_factory=db_session_factory,
+        fernet=make_fernet(),
+        mcp_settings=McpSettings(public_url=HttpUrl(_PUBLIC_URL), jwt_secret=SecretStr("s" * 32)),
+    )
+    if not sent:
+        with pytest.raises(space_reads.KeysMoved):
+            await run
+        assert sends == [] and order == [], "refused before anything was sent"
+        return
+    await run
+    ((servers,),) = [tuple(a["servers"].values()) for a in asked]
+    assert servers == "https://mcp.linear.app/mcp", "the session's own servers"
+    if reach.mode == "by place":
+        assert order[0] == "mirror ('b',)", "the removed key leaves before the first send"
+    else:
+        assert not any(o.startswith("mirror") for o in order), "its vault is left as it was"
+    assert "send" in order
+
+
 async def _create_with_rules(
     rule_tools: frozenset[str], *, policy: ToolSafetyPolicy
 ) -> dict[str, Any]:

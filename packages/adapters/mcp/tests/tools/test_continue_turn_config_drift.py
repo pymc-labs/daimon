@@ -460,7 +460,9 @@ async def test_continue_turn_mirrors_the_agents_shared_mcp_tokens_into_the_calle
         synced.append(kwargs)
 
     monkeypatch.setattr(agent_chat, "refresh_mounted_mcp_vaults", no_refresh)
-    monkeypatch.setattr(agent_chat, "sync_agent_mcp_credentials", sync)
+    from daimon.core import agent_mcp_credentials
+
+    monkeypatch.setattr(agent_mcp_credentials, "sync_agent_mcp_credentials", sync)
 
     await _continue_turn_impl(world.runtime, world.auth, started["handle"], "and now?")
 

@@ -25,12 +25,14 @@ from typing import Any
 import pytest
 from daimon.core import headless_runner, workspace_transfer
 from daimon.core.checkpoint_prompt import handoff_filename
+from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.stores import mux_state
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.binding import prepared_persistence
 from daimon.core.turn.persistence import TurnPersistence, current_persistence
 from daimon.core.turn.prepare import PreparedTurn, bind_session_impl
 from daimon.core.workspace_transfer import FullHandoff
+from daimon.testing.builders import spaces_off
 from daimon.testing.factories import make_account, make_tenant
 from mux.state.memory import MemoryStateStore
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -91,10 +93,16 @@ async def _bind(
     tenant_id: uuid.UUID,
     account: Any,
     thread_id: str,
+    spaces: str = "off",
 ) -> PreparedTurn:
+    features = spaces_off(tenant_id)
+    if spaces != "off":
+        features = replace(
+            features, features={"spaces": ResolvedFeature("spaces", spaces, "workspace")}
+        )
     return await bind_session_impl(
         deps,
-        _admission(account=account, agent=agent),
+        _admission(account=account, agent=agent, features=features),
         tenant_id=tenant_id,
         platform="discord",
         external_user_id="user-1",
@@ -169,6 +177,65 @@ async def test_chat_preparation_runs_the_checkpoint_turn_on_the_selected_path(
     assert sent_to_old == [first.ma_session_id], "the checkpoint executed the OLD session"
     turn_io_used.assert_ran()
     assert len(turn_io_used.classes) == 1
+
+
+@pytest.mark.parametrize("still_reached", [True, False], ids=["same or wider", "narrower"])
+async def test_at_on_a_checkpoint_runs_only_when_every_key_the_old_session_holds_is_reached(
+    still_reached: bool,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    turn_io_used: TurnIOSpy,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With Spaces On a replaced session's checkpoint turn sends with the keys it was made
+    with. When every key it holds is still reached here (`held_keys_still_reached`, whose
+    cases `test_space_reads` covers against the provider's vault), exactly one checkpoint
+    runs on it and its working files carry; when one is not, nothing is sent to it and
+    only the conversation carries."""
+    from daimon.core import agent_mcp_credentials
+    from daimon.core.workspace_transfer import TranscriptOnly
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    spy = _TransferSpy(transport)
+    spy.install(monkeypatch)
+    asked: list[str] = []
+
+    async def held(_client: Any, *, session: Any, **_: Any) -> bool:
+        asked.append(session.id)
+        return still_reached
+
+    monkeypatch.setattr(agent_mcp_credentials, "held_keys_still_reached", held)
+    first = await _bind(
+        deps, _agent(), tenant_id=tenant.id, account=account, thread_id="thread-1", spaces="on"
+    )
+    _seed_conversation(transport.state, first.ma_session_id, with_reply=True)
+    _script_checkpoint_reply(
+        transport.state, first.ma_session_id, "-rw-r--r-- 1 root root 42 h.tgz"
+    )
+    moved = _agent(model_id="claude-opus-5")
+    _register(transport.state, moved)
+    second = await _bind(
+        deps, moved, tenant_id=tenant.id, account=account, thread_id="thread-1", spaces="on"
+    )
+
+    assert asked == [first.ma_session_id], "decided once, on the old session"
+    assert second.continuity.state == "replaced"
+    sent_to_old = [sid for sid, _ in transport.state.sent_batches]
+    if still_reached:
+        assert sent_to_old == [first.ma_session_id], "exactly one checkpoint on the old session"
+        assert isinstance(spy.outcomes[0], FullHandoff)
+        assert second.continuity.transfer_kind == "full", "its working files carry"
+        assert len(turn_io_used.classes) == 1
+    else:
+        assert sent_to_old == [], "nothing reaches the old session, so no key is used"
+        (outcome,) = spy.outcomes
+        assert isinstance(outcome, TranscriptOnly) and outcome.gap_reason == "keys_moved"
+        assert second.continuity.transfer_kind == "transcript", "the conversation carries"
+        assert turn_io_used.classes == []
 
 
 async def test_a_checkpoint_started_inside_another_turn_does_not_inherit_its_persistence(

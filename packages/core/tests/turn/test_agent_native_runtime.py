@@ -395,6 +395,7 @@ async def test_complete_source_obligation_capture_refuses_before_target_io(
     if obligation == "credentials":
         from cryptography.fernet import Fernet, MultiFernet
         from daimon.core.config import McpSettings
+        from daimon.testing.builders import spaces_off
 
         request = replace(
             request,
@@ -403,6 +404,8 @@ async def test_complete_source_obligation_capture_refuses_before_target_io(
                 fernet=MultiFernet([Fernet(Fernet.generate_key())]),
                 mcp=McpSettings(public_url="https://mcp.invalid", jwt_secret=SecretStr("offline")),
             ),
+            # The agent's saved keys are the source's only below On (`space_reads.key_reach`).
+            admission=replace(request.admission, features=spaces_off()),
         )
     if obligation == "environment":
         raw = request.admission.environment.model_dump()

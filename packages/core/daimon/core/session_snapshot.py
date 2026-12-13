@@ -150,6 +150,7 @@ class SessionSnapshot(BaseModel):
             "github_repo_script_file_id",
             "github_repo_script_resource_id",
             "mcp_hold",
+            "mcp_reach",
             "memory_scope",
             "model_effort",
             "identity_features",
@@ -209,6 +210,10 @@ class SessionSnapshot(BaseModel):
     # credential-free session and every session from before holds existed. Held
     # and unheld turns never share a session: a difference is an identity change.
     mcp_hold: str | None = None
+    # The tool servers' keys the session's vault holds (`space_reads.KeyReach.key`): None
+    # for today's vault, read by agent, and every session from before Spaces. Two places
+    # that reach different keys never share a session: a difference is an identity change.
+    mcp_reach: str | None = None
     # The memory isolation scope the session was built for
     # (`memory_resource.memory_scope`): None unscoped (every session from before
     # scopes, and every unheld one), `channel:<platform>:<id>` for a held place.
@@ -333,6 +338,8 @@ def fingerprint_identity(snapshot: SessionSnapshot) -> str:
         fields = (*fields, "personal_memory_store_id")
     if snapshot.mcp_hold is not None:
         fields = (*fields, "mcp_hold")
+    if snapshot.mcp_reach is not None:
+        fields = (*fields, "mcp_reach")
     if snapshot.memory_scope is not None:
         fields = (*fields, "memory_scope")
     if snapshot.model_effort is not None:
@@ -387,8 +394,11 @@ def snapshot_from_created_session(
     memory_scope: str | None = None,
     identity_features: tuple[tuple[str, str], ...] = (),
     model_effort: str | None = None,
+    mcp_reach: str | None = None,
 ) -> SessionSnapshot:
     """Snapshot a session we just created, from the response plus what we sent.
+
+    `mcp_reach` names the keys the creator's vault holds (`space_reads.KeyReach.key`).
 
     `model_effort` is the effort the conversation's choice sent, if any.
 
@@ -427,6 +437,7 @@ def snapshot_from_created_session(
     snapshot = snapshot.model_copy(
         update={
             "mcp_hold": mcp_hold,
+            "mcp_reach": mcp_reach,
             "memory_scope": memory_scope,
             "identity_features": identity_features,
             "model_effort": model_effort,
@@ -757,6 +768,7 @@ def desired_snapshot(
     daimon_rule_tools: frozenset[str] = frozenset(),
     legacy_memory_servers: tuple[str, ...] = (),
     mcp_hold: str | None = None,
+    mcp_reach: str | None = None,
     memory_scope: str | None = None,
     model_effort: str | None = None,
     github_transport: GithubTransport = "direct",
@@ -817,6 +829,7 @@ def desired_snapshot(
         vault_id=vault_id,
         chat_session_id=chat_session_id,
         mcp_hold=mcp_hold,
+        mcp_reach=mcp_reach,
         memory_scope=memory_scope,
         model_effort=model_effort,
         identity_features=identity_features,

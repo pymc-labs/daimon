@@ -2612,6 +2612,7 @@ async def test_start_turn_returns_the_accepted_events_boundary(
         "tool_safety",
         "toolset",
         "identity",
+        "key_reach",
         "github_fallback_pat",
         "github_app_id",
         "github_app_private_key",
@@ -4204,3 +4205,94 @@ async def test_start_then_continue_rotates_the_mounted_chat_token_inside_the_rea
         assert len(sends) == 3 and len(issued) == 2
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "stamped", "refused"),
+    [
+        ("by place", "reach-a", False),
+        ("by place", "reach-b", True),
+        ("by place", None, True),
+        ("by agent", None, False),
+        ("none", "reach-a", False),
+    ],
+    ids=["the same keys", "other keys", "a chat from before", "below On", "no value"],
+)
+async def test_a_chat_whose_place_now_reaches_other_keys_ends_before_sending(
+    monkeypatch: pytest.MonkeyPatch, mode: str, stamped: str | None, refused: bool
+) -> None:
+    """An agent chat can't change the vault it mounts: a continue at a place that now
+    reaches other keys (`space_reads.key_reach`) than its session was made with is refused
+    before anything is sent; with no value for the switch it goes on, as a chat turn does."""
+    from collections.abc import AsyncIterator
+    from types import SimpleNamespace
+
+    from daimon.adapters.mcp.tools import agent_chat
+    from daimon.core.space_reads import BY_AGENT, KeyReach
+    from fastmcp.exceptions import ToolError
+    from pydantic import SecretStr
+
+    reach = BY_AGENT if mode == "by agent" else KeyReach(mode, "reach-a")  # type: ignore[arg-type]
+    monkeypatch.setattr(agent_chat, "_key_reach", AsyncMock(return_value=reach))
+    from daimon.core import agent_mcp_credentials
+
+    synced = AsyncMock()
+    monkeypatch.setattr(agent_mcp_credentials, "sync_agent_mcp_credentials", synced)
+    runtime = SimpleNamespace(
+        fernet=object(),
+        client=object(),
+        session_factory=object(),
+        resolver_cache=SimpleNamespace(mcp_vault_ids={}),
+        settings=SimpleNamespace(
+            mcp=SimpleNamespace(public_url="https://mcp.example/mcp", jwt_secret=SecretStr("s"))
+        ),
+    )
+    auth = SimpleNamespace(tenant_id=uuid.uuid4(), agent_id=uuid.uuid4(), account_id=uuid.uuid4())
+    session = SimpleNamespace(
+        vault_ids=["vlt_1"],
+        agent=SimpleNamespace(mcp_servers=[]),
+        # Stamped with its person when it was made (`sessions._session_metadata`).
+        metadata={
+            MA_METADATA_KEY_ACCOUNT: str(auth.account_id),
+            **({} if stamped is None else {"daimon_key_reach": stamped}),
+        },
+    )
+
+    async def vault(*_: object, **__: object) -> SimpleNamespace:
+        # The caller's own vault of the agent's keys, as `ensure_agent_mcp_vault` names it.
+        name = f"daimon-mcp:{auth.account_id}:{auth.agent_id}:reach:reach-a"
+        return SimpleNamespace(display_name=name)
+
+    async def nothing_held(*_: object, **__: object) -> AsyncIterator[object]:
+        for held in ():
+            yield held
+
+    mirrored, renewed = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(agent_mcp_credentials, "retrieve_vault", vault)
+    monkeypatch.setattr(agent_mcp_credentials, "list_credentials", nothing_held)
+    monkeypatch.setattr(agent_mcp_credentials, "mirror_stored_credentials", mirrored)
+    monkeypatch.setattr(agent_mcp_credentials, "refresh_agent_mcp_vault", renewed)
+    mirror = agent_chat._mirror_shared_mcp_tokens(  # pyright: ignore[reportPrivateUsage]
+        runtime,  # type: ignore[arg-type]
+        auth,  # type: ignore[arg-type]
+        session,  # type: ignore[arg-type]
+        now=lambda: dt.datetime(2026, 12, 13, tzinfo=dt.UTC),
+    )
+    if refused:
+        with pytest.raises(ToolError, match="Start a new one"):
+            await mirror
+        synced.assert_not_awaited()
+        return
+    await mirror
+    if mode == "none":
+        synced.assert_not_awaited()  # the vault stays as last mounted
+        mirrored.assert_not_awaited()
+        return
+    if mode == "by agent":
+        assert synced.await_args is not None and synced.await_args.kwargs["reach"] is reach
+        return
+    # On: the vault the chat mounts, by its id, with its Daimon credential renewed there.
+    assert renewed.await_args is not None and renewed.await_args.kwargs["vault_id"] == "vlt_1"
+    assert mirrored.await_args is not None
+    assert mirrored.await_args.kwargs["vault_id"] == "vlt_1"
+    assert mirrored.await_args.kwargs["reach"] is reach

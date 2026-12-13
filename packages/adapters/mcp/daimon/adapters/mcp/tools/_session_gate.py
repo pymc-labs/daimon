@@ -19,7 +19,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import card_satisfied
 from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
+from daimon.core import space_reads
 from daimon.core.channel_backend import backend_refusal_causes, backend_selection_enabled
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import (
@@ -300,12 +300,26 @@ async def _recorded_as_gated_for(
     if recorded is None:
         return False
     public_url = runtime.settings.mcp.public_url
-    hidden = await resolve_hidden_mcp_server_names(
+    # Imported here: the call place module imports the channel policy, which imports this.
+    from daimon.adapters.mcp.tools._call_place import place_for, switch_for
+
+    agent_uuid = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id)
+    servers = {server.name: server.url for server in agent.mcp_servers}
+    # The servers the session left off, as it was built at this place (`key_reach`).
+    hidden = await space_reads.vault_hidden_names(
         runtime.session_factory,
+        reach=await space_reads.key_reach(
+            runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            agent_id=agent_uuid,
+            servers=servers,
+            switch=switch_for(runtime, auth),
+            place=place_for(runtime, auth),
+        ),
         tenant_id=auth.tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id),
+        agent_id=agent_uuid,
         account_id=auth.account_id,
-        server_urls={server.name: server.url for server in agent.mcp_servers},
+        server_urls=servers,
     )
     # MA reporting the agent's own tools means it left the overrides out.
     # `reported_agent` is the agent as MA holds it, with any identity servers.
@@ -318,9 +332,6 @@ async def _recorded_as_gated_for(
     toolsets = await _candidate_toolsets(runtime, auth, live, agent)
     # The bind may have been made with other rules than today's, so both the
     # current set and none are tried; neither matching reads as not gated.
-    # Imported here: the call place module imports the channel policy, which imports this.
-    from daimon.adapters.mcp.tools._call_place import switch_for
-
     rule_tools = await daimon_rule_tools_for(
         runtime.session_factory,
         runtime.settings.tool_safety,

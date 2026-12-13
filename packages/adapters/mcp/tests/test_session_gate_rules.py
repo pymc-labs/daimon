@@ -10,9 +10,11 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _session_gate
+from daimon.core import agent_mcp_credentials
 from daimon.core.config import RepoMemorySettings
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.session_snapshot import hash_skills, hash_tools, session_tools
+from daimon.core.space_reads import Switch
 from daimon.core.stores.domain import Role
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.ma_models import ma_agent
@@ -23,7 +25,9 @@ NO_SKILLS = hash_skills(())
 
 
 TENANT = uuid.UUID(int=1)
-AUTH = auth_identity(uuid.UUID(int=2), TENANT, role=Role.USER)
+# Spaces Off, as the request's middleware sets it (`AuthIdentity.spaces`): the session's
+# servers are hidden as before Spaces, read with no database.
+AUTH = auth_identity(uuid.UUID(int=2), TENANT, role=Role.USER, spaces=Switch(False))
 POLICY = ToolSafetyPolicy(enabled=True, agent_rules=True)
 AGENT = ma_agent(
     id="agent",
@@ -55,8 +59,12 @@ def _runtime() -> McpRuntime:
 @pytest.fixture(autouse=True)
 def patch_session_gate_collaborators(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_session_gate, "retrieve_agent", AsyncMock(return_value=AGENT))
+    # The gate reads the hidden servers through `space_reads.vault_hidden_names`, which reads
+    # this name from its module when the call runs.
     monkeypatch.setattr(
-        _session_gate, "resolve_hidden_mcp_server_names", AsyncMock(return_value=frozenset[str]())
+        agent_mcp_credentials,
+        "resolve_hidden_mcp_server_names",
+        AsyncMock(return_value=frozenset[str]()),
     )
 
     def backend_off(_turn: object) -> bool:
@@ -120,6 +128,67 @@ async def test_the_recorded_hash_proves_the_card_with_or_without_daimon_rules(
     monkeypatch: pytest.MonkeyPatch, recorded: frozenset[str], now: frozenset[str]
 ) -> None:
     assert await _gated(monkeypatch, recorded=recorded, now=now)
+
+
+NOTION = ma_agent(
+    id="agent",
+    tools=[
+        *[tool.model_dump(mode="json") for tool in AGENT.tools],
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "notion",
+            "configs": [],
+            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+        },
+    ],
+    mcp_servers=[
+        {"name": "daimon-mcp", "type": "url", "url": "https://mcp.example/mcp"},
+        {"name": "notion", "type": "url", "url": "https://notion.example/mcp"},
+    ],
+)
+
+
+@pytest.mark.parametrize("hidden", [frozenset({"notion"}), frozenset[str]()])
+async def test_a_session_bound_without_a_hidden_server_is_proven_by_what_the_gate_hides(
+    monkeypatch: pytest.MonkeyPatch, hidden: frozenset[str]
+) -> None:
+    """A session bound with a server left off (no key for this caller) proves its card only
+    when the gate leaves the same server off: the hidden names reach the comparison, read
+    as before Spaces below On (`space_reads.vault_hidden_names`, no shared keys)."""
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    monkeypatch.setattr(_session_gate, "retrieve_agent", AsyncMock(return_value=NOTION))
+    monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset()))
+    resolved = AsyncMock(return_value=hidden)
+    monkeypatch.setattr(agent_mcp_credentials, "resolve_hidden_mcp_server_names", resolved)
+    bound = session_tools(
+        NOTION,
+        frozenset({"notion"}),
+        tool_safety=POLICY,
+        public_url="https://mcp.example/mcp",
+        asks_before_publishing=True,
+        daimon_rule_tools=frozenset[str](),
+    )
+    live = SimpleNamespace(
+        effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(bound))
+    )
+    proven = await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
+        _runtime(),
+        AUTH,
+        cast(Any, live),
+        tool_name="publish_report",
+        ma_agent_id="agent",
+        reported_tools_sha256=hash_tools(NOTION.tools),
+    )
+    assert proven is bool(hidden), "the card is proven only with the server hidden as bound"
+    assert resolved.await_args is not None
+    assert resolved.await_args.kwargs == dict(
+        tenant_id=TENANT,
+        agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id="agent"),
+        account_id=AUTH.account_id,
+        server_urls={server.name: server.url for server in NOTION.mcp_servers},
+        shared_urls=None,
+    ), "below On: the agent's own keys, no shared ones"
 
 
 SKILLED = ma_agent(

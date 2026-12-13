@@ -14,6 +14,7 @@ from daimon.core.turn.admission import AdmissionDenied, AdmissionGrant
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import _replace_dead_session
+from daimon.testing.builders import spaces_off
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .test_session_preparation import _NOW, _admission, _agent, _deps, _register, _Transport
@@ -45,7 +46,8 @@ async def setup(db_session, db_committing_engine):
             human_invocation=True,
         )
         return replace(
-            _admission(account=account, agent=agent),
+            # Spaces Off, as a real admission's features say: the checkpoint runs as before.
+            _admission(account=account, agent=agent, features=spaces_off(tenant)),
             origin_channel_id="vault",
             origin_thread_id="thread-1",
             memory_read_only=memory_read_only,
