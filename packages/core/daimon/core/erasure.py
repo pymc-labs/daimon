@@ -29,7 +29,9 @@ from daimon.core.stores import (
     dm_carry_overs,
     external_ids,
     github_connect,
+    github_user_access,
     held_timers,
+    history,
     host_call_cards,
     identity,
     lead_intake,
@@ -105,6 +107,9 @@ class Erasable:
     principal: ErasePrincipal | None = None
     account: EraseAccount | None = None
     example: Example | None = None
+    tables: tuple[str, ...] = ()
+    """Modelled tables this entry covers, named by the module that erases them; the
+    privacy guard counts them as purged."""
 
 
 def kind_of(principal: Principal) -> Literal["cli", "platform"]:
@@ -568,6 +573,19 @@ ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "access_policy_notes",
         (access_policy.count_notes_by_account, access_policy.clear_notes_by_account),
+    ),
+    # The person's copied history, and what Daimon keeps of their own GitHub access: each
+    # module erases its own rows and names its tables.
+    replace(
+        by_account("history", (history.count_for_account, history.erase_for_account)),
+        tables=history.TABLES,
+    ),
+    replace(
+        by_account(
+            "github_user_access",
+            (github_user_access.count_for_account, github_user_access.delete_for_account),
+        ),
+        tables=github_user_access.TABLES,
     ),
     by_account(
         "direct_message_conversations",

@@ -28,7 +28,7 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -38,7 +38,7 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
-from daimon.adapters.scheduler import workflows
+from daimon.adapters.scheduler import staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
@@ -1435,6 +1435,7 @@ async def _run_loops(
     stop_event: asyncio.Event,
     workflow_loops: Callable[[], Awaitable[None]] | None = None,
     retention_sweep: Callable[[], Awaitable[None]] | None = None,
+    staged_loops: Sequence[Callable[[], Awaitable[None]]] = (),
 ) -> None:
     """Run routine dispatch, housekeeping and upstream sweeps on separate loops until stopped.
 
@@ -1459,7 +1460,8 @@ async def _run_loops(
     unfinished session keeps its settle request. Dispatch, housekeeping and GitHub
     sessions finish their pass, and a GitHub pass ends at the next session. An
     uncaught error in any loop ends all loops.
-    `workflow_loops` runs until `stop_event` on its own intervals.
+    `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
+    (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
     """
     async with asyncio.TaskGroup() as loops:
         # Not cancelled on stop: each ends after the pass in flight.
@@ -1500,6 +1502,12 @@ async def _run_loops(
                     )
                 )
             )
+        background.extend(
+            loops.create_task(
+                _repeat_until_stopped(step, interval_s=interval_s, stop_event=stop_event)
+            )
+            for step in staged_loops
+        )
         if usage_sweep is not None:
             background.append(
                 loops.create_task(
@@ -1856,6 +1864,10 @@ async def run(
                 workflow_loops=lambda: _workflow_loops(
                     workflow_engine, stop_event=stop_event, db=engine
                 ),
+                staged_loops=[
+                    functools.partial(staged.run_staged_loop, loop, sm, settings)
+                    for loop in staged.LOOPS
+                ],
             )
 
         return 0

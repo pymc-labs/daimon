@@ -111,6 +111,8 @@ class PurgePreview(BaseModel):
     account_external_ids: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     pending_identity_links: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     access_policy_notes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    history: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    github_user_access: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_people: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_admin_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)

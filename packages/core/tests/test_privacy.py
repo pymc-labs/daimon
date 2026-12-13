@@ -30,6 +30,7 @@ from daimon.core.channel_environments import (
     build_limited_network_confirm,
 )
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.erasure import ERASABLE
 from daimon.core.privacy import (
     DELETE_PAUSED,
     MONITORED_LINE,
@@ -1093,6 +1094,8 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "account_external_ids": "account_external_ids",
         "pending_identity_links": "pending_identity_links",
         "access_policy_notes": "access_policy_notes",
+        "history": "history",
+        "github_user_access": "github_user_access",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1381,6 +1384,8 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         }
     )
     assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"
+    # A module that erases its own rows names its tables on its `ERASABLE` entry.
+    purged |= {table: f"erasure entry {e.key}" for e in ERASABLE for table in e.tables}
 
     in_scope: dict[str, str] = {}
     for name, table in Base.metadata.tables.items():

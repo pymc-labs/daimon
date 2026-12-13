@@ -58,6 +58,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
+from daimon.core.integration_registry import CONFIRMED as CONFIRMED_INTEGRATION_TOOLS
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
 from daimon.core.own_tools import candidate_old_names
 from pydantic import BaseModel, ConfigDict, Field
@@ -238,6 +239,8 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     "microsoft_send": "action",
     # Every call names its method; asks only with tool safety on.
     "microsoft_write": "method",
+    # A built-in integration's writes that ask, as its row says.
+    **CONFIRMED_INTEGRATION_TOOLS,
 }
 
 
