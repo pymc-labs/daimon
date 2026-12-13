@@ -1212,12 +1212,18 @@ def uninstall(schema: str = SCHEMA, roles: Roles = ROLES) -> None:
         op.execute(
             f"DELETE FROM {schema}.callers WHERE routine = '{routine.replace('{schema}', schema)}'"
         )
+    # Every workspace's rows: the owner reads its forced tables only with row security
+    # lifted, for this transaction's deletes alone.
+    forced = ("items", "passes")
     as_table_owner(
         schema,
+        *(f"ALTER TABLE {schema}.{t} NO FORCE ROW LEVEL SECURITY" for t in forced),
         f"DELETE FROM {schema}.parts WHERE origin = 'meetings'",
         f"DELETE FROM {schema}.items WHERE origin = 'meetings'",
+        f"DELETE FROM {schema}.listing_seen WHERE origin = 'meetings'",
         f"DELETE FROM {schema}.passes WHERE origin = 'meetings'",
         f"DELETE FROM {schema}.recorder_collections",
+        *(f"ALTER TABLE {schema}.{t} FORCE ROW LEVEL SECURITY" for t in forced),
         *first_bodies(schema),
         *(f"DROP {target.replace('{schema}', schema)}" for target in _DROPS),
     )

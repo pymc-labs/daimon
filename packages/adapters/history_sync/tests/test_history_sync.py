@@ -14,6 +14,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -424,23 +425,40 @@ class World:
 
 @pytest_asyncio.fixture
 async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
+    async with built_world(db_committing_engine) as found:
+        yield found
+
+
+@asynccontextmanager
+async def built_world(engine: AsyncEngine, *, migrator: str | None = None) -> AsyncIterator[World]:
+    """A store of its own, at the latest history migration, and a workspace. With `migrator`,
+    the store is built by that login, as a managed database's restricted migrating login
+    builds it: it may create the schema and SET ROLE to the store's owner, nothing more."""
     tag = uuid.uuid4().hex[:10]
     schema = f"h_{tag}"
     roles = STORE.Roles(*(f"h{tag}_{role}" for role in STORE.Roles._fields))
-    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    async with db_committing_engine.begin() as conn:
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
         for name in roles:
             login = "NOLOGIN" if name == roles.definer else "LOGIN CONNECTION LIMIT 5"
             await conn.execute(text(f'CREATE ROLE "{name}" {login} NOINHERIT'))
-        await conn.run_sync(_run(lambda: STORE.install(schema, roles)))
-        await conn.run_sync(_run(lambda: CHAT.install(schema, roles)))
-        await conn.run_sync(_run(lambda: UPKEEP.install(schema, roles)))
-        await conn.run_sync(_run(lambda: SEARCH.install(schema, roles)))
-        await conn.run_sync(_run(lambda: MEANING.install(schema, roles)))
-        await conn.run_sync(_run(lambda: MEETINGS.install(schema, roles)))
-        await conn.run_sync(_run(lambda: POSTS.install(schema, roles)))
-        await conn.run_sync(_run(lambda: DRIVE.install(schema, roles)))
-    url = db_committing_engine.url.render_as_string(hide_password=False)
+        if migrator is not None:
+            database = await conn.scalar(text("SELECT current_database()"))
+            tenants = await conn.scalar(text("SELECT current_schema()"))
+            for sql in (
+                f'CREATE ROLE "{migrator}" LOGIN NOSUPERUSER NOINHERIT',
+                f'GRANT CREATE ON DATABASE "{database}" TO "{migrator}"',
+                f'GRANT USAGE ON SCHEMA "{tenants}" TO "{migrator}"',
+                f'GRANT REFERENCES ON "{tenants}".tenants TO "{migrator}"',
+                f'GRANT "{roles.definer}" TO "{migrator}" WITH SET TRUE, INHERIT FALSE, ADMIN FALSE',
+                f'SET ROLE "{migrator}"',
+            ):
+                await conn.execute(text(sql))
+        for migration in (STORE, CHAT, UPKEEP, SEARCH, MEANING, MEETINGS, POSTS, DRIVE):
+            await conn.run_sync(_run(lambda m=migration: m.install(schema, roles)))
+        if migrator is not None:
+            await conn.execute(text("RESET ROLE"))
+    url = engine.url.render_as_string(hide_password=False)
     writer = writer_engine(url)
     _on_connect(writer, f'SET ROLE "{roles.sync_writer}"')
     connections: list[object] = []
@@ -460,9 +478,9 @@ async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
         if tenant_id is not None:
             async with sessions.begin() as s:
                 await delete_tenant(s, tenant_id=tenant_id)
-        async with db_committing_engine.begin() as conn:
+        async with engine.begin() as conn:
             await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
-            for name in roles:
+            for name in (*roles, *(() if migrator is None else (migrator,))):
                 await conn.execute(text(f'DROP OWNED BY "{name}"'))
                 await conn.execute(text(f'DROP ROLE "{name}"'))
 
