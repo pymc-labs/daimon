@@ -31,7 +31,8 @@ from typing import Any, Final, cast
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.integrations import _grant, _host, _vendor
 from daimon.core.key_home import SavedKey
-from fastmcp.exceptions import ToolError
+from daimon.core.token_renewal import ConnectionChanged, Ended, Grant, NotWhole, Send
+from daimon.core.vendor_calls import Refused
 
 NAME: Final = "HubSpot"
 TOKEN_BASE: Final = "https://api.hubspot.com"
@@ -62,28 +63,28 @@ CHANGED: Final = "HubSpot's connection changed while this ran, so nothing was do
 def settings(values: Mapping[str, Any]) -> Mapping[str, Any]:
     """The saved values, if they are one whole form: an account's token, or a sign-in's
     access token with every part of its grant that is there in its shape; each with its
-    account's Hub ID."""
+    account's Hub ID. `NotWhole` otherwise."""
     portal = values.get("portal")
     if isinstance(portal, bool) or not (
         isinstance(portal, str | int) and PORTAL.fullmatch(str(portal))
     ):
-        raise ToolError(NOT_SET)
+        raise NotWhole(NOT_SET)
     if "token" in values:
         token = values.get("token")
         if not (isinstance(token, str) and KEY.fullmatch(token)):
-            raise ToolError(NOT_SET)
+            raise NotWhole(NOT_SET)
         return values
     shapes = {"access_token": _TOKEN, "refresh_token": _TOKEN,
               "client_secret": _CLIENT, "client_id": _CLIENT}  # fmt: skip
     for key, shape in shapes.items():
         value = values.get(key)
         if value is not None and not (isinstance(value, str) and shape.fullmatch(value)):
-            raise ToolError(NOT_SET)
+            raise NotWhole(NOT_SET)
     if values.get("access_token") is None:
-        raise ToolError(NOT_SET)
+        raise NotWhole(NOT_SET)
     expires = values.get("expires_at")
     if expires is not None and (isinstance(expires, bool) or not isinstance(expires, int | float)):
-        raise ToolError(NOT_SET)
+        raise NotWhole(NOT_SET)
     return values
 
 
@@ -116,11 +117,12 @@ def _same(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
     return _account(a) == _account(b)
 
 
-async def _ask(values: Mapping[str, Any]) -> dict[str, Any]:
-    """HubSpot's new token, from a 200 with JSON. The answer is read as sent, and a
-    refusal's text has every secret hidden before any of it is read."""
+async def _ask(values: Mapping[str, Any], send: Send) -> dict[str, Any]:
+    """HubSpot's new token, from a 200 with JSON, asked through `send` (the boundary). The
+    answer is read as sent, and a refusal's text has every secret hidden before any of it
+    is read."""
     form = {"grant_type": "refresh_token", **{k: str(values[k]) for k in _grant.GRANT}}
-    reply = await _vendor.send(
+    reply = await send(
         NAME, TOKEN_BASE, "POST", TOKEN_PATH, secret=(), check="", form=form, write=False
     )
     if reply.status >= 400:
@@ -131,9 +133,9 @@ async def _ask(values: Mapping[str, Any]) -> dict[str, Any]:
             or hidden.get("status") == "BAD_REFRESH_TOKEN"
             or _GONE.search(said)
         ):
-            raise ToolError(ENDED)
+            raise Ended(ENDED)
         reason = _vendor.plain(said, secrets(values), 200) if said.strip() else None
-        raise ToolError(
+        raise Refused(
             _vendor.refused(NAME, reply.status, reason, write=False, check="", signed_in="sign-in")
         )
     body = _object(reply)
@@ -144,9 +146,9 @@ async def _ask(values: Mapping[str, Any]) -> dict[str, Any]:
     )
     hub = body.get("hub_id", int(values["portal"]))
     if isinstance(hub, bool) or not isinstance(hub, int):
-        raise ToolError(_vendor.unreadable(NAME, False, ""))
+        raise Refused(_vendor.unreadable(NAME, False, ""))
     if hub != int(values["portal"]):
-        raise ToolError(CHANGED)
+        raise ConnectionChanged(CHANGED)
     good = (
         reply.status == 200
         and isinstance(token, str)
@@ -157,7 +159,7 @@ async def _ask(values: Mapping[str, Any]) -> dict[str, Any]:
         and (refresh is None or (isinstance(refresh, str) and _TOKEN.fullmatch(refresh)))
     )
     if not good:
-        raise ToolError(_vendor.unreadable(NAME, False, ""))
+        raise Refused(_vendor.unreadable(NAME, False, ""))
     return body
 
 
@@ -169,7 +171,7 @@ def _object(reply: _vendor.Reply) -> dict[str, Any]:
     return cast(dict[str, Any], data) if isinstance(data, dict) else {}
 
 
-RENEWAL: Final = _grant.Renewal(
+RENEWAL: Final = Grant(
     "hubspot",
     settings=settings,
     same=_same,

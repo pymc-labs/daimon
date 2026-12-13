@@ -5,14 +5,16 @@ LinkedIn."""
 
 from __future__ import annotations
 
+import ast
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
 from daimon.core._models import Space
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.history_copy import PageKey, company_page_key, page_of
+from daimon.core.history_copy import PageKey, company_page_key
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import space_keys
 from daimon.core.stores.access_policy import set_access_policy
@@ -141,25 +143,49 @@ async def test_a_key_the_copy_can_t_use_needs_connecting_again(
     assert await company_page_key(db_session, tenant) == "sign_in"
 
 
-@pytest.mark.parametrize(
-    "said",
-    [
-        "5001",
-        "urn:li:organization:5001",
-        " 5001 ",
-        "acme",
-        "",
-        "urn:li:person:5001",
-        "1" * 21,
-        5001,
-    ],
-)
-def test_the_copy_reads_a_key_s_page_as_the_linkedin_integration_does(said: object) -> None:
-    from daimon.adapters.mcp.tools.integrations.linkedin import auth
-    from fastmcp.exceptions import ToolError
+#: Every module that reads which company page a saved LinkedIn key is for, and the one
+#: module that holds the rule.
+PAGE_READERS = {
+    "daimon.core.history_copy",
+    "daimon.core.key_home",
+    "daimon.adapters.mcp.tools.integrations.linkedin.auth",
+}
+PAGE_RULE = "daimon.core.token_renewal"
 
-    try:
-        theirs: str | None = auth.organization({"organization": said})
-    except ToolError:
-        theirs = None
-    assert page_of({"organization": said}) == theirs
+
+def test_a_key_s_page_has_one_reader() -> None:
+    """Found from the code: a key's page is read by `token_renewal.linkedin_page` alone,
+    which the copy's key read, the key home's page count and the LinkedIn integration call,
+    and no other module parses a company page's URN."""
+    root = Path(__file__).parents[3] / "packages"
+    readers: set[str] = set()
+    parsers: set[str] = set()
+    for path in sorted(root.rglob("daimon/**/*.py")):
+        parts = path.relative_to(root).with_suffix("").parts
+        if "tests" in parts:
+            continue
+        module = ".".join(parts[parts.index("daimon") :])
+        source = path.read_text()
+        if "linkedin_page" not in source and "urn:li:organization" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Attribute | ast.Name | ast.ImportFrom):
+                names = (
+                    [node.attr] if isinstance(node, ast.Attribute)
+                    else [node.id] if isinstance(node, ast.Name)
+                    else [a.name for a in node.names]
+                )  # fmt: skip
+                if "linkedin_page" in names and module != PAGE_RULE:
+                    readers.add(module)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "compile"
+                and any(
+                    isinstance(a, ast.Constant) and "urn:li:organization" in str(a.value)
+                    for a in node.args
+                )
+            ):
+                parsers.add(module)
+    assert readers == PAGE_READERS
+    assert parsers == {PAGE_RULE}

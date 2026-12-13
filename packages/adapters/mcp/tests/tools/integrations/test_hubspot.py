@@ -399,10 +399,14 @@ async def test_a_person_s_own_sign_in_is_never_used_as_it_can_t_name_its_account
     assert hubspot.calls == [] and hubspot.token_calls == []
 
 
+@pytest.mark.parametrize("expires_in", [-10, 60], ids=["expired", "due-but-unexpired"])
 async def test_a_renewal_hubspot_gives_for_another_account_is_never_saved_or_used(
-    rig: Rig, hubspot: HubSpot
+    rig: Rig, hubspot: HubSpot, expires_in: int
 ) -> None:
-    await _signed_in(rig, expires_at=int(time.time()) - 10)
+    """The call stops, sending nothing, even while the token in hand still works: a renewal
+    answered for another account means the connection changed, which never falls back to
+    the old token."""
+    await _signed_in(rig, expires_at=int(time.time()) + expires_in)
     hubspot.token = httpx.Response(
         200, json={"access_token": RENEWED, "expires_in": 1800, "hub_id": 5151}
     )

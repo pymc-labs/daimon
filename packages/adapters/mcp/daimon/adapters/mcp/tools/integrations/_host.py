@@ -11,8 +11,9 @@ of the vendor's runs before all of it passes:
    at the revision its fire began under (`routine_approval.approval_for`). Anything else
    (an agent key, a person's own client, a watch, a workflow step) is refused.
 3. Where the call is and for whom (`call_place`), and the saved key the key home gives for
-   that place (`key_home.saved_key`). An unknown place reaches no key. Which Spaces a place
-   reaches, and so which integrations and keys, is the key home's answer.
+   that place (`key_home.saved_key`), its Spaces decision made once for the whole call
+   (`key_home.decided`, kept as `Use.ask`). An unknown place reaches no key. Which Spaces a
+   place reaches, and so which integrations and keys, is the key home's answer.
 
 Results are the vendor's rows, marked as other people's text (`Answer`). A tool that leaves
 something out because others read the place says so in `held_back` (`held_back`), which
@@ -42,10 +43,11 @@ from daimon.core.call_place import CallPlace
 from daimon.core.confirmation import CardRefusal, integration_card
 from daimon.core.features.staged import switch_on
 from daimon.core.integration_registry import BY_KEY, INTEGRATION_OF
-from daimon.core.key_home import NoKey, SavedKey
+from daimon.core.key_home import KeyAsk, NoKey, SavedKey
 from daimon.core.private_answer import record_withheld
 from daimon.core.routine_approval import approval_for
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.vendor_calls import FOR_AGENT, refusal
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
 from pydantic import JsonValue
@@ -68,6 +70,9 @@ class Use:
 
     place: CallPlace
     key: SavedKey
+    ask: KeyAsk
+    """The place with its Spaces decision made once (`key_home.decided`): every later read
+    or write of this call's key (a renewal's) passes it, so none decides again."""
 
 
 class Answer(UntrustedResult):
@@ -91,8 +96,6 @@ class Table(Answer):
     note: str | None = None
 
 
-FOR_AGENT: Final = "For you, not to pass on:"
-"""Starts the part of a refusal or a tool's description meant for the agent alone."""
 ROUTINE_WRITE: Final = (
     "in a conversation it waits for a person's press on its card; a routine a person "
     "approved with this write in it may run it unattended."
@@ -128,13 +131,6 @@ def write_description(person: str, agent: str) -> str:
     return f"{person} {FOR_AGENT} {ROUTINE_WRITE} {agent}"
 
 
-def refusal(person: str, *, agent: str | None = None) -> str:
-    """A refusal's text. `person` is what happened and the person's next step, in their
-    words, for the agent to pass on; `agent` is a separate sentence for the agent alone,
-    which may name the tool to call next."""
-    return person if agent is None else f"{person} {FOR_AGENT} {agent}"
-
-
 def tool_annotations(tool: str) -> ToolAnnotations:
     """What the tool's registry row says it is: a read, or a write that asks, and whether
     that write can be undone."""
@@ -162,10 +158,11 @@ async def begin(
         await _require_proof(runtime, auth, tool, arguments)
     place = await call_place(runtime, auth)
     async with runtime.session_factory() as session:
-        found = await key_home.saved_key(session, place, family.key)
+        ask = await key_home.decided(session, place)
+        found = await key_home.saved_key(session, ask, family.key)
     if isinstance(found, NoKey):
         raise ToolError(no_key(family, place, found))
-    return Use(place, found)
+    return Use(place, found, ask)
 
 
 def _shown_as_sent(tool: str, arguments: Mapping[str, object]) -> None:

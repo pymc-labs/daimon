@@ -216,6 +216,25 @@ async def key_home(session: AsyncSession, tenant_id: uuid.UUID) -> KeyHome:
     return AGENT_KEY_HOME
 
 
+async def decided(session: AsyncSession, ask: KeyAsk) -> KeyAsk:
+    """`ask` with its Spaces decision made, for a call that reads its key more than once
+    (the read, then a renewal's read and write): pass it to `saved_key` and `replace_key`
+    in place of `ask`, and the decision is made here once instead of on every read.
+
+    Where the Spaces home answers (`key_home`), it is the place that home decides
+    (`space_access.decided_place`), which the home then reads as it is. Anywhere else, or
+    for a place Daimon could not establish, it is `ask` unchanged, and each read answers
+    exactly as it would for `ask`."""
+    from daimon.core import space_access
+
+    if not ask.known:
+        return ask
+    if not isinstance(await key_home(session, ask.tenant_id), space_access.SpaceKeyHome):
+        return ask
+    place = await space_access.decided_place(session, ask)
+    return ask if place is None else place
+
+
 async def saved_integrations(session: AsyncSession, ask: KeyAsk) -> frozenset[str]:
     """The integrations with a key in reach of `ask`, from the home that answers. None for
     an unknown place."""
@@ -290,7 +309,7 @@ async def workspace_page_key(
 
     - The key saved in the workspace's own Space, when there is one.
     - Else the key of the one Space that holds one. Keys in several Spaces for the same
-      page (`history_copy.page_of`) are one page: the key of the Space with the lowest id
+      page (`token_renewal.linkedin_page`) are one page: the key of the Space with the lowest id
       is used, so every pass reads, and renews, the same one.
     - `"two_pages"`: Spaces hold keys for different pages, or a key whose page can't be
       read beside a key for a page.
@@ -298,8 +317,8 @@ async def workspace_page_key(
 
     A key that can't be opened comes back with no values: its page can't be read."""
     from daimon.core import space_access
-    from daimon.core.history_copy import page_of
     from daimon.core.stores import space_keys
+    from daimon.core.token_renewal import linkedin_page
 
     spaces = await space_access.load_spaces(session, tenant_id, on=True)
     live = {*spaces.named.values(), *spaces.pinned.values()}
@@ -313,7 +332,7 @@ async def workspace_page_key(
         return keys[spaces.workspace]
     if not keys:
         return "no_key"
-    pages = {page_of(key.values) for key in keys.values()}
+    pages = {linkedin_page(key.values) for key in keys.values()}
     if len(pages) > 1:
         return "two_pages"
     return keys[min(keys)]
