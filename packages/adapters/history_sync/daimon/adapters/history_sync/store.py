@@ -55,6 +55,80 @@ class ChatMessage:
     thread_type: int | None
 
 
+MEETINGS = "meetings"
+"""The meeting recorder's origin in the store."""
+PART_CHARS = 1000
+"""About how long one searched part of a meeting is: whole lines, cut at this length. A
+line longer than a part is first cut at a sentence's or a word's end (`cut_lines`)."""
+
+
+def meetings_unit(collection: str) -> str:
+    """The store's unit of a recorder collection: who may read a meeting follows it."""
+    return f"{MEETINGS}:{collection}"
+
+
+@dataclass(frozen=True, slots=True)
+class Meeting:
+    """One meeting of a recorder collection, as the store keeps it."""
+
+    id: str
+    """The recorder's id of the meeting."""
+    collection: str
+    title: str
+    at: datetime
+    people: tuple[tuple[str, str], ...]
+    """Who the recorder lists for it: (person key `email::<address>`, name)."""
+    lines: tuple[tuple[str, str], ...]
+    """Its notes and transcript, in order: (speaker, text); notes have no speaker."""
+
+
+@dataclass(frozen=True, slots=True)
+class Stored:
+    """What the store keeps of one meeting the recorder lists."""
+
+    collection: str | None
+    """The collection it is stored under; None for one an erasure keeps out whole."""
+    read_at: datetime | None
+    """When it was last read from the recorder."""
+
+    @property
+    def erased(self) -> bool:
+        return self.collection is None
+
+
+def cut_lines(lines: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    """`lines` with each one too long for a part cut into pieces that fit, each with its
+    speaker: at the last sentence's end in the piece, else its last space, else anywhere."""
+    out: list[tuple[str, str]] = []
+    for speaker, line in lines:
+        room = max(PART_CHARS - len(speaker) - 2, 100)
+        rest = line
+        while len(rest) > room:
+            head = rest[:room]
+            at = max(head.rfind(mark) for mark in (". ", "! ", "? ", "\n"))
+            if at < room // 2:
+                at = head.rfind(" ")
+            at = at + 1 if at >= room // 2 else room
+            out.append((speaker, rest[:at].rstrip()))
+            rest = rest[at:].lstrip()
+        if rest or not line:
+            out.append((speaker, rest))
+    return out
+
+
+def meeting_parts(lines: Sequence[tuple[str, str]]) -> list[int]:
+    """Which part each of `lines` (already cut, `cut_lines`) goes in: whole lines, a part
+    ending once it holds about `PART_CHARS` characters."""
+    parts: list[int] = []
+    part, size = 0, 0
+    for speaker, line in lines:
+        if size and size + len(speaker) + len(line) > PART_CHARS:
+            part, size = part + 1, 0
+        parts.append(part)
+        size += len(speaker) + len(line) + 2
+    return parts
+
+
 def writer_engine(url: str) -> AsyncEngine:
     """The engine of the worker's own login. Unpooled, so closing a connection ends its
     session and a pass's lock never outlives it. Its errors never carry the values bound to
@@ -336,6 +410,119 @@ class Writer:
                     "note": note,
                 },
             )
+
+    # ---- meetings -----------------------------------------------------------------------
+
+    async def put_meeting(self, meeting: Meeting) -> bool:
+        """Store one meeting of a collection whole, replacing what was stored of it (in this
+        or another collection); whether the store changed. Its parts are rebuilt by
+        `rebuild`. An erasure recorded for the meeting is applied first: the erased person's
+        lines and name never land, or the meeting is not stored at all."""
+        stamp = await self.stamp()
+        lines = cut_lines(meeting.lines)
+        async with self._conn.begin():
+            return bool(
+                (
+                    await self._conn.execute(
+                        text(
+                            f"SELECT {self._s}.put_meeting(CAST(:t AS uuid), :id, :collection,"
+                            " :title, :at, CAST(:keys AS text[]), CAST(:names AS text[]),"
+                            " CAST(:speakers AS text[]), CAST(:lines AS text[]),"
+                            " CAST(:parts AS integer[]), :stamp)"
+                        ),
+                        {
+                            "t": self.tenant_id,
+                            "id": meeting.id,
+                            "collection": meeting.collection,
+                            "title": meeting.title,
+                            "at": meeting.at,
+                            "keys": [k for k, _ in meeting.people],
+                            "names": [n for _, n in meeting.people],
+                            "speakers": [s for s, _ in lines],
+                            "lines": [line for _, line in lines],
+                            "parts": meeting_parts(lines),
+                            "stamp": stamp,
+                        },
+                    )
+                ).scalar_one()
+            )
+
+    async def drop_meeting(self, meeting_id: str) -> bool:
+        """A meeting deleted or withdrawn at the recorder, or in no collection a Space
+        holds: removed with its parts; whether one was stored."""
+        return bool(
+            await self._call(f"SELECT {self._s}.drop_meeting(CAST(:t AS uuid), :id)", id=meeting_id)
+        )
+
+    async def stored_meetings(self, meeting_ids: Sequence[str]) -> dict[str, Stored]:
+        """Of `meeting_ids`, the stored ones and those an erasure keeps out whole."""
+        async with self._conn.begin():
+            rows = await self._conn.execute(
+                text(
+                    f"SELECT id, collection, read_at FROM {self._s}.stored_meetings("
+                    "CAST(:t AS uuid), CAST(:ids AS text[])) ORDER BY erased"
+                ),
+                {"t": self.tenant_id, "ids": list(meeting_ids)},
+            )
+            found: dict[str, Stored] = {}
+            for meeting, collection, read_at in rows:
+                found[meeting] = Stored(collection, read_at)
+            return found
+
+    async def meeting_units(self) -> list[str]:
+        """The collections the store keeps a copy of, by unit (`meetings_unit`)."""
+        async with self._conn.begin():
+            rows = await self._conn.execute(
+                text(f"SELECT unit FROM {self._s}.meeting_units(CAST(:t AS uuid))"),
+                {"t": self.tenant_id},
+            )
+            return [row[0] for row in rows]
+
+    async def listed(self, collection: str, meeting_ids: Sequence[str]) -> None:
+        """Meetings the recorder's whole listing under way showed in `collection`, kept
+        across passes until the listing ends (`sweep`)."""
+        await self._call(
+            f"SELECT {self._s}.put_listed(CAST(:t AS uuid), :unit, CAST(:ids AS text[]))",
+            unit=meetings_unit(collection),
+            ids=list(meeting_ids),
+        )
+
+    async def sweep(self, collection: str) -> int:
+        """The recorder's whole listing ended: the stored meetings of `collection` it did not
+        show are removed (deleted, withdrawn or moved out at the recorder); how many."""
+        return await self._call(
+            f"SELECT {self._s}.sweep_listed(CAST(:t AS uuid), :unit)",
+            unit=meetings_unit(collection),
+        )
+
+    async def put_collections(self, names: Mapping[str, str]) -> None:
+        """The recorder's collections as its last listing showed them, by id with names."""
+        await self._call(
+            f"SELECT {self._s}.put_collections(CAST(:t AS uuid), CAST(:ids AS text[]),"
+            " CAST(:names AS text[]))",
+            ids=list(names),
+            names=list(names.values()),
+        )
+
+    async def meeting_changes(self, limit: int) -> list[tuple[str, str, datetime]]:
+        """Unread deliveries of the recorder's webhook (`note_meeting`), oldest first, at
+        most `limit`: (delivery, meeting, when it came)."""
+        async with self._conn.begin():
+            rows = await self._conn.execute(
+                text(
+                    f"SELECT delivery, meeting, received_at FROM {self._s}.meeting_changes("
+                    "CAST(:t AS uuid), :n)"
+                ),
+                {"t": self.tenant_id, "n": limit},
+            )
+            return [(delivery, meeting, at) for delivery, meeting, at in rows]
+
+    async def changes_read(self, deliveries: Sequence[str]) -> None:
+        """These deliveries were dealt with: exactly these, never one taken after them."""
+        await self._call(
+            f"SELECT {self._s}.changes_read(CAST(:t AS uuid), CAST(:ids AS text[]))",
+            ids=list(deliveries),
+        )
 
 
 @asynccontextmanager

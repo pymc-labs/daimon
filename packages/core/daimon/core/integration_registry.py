@@ -108,6 +108,14 @@ REGISTRY: Final[tuple[Integration, ...]] = (
     Integration("spend", tools=frozenset({"spend_report", "spend_keys"})),
 )
 BY_KEY: Final[Mapping[str, Integration]] = MappingProxyType({i.key: i for i in REGISTRY})
+COPY_KEYS: Final[frozenset[str]] = frozenset({"meetings"})
+"""Keys the history copy holds for a whole workspace, never for a call: `meetings`, the
+workspace's sign-in to the meeting recorder with its webhook signing secret. Each is kept at
+an integration's address (`daimon:integration/<key>`), so every tool server's read, mirror
+and renewal leaves it out, but none is an integration: no Space attaches it, no tool lists
+or calls with it, and a call's key read never reaches it (`stores.space_keys` refuses the
+name there). Only `key_home.copy_key` and `key_home.replace_copy_key` read and write one."""
+assert not COPY_KEYS & BY_KEY.keys(), "a copy's key is never an integration"
 TOOLS: Final[frozenset[str]] = frozenset[str]().union(*(i.tools for i in REGISTRY))
 INTEGRATION_OF: Final[Mapping[str, str]] = MappingProxyType(
     {tool: i.key for i in REGISTRY for tool in i.tools}

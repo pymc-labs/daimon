@@ -329,6 +329,118 @@ async def save_own_sign_in(
     )
 
 
+def copy_key_target(name: str) -> str:
+    """The one address a key the history copy holds is kept at (`integration_registry.
+    COPY_KEYS`), exactly `daimon:integration/<name>`; raises `UnknownIntegration` for any
+    other name, an integration's included."""
+    from daimon.core.integration_registry import BY_KEY, COPY_KEYS
+
+    if name not in COPY_KEYS or name in BY_KEY:
+        raise UnknownIntegration()
+    return INTEGRATION_TARGET + name
+
+
+def _copy_row(tenant_id: uuid.UUID, target: str) -> tuple[ColumnElement[bool], ...]:
+    """The workspace's own row for a copy's key: its id where an agent's would be, beside no
+    Space, so no place's read of a Space's keys reaches it."""
+    return (
+        AgentMcpCredential.tenant_id == tenant_id,
+        AgentMcpCredential.agent_id == tenant_id,
+        AgentMcpCredential.space_id.is_(None),
+        AgentMcpCredential.mcp_server_url == target,
+    )
+
+
+async def read_copy_key(
+    session: AsyncSession, *, tenant_id: uuid.UUID, name: str
+) -> tuple[Mapping[str, Any], str] | None:
+    """The workspace's key `name` that the history copy holds, opened, with its version;
+    None when none is saved or it can't be opened."""
+    target = copy_key_target(name)
+    cipher = _cipher(session)
+    if cipher is None:
+        return None
+    row = (
+        await session.execute(
+            select(
+                AgentMcpCredential.id,
+                AgentMcpCredential.updated_at,
+                AgentMcpCredential.encrypted_token,
+            ).where(*_copy_row(tenant_id, target))
+        )
+    ).first()
+    if row is None:
+        return None
+    version = f"{row.id}@{row.updated_at.isoformat()}"
+    try:
+        return _key_values(cipher, row.encrypted_token), version
+    except (InvalidToken, ValueError):
+        log.warning("space_keys.unreadable", version=version)
+        return None
+
+
+async def replace_copy_key(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    version: str,
+    values: Mapping[str, Any],
+) -> bool:
+    """Write `values` over the workspace's key `name` only while it is still the copy
+    `version` names (compare and swap, one statement); False when another write won."""
+    target = copy_key_target(name)
+    found = _where(version)
+    cipher = _cipher(session)
+    if found is None or found[0] or cipher is None:
+        return False
+    _, row_id, when = found
+    stmt = (
+        update(AgentMcpCredential)
+        .where(
+            AgentMcpCredential.id == row_id,
+            AgentMcpCredential.updated_at == when,
+            *_copy_row(tenant_id, target),
+        )
+        .values(
+            encrypted_token=encrypt_token(cipher, json.dumps(dict(values))),
+            updated_at=_next_stamp(AgentMcpCredential.updated_at),
+        )
+        .returning(AgentMcpCredential.id)
+    )
+    return (await session.execute(stmt)).first() is not None
+
+
+async def save_copy_key(
+    session: AsyncSession, *, tenant_id: uuid.UUID, name: str, values: Mapping[str, Any]
+) -> None:
+    """Save the workspace's key `name` that the history copy holds, replacing the one saved.
+    Raises for a name that is not a copy's key, or with no encryption key set. Does not
+    authorize: its writer checks that an admin may save it."""
+    target = copy_key_target(name)
+    cipher = _cipher(session)
+    if cipher is None:
+        raise ValueError("no encryption key is set, so no key can be saved")
+    encrypted = encrypt_token(cipher, json.dumps(dict(values)))
+    await session.execute(
+        pg_insert(AgentMcpCredential)
+        .values(
+            tenant_id=tenant_id,
+            agent_id=tenant_id,
+            space_id=None,
+            mcp_server_url=target,
+            encrypted_token=encrypted,
+        )
+        .on_conflict_do_update(
+            constraint="uq_agent_mcp_credentials_tenant_agent_url",
+            set_={
+                "encrypted_token": encrypted,
+                "updated_at": _next_stamp(AgentMcpCredential.updated_at),
+            },
+        )
+    )
+
+
 def _agent_beside(space_id: uuid.UUID) -> ColumnElement[uuid.UUID]:
     """The agent key beside the Space while both live, as `agent_of_space` fills it for a
     writer that names only the Space: the Space's agent, or the Space's own id."""
@@ -338,9 +450,13 @@ def _agent_beside(space_id: uuid.UUID) -> ColumnElement[uuid.UUID]:
 
 __all__ = [
     "UnknownIntegration",
+    "copy_key_target",
     "integration_target",
+    "read_copy_key",
     "read_values",
+    "replace_copy_key",
     "replace_values",
+    "save_copy_key",
     "save_own_sign_in",
     "save_shared_key",
 ]

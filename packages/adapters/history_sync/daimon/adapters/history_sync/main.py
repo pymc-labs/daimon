@@ -18,6 +18,7 @@ from datetime import timedelta
 import httpx
 import structlog
 from daimon.adapters.history_sync.discord_source import DiscordReader
+from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import writer_engine
 from daimon.adapters.history_sync.worker import HistorySync
 from daimon.core.config import Settings, load_settings
@@ -102,6 +103,16 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
         allow_plaintext=settings.crypto.allow_plaintext,
     )
+    recorder_http = None
+    recorders = None
+    if sync.recorder_url.strip():
+        recorder_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.recorder_timeout_s))
+        recorders = Recorders(
+            sessions,
+            recorder_http,
+            url=sync.recorder_url.strip(),
+            timeout_s=sync.recorder_timeout_s,
+        )
     worker = HistorySync(
         sessions,
         writer,
@@ -112,6 +123,9 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         recheck=timedelta(hours=sync.recheck_hours),
         recheck_pages=sync.recheck_pages_per_room,
         sweep_pages=sync.sweep_pages_per_room,
+        recorder=recorders,
+        meeting_pages=sync.meeting_pages_per_pass,
+        meeting_reads=sync.meeting_reads_per_pass,
         embedder=None
         if key is None or meaning is None
         else Embedder(key.get_secret_value(), client=meaning),
@@ -126,6 +140,8 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         await discord.aclose()
         if meaning is not None:
             await meaning.aclose()
+        if recorder_http is not None:
+            await recorder_http.aclose()
         await writer.dispose()
         await engine.dispose()
     return 0
