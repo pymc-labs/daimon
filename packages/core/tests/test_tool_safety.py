@@ -12,6 +12,7 @@ from daimon.core.tool_safety import (
     COMPUTE_APPROVAL_TOOLS,
     CONFIRMED_DAIMON_TOOLS,
     DAIMON_SERVER_NAME,
+    INTEGRATION_CONFIRMED_TOOLS,
     OPEN_TOOL_SAFETY,
     PUBLISH_TOOLS,
     WATCH_APPROVAL_TOOLS,
@@ -281,30 +282,33 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
         "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
         "configs": [
             {"name": name, "enabled": True, "permission_policy": {"type": "always_ask"}}
-            for name in (
-                "add_server_skill",
-                "add_skill",
-                "approve_reach",
-                "approve_server_skill_update",
-                "change_setting",
-                "change_workspace_settings",
-                "compute_extend_session",
-                "compute_launch_session",
-                "create_watch",
-                "delete_allowance",
-                "delete_post",
-                "remove_my_data",
-                "restore_library_skill_version",
-                "resume_watch",
-                "revert_agent",
-                "revoke_web_link",
-                "rotate_watch_key",
-                "set_agent_helpers",
-                "set_agent_owners",
-                "set_agent_web_access",
-                "start_long_job",
-                "update_watch",
-                "update_web_person",
+            for name in sorted(
+                (
+                    *INTEGRATION_CONFIRMED_TOOLS,
+                    "add_server_skill",
+                    "add_skill",
+                    "approve_reach",
+                    "approve_server_skill_update",
+                    "change_setting",
+                    "change_workspace_settings",
+                    "compute_extend_session",
+                    "compute_launch_session",
+                    "create_watch",
+                    "delete_allowance",
+                    "delete_post",
+                    "remove_my_data",
+                    "restore_library_skill_version",
+                    "resume_watch",
+                    "revert_agent",
+                    "revoke_web_link",
+                    "rotate_watch_key",
+                    "set_agent_helpers",
+                    "set_agent_owners",
+                    "set_agent_web_access",
+                    "start_long_job",
+                    "update_watch",
+                    "update_web_person",
+                )
             )
         ],
     }, "Daimon confirms skill installation and standing watch authority"
@@ -454,6 +458,7 @@ def test_a_disabled_daimon_toolset_keeps_add_skill_disabled() -> None:
                 "start_long_job",
                 "update_watch",
                 *CARDED_TOOLS,
+                *INTEGRATION_CONFIRMED_TOOLS,
             )
         )
     ], "confirmation gates must not enable a disabled toolset"
@@ -796,6 +801,7 @@ def test_a_daimon_rule_makes_call_tool_and_the_named_tool_ask() -> None:
         "start_long_job",
         "update_watch",
         *CARDED_TOOLS,
+        *INTEGRATION_CONFIRMED_TOOLS,
     }
     assert has_confirmation_gate(out, tool_name="call_tool")
     assert not has_confirmation_gate(out, tool_name="search_tools"), "search never asks"
@@ -828,6 +834,7 @@ def test_a_rule_naming_a_confirmed_tool_does_not_duplicate_its_config() -> None:
             "start_long_job",
             "update_watch",
             *CARDED_TOOLS,
+            *INTEGRATION_CONFIRMED_TOOLS,
         ]
     )
 
@@ -887,6 +894,7 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             "start_long_job",
             "update_watch",
             *CARDED_TOOLS,
+            *INTEGRATION_CONFIRMED_TOOLS,
         ]
     )
     both = session_tools_for_policy(
@@ -912,6 +920,7 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             "start_long_job",
             "update_watch",
             *CARDED_TOOLS,
+            *INTEGRATION_CONFIRMED_TOOLS,
         ]
     )
 

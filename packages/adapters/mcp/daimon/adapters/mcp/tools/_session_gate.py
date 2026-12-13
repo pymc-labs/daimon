@@ -30,6 +30,7 @@ from daimon.core.confirmation import (
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_toolset
+from daimon.core.integration_registry import TOOLS as INTEGRATION_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_personal_servers import visible_tools
 from daimon.core.mux_backend import resource_scope
@@ -253,7 +254,8 @@ async def _recorded_as_gated(
     A session bound before `update_watch` was gated proves every other card it
     gated, never an edit. Likewise one bound before `CARDED_TOOLS` proves the
     other cards, never a carded tool, and one bound before the server skill
-    tools were gated proves every card but theirs.
+    tools were gated proves every card but theirs, and one bound before the built-in
+    integrations existed proves every card but theirs.
     """
     recorded = live.effective_config
     if recorded is None:
@@ -353,10 +355,6 @@ async def _recorded_as_gated_for(
         before_pin_set,
         before_pin_clear,
     )
-    # A bind from before the built-in integrations' writes asked holds none of them gated;
-    # it proves only a call to some other tool.
-    if INTEGRATION_CONFIRMED_TOOLS and tool_name not in INTEGRATION_CONFIRMED_TOOLS:
-        candidates += tuple(candidate - INTEGRATION_CONFIRMED_TOOLS for candidate in candidates)
     # A bind from before the thread pick asked holds only the agent switch gated, and one
     # from while provider moves applied at once holds neither; each still proves every
     # other card it gated.
@@ -374,12 +372,24 @@ async def _recorded_as_gated_for(
     # neither, and no older one authorizes a delete.
     carded = frozenset(CARDED_TOOLS)
     pre_carded_ok = tool_name not in carded
+    # A bind from before the built-in integrations existed names none of their tools: not
+    # their writes on `always_ask`, nor the tools a switch below On turns off. Such a
+    # template proves only a call to some other tool, never an integration's.
+    pre_integrations_ok = bool(INTEGRATION_TOOLS) and tool_name not in INTEGRATION_TOOLS
     # A session with skills keeps read on; one bound before that rule had it stripped.
     skill_variants = dict.fromkeys((snapshot_has_skills(recorded), False))
     every_turn = REACH_APPROVAL_TOOLS | DELETE_APPROVAL_TOOLS
-    for confirmed_tools, pre_watch, pre_gates, pre_carded, pre_skills in dict.fromkeys(
+    for (
+        confirmed_tools,
+        pre_watch,
+        pre_gates,
+        pre_carded,
+        pre_skills,
+        pre_integrations,
+    ) in dict.fromkeys(
         (
             (candidate - carded if pre_carded else candidate)
+            - (INTEGRATION_CONFIRMED_TOOLS if pre_integrations else frozenset[str]())
             | lead_tools
             | watch_tools
             | reach_tools,
@@ -387,10 +397,13 @@ async def _recorded_as_gated_for(
             every_turn - reach_tools,
             pre_carded,
             pre_skills,
+            pre_integrations,
         )
         for candidate in candidates
         for pre_carded in (False, True)
         if pre_carded_ok or not pre_carded
+        for pre_integrations in (False, True)
+        if pre_integrations_ok or not pre_integrations
         for pre_skills in (False, True)
         if tool_name not in _SERVER_SKILL_TOOLS or not pre_skills
         for watch_tools in (
@@ -434,11 +447,13 @@ async def _recorded_as_gated_for(
                     | pre_gates
                     | (carded if pre_carded else frozenset[str]())
                     | (_SERVER_SKILL_TOOLS if pre_skills else frozenset[str]())
+                    | (INTEGRATION_TOOLS if pre_integrations else frozenset[str]())
                 )
                 if stripped:
                     # Policy-on sessions add these gates implicitly too. Rebuild the exact
                     # older template for other actions only; no old hash can authorize
-                    # watch enrollment, rotation, a carded tool or a reach approval.
+                    # watch enrollment, rotation, a carded tool, a reach approval or an
+                    # integration's tool.
                     tools = _without_configs(tools, stripped)
                 if hash_tools(tools) == recorded.tools_sha256 and has_confirmation_gate(
                     [tool.model_dump(mode="json") for tool in tools], tool_name=tool_name

@@ -849,3 +849,118 @@ async def test_a_session_bound_without_the_identity_servers_still_proves_its_car
 
     assert await proven(stripped), "bound without the identity servers"
     assert await proven(agent), "bound with them, as before"
+
+
+_OFF_HERE = SessionToolset(off_capabilities=frozenset({"builtin_integrations"}))
+
+
+def _turn_template(
+    policy: ToolSafetyPolicy, toolset: SessionToolset, *, publishing: bool = False
+) -> list[dict[str, Any]]:
+    """The tools a chat turn binds today: the turn's own confirmed set, at `toolset`."""
+    from daimon.core.confirmation import confirmed_tools_for_turn
+
+    deps = SimpleNamespace(
+        backend_selection_enabled=False, microsoft_send=False, tool_safety=policy
+    )
+    tools = session_tools(
+        AGENT,
+        frozenset[str](),
+        tool_safety=policy,
+        public_url="https://mcp.example/mcp",
+        asks_before_publishing=publishing,
+        confirmed_tools=confirmed_tools_for_turn(cast(Any, deps)),
+        toolset=toolset,
+    )
+    return [tool.model_dump(mode="json") for tool in tools]
+
+
+def _named_none_of(tools: list[dict[str, Any]], names: frozenset[str]) -> list[dict[str, Any]]:
+    """`tools` with no Daimon config naming any of `names`: a template from before they existed."""
+    return [
+        {**tool, "configs": [c for c in tool.get("configs") or [] if c["name"] not in names]}
+        if tool.get("mcp_server_name") == "daimon-mcp"
+        else tool
+        for tool in tools
+    ]
+
+
+@pytest.mark.parametrize("policy_enabled", [False, True], ids=["safety-off", "safety-on"])
+@pytest.mark.parametrize("switch", ["off", "on"])
+@pytest.mark.parametrize(
+    ("shape", "asked", "proven"),
+    [
+        # Today's bind, at the switch's value: every card it holds is proven. Below On the
+        # write is off and still asking; the server refuses its call before any card.
+        ("today", "delete_post", True),
+        ("today", "dub_create", True),
+        # Bound before the built-in integrations existed: every other card, never theirs.
+        ("before integrations", "delete_post", True),
+        ("before integrations", "dub_create", False),
+        # A template no release ever sent: nothing.
+        ("unknown: a card missing", "delete_post", False),
+        ("unknown: an extra tool asking", "delete_post", False),
+    ],
+)
+async def test_a_bind_before_the_integrations_proves_every_card_but_theirs(
+    monkeypatch: pytest.MonkeyPatch,
+    policy_enabled: bool,
+    switch: str,
+    shape: str,
+    asked: str,
+    proven: bool,
+) -> None:
+    """Through `_recorded_as_gated` with the place's toolsets as a live session has them: a
+    switch below On hides the integrations' tools (`hidden_daimon_tools`), On asks on their
+    writes as a new conversation does. The older shapes combined with this one are the
+    literal templates above, none of which names an integration's tool."""
+    from daimon.core.integration_registry import TOOLS
+
+    policy = ToolSafetyPolicy(enabled=policy_enabled)
+    runtime = _runtime()
+    runtime.settings.tool_safety = policy
+    monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset()))
+    here = _OFF_HERE if switch == "off" else DEFAULT_TOOLSET
+    monkeypatch.setattr(
+        _session_gate, "_candidate_toolsets", AsyncMock(return_value=[DEFAULT_TOOLSET, here])
+    )
+    today = _turn_template(policy, here)
+    recorded = {
+        "today": today,
+        "before integrations": _named_none_of(today, TOOLS),
+        "unknown: a card missing": _named_none_of(today, frozenset({"delete_post"})),
+        "unknown: an extra tool asking": [
+            {
+                **tool,
+                "configs": [
+                    *(tool.get("configs") or []),
+                    {
+                        "name": "list_agents",
+                        "enabled": True,
+                        "permission_policy": {"type": "always_ask"},
+                    },
+                ],
+            }
+            if tool.get("mcp_server_name") == "daimon-mcp"
+            else tool
+            for tool in _named_none_of(today, TOOLS)
+        ],
+    }[shape]
+    if switch == "off" and shape == "today":
+        assert {c["name"]: c["enabled"] for t in today for c in t.get("configs") or [] if c["name"] in TOOLS} == dict.fromkeys(TOOLS, False), "Off offers none of them"  # fmt: skip
+    live = SimpleNamespace(
+        effective_config=SimpleNamespace(
+            skills_sha256=NO_SKILLS, tools_sha256=hash_tools(ma_agent(tools=recorded).tools)
+        )
+    )
+    assert (
+        await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
+            runtime,
+            AUTH,
+            cast(Any, live),
+            tool_name=asked,
+            ma_agent_id="agent",
+            reported_tools_sha256=hash_tools(AGENT.tools),
+        )
+        is proven
+    ), f"{shape} asking {asked}"

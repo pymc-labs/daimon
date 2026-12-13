@@ -23,7 +23,12 @@ from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.config import McpSettings
 from daimon.core.headless_runner import run_turn
 from daimon.core.sessions import create_session
-from daimon.core.tool_safety import CARDED_TOOLS, OPEN_TOOL_SAFETY, ToolSafetyPolicy
+from daimon.core.tool_safety import (
+    CARDED_TOOLS,
+    INTEGRATION_CONFIRMED_TOOLS,
+    OPEN_TOOL_SAFETY,
+    ToolSafetyPolicy,
+)
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.ma_models import (
     ma_agent,
@@ -572,6 +577,7 @@ async def test_a_session_for_an_agent_with_daimon_rules_asks_on_call_tool_and_th
             "start_long_job",
             "update_watch",
             *CARDED_TOOLS,
+            *INTEGRATION_CONFIRMED_TOOLS,
         ]
     ), "the rule's tool, the proxy, the standing actions and the carded tools ask"
 
@@ -599,6 +605,7 @@ async def test_a_session_for_an_agent_without_daimon_rules_is_exactly_as_before(
             "start_long_job",
             "update_watch",
             *CARDED_TOOLS,
+            *INTEGRATION_CONFIRMED_TOOLS,
         ]
     ), "only the standing and carded tools are configured"
 

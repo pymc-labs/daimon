@@ -1,0 +1,125 @@
+{
+  "description": [
+    "Make a new Dub short link, with UTM values and tags if given: a public redirect",
+    "anyone with it can follow. Each one waits for approval first. There is no tool to",
+    "change a link afterwards, so settle the values before making several. After an",
+    "error, call dub_links with search set to the URL or slug before trying again: the",
+    "link may already exist."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "comments": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "A note on the link for the team."
+      },
+      "domain": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The short domain; the team's default when left out."
+      },
+      "key": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The slug, such as my-campaign; random when left out."
+      },
+      "tag_names": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Tag names, comma-separated. Each must already exist in Dub; dub_links shows the tags in use."
+      },
+      "url": {
+        "description": "The destination URL to shorten.",
+        "type": "string"
+      },
+      "utm_campaign": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "utm_content": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "utm_medium": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "utm_source": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "utm_term": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "type": "object"
+  }
+}

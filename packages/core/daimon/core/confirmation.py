@@ -74,9 +74,11 @@ __all__ = [
     "ApprovedConfirmation",
     "ConfirmationHook",
     "ConfirmationPrompt",
+    "IntegrationCard",
     "ToolRuleCardReference",
     "ServerSkillUpdateCard",
     "PendingConfirmations",
+    "integration_card",
     "no_confirmation_surface",
     "prompt_for_tool_call",
 ]
@@ -777,6 +779,13 @@ def prompt_for_tool_call(
         denied_action = "Watch not changed"
         consequence = "Reports queued before the change are dropped."
         detail_lines = _watch_edit_lines(data)
+    elif own_server and (card := integration_card(call.tool_name, data)) is not None:
+        action = card.action
+        title = card.title
+        denied_action = card.denied_action
+        # The facts stay on the card: the person approves exactly these.
+        consequence = "\n".join((card.consequence, *card.facts))
+        detail_lines = card.facts
     else:
         verb = call.tool_name.replace("_", " ").capitalize()
         subject = title_value or name
@@ -796,6 +805,44 @@ def prompt_for_tool_call(
         # Every publish: a slug-only notebook re-upload can land on an existing
         # permanent or editable notebook, which the call's own flags don't show.
         lasting_public_link=publishing,
+    )
+
+
+@dataclass(frozen=True)
+class IntegrationCard:
+    """A built-in integration write's approval card, from its registry row."""
+
+    action: str
+    title: str
+    denied_action: str
+    consequence: str
+    facts: tuple[str, ...]
+    """One line per fact the decision needs, each `<label>: <value>`."""
+
+
+def integration_card(tool_name: str, data: Mapping[str, object]) -> IntegrationCard | None:
+    """The card for a built-in integration's write (`integration_registry.CARDS`); None for
+    any other tool. Every card path reads it here: the chat card (`prompt_for_tool_call`)
+    and the call card of a turn with none of its own (`host_calls`)."""
+    from daimon.core.integration_registry import CARDS
+
+    card = CARDS.get(tool_name)
+    if card is None:
+        return None
+    facts: list[str] = []
+    for fact in card.facts:
+        value = data.get(fact.field)
+        if value is None or value == "":
+            if fact.missing is not None:
+                facts.append(f"{fact.label}: {fact.missing}")
+            continue
+        facts.append(f"{fact.label}: {_clip_middle(_one_line(value), 160)}")
+    return IntegrationCard(
+        action=card.action,
+        title=f"{card.action}?",
+        denied_action=card.denied,
+        consequence=card.consequence,
+        facts=tuple(facts),
     )
 
 
