@@ -560,6 +560,32 @@ def _shown(
     )
 
 
+_STAGED: Final[Mapping[str, str]] = {"on": "On", "shadow": "Report only", "off": "Off"}
+
+
+def _staged(
+    key: str, name: str, doc: str, *, page: str, category: Category = "capabilities"
+) -> FeatureSpec:
+    """A staged switch: Off, then Report only, then On, for the whole server or one workspace.
+    Off by default and a server admin's call. Its tools (`daimon.core.staged_tools`) are offered
+    only at On (`hides_tools`); Report only works out what On would do and changes nothing.
+    `doc` stays a few words: the generated `docs/features.md` has a word budget."""
+    return FeatureSpec(
+        key=key,
+        name=name,
+        category=category,
+        effect="capability",
+        values=_STAGED,
+        default="off",
+        tiers=("deployment", "workspace"),
+        binds="session_mutable",
+        doc=doc,
+        page=page,
+        platforms=EVERY_PLATFORM,
+        authority=_SERVER_ADMIN,
+    )
+
+
 _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
     FeatureSpec(
         key="thread_naming",
@@ -869,6 +895,13 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=frozenset({"discord"}),
         authority=_SERVER_ADMIN,
         page="permissions.md#warn-about-outsiders",
+    ),
+    _staged(
+        "spaces",
+        "Spaces",
+        "Spaces scope answers.",
+        page="features.md#spaces",
+        category="guardrails",
     ),
 )
 
@@ -1352,6 +1385,12 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         requires=("microsoft_accounts",),
         page="teams.md#microsoft-account-optional",
     ),
+    _staged(
+        "builtin_integrations",
+        "Built-in integrations",
+        "Built-in integration tools.",
+        page="features.md#built-in-integrations",
+    ),
     FeatureSpec(
         key="thread_providers",
         name="Other providers per conversation",
@@ -1431,6 +1470,13 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "The agent can ask for access to GitHub repositories, connect an account and pick "
         "its working repository. Off removes those tools here.",
         page="github.md#connect-github",
+    ),
+    _staged(
+        "github_user_access",
+        "Personal GitHub access",
+        "Personal GitHub in private chats.",
+        page="features.md#personal-github-access",
+        category="guardrails",
     ),
     _capability(
         "lead_intake",
@@ -1779,6 +1825,12 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="context-providers.md#bind-a-provider",
+    ),
+    _staged(
+        "history_search",
+        "History search",
+        "Search copied history.",
+        page="features.md#history-search",
     ),
     FeatureSpec(
         key="history_depth",

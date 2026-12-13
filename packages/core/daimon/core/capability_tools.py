@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import Final
 
+from daimon.core.staged_tools.builtin_integrations import BUILTIN_INTEGRATION_TOOLS
+from daimon.core.staged_tools.github_user_access import GITHUB_USER_ACCESS_TOOLS
+from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
+from daimon.core.staged_tools.spaces import SPACES_TOOLS
+
 WORKFLOW_AUTHORING_TOOLS: Final = frozenset(
     {
         "list_workflows",
@@ -86,6 +91,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     "report_publish": frozenset({"publish_report", "delete_report"}),
     "secret_sharing": frozenset({"share_secret_with"}),
     "media": frozenset({"fetch_youtube_transcript"}),
+    "history_search": HISTORY_SEARCH_TOOLS,
     "microsoft_365": frozenset(
         {
             "connect_microsoft",
@@ -95,6 +101,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "microsoft_send",
         }
     ),
+    "builtin_integrations": BUILTIN_INTEGRATION_TOOLS,
     "github": frozenset(
         {
             "github_connect",
@@ -104,6 +111,8 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "set_working_repo",
         }
     ),
+    "github_user_access": GITHUB_USER_ACCESS_TOOLS,
+    "spaces": SPACES_TOOLS,
     "lead_intake": frozenset(
         {
             "lead_intake_submit",
@@ -120,6 +129,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     ),
 }
 """Feature key to the tools it switches. Every one binds to the session, so a tier's Off takes
-the tools from the next message on; a test keeps these names equal to what the server registers."""
+the tools from the next message on; a test keeps these names equal to what the server registers.
+A staged switch's tools are named in its own module under `daimon.core.staged_tools`."""
 
 CAPABILITY_KEYS: Final[tuple[str, ...]] = tuple(CAPABILITY_TOOLS)
