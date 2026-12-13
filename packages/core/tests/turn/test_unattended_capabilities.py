@@ -17,6 +17,7 @@ import pytest
 from anthropic._models import construct_type  # pyright: ignore[reportPrivateImportUsage]
 from anthropic.types.beta import BetaManagedAgentsSession
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
+from daimon.core import space_reads
 from daimon.core.features.model_input import builtin_enabled
 from daimon.core.mux_backend import platform_scope
 from daimon.core.tool_safety import (
@@ -282,6 +283,7 @@ async def _drive(
                 tenant_id=None,
                 entry_point=entry_point,
                 routine_sandbox_tools=routine_sandbox_tools,
+                switch=space_reads.Switch(False),
             )
         ):
             result = await run_turn(
@@ -298,6 +300,8 @@ async def _drive(
                     public_url=public_url,
                     session_factory=None,
                     tenant_id=None,
+                    switch=space_reads.Switch(False),
+                    place=space_reads.nowhere(uuid.uuid4(), "a test with no workspace"),
                     entry_point=entry_point,
                     routine_sandbox_tools=routine_sandbox_tools,
                 ),
@@ -433,6 +437,8 @@ async def test_unattended_decider_always_refuses_builtins(
         public_url=None,
         session_factory=None,
         tenant_id=None,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(uuid.uuid4(), "a test with no workspace"),
         entry_point=entry_point,
     )
     decision = await posture.decide(
@@ -569,6 +575,7 @@ async def test_unknown_capability_is_refused_before_mutation(
             session_factory=None,
             tenant_id=None,
             entry_point=entry_point,
+            switch=space_reads.Switch(False),
         )
     update.assert_not_awaited()
 
@@ -589,6 +596,7 @@ async def test_skills_follow_the_entry_point_policy(
         session_factory=None,
         tenant_id=None,
         entry_point=entry_point,
+        switch=space_reads.Switch(False),
     )
     if ENTRY_POINT_POLICY[entry_point].allow_skills:
         await gate
@@ -615,6 +623,7 @@ async def test_a_session_with_skills_keeps_read_as_set_and_is_restored_with_it()
         _root_session(tools=stripped, skills=[_SKILL]),
         ToolSafetyPolicy(enabled=True),
         allow_skills=True,
+        switch=space_reads.Switch(False),
     )
     assert builtin_enabled(constrained.original.tools, SKILL_READER) is True, "restore keeps read"
     assert builtin_enabled(constrained.send.tools, SKILL_READER) is True
@@ -628,7 +637,9 @@ async def test_a_session_with_skills_keeps_read_as_set_and_is_restored_with_it()
     ]
     legacy = _root_session(tools=stripped_send, skills=[_SKILL])
     assert gated != legacy
-    again = await _constrain_capabilities(legacy, ToolSafetyPolicy(enabled=True), allow_skills=True)
+    again = await _constrain_capabilities(
+        legacy, ToolSafetyPolicy(enabled=True), allow_skills=True, switch=space_reads.Switch(False)
+    )
     assert again.changed, "a session lacking only read is updated"
     assert builtin_enabled(again.send.tools, SKILL_READER) is True
 
@@ -638,6 +649,7 @@ async def test_a_session_with_skills_keeps_read_as_set_and_is_restored_with_it()
         _root_session(tools=asking, skills=[_SKILL]),
         ToolSafetyPolicy(enabled=True),
         allow_skills=True,
+        switch=space_reads.Switch(False),
     )
     (read,) = [c for c in constrained.send.tools[0]["configs"] if c["name"] == SKILL_READER]
     assert read == {"name": "read", **ASK}, "an asking read keeps asking"
@@ -672,6 +684,7 @@ async def test_allowlist_keeps_only_named_tools_and_asks() -> None:
         session,
         ToolSafetyPolicy(enabled=True),
         tool_allowlist=frozenset({ServerTool("linear", "get_issue")}),
+        switch=space_reads.Switch(False),
     )
     tools = constrained.send.tools
     assert [t["type"] for t in tools] == ["agent_toolset_20260401", "mcp_toolset"]
@@ -732,6 +745,7 @@ async def test_allowlist_drops_management_endpoint_aliases(query: str) -> None:
         tool_allowlist=frozenset(
             {ServerTool("renamed", "get_agent"), ServerTool("daimon-mcp", "get_agent")}
         ),
+        switch=space_reads.Switch(False),
     )
     assert constrained.send.tools == []
     assert constrained.send.mcp_servers == []
@@ -785,7 +799,10 @@ async def test_a_server_name_with_a_slash_is_refused_before_mutation(
     monkeypatch.setattr(caps, "update_session_record", update)
     with pytest.raises(AdmissionDenied, match="backend_unsupported"):
         await _constrain_capabilities(
-            _bridged_session(), ToolSafetyPolicy(), tool_allowlist=allowlist
+            _bridged_session(),
+            ToolSafetyPolicy(),
+            tool_allowlist=allowlist,
+            switch=space_reads.Switch(False),
         )
     update.assert_not_awaited()
 
@@ -808,6 +825,7 @@ async def test_an_allowlist_pair_never_reaches_another_server() -> None:
         session,
         ToolSafetyPolicy(),
         tool_allowlist=frozenset({ServerTool("linear", "bridge/get_issue")}),
+        switch=space_reads.Switch(False),
     )
     [linear] = [t for t in constrained.send.tools if t["type"] == "mcp_toolset"]
     assert linear["mcp_server_name"] == "linear"
@@ -817,6 +835,7 @@ async def test_an_allowlist_pair_never_reaches_another_server() -> None:
             session,
             ToolSafetyPolicy(),
             tool_allowlist=frozenset({ServerTool("linear/bridge", "get_issue")}),
+            switch=space_reads.Switch(False),
         )
     posture = capability_posture(
         PolicyApproval(decide=AsyncMock(return_value=ToolConfirmationResult(allow=True))),
@@ -863,11 +882,14 @@ async def test_apply_invalidates_cached_tools_before_mutating(
         session_factory=None,
         tenant_id=None,
         entry_point="watch",
+        switch=space_reads.Switch(False),
     )
     assert order == ["update"]
     order.clear()
     session = _root_session()
-    constrained = await _constrain_capabilities(session, ToolSafetyPolicy(enabled=True))
+    constrained = await _constrain_capabilities(
+        session, ToolSafetyPolicy(enabled=True), switch=space_reads.Switch(False)
+    )
     await caps.apply_capabilities(
         MagicMock(), session, constrained, scope=_scope(), session_factory=factory
     )
@@ -903,7 +925,9 @@ async def test_a_restore_registered_between_invalidation_and_send_survives_a_fai
     monkeypatch.setattr(caps, "update_session_record", update)
     session = _root_session()
     original = caps.SessionToolConfig.of(session)
-    constrained = await _constrain_capabilities(session, ToolSafetyPolicy(enabled=True))
+    constrained = await _constrain_capabilities(
+        session, ToolSafetyPolicy(enabled=True), switch=space_reads.Switch(False)
+    )
     await caps.invalidate_cached_tools(session, constrained, session_factory=factory)
     order.append("register_restore")
     try:
@@ -1082,6 +1106,8 @@ async def test_every_retained_mcp_call_pauses_for_the_decider(
         public_url=public_url,
         session_factory=None,
         tenant_id=None,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(uuid.uuid4(), "a test with no workspace"),
         entry_point=entry_point,
     )
     daimon = await posture.decide(
@@ -1682,6 +1708,8 @@ async def test_long_job_policy_keeps_builtins_and_removes_all_mcp():
         public_url=None,
         session_factory=None,
         tenant_id=None,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(uuid.uuid4(), "a test with no workspace"),
         entry_point="long_job",
     )
     assert (
@@ -1775,6 +1803,7 @@ async def test_completion_allowlist_keeps_verified_daimon_reader_only():
         allow_builtins=False,
         allow_skills=True,
         tool_allowlist=frozenset({ServerTool("daimon-mcp", "get_long_job")}),
+        switch=space_reads.Switch(False),
     )
     assert [s["name"] for s in constrained.send.mcp_servers] == ["daimon-mcp"]
     [mcp] = [t for t in constrained.send.tools if t["type"] == "mcp_toolset"]

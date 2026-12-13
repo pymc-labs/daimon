@@ -38,12 +38,16 @@ sees only the tools tagged with its scopes.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from daimon.core.admin_actions import DelegatedAction, admin_for_action, is_personal_user_credential
 from daimon.core.channel_audience import AudienceMode
 from daimon.core.stores.domain import McpTokenKind, Role
 from daimon.core.turn_hold import TurnHold
+
+if TYPE_CHECKING:
+    from daimon.core.space_reads import Switch
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -113,6 +117,10 @@ class AuthIdentity:
     # Whether the caller's agent has Daimon's reshaped own tools (`daimon.core.own_tools`):
     # the agent of a chat or agent credential, read from its toolset; no agent, the older set.
     new_own_tools: bool = False
+    # This request's `spaces` switch (`daimon.core.space_reads.Switch`), set once by the
+    # identity middleware for the request and read by every check and tool it runs
+    # (`tools._call_place.switch_for`). None on an identity built outside a request.
+    spaces: Switch | None = field(default=None, compare=False, repr=False)
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (

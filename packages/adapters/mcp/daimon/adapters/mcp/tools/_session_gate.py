@@ -318,11 +318,15 @@ async def _recorded_as_gated_for(
     toolsets = await _candidate_toolsets(runtime, auth, live, agent)
     # The bind may have been made with other rules than today's, so both the
     # current set and none are tried; neither matching reads as not gated.
+    # Imported here: the call place module imports the channel policy, which imports this.
+    from daimon.adapters.mcp.tools._call_place import switch_for
+
     rule_tools = await daimon_rule_tools_for(
         runtime.session_factory,
         runtime.settings.tool_safety,
         tenant_id=auth.tenant_id,
         agent_id=agent.id,
+        switch=switch_for(runtime, auth),
     )
     selection = backend_selection_enabled(runtime.settings.turn)
     confirmed = (

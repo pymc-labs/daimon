@@ -1,0 +1,1973 @@
+"""Contract suite for `daimon.core.space_reads`, the one home of reads by place.
+
+Found from the code (AST): every use of a read keyed by the running agent is in the seam, is
+today's answer of the key home, is part of a listed read, keeps its agent key with a reason,
+or is in an area not yet routed, counted here. The scanner follows imports at any depth
+(`import a.b`, `from a import b`, relative imports), names rebound to a read or its module,
+and a read passed as a value; it scans the modules that define the reads too, and fails on
+`getattr` or `import_module` reaching these modules. Every read that has no place says why,
+and every place a rule read is given comes from a builder the suites below exercise.
+
+The rule reads, against the database:
+
+- Below On (Off, Report only, a switch that cannot be read), a read is the read by agent,
+  never asks the place, and issues no statement the read by agent did not.
+- Stage A: on the same rows, the read by agent and the read by place agree, on an open
+  workspace and through a named Space decided from stored facts (a room, a private place, a
+  routine's run).
+- No restriction a read by agent finds is lost On: for each kind of place a caller builds,
+  a deny and an ask on a room, a named Space and the workspace still hold, with the place
+  known, unknown, or its decision failing. The one difference, a workspace rule in a named
+  Space's room, is listed with its reason.
+- The workspace's deny on `daimon-mcp/*` holds in a named Space's room, for the turn's
+  lookup and the server's backstop.
+- A turn admitted below On keeps reading by agent, as its pause list was read; the server's
+  backstop reads the request's own switch, so the place's rules still decide its calls.
+"""
+
+from __future__ import annotations
+
+import ast
+import uuid
+from collections import Counter
+from collections.abc import AsyncIterator, Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from functools import cache
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+import pytest_asyncio
+import structlog
+from daimon.core import place_audience, space_reads
+from daimon.core._models import AgentToolRuleRecord, FeatureValue, Space
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_routine
+from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.spaces import OPEN_WORKSPACE, WORKSPACE, Audience, from_yaml_spaces
+from daimon.core.stores import agent_tool_rules, audience_facts
+from daimon.core.stores import discord_raw_facts as raw_facts
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.discord_raw_facts import ROLE, Channel, Member, Overwrite, RawFacts
+from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
+from daimon.core.stores.tenants import delete_tenant
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    RENAMED_DAIMON_TOOLS,
+    ResolvedAgentToolRule,
+    ToolCall,
+    ToolSafetyPolicy,
+)
+from daimon.core.turn.approvals import agent_rule_lookup, daimon_rule_tools_for
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+ROOT = Path(__file__).parents[3] / "packages"
+SEAM = "core/daimon/core/space_reads.py"
+
+#: The reads keyed by the running agent, by the module that defines them.
+OLD_READS: dict[str, frozenset[str]] = {
+    "daimon.core.stores.agent_mcp_credentials": frozenset(
+        {"list_credentials", "list_credentials_many", "list_credential_revisions"}
+    ),
+    "daimon.core.agent_mcp_credentials": frozenset(
+        {
+            "resolve_agent_mcp_credentials",
+            "resolve_hidden_mcp_server_names",
+            "sync_agent_mcp_credentials",
+            "sync_shared_mcp_credentials",
+            "resync_mounted_shared_vault",
+            "mirror_stored_credentials",
+        }
+    ),
+    "daimon.core.stores.agent_tool_rules": frozenset(
+        {
+            "list_rules",
+            "get_rule",
+            "get_for_call",
+            "deny_rules_for_trusted_tool",
+            "gate_rules_for_trusted_tool",
+            "list_channel_rule_history",
+            "daimon_rule_tools",
+        }
+    ),
+    "daimon.core.stores.github_access": frozenset(
+        {
+            "list_agent_grants",
+            "list_live_grant_repositories",
+            "repo_for_agent",
+            "list_agent_repos",
+            "active_grant_for_repo",
+        }
+    ),
+    "daimon.core.mcp_oauth.connector_tokens": frozenset({"connector_access_token"}),
+    "daimon.core.stores.agent_files": frozenset({"list_agent_files"}),
+}
+
+#: Routed: the reads that decide a tool call, found only in the seam.
+CALL_RULES = frozenset(
+    {
+        "get_for_call",
+        "daimon_rule_tools",
+        "deny_rules_for_trusted_tool",
+        "gate_rules_for_trusted_tool",
+    }
+)
+
+
+Site = tuple[str, str, str]
+"""(file under `packages/`, enclosing function, the read it calls)."""
+
+#: Today's answer of a port the Spaces build fills: asked only while the switch is not On.
+TODAYS_ANSWER: dict[Site, str] = {
+    ("core/daimon/core/key_home.py", "_AgentKeyHome.credential_urls", "list_credentials_many"): (
+        "the key home's answer by agent (`key_home.AGENT_KEY_HOME`)"
+    ),
+    ("core/daimon/core/key_home.py", "_AgentKeyHome.tool_rules", "list_rules"): (
+        "the key home's answer by agent (`key_home.AGENT_KEY_HOME`)"
+    ),
+}
+
+#: Reads that stay keyed by the agent, and why.
+KEEPS: dict[Site, str] = {
+    (
+        "adapters/mcp/daimon/adapters/mcp/tools/self_edit.py",
+        "_self_list_files_impl",
+        "list_agent_files",
+    ): ("an agent's own private notes belong to the agent, not to a place"),
+}
+
+#: Areas not yet routed through the seam, each site counted (the plan's 71 + 11 sites less
+#: the tool call rules, today's answer and the notes kept). A routed site leaves this table.
+NOT_YET_AREAS: dict[str, dict[Site, int]] = {
+    "keys and sign-ins": {
+        (
+            "core/daimon/core/agent_mcp_credentials.py",
+            "store_agent_mcp_token",
+            "list_credentials",
+        ): 1,
+        (
+            "core/daimon/core/turn/deps.py",
+            "build_turn_deps",
+            "resolve_agent_mcp_credentials",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/connector_relay.py",
+            "relay_token",
+            "connector_access_token",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/_session_gate.py",
+            "_recorded_as_gated_for",
+            "resolve_hidden_mcp_server_names",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py",
+            "_mirror_shared_mcp_tokens",
+            "sync_agent_mcp_credentials",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/skill_uploads.py",
+            "_load_mcp_skill",
+            "resolve_agent_mcp_credentials",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/watches.py",
+            "create_mcp_watch",
+            "resolve_hidden_mcp_server_names",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/watch_polling.py",
+            "authorize_source",
+            "resolve_hidden_mcp_server_names",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/watch_polling.py",
+            "poll_credential",
+            "list_credentials",
+        ): 1,
+        (
+            "core/daimon/core/agent_lifecycle.py",
+            "strip_credentialed_mcp_servers",
+            "list_credentials",
+        ): 1,
+        ("core/daimon/core/agent_view.py", "_listed_tools", "resolve_agent_mcp_credentials"): 1,
+        ("core/daimon/core/agent_view.py", "load_agent_facts", "list_credentials_many"): 1,
+        ("core/daimon/core/here_card.py", "load_here_card", "list_credentials"): 1,
+        ("core/daimon/core/mcp_attach.py", "decide_mcp_connect", "list_credentials"): 1,
+        (
+            "core/daimon/core/mcp_tool_annotations.py",
+            "agent_mcp_token_for._token_for",
+            "resolve_agent_mcp_credentials",
+        ): 1,
+        (
+            "core/daimon/core/session_preparation_stages.py",
+            "desired_snapshot_for",
+            "resolve_hidden_mcp_server_names",
+        ): 1,
+        (
+            "core/daimon/core/session_update_ops.py",
+            "apply_update_ops",
+            "resolve_hidden_mcp_server_names",
+        ): 1,
+        (
+            "core/daimon/core/session_update_ops.py",
+            "apply_update_ops",
+            "resync_mounted_shared_vault",
+        ): 1,
+        (
+            "core/daimon/core/session_update_ops.py",
+            "apply_update_ops",
+            "sync_agent_mcp_credentials",
+        ): 1,
+        ("core/daimon/core/sessions.py", "create_session", "mirror_stored_credentials"): 1,
+        ("core/daimon/core/sessions.py", "create_session", "resolve_hidden_mcp_server_names"): 1,
+        ("core/daimon/core/sessions.py", "create_session", "sync_shared_mcp_credentials"): 1,
+        (
+            "core/daimon/core/sessions.py",
+            "project_session_resources",
+            "list_credential_revisions",
+        ): 1,
+        (
+            "core/daimon/core/sessions.py",
+            "project_session_resources",
+            "resolve_hidden_mcp_server_names",
+        ): 1,
+        ("core/daimon/core/workflows/tool_client.py", "stored_credentials", "list_credentials"): 1,
+    },
+    "repository grants": {
+        (
+            "core/daimon/core/stores/github_access.py",
+            "repo_id_for_agent_removal",
+            "list_agent_repos",
+        ): 1,
+        (
+            "core/daimon/core/stores/github_access.py",
+            "repo_id_for_agent_removal",
+            "repo_for_agent",
+        ): 1,
+        ("core/daimon/core/stores/github_access.py", "set_working_repo", "repo_for_agent"): 1,
+        ("core/daimon/core/stores/github_access.py", "stage_grant", "list_agent_grants"): 1,
+        ("core/daimon/core/stores/github_access.py", "stage_grant", "repo_for_agent"): 2,
+        (
+            "adapters/cli/daimon/adapters/cli/commands/github.py",
+            "_run_grant_command._run",
+            "list_agent_grants",
+        ): 1,
+        (
+            "adapters/discord/daimon/adapters/discord/agent_setup/github_home.py",
+            "load_home",
+            "list_agent_repos",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py",
+            "_describe_agent_impl",
+            "list_live_grant_repositories",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/github_connect.py",
+            "_agent_has_repo",
+            "list_live_grant_repositories",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/github_connect.py",
+            "_github_connect_impl",
+            "list_agent_grants",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/github_requests.py",
+            "request_github_access_impl",
+            "list_agent_grants",
+        ): 1,
+        (
+            "core/daimon/core/agent_details.py",
+            "load_agent_details",
+            "list_live_grant_repositories",
+        ): 1,
+        ("core/daimon/core/agent_github.py", "_panel", "list_agent_repos"): 1,
+        ("core/daimon/core/agent_github.py", "_resync_one", "active_grant_for_repo"): 1,
+        ("core/daimon/core/github_app_session.py", "_current_app_access", "list_agent_grants"): 1,
+        (
+            "core/daimon/core/github_app_session.py",
+            "_declared_repositories",
+            "list_live_grant_repositories",
+        ): 1,
+        (
+            "core/daimon/core/github_app_session.py",
+            "effective_app_grant_view",
+            "list_live_grant_repositories",
+        ): 1,
+        (
+            "core/daimon/core/github_connect_flow.py",
+            "GitHubConnectFlow._confirm",
+            "list_agent_repos",
+        ): 1,
+        (
+            "core/daimon/core/github_connect_flow.py",
+            "GitHubConnectFlow._confirm_agent",
+            "list_agent_grants",
+        ): 1,
+        (
+            "core/daimon/core/github_connect_flow.py",
+            "GitHubConnectFlow._confirm_agent",
+            "list_agent_repos",
+        ): 1,
+        (
+            "core/daimon/core/github_connect_flow.py",
+            "GitHubConnectFlow._successful_view",
+            "list_agent_repos",
+        ): 1,
+        (
+            "core/daimon/core/github_repo_auth.py",
+            "mint_granted_skill_token",
+            "active_grant_for_repo",
+        ): 1,
+        (
+            "core/daimon/core/github_router_tokens.py",
+            "load_grant_view",
+            "list_live_grant_repositories",
+        ): 1,
+        (
+            "core/daimon/core/skill_sync/resync.py",
+            "resync_bound_repo.run",
+            "active_grant_for_repo",
+        ): 1,
+        ("core/daimon/core/stores/github_connect.py", "_drop_stale_grants", "repo_for_agent"): 1,
+        (
+            "core/daimon/core/stores/github_connect.py",
+            "_require_reassignment_admission",
+            "list_agent_grants",
+        ): 1,
+        (
+            "core/daimon/core/stores/github_connect.py",
+            "_require_reassignment_admission",
+            "repo_for_agent",
+        ): 1,
+        (
+            "core/daimon/core/stores/github_connect.py",
+            "activate_confirmed_agent",
+            "repo_for_agent",
+        ): 1,
+        ("core/daimon/core/stores/github_connect.py", "agent_repo_snapshot", "repo_for_agent"): 1,
+        ("core/daimon/core/stores/github_follow_org.py", "_follow_in_tenant", "repo_for_agent"): 1,
+        (
+            "core/daimon/core/stores/github_issued_tokens.py",
+            "session_installations_needing_rotation",
+            "list_live_grant_repositories",
+        ): 1,
+        (
+            "core/daimon/core/stores/github_panel_grants.py",
+            "load_grants_panel",
+            "list_agent_grants",
+        ): 1,
+        (
+            "core/daimon/core/stores/github_panel_grants.py",
+            "stage_panel_grant",
+            "repo_for_agent",
+        ): 1,
+    },
+    "the .env keys": {
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py",
+            "_list_agent_keys_impl",
+            "list_agent_files",
+        ): 1,
+        (
+            "adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py",
+            "_remove_agent_key_impl",
+            "list_agent_files",
+        ): 1,
+        ("core/daimon/core/agent_details.py", "load_agent_details", "list_agent_files"): 1,
+        ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): 1,
+        ("core/daimon/core/credential_submit.py", "apply_env_file_submit", "list_agent_files"): 1,
+        (
+            "core/daimon/core/session_preparation_stages.py",
+            "desired_snapshot_for",
+            "list_agent_files",
+        ): 1,
+        ("core/daimon/core/session_update_ops.py", "_replace_env_file", "list_agent_files"): 1,
+        ("core/daimon/core/turn/provider_env.py", "agent_env_file", "list_agent_files"): 1,
+        ("core/daimon/core/turn_keys.py", "list_mounted_key_names", "list_agent_files"): 1,
+        ("core/daimon/core/turn_keys.py", "list_turn_key_names", "list_agent_files"): 1,
+    },
+    "tool rule settings": {
+        (
+            "adapters/cli/daimon/adapters/cli/commands/agents.py",
+            "tool_rules_clear_command._run",
+            "get_rule",
+        ): 1,
+        (
+            "adapters/cli/daimon/adapters/cli/commands/agents.py",
+            "tool_rules_list_command._run",
+            "list_rules",
+        ): 1,
+        ("adapters/mcp/daimon/adapters/mcp/tools/agent_tool_rules.py", "_clear", "get_rule"): 1,
+        ("adapters/mcp/daimon/adapters/mcp/tools/agent_tool_rules.py", "_list", "list_rules"): 1,
+        (
+            "adapters/web/daimon/adapters/web/channel_settings.py",
+            "channel_settings_router.get_settings",
+            "list_rules",
+        ): 1,
+        (
+            "adapters/web/daimon/adapters/web/channels.py",
+            "channels_router.history",
+            "list_channel_rule_history",
+        ): 1,
+        ("core/daimon/core/agent_tool_rule_admin.py", "list_agent_rules", "list_rules"): 1,
+        ("core/daimon/core/agent_tool_rule_admin.py", "set_agent_rule", "get_rule"): 1,
+        ("core/daimon/core/agent_view.py", "load_agent_facts", "list_rules"): 1,
+        ("core/daimon/core/channel_settings.py", "set_tool_rule", "get_rule"): 1,
+        (
+            "core/daimon/core/posted_controls/tool_rule_confirmation.py",
+            "snapshot_tool_rule",
+            "get_rule",
+        ): 2,
+    },
+}
+AREA_COUNTS: dict[str, int] = {
+    "tool rule settings": 12,
+    "repository grants": 34,
+    "keys and sign-ins": 25,
+    "the .env keys": 10,
+}
+
+
+#: Uses of an old read inside the module that defines it, in a helper that is part of a
+#: listed read (the read's own body is never counted).
+PART_OF_A_READ: dict[Site, str] = {
+    (
+        "core/daimon/core/agent_mcp_credentials.py",
+        "_read_agent_mcp_credentials",
+        "list_credentials",
+    ): "the stored tokens of `resolve_agent_mcp_credentials` and `mirror_stored_credentials`",
+}
+
+#: Every read that has no place, and why (`space_reads.nowhere`). On, it is `Unplaced`: a
+#: tool rule reads the strictest rule the workspace holds anywhere.
+NO_PLACE: dict[tuple[str, str], str] = {
+    ("adapters/cli/daimon/adapters/cli/run/command.py", "_run_with_defaults"): (
+        "an operator's run in no room"
+    ),
+    ("core/daimon/core/workspace_transfer.py", "transfer_workspace"): (
+        "a move's checkpoint in no room"
+    ),
+    ("core/daimon/core/workflows/service.py", "_catalog.rules_of"): (
+        "a workflow's agent-wide rules name no room"
+    ),
+    ("core/daimon/core/workflows/tool_client.py", "McpToolClient._check_rule"): (
+        "a workflow step in no room"
+    ),
+    ("adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py", "IdentityMiddleware._place"): (
+        "a server with no runtime"
+    ),
+}
+
+#: The rule reads that take a `place=`.
+PLACED_READS = frozenset(
+    {
+        "agent_rule_lookup",
+        "origin_rule_lookup",
+        "unattended_posture",
+        "dm_session_authority",
+        "tool_rule_refusal",
+        "needs_host_gate",
+    }
+)
+
+#: Where each rule read's place comes from, found from the code.
+PLACE_SOURCES: dict[tuple[str, str, str], str] = {
+    (
+        "adapters/cli/daimon/adapters/cli/run/command.py",
+        "_run_with_defaults",
+        "unattended_posture",
+    ): ("run_in or nowhere"),
+    (
+        "adapters/mcp/daimon/adapters/mcp/connector_relay.py",
+        "ConnectorRelay._call",
+        "origin_rule_lookup",
+    ): ("of_origin"),
+    (
+        "adapters/mcp/daimon/adapters/mcp/middleware/host_call_gate.py",
+        "HostCallGate.ask",
+        "origin_rule_lookup",
+    ): ("place_of"),
+    (
+        "adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py",
+        "IdentityMiddleware._dispatch_for_backend",
+        "needs_host_gate",
+    ): "_place",
+    (
+        "adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py",
+        "IdentityMiddleware._resolve_request",
+        "tool_rule_refusal",
+    ): "_place",
+    (
+        "adapters/mcp/daimon/adapters/mcp/tools/_agent_chat_safety.py",
+        "_answer",
+        "unattended_posture",
+    ): ("place_for"),
+    ("adapters/mcp/daimon/adapters/mcp/tools/schedules.py", "_part_off", "tool_rule_refusal"): (
+        "place_for"
+    ),
+    # `rules_place` is `space_reads.of_watch(watch)`.
+    (
+        "adapters/mcp/daimon/adapters/mcp/watch_polling.py",
+        "authorize_source",
+        "agent_rule_lookup",
+    ): ("$rules_place"),
+    ("core/daimon/core/headless_runner.py", "run_turn_impl", "unattended_posture"): "_run_place",
+    (
+        "core/daimon/core/long_jobs_ma.py",
+        "ManagedLongJobPort.drive",
+        "unattended_posture",
+    ): "of_long_job",
+    # Handed on from the caller of each.
+    ("core/daimon/core/turn/approvals.py", "origin_rule_lookup", "agent_rule_lookup"): "$place",
+    ("core/daimon/core/turn/unattended.py", "dm_session_authority", "unattended_posture"): "$place",
+    ("core/daimon/core/turn/unattended.py", "unattended_posture", "agent_rule_lookup"): "$place",
+    # `rules_place` is `space_reads.current_turn(...)`.
+    ("core/daimon/core/turn/run.py", "run_prepared_turn_impl", "agent_rule_lookup"): "$rules_place",
+    ("core/daimon/core/turn/run.py", "run_prepared_turn_impl._run", "agent_rule_lookup"): (
+        "$rules_place"
+    ),
+    ("core/daimon/core/turn/run.py", "run_prepared_turn_impl.persisted", "dm_session_authority"): (
+        "$rules_place"
+    ),
+    ("core/daimon/core/workflows/service.py", "_catalog.rules_of", "agent_rule_lookup"): (
+        "run_in or nowhere"
+    ),
+    (
+        "core/daimon/core/workflows/tool_client.py",
+        "McpToolClient._check_rule",
+        "agent_rule_lookup",
+    ): ("run_in or nowhere"),
+    ("core/daimon/core/workspace_transfer.py", "transfer_workspace", "unattended_posture"): (
+        "run_in or nowhere"
+    ),
+}
+
+#: Each builder a caller uses, by the place kinds the restriction suite gives it (`PLACES`).
+#: The MCP server's call place (`place_for`, and the gate and middleware that call it) is a
+#: chat turn's, a routine's, a bound key's, a person's own client's, or unknown.
+BUILT_AS: dict[str, tuple[str, ...]] = {
+    "of_origin": ("a chat room", "a DM"),
+    "current_turn": ("a chat room", "a DM", "unknown in a room"),
+    "of_watch": ("a watch in its thread", "a watch in a DM"),
+    "run_in": ("a run in a room", "a run for nobody"),
+    "nowhere": ("unknown in a room", "unknown with no room"),
+    "_run_place": ("a routine's run", "a workflow step in its room", "unknown with no room"),
+    "of_long_job": ("a long job in its room", "a long job in a DM"),
+    "place_for": (
+        "a chat room",
+        "a DM",
+        "a routine's run",
+        "a key bound to a room",
+        "a person's own client",
+        "unknown with no room",
+    ),
+}
+BUILT_AS["place_of"] = BUILT_AS["_place"] = BUILT_AS["place_for"]
+
+
+def _product_files() -> Iterator[Path]:
+    yield from (ROOT / "core").glob("daimon/**/*.py")
+    yield from (ROOT / "adapters").glob("*/daimon/**/*.py")
+
+
+def _module(path: Path) -> str:
+    parts = path.relative_to(ROOT).parts
+    return ".".join(parts[parts.index("daimon") :])[:-3]
+
+
+#: What a file must mention for the scanner to read it: a read's name or a module's own name.
+_MENTIONS: tuple[str, ...] = (
+    *frozenset[str]().union(*OLD_READS.values()),
+    *(module.rpartition(".")[2] for module in OLD_READS),
+)
+_DYNAMIC_IMPORTS = frozenset({"import_module", "__import__"})
+
+
+class _Uses(ast.NodeVisitor):
+    """A module's names bound by import or assignment, and each call or other use of a name,
+    with its enclosing function's dotted name. A call's callee is its use; a name rebound to
+    a read is its binding, not a use.
+
+    Names resolve against one table for the whole module, so every binding of each name, in
+    any scope (an import, an assignment, a parameter, a loop or `with` target, a `def`), is
+    kept in `bindings`: a name bound more than one way, where one way reaches a store of the
+    old reads, is ambiguous (`ambiguous`), and the scan fails on it rather than guess which
+    binding a use sees."""
+
+    def __init__(self, module: str, is_package: bool) -> None:
+        self.module, self.is_package = module, is_package
+        self.stack: list[str] = []
+        self.bound: dict[str, str] = {}
+        self.aliases: dict[str, ast.expr] = {}
+        self.calls: list[tuple[str, ast.Call]] = []
+        self.uses: list[tuple[str, ast.expr]] = []
+        #: Each binding of a name: what it was bound to (a dotted name, an aliased
+        #: expression), or None for a value the scan does not follow.
+        self.bindings: dict[str, list[str | ast.expr | None]] = {}
+        self.in_class = False
+
+    def _bind(self, name: str, to: str | ast.expr | None) -> None:
+        # A class body's names are the class's attributes: no function sees them by name.
+        if not self.in_class:
+            self.bindings.setdefault(name, []).append(to)
+
+    @property
+    def where(self) -> str:
+        return ".".join(self.stack) or "<module>"
+
+    def _scope(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
+        if not self.stack and not isinstance(node, ast.ClassDef):
+            self.bound.setdefault(node.name, f"{self.module}.{node.name}")
+        self._bind(node.name, f"{self.module}.{node.name}" if not self.stack else None)
+        self.stack.append(node.name)
+        was, self.in_class = self.in_class, isinstance(node, ast.ClassDef)
+        self.generic_visit(node)
+        self.in_class = was
+        self.stack.pop()
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scope
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.asname:
+                self.bound[alias.asname] = alias.name
+                self._bind(alias.asname, alias.name)
+            else:
+                root = alias.name.partition(".")[0]
+                self.bound[root] = root
+                self._bind(root, root)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        base = node.module or ""
+        if node.level:
+            package = self.module.split(".")
+            package = package if self.is_package else package[:-1]
+            package = package[: len(package) - node.level + 1]
+            base = ".".join([*package, *([base] if base else [])])
+        for alias in node.names:
+            self.bound[alias.asname or alias.name] = f"{base}.{alias.name}"
+            self._bind(alias.asname or alias.name, f"{base}.{alias.name}")
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Name | ast.Attribute)
+        ):
+            self.aliases[node.targets[0].id] = node.value
+            self._bind(node.targets[0].id, node.value)
+            self._base(node.value)
+            return
+        self.generic_visit(node)
+
+    def visit_arg(self, node: ast.arg) -> None:
+        self._bind(node.arg, None)
+
+    def _base(self, node: ast.expr) -> None:
+        """Visit what a dotted chain hangs from when it is not a name (`f().read`)."""
+        while isinstance(node, ast.Attribute):
+            node = node.value
+        if not isinstance(node, ast.Name):
+            self.visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        self.calls.append((self.where, node))
+        self._base(node.func)
+        for child in (*node.args, *node.keywords):
+            self.visit(child)
+
+    def _use(self, node: ast.Name | ast.Attribute) -> None:
+        if isinstance(node.ctx, ast.Load):
+            self.uses.append((self.where, node))
+            self._base(node)
+        elif isinstance(node, ast.Attribute):
+            self.visit(node.value)
+        else:
+            self._bind(node.id, None)
+
+    visit_Name = visit_Attribute = _use
+
+    def ambiguous(self) -> list[str]:
+        """Names bound more than one way where one way reaches a store of the old reads."""
+        found: list[str] = []
+        for name, ways in self.bindings.items():
+            targets = {
+                way if isinstance(way, str | None) else self.dotted(way, frozenset({name}))
+                for way in ways
+            }
+            if len(ways) > 1 and len(targets) > 1 and any(_touches(t) for t in targets):
+                found.append(name)
+        return sorted(found)
+
+    def dotted(self, node: ast.expr, seen: frozenset[str] = frozenset()) -> str | None:
+        """The dotted name `node` stands for, through imports and rebound names."""
+        parts: list[str] = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not isinstance(node, ast.Name):
+            return None
+        if node.id in self.aliases and node.id not in seen:
+            root = self.dotted(self.aliases[node.id], seen | {node.id})
+        else:
+            root = self.bound.get(node.id)
+        return None if root is None else ".".join([root, *reversed(parts)])
+
+
+#: Names in product code bound two ways where one reaches a store of the old reads, that
+#: the scan reads right, and why. Keep it short: rename the name instead where you can.
+REBOUND_OK: dict[tuple[str, str], str] = {
+    ("adapters/mcp/daimon/adapters/mcp/tools/github_working_repo.py", "set_working_repo"): (
+        "the MCP tool of that name is a function nested in `register`, which names the tool; "
+        "the store read is called only from `set_working_repo_impl`, at module level, where "
+        "the name is the import"
+    ),
+}
+
+
+def _touches(dotted: str | None) -> bool:
+    """`dotted` is a module of the old reads, a package on the way to one, or in one."""
+    return dotted is not None and any(
+        m == dotted or m.startswith(f"{dotted}.") or dotted.startswith(f"{m}.") for m in OLD_READS
+    )
+
+
+def _read_of(dotted: str | None) -> tuple[str, str] | None:
+    if dotted is None:
+        return None
+    module, _, name = dotted.rpartition(".")
+    return (module, name) if name in OLD_READS.get(module, ()) else None
+
+
+@dataclass(frozen=True)
+class _Scan:
+    sites: Counter[Site]
+    """Each call or other use of an old read, by file, enclosing function and read."""
+    dynamic: tuple[tuple[str, str], ...]
+    """Each `getattr` or `import_module` that reaches a module of the old reads."""
+    rebound: tuple[tuple[str, str], ...]
+    """Each name bound more than one way where one way reaches a store of the old reads."""
+
+
+@cache
+def _uses(path: Path) -> _Uses:
+    module = _module(path)
+    uses = _Uses(module, path.name == "__init__.py")
+    uses.visit(ast.parse(path.read_text()))
+    return uses
+
+
+def _dynamic(uses: _Uses, call: ast.Call) -> bool:
+    """A `getattr` on a module of the old reads, or an `import_module` of one."""
+    name = uses.dotted(call.func) or ""
+    bare = call.func.id if isinstance(call.func, ast.Name) else ""
+    first = call.args[0] if call.args else None
+    if first is None:
+        return False
+    if "getattr" in (bare, name):
+        target = uses.dotted(first)
+        return target is not None and any(
+            m == target or m.startswith(f"{target}.") for m in OLD_READS
+        )
+    dynamic_import = bare in _DYNAMIC_IMPORTS or name.rpartition(".")[2] in _DYNAMIC_IMPORTS
+    return dynamic_import and isinstance(first, ast.Constant) and first.value in OLD_READS
+
+
+@cache
+def _scan() -> _Scan:
+    sites: Counter[Site] = Counter()
+    dynamic: list[tuple[str, str]] = []
+    rebound: list[tuple[str, str]] = []
+    for path in _product_files():
+        if not any(name in path.read_text() for name in _MENTIONS):
+            continue
+        uses = _uses(path)
+        own = OLD_READS.get(uses.module, frozenset())
+        rel = str(path.relative_to(ROOT))
+        found = [(where, call.func) for where, call in uses.calls] + uses.uses
+        for where, node in found:
+            read = _read_of(uses.dotted(node))
+            # A read's own body, in the module that defines it, is part of that read.
+            if read is not None and where.partition(".")[0] not in own:
+                sites[(rel, where, read[1])] += 1
+        dynamic += [(rel, where) for where, call in uses.calls if _dynamic(uses, call)]
+        rebound += [(rel, name) for name in uses.ambiguous()]
+    return _Scan(sites, tuple(dynamic), tuple(rebound))
+
+
+def _sites() -> Counter[Site]:
+    return _scan().sites
+
+
+def test_the_scanner_follows_imports_rebinding_and_dynamic_access(tmp_path: Path) -> None:
+    """The scanner on code written to hide a read: each way is found."""
+    path = tmp_path / "daimon" / "core" / "hiding.py"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "import daimon.core.stores.agent_tool_rules\n"
+        "from daimon.core import stores\n"
+        "from daimon.core.stores import agent_tool_rules as rules\n"
+        "from .stores.agent_tool_rules import get_rule\n"
+        "lookup = rules.get_for_call\n"
+        "again = lookup\n"
+        "async def nested():\n"
+        "    await daimon.core.stores.agent_tool_rules.list_rules()\n"
+        "    await stores.agent_tool_rules.get_for_call()\n"
+        "async def rebound():\n"
+        "    await again()\n"
+        "    await get_rule()\n"
+        "def passed():\n"
+        "    return register(rules.daimon_rule_tools)\n"
+        "def hidden():\n"
+        "    return getattr(rules, 'get' + '_rule')\n"
+    )
+    uses = _Uses("daimon.core.hiding", False)
+    uses.visit(ast.parse(path.read_text()))
+    found = sorted(
+        (where, read[1])
+        for where, node in [
+            *((w, c.func) for w, c in uses.calls),
+            *uses.uses,
+        ]
+        if (read := _read_of(uses.dotted(node))) is not None
+    )
+    assert found == [
+        ("nested", "get_for_call"),
+        ("nested", "list_rules"),
+        ("passed", "daimon_rule_tools"),
+        ("rebound", "get_for_call"),
+        ("rebound", "get_rule"),
+    ]
+    assert [where for where, call in uses.calls if _dynamic(uses, call)] == ["hidden"]
+    assert uses.ambiguous() == [], "one binding each: nothing is ambiguous"
+
+
+@pytest.mark.parametrize(
+    ("source", "name"),
+    [
+        pytest.param(
+            "from daimon.core.stores import agent_tool_rules as rules\n"
+            "def shadowed(rules):\n"
+            "    return rules.get_for_call()\n",
+            "rules",
+            id="a parameter shadows a store alias",
+        ),
+        pytest.param(
+            "from daimon.core.stores import agent_tool_rules as rules\n"
+            "def inner():\n"
+            "    rules = other\n"
+            "    return rules.get_for_call()\n",
+            "rules",
+            id="an assignment in a function shadows it",
+        ),
+        pytest.param(
+            "from daimon.core.stores import agent_tool_rules as rules\n"
+            "async def before():\n"
+            "    return await rules.get_for_call()\n"
+            "from daimon.core.stores import tenants as rules\n",
+            "rules",
+            id="a reassignment after a read",
+        ),
+        pytest.param(
+            "from daimon.core import stores\n"
+            "lookup = stores.agent_tool_rules.get_for_call\n"
+            "for lookup in hooks:\n"
+            "    pass\n",
+            "lookup",
+            id="a loop rebinds a read's alias",
+        ),
+    ],
+)
+def test_the_scanner_fails_on_a_name_bound_two_ways(source: str, name: str) -> None:
+    """A name that reaches a store of the old reads and is bound another way anywhere in the
+    module is ambiguous: the scan does not guess which binding a use sees, it fails."""
+    uses = _Uses("daimon.core.hiding", False)
+    uses.visit(ast.parse(source))
+    assert uses.ambiguous() == [name]
+
+
+def test_every_old_read_is_routed_or_listed() -> None:
+    scan = _scan()
+    assert not scan.dynamic, f"no dynamic access to the stores of the old reads: {scan.dynamic}"
+    rebound = set(scan.rebound) - set(REBOUND_OK)
+    assert not rebound, f"bind a name that reaches these stores one way only: {rebound}"
+    assert set(REBOUND_OK) <= set(scan.rebound), "no longer bound two ways; drop it from REBOUND_OK"
+    sites = scan.sites
+    listed = {site: count for area in NOT_YET_AREAS.values() for site, count in area.items()}
+    unlisted = {
+        site: n
+        for site, n in sites.items()
+        if site[0] != SEAM
+        and site not in TODAYS_ANSWER
+        and site not in KEEPS
+        and site not in PART_OF_A_READ
+        and site not in listed
+    }
+    assert not unlisted, f"read through daimon.core.space_reads, or list the site: {unlisted}"
+    moved = {site: n for site, n in listed.items() if sites.get(site) != n}
+    assert not moved, f"routed or moved since listed; update NOT_YET_AREAS: {moved}"
+    stale = (set(TODAYS_ANSWER) | set(KEEPS) | set(PART_OF_A_READ)) - set(sites)
+    assert not stale, f"no longer reads by agent: {stale}"
+    assert not any(read in CALL_RULES for _, _, read in listed), "tool call rules are routed"
+    assert {read for path, _, read in sites if path == SEAM} >= CALL_RULES
+
+
+def test_the_areas_left_are_counted() -> None:
+    """The plan's 71 + 11 sites: the reads that decide a tool call are routed; the rest are
+    known and counted by area, so the next area starts from this list."""
+    counts = {area: sum(sites.values()) for area, sites in NOT_YET_AREAS.items()}
+    assert counts == AREA_COUNTS
+    seam = sum(n for (path, _, _), n in _sites().items() if path == SEAM)
+    assert seam == 4, "get_for_call, daimon_rule_tools and the two backstop reads"
+
+
+def test_every_read_with_no_place_says_why() -> None:
+    """Found from the code: each `space_reads.nowhere` call, with its reason, is listed."""
+    found: dict[tuple[str, str], str] = {}
+    for path in _product_files():
+        rel = str(path.relative_to(ROOT))
+        if rel == SEAM or "nowhere(" not in path.read_text():
+            continue
+        for where, call in _uses(path).calls:
+            func = call.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if name != "nowhere":
+                continue
+            why = call.args[1] if len(call.args) > 1 else None
+            assert isinstance(why, ast.Constant) and isinstance(why.value, str), (rel, where)
+            found[(rel, where)] = why.value
+    assert found == NO_PLACE
+
+
+def _source(expr: ast.expr) -> str:
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "?")
+    if isinstance(expr, ast.IfExp):
+        return f"{_source(expr.body)} or {_source(expr.orelse)}"
+    if isinstance(expr, ast.Name):
+        return f"${expr.id}"
+    return "?"
+
+
+def test_every_rule_read_is_given_a_place_a_suite_builds() -> None:
+    """Found from the code: where each rule read's place comes from. Each builder is one the
+    restriction suite below takes (`BUILT_AS`); a `$name` is a place handed on from above."""
+    found: dict[tuple[str, str, str], str] = {}
+    for path in _product_files():
+        rel = str(path.relative_to(ROOT))
+        if "place=" not in path.read_text():
+            continue
+        for where, call in _uses(path).calls:
+            func = call.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+            if name not in PLACED_READS:
+                continue
+            (place,) = [k.value for k in call.keywords if k.arg == "place"] or [None]
+            found[(rel, where, name)] = "?" if place is None else _source(place)
+    assert found == PLACE_SOURCES
+    built = {
+        part
+        for source in PLACE_SOURCES.values()
+        for part in source.split(" or ")
+        if not part.startswith("$")
+    }
+    assert built <= set(BUILT_AS), built - set(BUILT_AS)
+    kinds = {kind for each in BUILT_AS.values() for kind in each}
+    assert kinds <= set(PLACES), "every builder's place kind is exercised"
+
+
+# ---- The rule reads, against the database ------------------------------------------------------
+
+AGENT = "agent-main"
+DAIMON = "https://daimon.example.test/mcp"
+LINEAR = "https://linear.example.test/mcp"
+ROOM, OTHER_ROOM = "1300000000000000011", "1300000000000000012"
+WILDCARD = f"{DAIMON_SERVER_NAME}/*"
+_OLD, _NEW = next(iter(RENAMED_DAIMON_TOOLS.items()))
+ON, OFF = "on", "off"
+
+
+def _switch_of(value: str) -> space_reads.Switch:
+    """The switch as a turn's features hold it."""
+    place = FeaturePlace(uuid.uuid4(), "discord")
+    found = {"spaces": ResolvedFeature("spaces", value, "workspace")}
+    return space_reads.Switch.of(FeatureSnapshot(place, 0, found))
+
+
+def _rule_row(
+    tenant: uuid.UUID, space: uuid.UUID, key: str, url: str, room: str | None, rule: str
+) -> AgentToolRuleRecord:
+    return AgentToolRuleRecord(
+        tenant_id=tenant,
+        agent_id=AGENT,
+        agent_name="main",
+        space_id=space,
+        tool_key=key,
+        server_url=url,
+        channel_id=room,
+        rule=rule,
+        scope="chat",
+        revision=1,
+        set_by="admin",
+        set_at=datetime(2026, 12, 13, tzinfo=UTC),
+    )
+
+
+class _World:
+    def __init__(self, tenant: uuid.UUID, person: uuid.UUID) -> None:
+        self.tenant = tenant
+        self.person = person
+
+    def backstop(self, tool_keys: list[str] | None = None) -> dict[str, Any]:
+        return {
+            "tenant_id": self.tenant,
+            "chat_agent_id": derive_agent_uuid(tenant_id=self.tenant, ma_agent_id=AGENT),
+            "public_url": DAIMON,
+            "tool_keys": tool_keys
+            or [f"{DAIMON_SERVER_NAME}/get_session", f"{DAIMON_SERVER_NAME}/{_OLD}", WILDCARD],
+        }
+
+
+#: (tool key, server, room or None, rule): the agent's rules as the workspace's own Space
+#: holds them once its rows are kept in Spaces.
+RULES = (
+    (f"{DAIMON_SERVER_NAME}/get_session", DAIMON, None, "deny"),
+    (f"{DAIMON_SERVER_NAME}/{_OLD}", DAIMON, None, "deny"),
+    (f"{DAIMON_SERVER_NAME}/list_agents", DAIMON, None, "ask"),
+    (f"{DAIMON_SERVER_NAME}/describe_agent", DAIMON, ROOM, "ask"),
+    (WILDCARD, DAIMON, ROOM, "deny"),
+    ("linear/list_issues", LINEAR, None, "ask"),
+    ("linear/create_issue", LINEAR, ROOM, "deny"),
+    ("linear/create_issue", LINEAR, None, "allow"),
+)
+
+
+async def _world(db_session: AsyncSession) -> _World:
+    tenant = await make_tenant(db_session)
+    person = (await make_account(db_session, tenant=tenant)).id
+    space = workspace_space_id(tenant.id)
+    db_session.add(Space(id=space, tenant_id=tenant.id, kind="workspace", label="workspace"))
+    await db_session.flush()
+    db_session.add_all(_rule_row(tenant.id, space, *rule) for rule in RULES)
+    await db_session.flush()
+    return _World(tenant.id, person)
+
+
+async def _store_switch(session: AsyncSession, tenant: uuid.UUID, value: str) -> None:
+    session.add(
+        FeatureValue(tenant_id=tenant, tier="workspace", key="spaces", value=value, surface="cli")
+    )
+    await session.flush()
+
+
+def _open_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The open workspace's decision (`place_audience` has its own suite)."""
+
+    async def decide(_sessions: object, place: CallPlace, **_: object) -> Audience:
+        return Audience(
+            "space" if place.room_id else "private", (WORKSPACE,), (), (), OPEN_WORKSPACE
+        )
+
+    monkeypatch.setattr(place_audience, "decide_place", decide)
+
+
+def _places(world: _World) -> dict[str | None, CallPlace]:
+    """A chat turn in `ROOM`, and one in the person's DM, by the room Off reads."""
+    return {
+        ROOM: CallPlace(world.tenant, "turn", "discord", "channel", world.person, None, ROOM),
+        None: CallPlace(world.tenant, "turn", "discord", "dm", world.person, None, None),
+    }
+
+
+#: (tool key, server): every lookup the comparison makes, at each place.
+LOOKUPS = (
+    *((key, url) for key, url, _, _ in RULES),
+    (f"{DAIMON_SERVER_NAME}/{_NEW}", DAIMON),
+    ("linear/close_issue", LINEAR),
+    (f"{DAIMON_SERVER_NAME}/get_session", LINEAR),
+)
+
+
+# ---- Below On, the read by agent ---------------------------------------------------------------
+
+
+async def _never() -> CallPlace:
+    raise AssertionError("the place is not read while the switch is not On")
+
+
+@pytest.mark.parametrize("value", [None, "off", "shadow"])
+async def test_below_on_the_seam_reads_by_agent_and_never_asks_the_place(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    value: str | None,
+) -> None:
+    world = await _world(db_session)
+    if value is not None:
+        await _store_switch(db_session, world.tenant, value)
+    switch = space_reads.Switch.read(
+        db_session_factory, None, tenant_id=world.tenant, platform="discord"
+    )
+    async with db_session_factory() as session:
+        read = await space_reads.rule_reader(
+            db_session_factory,
+            session,
+            tenant_id=world.tenant,
+            agent_id=AGENT,
+            switch=switch,
+            place=_never,
+        )
+        assert await read(f"{DAIMON_SERVER_NAME}/get_session", DAIMON, None) is not None
+        assert await space_reads.rule_tools(
+            session, tenant_id=world.tenant, agent_id=AGENT, switch=switch
+        )
+    assert await space_reads.own_tool_denies(
+        db_session_factory, **world.backstop(), wildcard_key=WILDCARD, switch=switch, place=_never
+    )
+
+
+async def test_below_on_a_lookup_issues_only_the_statements_of_the_read_by_agent(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The switch comes from the turn's features: Off adds no statement to a lookup."""
+    world = await _world(db_session)
+    statements: list[str] = []
+
+    def count(*args: Any) -> None:
+        statements.append(str(args[2]))
+
+    connection = cast("Any", db_session.bind).sync_connection
+    event.listen(connection, "before_cursor_execute", count)
+    try:
+        async with db_session_factory() as session:
+            await agent_tool_rules.get_for_call(
+                session,
+                tenant_id=world.tenant,
+                agent_id=AGENT,
+                tool_key="linear/list_issues",
+                server_url=LINEAR,
+                channel_id=ROOM,
+            )
+            today = len(statements)
+            await agent_tool_rules.daimon_rule_tools(
+                session, tenant_id=world.tenant, agent_id=AGENT
+            )
+            today_pause = len(statements) - today
+        for switch in (_switch_of(OFF), space_reads.Switch.of(None)):
+            statements.clear()
+            lookup = agent_rule_lookup(
+                db_session_factory,
+                tenant_id=world.tenant,
+                agent_id=AGENT,
+                server_urls={"linear": LINEAR},
+                switch=switch,
+                place=_never,
+                channel_id=ROOM,
+            )
+            await lookup(ToolCall(tool_use_id="t", server_name="linear", tool_name="list_issues"))
+            assert len(statements) == today, statements
+            statements.clear()
+            await daimon_rule_tools_for(
+                db_session_factory,
+                ToolSafetyPolicy(enabled=True, agent_rules=True),
+                tenant_id=world.tenant,
+                agent_id=AGENT,
+                switch=switch,
+            )
+            assert len(statements) == today_pause, statements
+    finally:
+        event.remove(connection, "before_cursor_execute", count)
+
+
+#: Statements one resolution of the `spaces` switch alone issues at Off with nothing
+#: cached: the workspace's feature revision and its place rows (`spaces` needs no support
+#: setup, so none is read). A path with no feature snapshot pays this once per request or
+#: job, never once per rule read.
+SWITCH_READ_STATEMENTS = 2
+
+
+async def test_a_path_with_no_snapshot_pays_one_switch_read_and_a_headless_run_none(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """At Off: `Switch.read` costs `SWITCH_READ_STATEMENTS` once, however often it is asked,
+    and a headless run's switch adds no statement to the time-limit read it already takes."""
+    from daimon.core import headless_runner
+    from daimon.core.features import snapshot
+    from mux.profiles import MANAGED_AGENTS
+
+    world = await _world(db_session)
+    statements: list[str] = []
+
+    def count(*args: Any) -> None:
+        statements.append(str(args[2]))
+
+    connection = cast("Any", db_session.bind).sync_connection
+    event.listen(connection, "before_cursor_execute", count)
+    try:
+        snapshot.CACHE.clear()
+        switch = space_reads.Switch.read(
+            db_session_factory, None, tenant_id=world.tenant, platform="discord"
+        )
+        assert statements == [], "nothing is read until a rule read asks"
+        assert [await switch.on() for _ in range(3)] == [False] * 3
+        assert len(statements) == SWITCH_READ_STATEMENTS, statements
+        statements.clear()
+        snapshot.CACHE.clear()
+        place = FeaturePlace.of(
+            world.tenant,
+            "discord",
+            ROOM,
+            None,
+            agent_id=AGENT,
+            backend=MANAGED_AGENTS.provider,
+        )
+        await snapshot.resolve_features(
+            db_session_factory, None, place, keys=("unattended_time_limit",)
+        )
+        base = list(statements)
+        statements.clear()
+        snapshot.CACHE.clear()
+        _, run_switch = await headless_runner.unattended_limits(
+            db_session_factory,
+            None,
+            tenant_id=world.tenant,
+            agent_id=AGENT,
+            platform="discord",
+            channel_id=ROOM,
+            thread_id=None,
+        )
+        assert statements == base, "the switch rides on the limit's own read"
+        assert await run_switch.on() is False and statements == base
+    finally:
+        event.remove(connection, "before_cursor_execute", count)
+
+
+#: Every place product code resolves the `spaces` switch itself (`Switch.read`), because it
+#: holds no feature snapshot: the path, and the one unit it is read once for. At Off each
+#: costs `SWITCH_READ_STATEMENTS` once per unit (one more, the workspace's platform, where
+#: the read names none), never once per rule read. Every other path takes the switch from
+#: the snapshot it already holds (`Switch.of`) and adds no statement.
+SWITCH_READS: dict[tuple[str, str], str] = {
+    ("adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py",
+     "IdentityMiddleware._request_switch"): "an MCP request",
+    ("adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py",
+     "IdentityMiddleware._switch_for_context"): (
+        "an identity dispatched with no fastmcp context (a served request has one, and reads "
+        "the request's switch)"
+    ),
+    ("adapters/mcp/daimon/adapters/mcp/tools/_call_place.py", "switch_for"): (
+        "an MCP identity built outside a request (none in a served request)"
+    ),
+    ("adapters/mcp/daimon/adapters/mcp/watch_polling.py", "authorize_source"): "a watch poll",
+    ("adapters/mcp/daimon/adapters/mcp/connector_relay.py", "ConnectorRelay._call"): (
+        "a relayed connector call"
+    ),
+    ("adapters/cli/daimon/adapters/cli/run/command.py", "_run_with_defaults"): "a CLI run",
+    ("core/daimon/core/long_jobs_ma.py", "ManagedLongJobPort.drive"): "a long job's drive",
+    ("core/daimon/core/headless_runner.py", "run_turn_impl"): (
+        "a headless run handed its deadline (with none, the time-limit read carries it)"
+    ),
+    ("core/daimon/core/workflows/service.py", "_catalog"): "a workflow catalogue",
+    ("core/daimon/core/workflows/tool_client.py", "McpToolClient._check_rule"): (
+        "a workflow step's tool call"
+    ),
+    ("core/daimon/core/workspace_transfer.py", "transfer_workspace"): (
+        "a workspace move called directly (the move a turn starts hands in its turn's switch)"
+    ),
+}  # fmt: skip
+
+
+def _switch_reads(path: Path) -> list[tuple[str, bool]]:
+    """Each `Switch.read(...)` in `path`: its enclosing function, and whether it sits in a
+    loop or comprehension inside that function (read per item, not once)."""
+    found: list[tuple[str, bool]] = []
+
+    def walk(node: ast.AST, where: list[str], looped: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                walk(child, [*where, child.name], False)
+                continue
+            if (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "read"
+                and (
+                    (isinstance(child.func.value, ast.Name) and child.func.value.id == "Switch")
+                    or (
+                        isinstance(child.func.value, ast.Attribute)
+                        and child.func.value.attr == "Switch"
+                    )
+                )
+            ):
+                found.append((".".join(where), looped))
+            loop = ast.For | ast.AsyncFor | ast.While | ast.comprehension
+            walk(child, where, looped or isinstance(child, loop))
+
+    walk(ast.parse(path.read_text()), [], False)
+    return found
+
+
+def test_a_path_with_no_snapshot_reads_the_switch_once_per_request_or_job() -> None:
+    """Each `Switch.read` is listed with its path and unit, once per function, never in a
+    loop; `Switch.read` itself resolves at most once (the test above counts it)."""
+    sites: Counter[tuple[str, str]] = Counter()
+    for path in _product_files():
+        if "Switch" not in path.read_text() or path.name == "space_reads.py":
+            continue
+        for where, looped in _switch_reads(path):
+            site = (str(path.relative_to(ROOT)), where)
+            assert not looped, f"read the switch once, outside the loop: {site}"
+            sites[site] += 1
+    assert set(sites) == set(SWITCH_READS), "list each Switch.read with its path and unit"
+    assert all(n == 1 for n in sites.values()), sites
+
+
+async def test_a_switch_that_cannot_be_read_keeps_the_read_by_agent_and_logs_once(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request with no snapshot reads the switch once; when that fails, the driver's
+    lookup, the pause list and the backstop read by agent, as today, and it is logged once."""
+    world = await _world(db_session)
+    await _store_switch(db_session, world.tenant, ON)
+    from daimon.core.features import snapshot
+
+    async def broken(*_: object, **__: object) -> FeatureSnapshot:
+        raise RuntimeError("the feature read failed")
+
+    monkeypatch.setattr(snapshot, "resolve_features", broken)
+    switch = space_reads.Switch.read(
+        db_session_factory, None, tenant_id=world.tenant, platform="discord"
+    )
+    with structlog.testing.capture_logs() as logs:
+        lookup = agent_rule_lookup(
+            db_session_factory,
+            tenant_id=world.tenant,
+            agent_id=AGENT,
+            server_urls={DAIMON_SERVER_NAME: DAIMON},
+            switch=switch,
+            place=_never,
+        )
+        found = await lookup(
+            ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name="get_session")
+        )
+        tools = await daimon_rule_tools_for(
+            db_session_factory,
+            ToolSafetyPolicy(enabled=True, agent_rules=True),
+            tenant_id=world.tenant,
+            agent_id=AGENT,
+            switch=switch,
+        )
+        denied = await space_reads.own_tool_denies(
+            db_session_factory,
+            **world.backstop(),
+            wildcard_key=WILDCARD,
+            switch=switch,
+            place=_never,
+        )
+    assert found is not None and found.rule == "deny"
+    assert "get_session" in tools
+    assert f"{DAIMON_SERVER_NAME}/get_session" in denied
+    failed = [e for e in logs if e["event"] == "space_reads.switch_read_failed"]
+    assert len(failed) == 1
+
+
+# ---- Stage A on an open workspace ---------------------------------------------------------------
+
+
+async def test_the_read_by_agent_and_the_read_by_place_agree_on_the_same_rows(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage A on an open workspace: the agent's rules, kept in the workspace's own Space,
+    read the same by agent and by place, in a room and in a DM."""
+    world = await _world(db_session)
+    _open_workspace(monkeypatch)
+
+    async def reads(switch: str) -> tuple[object, ...]:
+        found: list[object] = []
+        async with db_session_factory() as session:
+            for room, call in _places(world).items():
+                read = await space_reads.rule_reader(
+                    db_session_factory,
+                    session,
+                    tenant_id=world.tenant,
+                    agent_id=AGENT,
+                    switch=_switch_of(switch),
+                    place=space_reads.at(call),
+                )
+                for key, url in LOOKUPS:
+                    # Every caller reads the wildcard with no room: it is workspace-wide.
+                    found.append(await read(key, url, None if key == WILDCARD else room))
+                    found.append(await read(key, url, None))
+            found.append(
+                await space_reads.rule_tools(
+                    session, tenant_id=world.tenant, agent_id=AGENT, switch=_switch_of(switch)
+                )
+            )
+        for call in _places(world).values():
+            denied = await space_reads.own_tool_denies(
+                db_session_factory,
+                **world.backstop(),
+                wildcard_key=WILDCARD,
+                switch=_switch_of(switch),
+                place=space_reads.at(call),
+            )
+            found.append(sorted(denied))  # the order is the rows' order Off
+            found.append(
+                await space_reads.own_tool_gated(
+                    db_session_factory,
+                    **world.backstop(tool_keys=[f"{DAIMON_SERVER_NAME}/list_agents"]),
+                    switch=_switch_of(switch),
+                    place=space_reads.at(call),
+                )
+            )
+        return tuple(found)
+
+    by_agent = await reads(OFF)
+    await _store_switch(db_session, world.tenant, ON)
+    assert await reads(ON) == by_agent
+    assert any(by_agent), "the comparison read some rules"
+
+
+# ---- A turn admitted below On -------------------------------------------------------------------
+
+
+async def test_a_turn_admitted_below_on_keeps_its_read_and_the_backstop_reads_the_place(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The switch goes On while a turn runs. The turn's lookup reads by agent, as its pause
+    list was read when it was admitted, so the two agree. Each call on Daimon's own server
+    also meets the backstop, which reads its request's own switch: a deny the place holds
+    (here another agent's, kept in the workspace's Space) refuses the running turn's call."""
+    world = await _world(db_session)
+    _open_workspace(monkeypatch)
+    space = workspace_space_id(world.tenant)
+    other = _rule_row(
+        world.tenant, space, f"{DAIMON_SERVER_NAME}/list_routines", DAIMON, None, "deny"
+    )
+    other.agent_id = "agent-other"
+    db_session.add(other)
+    await db_session.flush()
+    admitted = _switch_of(OFF)
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    paused = await daimon_rule_tools_for(
+        db_session_factory, policy, tenant_id=world.tenant, agent_id=AGENT, switch=admitted
+    )
+    await _store_switch(db_session, world.tenant, ON)
+    lookup = agent_rule_lookup(
+        db_session_factory,
+        tenant_id=world.tenant,
+        agent_id=AGENT,
+        server_urls={DAIMON_SERVER_NAME: DAIMON},
+        switch=admitted,
+        place=_never,
+        channel_id=ROOM,
+    )
+    call = ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name="list_routines")
+    assert "list_routines" not in paused
+    assert await lookup(call) is None, "the turn reads as it was admitted"
+    request = space_reads.Switch.read(
+        db_session_factory, None, tenant_id=world.tenant, platform="discord"
+    )
+    denied = await space_reads.own_tool_denies(
+        db_session_factory,
+        **world.backstop(tool_keys=[f"{DAIMON_SERVER_NAME}/list_routines"]),
+        wildcard_key=WILDCARD,
+        switch=request,
+        place=space_reads.at(_places(world)[ROOM]),
+    )
+    assert denied == [f"{DAIMON_SERVER_NAME}/list_routines"]
+    assert await daimon_rule_tools_for(
+        db_session_factory,
+        policy,
+        tenant_id=world.tenant,
+        agent_id=AGENT,
+        switch=_switch_of(ON),
+    ) >= {"list_routines"}, "the next turn pauses on it"
+
+
+# ---- Through a named Space decided from stored facts --------------------------------------------
+
+GUILD = "740000000000000001"
+STAFF, CORE_ROLE, OPS_ROLE = "740000000000000002", "740000000000000003", "740000000000000004"
+ANA_D, BEN_D, BOT, OWNER = (
+    "750000000000000001",
+    "750000000000000002",
+    "750000000000000009",
+    "750000000000000008",
+)
+CORE_ROOM, GENERAL, OPS_ROOM = "760000000000000001", "760000000000000002", "760000000000000003"
+_VR = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
+FACTS = RawFacts(
+    GUILD,
+    OWNER,
+    {GUILD: 0, STAFF: _VR, CORE_ROLE: 0, OPS_ROLE: 0},
+    (
+        Channel(GENERAL, 0, name="general"),
+        Channel(
+            CORE_ROOM,
+            0,
+            name="core",
+            overwrites=(Overwrite(ROLE, STAFF, 0, _VR), Overwrite(ROLE, CORE_ROLE, _VR, 0)),
+        ),
+        Channel(
+            OPS_ROOM,
+            0,
+            name="ops",
+            overwrites=(Overwrite(ROLE, STAFF, 0, _VR), Overwrite(ROLE, OPS_ROLE, _VR, 0)),
+        ),
+    ),
+    (
+        Member(ANA_D, (GUILD, STAFF, CORE_ROLE)),
+        Member(BEN_D, (GUILD, STAFF, OPS_ROLE)),
+        Member(BOT, (), is_bot=True),
+    ),
+)
+
+RuleKind = str
+#: (Space, room or None, tool, rule, kind): one deny and one ask of each kind.
+NAMED_RULES: tuple[tuple[str, str | None, str, str, RuleKind], ...] = (
+    ("core", None, "get_session", "deny", "named Space"),
+    ("core", None, "list_agents", "ask", "named Space"),
+    ("core", CORE_ROOM, "describe_agent", "deny", "room"),
+    ("core", CORE_ROOM, "list_routines", "ask", "room"),
+    ("workspace", None, "list_skills", "deny", "workspace"),
+    ("workspace", None, "list_files", "ask", "workspace"),
+    ("workspace", CORE_ROOM, "list_watches", "deny", "workspace room"),
+    ("workspace", CORE_ROOM, "get_watch", "ask", "workspace room"),
+)
+
+
+@dataclass(frozen=True)
+class _Named:
+    sessions: async_sessionmaker[AsyncSession]
+    tenant: uuid.UUID
+    ana: uuid.UUID
+    ben: uuid.UUID
+
+
+@pytest_asyncio.fixture
+async def named(db_committing_engine: AsyncEngine) -> AsyncIterator[_Named]:
+    """A workspace that names one Space, `core`, pinned to `CORE_ROOM` and Ana's role, with
+    fresh stored facts and the switch On. The facts are read in a transaction of their own,
+    so this world commits, and is deleted after."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions.begin() as s:
+        tenant = await make_tenant(s)
+        ana = await make_account(s, tenant=tenant)
+        ben = await make_account(s, tenant=tenant)
+        for external, account in ((ANA_D, ana), (BEN_D, ben)):
+            await make_platform_principal(
+                s, platform="discord", external_id=external, tenant=tenant, account=account
+            )
+        s.add(
+            Space(
+                id=workspace_space_id(tenant.id),
+                tenant_id=tenant.id,
+                kind="workspace",
+                label="workspace",
+            )
+        )
+        policy = from_yaml_spaces(
+            {
+                "core": {"member_roles": [CORE_ROLE], "rooms": [CORE_ROOM]},
+                "ops": {"member_roles": [OPS_ROLE], "rooms": [OPS_ROOM]},
+            }
+        )
+        await set_access_policy(
+            s, tenant_id=tenant.id, policy=TenantAccessPolicy.model_validate(policy)
+        )
+        await put_named_spaces(
+            s, tenant_id=tenant.id, rooms={"core": (CORE_ROOM,), "ops": (OPS_ROOM,)}
+        )
+        now = datetime.now(UTC)
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=tenant.id, rooms={}, now=now, fresh_until=now + timedelta(hours=1)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=tenant.id, facts=FACTS, generation=generation, now=now
+        )
+        await _store_switch(s, tenant.id, ON)
+    yield _Named(sessions, tenant.id, ana.id, ben.id)
+    async with sessions.begin() as s:
+        await delete_tenant(s, tenant_id=tenant.id)
+
+
+async def _named_rules(world: _Named, rows: tuple[tuple[str, str | None, str, str], ...]) -> None:
+    spaces = {
+        "core": named_space_id(world.tenant, "core"),
+        "ops": named_space_id(world.tenant, "ops"),
+        "workspace": workspace_space_id(world.tenant),
+    }
+    async with world.sessions.begin() as s:
+        s.add_all(
+            _rule_row(
+                world.tenant, spaces[space], f"{DAIMON_SERVER_NAME}/{tool}", DAIMON, room, rule
+            )
+            for space, room, tool, rule in rows
+        )
+
+
+def _origin(world: _Named, *, dm: bool, ben: bool = False) -> Any:
+    return SimpleNamespace(
+        tenant_id=world.tenant,
+        platform="discord",
+        parent_channel_id="770000000000000001" if dm else CORE_ROOM,
+        thread_id=f"dm:{BEN_D if ben else ANA_D}" if dm else CORE_ROOM,
+        account_id=world.ben if ben else world.ana,
+        public_thread=False,
+        own_dm_reach=False,
+        attended=True,
+    )
+
+
+def _watch(world: _Named, delivery: str) -> Any:
+    return SimpleNamespace(
+        tenant_id=world.tenant,
+        platform="discord",
+        delivery=delivery,
+        parent_channel_id=f"root='{CORE_ROOM}'",
+        thread_id=CORE_ROOM,
+        owner_account_id=world.ana,
+    )
+
+
+def _long_job(world: _Named, *, dm: bool) -> Any:
+    return SimpleNamespace(
+        tenant_id=world.tenant,
+        platform="discord",
+        parent_channel_id="770000000000000001" if dm else CORE_ROOM,
+        thread_id=f"dm:{ANA_D}" if dm else CORE_ROOM,
+        owner_account_id=world.ana,
+    )
+
+
+def _step_place(
+    world: _Named, room: str = CORE_ROOM, person: uuid.UUID | None = None
+) -> space_reads.PlaceFor:
+    """A headless workflow step, placed in the room its admission gave it, as `person`."""
+    from daimon.core.headless_runner import _run_place  # pyright: ignore[reportPrivateUsage]
+    from daimon.core.rule_views import RoutineOrigin
+
+    origin = RoutineOrigin(room, None, frozenset(), "dm-stamp")
+    return _run_place(
+        world.sessions,
+        world.tenant,
+        routine_id=None,
+        fire=None,
+        platform="discord",
+        held=None,
+        step_origin=origin,
+        person=person or world.ana,
+    )
+
+
+def _routine(world: _Named) -> Any:
+    return SimpleNamespace(
+        id=uuid.uuid4(),
+        tenant_id=world.tenant,
+        created_by_user_id=ANA_D,
+        destination_kind="channel",
+        destination_id=CORE_ROOM,
+        channel_id=CORE_ROOM,
+    )
+
+
+#: Each kind of place a caller builds, as the builder makes it in the named world: the place,
+#: and the room the caller's read names.
+PLACES: dict[str, Callable[[_Named], tuple[space_reads.PlaceFor, str | None]]] = {
+    "a chat room": lambda w: (space_reads.of_origin(_origin(w, dm=False), held=None), CORE_ROOM),
+    "a DM": lambda w: (space_reads.of_origin(_origin(w, dm=True), held=None), None),
+    "a routine's run": lambda w: (
+        space_reads.at(of_routine(_routine(w), platform="discord", owner=w.ana)),
+        CORE_ROOM,
+    ),
+    "a watch in its thread": lambda w: (space_reads.of_watch(_watch(w, "thread")), CORE_ROOM),
+    "a watch in a DM": lambda w: (space_reads.of_watch(_watch(w, "dm")), None),
+    "a run in a room": lambda w: (
+        space_reads.run_in(w.sessions, w.tenant, room=CORE_ROOM, person=w.ana, platform="discord"),
+        CORE_ROOM,
+    ),
+    "a run for nobody": lambda w: (
+        space_reads.run_in(w.sessions, w.tenant, room=CORE_ROOM, person=None),
+        CORE_ROOM,
+    ),
+    "a key bound to a room": lambda w: (
+        space_reads.at(
+            of_bound_key(w.tenant, platform="discord", person=w.ana, room=CORE_ROOM, held=None)
+        ),
+        CORE_ROOM,
+    ),
+    "a person's own client": lambda w: (space_reads.at(of_personal(w.tenant, person=w.ana)), None),
+    "a workflow step in its room": lambda w: (_step_place(w), CORE_ROOM),
+    "a long job in its room": lambda w: (
+        space_reads.of_long_job(_long_job(w, dm=False)),
+        CORE_ROOM,
+    ),
+    "a long job in a DM": lambda w: (space_reads.of_long_job(_long_job(w, dm=True)), None),
+    "unknown in a room": lambda w: (space_reads.nowhere(w.tenant, "a test"), CORE_ROOM),
+    "unknown with no room": lambda w: (space_reads.nowhere(w.tenant, "a test"), None),
+}
+
+_STRICTNESS = {None: 0, "allow": 0, "ask": 1, "deny": 2}
+
+
+def _strictness(found: ResolvedAgentToolRule | None) -> int:
+    return _STRICTNESS[None if found is None else found.rule]
+
+
+async def _read(
+    world: _Named, switch: str, place: space_reads.PlaceFor, tool: str, room: str | None
+) -> ResolvedAgentToolRule | None:
+    async with world.sessions() as session:
+        read = await space_reads.rule_reader(
+            world.sessions,
+            session,
+            tenant_id=world.tenant,
+            agent_id=AGENT,
+            switch=_switch_of(switch),
+            place=place,
+        )
+        return await read(f"{DAIMON_SERVER_NAME}/{tool}", DAIMON, room)
+
+
+@pytest.mark.parametrize("failing", [False, True], ids=["decided", "decision fails"])
+async def test_no_restriction_the_read_by_agent_finds_is_lost_on(
+    named: _Named, monkeypatch: pytest.MonkeyPatch, failing: bool
+) -> None:
+    """For each kind of place a caller builds: a deny and an ask on a room, on the named
+    Space and on the workspace, found by agent today, still hold On, whether the place is
+    known, unknown, or its Spaces decision fails. The workspace's own deny and ask hold in
+    a named Space's room too."""
+    await _named_rules(named, tuple(row[:4] for row in NAMED_RULES))
+    if failing:
+
+        async def fail(*_: object, **__: object) -> Audience:
+            raise RuntimeError("the Spaces decision failed")
+
+        monkeypatch.setattr(place_audience, "decide_place", fail)
+    lost: dict[tuple[str, str], tuple[int, int]] = {}
+    for name, build in PLACES.items():
+        place, room = build(named)
+        for _, _, tool, _, kind in NAMED_RULES:
+            today = _strictness(await _read(named, OFF, place, tool, room))
+            if today == 0:
+                continue
+            on = _strictness(await _read(named, ON, place, tool, room))
+            if on < today:
+                lost[(name, f"{kind}: {tool}")] = (today, on)
+    assert not lost, lost
+
+
+async def test_a_named_spaces_rules_hold_only_in_its_places(named: _Named) -> None:
+    """The one restriction On lifts, by design: a rule kept in a named Space holds where
+    that Space is in reach, not in a place it is not. Ben is a member of `ops`, not of
+    `core`, so his DM reaches `ops` only, and `core`'s rules (which the read by agent finds
+    for any place) do not hold there. The workspace's own rules still do. (A person in no
+    Space reaches none: that place is not established, and keeps every rule.)"""
+    await _named_rules(
+        named, (("core", None, "get_session", "deny"), ("workspace", None, "list_files", "ask"))
+    )
+    bens_dm = space_reads.of_origin(_origin(named, dm=True, ben=True), held=None)
+    assert _strictness(await _read(named, OFF, bens_dm, "get_session", None)) == 2
+    assert await _read(named, ON, bens_dm, "get_session", None) is None
+    found = await _read(named, ON, bens_dm, "list_files", None)
+    assert found is not None and found.rule == "ask"
+    access = await space_reads.access_at(named.sessions, bens_dm)
+    assert not isinstance(access, space_reads.Unplaced), "a place Daimon can prove"
+
+
+async def test_a_named_space_reads_as_by_agent_where_the_rules_are_kept_in_it(
+    named: _Named,
+) -> None:
+    """Stage A through a named Space, decided from stored facts: the agent's rules kept in
+    `core` read the same by agent and by place, in its room, in a member's DM, and for a
+    routine that posts in its room."""
+    rows = tuple(row[:4] for row in NAMED_RULES if row[0] == "core")
+    await _named_rules(named, rows)
+    for name in ("a chat room", "a DM", "a routine's run"):
+        place, room = PLACES[name](named)
+        for tool in (*(row[2] for row in rows), "list_skills"):
+            by_agent = await _read(named, OFF, place, tool, room)
+            by_place = await _read(named, ON, place, tool, room)
+            assert by_place == by_agent, (name, tool)
+    access = await space_reads.access_at(named.sessions, PLACES["a chat room"](named)[0])
+    assert not isinstance(access, space_reads.Unplaced)
+    assert access.place.standing is not None and access.place.standing.spaces == ("core",)
+
+
+async def test_the_workspace_wildcard_deny_holds_in_a_named_space_room(named: _Named) -> None:
+    """A deny on `daimon-mcp/*` set for the workspace holds in `core`'s room, for the turn's
+    lookup and for the server's backstop, though the room reaches only `core`."""
+    await _named_rules(named, (("workspace", None, "*", "deny"),))
+    place, room = PLACES["a chat room"](named)
+    lookup = agent_rule_lookup(
+        named.sessions,
+        tenant_id=named.tenant,
+        agent_id=AGENT,
+        server_urls={DAIMON_SERVER_NAME: DAIMON},
+        also_urls={DAIMON_SERVER_NAME: DAIMON},
+        switch=_switch_of(ON),
+        place=place,
+        channel_id=room,
+    )
+    found = await lookup(
+        ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name="get_session")
+    )
+    assert found is not None and found.rule == "deny"
+    denied = await space_reads.own_tool_denies(
+        named.sessions,
+        tenant_id=named.tenant,
+        chat_agent_id=derive_agent_uuid(tenant_id=named.tenant, ma_agent_id=AGENT),
+        public_url=DAIMON,
+        tool_keys=[f"{DAIMON_SERVER_NAME}/get_session", WILDCARD],
+        wildcard_key=WILDCARD,
+        switch=_switch_of(ON),
+        place=place,
+    )
+    assert denied == [WILDCARD]
+
+
+async def test_the_lookup_the_backstop_and_the_pause_list_read_the_workspaces_rules(
+    named: _Named,
+) -> None:
+    """In `core`'s room the workspace's own deny and ask hold for all three reads: the turn's
+    lookup, the server's backstop, and the pause list a session asks on."""
+    await _named_rules(
+        named,
+        (("workspace", None, "list_skills", "deny"), ("workspace", None, "list_files", "ask")),
+    )
+    place, room = PLACES["a chat room"](named)
+    lookup = agent_rule_lookup(
+        named.sessions,
+        tenant_id=named.tenant,
+        agent_id=AGENT,
+        server_urls={DAIMON_SERVER_NAME: DAIMON},
+        switch=_switch_of(ON),
+        place=place,
+        channel_id=room,
+    )
+    found = {
+        tool: await lookup(
+            ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=tool)
+        )
+        for tool in ("list_skills", "list_files")
+    }
+    assert {tool: rule.rule if rule else None for tool, rule in found.items()} == {
+        "list_skills": "deny",
+        "list_files": "ask",
+    }
+    backstop: dict[str, Any] = {
+        "tenant_id": named.tenant,
+        "chat_agent_id": derive_agent_uuid(tenant_id=named.tenant, ma_agent_id=AGENT),
+        "public_url": DAIMON,
+        "switch": _switch_of(ON),
+        "place": place,
+    }
+    keys = [f"{DAIMON_SERVER_NAME}/list_skills", f"{DAIMON_SERVER_NAME}/list_files"]
+    denied = await space_reads.own_tool_denies(
+        named.sessions, **backstop, tool_keys=keys, wildcard_key=WILDCARD
+    )
+    assert denied == [f"{DAIMON_SERVER_NAME}/list_skills"]
+    assert await space_reads.own_tool_gated(
+        named.sessions, **backstop, tool_keys=[f"{DAIMON_SERVER_NAME}/list_files"]
+    )
+    paused = await daimon_rule_tools_for(
+        named.sessions,
+        ToolSafetyPolicy(enabled=True, agent_rules=True),
+        tenant_id=named.tenant,
+        agent_id=AGENT,
+        switch=_switch_of(ON),
+    )
+    assert {"list_skills", "list_files"} <= paused
+
+
+async def test_each_workflow_step_meets_its_own_places_rules_not_another_spaces(
+    named: _Named,
+) -> None:
+    """Two Spaces with conflicting rules: a step in `core`'s room meets `core`'s deny, a
+    step in `ops`'s room meets `ops`'s, and both meet the workspace's ask, whether the step
+    runs headless (`headless_runner._run_place`) or calls a tool directly (`run_in`, as
+    `workflows.tool_client` builds it)."""
+    await _named_rules(
+        named,
+        (
+            ("core", None, "get_session", "deny"),
+            ("ops", None, "list_skills", "deny"),
+            ("workspace", None, "list_files", "ask"),
+        ),
+    )
+    steps = {
+        (way, room): place
+        for room, person in ((CORE_ROOM, named.ana), (OPS_ROOM, named.ben))
+        for way, place in (
+            ("headless", _step_place(named, room, person)),
+            ("direct", space_reads.run_in(named.sessions, named.tenant, room=room, person=person)),
+        )
+    }
+    found: dict[tuple[str, str, str], str | None] = {}
+    for (way, room), place in steps.items():
+        for tool in ("get_session", "list_skills", "list_files"):
+            rule = await _read(named, ON, place, tool, room)
+            found[(way, room, tool)] = rule.rule if rule else None
+    for way in ("headless", "direct"):
+        assert found[(way, CORE_ROOM, "get_session")] == "deny", way
+        assert found[(way, CORE_ROOM, "list_skills")] is None, f"{way}: not ops's rule"
+        assert found[(way, OPS_ROOM, "list_skills")] == "deny", way
+        assert found[(way, OPS_ROOM, "get_session")] is None, f"{way}: not core's rule"
+        assert (
+            found[(way, CORE_ROOM, "list_files")] == found[(way, OPS_ROOM, "list_files")] == "ask"
+        )
+    for place in steps.values():
+        access = await space_reads.access_at(named.sessions, place)
+        assert not isinstance(access, space_reads.Unplaced), "each step's place is established"
+
+
+async def test_a_refusal_by_a_rule_read_with_no_place_says_so_and_what_to_do(
+    named: _Named,
+) -> None:
+    """A deny a call meets because Daimon couldn't place it comes back marked
+    (`PlacelessRule`), and its refusal tells the person what happened and what resolves it;
+    a placed call's refusal names the agent's own rule, as before."""
+    from daimon.core.tool_safety import ToolVerdict
+    from daimon.core.turn.approvals import refusal_message
+
+    await _named_rules(named, (("core", None, "get_session", "deny"),))
+    placeless = await _read(
+        named, ON, space_reads.nowhere(named.tenant, "a test"), "get_session", None
+    )
+    placed = await _read(named, ON, PLACES["a chat room"](named)[0], "get_session", CORE_ROOM)
+    assert isinstance(placeless, space_reads.PlacelessRule) and placeless.rule == "deny"
+    assert placed is not None and not isinstance(placed, space_reads.PlacelessRule)
+    call = ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name="get_session")
+    deny = ToolVerdict(outcome="deny", effect="read", reason="agent_rule_deny")
+    told = refusal_message(call, deny, placeless)
+    assert "couldn't tell where this request came from" in told
+    assert "ask again in the channel" in told and "ask an admin" in told
+    assert "this agent's tool rule" in refusal_message(call, deny, placed)
+    ask = ToolVerdict(outcome="deny", effect="write", reason="agent_rule_ask")
+    asked = refusal_message(call, ask, space_reads.PlacelessRule(rule="ask"))
+    assert "needs a person to approve it" in asked and "ask an admin" in asked
+
+
+async def test_a_place_not_established_is_never_an_empty_place(named: _Named) -> None:
+    """On, a place Daimon cannot prove, or one its decision opens no Space for, is
+    `Unplaced`: a rule read keeps the strictest rule anywhere (`test_no_restriction...`)."""
+    for name in ("unknown in a room", "a run for nobody"):
+        found = await space_reads.access_at(named.sessions, PLACES[name](named)[0])
+        assert isinstance(found, space_reads.Unplaced), name

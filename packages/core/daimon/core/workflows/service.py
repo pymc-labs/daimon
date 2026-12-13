@@ -17,6 +17,7 @@ from typing import Any, Final, Literal, cast
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import space_reads
 from daimon.core.config import Settings
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
@@ -232,15 +233,23 @@ def _rule_channels(spec: object) -> list[str | None]:
 
 async def _catalog(env: Env, spec: object) -> Catalog:
     channels = _rule_channels(spec)
+    tenant_id = env.who.tenant_id
+    # One read of the `spaces` switch for the whole catalogue, when a rule read first asks.
+    switch = space_reads.Switch.read(env.sm, env.settings, tenant_id=tenant_id, platform=None)
 
     def rules_of(agent: BetaManagedAgentsAgent) -> RuleLookup:
         servers = {s.name: s.url for s in agent.mcp_servers}
         lookups = [
             agent_rule_lookup(
                 env.sm,
-                tenant_id=env.who.tenant_id,
+                tenant_id=tenant_id,
                 agent_id=agent.id,
                 server_urls=servers,
+                switch=switch,
+                # Each room the run's rules are read in, for the person who edits it.
+                place=space_reads.run_in(env.sm, tenant_id, room=channel, person=env.who.account_id)
+                if channel is not None
+                else space_reads.nowhere(tenant_id, "a workflow's agent-wide rules name no room"),
                 channel_id=channel,
             )
             for channel in channels

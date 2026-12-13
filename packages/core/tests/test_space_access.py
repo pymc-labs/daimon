@@ -302,8 +302,7 @@ def test_an_unknown_decision_opens_nothing_where_people_are_told_apart(room: str
     assert keys == ({} if room else {DIARY: "one-diary"})
     assert repos == {}
     assert rules["wiki/lookup"] is None
-    if room is None:
-        assert (rules["post/send"], rules["post/draft"]) == ("deny", "ask")
+    assert (rules["post/send"], rules["post/draft"]) == ("deny", "ask")
     pinned_only = Spaces(None, pinned={ACME_ROOM: ACME_ID}, named={"acme": ACME_ID})
     assert visible_spaces(at(room), pinned_only).order == (), "never the open workspace"
 
@@ -335,7 +334,8 @@ def test_a_room_outside_every_space_reaches_nothing_but_the_workspaces_narrowing
 def test_a_room_reaches_the_one_space_its_decision_opened() -> None:
     keys, rules, repos = named(at(GENERAL, standing=Standing(("team",))))
     assert keys == {WIKI: "team-wiki"}
-    assert rules["wiki/lookup"] == "allow" and rules["post/send"] is None
+    assert rules["wiki/lookup"] == "allow", "the Space's own allow, not the workspace's"
+    assert (rules["post/send"], rules["post/draft"]) == ("deny", "ask"), "the workspace's hold"
     assert repos == {7101: "write"}
     acme = visible_spaces(at(ACME_ROOM, standing=Standing(("acme",))), NAMED)
     assert acme.order == (ACME_ID,) and acme.kept_apart

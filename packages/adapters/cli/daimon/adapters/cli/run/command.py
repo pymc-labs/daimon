@@ -20,6 +20,7 @@ from daimon.adapters.cli.run.events import (
 from daimon.adapters.cli.run.lifecycle import NdjsonLifecycle
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import discover_tenant
+from daimon.core import space_reads
 from daimon.core.config import Settings, load_settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
@@ -114,6 +115,10 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
             if tenant_id != local_tenant:
                 raise SessionTenantMismatch(session, tenant_id)
             await _refuse_foreign_session(db, session_id=session, tenant_id=local_tenant)
+        # The run's one read of the `spaces` switch, when its gate or a rule first asks.
+        switch = space_reads.Switch.read(
+            rt.sessionmaker, settings, tenant_id=tenant_id, platform=platform
+        )
         gate = session_gate(
             rt.anthropic,
             session,
@@ -122,6 +127,7 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
             public_url=public_url,
             session_factory=rt.sessionmaker,
             tenant_id=tenant_id,
+            switch=switch,
             entry_point="cli_run",
         )
         # Decide on what a first gate leaves (a healed reserved URL, for one);
@@ -158,6 +164,16 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
                     public_url=public_url,
                     session_factory=rt.sessionmaker,
                     tenant_id=tenant_id,
+                    switch=switch,
+                    place=space_reads.run_in(
+                        rt.sessionmaker,
+                        tenant_id,
+                        room=rules_channel,
+                        person=None,
+                        platform=platform,
+                    )
+                    if rules_channel is not None
+                    else space_reads.nowhere(tenant_id, "an operator's run in no room"),
                     channel_id=rules_channel,
                     fernet=build_multifernet(keys) if keys else None,
                     entry_point="cli_run",

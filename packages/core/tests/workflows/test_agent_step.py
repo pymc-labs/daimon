@@ -25,7 +25,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
 from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
-from daimon.core import usage_recording
+from daimon.core import space_reads, usage_recording
 from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.defaults.loader import split_frontmatter
@@ -1833,6 +1833,7 @@ async def _gated(
         session_factory=None,
         tenant_id=None,
         step_tools=tools,
+        switch=space_reads.Switch(False),
     )
     kept = {s["name"]: s["url"] for s in gated.send.mcp_servers}
     assert kept.items() <= {s["name"]: s["url"] for s in servers}.items(), "no new destination"

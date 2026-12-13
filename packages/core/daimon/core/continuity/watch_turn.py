@@ -12,6 +12,7 @@ import uuid
 from datetime import UTC, datetime
 
 from anthropic.types.beta import BetaManagedAgentsSession
+from daimon.core.space_reads import Switch
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -144,8 +145,10 @@ async def watch_capabilities(
     public_url: str | None,
     sessions: async_sessionmaker[AsyncSession] | None,
     tenant_id: uuid.UUID,
+    switch: Switch,
 ) -> capabilities.ConstrainedSession:
-    """Prepare enabled named reads through the shared policy, before mutation."""
+    """Prepare enabled named reads through the shared policy, before mutation. `switch` is
+    the `spaces` switch the watch's turn holds (`capabilities.constrain_capabilities`)."""
     validate_watch_snapshot(snapshot)
     strict = read_report_policy(policy)
     servers = {server.name for server in snapshot.agent.mcp_servers}
@@ -166,6 +169,7 @@ async def watch_capabilities(
         tenant_id=tenant_id,
         allow_skills=capabilities.capability_policy("watch").allow_skills,
         tool_allowlist=allowlist,
+        switch=switch,
     )
     send = capabilities.SessionToolConfig(
         tools=[tool for tool in constrained.send.tools if tool["type"] == "mcp_toolset"],

@@ -17,6 +17,11 @@ and `ask` and channel rules need the driver. A provider turn has none, so its ca
 to a tool with one goes to the host call gate (`needs_host_gate`), which decides it
 as the driver does. The chat credential is shared by chat turns and routines, and
 the driver denies in both (a deny ignores `scope` and `attended`), so this does too.
+
+Where the workspace reads by place (the request's `spaces` switch On), the rules are the
+ones the call's place reaches (`daimon.core.space_reads`), a room's own deny included: the
+place names the room. A call whose place is not established keeps the strictest rule the
+workspace holds for the tool, and the workspace's `daimon-mcp/*` deny holds everywhere.
 """
 
 from __future__ import annotations
@@ -27,10 +32,9 @@ from typing import Final
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_server_url import same_mcp_url
+from daimon.core import space_reads
 from daimon.core.own_tools import candidate_old_names
-from daimon.core.stores import agent_tool_rules
+from daimon.core.space_reads import PlaceFor, Switch
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -69,6 +73,8 @@ async def tool_rule_refusal(
     tool_name: str,
     policy: ToolSafetyPolicy | None,
     public_url: str | None,
+    switch: Switch,
+    place: PlaceFor,
     arguments: Mapping[str, object] | None = None,
 ) -> str | None:
     """Why this agent's rules refuse `tool_name`, or None when the call may go on.
@@ -102,10 +108,16 @@ async def tool_rule_refusal(
         else [key, *_old_keys(tool_name, arguments), WILDCARD_TOOL_KEY]
     )
     try:
-        async with sessionmaker() as session:
-            rows = await agent_tool_rules.deny_rules_for_trusted_tool(
-                session, tenant_id=identity.tenant_id, tool_keys=keys
-            )
+        denied = await space_reads.own_tool_denies(
+            sessionmaker,
+            tenant_id=identity.tenant_id,
+            chat_agent_id=chat_agent_id,
+            public_url=public_url,
+            tool_keys=keys,
+            wildcard_key=WILDCARD_TOOL_KEY,
+            switch=switch,
+            place=place,
+        )
     except Exception as err:
         log.warning(
             "tool_safety.server_rule_read_failed",
@@ -116,22 +128,15 @@ async def tool_rule_refusal(
         return (
             f"Refused: could not check this agent's tool rules for {tool_name}. Nothing was done."
         )
-    wildcard = False
-    for row in rows:
-        # Rows hold the agent's own daimon-mcp entry URL. A server that merely
-        # wears the reserved name elsewhere is not this one.
-        if not same_mcp_url(row.server_url, public_url):
-            continue
-        if (
-            derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=row.agent_id)
-            != chat_agent_id
-        ):
-            continue
-        if row.tool_key != WILDCARD_TOOL_KEY:
-            return _denied(identity, row.tool_key, chat_agent_id, wildcard=False)
-        wildcard = True
-    if wildcard:
-        return _denied(identity, key, chat_agent_id, wildcard=True)
+    # Only rules on the agent's own daimon-mcp entry URL count: a server that merely
+    # wears the reserved name elsewhere is not this one.
+    for denied_key in denied:
+        if denied_key != WILDCARD_TOOL_KEY:
+            return _denied(
+                identity, denied_key, chat_agent_id, wildcard=False, placeless=denied.placeless
+            )
+    if denied:
+        return _denied(identity, key, chat_agent_id, wildcard=True, placeless=denied.placeless)
     return None
 
 
@@ -142,6 +147,8 @@ async def needs_host_gate(
     tool_name: str,
     policy: ToolSafetyPolicy | None,
     public_url: str | None,
+    switch: Switch,
+    place: PlaceFor,
     arguments: Mapping[str, object] | None = None,
 ) -> bool:
     """Whether this agent's `ask` or channel `deny` rule on `tool_name` sends a provider
@@ -157,23 +164,19 @@ async def needs_host_gate(
     ):
         return False
     keys = [f"{DAIMON_SERVER_NAME}/{tool_name}", *_old_keys(tool_name, arguments)]
+    assert identity.chat_agent_id is not None  # _enforced_for
     try:
-        async with sessionmaker() as session:
-            rows = [
-                row
-                for key in keys
-                for row in await agent_tool_rules.gate_rules_for_trusted_tool(
-                    session, tenant_id=identity.tenant_id, tool_key=key
-                )
-            ]
+        return await space_reads.own_tool_gated(
+            sessionmaker,
+            tenant_id=identity.tenant_id,
+            chat_agent_id=identity.chat_agent_id,
+            public_url=public_url,
+            tool_keys=keys,
+            switch=switch,
+            place=place,
+        )
     except Exception:  # fail closed: the gate re-reads and decides
         return True
-    return any(
-        same_mcp_url(row.server_url, public_url)
-        and derive_agent_uuid(tenant_id=identity.tenant_id, ma_agent_id=row.agent_id)
-        == identity.chat_agent_id
-        for row in rows
-    )
 
 
 def _old_keys(tool_name: str, arguments: Mapping[str, object] | None) -> list[str]:
@@ -182,14 +185,23 @@ def _old_keys(tool_name: str, arguments: Mapping[str, object] | None) -> list[st
     return [f"{DAIMON_SERVER_NAME}/{old}" for old in olds]
 
 
-def _denied(identity: AuthIdentity, key: str, agent: uuid.UUID, *, wildcard: bool) -> str:
+def _denied(
+    identity: AuthIdentity, key: str, agent: uuid.UUID, *, wildcard: bool, placeless: bool
+) -> str:
+    """The refusal, in the model's words. A deny read where Daimon couldn't tell where the
+    call was made (`space_reads.Denials.placeless`) says so, and what resolves it."""
     log.info(
         "tool_safety.server_rule_denied",
         tool=key,
         tenant=_prefix(identity.tenant_id),
         agent=str(agent),
         wildcard=wildcard,
+        placeless=placeless,
     )
+    if placeless:
+        from daimon.core.turn.approvals import placeless_refusal
+
+        return placeless_refusal(key.partition("/")[2], "deny")
     if wildcard:
         return "Refused: this agent's tool rules deny all Daimon tools. Nothing was done."
     return f"Refused: this agent's tool rule denies {key.partition('/')[2]}. Nothing was done."

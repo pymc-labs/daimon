@@ -60,6 +60,7 @@ from anthropic.types.beta.beta_managed_agents_file_resource_params import (
 )
 from anthropic.types.beta.sessions import BetaManagedAgentsSessionEvent
 from cryptography.fernet import MultiFernet
+from daimon.core import space_reads
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import (
     CHECKPOINT_BUNDLE_MOUNT_PATH,
@@ -465,6 +466,7 @@ async def transfer_workspace(
     account_id: uuid.UUID | None = None,
     fernet: MultiFernet | None = None,
     legacy_anthropic: AsyncAnthropic | None = None,
+    switch: space_reads.Switch | None = None,
 ) -> TransferOutcome:
     """Walk the ladder for one replacement and report how far it got.
 
@@ -488,6 +490,10 @@ async def transfer_workspace(
     bundle, anything else (including an unanswered None) captures them. The
     choice reaches the checkpoint prompt and, when it was `"leave"`, is also
     reported as something the successor did not get.
+
+    `switch` is the `spaces` switch of the turn that moves the session (its admitted
+    features), shared by the checkpoint's gate and decider. A move with no turn behind it
+    reads it once, when a rule asks.
 
     `legacy_anthropic` reads a session the current key cannot find from the
     deployment's previous Anthropic workspace (`daimon.core.legacy_workspace`):
@@ -621,6 +627,10 @@ async def transfer_workspace(
         )
         return TranscriptOnly(transcript=transcript or "", gap_reason="checkpoint_failed")
 
+    # The room whose rules the checkpoint runs under; with no room it is in no place.
+    rules_channel = session_rules_channel(old_session, platform=platform)
+    if switch is None:
+        switch = space_reads.Switch.read(sessionmaker, None, tenant_id=tenant_id, platform=platform)
     # Unattended: the old session is gated before the message and before every
     # confirmation batch, each a single attempt.
     persistence_token = current_persistence.set(None)
@@ -634,6 +644,7 @@ async def transfer_workspace(
                 public_url=public_url,
                 session_factory=sessionmaker,
                 tenant_id=tenant_id,
+                switch=switch,
                 entry_point="checkpoint",
             )
         ):
@@ -665,7 +676,13 @@ async def transfer_workspace(
                     public_url=public_url,
                     session_factory=sessionmaker,
                     tenant_id=tenant_id,
-                    channel_id=session_rules_channel(old_session, platform=platform),
+                    switch=switch,
+                    place=space_reads.run_in(
+                        sessionmaker, tenant_id, room=rules_channel, person=None, platform=platform
+                    )
+                    if rules_channel is not None
+                    else space_reads.nowhere(tenant_id, "a move's checkpoint in no room"),
+                    channel_id=rules_channel,
                     entry_point="checkpoint",
                     # No session credential here, so no signed relay entry is read;
                     # the catalogue keeps an entry's name from trusting another server.
@@ -899,6 +916,8 @@ class WorkspaceTransferRunner:
     writes."""
     legacy_anthropic: AsyncAnthropic | None = None
     """The previous Anthropic workspace's client; reads only an old session's transcript."""
+    switch: space_reads.Switch | None = None
+    """The `spaces` switch of the turn that moves the session (`transfer_workspace`)."""
 
     async def __call__(
         self,
@@ -941,6 +960,7 @@ class WorkspaceTransferRunner:
             channel_id=self.channel_id,
             before_send=before_send,
             legacy_anthropic=self.legacy_anthropic,
+            switch=self.switch,
         )
         prepared = as_prepared_replacement(
             outcome,

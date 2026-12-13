@@ -29,7 +29,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_session_status_idle_event
 from cryptography.fernet import Fernet
 from daimon.adapters.discord.routine_delivery import make_discord_routine_poster
 from daimon.adapters.scheduler.main import _build_fire
-from daimon.core import direct_messages
+from daimon.core import direct_messages, space_reads
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.config import DirectMessagePolicy, Settings
@@ -528,6 +528,7 @@ class Harness:
             session_factory=self.factory,
             tenant_id=self.tenant.id,
             allow_skills=True,
+            switch=space_reads.Switch(False),
         )
         if session.metadata.get("daimon_private_dm", "").startswith("routine:"):
             assert [

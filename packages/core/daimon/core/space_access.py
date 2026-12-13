@@ -20,10 +20,10 @@ the first Space in reach beats a later one; a shared thread and a call for nobod
 shared keys only. A room kept apart also reaches the workspace's keys and grants an admin
 shared across Spaces. A person's own sign-in saved in the workspace's Space follows them to
 any place with no room: it opens only their own account. Tool rules combine as the
-strictest wins; a room's own rule joins only in that room; with no room, or outside every
-Space, the workspace's deny and ask rules still hold. Where two Spaces in reach of a place
-with no room both hold a shared key for one server, neither is used: which one to use would
-be a guess.
+strictest wins; a room's own rule joins only in that room; the workspace's deny and ask
+rules, its deny on a whole server (`daimon-mcp/*`) among them, hold everywhere. Where two
+Spaces in reach of a place with no room both hold a shared key for one server, neither is
+used: which one to use would be a guess.
 
 The ports the Spaces build fills, each None until set here and asked only where the
 workspace's `spaces` switch is On (`daimon.core.features.staged.switch_on`); while one is
@@ -51,10 +51,15 @@ from daimon.core.stores.agent_tool_rules import (
     _OLD_KEY,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.stores.spaces import GrantRow, KeyRow, RuleRow, SignInRow, SpaceRows
-from daimon.core.tool_safety import ResolvedAgentToolRule, stricter_agent_tool_rule
+from daimon.core.tool_safety import (
+    WILDCARD_TOOL,
+    ResolvedAgentToolRule,
+    stricter_agent_tool_rule,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
+    from daimon.core.call_place import CallPlace
     from daimon.core.key_home import KeyHome
     from daimon.core.signed_room import SpaceRooms
 
@@ -176,6 +181,25 @@ class Place:
             standing=Standing.of(decision),
             outside_room=self.outside_room or (isinstance(self.room, Room) and not decision.spaces),
         )
+
+    @classmethod
+    def of(cls, call: CallPlace, decision: Audience) -> Place:
+        """The place of a verified call (`daimon.core.call_place.CallPlace`), with the
+        Spaces decision `daimon.core.place_audience.decide_place` made for it: the one way
+        a read by place builds one."""
+        room: Room | NoRoom
+        if call.room_id is not None:
+            room = Room.of(call.room_id, call.platform)
+        else:
+            room = NoRoom("the person's own place" if call.known else "a place Daimon cannot prove")
+        return cls(
+            call.tenant_id,
+            call.platform,
+            room,
+            call.person,
+            hide_personal=call.hide_personal,
+            known=call.known,
+        ).decided(decision)
 
 
 # ---- The rule ---------------------------------------------------------------------------------
@@ -308,44 +332,105 @@ def resolve_credentials(
 
 
 def resolve_tool_rule(
-    place: Place, spaces: Spaces, *, rules: Iterable[RuleRow], tool_key: str, server_url: str
+    place: Place,
+    spaces: Spaces,
+    *,
+    rules: Iterable[RuleRow],
+    tool_key: str,
+    server_url: str,
+    room_rules: bool = True,
 ) -> ResolvedAgentToolRule | None:
     """The strictest rule in reach for one tool call, or None for the tool's default.
+    `room_rules=False` leaves the room's own rules out, as a lookup that names no room
+    does today. A server's wildcard (`daimon-mcp/*`) is workspace-wide wherever the call
+    is: only its deny counts, set for a whole Space, in reach or the workspace's own
+    (`_narrowers`), so a room that reaches a named Space keeps the workspace's."""
+    if _sweeping(tool_key):
+        holders = {*visible_spaces(place, spaces).order, *_narrowers(spaces)}
+        return _strictest(
+            (r for r in current_rules(rules) if r.space_id in holders),
+            tool_key=tool_key,
+            server_url=server_url,
+        )
+    return _strictest(
+        (r for r in rules_in_reach(place, spaces, rules) if r.channel_id is None or room_rules),
+        tool_key=tool_key,
+        server_url=server_url,
+    )
 
-    A renamed tool's rule under its old key stands until the same Space and room has a row,
-    set or cleared, under the new key, as `daimon.core.stores.agent_tool_rules` reads them."""
-    visible = visible_spaces(place, spaces)
+
+def strictest_anywhere(
+    rules: Iterable[RuleRow], *, tool_key: str, server_url: str
+) -> ResolvedAgentToolRule | None:
+    """For a call whose place is not established: the strictest rule any Space or room
+    of the workspace holds for the tool (`rules` as `workspace_rules` reads them), deny
+    over ask over none. A tool rule is a restriction, so a call nobody can place keeps
+    every restriction one could hold for it."""
+    return _strictest(current_rules(rules), tool_key=tool_key, server_url=server_url)
+
+
+def _sweeping(tool_key: str) -> bool:
+    """A server's wildcard key: one rule for every tool of the server."""
+    return tool_key.rpartition("/")[2] == WILDCARD_TOOL
+
+
+def _strictest(
+    rows: Iterable[RuleRow], *, tool_key: str, server_url: str
+) -> ResolvedAgentToolRule | None:
+    """The strictest of `rows` that are about the call's tool (or the older tool it was
+    renamed from) on its server. A wildcard means only its deny for a whole Space."""
     names = {tool_key, *([_OLD_KEY[tool_key]] if tool_key in _OLD_KEY else [])}
-    narrowing = isinstance(place.room, NoRoom) or place.outside_room
-    narrowers = _narrowers(spaces) if narrowing else frozenset[uuid.UUID]()
-    # Every row of a Space that may speak here, cleared and allowing ones included, so that
-    # a row under a renamed tool's new key hides its old key before anything is dropped.
-    rows = [
-        r
-        for r in rules
-        if r.tool_key in names
-        and (r.channel_id is None or r.channel_id == visible.room)
-        and (r.space_id in visible.order or r.space_id in narrowers)
-    ]
-    held = {(r.space_id, r.channel_id, r.tool_key) for r in rows}
+    sweeping = _sweeping(tool_key)
     found: ResolvedAgentToolRule | None = None
     for r in rows:
-        new = _NEW_KEY.get(r.tool_key)
-        if new is not None and (r.space_id, r.channel_id, new) in held:
+        if r.rule is None or r.tool_key not in names or not same_mcp_url(r.server_url, server_url):
             continue
-        if r.rule is None or not same_mcp_url(r.server_url, server_url):
+        if sweeping and (r.rule != "deny" or r.channel_id is not None):
             continue
-        if r.space_id not in visible.order and r.rule not in ("deny", "ask"):
-            continue  # outside the Spaces in reach, only a rule that narrows holds
         found = stricter_agent_tool_rule(
             found, ResolvedAgentToolRule(rule=r.rule, scope=r.rule_scope)
         )
     return found
 
 
+def rules_in_reach(place: Place, spaces: Spaces, rules: Iterable[RuleRow]) -> list[RuleRow]:
+    """The tool rules that hold at `place`, cleared ones left out.
+
+    A room's own rule joins only in that room. The workspace's own deny and ask rules hold
+    everywhere, the strictest rule winning, so a call never finds fewer restrictions than
+    the read by agent finds. Outside the Spaces in reach (no room, or a room outside every
+    Space) of a workspace with no Space of its own, every named Space's deny and ask hold.
+    A renamed tool's rule under its old key stands until the same Space and room has a row,
+    set or cleared, under the new key, as `daimon.core.stores.agent_tool_rules` reads
+    them."""
+    visible = visible_spaces(place, spaces)
+    narrowing = isinstance(place.room, NoRoom) or place.outside_room
+    narrowers = _narrowers(spaces) if narrowing else frozenset(_just(spaces.workspace))
+    return [
+        r
+        for r in current_rules(rules)
+        if r.rule is not None
+        and (r.channel_id is None or r.channel_id == visible.room)
+        and (r.space_id in visible.order or (r.space_id in narrowers and r.rule in ("deny", "ask")))
+    ]
+
+
+def current_rules(rules: Iterable[RuleRow]) -> list[RuleRow]:
+    """`rules` as the current tool names see them: a row under a renamed tool's old key is
+    hidden by a row, set or cleared, under its new key in the same Space and room."""
+    rows = list(rules)
+    held = {(r.space_id, r.channel_id, r.tool_key) for r in rows}
+    return [
+        r
+        for r in rows
+        if (new := _NEW_KEY.get(r.tool_key)) is None or (r.space_id, r.channel_id, new) not in held
+    ]
+
+
 def _narrowers(spaces: Spaces) -> frozenset[uuid.UUID]:
     """The Spaces whose deny and ask rules hold with no room or outside every Space: the
-    workspace's own, or, in a workspace with none, every named Space's."""
+    workspace's own (which holds in every place), or, in a workspace with none, every
+    named Space's."""
     if spaces.workspace is not None:
         return frozenset({spaces.workspace})
     return frozenset(spaces.named.values())
@@ -394,7 +479,9 @@ def _wider(first: str, second: str) -> str:
 # ---- Reading it for a place -------------------------------------------------------------------
 
 
-async def load_spaces(session: AsyncSession, tenant_id: uuid.UUID) -> Spaces:
+async def load_spaces(
+    session: AsyncSession, tenant_id: uuid.UUID, *, on: bool | None = None
+) -> Spaces:
     """The workspace's Space rows, and whether it tells people apart.
 
     While the workspace's `spaces` switch is not On, the Spaces its policy names are left
@@ -405,10 +492,12 @@ async def load_spaces(session: AsyncSession, tenant_id: uuid.UUID) -> Spaces:
     While it is On, only the Spaces the current policy names count. A Space taken out of the
     policy keeps its row and what is kept in it, but nothing resolves to it any more: not a
     decision made before it was taken out, and not a room still pinned to it. With no Space
-    named, the workspace is open again."""
+    named, the workspace is open again. `on` is the switch as the caller already holds it
+    (`daimon.core.space_reads.Switch`); None reads it here."""
     ids = await space_store.space_ids(session, tenant_id=tenant_id)
     policy = await load_access_policy(session, tenant_id=tenant_id)
-    on = await spaces_on(session, tenant_id)
+    if on is None:
+        on = await spaces_on(session, tenant_id)
     named = {n: i for n, i in ids.named.items() if n in policy.spaces} if on else {}
     gone = frozenset(ids.named.values()) - frozenset(named.values())
     return Spaces(
@@ -431,18 +520,17 @@ class Access:
     grants: dict[int, GrantRow]
 
 
-async def resolve_place(session: AsyncSession, place: Place) -> Access:
+async def resolve_place(session: AsyncSession, place: Place, *, on: bool | None = None) -> Access:
     """What `place` reaches, read in the caller's session.
 
     A workspace that tells nobody apart opens its one Space to everyone, as the Spaces
     decision does there, so a place with no decision gets that. On any other workspace a
     place must carry its decision (`Place.decided`); without one it reaches nothing."""
-    spaces = await load_spaces(session, place.tenant_id)
+    spaces = await load_spaces(session, place.tenant_id, on=on)
     if place.standing is None and not spaces.fenced and not spaces.named:
         place = replace(place, standing=Standing((WORKSPACE,), OPEN_WORKSPACE))
     visible = visible_spaces(place, spaces)
     workspace = list(_just(spaces.workspace))
-    narrowing = isinstance(place.room, NoRoom) or place.outside_room
     rows = await space_store.space_rows(
         session,
         tenant_id=place.tenant_id,
@@ -452,7 +540,9 @@ async def resolve_place(session: AsyncSession, place: Place) -> Access:
         sign_ins_from=dict.fromkeys(
             [*visible.order, *(workspace if isinstance(place.room, NoRoom) else ())]
         ),
-        rules_from=dict.fromkeys([*visible.order, *(_narrowers(spaces) if narrowing else ())]),
+        # The workspace's own rules are read wherever the call is: its deny and ask hold
+        # everywhere (`rules_in_reach`, `resolve_tool_rule`).
+        rules_from=dict.fromkeys([*visible.order, *_narrowers(spaces)]),
     )
     return Access(
         place=place,
@@ -463,7 +553,9 @@ async def resolve_place(session: AsyncSession, place: Place) -> Access:
     )
 
 
-def rule_for(access: Access, tool_key: str, server_url: str) -> ResolvedAgentToolRule | None:
+def rule_for(
+    access: Access, tool_key: str, server_url: str, *, room_rules: bool = True
+) -> ResolvedAgentToolRule | None:
     """The tool rule for one call at the place `access` was read for."""
     return resolve_tool_rule(
         access.place,
@@ -471,7 +563,23 @@ def rule_for(access: Access, tool_key: str, server_url: str) -> ResolvedAgentToo
         rules=access.rows.rules,
         tool_key=tool_key,
         server_url=server_url,
+        room_rules=room_rules,
     )
+
+
+async def workspace_rules(
+    session: AsyncSession, tenant_id: uuid.UUID, *, on: bool | None = None
+) -> tuple[RuleRow, ...]:
+    """Every tool rule of every Space that counts in the workspace (`load_spaces`),
+    cleared ones included: what a session asks on before any call names its place."""
+    spaces = await load_spaces(session, tenant_id, on=on)
+    every = dict.fromkeys(
+        [*_just(spaces.workspace), *spaces.pinned.values(), *spaces.named.values()]
+    )
+    rows = await space_store.space_rows(
+        session, tenant_id=tenant_id, person=None, visible=(), rules_from=every
+    )
+    return rows.rules
 
 
 __all__ = [
@@ -498,6 +606,10 @@ __all__ = [
     "resolve_place",
     "resolve_repo_grants",
     "resolve_tool_rule",
+    "current_rules",
     "rule_for",
+    "rules_in_reach",
+    "strictest_anywhere",
     "visible_spaces",
+    "workspace_rules",
 ]

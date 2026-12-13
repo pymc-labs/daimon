@@ -26,6 +26,7 @@ from daimon.adapters.mcp.middleware.tool_rule_backstop import (
 )
 from daimon.adapters.mcp.middleware.tool_rule_backstop import tool_rule_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._call_place import place_for, switch_for
 from daimon.adapters.mcp.tools._channel_policy import (
     get_session_turn_origin,
     get_verified_origin,
@@ -203,6 +204,8 @@ async def _part_off(
         tool_name=old,
         policy=runtime.settings.tool_safety,
         public_url=None if public_url is None else str(public_url),
+        switch=switch_for(runtime, auth),
+        place=place_for(runtime, auth),
     )
     return None if denied is None else (denied, RULE_DENIAL_REASON)
 

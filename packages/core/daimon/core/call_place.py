@@ -29,8 +29,9 @@ if TYPE_CHECKING:
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.stores.domain import TurnOriginRow
 
-Entry = Literal["turn", "routine", "handle", "unknown"]
-"""How the call came: a chat turn, a routine's run, a key or client of its own, or unknown."""
+Entry = Literal["turn", "routine", "run", "handle", "unknown"]
+"""How the call came: a chat turn, a routine's run, another unattended run (a watch, a
+workflow step, an operator's run), a key or client of its own, or unknown."""
 
 #: Place kinds whose answer only the person reads.
 _OWN: Final = frozenset({"dm", "web", "personal"})
@@ -157,6 +158,23 @@ def of_routine(
     )
 
 
+def of_run(
+    tenant_id: uuid.UUID,
+    *,
+    platform: str,
+    kind: Literal["dm", "channel", "thread"],
+    person: uuid.UUID | None,
+    room: str | None,
+    thread: str | None = None,
+) -> CallPlace:
+    """An unattended run that is not a routine's (a watch's poll, a workflow step, an
+    operator's run): where it posts, for the person it runs as, if any. A DM is that
+    person's own place, with no room."""
+    return CallPlace(
+        tenant_id, "run", platform, kind, person, None, None if kind == "dm" else room, thread
+    )
+
+
 def of_bound_key(
     tenant_id: uuid.UUID, *, platform: str, person: uuid.UUID, room: str, held: str | None
 ) -> CallPlace:
@@ -169,4 +187,12 @@ def of_personal(tenant_id: uuid.UUID, *, person: uuid.UUID) -> CallPlace:
     return CallPlace(tenant_id, "handle", "mcp", "personal", person, None, None)
 
 
-__all__ = ["CallPlace", "Entry", "of_bound_key", "of_personal", "of_routine", "of_turn"]
+__all__ = [
+    "CallPlace",
+    "Entry",
+    "of_bound_key",
+    "of_personal",
+    "of_routine",
+    "of_run",
+    "of_turn",
+]

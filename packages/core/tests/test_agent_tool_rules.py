@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import cast
 
 import pytest
+from daimon.core import space_reads
 from daimon.core._models import AgentToolRuleHistoryRecord, AgentToolRuleRecord, Tenant
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, authorize
@@ -685,6 +686,8 @@ def _lookup(
     return agent_rule_lookup(
         factory,
         tenant_id=tenant_id,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(tenant_id, "a test"),
         agent_id="ma-1",
         server_urls={_DAIMON: server_url},
         channel_id=channel_id,
@@ -710,13 +713,21 @@ async def test_the_agents_daimon_rule_tools_are_the_ask_and_deny_rows_only(
         "discord_send_message",
     }
     assert await daimon_rule_tools_for(
-        db_session_factory, _ON, tenant_id=tenant_id, agent_id="ma-1"
+        db_session_factory,
+        _ON,
+        tenant_id=tenant_id,
+        agent_id="ma-1",
+        switch=space_reads.Switch(False),
     ) == {"hubspot_update_objects", "discord_send_message"}
     # A rule is inert until tool safety and the rules switch are both on: no read at all.
     for policy in (ToolSafetyPolicy(), ToolSafetyPolicy(enabled=True)):
         assert (
             await daimon_rule_tools_for(
-                db_session_factory, policy, tenant_id=tenant_id, agent_id="ma-1"
+                db_session_factory,
+                policy,
+                tenant_id=tenant_id,
+                agent_id="ma-1",
+                switch=space_reads.Switch(False),
             )
             == frozenset()
         )
@@ -926,6 +937,8 @@ async def test_a_wildcard_deny_refuses_every_proxied_daimon_call_in_the_driver(
     lookup = agent_rule_lookup(
         db_session_factory,
         tenant_id=tenant_id,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(tenant_id, "a test"),
         agent_id="ma-1",
         server_urls={_DAIMON: _DAIMON_URL},
         also_urls={_DAIMON: _DAIMON_URL},
@@ -966,6 +979,8 @@ async def test_a_wildcard_row_does_nothing_for_other_servers_or_without_the_daim
     linear = agent_rule_lookup(
         db_session_factory,
         tenant_id=tenant_id,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(tenant_id, "a test"),
         agent_id="ma-1",
         server_urls={"linear": "https://linear.example/mcp"},
     )
@@ -980,6 +995,8 @@ async def test_a_wildcard_row_does_nothing_for_other_servers_or_without_the_daim
     scoped = agent_rule_lookup(
         db_session_factory,
         tenant_id=other,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(other, "a test"),
         agent_id="ma-1",
         server_urls={_DAIMON: _DAIMON_URL},
         also_urls={_DAIMON: _DAIMON_URL},

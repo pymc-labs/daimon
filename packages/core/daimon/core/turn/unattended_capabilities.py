@@ -52,6 +52,7 @@ from anthropic.types.beta.beta_managed_agents_custom_skill import BetaManagedAge
 from anthropic.types.beta.beta_managed_agents_session_agent_update_param import (
     BetaManagedAgentsSessionAgentUpdateParam,
 )
+from daimon.core import space_reads
 from daimon.core.context_prompt import TurnContext
 from daimon.core.features.model_input import with_read_kept
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
@@ -735,6 +736,7 @@ async def constrain_capabilities(
     allow_skills: bool = False,
     tool_allowlist: frozenset[ServerTool] | None = None,
     step_tools: StepTools | None = None,
+    switch: space_reads.Switch,
 ) -> ConstrainedSession:
     """The tools and servers `snapshot` may run with unattended. No provider call.
 
@@ -753,7 +755,9 @@ async def constrain_capabilities(
     restored with it on. Daimon's built-ins default to `always_allow` (`dump_agent_spec`), so
     a read call does not pause; a read config set to ask still pauses, and
     `capability_posture` refuses it like any built-in, so such a session's skills stay
-    unread unattended but its update is valid.
+    unread unattended but its update is valid. `switch` is the workspace's `spaces` switch
+    as the run holds it (its turn's features, or the one read for its request or job), the
+    same one its decider reads.
     """
     keep = frozenset[str]()
     if step_tools is not None:
@@ -799,9 +803,13 @@ async def constrain_capabilities(
         )
     rules = (
         await daimon_rule_tools_for(
-            session_factory, policy, tenant_id=tenant_id, agent_id=snapshot.agent.id
+            session_factory,
+            policy,
+            tenant_id=tenant_id,
+            agent_id=snapshot.agent.id,
+            switch=switch,
         )
-        if session_factory is not None
+        if session_factory is not None and tenant_id is not None
         else frozenset[str]()
     )
     protected = protected_tools(policy)

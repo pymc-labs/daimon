@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.platform_words import Place, turn_words, works_in_sentence
@@ -298,7 +298,18 @@ async def turn_origin(
             await delete_origin(session, origin_id=origin.id)
 
 
-def origin_place(origin: TurnOriginRow) -> Place:
+class OriginIds(Protocol):
+    """The ids that say where a turn was sent: a turn record's, or a long job's copy."""
+
+    @property
+    def platform(self) -> str: ...
+    @property
+    def parent_channel_id(self) -> str: ...
+    @property
+    def thread_id(self) -> str: ...
+
+
+def origin_place(origin: OriginIds) -> Place:
     """Where the turn was sent: a private chat with Daimon, a channel or thread, or a group chat.
 
     Read from the ids the origin stores. A private conversation's scope id

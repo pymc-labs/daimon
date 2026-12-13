@@ -65,6 +65,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
 from cryptography.fernet import MultiFernet
+from daimon.core import space_reads
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import skill_room
 from daimon.core.config import (
@@ -138,7 +139,9 @@ from mux.state.mutation_retry import MutationRetryPolicy
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.call_place import CallPlace
     from daimon.core.membership import MembershipResolver
+    from daimon.core.space_reads import PlaceFor
 
     pass
 
@@ -232,6 +235,57 @@ class _NoOpLifecycle(TurnLifecycle):
         await self.on_render(state)
 
 
+def _run_place(
+    sessions: async_sessionmaker[AsyncSession] | None,
+    tenant_id: uuid.UUID | None,
+    *,
+    routine_id: uuid.UUID | None,
+    fire: tuple[uuid.UUID, uuid.UUID] | None,
+    platform: str | None,
+    held: str | None,
+    step_origin: RoutineOrigin | None = None,
+    person: uuid.UUID | None = None,
+) -> PlaceFor:
+    """Where a headless run reads by place: the routine fire it runs
+    (`space_reads.routine_fire`), or a workflow step's room as its admission placed it
+    (`step_origin`, the room whose rules its turn runs under), for the person it runs as,
+    as the step's direct tool calls read it (`workflows.tool_client`). A run with neither
+    has no place."""
+
+    from daimon.core.call_place import CallPlace
+
+    async def place_for() -> CallPlace:
+        assert tenant_id is not None  # rules are read only with a tenant
+        if sessions is not None and step_origin is not None:
+            return await space_reads.run_in(
+                sessions,
+                tenant_id,
+                room=step_origin.channel_id,
+                thread=step_origin.thread_id,
+                person=person,
+                platform=platform,
+            )()
+        if (
+            sessions is None
+            or routine_id is None
+            or fire is None
+            or isinstance(fire, WorkflowExecution)
+            or fire[0] != routine_id
+        ):
+            return CallPlace.unknown(tenant_id, platform or "", held=held)
+        async with sessions() as session:
+            return await space_reads.routine_fire(
+                session,
+                tenant_id=tenant_id,
+                routine_id=routine_id,
+                execution_id=fire[1],
+                platform=platform,
+                held=held,
+            )
+
+    return place_for
+
+
 def _assert_satisfies_turn_lifecycle(lifecycle: TurnLifecycle) -> None:
     """Static-typing guard: `_NoOpLifecycle` satisfies `TurnLifecycle`.
 
@@ -244,6 +298,37 @@ def _assert_satisfies_turn_lifecycle(lifecycle: TurnLifecycle) -> None:
 _assert_satisfies_turn_lifecycle(_NoOpLifecycle())
 
 
+async def unattended_limits(
+    session_factory: async_sessionmaker[AsyncSession] | None,
+    feature_settings: Settings | None,
+    *,
+    tenant_id: uuid.UUID | None,
+    agent_id: str,
+    platform: str | None,
+    channel_id: str | None,
+    thread_id: str | None,
+) -> tuple[float, space_reads.Switch]:
+    """How long an unattended run may take, and the workspace's `spaces` switch the run
+    reads its rules by, in the one feature read the limit already takes. The limit is the
+    unattended run limit at its place, else the built-in 45 minutes, never past
+    `LONGEST_TURN_CEILING_S`; a run without a workspace has no place to read either (Off)."""
+    if session_factory is None or tenant_id is None:
+        return TURN_CEILING_S, space_reads.Switch(False)
+    place = FeaturePlace.of(
+        tenant_id,
+        platform or "routine",
+        channel_id,
+        thread_id,
+        agent_id=agent_id,
+        backend=MANAGED_AGENTS.provider,
+    )
+    snapshot = await resolve_features(
+        session_factory, feature_settings, place, keys=("unattended_time_limit", "spaces")
+    )
+    ceiling = limit_ceiling_s(turn_limit_minutes(snapshot, unattended=True))
+    return ceiling, space_reads.Switch.of(snapshot)
+
+
 async def unattended_ceiling_s(
     session_factory: async_sessionmaker[AsyncSession] | None,
     feature_settings: Settings | None,
@@ -254,23 +339,17 @@ async def unattended_ceiling_s(
     channel_id: str | None,
     thread_id: str | None,
 ) -> float:
-    """How long an unattended run may take: the unattended run limit at its place, else the
-    built-in 45 minutes (a run without a workspace has no place to read one), never past
-    `LONGEST_TURN_CEILING_S`."""
-    if session_factory is None or tenant_id is None:
-        return TURN_CEILING_S
-    place = FeaturePlace.of(
-        tenant_id,
-        platform or "routine",
-        channel_id,
-        thread_id,
+    """How long an unattended run may take (`unattended_limits`)."""
+    ceiling, _ = await unattended_limits(
+        session_factory,
+        feature_settings,
+        tenant_id=tenant_id,
         agent_id=agent_id,
-        backend=MANAGED_AGENTS.provider,
+        platform=platform,
+        channel_id=channel_id,
+        thread_id=thread_id,
     )
-    snapshot = await resolve_features(
-        session_factory, feature_settings, place, keys=("unattended_time_limit",)
-    )
-    return limit_ceiling_s(turn_limit_minutes(snapshot, unattended=True))
+    return ceiling
 
 
 async def run_turn(
@@ -577,24 +656,22 @@ async def run_turn_impl(
         authorization_id="headless-turn",
     )
 
-    effective_deadline = (
-        deadline
-        if deadline is not None
-        else turn_deadline(
-            now=datetime.now(UTC),
-            ceiling_s=await unattended_ceiling_s(
-                session_factory,
-                feature_settings,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                platform=platform,
-                channel_id=origin_place.channel_id
-                if origin_place is not None
-                else budget_channel_id,
-                thread_id=origin_place.thread_id if origin_place is not None else None,
-            ),
+    # The run's one read of the `spaces` switch: with the run limit, where the limit is read
+    # (every scheduler run); a run handed its deadline reads it once, when a rule asks.
+    rules_switch: space_reads.Switch | None = None
+    if deadline is not None:
+        effective_deadline = deadline
+    else:
+        ceiling_s, rules_switch = await unattended_limits(
+            session_factory,
+            feature_settings,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            platform=platform,
+            channel_id=origin_place.channel_id if origin_place is not None else budget_channel_id,
+            thread_id=origin_place.thread_id if origin_place is not None else None,
         )
-    )
+        effective_deadline = turn_deadline(now=datetime.now(UTC), ceiling_s=ceiling_s)
     public_url = (
         str(mcp_settings.public_url)
         if mcp_settings is not None and mcp_settings.public_url is not None
@@ -609,9 +686,21 @@ async def run_turn_impl(
 
     # Read once for the session's tools and for the run's decider; the agent's
     # id is the one its rules are keyed by.
+    if rules_switch is None:
+        rules_switch = (
+            space_reads.Switch.read(
+                session_factory, feature_settings, tenant_id=tenant_id, platform=platform
+            )
+            if session_factory is not None
+            else space_reads.Switch(False)
+        )
     daimon_rule_tools = (
         await daimon_rule_tools_for(
-            session_factory, tool_safety, tenant_id=tenant_id, agent_id=agent_id
+            session_factory,
+            tool_safety,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            switch=rules_switch,
         )
         if session_factory is not None
         else frozenset[str]()
@@ -949,6 +1038,17 @@ async def run_turn_impl(
             public_url=public_url,
             session_factory=session_factory,
             tenant_id=tenant_id,
+            switch=rules_switch,
+            place=_run_place(
+                session_factory,
+                tenant_id,
+                routine_id=routine_id,
+                fire=fire,
+                platform=platform,
+                held=hold.channel_id if hold is not None else None,
+                step_origin=origin_place if step is not None else None,
+                person=account_id,
+            ),
             channel_id=origin_place.channel_id if origin_place is not None else None,
             entry_point=entry_point,
             routine_sandbox_tools=sandbox_tools,
@@ -1018,6 +1118,7 @@ async def run_turn_impl(
                     public_url=public_url,
                     session_factory=session_factory,
                     tenant_id=tenant_id,
+                    switch=rules_switch,
                     entry_point=entry_point,
                     routine_sandbox_tools=sandbox_tools,
                     principal_check=principal_check,

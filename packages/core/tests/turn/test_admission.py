@@ -2519,6 +2519,61 @@ async def test_a_caller_in_an_isolated_channel_may_be_an_admin(
     assert await _stored_role(db_session, admission) == Role.ADMIN.value
 
 
+@pytest.mark.parametrize("spaces", ["off", "on"])
+async def test_the_pause_list_is_read_where_the_base_reads_it_and_fails_first(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spaces: str,
+) -> None:
+    """Admission reads the agent's pause list by agent before it resolves the features the
+    turn runs with, as it did before the `spaces` switch existed, so a failed pause-list
+    read refuses before any feature read. Only On does it read the list again, by place,
+    after those features say so; Off reads it once."""
+    from daimon.core.features.resolver import ResolvedFeature
+    from daimon.core.features.snapshot import FeatureSnapshot
+    from daimon.core.turn import admission as admission_module
+    from daimon.core.turn import approvals
+
+    tenant = await _seed_admittable_tenant(db_session, policy=_ISOLATED)
+    await _answer_in(db_session, tenant, "chan-1", "own")
+    calls: list[str] = []
+    real_rules = approvals.daimon_rule_tools_for
+    real_features = admission_module.place_features
+
+    async def rules(*args: Any, switch: Any, **kwargs: Any) -> frozenset[str]:
+        calls.append(f"pause list {'by place' if await switch.on() else 'by agent'}")
+        return await real_rules(*args, switch=switch, **kwargs)
+
+    async def features(*args: Any, **kwargs: Any) -> FeatureSnapshot:
+        calls.append("features")
+        found = await real_features(*args, **kwargs)
+        if spaces == "on":
+            on = ResolvedFeature("spaces", "on", "workspace")
+            found = replace(found, features={**found.features, "spaces": on})
+        return found
+
+    monkeypatch.setattr(admission_module, "daimon_rule_tools_for", rules)
+    monkeypatch.setattr(admission_module, "place_features", features)
+    await _admit_as(db_session_factory, tmp_path, tenant)
+    first_features = calls.index("features")
+    assert calls[:first_features] == ["pause list by agent"], calls
+    by_place = [call for call in calls if call == "pause list by place"]
+    assert by_place == ([] if spaces == "off" else ["pause list by place"]), calls
+
+    calls.clear()
+
+    async def broken(*_a: Any, **_k: Any) -> frozenset[str]:
+        calls.append("pause list")
+        raise RuntimeError("the rule store is down")
+
+    monkeypatch.setattr(admission_module, "daimon_rule_tools_for", broken)
+    with pytest.raises(RuntimeError, match="the rule store is down"):
+        await _admit_as(db_session_factory, tmp_path, tenant)
+    assert calls == ["pause list"], "a failed pause-list read refuses before any feature read"
+
+
 @pytest.mark.parametrize("is_dm", [False, True])
 async def test_approval_gate_is_tenant_scoped_and_refreshed_at_reauthorization(
     db_session: AsyncSession,

@@ -6,6 +6,7 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from daimon.core import space_reads
 from daimon.core.continuity import watch_turn
 from daimon.core.continuity.watch_turn import read_report_policy, watch_posture
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
@@ -20,7 +21,12 @@ async def _apply_watch_capabilities(
 ):
     # Exercise the real shared provider-write helper after watch-specific preparation.
     constrained = await watch_turn.watch_capabilities(
-        snapshot, policy, public_url=public_url, sessions=None, tenant_id=tenant_id
+        snapshot,
+        policy,
+        public_url=public_url,
+        sessions=None,
+        tenant_id=tenant_id,
+        switch=space_reads.Switch(False),
     )
     await capabilities.apply_capabilities(client, snapshot, constrained, scope=scope)
 
@@ -496,6 +502,7 @@ async def test_watch_uses_shared_watch_policy_and_named_read_projection(monkeypa
         public_url=None,
         sessions=None,
         tenant_id=uuid.uuid4(),
+        switch=space_reads.Switch(False),
     )
     assert entry_point.call_args_list
     assert all(call.args == ("watch",) for call in entry_point.call_args_list)
@@ -572,6 +579,7 @@ async def test_watch_server_names_cannot_alias_shared_allowlist_keys():
             public_url=None,
             sessions=None,
             tenant_id=uuid.uuid4(),
+            switch=space_reads.Switch(False),
         )
 
 

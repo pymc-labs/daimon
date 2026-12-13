@@ -41,6 +41,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
     is_public_thread,
 )
+from daimon.core import space_reads
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 from daimon.core.authz import Action, Place, Surface, authorize, build_agent_ref
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
@@ -397,6 +398,14 @@ async def authorize_source(
     if place.parent_channel_id != watch.parent_channel_id:
         raise PollAccessRevoked("Watch destination changed")
     source_place: Place | None = None
+    # The poll's rules: read by agent below On, and On where the watch reports, for its owner.
+    rules_switch = space_reads.Switch.read(
+        runtime.session_factory,
+        runtime.settings,
+        tenant_id=watch.tenant_id,
+        platform=watch.platform,
+    )
+    rules_place = space_reads.of_watch(watch)
     if watch.source == "poll":
         public_url = runtime.settings.mcp.public_url
         if public_url is None:
@@ -427,6 +436,8 @@ async def authorize_source(
             runtime.session_factory,
             tenant_id=watch.tenant_id,
             agent_id=watch.agent_id,
+            switch=rules_switch,
+            place=rules_place,
             channel_id=watch.parent_channel_id,
             server_urls={DAIMON_SERVER_NAME: str(public_url)},
             also_urls={DAIMON_SERVER_NAME: str(public_url)},
@@ -466,6 +477,8 @@ async def authorize_source(
             runtime.session_factory,
             tenant_id=watch.tenant_id,
             agent_id=watch.agent_id,
+            switch=rules_switch,
+            place=rules_place,
             channel_id=watch.parent_channel_id,
             server_urls={server_name: server_urls[server_name]},
         )

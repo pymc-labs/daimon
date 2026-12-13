@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     from daimon.core.membership import MembershipResolver
     from daimon.core.routine_approval import ApprovalCheck
     from daimon.core.routine_sandbox import RoutineSandbox
+    from daimon.core.space_reads import PlaceFor, Switch
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.turn.admission import Admission
     from daimon.core.turn.deps import TurnDeps
@@ -277,12 +278,14 @@ async def gate_session_snapshot(
     public_url: str | None,
     session_factory: async_sessionmaker[AsyncSession] | None,
     tenant_id: uuid.UUID | None,
+    switch: Switch,
     entry_point: UnattendedEntryPoint | None = None,
     routine_sandbox_tools: bool = False,
     principal_check: PrincipalCheck | None = None,
     step_tools: StepTools | None = None,
 ) -> None:
     """Make `session`'s gated calls pause under `policy`, before anything is sent.
+    `switch` is the run's own `spaces` switch, the one its decider reads.
 
     Works from the session's own frozen arrays, so hidden servers and the
     caller's resources stay as they are; nothing is restored from the
@@ -330,6 +333,7 @@ async def gate_session_snapshot(
         allow_skills=allowed.allow_skills,
         tool_allowlist=frozenset() if entry_point == "long_job" else None,
         step_tools=step_tools,
+        switch=switch,
     )
     await apply_capabilities(
         client, session, constrained, scope=scope, session_factory=session_factory
@@ -374,6 +378,8 @@ def unattended_posture(
     public_url: str | None,
     session_factory: async_sessionmaker[AsyncSession] | None,
     tenant_id: uuid.UUID | None,
+    switch: Switch,
+    place: PlaceFor,
     channel_id: str | None = None,
     annotations_for: AnnotationLookup | None = None,
     fernet: MultiFernet | None = None,
@@ -392,7 +398,8 @@ def unattended_posture(
     the servers this session really talks to and to `channel_id`, the
     channel whose rules the turn runs under (`channel_for_tool_rules`; None
     for a DM or no channel); with no database or tenant there are no rules to
-    read. `protected_tools` are refused. `annotations_for`
+    read. `place` is where the run reads its rules when the workspace reads by place
+    (`switch` On, `daimon.core.space_reads`). `protected_tools` are refused. `annotations_for`
     is the seam for operator-trusted MCP hints; it must answer only for
     trusted servers. A built-in or custom call is refused (`capability_posture`)
     unless `routine_sandbox_tools` opts a `routine` in; no other `entry_point`
@@ -414,6 +421,8 @@ def unattended_posture(
                 agent_id=session.agent.id,
                 server_urls={s.name: s.url for s in session.agent.mcp_servers},
                 also_urls=daimon_endpoint(public_url),
+                switch=switch,
+                place=place,
                 channel_id=channel_id,
             )
             if session_factory is not None and tenant_id is not None
@@ -453,6 +462,7 @@ def session_gate(
     public_url: str | None,
     session_factory: async_sessionmaker[AsyncSession] | None,
     tenant_id: uuid.UUID | None,
+    switch: Switch,
     read_session: Callable[[], Awaitable[BetaManagedAgentsSession]] | None = None,
     entry_point: UnattendedEntryPoint | None = None,
     routine_sandbox_tools: bool = False,
@@ -481,6 +491,7 @@ def session_gate(
             public_url=public_url,
             session_factory=session_factory,
             tenant_id=tenant_id,
+            switch=switch,
             entry_point=entry_point,
             routine_sandbox_tools=routine_sandbox_tools,
             principal_check=principal_check,
@@ -553,6 +564,7 @@ async def dm_session_authority(
     session_id: str,
     *,
     tenant_id: uuid.UUID,
+    place: PlaceFor,
     read_session: Callable[[], Awaitable[BetaManagedAgentsSession]] | None = None,
     entry_point: UnattendedEntryPoint | None = None,
     sandbox: RoutineSandbox | None = None,
@@ -565,6 +577,7 @@ async def dm_session_authority(
     an operator opted in (`sandbox`), whose session matches it, and that
     `unattended_capabilities` still allows.
     """
+    from daimon.core import space_reads
     from daimon.core.turn.admission import decide_before_send
 
     scope = resource_scope(
@@ -610,12 +623,16 @@ async def dm_session_authority(
         builtins = builtins and await builtins_allowed(
             deps.sessionmaker, deps.settings, tenant_id, "discord", actual.agent.id
         )
+    # The turn's own switch, from its admitted features: the decider and each gate share it.
+    switch = space_reads.Switch.of(admission.features)
     posture = unattended_posture(
         deps.tool_safety,
         session=actual,
         public_url=deps.public_url,
         session_factory=deps.sessionmaker,
         tenant_id=tenant_id,
+        switch=switch,
+        place=place,
         channel_id=None,
         fernet=deps.fernet,
         entry_point=entry_point,
@@ -659,6 +676,7 @@ async def dm_session_authority(
             public_url=deps.public_url,
             session_factory=deps.sessionmaker,
             tenant_id=tenant_id,
+            switch=switch,
             entry_point=entry_point,
             routine_sandbox_tools=builtins,
             principal_check=grant_owner_check(deps, admission, tenant_id),

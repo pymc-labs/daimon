@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 import anthropic
+from daimon.core import space_reads
 from daimon.core.config import Settings
 from daimon.core.continuity.poll_tools import (
     SourceChanged,
@@ -189,11 +190,21 @@ class McpToolClient:
     ) -> None:
         """The agent's tool rules as a step's turn reads them (`rule_for`), at `channel`: a deny
         refuses, and an ask refuses unless a person approved this exact call (`asked`)."""
+        tenant_id = work.run.tenant_id
         lookup = agent_rule_lookup(
             self.sm,
-            tenant_id=work.run.tenant_id,
+            tenant_id=tenant_id,
             agent_id=agent_id,
             server_urls={server: url},
+            switch=space_reads.Switch.read(
+                self.sm, self.settings, tenant_id=tenant_id, platform=None
+            ),
+            # The room the run started in, for the person it runs as (`run_as`).
+            place=space_reads.run_in(
+                self.sm, tenant_id, room=channel, person=work.run.run_as_account_id
+            )
+            if channel is not None
+            else space_reads.nowhere(tenant_id, "a workflow step in no room"),
             channel_id=channel,
         )
         call = ToolCall(tool_use_id="", server_name=server, tool_name=tool)
@@ -205,6 +216,15 @@ class McpToolClient:
         if rule is None or rule.rule == "allow" or (rule.rule == "ask" and asked):
             return
         deny = rule.rule == "deny"
+        if isinstance(rule, space_reads.PlacelessRule):
+            # Daimon couldn't tell where the step runs: the strictest rule set anywhere held.
+            raise ToolFailed(
+                "Daimon couldn't tell which channel this step runs in, so the strictest "
+                "tool rule set anywhere applies, and it "
+                + ("refuses this tool." if deny else "asks a person before this tool runs."),
+                sent=False,
+                step="Give the workflow a home channel, or ask an admin.",
+            )
         raise ToolFailed(
             "The agent's tool rules refuse this tool."
             if deny
