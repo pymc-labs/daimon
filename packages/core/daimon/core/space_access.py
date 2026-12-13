@@ -828,6 +828,35 @@ KEY_HOME: KeyHome | None = SpaceKeyHome()
 """The key home at On (`daimon.core.key_home.key_home` asks it only there)."""
 
 
+# ---- The signed room claim --------------------------------------------------------------------
+
+if TYPE_CHECKING:
+    from datetime import datetime
+
+    from daimon.core.signed_room import SignedRoom
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+
+class _PlaceRoom:
+    """`SIGNED_ROOM`: the claim the place decision gives the call's place
+    (`daimon.core.place_audience.signed_room_at`)."""
+
+    async def room_at(
+        self,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        place: CallPlace,
+        *,
+        now: datetime,
+    ) -> SignedRoom:
+        from daimon.core.place_audience import signed_room_at
+
+        return await signed_room_at(sessionmaker, place, now=now)
+
+
+#: Filled here, apart from its declaration at the top beside `KEY_HOME`; a test may set None.
+SIGNED_ROOM = _PlaceRoom()  # pyright: ignore[reportConstantRedefinition]
+
+
 __all__ = [
     "KEY_HOME",
     "SIGNED_ROOM",

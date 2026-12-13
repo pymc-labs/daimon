@@ -21,6 +21,8 @@ from typing import Any
 import pytest
 from daimon.core import integration_registry, key_home, space_access, spaces, tool_safety
 from daimon.core._models import AccountExternalId, AgentMcpCredential, FeatureValue
+from daimon.core.call_place import CallPlace
+from daimon.core.features import snapshot
 from daimon.core.features.model_input import SessionToolset
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.staged import STAGED_SWITCHES, StagedSwitch, switch_on
@@ -28,6 +30,7 @@ from daimon.core.integration_registry import Integration
 from daimon.core.key_home import KeyAsk, KeyHome, KeyPlace, NoKey, SavedKey
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.signed_room import SignedRoom, routine_room
+from daimon.core.space_reads import Switch
 from daimon.core.staged_tools.builtin_integrations import BUILTIN_INTEGRATION_TOOLS
 from daimon.core.stores import github_links
 from daimon.core.stores.agent_tool_rules import AgentToolRule
@@ -283,12 +286,16 @@ async def test_a_signed_room_is_the_spaces_answer_only_where_spaces_is_on(
     tenant = (await make_tenant(db_session)).id
     await db_session.commit()
     destination = {"place_type": "channel", "channel_id": "C1"}
+    at = CallPlace(tenant, "routine", "slack", "channel", None, "U1", "C1")
+    asked: list[CallPlace] = []
 
     class _Spaces:
-        async def routine_room(self, *_: object, **__: object) -> tuple[str, SignedRoom]:
-            return "C1", "team"
+        async def room_at(self, _: object, place: CallPlace, **__: object) -> SignedRoom:
+            asked.append(place)
+            return "team"
 
     async def room() -> tuple[str, SignedRoom] | None:
+        snapshot.CACHE.clear()
         return await routine_room(
             db_session_factory,
             tenant_id=tenant,
@@ -296,18 +303,23 @@ async def test_a_signed_room_is_the_spaces_answer_only_where_spaces_is_on(
             destination=destination,
             person=None,
             now=NOW,
+            switch=Switch.read(db_session_factory, None, tenant_id=tenant, platform="slack"),
+            at=at,
         )
 
-    assert await room() is None, "no hook: off Discord names no room"
+    monkeypatch.setattr(space_access, "SIGNED_ROOM", None)
+    assert await room() is None, "no answer set: off Discord names no room"
     monkeypatch.setattr(space_access, "SIGNED_ROOM", _Spaces())
     assert await room() is None, "spaces Off"
     await _set(db_session, tenant, "spaces", "shadow")
     await db_session.commit()
     assert await room() is None, "Report only"
+    assert asked == [], "below On the answer is never asked"
     await db_session.execute(delete(FeatureValue))
     await _set(db_session, tenant, "spaces", "on")
     await db_session.commit()
     assert await room() == ("C1", "team")
+    assert asked == [at], "for the place the caller verified"
 
 
 async def test_who_is_linked_to_github_is_read_from_the_identity_home_only_where_the_switch_is_on(

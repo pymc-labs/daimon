@@ -16,10 +16,17 @@ between two turns carries its new kind on the next call. One thing depends on mo
 the facts: an admin's mark of a team room. It keeps a room, and each thread of the room,
 from being `contained` only in mode `on` and only for a call signed for a person who holds
 an internal role now (`_mark_counts`). For any other call the place is `contained`, as it
-was before the mark. Only Discord rooms have facts; any other platform sends no claim.
+was before the mark. Only Discord rooms have facts; below On, any other platform sends no
+claim.
 
-Where the workspace's `spaces` switch is On and the Spaces build has answered
-(`daimon.core.space_access.SIGNED_ROOM`), that answer is the claim, on any platform.
+Where the workspace's `spaces` switch is On (`daimon.core.space_reads.Switch`), the claim
+is the Spaces answer for the call's verified place (`daimon.core.space_access.SIGNED_ROOM`,
+the place decision's `signed_room_of`), on any platform: `dm` only in a private place
+where the person holds a Space's member role, `team` or `narrow` only in a room a Space is
+open in, and `contained` anywhere else, or when it cannot be read. Each function below
+takes that place, built by `daimon.core.call_place` from what Daimon verified, and the
+switch the caller read once for its request. Off and Report only, the claim is the one
+above.
 """
 
 from __future__ import annotations
@@ -27,19 +34,22 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 import structlog
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.audience_gate import read_audience_mode
+from daimon.core.call_place import CallPlace, of_turn
 from daimon.core.channel_audience import requester_standing
-from daimon.core.features.staged import switch_on
 from daimon.core.stores.audience_facts import read_place_facts, settle_facts
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import origin_place
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.space_reads import Switch
 
 log = structlog.get_logger(__name__)
 
@@ -51,40 +61,44 @@ ROOM_PLATFORMS: Final = frozenset({"discord"})
 
 
 class SpaceRooms(Protocol):
-    """The Spaces answer to `turn_room` and `routine_room`, with their arguments."""
+    """The Spaces answer: the claim for a call at `place`. Never `team_by_mark`."""
 
-    async def turn_room(
+    async def room_at(
         self,
         sessionmaker: async_sessionmaker[AsyncSession],
-        origin: TurnOriginRow,
+        place: CallPlace,
         *,
-        person: str | None,
         now: datetime,
-    ) -> SignedRoom | None: ...
-
-    async def routine_room(
-        self,
-        sessionmaker: async_sessionmaker[AsyncSession],
-        *,
-        tenant_id: uuid.UUID,
-        platform: str,
-        destination: Mapping[str, str | None] | None,
-        person: str | None,
-        now: datetime,
-    ) -> tuple[str, SignedRoom] | None: ...
+    ) -> SignedRoom: ...
 
 
-async def _space_rooms(
-    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
-) -> SpaceRooms | None:
-    """The Spaces answer where the workspace's `spaces` switch is On; None elsewhere."""
+async def spaces_room(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    place: CallPlace,
+    *,
+    switch: Switch,
+    now: datetime,
+) -> SignedRoom | None:
+    """The one rule for the claim at On: the Spaces answer for `place`, or None where the
+    switch is confirmed Off or Report only, or no answer is set (the claim is then
+    today's). The switch is asked only when an answer is set. A switch or an answer that
+    cannot be read is `contained`: a failed read never restores today's wider claim."""
     from daimon.core import space_access
 
     rooms = space_access.SIGNED_ROOM
     if rooms is None:
         return None
-    async with sessionmaker() as session:
-        return rooms if await switch_on(session, tenant_id, "spaces") else None
+    state = await switch.state()
+    if state == "off":
+        return None
+    if state == "unreadable":
+        log.warning("signed_room.switch_unreadable")
+        return "contained"
+    try:
+        return await rooms.room_at(sessionmaker, place, now=now)
+    except Exception as err:  # boundary: an unreadable place names no Space
+        log.warning("signed_room.spaces_unreadable", error_type=type(err).__name__)
+        return "contained"
 
 
 def room_of(facts: RoomFacts) -> SignedRoom:
@@ -223,6 +237,8 @@ async def turn_room(
     *,
     person: str | None,
     now: datetime,
+    switch: Switch,
+    held: str | None,
 ) -> SignedRoom | None:
     """The kind of place a turn's answer goes to, for a call signed for `person`: its
     thread, or its channel when they are the same. None off Discord.
@@ -230,9 +246,18 @@ async def turn_room(
     When Daimon opens a thread for the answer, the signed `channel` stays the channel the
     message was posted in, so the server can still fetch that message, while this judges
     the new thread. A new public thread takes its parent's facts, so the two agree.
+
+    At On, the turn's own place (`call_place.of_turn`, for its requester and the room the
+    credential is `held` to), as the MCP server places the same turn's tool calls.
     """
-    if (rooms := await _space_rooms(sessionmaker, origin.tenant_id)) is not None:
-        return await rooms.turn_room(sessionmaker, origin, person=person, now=now)
+    place = of_turn(
+        origin,
+        person=origin.account_id,
+        asker_user_id=None if origin.platform == "web" else person,
+        held=held,
+    )
+    if (room := await spaces_room(sessionmaker, place, switch=switch, now=now)) is not None:
+        return room
     if origin.platform not in ROOM_PLATFORMS:
         return None
     if origin_place(origin) == "dm":
@@ -256,6 +281,8 @@ async def routine_room(
     destination: Mapping[str, str | None] | None,
     person: str | None,
     now: datetime,
+    switch: Switch,
+    at: CallPlace,
 ) -> tuple[str, SignedRoom] | None:
     """The room a routine posts to and its kind, from its `routine_conversation`, for a call
     signed for `person`.
@@ -266,20 +293,19 @@ async def routine_room(
     parent's kind. The difference only ever reads less; recording the kind would take a
     field on every path that saves a destination, and routines saved before would still
     read narrow. `packages/adapters/mcp/tests/test_identity_relay_room.py` records it.
+
+    At On, the kind is the Spaces answer for `at`, the run's place as the caller verified
+    it (`call_place.of_routine` for a routine or an agent step, `of_turn` for a queued
+    continuation), on any platform; the room it names is still the destination's.
     """
-    if (rooms := await _space_rooms(sessionmaker, tenant_id)) is not None:
-        return await rooms.routine_room(
-            sessionmaker,
-            tenant_id=tenant_id,
-            platform=platform,
-            destination=destination,
-            person=person,
-            now=now,
-        )
-    if platform not in ROOM_PLATFORMS or destination is None:
+    if destination is None:
         return None
     channel = destination.get("channel_id")
     if destination.get("place_type") not in ("channel", "thread") or not channel:
+        return None
+    if (room := await spaces_room(sessionmaker, at, switch=switch, now=now)) is not None:
+        return channel, room
+    if platform not in ROOM_PLATFORMS:
         return None
     room = await _place_room(
         sessionmaker,
@@ -291,3 +317,20 @@ async def routine_room(
         now=now,
     )
     return channel, room
+
+
+async def dm_room(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    at: CallPlace,
+    *,
+    switch: Switch,
+    now: datetime,
+) -> SignedRoom:
+    """The kind of a person's own DM that a run posts to (a DM routine, a private agent
+    step, a watch report): `dm`, known from the place alone.
+
+    At On, the Spaces answer for `at`, the DM's place for its owner
+    (`call_place.of_routine` or `of_run`): `dm` only where they hold a Space's member role,
+    else `contained`.
+    """
+    return await spaces_room(sessionmaker, at, switch=switch, now=now) or "dm"
