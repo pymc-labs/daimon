@@ -1,0 +1,1 @@
+- **A HubSpot renewal for another account stops the call.** When Daimon renews a saved HubSpot sign-in and HubSpot answers for an account other than the saved one, the call stops and sends nothing, even while the old token still works. It says HubSpot's connection changed and to try again.

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import re
+import time
 import typing
 import uuid
 from collections.abc import AsyncIterator
@@ -26,7 +27,8 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools import integrations
 from daimon.adapters.mcp.tools.integrations import _host, _vendor
-from daimon.core import private_answer
+from daimon.core import place_audience, private_answer
+from daimon.core.call_place import CallPlace
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.confirmation import TOO_LONG_FOR_CARD, integration_card, prompt_for_tool_call
 from daimon.core.features.model_input import SessionToolset
@@ -48,6 +50,7 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.private_answer import Withheld
 from daimon.core.session_snapshot import session_tools
+from daimon.core.spaces import Audience
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.host_call_cards import HostCallCardRow
@@ -67,7 +70,15 @@ from fastmcp.tools import FunctionTool, Tool
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .conftest import Rig, fake_vendor, room_place
+from .conftest import Rig, fake_vendor, room_place, save_key
+from .test_dub import SECRET as DUB_SECRET
+from .test_dub import _dub  # pyright: ignore[reportPrivateUsage]
+from .test_hubspot import KEY as HUBSPOT_KEY
+from .test_hubspot import HubSpot
+from .test_hubspot import _grant as hubspot_grant  # pyright: ignore[reportPrivateUsage]
+from .test_linkedin import GRANT as LINKEDIN_GRANT
+from .test_linkedin import TOKEN as LINKEDIN_TOKEN
+from .test_linkedin import LinkedIn
 
 PACK = Path(integrations.__file__).parent
 KEY = SavedKey({"api_key": "k_test_0123456789"}, "shared", "v1")
@@ -704,3 +715,49 @@ async def test_off_a_chat_s_catalogue_keeps_the_writes_and_nothing_runs(
     assert listed == writes, listed
     assert not [name for name in TOOLS - writes if name in found], found
     assert began == []
+
+
+_EXPIRED = {"expires_at": int(time.time()) - 10}
+
+
+@pytest.mark.parametrize(
+    ("tool", "renews"),
+    [("dub_links", False), ("linkedin_posts", False), ("linkedin_posts", True),
+     ("hubspot_find", False), ("hubspot_find", True)],
+)  # fmt: skip
+async def test_one_call_decides_its_place_once_with_or_without_a_renewal(
+    home_rig: Rig, monkeypatch: pytest.MonkeyPatch, tool: str, renews: bool
+) -> None:
+    """`begin` makes the call's Spaces decision once (`key_home.decided`) and keeps it on
+    `Use.ask`; every later read and write of the key, a renewal's included, reads at that
+    decided place and decides nothing again."""
+    decided: list[CallPlace] = []
+    decide = place_audience.decide_place
+
+    async def counted(
+        sessions: async_sessionmaker[AsyncSession], place: CallPlace, **more: typing.Any
+    ) -> Audience:
+        decided.append(place)
+        return await decide(sessions, place, **more)
+
+    monkeypatch.setattr(place_audience, "decide_place", counted)
+    renewals: typing.Callable[[], int]
+    if tool == "dub_links":
+        await save_key(home_rig, "dub", {"api_key": DUB_SECRET})
+        fake_vendor(monkeypatch, "api.dub.co", _dub)
+        renewals = lambda: 0  # noqa: E731
+        args: dict[str, Any] = {}
+    elif tool == "linkedin_posts":
+        values = {"organization": "42", "access_token": LINKEDIN_TOKEN}
+        await save_key(home_rig, "linkedin", {**values, **LINKEDIN_GRANT, **_EXPIRED} if renews else values)  # fmt: skip
+        linkedin = LinkedIn(monkeypatch)
+        renewals = lambda: len(linkedin.token_calls)  # noqa: E731
+        args = {}
+    else:
+        await save_key(home_rig, "hubspot", hubspot_grant(**_EXPIRED) if renews else HUBSPOT_KEY)
+        hubspot = HubSpot(monkeypatch)
+        renewals = lambda: len(hubspot.token_calls)  # noqa: E731
+        args = {"object_type": "contacts"}
+    await home_rig.call(tool, args)
+    assert renewals() == (1 if renews else 0)
+    assert len(decided) == 1, "one Spaces decision for the whole call"

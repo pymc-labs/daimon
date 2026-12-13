@@ -28,12 +28,11 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
-from daimon.core import key_home
+from daimon.core import key_home, token_renewal
 from daimon.core.features.snapshot import FeaturePlace, feature_in_or_none
 from daimon.core.spaces import spaces_of
 from daimon.core.stores.access_policy import load_access_policy
@@ -74,18 +73,8 @@ class PageKey:
 PageKeyMissing = Literal["no_key", "two_pages", "sign_in"]
 """Why the posts copy has no key to read with. See `company_page_key`."""
 
-_ORGANIZATION: Final = re.compile(r"(?:urn:li:organization:)?([0-9]{1,20})")
-"""A company page as a LinkedIn key names it: its number, or its URN."""
 _TOKEN: Final = re.compile(r"[A-Za-z0-9._~+/=-]{20,2000}")
 """An access token's shape, checked before it goes in a header."""
-
-
-def page_of(values: Mapping[str, Any]) -> str | None:
-    """The company page a saved LinkedIn key is for, as `urn:li:organization:<number>`;
-    None when it names none. The same reading as the LinkedIn integration's
-    (`linkedin.auth.organization`; a test holds the two together)."""
-    found = _ORGANIZATION.fullmatch(str(values.get("organization") or "").strip())
-    return None if found is None else f"urn:li:organization:{found.group(1)}"
 
 
 async def company_page_key(session: AsyncSession, tenant_id: uuid.UUID) -> PageKey | PageKeyMissing:
@@ -119,7 +108,8 @@ async def company_page_key(session: AsyncSession, tenant_id: uuid.UUID) -> PageK
     if not isinstance(found, key_home.SavedKey):
         return found
     values = found.values
-    page, token, expires = page_of(values), values.get("access_token"), values.get("expires_at")
+    page = token_renewal.linkedin_page(values)
+    token, expires = values.get("access_token"), values.get("expires_at")
     if page is None or not (isinstance(token, str) and _TOKEN.fullmatch(token)):
         return "sign_in"
     if expires is None:
