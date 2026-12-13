@@ -13,10 +13,10 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -24,9 +24,15 @@ import pytest_asyncio
 import structlog
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from daimon.adapters.history_sync import discord_source
 from daimon.adapters.history_sync import main as worker_main
-from daimon.adapters.history_sync.discord_source import READ, DiscordReader
-from daimon.adapters.history_sync.store import writer_engine
+from daimon.adapters.history_sync.discord_source import (
+    READ,
+    DiscordReader,
+    ReadFailed,
+    snowflake_at,
+)
+from daimon.adapters.history_sync.store import ChatMessage, Writer, writer_engine
 from daimon.adapters.history_sync.worker import HistorySync
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import (
@@ -38,6 +44,7 @@ from daimon.core.config import (
 )
 from daimon.core.features import snapshot
 from daimon.core.logging_setup import configure_log_level
+from daimon.core.stores import history as history_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -52,6 +59,7 @@ from structlog.testing import capture_logs
 
 STORE = load_migration("history_store")
 CHAT = load_migration("history_chat_copy")
+UPKEEP = load_migration("history_chat_upkeep")
 GUILD = "800000000000000001"
 BOT = "900000000000000001"
 START = datetime(2026, 3, 2, 9, 0, tzinfo=UTC)
@@ -66,17 +74,33 @@ ROOM = f"discord:{GUILD}:"
 @dataclass
 class FakeDiscord:
     """A server's rooms, threads and messages, served as Discord's REST API serves them:
-    a page of messages after an id, newest first. `after_page` runs after a room's page is
-    served, as something that happens meanwhile."""
+    a page of messages after or before an id, newest first, and each room's newest message
+    id. `after_page` runs after a room's page is served, as something that happens
+    meanwhile, and `after_list` after the server's rooms are listed; `failures` answers a
+    path with these statuses or responses (or raises these errors) first. `gone` rooms answer
+    404 "unknown channel", `forbidden` ones 403 "missing access", `refused` ones a bare 403
+    with no code; `hidden` rooms answer every read of messages with none, as Discord does
+    without the permission to read history; `removed` is the bot taken out of the server."""
 
     channels: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     threads: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    archived: dict[str, list[dict[str, Any]]] = field(
+        default_factory=dict[str, list[dict[str, Any]]]
+    )
     messages: dict[str, list[dict[str, Any]]] = field(
         default_factory=dict[str, list[dict[str, Any]]]
     )
     forbidden: set[str] = field(default_factory=set[str])
+    refused: set[str] = field(default_factory=set[str])
+    hidden: set[str] = field(default_factory=set[str])
+    gone: set[str] = field(default_factory=set[str])
+    removed: bool = False
     busy_once: dict[str, float] = field(default_factory=dict[str, float])
+    failures: dict[str, list[int | Exception | httpx.Response]] = field(
+        default_factory=dict[str, list[int | Exception | httpx.Response]]
+    )
     after_page: dict[str, Callable[[], None]] = field(default_factory=dict[str, Callable[[], None]])
+    after_list: Callable[[], None] | None = None
     requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
     _next: int = 1000
 
@@ -88,17 +112,19 @@ class FakeDiscord:
         kind: int = 0,
         at: datetime = START,
         files: tuple[str, ...] = (),
+        author: str = "500",
     ) -> str:
         self._next += 1
-        msg_id = str(self._next)
+        sent = at + timedelta(seconds=self._next)
+        msg_id = str(snowflake_at(sent) + self._next)
         self.messages.setdefault(room, []).append(
             {
                 "id": msg_id,
                 "type": kind,
                 "channel_id": room,
-                "author": {"id": "500", "bot": False},
+                "author": {"id": author, "bot": False},
                 "content": content,
-                "timestamp": (at + timedelta(seconds=self._next)).isoformat(),
+                "timestamp": sent.isoformat(),
                 "edited_timestamp": None,
                 "mentions": [],
                 "attachments": [{"filename": f} for f in files],
@@ -106,15 +132,70 @@ class FakeDiscord:
         )
         return msg_id
 
+    def edit(self, room: str, msg_id: str, content: str) -> None:
+        found = next(m for m in self.messages[room] if m["id"] == msg_id)
+        found["content"] = content
+        found["edited_timestamp"] = (START + timedelta(days=1)).isoformat()
+
+    def delete(self, room: str, msg_id: str) -> None:
+        self.messages[room] = [m for m in self.messages[room] if m["id"] != msg_id]
+
+    def ids(self, room: str) -> list[str]:
+        return [m["id"] for m in self.messages.get(room, [])]
+
     def read(self, room: str) -> list[httpx.Request]:
         return [r for r in self.requests if r.url.path == f"/api/v10/channels/{room}/messages"]
 
     def rooms_read(self) -> set[str]:
-        return {r.url.path.split("/")[4] for r in self.requests if "/channels/" in r.url.path}
+        return {r.url.path.split("/")[4] for r in self.requests if r.url.path.endswith("/messages")}
+
+    def listed(self) -> list[str]:
+        """The rooms whose archived threads were asked for, in order."""
+        return [r.url.path.split("/")[4] for r in self.requests if "/archived/" in r.url.path]
+
+    def _with_last(self, c: dict[str, Any]) -> dict[str, Any]:
+        ids = self.ids(str(c["id"]))
+        return {**c, "last_message_id": ids[-1] if ids else None}
+
+    def _archived_page(self, room: str, params: httpx.QueryParams) -> httpx.Response:
+        threads = sorted(
+            self.archived.get(room, []),
+            key=lambda t: t["thread_metadata"]["archive_timestamp"],
+            reverse=True,
+        )
+        if "before" in params:
+            threads = [
+                t for t in threads if t["thread_metadata"]["archive_timestamp"] < params["before"]
+            ]
+        limit = int(params["limit"])
+        page = [self._with_last(t) for t in threads[:limit]]
+        return httpx.Response(200, json={"threads": page, "has_more": len(threads) > limit})
+
+    def _messages(self, room: str, params: httpx.QueryParams) -> httpx.Response:
+        if room in self.hidden:
+            return httpx.Response(200, json=[])
+        found = sorted(self.messages.get(room, []), key=lambda m: int(m["id"]))
+        limit = int(params["limit"])
+        if "after" in params:
+            page = [m for m in found if int(m["id"]) > int(params["after"])][:limit]
+        else:
+            if "before" in params:
+                found = [m for m in found if int(m["id"]) < int(params["before"])]
+            page = found[-limit:]
+        if hook := self.after_page.get(room):
+            hook()
+        return httpx.Response(200, json=[dict(m) for m in reversed(page)])
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         path = request.url.path.removeprefix("/api/v10")
+        if self.failures.get(path):
+            failure = self.failures[path].pop(0)
+            if isinstance(failure, Exception):
+                raise failure
+            if isinstance(failure, httpx.Response):
+                return failure
+            return httpx.Response(failure, json={"message": "Server Error"})
         if path in self.busy_once:
             wait = self.busy_once.pop(path)
             if room_hook := self.after_page.get("429"):
@@ -122,24 +203,42 @@ class FakeDiscord:
             return httpx.Response(429, json={"retry_after": wait})
         if path == "/users/@me":
             return httpx.Response(200, json={"id": BOT})
+        if self.removed and path.startswith(f"/guilds/{GUILD}"):
+            return _missing_access()
         if path == f"/guilds/{GUILD}":
             roles = [{"id": GUILD, "permissions": str(READ)}, {"id": "30", "permissions": "0"}]
             return httpx.Response(200, json={"id": GUILD, "owner_id": "1", "roles": roles})
         if path == f"/guilds/{GUILD}/members/{BOT}":
             return httpx.Response(200, json={"roles": ["30"]})
         if path == f"/guilds/{GUILD}/channels":
-            return httpx.Response(200, json=self.channels)
+            listed = httpx.Response(200, json=[self._with_last(c) for c in self.channels])
+            if self.after_list is not None:
+                self.after_list()
+            return listed
         if path == f"/guilds/{GUILD}/threads/active":
-            return httpx.Response(200, json={"threads": self.threads})
-        room = path.removeprefix("/channels/").removesuffix("/messages")
+            return httpx.Response(200, json={"threads": [self._with_last(t) for t in self.threads]})
+        room = path.split("/")[2]
+        if room in self.gone:
+            return httpx.Response(404, json={"message": "Unknown Channel", "code": 10003})
         if room in self.forbidden:
-            return httpx.Response(403, json={"message": "Missing Access"})
-        after = int(request.url.params["after"])
-        limit = int(request.url.params["limit"])
-        page = [m for m in self.messages.get(room, []) if int(m["id"]) > after][:limit]
-        if hook := self.after_page.get(room):
-            hook()
-        return httpx.Response(200, json=list(reversed(page)))
+            return _missing_access()
+        if room in self.refused:
+            return httpx.Response(403, json={"message": "Forbidden"})
+        if path.endswith("/threads/archived/public"):
+            return self._archived_page(room, request.url.params)
+        if path.endswith("/messages"):
+            return self._messages(room, request.url.params)
+        everything = [
+            *self.channels,
+            *self.threads,
+            *(t for threads in self.archived.values() for t in threads),
+        ]
+        found = next(c for c in everything if str(c["id"]) == room)
+        return httpx.Response(200, json={"guild_id": GUILD, **self._with_last(found)})
+
+
+def _missing_access() -> httpx.Response:
+    return httpx.Response(403, json={"message": "Missing Access", "code": 50001})
 
 
 def _server() -> FakeDiscord:
@@ -208,19 +307,41 @@ class World:
     stop: asyncio.Event = field(default_factory=asyncio.Event)
 
     def reader(self, *, real_sleep: bool = False) -> DiscordReader:
+        if real_sleep:
+            return DiscordReader(
+                "token", stop=self.stop, transport=httpx.MockTransport(self.fake.handle)
+            )
+        clock = [0.0]
+
         async def sleep(seconds: float) -> None:
             self.slept.append(seconds)
+            clock[0] += seconds
 
         return DiscordReader(
             "token",
             stop=self.stop,
             transport=httpx.MockTransport(self.fake.handle),
-            sleep=None if real_sleep else sleep,
+            sleep=sleep,
+            clock=lambda: clock[0],
         )
 
     def worker(
-        self, *, room_pages: int = 20, workspace_pages: int = 200, real_sleep: bool = False
+        self,
+        *,
+        room_pages: int = 20,
+        workspace_pages: int = 200,
+        recheck_pages: int = 0,
+        sweep_pages: int = 0,
+        at: datetime | None = None,
+        real_sleep: bool = False,
     ) -> HistorySync:
+        """The worker; by default it reads nothing again for edits and deletions, and its
+        clock is now (`at` sets it)."""
+        when = at
+
+        def clock() -> datetime:
+            return when if when is not None else datetime.now(UTC)
+
         return HistorySync(
             self.sessions,
             self.writer,
@@ -228,12 +349,28 @@ class World:
             stop=self.stop,
             room_pages=room_pages,
             workspace_pages=workspace_pages,
+            recheck_pages=recheck_pages,
+            sweep_pages=sweep_pages,
             schema=self.schema,
+            clock=clock,
         )
 
     async def rows(self, sql: str) -> list[tuple[Any, ...]]:
         async with self.sessions() as s:
             return [tuple(r) for r in await s.execute(text(sql.format(s=self.schema)))]
+
+    async def texts(self, room: str) -> list[str]:
+        """The stored text of a room's messages, deleted ones as empty."""
+        return [
+            t
+            for (t,) in await self.rows(
+                f"SELECT text FROM {{s}}.messages WHERE room = '{ROOM}{room}' ORDER BY sent_at"
+            )
+        ]
+
+    async def windows(self) -> str:
+        """Every search window's text, as one string."""
+        return " | ".join(t for (t,) in await self.rows("SELECT text FROM {s}.parts"))
 
     async def passes(self) -> dict[str, tuple[bool, str | None]]:
         """Per unit's room id: whether its last pass was complete, and its note."""
@@ -269,6 +406,7 @@ async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
             await conn.execute(text(f'CREATE ROLE "{name}" {login} NOINHERIT'))
         await conn.run_sync(_run(lambda: STORE.install(schema, roles)))
         await conn.run_sync(_run(lambda: CHAT.install(schema, roles)))
+        await conn.run_sync(_run(lambda: UPKEEP.install(schema, roles)))
     url = db_committing_engine.url.render_as_string(hide_password=False)
     writer = writer_engine(url)
     _on_connect(writer, f'SET ROLE "{roles.sync_writer}"')
@@ -294,6 +432,10 @@ async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
             for name in roles:
                 await conn.execute(text(f'DROP OWNED BY "{name}"'))
                 await conn.execute(text(f'DROP ROLE "{name}"'))
+
+
+def _as_is(value: str) -> str:
+    return value
 
 
 def _quiet(_level: str) -> None:
@@ -378,7 +520,7 @@ async def test_a_pass_copies_every_room_the_workspace_keeps(
     cursor = json.loads(
         (await world.rows(f"SELECT cursor FROM {{s}}.passes WHERE unit = '{ROOM}{GENERAL}'"))[0][0]
     )
-    assert set(cursor) == {GENERAL, PUBLIC}
+    assert set(cursor["read"]) == {GENERAL, PUBLIC}
     # Every window is built: the general room's messages and the thread's two windows.
     windows = await world.rows(
         "SELECT title, text, version = need FROM {s}.parts ORDER BY at, title"
@@ -393,25 +535,550 @@ async def test_a_pass_copies_every_room_the_workspace_keeps(
     world.fake.say(GENERAL, "one more")
     world.fake.requests.clear()
     await world.worker().pass_once()
-    assert [r.url.params["after"] for r in world.fake.read(GENERAL)] == [cursor[GENERAL]]
+    assert [r.url.params["after"] for r in world.fake.read(GENERAL)] == [cursor["read"][GENERAL]]
+    assert world.fake.rooms_read() == {GENERAL}, "Discord names nothing new in the others"
     assert await world.rows("SELECT count(*) FROM {s}.messages") == [(155,)]
 
 
-async def test_rooms_the_bot_cannot_read_leave_their_pass_incomplete(world: World) -> None:
+DENY_HISTORY = [{"id": GUILD, "type": 0, "allow": "0", "deny": str(1 << 16)}]
+
+
+async def _by_unit(world: World, table: str = "messages") -> dict[str, int]:
+    rows = await world.rows(f"SELECT unit, count(*) FROM {{s}}.{table} GROUP BY unit")
+    return {unit.rsplit(":", 1)[1]: n for unit, n in rows}
+
+
+async def _marks(world: World) -> dict[str, tuple[bool, bool, bool]]:
+    """Per unit's room id: no access, gone, and its state forgotten."""
+    rows = await world.rows(
+        "SELECT unit, no_access_since IS NOT NULL, gone_at IS NOT NULL, cursor IS NULL"
+        " FROM {s}.passes"
+    )
+    return {unit.rsplit(":", 1)[1]: (a, g, c) for unit, a, g, c in rows}
+
+
+async def test_a_room_the_bot_can_no_longer_read_is_hidden_then_removed_then_copied_again(
+    world: World,
+) -> None:
     """A room it may not read the history of is never asked for (Discord would answer with
-    no messages, as for an empty room); a room that refuses it is recorded the same way."""
+    no messages, as for an empty room); a room that refuses it is treated the same. The
+    first pass to see it hides the room and keeps its copy; the next, seeing the same,
+    removes the copy, threads included; once readable it is copied again from the start
+    and the mark goes when that copy reaches the end."""
     await world.switch("history_search", "shadow")
+    _no_board(world)
+    worker = world.worker()
+    await worker.pass_once()
+    assert await _by_unit(world) == {GENERAL: 152, NEWS: 1, FORUM: 1}
+
     general = world.fake.channels[0]
-    general["permission_overwrites"] = [
-        {"id": GUILD, "type": 0, "allow": "0", "deny": str(1 << 16)}  # no Read Message History
-    ]
+    general["permission_overwrites"] = DENY_HISTORY
     world.fake.forbidden.add(NEWS)
-    await world.worker().pass_once()
+    world.fake.say(NEWS, "more news")  # so the news room is asked, and refuses
+    world.fake.say(GENERAL, "said while the bot could not read")
+    world.fake.requests.clear()
+    await worker.pass_once()
     assert GENERAL not in world.fake.rooms_read() and PUBLIC not in world.fake.rooms_read()
-    passes = await world.passes()
-    assert passes[GENERAL] == (False, f"no permission to read the history of {GENERAL}")
-    assert passes[NEWS] == (False, f"unreadable {NEWS}: 403")
-    assert passes[FORUM] == (True, None)
+    assert await _by_unit(world) == {GENERAL: 152, NEWS: 1, FORUM: 1}, "hidden, still kept"
+    hidden = {GENERAL: (True, False, False), NEWS: (True, False, False)}
+    assert await _marks(world) == {**hidden, FORUM: (False, False, False)}
+    assert await world.passes() == {
+        GENERAL: (False, f"no permission to read the history of {GENERAL}"),
+        NEWS: (False, f"unreadable {NEWS}: 403"),
+        FORUM: (True, None),
+    }
+
+    await worker.pass_once()  # the same again: confirmed
+    assert await _by_unit(world) == {FORUM: 1}
+    assert await _by_unit(world, "parts") == {FORUM: 1}, "nothing of theirs is left"
+    assert await _marks(world) == {
+        GENERAL: (True, False, True),
+        NEWS: (True, False, True),
+        FORUM: (False, False, False),
+    }
+
+    del general["permission_overwrites"]
+    world.fake.forbidden.clear()
+    world.fake.requests.clear()
+    await worker.pass_once()
+    assert world.fake.read(GENERAL)[0].url.params["after"] == "0", "read again whole"
+    assert await _by_unit(world) == {GENERAL: 153, NEWS: 2, FORUM: 1}
+    assert await world.passes() == dict.fromkeys((GENERAL, NEWS, FORUM), (True, None))
+    assert {room: marks[:2] for room, marks in (await _marks(world)).items()} == dict.fromkeys(
+        (GENERAL, NEWS, FORUM), (False, False)
+    )
+
+
+async def test_a_room_that_reads_again_before_a_second_sign_keeps_its_copy(
+    world: World,
+) -> None:
+    """A refusal hides the room; one that reads on the next pass shows its copy again, read
+    on from where it was. A bare 403 with no Discord code never confirms a loss: the room
+    stays hidden and kept until it reads. The same for a room Discord once says it does not
+    know."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    worker = world.worker()
+    await worker.pass_once()
+    cursor = world.fake.ids(NEWS)[-1]
+    world.fake.forbidden.add(NEWS)
+    world.fake.say(NEWS, "more news")
+    await worker.pass_once()
+    assert (await _marks(world))[NEWS] == (True, False, False)
+    world.fake.forbidden.clear()
+    world.fake.refused.add(NEWS)
+    await worker.pass_once()
+    await worker.pass_once()
+    assert (await _marks(world))[NEWS] == (True, False, False), "a bare 403 confirms nothing"
+    assert await _by_unit(world) == {GENERAL: 152, NEWS: 1, FORUM: 1}
+
+    world.fake.refused.clear()
+    world.fake.requests.clear()
+    await worker.pass_once()
+    assert [r.url.params["after"] for r in world.fake.read(NEWS)] == [cursor], "read on"
+    assert (await _marks(world))[NEWS] == (False, False, False)
+    assert await _by_unit(world) == {GENERAL: 152, NEWS: 2, FORUM: 1}
+    assert (await world.passes())[NEWS] == (True, None)
+
+    # A room that answers "unknown" once is marked gone, which takes no new message; when it
+    # reads again the mark goes before its next page lands.
+    world.fake.gone.add(NEWS)
+    world.fake.say(NEWS, "still here")
+    await worker.pass_once()
+    assert (await _marks(world))[NEWS] == (False, True, False)
+    world.fake.gone.clear()
+    await worker.pass_once()
+    assert (await _marks(world))[NEWS] == (False, False, False)
+    assert "still here" in await world.texts(NEWS)
+
+
+async def test_a_room_that_is_gone_is_hidden_then_removed_and_a_left_out_one_goes_at_once(
+    world: World,
+) -> None:
+    """A room gone from the server is hidden at once and removed when the next pass finds it
+    gone again, then marked so nothing is copied to it again. A room the access policy now
+    leaves out goes in the same pass, without asking Discord about it."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    worker = world.worker()
+    await worker.pass_once()
+    world.fake.channels = [c for c in world.fake.channels if c["id"] != FORUM]
+    world.fake.gone.add(FORUM)
+    async with world.sessions.begin() as s:
+        await set_access_policy(
+            s, tenant_id=world.tenant_id, policy=TenantAccessPolicy(excluded_room_ids=(NEWS,))
+        )
+    world.fake.requests.clear()
+    with capture_logs() as logs:
+        await worker.pass_once()
+    assert not [r for r in world.fake.requests if f"/channels/{NEWS}" in r.url.path]
+    assert await _by_unit(world) == {GENERAL: 152, FORUM: 1}
+    assert await _marks(world) == {GENERAL: (False, False, False), FORUM: (False, True, False)}
+    assert [e["why"] for e in logs if e["event"] == "history_sync.room_removed"] == ["left_out"]
+
+    with capture_logs() as logs:
+        await worker.pass_once()
+    assert await _by_unit(world) == {GENERAL: 152}
+    assert await _by_unit(world, "parts") == {GENERAL: 3}
+    assert await _marks(world) == {GENERAL: (False, False, False), FORUM: (False, True, True)}
+    removed = [e for e in logs if e["event"] == "history_sync.room_removed"]
+    assert [(e["why"], e["evidence"]) for e in removed] == [("gone", "10003")]
+
+
+async def test_a_left_out_room_goes_while_discord_is_down(world: World) -> None:
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    await world.worker().pass_once()
+    async with world.sessions.begin() as s:
+        await set_access_policy(
+            s, tenant_id=world.tenant_id, policy=TenantAccessPolicy(excluded_room_ids=(NEWS,))
+        )
+    world.fake.failures[f"/guilds/{GUILD}"] = [503, 503, 503]
+    with capture_logs() as logs:
+        await world.worker().pass_once()
+    done = next(e for e in logs if e["event"] == "history_sync.pass_done")
+    assert (done["finished"], done["removed"]) == (False, 1)
+    assert "did not list the server" in done["failed"]
+    assert await _by_unit(world) == {GENERAL: 152, FORUM: 1}
+
+
+async def test_rooms_gone_are_asked_about_within_the_budget_and_the_rest_next_pass(
+    world: World,
+) -> None:
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    extra = [str(n) for n in range(40, 46)]
+    for room in extra:
+        world.fake.channels.append({"id": room, "type": 0, "name": f"room {room}"})
+        world.fake.say(room, f"in {room}")
+    await world.worker().pass_once()
+    world.fake.channels = [c for c in world.fake.channels if c["id"] not in extra]
+    world.fake.gone.update(extra)
+    worker = world.worker(workspace_pages=3)
+
+    def asked() -> list[str]:
+        paths = [r.url.path.removeprefix("/api/v10") for r in world.fake.requests]
+        return [p.split("/")[2] for p in paths if p.split("/")[1:2] == ["channels"]]
+
+    rounds: list[tuple[list[str], set[str], set[str]]] = []
+    for _ in range(4):
+        world.fake.requests.clear()
+        await worker.pass_once()
+        marks = await _marks(world)
+        hidden = {r for r in extra if marks.get(r, (False, False, False))[1:] == (True, False)}
+        rounds.append((asked(), hidden, set(await _by_unit(world)) & set(extra)))
+    assert rounds == [
+        (extra[:3], set(extra[:3]), set(extra)),
+        (extra[:3], set(), set(extra[3:])),
+        (extra[3:], set(extra[3:]), set(extra[3:])),
+        (extra[3:], set(), set()),
+    ]
+    world.stop.set()
+    world.fake.requests.clear()
+    await worker.pass_once()
+    assert world.fake.requests == [], "told to stop: nothing is asked"
+
+
+async def test_a_bot_removed_from_the_server_is_hidden_then_removed(world: World) -> None:
+    """The server and the bot's own membership both say it is out: every room is hidden and
+    the pass ends; the next pass that finds the same removes them all."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    worker = world.worker()
+    await worker.pass_once()
+    world.fake.removed = True
+    with capture_logs() as logs:
+        await worker.pass_once()
+    done = next(e for e in logs if e["event"] == "history_sync.pass_done")
+    assert done["failed"] == "the bot is not in the server"
+    assert await world.rows("SELECT count(*) FROM {s}.messages") == [(154,)]
+    assert await _marks(world) == dict.fromkeys((GENERAL, NEWS, FORUM), (True, False, False))
+    with capture_logs() as logs:
+        await worker.pass_once()
+    assert "history_sync.server_unreadable" in [e["event"] for e in logs]
+    assert await world.rows("SELECT count(*) FROM {s}.messages") == [(0,)]
+    assert await world.rows("SELECT count(*) FROM {s}.parts") == [(0,)]
+    assert await _marks(world) == dict.fromkeys((GENERAL, NEWS, FORUM), (True, False, True))
+
+
+async def test_a_refusal_while_the_server_is_listed_removes_nothing(world: World) -> None:
+    """A 403 from any one of the reads that list the server ends that pass, with nothing
+    hidden or removed: the bot is out only when the server and its membership both say so.
+    A Discord incident (server errors, then refusals, then all well) removes nothing."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    worker = world.worker()
+    await worker.pass_once()
+    listing = [
+        f"/guilds/{GUILD}",
+        f"/guilds/{GUILD}/members/{BOT}",
+        f"/guilds/{GUILD}/channels",
+        f"/guilds/{GUILD}/threads/active",
+    ]
+    for path in listing:
+        world.fake.failures[path] = [_missing_access()]
+        with capture_logs() as logs:
+            await worker.pass_once()
+        done = next(e for e in logs if e["event"] == "history_sync.pass_done")
+        assert done["failed"] and not done["finished"], path
+        assert await world.rows("SELECT count(*) FROM {s}.messages") == [(154,)], path
+        assert set((await _marks(world)).values()) == {(False, False, False)}, path
+
+    world.fake.failures[f"/guilds/{GUILD}"] = [503, 503, 503]
+    await worker.pass_once()
+    world.fake.removed = True
+    await worker.pass_once()
+    assert set((await _marks(world)).values()) == {(True, False, False)}, "hidden"
+    world.fake.removed = False
+    await worker.pass_once()
+    assert set((await _marks(world)).values()) == {(False, False, False)}
+    assert await world.rows("SELECT count(*) FROM {s}.messages") == [(154,)]
+    assert await world.passes() == dict.fromkeys((GENERAL, NEWS, FORUM), (True, None))
+
+
+# --- edits, deletions and archived threads --------------------------------------------------
+
+
+async def _ids(world: World, room: str) -> set[str]:
+    sql = f"SELECT id FROM {{s}}.messages WHERE room = '{ROOM}{room}'"
+    return {i for (i,) in await world.rows(sql)}
+
+
+async def test_a_recent_edit_or_deletion_is_seen_in_the_next_pass(world: World) -> None:
+    """The last day is read again, newest first: an edit lands in place, and a message
+    Discord no longer returns is removed, its words gone from search at once. If Discord
+    returns it again, it is stored again."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    worker = world.worker(recheck_pages=5, at=START + timedelta(hours=12))
+    await worker.pass_once()
+    general, launch = world.fake.ids(GENERAL), world.fake.ids(PUBLIC)[0]
+    world.fake.edit(GENERAL, general[149], "the fixed plan")
+    kept = world.fake.messages[GENERAL][119]
+    world.fake.delete(GENERAL, general[119])
+    world.fake.delete(PUBLIC, launch)
+    world.fake.requests.clear()
+    await worker.pass_once()
+
+    assert general[119] not in await _ids(world, GENERAL)
+    assert "the fixed plan" in await world.texts(GENERAL)
+    assert await world.texts(PUBLIC) == ["launch moved"]
+    windows = await world.windows()
+    assert "the fixed plan" in windows and "general message 148" in windows
+    assert "general message 119" not in windows and "launch is on" not in windows
+    rechecks = [r.url.params.get("before") for r in world.fake.read(GENERAL)]
+    assert len(rechecks) == 2 and rechecks[0] is None, "newest first, then the page before"
+
+    world.fake.messages[GENERAL].append(kept)  # Discord had only left it out
+    await worker.pass_once()
+    assert general[119] in await _ids(world, GENERAL)
+    assert "general message 119" in await world.windows()
+
+
+async def test_a_re_read_of_the_last_day_goes_on_where_it_stopped(world: World) -> None:
+    """One page a pass: the re-read goes on from the page it reached, the room's pass stays
+    incomplete until it reaches the day's start, and then it starts from the newest."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    worker = world.worker(recheck_pages=1, at=START + timedelta(hours=12))
+    general = world.fake.ids(GENERAL)
+    befores: list[str | None] = []
+    states: list[tuple[bool, str | None]] = []
+    for _ in range(3):
+        world.fake.requests.clear()
+        await worker.pass_once()
+        reads = world.fake.read(GENERAL)
+        befores += [r.url.params.get("before") for r in reads if "after" not in r.url.params]
+        states.append((await world.passes())[GENERAL])
+    assert befores == [None, general[51], None]
+    unfinished = f"more to read again in {GENERAL}"
+    # Once complete, an unfinished re-read keeps the time of the last complete pass.
+    assert states == [(False, unfinished), (True, None), (True, unfinished)]
+
+
+async def test_an_empty_re_read_is_checked_against_the_room_s_permissions(world: World) -> None:
+    """Discord answers a room whose history the bot lost the right to read with no
+    messages. Its permissions are read again before that answer removes anything: lost,
+    the room is hidden and kept; restored, it shows again with every message."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    worker = world.worker(recheck_pages=5, at=START + timedelta(hours=12))
+    await worker.pass_once()
+    general = world.fake.channels[0]
+
+    def lose_history() -> None:  # after the pass read the permissions, before the re-read
+        general["permission_overwrites"] = DENY_HISTORY
+        world.fake.hidden.add(GENERAL)
+
+    world.fake.after_list = lose_history
+    await worker.pass_once()
+    assert len(await _ids(world, GENERAL)) == 150, "nothing removed"
+    assert (await _marks(world))[GENERAL] == (True, False, False)
+
+    world.fake.after_list = None
+    del general["permission_overwrites"]
+    world.fake.hidden.clear()
+    await worker.pass_once()
+    assert len(await _ids(world, GENERAL)) == 150
+    assert (await _marks(world))[GENERAL] == (False, False, False)
+    assert await world.passes() == dict.fromkeys((GENERAL, NEWS, FORUM), (True, None))
+
+
+async def test_the_rolling_reread_finds_an_older_change_within_its_round(world: World) -> None:
+    """Older messages are read again a page a pass, one room after another."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    worker = world.worker(sweep_pages=1)  # the clock is now: no message is from the last day
+    await worker.pass_once()
+    general = world.fake.ids(GENERAL)
+    world.fake.delete(GENERAL, general[5])
+    world.fake.edit(GENERAL, general[120], "an old message, edited")
+    world.fake.requests.clear()
+    await worker.pass_once()
+    assert [r.url.params["after"] for r in world.fake.read(GENERAL)] == ["0"]
+    assert general[5] not in await _ids(world, GENERAL)
+    assert (await world.texts(GENERAL))[119] == "general message 120"
+
+    world.fake.requests.clear()
+    await worker.pass_once()
+    assert [r.url.params["after"] for r in world.fake.read(GENERAL)] == [general[100]]
+    assert (await world.texts(GENERAL))[119] == "an old message, edited"
+    assert "general message 5 " not in await world.windows() + " "
+
+
+def _archived(
+    thread_id: str, parent: str, name: str, *, days: int, kind: int = 11
+) -> dict[str, Any]:
+    return {
+        "id": thread_id,
+        "type": kind,
+        "parent_id": parent,
+        "name": name,
+        "thread_metadata": {
+            "archived": True,
+            "archive_timestamp": (START + timedelta(days=days)).isoformat(),
+        },
+    }
+
+
+async def test_archived_threads_are_copied_and_listed_again_only_for_what_is_new(
+    world: World,
+) -> None:
+    """The first listing reads back to the start; later ones, at most hourly, stop at the
+    newest thread already seen, and a thread whose last message was read is not read
+    again. A thread that is gone goes when the rolling re-read finds it gone and the next
+    pass finds the same."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    old_plan, old_private, solved, wrapped = "24", "25", "26", "27"
+    world.fake.archived = {
+        GENERAL: [
+            _archived(old_plan, GENERAL, "old plan", days=1),
+            _archived(old_private, GENERAL, "old private", days=1, kind=12),
+        ],
+        FORUM: [_archived(solved, FORUM, "solved", days=2)],
+    }
+    world.fake.say(old_plan, "the old plan")
+    world.fake.say(old_private, "never copied")
+    world.fake.say(solved, "it is solved")
+    later = START + timedelta(days=10)
+    worker = world.worker(at=later)
+    await worker.pass_once()
+    assert world.fake.listed() == [GENERAL, NEWS, FORUM]
+    assert await world.texts(old_plan) == ["the old plan"]
+    assert await world.texts(solved) == ["it is solved"]
+    assert await world.texts(old_private) == []
+    assert ("old plan in #general",) in await world.rows("SELECT title FROM {s}.parts")
+    assert await world.passes() == dict.fromkeys((GENERAL, NEWS, FORUM), (True, None))
+
+    world.fake.requests.clear()
+    await worker.pass_once()
+    assert world.fake.listed() == [], "listed within the hour"
+    assert world.fake.rooms_read() == set(), "Discord names nothing new anywhere"
+
+    world.fake.archived[GENERAL].append(_archived(wrapped, GENERAL, "wrapped", days=3))
+    world.fake.say(wrapped, "wrapped up")
+    world.fake.gone.add(old_plan)
+    world.fake.requests.clear()
+    sweeping = world.worker(at=later + timedelta(hours=2), sweep_pages=10)
+    await sweeping.pass_once()
+    assert world.fake.listed() == [GENERAL, NEWS, FORUM], "one page each, back to the last seen"
+    assert await world.texts(wrapped) == ["wrapped up"]
+    assert await world.texts(old_plan) == ["the old plan"], "one sign: kept"
+    await sweeping.pass_once()
+    assert await world.texts(old_plan) == [], "gone again, so removed"
+    assert await world.texts(solved) == ["it is solved"]
+
+
+# --- erasure ---------------------------------------------------------------------------------
+
+
+async def test_an_erased_person_stays_out_of_every_later_copy(world: World) -> None:
+    """Erasure removes what the person wrote and their mentions, and every later read (the
+    re-reads, a whole copy again) leaves them out."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    world.fake.say(GENERAL, "my salary is 90k", author="501")
+    world.fake.say(PUBLIC, "ask <@501> about it")
+    world.fake.messages[PUBLIC][-1]["mentions"] = [{"id": "501"}]
+    worker = world.worker(recheck_pages=5, sweep_pages=10, at=START + timedelta(hours=12))
+    await worker.pass_once()
+    assert "90k" in await world.windows()
+
+    person: dict[str, Any] = {
+        "account_id": uuid.uuid4(),
+        "chat_users": ((world.tenant_id, "discord", "501"),),
+        "external": (),
+        "schema": world.schema,
+    }
+    async with world.sessions.begin() as s:
+        assert await history_store.count_person(s, **person) == 2
+        assert await history_store.erase_person(s, **person) == 2
+    assert "90k" not in await world.windows(), "its window is emptied at once"
+
+    await worker.pass_once()  # the re-reads
+    general = world.fake.channels[0]
+    general["permission_overwrites"] = DENY_HISTORY
+    await worker.pass_once()
+    del general["permission_overwrites"]
+    await worker.pass_once()  # a whole copy again
+    assert await world.rows("SELECT count(*) FROM {s}.messages WHERE author = '501'") == [(0,)]
+    assert "ask @former member about it" in await world.texts(PUBLIC)
+    windows = await world.windows()
+    assert "90k" not in windows and "501" not in windows
+    assert "ask @former member about it" in windows
+    async with world.sessions.begin() as s:
+        assert await history_store.count_person(s, **person) == 0
+
+
+async def _put_by(conn: Any, world: World, msg_id: str, author: str) -> bool:
+    """One message by `author`, written as a worker's page writes it."""
+    sql = (
+        f"SELECT {world.schema}.put_message(CAST(:t AS uuid), :id, :room, :room, NULL, :sent,"
+        " :author, false, CAST(:none AS text[]), 'a page', NULL, false,"
+        f" {world.schema}.next_stamp(), CAST(:part AS uuid), '#general', CAST(:none AS text[]),"
+        " NULL)"
+    )
+    args: dict[str, Any] = {
+        "t": world.tenant_id,
+        "id": msg_id,
+        "room": f"{ROOM}{GENERAL}",
+        "sent": START,
+        "author": author,
+        "none": [],
+        "part": uuid.uuid4(),
+    }
+    return (await conn.execute(text(sql), args)).scalar_one()
+
+
+async def _waiting(world: World, mode: str) -> None:
+    """Until a session waits for the workspace's erasure lock in `mode`."""
+    sql = (
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+        f" AND mode = '{mode}' AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint)"
+        f" = {{s}}.lock_key('{world.tenant_id}', '*erasure*')"
+    )
+    for _ in range(500):
+        if (await world.rows(sql))[0][0]:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"nothing waited for the erasure lock ({mode})")
+
+
+async def test_erasure_and_a_page_on_two_connections_never_interleave(world: World) -> None:
+    """A page under way holds the workspace's erasure lock shared: the erasure waits, then
+    removes what the page wrote. An erasure under way holds it exclusively: the page waits,
+    then is refused."""
+    person: dict[str, Any] = {
+        "account_id": uuid.uuid4(),
+        "chat_users": ((world.tenant_id, "discord", "501"),),
+        "external": (),
+        "schema": world.schema,
+    }
+
+    async def erase() -> int:
+        async with world.sessions.begin() as s:
+            return await history_store.erase_person(s, **person)
+
+    async with Writer.hold(world.writer, world.tenant_id, "discord", schema=world.schema) as w:
+        assert w is not None
+        conn = w._conn  # pyright: ignore[reportPrivateUsage]
+        async with conn.begin():
+            assert await _put_by(conn, world, "1", "501")
+            erasing = asyncio.create_task(erase())
+            await _waiting(world, "ExclusiveLock")
+        assert await erasing == 1, "the page's message, removed once the page landed"
+
+        async def page() -> bool:
+            async with conn.begin():
+                return await _put_by(conn, world, "2", "501")
+
+        async with world.sessions.begin() as s:
+            await history_store.erase_person(s, **person)
+            writing = asyncio.create_task(page())
+            await _waiting(world, "ShareLock")
+        assert await writing is False, "refused: its author was erased first"
+    assert await world.rows("SELECT count(*) FROM {s}.messages WHERE author = '501'") == [(0,)]
 
 
 # --- bounded and stoppable ----------------------------------------------------------------
@@ -424,8 +1091,8 @@ def _no_board(world: World) -> None:
 
 async def test_a_budget_ends_a_pass_early_and_the_next_pass_goes_on(world: World) -> None:
     """One page per room and three per workspace: the first pass reads the general room's
-    first page, its thread and the news room, and records the general room as incomplete;
-    the next starts with the forum it did not reach, then finishes the general room."""
+    first page, its thread and the news room, and records both as incomplete; the passes
+    after go on from there until every room is read to its end."""
     await world.switch("spaces", "shadow")
     _no_board(world)
     worker = world.worker(room_pages=1, workspace_pages=3)
@@ -435,19 +1102,16 @@ async def test_a_budget_ends_a_pass_early_and_the_next_pass_goes_on(world: World
     assert world.fake.rooms_read() == {GENERAL, PUBLIC, NEWS}
     assert await world.passes() == {
         GENERAL: (False, f"more to copy in {GENERAL}"),
-        NEWS: (True, None),
+        NEWS: (False, "more to copy"),
     }
     assert await world.rows("SELECT count(*) FROM {s}.messages") == [(103,)]
 
     world.fake.requests.clear()
-    await worker.pass_once()
-    assert [
-        r.url.path.split("/")[4] for r in world.fake.requests if "/channels/" in r.url.path
-    ] == [
-        FORUM_POST,
-        GENERAL,
-        PUBLIC,
-    ]
+    for _ in range(5):
+        with capture_logs() as logs:
+            await worker.pass_once()
+        if [e["finished"] for e in logs if e["event"] == "history_sync.pass_done"] == [True]:
+            break
     assert world.fake.read(GENERAL)[0].url.params["after"] != "0", "from its cursor"
     assert await world.passes() == dict.fromkeys((GENERAL, NEWS, FORUM), (True, None))
     assert await world.rows("SELECT count(*) FROM {s}.messages") == [(154,)]
@@ -469,7 +1133,8 @@ async def test_a_stop_between_pages_keeps_what_was_written_and_the_next_pass_res
     world.stop.clear()
     world.fake.requests.clear()
     await world.worker().pass_once()
-    assert world.fake.read(GENERAL)[0].url.params["after"] == str(1100), "from the cursor"
+    after = world.fake.read(GENERAL)[0].url.params["after"]
+    assert after == world.fake.ids(GENERAL)[99], "from the cursor"
     assert await world.rows("SELECT count(*) FROM {s}.messages") == [(154,)]
     assert (await world.passes())[GENERAL] == (True, None)
 
@@ -482,6 +1147,143 @@ async def test_a_stop_ends_a_rate_limit_wait_at_once(world: World) -> None:
     world.fake.after_page["429"] = world.stop.set
     await asyncio.wait_for(world.worker(real_sleep=True).pass_once(), timeout=10)
     assert await world.passes() == {GENERAL: (False, "stopped")}
+
+
+# --- Discord failing ------------------------------------------------------------------------
+
+
+async def test_rate_limits_server_errors_and_dropped_connections_are_waited_out(
+    world: World,
+) -> None:
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    general = f"/channels/{GENERAL}/messages"
+    world.fake.failures[general] = [503]
+    world.fake.busy_once[general] = 2.5
+    world.fake.failures[f"/channels/{NEWS}/messages"] = [httpx.ConnectError("reset")]
+    await world.worker().pass_once()
+    assert world.slept == [2.0, 2.5, 2.0]
+    assert await world.passes() == dict.fromkeys((GENERAL, NEWS, FORUM), (True, None))
+    assert await world.rows("SELECT count(*) FROM {s}.messages") == [(154,)]
+
+
+def _limited(
+    script: dict[str, list[httpx.Response]],
+) -> tuple[DiscordReader, list[float], list[tuple[str, float]]]:
+    """A reader of a Discord that answers each path from `script` first (then 200), with a
+    clock the reader's waits move: the waits, and each request with the time it was sent."""
+    clock = [0.0]
+    slept: list[float] = []
+    sent: list[tuple[str, float]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path.removeprefix("/api/v10")
+        sent.append((path, clock[0]))
+        queue = script.get(path)
+        return queue.pop(0) if queue else httpx.Response(200, json={"id": "1"})
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        clock[0] += seconds
+
+    reader = DiscordReader(
+        "token", transport=httpx.MockTransport(handle), sleep=sleep, clock=lambda: clock[0]
+    )
+    return reader, slept, sent
+
+
+async def test_a_long_rate_limit_is_waited_out_a_minute_at_a_time() -> None:
+    reader, slept, sent = _limited(
+        {"/channels/1": [httpx.Response(429, json={"retry_after": 150.0})]}
+    )
+    await reader.channel("1")
+    await reader.aclose()
+    assert slept == [60.0, 60.0, 30.0]
+    assert sent == [("/channels/1", 0.0), ("/channels/1", 150.0)]
+
+
+async def test_a_global_rate_limit_holds_every_later_request_until_it_ends() -> None:
+    """Discord's last answer is still a global limit: the read fails, and the next one, for
+    another room or workspace, is not sent before the limit ends."""
+    reader, _, sent = _limited(
+        {
+            "/channels/1": [
+                httpx.Response(429, json={"retry_after": 90.0, "global": True}) for _ in range(3)
+            ]
+        }
+    )
+    with pytest.raises(ReadFailed):
+        await reader.channel("1")
+    await reader.channel("2")
+    await reader.aclose()
+    assert sent == [
+        ("/channels/1", 0.0),
+        ("/channels/1", 90.0),
+        ("/channels/1", 180.0),
+        ("/channels/2", 270.0),
+    ]
+
+
+async def test_a_rate_limit_named_only_in_its_header_is_kept() -> None:
+    limited = httpx.Response(429, json={"message": "slow down"}, headers={"retry-after": "7"})
+    reader, slept, sent = _limited({"/channels/1": [limited]})
+    await reader.channel("1")
+    await reader.aclose()
+    assert slept == [7.0]
+    assert sent[-1] == ("/channels/1", 7.0)
+
+
+async def test_discord_failing_three_times_ends_the_pass_and_the_next_goes_on(
+    world: World,
+) -> None:
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    world.fake.failures[f"/channels/{GENERAL}/messages"] = [502, 500, 503]
+    worker = world.worker()
+    with capture_logs() as logs:
+        await worker.pass_once()
+    assert world.slept == [2.0, 4.0], "no wait after the last try"
+    assert [e["finished"] for e in logs if e["event"] == "history_sync.pass_done"] == [False]
+    assert await world.passes() == {GENERAL: (False, "Discord did not answer: 503")}
+    assert world.fake.rooms_read() == {GENERAL}, "the workspace's pass ends there"
+
+    await worker.pass_once()
+    assert await world.passes() == dict.fromkeys((GENERAL, NEWS, FORUM), (True, None))
+    assert await world.rows("SELECT count(*) FROM {s}.messages") == [(154,)]
+
+
+async def test_a_crash_mid_page_keeps_the_pages_before_and_the_next_pass_resumes(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second page's write fails after some of its messages were stored: none of that
+    page stays, the cursor stays after the first, and the next pass reads from there."""
+    await world.switch("spaces", "shadow")
+    _no_board(world)
+    real = Writer.write_page
+    calls: list[int] = []
+
+    async def torn(self: Writer, messages: Sequence[ChatMessage], **kwargs: Any) -> int:
+        calls.append(len(messages))
+        if len(calls) == 2:
+            messages = [*messages, replace(messages[0], id=cast(Any, None))]
+        return await real(self, messages, **kwargs)
+
+    monkeypatch.setattr(Writer, "write_page", torn)
+    with capture_logs() as logs:
+        await world.worker().pass_once()
+    assert "history_sync.pass_failed" in [e["event"] for e in logs]
+    assert await world.rows("SELECT count(*) FROM {s}.messages") == [(100,)]
+    (token,) = (
+        await world.rows(f"SELECT cursor FROM {{s}}.passes WHERE unit = '{ROOM}{GENERAL}'")
+    )[0]
+    assert json.loads(token)["read"][GENERAL] == world.fake.ids(GENERAL)[99]
+
+    monkeypatch.undo()
+    world.fake.requests.clear()
+    await world.worker().pass_once()
+    assert world.fake.read(GENERAL)[0].url.params["after"] == world.fake.ids(GENERAL)[99]
+    assert await world.rows("SELECT count(*) FROM {s}.messages") == [(154,)]
+    assert await world.passes() == dict.fromkeys((GENERAL, NEWS, FORUM), (True, None))
 
 
 # --- the process --------------------------------------------------------------------------
@@ -549,13 +1351,15 @@ async def test_a_configured_worker_starts_copies_and_stops(
 
 
 async def test_a_failed_write_logs_no_message_text_or_file_name(
-    world: World, capsys: pytest.CaptureFixture[str]
+    world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Postgres refuses a text with a NUL byte; the error goes through the production log
-    chain without the values the statement carried."""
+    """Postgres refuses a text with a NUL byte (the worker drops one; here it is let
+    through); the error goes through the production log chain without the values the
+    statement carried."""
     await world.switch("spaces", "shadow")
     world.fake.messages[NEWS].clear()
     world.fake.say(NEWS, "the merger plan\x00", files=("salary-review.xlsx",))
+    monkeypatch.setattr(discord_source, "_clean", _as_is)  # let the NUL through
     configure_log_level("INFO")
     try:
         await world.worker().pass_once()

@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any, Literal
 
 import structlog
 from sqlalchemy import text
@@ -57,6 +58,21 @@ def writer_engine(url: str) -> AsyncEngine:
     session and a pass's lock never outlives it. Its errors never carry the values bound to
     a statement: those are people's messages and file names."""
     return create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+
+
+@dataclass(frozen=True, slots=True)
+class Seen:
+    """A range of a room's ids read again whole: (`after`, `through`], no upper end when
+    `through` is None, and the ids Discord returned in it."""
+
+    room: str
+    after: str
+    through: str | None
+    ids: tuple[str, ...]
+
+
+MarkWhy = Literal["gone", "no_access"]
+DropWhy = Literal["gone", "no_access", "left_out"]
 
 
 class Writer:
@@ -117,8 +133,8 @@ class Writer:
         async with self._conn.begin():
             return (await self._conn.execute(text(f"SELECT {self._s}.next_stamp()"))).scalar_one()
 
-    async def cursors(self) -> dict[str, dict[str, str]]:
-        """Where each unit's copy reached: per unit, the last id read in each channel."""
+    async def cursors(self) -> dict[str, dict[str, Any]]:
+        """Each unit's state as the source left it (where its copy reached, and the like)."""
         async with self._conn.begin():
             rows = await self._conn.execute(
                 text(f"SELECT unit_key, token FROM {self._s}.cursors(CAST(:t AS uuid), :o)"),
@@ -131,11 +147,13 @@ class Writer:
         messages: Sequence[ChatMessage],
         *,
         unit: str,
-        cursor: Mapping[str, str],
+        cursor: Mapping[str, Any],
         stamp: int,
+        seen: Seen | None = None,
     ) -> int:
-        """A page of messages and the unit's cursor past them, in one transaction; how many
-        messages changed the store."""
+        """A page of messages, the stored ones of its range it did not return removed
+        (`seen`), and the unit's state past them, in one transaction; how many messages
+        changed the store."""
         changed = 0
         async with self._conn.begin():
             for m in messages:
@@ -170,17 +188,77 @@ class Writer:
                         )
                     ).scalar_one()
                 )
-            await self._conn.execute(
-                text(f"SELECT {self._s}.put_cursor(CAST(:t AS uuid), :o, :unit, :token, :stamp)"),
-                {
-                    "t": self.tenant_id,
-                    "o": self.origin,
-                    "unit": unit,
-                    "token": json.dumps(dict(cursor), sort_keys=True),
-                    "stamp": stamp,
-                },
-            )
+            if seen is not None:
+                changed += (
+                    await self._conn.execute(
+                        text(
+                            f"SELECT {self._s}.put_seen(CAST(:t AS uuid), :room, :after,"
+                            " :through, CAST(:ids AS text[]), :stamp)"
+                        ),
+                        {
+                            "t": self.tenant_id,
+                            "room": seen.room,
+                            "after": seen.after,
+                            "through": seen.through,
+                            "ids": list(seen.ids),
+                            "stamp": stamp,
+                        },
+                    )
+                ).scalar_one()
+            await self._put_state(unit, cursor, stamp)
         return changed
+
+    async def save_state(self, unit: str, state: Mapping[str, Any]) -> None:
+        """The unit's state alone, at a new stamp."""
+        stamp = await self.stamp()
+        async with self._conn.begin():
+            await self._put_state(unit, state, stamp)
+
+    async def _put_state(self, unit: str, state: Mapping[str, Any], stamp: int) -> None:
+        await self._conn.execute(
+            text(f"SELECT {self._s}.put_cursor(CAST(:t AS uuid), :o, :unit, :token, :stamp)"),
+            {
+                "t": self.tenant_id,
+                "o": self.origin,
+                "unit": unit,
+                "token": json.dumps(dict(state), sort_keys=True),
+                "stamp": stamp,
+            },
+        )
+
+    async def drop_room(self, room: str) -> int:
+        """A thread that is gone: its messages and windows; how many messages went."""
+        return await self._call(f"SELECT {self._s}.drop_room(CAST(:t AS uuid), :room)", room=room)
+
+    async def mark_unit(self, unit: str, *, why: MarkWhy) -> bool:
+        """Hide a room's copy and keep it, on a first sign that it is gone or unreadable;
+        whether it was shown until now."""
+        return await self._call(
+            f"SELECT {self._s}.mark_unit(CAST(:t AS uuid), :o, :unit, :why)", unit=unit, why=why
+        )
+
+    async def drop_unit(self, unit: str, *, why: DropWhy) -> int:
+        """A room's whole copy, with its threads; how many messages went. `gone`: marked,
+        never copied again. `no_access`: marked until it is copied again to its end.
+        `left_out`: forgotten."""
+        return await self._call(
+            f"SELECT {self._s}.drop_unit(CAST(:t AS uuid), :o, :unit, :why)", unit=unit, why=why
+        )
+
+    async def clear_marks(self, unit: str) -> bool:
+        """The room reads again: its kept copy shows again, or it was copied again to its
+        end after its copy was removed."""
+        return await self._call(
+            f"SELECT {self._s}.clear_marks(CAST(:t AS uuid), :o, :unit)", unit=unit
+        )
+
+    async def _call(self, sql: str, **params: Any) -> Any:  # noqa: ANN401  (each function's own)
+        async with self._conn.begin():
+            return (
+                await self._conn.execute(
+                    text(sql), {"t": self.tenant_id, "o": self.origin, **params}
+                )
+            ).scalar_one()
 
     async def rebuild(self) -> int:
         """Rebuild every search window changed since it was built; how many were. A window

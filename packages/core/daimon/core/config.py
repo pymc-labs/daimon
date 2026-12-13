@@ -3414,6 +3414,38 @@ class HistorySyncSettings(BaseModel):
             "never holds up the others. The next pass starts where this one stopped."
         ),
     )
+    recheck_hours: float = Field(
+        default=24.0,
+        gt=0,
+        description=(
+            "How far back each pass reads a room and its active threads again, newest first, "
+            "for edits and deletions. A change to a message this recent is seen by the next "
+            "pass in a room with up to recheck_pages_per_room pages of messages in this time. "
+            "A busier room's re-read spans several passes, and a change is seen within two of "
+            "its rounds."
+        ),
+    )
+    recheck_pages_per_room: int = Field(
+        default=5,
+        ge=0,
+        description=(
+            "Most pages of 100 messages each pass reads again from one room or thread for "
+            "edits and deletions, newest first. A re-read that stops here goes on from there "
+            "next pass, and the room counts as up to date only once it reaches the start of "
+            "recheck_hours. 0 turns these re-reads off."
+        ),
+    )
+    sweep_pages_per_room: int = Field(
+        default=1,
+        ge=0,
+        description=(
+            "Pages of 100 messages each pass reads again from one room and its threads, in a "
+            "rolling round over all of them, archived threads included. It is the only re-read "
+            "of messages older than recheck_hours and of archived threads once copied, so a "
+            "change to one "
+            "is seen within one round: a room of 50,000 messages takes 500 passes at 1."
+        ),
+    )
     health_port: int = Field(
         default=8084, description="Port of the worker's liveness responder (`/healthz`)."
     )

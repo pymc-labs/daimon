@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 pytestmark = pytest.mark.fresh_schema
 
 MIGRATION = load_migration("history_store")
+LATER = (load_migration("history_chat_copy"), load_migration("history_chat_upkeep"))
 TABLES = {
     "origins",
     "passes",
@@ -361,6 +362,21 @@ async def test_a_migrating_login_that_is_not_a_superuser_settles_the_store(
     await db_session.execute(text("RESET ROLE"))
     assert again == ([] if vector else ["no pgvector: search by meaning is off"])
     assert await settings() == landed
+
+    await db_session.execute(text(f'SET LOCAL ROLE "{migrator}"'))
+    # The later store migrations run as the same login: the chat upkeep's index on a table
+    # the owner role holds is built as that role, and the migrator's own role comes back.
+    connection = await db_session.connection()
+    for later in LATER:
+        await connection.run_sync(_run(lambda m=later: m.install(schema, roles)))
+    index = "SELECT pg_get_userbyid(c.relowner) FROM pg_class c WHERE c.oid = to_regclass(:i)"
+    assert await _one(db_session, index, i=f"{schema}.messages_room_id") == roles.definer
+    assert await _one(db_session, "SELECT current_user") == migrator
+    await connection.run_sync(_run(lambda: LATER[1].uninstall(schema)))
+    assert await _one(db_session, "SELECT to_regclass(:i)", i=f"{schema}.messages_room_id") is None
+    assert await _one(db_session, "SELECT current_user") == migrator
+    await connection.run_sync(_run(lambda: LATER[1].install(schema, roles)))
+    await db_session.execute(text("RESET ROLE"))
 
 
 @pytest.mark.parametrize(
