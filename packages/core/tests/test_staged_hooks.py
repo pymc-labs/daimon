@@ -88,7 +88,8 @@ UNGATED: dict[tuple[str, str], Mention] = {
     ),
     ("core/daimon/core/history_copy.py", "<module>"): Mention(
         "the copy of a workspace's history is kept from Report only, so Report only measures "
-        "on what On reads; it changes nothing a person sees "
+        "on what On reads, and its windows get their meaning vectors from Report only of "
+        "history search alone; neither changes what a person sees "
         "(`adapters/history_sync/tests/test_history_sync.py`)"
     ),
     ("core/daimon/core/spaces.py", "<module>"): Mention("the access policy's `spaces:` key"),

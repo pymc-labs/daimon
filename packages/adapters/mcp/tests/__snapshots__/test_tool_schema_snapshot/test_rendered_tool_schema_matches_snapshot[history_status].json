@@ -1,0 +1,14 @@
+{
+  "description": [
+    "Say how up to date the copy of the team's chat history is, for each room the",
+    "person asking may read here: whether it can be searched now, up to when it is",
+    "copied, and since when.",
+    "",
+    "Rooms others in this conversation may not read are not listed."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  }
+}

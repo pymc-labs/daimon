@@ -3,8 +3,10 @@
 That login may run only the store's write functions, never read or write a table. Every
 write proves the session holds its source's lock exclusively for the workspace, so the
 worker takes that lock for a whole pass on one connection (`Writer.hold`) and writes
-through that connection only. The engine must not pool connections: closing one ends its
-session, and with it the lock, whatever state it was left in.
+through that connection only. The meaning vectors take a lock of their own (`Vectors`), so
+copying goes on while a meaning pass waits for the embeddings provider. The engine must not
+pool connections: closing one ends its session, and with it the lock, whatever state it was
+left in.
 """
 
 from __future__ import annotations
@@ -88,6 +90,15 @@ class Seen:
         return Read(self.room, self.after, self.through, self.at)
 
 
+@dataclass(frozen=True, slots=True)
+class Unembedded:
+    """A built window with no meaning vector yet: its room's name and text, as `body`."""
+
+    id: uuid.UUID
+    version: int
+    body: str
+
+
 MarkWhy = Literal["gone", "no_access"]
 DropWhy = Literal["gone", "no_access", "left_out"]
 
@@ -110,41 +121,8 @@ class Writer:
     ) -> AsyncIterator[Writer | None]:
         """The source's lock for the workspace, held until the block ends; None when another
         session holds it."""
-        async with engine.connect() as conn:
-            async with conn.begin():
-                await conn.execute(
-                    text("SELECT set_config('daimon.history_sync_protocol', :v, false)"),
-                    {"v": str(PROTOCOL)},
-                )
-                got = (
-                    await conn.execute(
-                        text(
-                            f"SELECT pg_try_advisory_lock({schema}.lock_key(CAST(:t AS uuid), :o))"
-                        ),
-                        {"t": tenant_id, "o": origin},
-                    )
-                ).scalar_one()
-            if not got:
-                yield None
-                return
-            try:
-                yield cls(conn, tenant_id, origin, schema)
-            finally:
-                # Closing the unpooled connection releases the lock in any case; this only
-                # releases it sooner on a healthy one.
-                try:
-                    if conn.in_transaction():
-                        await conn.rollback()
-                    async with conn.begin():
-                        await conn.execute(
-                            text(
-                                f"SELECT pg_advisory_unlock({schema}.lock_key("
-                                "CAST(:t AS uuid), :o))"
-                            ),
-                            {"t": tenant_id, "o": origin},
-                        )
-                except Exception:
-                    log.warning("history_sync.unlock_failed", origin=origin, exc_info=True)
+        async with _locked(engine, tenant_id, origin, schema) as conn:
+            yield None if conn is None else cls(conn, tenant_id, origin, schema)
 
     async def stamp(self) -> int:
         async with self._conn.begin():
@@ -357,4 +335,123 @@ class Writer:
                     "started": started,
                     "note": note,
                 },
+            )
+
+
+@asynccontextmanager
+async def _locked(
+    engine: AsyncEngine, tenant_id: uuid.UUID, lock: str, schema: str
+) -> AsyncIterator[AsyncConnection | None]:
+    """A connection whose session holds the workspace's lock `lock`, speaking the store's
+    protocol, until the block ends; None when another session holds the lock."""
+    async with engine.connect() as conn:
+        async with conn.begin():
+            await conn.execute(
+                text("SELECT set_config('daimon.history_sync_protocol', :v, false)"),
+                {"v": str(PROTOCOL)},
+            )
+            got = (
+                await conn.execute(
+                    text(f"SELECT pg_try_advisory_lock({schema}.lock_key(CAST(:t AS uuid), :o))"),
+                    {"t": tenant_id, "o": lock},
+                )
+            ).scalar_one()
+        if not got:
+            yield None
+            return
+        try:
+            yield conn
+        finally:
+            # Closing the unpooled connection releases the lock in any case; this only
+            # releases it sooner on a healthy one.
+            try:
+                if conn.in_transaction():
+                    await conn.rollback()
+                async with conn.begin():
+                    await conn.execute(
+                        text(f"SELECT pg_advisory_unlock({schema}.lock_key(CAST(:t AS uuid), :o))"),
+                        {"t": tenant_id, "o": lock},
+                    )
+            except Exception:
+                log.warning("history_sync.unlock_failed", lock=lock, exc_info=True)
+
+
+class Vectors:
+    """One source's meaning vectors for one workspace, under the source's meaning lock
+    (`<origin>/meaning`) rather than its copy lock: copying the workspace goes on while the
+    provider is waited for, and two workers never send the same windows."""
+
+    def __init__(
+        self, conn: AsyncConnection, tenant_id: uuid.UUID, origin: str, schema: str
+    ) -> None:
+        self._conn = conn
+        self.tenant_id = tenant_id
+        self.origin = origin
+        self._s = schema
+
+    @classmethod
+    @asynccontextmanager
+    async def hold(
+        cls, engine: AsyncEngine, tenant_id: uuid.UUID, origin: str, *, schema: str = SCHEMA
+    ) -> AsyncIterator[Vectors | None]:
+        """The source's meaning lock for the workspace, held until the block ends; None
+        when another session holds it."""
+        async with _locked(engine, tenant_id, f"{origin}/meaning", schema) as conn:
+            yield None if conn is None else cls(conn, tenant_id, origin, schema)
+
+    async def unembedded(self, limit: int) -> list[Unembedded]:
+        """Built windows with text and no meaning vector yet, newest first, at most `limit`."""
+        async with self._conn.begin():
+            rows = await self._conn.execute(
+                text(
+                    f"SELECT id, version, body FROM {self._s}.unembedded(CAST(:t AS uuid), :o, :n)"
+                ),
+                {"t": self.tenant_id, "o": self.origin, "n": limit},
+            )
+            return [Unembedded(part, version, body) for part, version, body in rows]
+
+    async def put_vectors(self, vectors: Sequence[tuple[Unembedded, Sequence[float]]]) -> int:
+        """Each window's vector, in one transaction; how many landed. One whose text changed
+        or went since it was read is left for the next pass."""
+        landed = 0
+        async with self._conn.begin():
+            for window, vector in vectors:
+                landed += bool(
+                    (
+                        await self._conn.execute(
+                            text(
+                                f"SELECT {self._s}.put_vector(CAST(:t AS uuid), :o,"
+                                " CAST(:p AS uuid), :v, CAST(:e AS real[]))"
+                            ),
+                            {
+                                "t": self.tenant_id,
+                                "o": self.origin,
+                                "p": window.id,
+                                "v": window.version,
+                                "e": list(vector),
+                            },
+                        )
+                    ).scalar_one()
+                )
+        return landed
+
+    async def refuse(self, window: Unembedded) -> bool:
+        """The provider refused this text of the window on its own: it is not sent again
+        until the window is rebuilt with other text."""
+        async with self._conn.begin():
+            return bool(
+                (
+                    await self._conn.execute(
+                        text(
+                            f"SELECT {self._s}.refuse_vector(CAST(:t AS uuid), :o,"
+                            " CAST(:p AS uuid), :v)"
+                        ),
+                        {
+                            "t": self.tenant_id,
+                            "o": self.origin,
+                            "p": window.id,
+                            "v": window.version,
+                        },
+                    )
+                ).scalar_one()
             )
