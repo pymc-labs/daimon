@@ -20,7 +20,9 @@ receipts. In each copied meeting whose participant list ties them by an outside 
 address), the lines they spoke go and their name is cut from the rest, or, where the meeting
 does not show which lines are theirs, the whole meeting goes; either is recorded for that
 meeting so no later copy brings it back. A person tied to no participant entry is not found
-in meetings.
+in meetings. In the copied Drive files, their address is taken out of who each file is
+shared with, and their address and name out of who last changed it; neither comes back on a
+later copy.
 """
 
 from __future__ import annotations

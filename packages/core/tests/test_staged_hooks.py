@@ -57,6 +57,9 @@ class Mention:
 #: Every place a staged switch's key is written outside a `switch_on(...)` call, by file and
 #: function, found by `test_every_staged_switch_is_read_through_switch_on`.
 UNGATED: dict[tuple[str, str], Mention] = {
+    ("adapters/history_sync/daimon/adapters/history_sync/drive_api.py", "children"): Mention(
+        "Google Drive's own `spaces` query parameter on a file listing, not the switch"
+    ),
     ("adapters/mcp/daimon/adapters/mcp/tools/history/_host.py", "<module>"): Mention(
         "the turned-off refusal's last sentence, who can turn the feature on (`ask_to_turn_on`): "
         "it reads the feature's spec, not its value"

@@ -32,7 +32,7 @@ from daimon.adapters.history_sync.posts_source import (
     Result,
     copy_posts,
 )
-from daimon.adapters.history_sync.store import POSTS, Writer
+from daimon.adapters.history_sync.store import DRIVE, POSTS, Writer
 from daimon.core._models import Space
 from daimon.core.history_copy import PageKey, PageKeyMissing
 from daimon.core.stores import space_keys
@@ -516,8 +516,8 @@ async def test_posts_are_copied_only_while_history_search_is_report_only_or_on(
 async def test_the_meaning_pass_embeds_posts_under_their_own_lock(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The meaning pass takes each source in turn, posts last, each under its own meaning
-    lock."""
+    """The meaning pass takes each source in turn, posts before Drive, each under its own
+    meaning lock."""
     seen: list[str] = []
 
     async def embed(vectors: Any, *_args: Any, **_kwargs: Any) -> _Embedded:
@@ -528,7 +528,7 @@ async def test_the_meaning_pass_embeds_posts_under_their_own_lock(
     monkeypatch.setattr(worker_module, "embed_windows", embed)
     monkeypatch.setattr(worker_module, "embedding_wanted", _yes)
     await world.worker(embedder=object(), embed_cap=10).embed_once()  # pyright: ignore[reportArgumentType]
-    assert seen == ["discord", "meetings", POSTS]
+    assert seen == ["discord", "meetings", POSTS, DRIVE]
 
 
 @dataclass

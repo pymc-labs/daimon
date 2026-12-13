@@ -3542,6 +3542,27 @@ class HistorySyncSettings(BaseModel):
         gt=0,
         description="Most seconds one call to LinkedIn for the company page's posts may take.",
     )
+    drive_pages_per_pass: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            "Most pages of a Drive folder's listing one pass reads for one workspace, each "
+            "of up to 1,000 files and folders. The next pass goes on where it stopped."
+        ),
+    )
+    drive_reads_per_pass: int = Field(
+        default=50,
+        ge=1,
+        description=(
+            "Most Drive files one pass reads the sharing and text of for one workspace. The "
+            "rest wait for the next pass."
+        ),
+    )
+    drive_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description="Most seconds one call to Drive may take.",
+    )
     health_port: int = Field(
         default=8084, description="Port of the worker's liveness responder (`/healthz`)."
     )

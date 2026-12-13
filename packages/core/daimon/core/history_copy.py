@@ -22,6 +22,10 @@ Posts are copied while `history_search` is Report only or On and an admin has sa
 LinkedIn key for the company page: in the workspace's own Space, or in exactly one Space
 (or in several, all for the same page). The `builtin_integrations` switch does not count:
 the key exists only because an admin connected LinkedIn.
+
+Drive files are copied, under the same switch, from the Drive folders some Space holds
+(`held_folders`), read as the workspace's one Drive reader (`drive_access`). No workspace
+has one yet, so nothing of Drive is read or kept.
 """
 
 from __future__ import annotations
@@ -43,8 +47,8 @@ COPY_SWITCHES = ("spaces", "history_search")
 EMBED_SWITCHES = ("history_search",)
 """The switch that lets the copy's text go to the embeddings provider, from Report only."""
 SOURCE_SWITCHES = ("history_search",)
-"""The switch that lets the copy call the meeting recorder and the company page, and keep
-meetings and posts, from Report only."""
+"""The switch that lets the copy call the meeting recorder, the company page and Drive, and
+keep meetings, posts and Drive files, from Report only."""
 RECORDER_KEY = "meetings"
 """The copy key (`integration_registry.COPY_KEYS`) of the workspace's sign-in to the meeting
 recorder. Its values: `access_token`, `refresh_token`, `expires_at`, `token_url`,
@@ -122,6 +126,73 @@ async def company_page_key(session: AsyncSession, tenant_id: uuid.UUID) -> PageK
         return "sign_in"
 
 
+FOLDER_ID: Final = re.compile(r"[A-Za-z0-9_-]{10,200}")
+"""A Drive file or folder id: the only shape the Drive copy sends or stores."""
+
+
+@dataclass(frozen=True, slots=True)
+class DriveAccess:
+    """How the Drive copy reads one workspace's Drive: as its one reader, never as a person."""
+
+    token: str = field(repr=False)
+    """A bearer token for Drive's API (`https://www.googleapis.com/drive/v3`) with the
+    `drive.readonly` scope, as the workspace's reader."""
+    expires_at: datetime
+    """When the token stops working; the copy makes no call after it, and the next pass
+    asks for a new one."""
+    group: str
+    """The address of the workspace's group of all its members, in lower case; a file
+    shared with it is open to every member. Empty when there is none."""
+    domains: tuple[str, ...]
+    """The workspace's own email domains, in lower case: a file shared with one of them
+    (discoverable) is open to every member, and a person of one of them is granted by
+    their address."""
+
+
+DriveAccessMissing = Literal["no_access", "sign_in"]
+"""Why the Drive copy has no reader to read with. See `drive_access`."""
+
+
+async def drive_access(
+    session: AsyncSession, tenant_id: uuid.UUID
+) -> DriveAccess | DriveAccessMissing:
+    """The workspace's one Drive reader, for the Drive copy and nothing else. The Drive
+    worker (`history_sync.worker`) is the only caller, and calls it only while
+    `history_search` is Report only or On and some Space holds a Drive folder.
+
+    What each answer means, to the worker:
+
+    - `DriveAccess`: a token to read the folders and their files as the reader, with the
+      workspace's all-members group and its own domains, which decide the copy's grants.
+    - `"no_access"`: the workspace has no Drive reader. Nothing is read; the Drive copy
+      and its state are removed.
+    - `"sign_in"`: the workspace has a reader but no token can be had for it now (its
+      delegation was withdrawn, or the reader is suspended). Nothing is read; the copy is
+      kept, and each folder notes `sign_in` until a pass reads it again.
+
+    Raises when it cannot answer now (Google's token service is down): the worker then does
+    nothing of Drive for the workspace in that pass, and removes nothing.
+
+    Every workspace answers `"no_access"` until Google sign-in for a workspace's reader
+    exists."""
+    del session, tenant_id
+    return "no_access"
+
+
+async def held_folders(session: AsyncSession, tenant_id: uuid.UUID) -> frozenset[str] | None:
+    """The Drive folders some Space of the workspace holds, each a well-formed Drive id
+    (`FOLDER_ID`; any other is left out, never sent); None when its Spaces cannot be read
+    (a caller then drops nothing and records nothing)."""
+    policy = await load_access_policy(session, tenant_id=tenant_id)
+    try:
+        spaces = spaces_of(policy.model_dump(mode="json"))
+    except ValueError:
+        return None
+    return frozenset(
+        f for space in spaces.values() for f in space.folders if FOLDER_ID.fullmatch(f)
+    )
+
+
 async def held_collections(session: AsyncSession, tenant_id: uuid.UUID) -> frozenset[str] | None:
     """The recorder collections some Space of the workspace holds; None when its Spaces
     cannot be read (a caller then drops nothing and records nothing)."""
@@ -140,10 +211,10 @@ async def copy_wanted(session: AsyncSession, tenant_id: uuid.UUID, platform: str
 
 
 async def sources_wanted(session: AsyncSession, tenant_id: uuid.UUID, platform: str) -> bool | None:
-    """Whether the workspace's meetings and company posts are copied, and the meeting
-    recorder and the company page may be called: only while `history_search` is Report only
-    or On. None when the switch cannot be read: the caller then neither copies nor removes
-    anything."""
+    """Whether the workspace's meetings, company posts and Drive files are copied, and the
+    meeting recorder, the company page and Drive may be called: only while `history_search`
+    is Report only or On. None when the switch cannot be read: the caller then neither
+    copies nor removes anything."""
     place = FeaturePlace(tenant_id, platform)
     found = [await feature_in_or_none(session, None, place, key) for key in SOURCE_SWITCHES]
     if any(f is None for f in found):
