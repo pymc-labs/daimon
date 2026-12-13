@@ -31,7 +31,7 @@ from daimon.adapters.discord.audience_rest import (
     timeout_from_payload,
 )
 from daimon.core.audience_facts import AudienceChannel
-from daimon.core.features.snapshot import FeaturePlace, feature_in_or_none
+from daimon.core.history_copy import copy_wanted
 from daimon.core.stores import discord_raw_facts as raw_store
 from daimon.core.stores.discord_raw_facts import Channel, Member, Overwrite, RawFacts
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,14 +41,10 @@ RawChange = Callable[[AsyncSession, uuid.UUID], Awaitable[object]]
 
 
 async def raw_facts_wanted(session: AsyncSession, tenant_id: uuid.UUID, platform: str) -> bool:
-    """Whether `spaces` or `history_search` is Report only or On for the workspace. A switch
-    that cannot be read counts as Off: the raw facts then go stale, which reads as no Space."""
-    place = FeaturePlace(tenant_id, platform)
-    for key in ("spaces", "history_search"):
-        found = await feature_in_or_none(session, None, place, key)
-        if found is not None and found.value in ("shadow", "on"):
-            return True
-    return False
+    """Whether `spaces` or `history_search` is Report only or On for the workspace: the same
+    rule as the history copy (`copy_wanted`). A switch that cannot be read counts as Off: the
+    raw facts then go stale, which reads as no Space."""
+    return await copy_wanted(session, tenant_id, platform)
 
 
 def raw_facts_of(snapshot: GuildSnapshot) -> RawFacts:

@@ -15,7 +15,7 @@ import asyncio
 import contextlib
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import structlog
 from daimon.adapters.history_sync.discord_source import (
@@ -52,6 +52,9 @@ class HistorySync:
         stop: asyncio.Event,
         room_pages: int,
         workspace_pages: int,
+        recheck: timedelta = timedelta(hours=24),
+        recheck_pages: int = 5,
+        sweep_pages: int = 1,
         schema: str = SCHEMA,
         clock: Callable[[], datetime] = _now,
     ) -> None:
@@ -61,6 +64,9 @@ class HistorySync:
         self._stop = stop
         self._room_pages = room_pages
         self._workspace_pages = workspace_pages
+        self._recheck = recheck
+        self._recheck_pages = recheck_pages
+        self._sweep_pages = sweep_pages
         self._schema = schema
         self._clock = clock
         # Per workspace, the unit its last pass did not reach, where the next one starts.
@@ -118,7 +124,13 @@ class HistorySync:
                 tenant.external_id,
                 excluded=excluded,
                 clock=self._clock,
-                budget=Budget(self._room_pages, self._workspace_pages),
+                budget=Budget(
+                    self._room_pages,
+                    self._workspace_pages,
+                    recheck_pages=self._recheck_pages,
+                    sweep_pages=self._sweep_pages,
+                    recheck=self._recheck,
+                ),
                 stop=self._stop,
                 resume=self._resume.pop(tenant.id, None),
             )
@@ -131,7 +143,9 @@ class HistorySync:
             units=result.units,
             complete=result.complete,
             messages=result.messages,
+            removed=result.removed,
             windows=result.windows,
             pages=result.pages,
-            finished=result.resume is None,
+            finished=result.resume is None and result.failed is None,
+            failed=result.failed,
         )

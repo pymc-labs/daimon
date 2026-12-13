@@ -22,6 +22,7 @@ from .test_history_store import _all, _as, _install, _make_roles, _names, _one, 
 
 STORE = load_migration("history_store")
 CHAT = load_migration("history_chat_copy")
+UPKEEP = load_migration("history_chat_upkeep")
 SENT = datetime(2026, 3, 2, 9, 0, tzinfo=UTC)
 WRITES = {
     "put_message",
@@ -278,12 +279,21 @@ async def test_the_migration_undoes_and_redoes_cleanly(db_session: AsyncSession)
         await connection.run_sync(_run(STORE.upgrade))
     if await _one(db_session, "SELECT to_regprocedure('history.end_pass(uuid,text,text,bigint,boolean,timestamptz,text)') IS NULL"):  # fmt: skip
         await connection.run_sync(_run(CHAT.upgrade))
+    # The migrations after this one go first, as a downgrade would take them.
+    later = await _one(
+        db_session, "SELECT to_regprocedure('history.drop_room(uuid,text)') IS NOT NULL"
+    )
+    if later:
+        await connection.run_sync(_run(UPKEEP.downgrade))
+    callers = await _one(db_session, "SELECT count(*) FROM history.callers")
     await connection.run_sync(_run(CHAT.downgrade))
     names = (
         "SELECT count(*) FROM pg_proc"
         " WHERE pronamespace = 'history'::regnamespace AND proname = ANY(:n)"
     )
     assert await _one(db_session, names, n=[*WRITES, "_erased"]) == 0
-    assert await _one(db_session, "SELECT count(*) FROM history.callers") == 2
+    assert await _one(db_session, "SELECT count(*) FROM history.callers") == callers - len(WRITES)
     await connection.run_sync(_run(CHAT.upgrade))
     assert await _one(db_session, names, n=[*WRITES, "_erased"]) == len(WRITES) + 1
+    if later:
+        await connection.run_sync(_run(UPKEEP.upgrade))

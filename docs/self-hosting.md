@@ -102,9 +102,19 @@ The `history_sync` service copies Discord chat into Daimon's own history store. 
 server only while Spaces or the history search is Report only or On for it. Nobody can
 search the copy yet.
 
-It copies text and announcement rooms the bot can read, with their active public threads
-and forum posts. It skips private threads, voice rooms and rooms the access policy leaves
-out. Each pass goes on from where the last one stopped.
+It copies text and announcement rooms the bot can read, with their public threads and
+forum posts, archived ones included. It skips private threads, voice rooms and rooms the
+access policy leaves out. Each pass goes on from where the last one stopped.
+
+The copy follows Discord, with a delay. Each pass reads the last day of each room and active
+thread again, a few pages at a time, so an edit or deletion there lands once that re-read
+reaches it. Older messages and archived threads are read again only in a rolling round,
+which takes many passes for a large room.
+
+A room that is gone, or whose history the bot may not read, is hidden at once. Its copy is
+removed when the next pass finds the same, and it is copied again whole once readable.
+Erasing a person removes what they wrote and their mentions, and no later copy brings them
+back.
 
 1. As a database admin, create the store's roles. Each login needs a connection limit:
 

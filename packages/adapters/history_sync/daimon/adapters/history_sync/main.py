@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import signal
 import sys
+from datetime import timedelta
 
 import structlog
 from daimon.adapters.history_sync.discord_source import DiscordReader
@@ -102,6 +103,9 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         stop=stop,
         room_pages=sync.room_pages_per_pass,
         workspace_pages=sync.workspace_pages_per_pass,
+        recheck=timedelta(hours=sync.recheck_hours),
+        recheck_pages=sync.recheck_pages_per_room,
+        sweep_pages=sync.sweep_pages_per_room,
     )
     try:
         async with runtime_health(PROCESS, engine, settings.observability.health_interval_s):

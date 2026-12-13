@@ -90,11 +90,6 @@ UNGATED: dict[tuple[str, str], Mention] = {
         "the `daimon spaces` group's name; the group runs before On on purpose "
         "(`adapters/cli/tests/commands/test_staged_groups.py`)"
     ),
-    ("adapters/discord/daimon/adapters/discord/audience_raw.py", "raw_facts_wanted"): Mention(
-        "Discord's raw facts are written from Report only, so Report only measures on what On "
-        "reads; they change nothing a person sees "
-        "(`adapters/discord/tests/test_audience_raw.py`)"
-    ),
     ("adapters/mcp/daimon/adapters/mcp/tools/history/__init__.py", "<module>"): Mention(
         "the pack's `SWITCH`", read_by=("adapters/mcp/daimon/adapters/mcp/staged.py", "gated")
     ),
