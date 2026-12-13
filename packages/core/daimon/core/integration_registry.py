@@ -63,5 +63,8 @@ CONFIRMED: Final[Mapping[str, str]] = MappingProxyType(
 
 
 def keyless_tools(saved: frozenset[str]) -> frozenset[str]:
-    """The tools of the integrations whose key is not in `saved`."""
-    return frozenset[str]().union(*(i.tools for i in REGISTRY if i.key not in saved))
+    """The tools of the integrations with no shared key in `saved`. An integration a person
+    may sign in to as themselves keeps its tools: the call asks them to sign in."""
+    return frozenset[str]().union(
+        *(i.tools for i in REGISTRY if i.key not in saved and not i.person_sign_in)
+    )

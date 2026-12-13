@@ -49,7 +49,6 @@ from daimon.core.features.snapshot import (
     FeaturePlace,
     approvals_from_gate,
     env_map_values,
-    feature_in,
     lacks_only_server_setup,
     resolve_one,
     support_setup,
@@ -58,7 +57,7 @@ from daimon.core.features.snapshot import (
 )
 from daimon.core.permissions import SEALED_REFUSAL, any_own_readers, sealed_outside
 from daimon.core.platform_words import NEUTRAL_ADMIN, space_for, words_for
-from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_avatars import avatar_names, normalize_agent_name
 from daimon.core.stores.channel_changes import WORKSPACE_ID, WriteHook, record_change
 from daimon.core.stores.domain import (
@@ -858,8 +857,8 @@ async def _write_in(
         raise refused
     if spec.key == "audience_hold" and after.value == "on":
         policy = await load_access_policy(session, tenant_id=place.tenant_id)
-        spaces = await feature_in(session, settings, place, "spaces")
-        if not tells_people_apart(policy, spaces_on=spaces.value == "on"):
+        spaces = await spaces_on(session, place.tenant_id)
+        if not tells_people_apart(policy, spaces_on=spaces):
             # Without internal roles or Spaces every asker counts as outside, so On would
             # hold every turn on the server (`requester_standing`).
             raise _refused(

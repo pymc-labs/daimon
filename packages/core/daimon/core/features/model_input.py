@@ -156,8 +156,8 @@ class SessionToolset:
     """Capabilities that are Off (a tier or their default) or whose setup is missing: their tools
     are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
     keyless_tools: frozenset[str] = frozenset()
-    """Where `builtin_integrations` is On, the tools of each integration with no key saved in
-    reach of the place (`FeatureSnapshot.integrations_saved`): not offered."""
+    """Where `builtin_integrations` is On, the tools of each integration with no shared key in
+    reach of the place (`FeatureSnapshot.integrations_saved`, `keyless_tools`): not offered."""
 
     @classmethod
     def of(

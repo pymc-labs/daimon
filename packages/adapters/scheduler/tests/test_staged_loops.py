@@ -17,7 +17,7 @@ from daimon.adapters.scheduler.main import (
 from daimon.core._models import FeatureValue, Tenant
 from daimon.core.config import Settings
 from daimon.testing.factories import make_tenant
-from sqlalchemy import update
+from sqlalchemy import event, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -51,7 +51,48 @@ async def test_a_pass_runs_only_where_the_switch_is_on(
     settings = cast(Settings, object())  # handed through to the step untouched
     await staged.run_staged_loop(loop, db_session_factory, settings)
     assert seen == [tenants["on"]]
-    assert [loop.switch for loop in staged.LOOPS] == ["github_user_access"]
+
+
+def test_a_switch_whose_step_is_not_built_registers_no_loop() -> None:
+    """No loop, no task: `main` starts one per registered loop, and none is built yet."""
+    assert staged.LOOPS == ()
+    assert staged.registered([("github_user_access", "refresh", None)]) == ()
+
+    async def step(session: AsyncSession, settings: Settings, tenant_id: uuid.UUID) -> None: ...
+
+    [loop] = staged.registered([("github_user_access", "refresh", step)])
+    assert (loop.switch, loop.step) == ("github_user_access", step)
+
+
+async def test_a_tick_while_the_switch_is_off_everywhere_is_one_read(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    for value in ("off", "shadow"):
+        tenant = (await make_tenant(db_session, workspace_id=value)).id
+        db_session.add(
+            FeatureValue(
+                tenant_id=tenant, tier="workspace", key="history_search", value=value,
+                surface="cli",
+            )
+        )  # fmt: skip
+    await db_session.commit()
+    statements: list[str] = []
+
+    def count(conn: object, cursor: object, statement: str, *_: object) -> None:
+        statements.append(statement)
+
+    async def step(session: AsyncSession, settings: Settings, tenant_id: uuid.UUID) -> None:
+        raise AssertionError("ran while Off")
+
+    connection = (await db_session.connection()).sync_connection
+    assert connection is not None
+    event.listen(connection, "before_cursor_execute", count)
+    try:
+        loop = staged.StagedLoop("history_search", "test", step)
+        await staged.run_staged_loop(loop, db_session_factory, cast(Settings, object()))
+    finally:
+        event.remove(connection, "before_cursor_execute", count)
+    assert len(statements) == 1, statements
 
 
 async def test_each_staged_loop_runs_beside_dispatch_until_stopped() -> None:

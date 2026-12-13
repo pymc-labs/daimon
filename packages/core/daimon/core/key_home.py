@@ -1,24 +1,26 @@
-"""Where a workspace's saved keys are, asked without opening one: the key home's port.
+"""Where a workspace's saved keys are: the key home's port.
 
-Core and the built-in integrations ask the key home which integrations have a key in reach
-of a place, which of an agent's tool servers have a saved key, and which tool rules an
-agent's page shows. While the workspace's `spaces` switch is not On, or the Spaces build
-has not answered yet (`daimon.core.space_access.KEY_HOME`), the answer is today's, by
-agent (`AGENT_KEY_HOME`); at On it is the Spaces one. The port reads the key tables only.
+Core and the built-in integrations ask the key home four things: which integrations have a
+key in reach of someone somewhere (`KeyAsk`), the saved key one integration's call uses
+there, which of an agent's tool servers have a saved key, and which tool rules an agent's
+page shows. A renewed key is written back through it too.
+
+While the workspace's `spaces` switch is not On, or the Spaces build has not answered yet
+(`daimon.core.space_access.KEY_HOME`), the answer is today's (`AGENT_KEY_HOME`): servers
+and rules by agent, and no integration key anywhere, since none is saved before Spaces. At
+On it is the Spaces one, which reads who asks as well as where: two people in the same
+private room may reach different Spaces' keys.
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Final, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
-from daimon.core._models import AgentMcpCredential
 from daimon.core.features.staged import switch_on
-from daimon.core.integration_registry import REGISTRY
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_mcp_credentials, agent_tool_rules
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
@@ -26,13 +28,95 @@ if TYPE_CHECKING:
     from daimon.core.stores.agent_tool_rules import AgentToolRule
 
 
-class KeyHome(Protocol):
-    """What core asks the key home."""
+class KeyAsk(Protocol):
+    """Who asks and where, as the key home reads it. The agent that runs is deliberately
+    absent: a key belongs to where and for whom, never to an agent.
 
-    async def saved_integrations(
-        self, session: AsyncSession, place: FeaturePlace
-    ) -> frozenset[str]:
-        """The integrations with a key saved in reach of `place`."""
+    `KeyPlace` is the one a caller builds today; the Spaces build's place satisfies it too.
+    """
+
+    @property
+    def tenant_id(self) -> uuid.UUID: ...
+
+    @property
+    def platform(self) -> str:
+        """The chat app the room is in (`web` for the web app)."""
+        ...
+
+    @property
+    def room_id(self) -> str | None:
+        """The room whose keys apply: a thread's parent channel. None for a direct message,
+        or for a call that is in no room."""
+        ...
+
+    @property
+    def person(self) -> uuid.UUID | None:
+        """The account the call is for. None for an unattended run with no owner, or for a
+        listing that is for nobody in particular."""
+        ...
+
+    @property
+    def hide_personal(self) -> bool:
+        """Others read the answer (a shared thread, a routine posting to a room): shared
+        keys only, never the person's own sign-in."""
+        ...
+
+
+@dataclass(frozen=True)
+class KeyPlace:
+    """A `KeyAsk` built from what a turn, a routine run or a tool call knows today."""
+
+    tenant_id: uuid.UUID
+    platform: str
+    room_id: str | None
+    person: uuid.UUID | None
+    hide_personal: bool = False
+
+    @classmethod
+    def listing(cls, place: FeaturePlace) -> KeyPlace:
+        """The session's tools at `place`: for whoever speaks there, so shared keys only."""
+        return cls(place.tenant_id, place.platform, place.channel_id, None, hide_personal=True)
+
+
+@dataclass(frozen=True)
+class SavedKey:
+    """One integration's saved key, opened, for one call."""
+
+    values: Mapping[str, Any]
+    whose: Literal["person", "shared"]
+    """A person's own sign-in, or a key saved for everyone who may use it there."""
+    version: str
+    """Which saved copy this is; `replace_key` writes only over this one."""
+
+
+@dataclass(frozen=True)
+class NoKey:
+    """No key for the integration in reach of the ask."""
+
+    kept_apart: bool = False
+    """The room is kept apart and has no key of its own: an admin connects it there."""
+
+
+class KeyHome(Protocol):
+    """What core and the built-in integrations ask the key home."""
+
+    async def saved_integrations(self, session: AsyncSession, ask: KeyAsk) -> frozenset[str]:
+        """The integrations with a key in reach of `ask`."""
+        ...
+
+    async def saved_key(
+        self, session: AsyncSession, ask: KeyAsk, integration: str
+    ) -> SavedKey | NoKey:
+        """The key a call of `integration` uses for `ask`: the person's own sign-in where the
+        integration has one and `ask` allows it, else the shared key in reach."""
+        ...
+
+    async def replace_key(
+        self, session: AsyncSession, ask: KeyAsk, integration: str, old: SavedKey,
+        values: Mapping[str, Any],
+    ) -> bool:  # fmt: skip
+        """Write renewed `values` over `old`, only if `old` is still the saved copy. False
+        when something else wrote first: read the key again and renew that one."""
         ...
 
     async def credential_urls(
@@ -52,23 +136,22 @@ class KeyHome(Protocol):
 
 
 class _AgentKeyHome:
-    """Today's key home: every key and rule belongs to an agent."""
+    """Today's key home: servers' keys and rules belong to an agent, and no built-in
+    integration has a key."""
 
-    async def saved_integrations(
-        self, session: AsyncSession, place: FeaturePlace
-    ) -> frozenset[str]:
-        """The integrations with a company key saved for the agent that answers at `place`,
-        or for any agent when it names none. A person's own sign-in turns nothing on for
-        others."""
-        targets = {i.key_target: i.key for i in REGISTRY}
-        query = select(AgentMcpCredential.mcp_server_url).where(
-            AgentMcpCredential.tenant_id == place.tenant_id,
-            AgentMcpCredential.mcp_server_url.in_(list(targets)),
-        )
-        if place.agent_id is not None:
-            agent = derive_agent_uuid(tenant_id=place.tenant_id, ma_agent_id=place.agent_id)
-            query = query.where(AgentMcpCredential.agent_id == agent)
-        return frozenset(targets[url] for url in await session.scalars(query))
+    async def saved_integrations(self, session: AsyncSession, ask: KeyAsk) -> frozenset[str]:
+        return frozenset()
+
+    async def saved_key(
+        self, session: AsyncSession, ask: KeyAsk, integration: str
+    ) -> SavedKey | NoKey:
+        return NoKey()
+
+    async def replace_key(
+        self, session: AsyncSession, ask: KeyAsk, integration: str, old: SavedKey,
+        values: Mapping[str, Any],
+    ) -> bool:  # fmt: skip
+        return False
 
     async def credential_urls(
         self,
@@ -101,7 +184,19 @@ async def key_home(session: AsyncSession, tenant_id: uuid.UUID) -> KeyHome:
     return AGENT_KEY_HOME
 
 
-async def saved_integrations(session: AsyncSession, place: FeaturePlace) -> frozenset[str]:
-    """The integrations with a key saved in reach of `place`, from the home that answers."""
-    home = await key_home(session, place.tenant_id)
-    return await home.saved_integrations(session, place)
+async def saved_integrations(session: AsyncSession, ask: KeyAsk) -> frozenset[str]:
+    """The integrations with a key in reach of `ask`, from the home that answers."""
+    return await (await key_home(session, ask.tenant_id)).saved_integrations(session, ask)
+
+
+async def saved_key(session: AsyncSession, ask: KeyAsk, integration: str) -> SavedKey | NoKey:
+    """The key a call of `integration` uses for `ask`, from the home that answers."""
+    return await (await key_home(session, ask.tenant_id)).saved_key(session, ask, integration)
+
+
+async def replace_key(
+    session: AsyncSession, ask: KeyAsk, integration: str, old: SavedKey, values: Mapping[str, Any]
+) -> bool:
+    """Write a renewed key over `old` at the home that answers; False if another write won."""
+    home = await key_home(session, ask.tenant_id)
+    return await home.replace_key(session, ask, integration, old, values)

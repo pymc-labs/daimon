@@ -332,8 +332,8 @@ class FeatureSnapshot:
     revision: int
     features: Mapping[str, ResolvedFeature] = field(default_factory=dict[str, ResolvedFeature])
     integrations_saved: frozenset[str] | None = None
-    """Where `builtin_integrations` is On, the integrations with a key in reach of the place
-    (`daimon.core.key_home`); None elsewhere, which hides nothing."""
+    """Where `builtin_integrations` is On, the integrations with a shared key in reach of the
+    place (`daimon.core.key_home`, `KeyPlace.listing`); None elsewhere, which hides nothing."""
 
     def get(self, key: str) -> ResolvedFeature:
         """The resolved feature; a key outside the snapshot is a bug, so it raises."""
@@ -466,10 +466,10 @@ async def resolve_features(
     integrations = resolved.get("builtin_integrations")
     saved: frozenset[str] | None = None
     if integrations is not None and integrations.value == "on":
-        from daimon.core.key_home import saved_integrations
+        from daimon.core.key_home import KeyPlace, saved_integrations
 
         async with sessions() as session:
-            saved = await saved_integrations(session, place)
+            saved = await saved_integrations(session, KeyPlace.listing(place))
     return FeatureSnapshot(place, revision, {key: resolved[key] for key in wanted}, saved)
 
 
