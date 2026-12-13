@@ -79,10 +79,12 @@ def fake_vendor(
 
 @dataclass
 class Home:
-    """A key home in miniature: one key per integration, whoever asks; records each ask."""
+    """A key home in miniature: one key per integration, whoever asks; records each ask
+    and each replacement."""
 
     keys: dict[str, SavedKey | NoKey] = field(default_factory=dict[str, SavedKey | NoKey])
     asks: list[tuple[KeyAsk, str]] = field(default_factory=list[tuple[KeyAsk, str]])
+    replaced: list[str] = field(default_factory=list[str])
 
     async def saved_integrations(self, session: AsyncSession, ask: KeyAsk) -> frozenset[str]:
         return frozenset(k for k, v in self.keys.items() if isinstance(v, SavedKey))
@@ -97,7 +99,12 @@ class Home:
         self, session: AsyncSession, ask: KeyAsk, integration: str, old: SavedKey,
         values: Mapping[str, Any],
     ) -> bool:  # fmt: skip
-        return False
+        """Writes `values` only over the copy `old` read, as the real home does."""
+        if self.keys.get(integration) != old:
+            return False
+        self.keys[integration] = SavedKey(dict(values), old.whose, f"{old.version}+")
+        self.replaced.append(integration)
+        return True
 
     async def credential_urls(
         self, session: AsyncSession, tenant_id: uuid.UUID, agents: Mapping[uuid.UUID, object]

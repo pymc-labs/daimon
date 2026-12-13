@@ -3,7 +3,8 @@
 The steps are fixed code; a rule supplies only the values. A rule applies to a link for
 its campaign and to a link to its destination: such a link must name the campaign, use
 the destination exactly, come from one of the rule's sources with that source's medium,
-and carry `utm_content` as `<type>-<slug>`. The rule's tag for the source is added.
+and carry `utm_content` as `<type>-<slug>` and the rule's tag for the source. Nothing is
+added to a link: its card shows everything Dub is sent.
 
 `saved` reads the value: absent or blank is no rules. Anything else that can't be read, of
 any type, refuses every link (`Unreadable`); it is never read as no rules. A link's refusal
@@ -161,8 +162,8 @@ def _either(values: tuple[str, ...]) -> str:
     return f"{', '.join(head)}{comma} or {last}"
 
 
-def apply(rules: list[Rule], link: Link) -> list[str] | None:
-    """The tags to send for `link`, or `Refused` with what to change."""
+def apply(rules: list[Rule], link: Link) -> None:
+    """`Refused`, with what to change, when a rule refuses `link`."""
     for r in rules:
         if link.campaign != r.campaign and _place(link.url) != _place(r.url):
             continue
@@ -193,5 +194,6 @@ def apply(rules: list[Rule], link: Link) -> list[str] | None:
                 raise Refused(f"Links from {link.source} have no UTM term, so leave it out.")
             if link.term not in r.term_values:
                 raise Refused(f"The UTM term must be {_either(r.term_values)}, or left out.")
-        return list(dict.fromkeys([*(link.tags or []), tag]))
-    return link.tags
+        if tag not in (link.tags or []):
+            raise Refused(f"Links from {link.source} must have the tag {tag}.")
+        return

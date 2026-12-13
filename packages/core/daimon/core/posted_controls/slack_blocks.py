@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Final
 
+from daimon.core.card_text import slack_literal, slack_runs
 from daimon.core.credential_requests import SLACK_ACTION_ID
 from daimon.core.posted_controls.cards import PostedCard
 
@@ -39,7 +40,9 @@ def _mrkdwn(text: str) -> dict[str, Any]:
     return element
 
 
-def _context(lines: tuple[str, ...]) -> dict[str, Any]:
+def _context(lines: tuple[str, ...], *, literal: bool = False) -> dict[str, Any]:
+    if literal:
+        return _literal_context(lines)
     # More facts than Slack allows elements: fold them into one element rather
     # than dropping lines. A line-numbered .env refusal can be long.
     elements = (
@@ -49,6 +52,17 @@ def _context(lines: tuple[str, ...]) -> dict[str, Any]:
     )
     block: dict[str, Any] = {"type": "context", "elements": elements}
     return block
+
+
+def _literal_context(lines: tuple[str, ...]) -> dict[str, Any]:
+    """A built-in integration's facts, other people's text, in plain text, which Slack
+    shows as written: an element a fact, or, with more facts than Slack allows elements, as
+    few elements as its text limit allows once encoded (`card_text.slack_runs`)."""
+    if len(lines) > MAX_CONTEXT_ELEMENTS:
+        runs = slack_runs(lines)
+    else:
+        runs = [run for line in lines for run in slack_runs((line,))]
+    return {"type": "context", "elements": [slack_literal(run) for run in runs]}
 
 
 def _slack_expires(expires_at_unix: int) -> str:
@@ -80,7 +94,7 @@ def build_card_blocks(card: PostedCard, *, token: str | None = None) -> list[dic
         {"type": "section", "text": _mrkdwn(f"*{card.headline}*")},
     ]
     if card.facts:
-        blocks.append(_context(card.facts))
+        blocks.append(_context(card.facts, literal=card.literal))
     if card.buttons:
         elements: list[dict[str, Any]] = []
         for index, button in enumerate(card.buttons):

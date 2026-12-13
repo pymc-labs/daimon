@@ -1,0 +1,3024 @@
+{
+ "call_connector_dub_create_discord": [
+  [
+   "text",
+   "**Make a Dub short link?**"
+  ],
+  [
+   "text",
+   "-# Anyone who has the short link is sent on to where it goes.\n\n-# Goes to: https://x.example/a_b\n\n-# Short name: 1. spring"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.primary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:approve"
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.secondary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:deny"
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve. Expires <t:1767225600:t>."
+  ]
+ ],
+ "call_connector_dub_create_slack": [
+  {
+   "text": {
+    "text": "*Make a Dub short link?*",
+    "type": "mrkdwn"
+   },
+   "type": "section"
+  },
+  {
+   "elements": [
+    {
+     "text": "Anyone who has the short link is sent on to where it goes.",
+     "type": "mrkdwn"
+    },
+    {
+     "text": "Goes to: https://x.example/a_b",
+     "type": "mrkdwn"
+    },
+    {
+     "text": "Short name: 1. spring",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  },
+  {
+   "elements": [
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:approve",
+     "style": "primary",
+     "text": {
+      "emoji": true,
+      "text": "Approve",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:approve"
+    },
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:deny",
+     "text": {
+      "emoji": true,
+      "text": "Deny",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:deny"
+    }
+   ],
+   "type": "actions"
+  },
+  {
+   "elements": [
+    {
+     "text": "Only <@111> can approve. Expires <!date^1767225600^{time}|00:00 UTC>.",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  }
+ ],
+ "call_connector_dub_create_teams": {
+  "body": [
+   {
+    "text": "Make a Dub short link?",
+    "type": "TextBlock",
+    "weight": "Bolder",
+    "wrap": true
+   },
+   {
+    "isSubtle": true,
+    "spacing": "Medium",
+    "text": "Anyone who has the short link is sent on to where it goes.",
+    "type": "TextBlock",
+    "wrap": true
+   },
+   {
+    "isSubtle": true,
+    "spacing": "Medium",
+    "text": "Goes to: https://x.example/a_b",
+    "type": "TextBlock",
+    "wrap": true
+   },
+   {
+    "isSubtle": true,
+    "spacing": "Medium",
+    "text": "Short name: 1. spring",
+    "type": "TextBlock",
+    "wrap": true
+   },
+   {
+    "actions": [
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:approve"
+      },
+      "style": "positive",
+      "title": "Approve",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     },
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:deny"
+      },
+      "title": "Deny",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     }
+    ],
+    "spacing": "Medium",
+    "type": "ActionSet"
+   },
+   {
+    "isSubtle": true,
+    "size": "Small",
+    "spacing": "Medium",
+    "text": "Only the person who asked can approve. Expires {{TIME(2026-01-01T00:00:00Z)}}.",
+    "type": "TextBlock",
+    "wrap": true
+   }
+  ],
+  "fallbackText": "Make a Dub short link?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "call_connector_linkedin_create_discord": [
+  [
+   "text",
+   "**🔧 Researcher wants to run linkedin_create**"
+  ],
+  [
+   "text",
+   "-# ```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.primary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:approve"
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.secondary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:deny"
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve. Expires <t:1767225600:t>."
+  ]
+ ],
+ "call_connector_linkedin_create_slack": [
+  {
+   "text": {
+    "text": "*🔧 Researcher wants to run linkedin_create*",
+    "type": "mrkdwn"
+   },
+   "type": "section"
+  },
+  {
+   "elements": [
+    {
+     "text": "```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  },
+  {
+   "elements": [
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:approve",
+     "style": "primary",
+     "text": {
+      "emoji": true,
+      "text": "Approve",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:approve"
+    },
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:deny",
+     "text": {
+      "emoji": true,
+      "text": "Deny",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:deny"
+    }
+   ],
+   "type": "actions"
+  },
+  {
+   "elements": [
+    {
+     "text": "Only <@111> can approve. Expires <!date^1767225600^{time}|00:00 UTC>.",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  }
+ ],
+ "call_connector_linkedin_create_teams": {
+  "body": [
+   {
+    "text": "🔧 Researcher wants to run linkedin_create",
+    "type": "TextBlock",
+    "weight": "Bolder",
+    "wrap": true
+   },
+   {
+    "isSubtle": true,
+    "spacing": "Medium",
+    "text": "```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```",
+    "type": "TextBlock",
+    "wrap": true
+   },
+   {
+    "actions": [
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:approve"
+      },
+      "style": "positive",
+      "title": "Approve",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     },
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:deny"
+      },
+      "title": "Deny",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     }
+    ],
+    "spacing": "Medium",
+    "type": "ActionSet"
+   },
+   {
+    "isSubtle": true,
+    "size": "Small",
+    "spacing": "Medium",
+    "text": "Only the person who asked can approve. Expires {{TIME(2026-01-01T00:00:00Z)}}.",
+    "type": "TextBlock",
+    "wrap": true
+   }
+  ],
+  "fallbackText": "🔧 Researcher wants to run linkedin_create",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "call_connector_linkedin_delete_discord": [
+  [
+   "text",
+   "**🔧 Researcher wants to run linkedin_delete**"
+  ],
+  [
+   "text",
+   "-# ```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.primary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:approve"
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.secondary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:deny"
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve. Expires <t:1767225600:t>."
+  ]
+ ],
+ "call_connector_linkedin_delete_slack": [
+  {
+   "text": {
+    "text": "*🔧 Researcher wants to run linkedin_delete*",
+    "type": "mrkdwn"
+   },
+   "type": "section"
+  },
+  {
+   "elements": [
+    {
+     "text": "```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  },
+  {
+   "elements": [
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:approve",
+     "style": "primary",
+     "text": {
+      "emoji": true,
+      "text": "Approve",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:approve"
+    },
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:deny",
+     "text": {
+      "emoji": true,
+      "text": "Deny",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:deny"
+    }
+   ],
+   "type": "actions"
+  },
+  {
+   "elements": [
+    {
+     "text": "Only <@111> can approve. Expires <!date^1767225600^{time}|00:00 UTC>.",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  }
+ ],
+ "call_connector_linkedin_delete_teams": {
+  "body": [
+   {
+    "text": "🔧 Researcher wants to run linkedin_delete",
+    "type": "TextBlock",
+    "weight": "Bolder",
+    "wrap": true
+   },
+   {
+    "isSubtle": true,
+    "spacing": "Medium",
+    "text": "```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```",
+    "type": "TextBlock",
+    "wrap": true
+   },
+   {
+    "actions": [
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:approve"
+      },
+      "style": "positive",
+      "title": "Approve",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     },
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:deny"
+      },
+      "title": "Deny",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     }
+    ],
+    "spacing": "Medium",
+    "type": "ActionSet"
+   },
+   {
+    "isSubtle": true,
+    "size": "Small",
+    "spacing": "Medium",
+    "text": "Only the person who asked can approve. Expires {{TIME(2026-01-01T00:00:00Z)}}.",
+    "type": "TextBlock",
+    "wrap": true
+   }
+  ],
+  "fallbackText": "🔧 Researcher wants to run linkedin_delete",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "call_connector_linkedin_update_discord": [
+  [
+   "text",
+   "**🔧 Researcher wants to run linkedin_update**"
+  ],
+  [
+   "text",
+   "-# ```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.primary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:approve"
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.secondary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:deny"
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve. Expires <t:1767225600:t>."
+  ]
+ ],
+ "call_connector_linkedin_update_slack": [
+  {
+   "text": {
+    "text": "*🔧 Researcher wants to run linkedin_update*",
+    "type": "mrkdwn"
+   },
+   "type": "section"
+  },
+  {
+   "elements": [
+    {
+     "text": "```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  },
+  {
+   "elements": [
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:approve",
+     "style": "primary",
+     "text": {
+      "emoji": true,
+      "text": "Approve",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:approve"
+    },
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:deny",
+     "text": {
+      "emoji": true,
+      "text": "Deny",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:deny"
+    }
+   ],
+   "type": "actions"
+  },
+  {
+   "elements": [
+    {
+     "text": "Only <@111> can approve. Expires <!date^1767225600^{time}|00:00 UTC>.",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  }
+ ],
+ "call_connector_linkedin_update_teams": {
+  "body": [
+   {
+    "text": "🔧 Researcher wants to run linkedin_update",
+    "type": "TextBlock",
+    "weight": "Bolder",
+    "wrap": true
+   },
+   {
+    "isSubtle": true,
+    "spacing": "Medium",
+    "text": "```json\n{\n  \"commentary\": \"*Hi* <@123456789012345678> :smile:\",\n  \"current_text\": \"1. first\\n- second\",\n  \"extra\": \"kept on an external tool's card\",\n  \"key\": \"1. spring\",\n  \"page_name\": \"Example Co\",\n  \"post_urn\": \"urn:li:share:5\",\n  \"url\": \"https://x.example/a_b\"\n}\n```",
+    "type": "TextBlock",
+    "wrap": true
+   },
+   {
+    "actions": [
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:approve"
+      },
+      "style": "positive",
+      "title": "Approve",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     },
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:deny"
+      },
+      "title": "Deny",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     }
+    ],
+    "spacing": "Medium",
+    "type": "ActionSet"
+   },
+   {
+    "isSubtle": true,
+    "size": "Small",
+    "spacing": "Medium",
+    "text": "Only the person who asked can approve. Expires {{TIME(2026-01-01T00:00:00Z)}}.",
+    "type": "TextBlock",
+    "wrap": true
+   }
+  ],
+  "fallbackText": "🔧 Researcher wants to run linkedin_update",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "call_discord": [
+  [
+   "text",
+   "**🔧 Researcher wants to run create_issue**"
+  ],
+  [
+   "text",
+   "-# ```json\n{\n  \"body\": \"1. first\\n* second <:e:123456789012345678>\\n- third\",\n  \"title\": \"Bug at https://x.example/a_b <@123456789012345678> @everyone :smile: <t:1700000000:R>\"\n}\n```"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.primary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:approve"
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.secondary",
+   null,
+   "hcc:00000000-0000-0000-0000-000000000001:deny"
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve. Expires <t:1767225600:t>."
+  ]
+ ],
+ "call_slack": [
+  {
+   "text": {
+    "text": "*🔧 Researcher wants to run create_issue*",
+    "type": "mrkdwn"
+   },
+   "type": "section"
+  },
+  {
+   "elements": [
+    {
+     "text": "```json\n{\n  \"body\": \"1. first\\n* second <:e:123456789012345678>\\n- third\",\n  \"title\": \"Bug at https://x.example/a_b <@123456789012345678> @everyone :smile: <t:1700000000:R>\"\n}\n```",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  },
+  {
+   "elements": [
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:approve",
+     "style": "primary",
+     "text": {
+      "emoji": true,
+      "text": "Approve",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:approve"
+    },
+    {
+     "action_id": "hcc:00000000-0000-0000-0000-000000000001:deny",
+     "text": {
+      "emoji": true,
+      "text": "Deny",
+      "type": "plain_text"
+     },
+     "type": "button",
+     "value": "hcc:00000000-0000-0000-0000-000000000001:deny"
+    }
+   ],
+   "type": "actions"
+  },
+  {
+   "elements": [
+    {
+     "text": "Only <@111> can approve. Expires <!date^1767225600^{time}|00:00 UTC>.",
+     "type": "mrkdwn"
+    }
+   ],
+   "type": "context"
+  }
+ ],
+ "call_teams": {
+  "body": [
+   {
+    "text": "🔧 Researcher wants to run create_issue",
+    "type": "TextBlock",
+    "weight": "Bolder",
+    "wrap": true
+   },
+   {
+    "isSubtle": true,
+    "spacing": "Medium",
+    "text": "```json\n{\n  \"body\": \"1. first\\n* second <:e:123456789012345678>\\n- third\",\n  \"title\": \"Bug at https://x.example/a_b <@123456789012345678> @everyone :smile: <t:1700000000:R>\"\n}\n```",
+    "type": "TextBlock",
+    "wrap": true
+   },
+   {
+    "actions": [
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:approve"
+      },
+      "style": "positive",
+      "title": "Approve",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     },
+     {
+      "data": {
+       "action": "posted_control",
+       "custom_id": "hcc:00000000-0000-0000-0000-000000000001:deny"
+      },
+      "title": "Deny",
+      "type": "Action.Execute",
+      "verb": "posted_control"
+     }
+    ],
+    "spacing": "Medium",
+    "type": "ActionSet"
+   },
+   {
+    "isSubtle": true,
+    "size": "Small",
+    "spacing": "Medium",
+    "text": "Only the person who asked can approve. Expires {{TIME(2026-01-01T00:00:00Z)}}.",
+    "type": "TextBlock",
+    "wrap": true
+   }
+  ],
+  "fallbackText": "🔧 Researcher wants to run create_issue",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "connector_dub_create_discord_details": [
+  "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: \\*Hi\\* <@​123456789012345678> :smile:"
+ ],
+ "connector_dub_create_discord_face": [
+  [
+   "text",
+   "**Dub create?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "connector_dub_create_prompt": {
+  "action": "Dub create",
+  "consequence": null,
+  "denied_action": "Dub create not completed",
+  "detail_lines": [
+   "Url: https://x.example/a_b",
+   "Key: 1. spring",
+   "Page name: Example Co",
+   "Commentary: *Hi* <@123456789012345678> :smile:"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Dub create?"
+ },
+ "connector_dub_create_slack_details_text": "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: *Hi* &lt;@123456789012345678&gt; :smile:",
+ "connector_dub_create_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Dub create?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "connector_dub_create_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Dub create?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Url: https://x.example/a_b",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Key: 1. spring",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Page name: Example Co",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Commentary: *Hi* <@123456789012345678> :smile:",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Dub create?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "connector_linkedin_create_discord_details": [
+  "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: \\*Hi\\* <@​123456789012345678> :smile:"
+ ],
+ "connector_linkedin_create_discord_face": [
+  [
+   "text",
+   "**Linkedin create?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "connector_linkedin_create_prompt": {
+  "action": "Linkedin create",
+  "consequence": null,
+  "denied_action": "Linkedin create not completed",
+  "detail_lines": [
+   "Url: https://x.example/a_b",
+   "Key: 1. spring",
+   "Page name: Example Co",
+   "Commentary: *Hi* <@123456789012345678> :smile:"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Linkedin create?"
+ },
+ "connector_linkedin_create_slack_details_text": "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: *Hi* &lt;@123456789012345678&gt; :smile:",
+ "connector_linkedin_create_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Linkedin create?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "connector_linkedin_create_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Linkedin create?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Url: https://x.example/a_b",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Key: 1. spring",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Page name: Example Co",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Commentary: *Hi* <@123456789012345678> :smile:",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Linkedin create?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "connector_linkedin_delete_discord_details": [
+  "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: \\*Hi\\* <@​123456789012345678> :smile:"
+ ],
+ "connector_linkedin_delete_discord_face": [
+  [
+   "text",
+   "**Linkedin delete?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "connector_linkedin_delete_prompt": {
+  "action": "Linkedin delete",
+  "consequence": null,
+  "denied_action": "Linkedin delete not completed",
+  "detail_lines": [
+   "Url: https://x.example/a_b",
+   "Key: 1. spring",
+   "Page name: Example Co",
+   "Commentary: *Hi* <@123456789012345678> :smile:"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Linkedin delete?"
+ },
+ "connector_linkedin_delete_slack_details_text": "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: *Hi* &lt;@123456789012345678&gt; :smile:",
+ "connector_linkedin_delete_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Linkedin delete?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "connector_linkedin_delete_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Linkedin delete?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Url: https://x.example/a_b",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Key: 1. spring",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Page name: Example Co",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Commentary: *Hi* <@123456789012345678> :smile:",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Linkedin delete?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "connector_linkedin_update_discord_details": [
+  "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: \\*Hi\\* <@​123456789012345678> :smile:"
+ ],
+ "connector_linkedin_update_discord_face": [
+  [
+   "text",
+   "**Linkedin update?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "connector_linkedin_update_prompt": {
+  "action": "Linkedin update",
+  "consequence": null,
+  "denied_action": "Linkedin update not completed",
+  "detail_lines": [
+   "Url: https://x.example/a_b",
+   "Key: 1. spring",
+   "Page name: Example Co",
+   "Commentary: *Hi* <@123456789012345678> :smile:"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Linkedin update?"
+ },
+ "connector_linkedin_update_slack_details_text": "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: *Hi* &lt;@123456789012345678&gt; :smile:",
+ "connector_linkedin_update_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Linkedin update?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "connector_linkedin_update_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Linkedin update?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Url: https://x.example/a_b",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Key: 1. spring",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Page name: Example Co",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Commentary: *Hi* <@123456789012345678> :smile:",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Linkedin update?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "external_dub_create_discord_details": [
+  "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: \\*Hi\\* <@​123456789012345678> :smile:"
+ ],
+ "external_dub_create_discord_face": [
+  [
+   "text",
+   "**Dub create?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "external_dub_create_prompt": {
+  "action": "Dub create",
+  "consequence": null,
+  "denied_action": "Dub create not completed",
+  "detail_lines": [
+   "Url: https://x.example/a_b",
+   "Key: 1. spring",
+   "Page name: Example Co",
+   "Commentary: *Hi* <@123456789012345678> :smile:"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Dub create?"
+ },
+ "external_dub_create_slack_details_text": "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: *Hi* &lt;@123456789012345678&gt; :smile:",
+ "external_dub_create_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Dub create?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "external_dub_create_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Dub create?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Url: https://x.example/a_b",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Key: 1. spring",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Page name: Example Co",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Commentary: *Hi* <@123456789012345678> :smile:",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Dub create?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "external_linkedin_create_discord_details": [
+  "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: \\*Hi\\* <@​123456789012345678> :smile:"
+ ],
+ "external_linkedin_create_discord_face": [
+  [
+   "text",
+   "**Linkedin create?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "external_linkedin_create_prompt": {
+  "action": "Linkedin create",
+  "consequence": null,
+  "denied_action": "Linkedin create not completed",
+  "detail_lines": [
+   "Url: https://x.example/a_b",
+   "Key: 1. spring",
+   "Page name: Example Co",
+   "Commentary: *Hi* <@123456789012345678> :smile:"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Linkedin create?"
+ },
+ "external_linkedin_create_slack_details_text": "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: *Hi* &lt;@123456789012345678&gt; :smile:",
+ "external_linkedin_create_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Linkedin create?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "external_linkedin_create_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Linkedin create?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Url: https://x.example/a_b",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Key: 1. spring",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Page name: Example Co",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Commentary: *Hi* <@123456789012345678> :smile:",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Linkedin create?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "external_linkedin_delete_discord_details": [
+  "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: \\*Hi\\* <@​123456789012345678> :smile:"
+ ],
+ "external_linkedin_delete_discord_face": [
+  [
+   "text",
+   "**Linkedin delete?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "external_linkedin_delete_prompt": {
+  "action": "Linkedin delete",
+  "consequence": null,
+  "denied_action": "Linkedin delete not completed",
+  "detail_lines": [
+   "Url: https://x.example/a_b",
+   "Key: 1. spring",
+   "Page name: Example Co",
+   "Commentary: *Hi* <@123456789012345678> :smile:"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Linkedin delete?"
+ },
+ "external_linkedin_delete_slack_details_text": "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: *Hi* &lt;@123456789012345678&gt; :smile:",
+ "external_linkedin_delete_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Linkedin delete?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "external_linkedin_delete_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Linkedin delete?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Url: https://x.example/a_b",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Key: 1. spring",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Page name: Example Co",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Commentary: *Hi* <@123456789012345678> :smile:",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Linkedin delete?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "external_linkedin_update_discord_details": [
+  "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: \\*Hi\\* <@​123456789012345678> :smile:"
+ ],
+ "external_linkedin_update_discord_face": [
+  [
+   "text",
+   "**Linkedin update?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "external_linkedin_update_prompt": {
+  "action": "Linkedin update",
+  "consequence": null,
+  "denied_action": "Linkedin update not completed",
+  "detail_lines": [
+   "Url: https://x.example/a_b",
+   "Key: 1. spring",
+   "Page name: Example Co",
+   "Commentary: *Hi* <@123456789012345678> :smile:"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Linkedin update?"
+ },
+ "external_linkedin_update_slack_details_text": "Url: https://x.example/a_b\nKey: 1. spring\nPage name: Example Co\nCommentary: *Hi* &lt;@123456789012345678&gt; :smile:",
+ "external_linkedin_update_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Linkedin update?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "external_linkedin_update_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Linkedin update?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Url: https://x.example/a_b",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Key: 1. spring",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Page name: Example Co",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Commentary: *Hi* <@123456789012345678> :smile:",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Linkedin update?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "generic_discord_details": [
+  "Body: 1. first \\* second <:e:123456789012345678> - third\nAgent name: Helper"
+ ],
+ "generic_discord_face": [
+  [
+   "text",
+   "**Create issue \"Bug at https://x.example/a_b <@​123456789012345678> @​everyone :smile: <t:1700000000:R>\"?**"
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "generic_prompt": {
+  "action": "Create issue \"Bug at https://x.example/a_b <@123456789012345678> @everyone :smile: <t:1700000000:R>\"",
+  "consequence": null,
+  "denied_action": "Create issue not completed",
+  "detail_lines": [
+   "Body: 1. first * second <:e:123456789012345678> - third",
+   "Agent name: Helper"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Create issue \"Bug at https://x.example/a_b <@123456789012345678> @everyone :smile: <t:1700000000:R>\"?"
+ },
+ "generic_slack_details_text": "Body: 1. first * second &lt;:e:123456789012345678&gt; - third\nAgent name: Helper",
+ "generic_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Create issue \"Bug at https://x.example/a_b <@123456789012345678> @everyone :smile: <t:1700000000:R>\"?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "generic_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Create issue \"Bug at https://x.example/a_b <@123456789012345678> @everyone :smile: <t:1700000000:R>\"?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Body: 1. first * second <:e:123456789012345678> - third",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Agent name: Helper",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Create issue \"Bug at https://x.example/a_b <@123456789012345678> @everyone :smile: <t:1700000000:R>\"?",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ },
+ "own_discord_details": [
+  "Skill: skill\nAgent: Helper\nSource: pasted text"
+ ],
+ "own_discord_face": [
+  [
+   "text",
+   "**Add skill \"skill\" to Helper?**"
+  ],
+  [
+   "text",
+   "This changes Helper for everyone who uses it."
+  ],
+  [
+   "button",
+   "Approve",
+   "ButtonStyle.success",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Deny",
+   "ButtonStyle.danger",
+   null,
+   null
+  ],
+  [
+   "button",
+   "Details",
+   "ButtonStyle.secondary",
+   null,
+   null
+  ],
+  [
+   "text",
+   "-# Only <@111> can approve or deny"
+  ],
+  [
+   "text",
+   "-# Expires <t:1767226200:R>"
+  ]
+ ],
+ "own_prompt": {
+  "action": "Add skill \"skill\" to Helper",
+  "consequence": "This changes Helper for everyone who uses it.",
+  "denied_action": "Skill \"skill\" not added",
+  "detail_lines": [
+   "Skill: skill",
+   "Agent: Helper",
+   "Source: pasted text"
+  ],
+  "expires_at": "2026-01-01T00:10:00Z",
+  "requester_display_name": null,
+  "requester_platform_user_id": "111",
+  "title": "Add skill \"skill\" to Helper?"
+ },
+ "own_slack_details_text": "Skill: skill\nAgent: Helper\nSource: pasted text",
+ "own_slack_face": [
+  {
+   "blocks": [
+    {
+     "text": {
+      "text": "Add skill \"skill\" to Helper?",
+      "type": "plain_text"
+     },
+     "type": "header"
+    },
+    {
+     "text": {
+      "text": "This changes Helper for everyone who uses it.",
+      "type": "plain_text"
+     },
+     "type": "section"
+    },
+    {
+     "type": "divider"
+    },
+    {
+     "elements": [
+      {
+       "action_id": "dcf:tok_abcdefgh:approve",
+       "style": "primary",
+       "text": {
+        "text": "Approve",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:deny",
+       "style": "danger",
+       "text": {
+        "text": "Deny",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      },
+      {
+       "action_id": "dcf:tok_abcdefgh:details",
+       "text": {
+        "text": "Details",
+        "type": "plain_text"
+       },
+       "type": "button",
+       "value": "tok_abcdefgh"
+      }
+     ],
+     "type": "actions"
+    },
+    {
+     "elements": [
+      {
+       "text": "Only <@111> can approve or deny\nExpires at <!date^1767226200^{time}|00:10 UTC>",
+       "type": "mrkdwn"
+      }
+     ],
+     "type": "context"
+    }
+   ],
+   "color": "#FEE75C"
+  }
+ ],
+ "own_teams": {
+  "body": [
+   {
+    "items": [
+     {
+      "inlines": [
+       {
+        "size": "Medium",
+        "text": "Add skill \"skill\" to Helper?",
+        "type": "TextRun",
+        "weight": "Bolder"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "inlines": [
+       {
+        "text": "This changes Helper for everyone who uses it.",
+        "type": "TextRun"
+       }
+      ],
+      "type": "RichTextBlock"
+     },
+     {
+      "items": [],
+      "separator": true,
+      "type": "Container"
+     },
+     {
+      "id": "approval-details",
+      "isVisible": false,
+      "items": [
+       {
+        "inlines": [
+         {
+          "text": "Skill: skill",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Agent: Helper",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       },
+       {
+        "inlines": [
+         {
+          "text": "Source: pasted text",
+          "type": "TextRun"
+         }
+        ],
+        "type": "RichTextBlock"
+       }
+      ],
+      "type": "Container"
+     },
+     {
+      "actions": [
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "approve",
+         "token": "tok_abcdefgh"
+        },
+        "style": "positive",
+        "title": "Approve",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "data": {
+         "action": "tool_confirm",
+         "op": "deny",
+         "token": "tok_abcdefgh"
+        },
+        "style": "destructive",
+        "title": "Deny",
+        "type": "Action.Execute",
+        "verb": "tool_confirm"
+       },
+       {
+        "targetElements": [
+         "approval-details"
+        ],
+        "title": "Details",
+        "type": "Action.ToggleVisibility"
+       }
+      ],
+      "type": "ActionSet"
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Only requester can approve or deny",
+      "type": "TextBlock",
+      "wrap": true
+     },
+     {
+      "isSubtle": true,
+      "size": "Small",
+      "text": "Expires {{TIME(2026-01-01T00:10:00Z)}}",
+      "type": "TextBlock",
+      "wrap": true
+     }
+    ],
+    "style": "warning",
+    "type": "Container"
+   }
+  ],
+  "fallbackText": "Add skill \"skill\" to Helper?\nThis changes Helper for everyone who uses it.",
+  "type": "AdaptiveCard",
+  "version": "1.5"
+ }
+}

@@ -164,7 +164,7 @@ async def test_create_sends_what_was_given_and_its_errors_say_what_happened(
         },  # fmt: skip
     )
     assert dub.body() == {"url": "https://www.example.com/blog/post", "tagNames": ["Email", "Blog"],
-                          "utm_source": "x", "utm_term": ""}  # fmt: skip
+                          "utm_source": "x"}, "a value left empty is left out, as its card does"  # fmt: skip
     assert out["done"] == "Made this short link. Anyone who has it is sent on to its destination."
     assert out["link"]["tags"] == ["Email", "Blog"] and out["link"]["id"] == "link_1"
     assert rig.gaps == ["dub_create"], "the person's press was the proof"
@@ -249,14 +249,18 @@ async def test_the_campaign_rules_refuse_before_anything_is_written(rig: Rig, du
         ({**COURSE, "utm_content": None}, "The UTM content must be"),
         ({**COURSE, "utm_source": "guest_blog", "utm_medium": "referral", "utm_term": ""}, "Links from guest_blog have no UTM term, so leave it out."),
         ({**COURSE, "utm_term": "lastcall"}, "The UTM term must be early, general, or late, or left out."),
+        ({**COURSE, "tag_names": "Spring"}, "Links from newsletter must have the tag Email."),
     ):  # fmt: skip
         message = await _refused(rig, dub, "dub_create", args)
         assert message.startswith("No link was made: ") and says in message, (args, message)
         assert not re.search(r"utm_[a-z]+[ =]|\bdub_", message), message
     assert dub.calls == []
-    await rig.call("dub_create", {**COURSE, "tag_names": "Spring,Email,Spring,Extra", "utm_term": "early"})  # fmt: skip
-    assert dub.body()["tagNames"] == ["Spring", "Email", "Extra"], "its tag added once, order kept"
-    await rig.call("dub_create", {**COURSE, "utm_source": "guest_blog", "utm_medium": "referral"})
+    await rig.call("dub_create", {**COURSE, "tag_names": "Spring,Email,Extra", "utm_term": "early"})  # fmt: skip
+    assert dub.body()["tagNames"] == ["Spring", "Email", "Extra"], (
+        "the tags the card listed, no more"
+    )
+    await rig.call("dub_create", {**COURSE, "utm_source": "guest_blog", "utm_medium": "referral",
+                                  "tag_names": "Blog"})  # fmt: skip
     assert dub.body()["tagNames"] == ["Blog"]
     await rig.call(
         "dub_create", {"url": "https://www.example.com/blog/x", "utm_campaign": "summer"}

@@ -1,0 +1,70 @@
+{
+  "description": [
+    "Publish a text or link post on the company's LinkedIn page, at once and in the company's name: there is no draft. Each post waits for a person's approval first. The text is posted as written; a # before a word makes a hashtag. A post whose text matches one of the page's newest posts is refused. For you, not to pass on: in a conversation it waits for a person's press on its card; a routine a person approved with this write in it may run it unattended. Two posts approved at the same moment are not checked against each other. Take page_name from the title of linkedin_posts. The result has the new post's id, which linkedin_update and linkedin_delete take. After an error or an unconfirmed result, never send the same post again before you have looked with linkedin_posts."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "article_description": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The link's description."
+      },
+      "article_title": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The link's title."
+      },
+      "article_url": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "A link to share with the post."
+      },
+      "commentary": {
+        "description": "The post's text, up to 3000 characters.",
+        "type": "string"
+      },
+      "page_name": {
+        "description": "The company page's name, as the posts list's title gives it.",
+        "minLength": 1,
+        "type": "string"
+      },
+      "visibility": {
+        "default": "PUBLIC",
+        "description": "PUBLIC (anyone), LOGGED_IN (signed-in members) or CONNECTIONS.",
+        "enum": [
+          "PUBLIC",
+          "LOGGED_IN",
+          "CONNECTIONS"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "page_name",
+      "commentary"
+    ],
+    "type": "object"
+  }
+}

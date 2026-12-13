@@ -30,6 +30,17 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import ToolCall
+from daimon.testing.integration_cards import (
+    HOSTILE,
+    HOSTILE_LINES,
+    MULTI_LINE,
+    MULTI_LINE_SHOWN,
+    POST_CHANGE,
+    POST_LINK,
+    call_card,
+    chat_prompt,
+    largest_cards,
+)
 from daimon.testing.slack_notices import shown_text
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -385,6 +396,7 @@ async def test_tool_words_are_literal_in_card_fallback_and_private_details(
     assert details["thread_ts"] == "1699.9"
     assert details["text"] == f"File: {safe}"
     assert details["mrkdwn"] is False and details["parse"] == "none"
+    assert "blocks" not in details, "another tool's Details stay message text"
     waiting.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await waiting
@@ -762,6 +774,116 @@ def test_complete_backend_loss_list_survives_native_card_rendering(state):
     rendered = _attachment(card, prompt)[0]["blocks"]
     texts = [block["text"]["text"] for block in rendered if block["type"] == "section"]
     assert any(losses in text for text in texts) == (state in {"pending", "approved"})
+
+
+#: Slack's caps: one text object, one message's text, a context block's elements.
+_TEXT_OBJECT_LIMIT, _MESSAGE_TEXT_LIMIT, _CONTEXT_ELEMENTS = 3000, 40_000, 10
+
+
+def _text_objects(value: object) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [found for item in cast(list[object], value) for found in _text_objects(item)]
+    if not isinstance(value, dict):
+        return []
+    block = cast(dict[str, Any], value)
+    own = [block] if block.get("type") in {"plain_text", "mrkdwn"} else []
+    return own + [found for item in block.values() for found in _text_objects(item)]
+
+
+@pytest.mark.parametrize("case", sorted(largest_cards()))
+def test_the_largest_integration_card_fits_slack_whole(case: str) -> None:
+    """The largest write card `integration_card` accepts: its face fits Slack's blocks, its
+    private Details carry every fact whole, and the call card's face holds them all."""
+    from daimon.adapters.slack.tool_confirmation import _attachment, _plain_message_text
+    from daimon.core.posted_controls.slack_blocks import build_card_blocks
+
+    tool, given = largest_cards()[case]
+    prompt = chat_prompt(tool, given)
+    card = build_confirmation_card(prompt, state="pending", token="t" * 64)
+    for text in _text_objects(_attachment(card, prompt)):
+        assert len(text["text"]) <= _TEXT_OBJECT_LIMIT
+    details = _plain_message_text("\n".join(prompt.detail_lines))
+    assert len(details) <= _MESSAGE_TEXT_LIMIT
+    blocks = build_card_blocks(call_card(tool, given))
+    for text in _text_objects(blocks):
+        assert len(text["text"]) <= _TEXT_OBJECT_LIMIT
+    for block in blocks:
+        assert len(block.get("elements", ())) <= _CONTEXT_ELEMENTS
+
+
+def test_other_people_s_text_shows_as_typed_on_every_slack_card() -> None:
+    """Markdown, links, mentions (`<!channel>`, `<@U…>`), `<https://x|text>`, a code fence,
+    a heading and emoji codes in a post reach the chat card's face, its Details and the call
+    card only in plain text with emoji codes off: Slack shows them as typed and delivers no
+    mention. `&`, `<` and `>` go as Slack's entities, so what Slack decodes and shows is
+    exactly what was typed, `&amp;` included. No mrkdwn text carries any of it."""
+    from daimon.adapters.slack.tool_confirmation import _attachment, details_blocks
+    from daimon.core.card_text import slack_decoded
+    from daimon.core.posted_controls.slack_blocks import build_card_blocks
+
+    prompt = chat_prompt(*HOSTILE)
+    card = build_confirmation_card(prompt, state="pending", token="t" * 64)
+    details = details_blocks(prompt.detail_lines)
+    assert details is not None
+    for blocks in (_attachment(card, prompt), details, build_card_blocks(call_card(*HOSTILE))):
+        texts = _text_objects(blocks)
+        holding = [t for t in texts if HOSTILE_LINES[0] in slack_decoded(t["text"])]
+        assert holding and all(t["type"] == "plain_text" and t["emoji"] is False for t in holding)
+        assert any(all(line in slack_decoded(t["text"]) for line in HOSTILE_LINES) for t in holding)
+        assert not [t for t in texts if t["type"] == "mrkdwn" and "<!channel>" in t["text"]]
+        for t in holding:  # nothing Slack would read as a tag is sent bare
+            assert "<" not in t["text"] and ">" not in t["text"], t["text"]
+
+
+def test_slack_text_decodes_to_what_was_typed_and_splits_between_characters() -> None:
+    """Slack's documented decoding of `&amp;`, `&lt;` and `&gt;` gives back what was typed;
+    a run never passes Slack's limit once encoded, and a cut never falls inside an entity or
+    an emoji."""
+    from daimon.core.card_text import (
+        SLACK_TEXT_LIMIT,
+        slack_decoded,
+        slack_literal,
+        slack_runs,
+        slack_size,
+    )
+
+    typed = "a &amp; b &lt;c&gt; <@U1> & \U0001f600 &&"
+    sent = slack_literal(typed)["text"]
+    assert isinstance(sent, str) and slack_decoded(sent) == typed
+    assert sent == "a &amp;amp; b &amp;lt;c&amp;gt; &lt;@U1&gt; &amp; \U0001f600 &amp;&amp;"
+    long = ("&" * 7 + "\U0001f600") * 400
+    runs = slack_runs(["start", long, "end"])
+    assert all(slack_size(run) <= SLACK_TEXT_LIMIT for run in runs)
+    assert runs[0] == "start" and runs[-1].endswith("\nend") and len(runs) > 3
+    assert "".join(runs[1:]).removesuffix("\nend") == long, "cut between characters only"
+    for run in runs:
+        text = slack_literal(run)["text"]
+        assert isinstance(text, str) and slack_decoded(text) == run
+
+
+def test_a_post_s_change_links_to_the_post_with_a_button_daimon_built() -> None:
+    from daimon.adapters.slack.tool_confirmation import _attachment
+    from daimon.core.posted_controls.slack_blocks import build_card_blocks
+
+    prompt = chat_prompt(*POST_CHANGE)
+    card = build_confirmation_card(prompt, state="pending", token="t" * 64)
+    for blocks in (
+        _attachment(card, prompt)[0]["blocks"],
+        build_card_blocks(call_card(*POST_CHANGE)),
+    ):
+        buttons = [e for b in blocks if b["type"] == "actions" for e in b["elements"]]
+        assert [(e["text"]["text"], e["url"]) for e in buttons if "url" in e] == [POST_LINK]
+
+
+def test_a_multi_line_post_shows_its_paragraphs_in_slack_details_and_call_card() -> None:
+    from daimon.adapters.slack.tool_confirmation import _plain_message_text
+    from daimon.core.posted_controls.slack_blocks import build_card_blocks
+
+    whole = "\n".join(MULTI_LINE_SHOWN)
+    details = _plain_message_text("\n".join(chat_prompt(*MULTI_LINE).detail_lines))
+    assert whole in details
+    texts = [t["text"] for t in _text_objects(build_card_blocks(call_card(*MULTI_LINE)))]
+    assert whole in texts
 
 
 def test_an_admin_card_without_details_posts_no_empty_section():

@@ -1,0 +1,35 @@
+{
+  "description": [
+    "Replace the text of a post on the company's LinkedIn page; the old text is not kept, and a mention in it becomes plain words. Only the text can change, not its attachment or link. Each change waits for a person's approval first, and is refused if the post's text changed since it was read. For you, not to pass on: in a conversation it waits for a person's press on its card; a routine a person approved with this write in it may run it unattended. Take the post's id and its text from linkedin_posts and the page's name from that list's title."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "commentary": {
+        "description": "The post's new text.",
+        "type": "string"
+      },
+      "current_text": {
+        "description": "The post's text now, as the posts list gives it.",
+        "minLength": 1,
+        "type": "string"
+      },
+      "page_name": {
+        "description": "The company page's name, as the posts list's title gives it.",
+        "minLength": 1,
+        "type": "string"
+      },
+      "post_urn": {
+        "description": "The post's id, urn:li:share:<digits> or urn:li:ugcPost:<digits>.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "post_urn",
+      "page_name",
+      "current_text",
+      "commentary"
+    ],
+    "type": "object"
+  }
+}

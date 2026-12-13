@@ -41,6 +41,8 @@ class WebControlNotice(BaseModel):
     title: str
     details: tuple[str, ...] = ()
     footer: str | None = None
+    #: A built-in integration's call card (`PostedCard.literal`).
+    literal: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 WebNotice = Annotated[WebCredentialNotice | WebControlNotice, Field(discriminator="kind")]

@@ -14,6 +14,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any, Final, Literal
 
+from daimon.core.card_text import slack_literal, slack_runs
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -173,7 +174,14 @@ def build_confirmation_blocks(
     ]
     if card.body:
         blocks.append({"type": "section", "text": {"type": "plain_text", "text": card.body}})
-    if card.consequence:
+    if card.consequence and prompt.literal:
+        # A built-in integration's facts are other people's text, shown as written, in as
+        # many sections as Slack's text limit needs once encoded.
+        blocks += [
+            {"type": "section", "text": slack_literal(run)}
+            for run in slack_runs(card.consequence.split("\n"))
+        ]
+    elif card.consequence:
         blocks.append({"type": "section", "text": {"type": "plain_text", "text": card.consequence}})
     if card.token is not None:
         blocks.append({"type": "divider"})
@@ -210,6 +218,15 @@ def build_confirmation_blocks(
                 "value": card.token,
             }
         )
+        buttons += [
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": link.label},
+                "url": link.url,
+                "action_id": f"card_link_{index}",
+            }
+            for index, link in enumerate(prompt.links)
+        ]
         blocks.append({"type": "actions", "elements": buttons})
     if card.footer is not None:
         footer = card.footer.format(

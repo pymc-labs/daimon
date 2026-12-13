@@ -176,7 +176,7 @@ class HostCallGate:
         A call Claude's session runs without a card runs through `run` here too, and so
         does a call that only an agent tool rule sent here, where the rule allows it."""
         from daimon.adapters.mcp.tools._own_card import post_own_card
-        from daimon.core.confirmation import reach_title
+        from daimon.core.confirmation import CardRefusal, integration_card, reach_title
         from daimon.core.routine_approval import approval_for
         from daimon.core.turn.approvals import (
             origin_rule_lookup,
@@ -232,6 +232,11 @@ class HostCallGate:
                 title = reach_title(args)
             except ValueError:
                 raise ToolError(REACH_PLAN_TEXT) from None
+        try:
+            # A card that can't show every fact whole is refused before it is recorded.
+            integration_card(name, args)
+        except CardRefusal as exc:
+            raise ToolError(str(exc)) from None
         policy = settings.tool_safety
         call = ToolCall(
             tool_use_id=f"host-{uuid.uuid4()}",

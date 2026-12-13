@@ -79,10 +79,14 @@ async def send(
     headers: Mapping[str, str] | None = None,
     params: Mapping[str, str | int | Sequence[str]] | None = None,
     body: Mapping[str, object] | None = None,
+    form: Mapping[str, str] | None = None,
+    write: bool | None = None,
 ) -> Reply:
     """One call to `vendor`. `check` is what the agent does before a write is tried again
-    after an answer that says nothing (a tool that shows whether it was done)."""
-    write = method.upper() != "GET"
+    after an answer that says nothing (a tool that shows whether it was done). A call is a
+    write unless it is a GET; `write=False` says a POST changes nothing at the vendor (a
+    token's renewal)."""
+    write = method.upper() != "GET" if write is None else write
     try:
         async with (
             client(base_url) as http,
@@ -91,6 +95,7 @@ async def send(
                 path,
                 params=cast("dict[str, Any]", dict(params)) if params else None,
                 json=dict(body) if body is not None else None,
+                data=dict(form) if form is not None else None,
                 headers=dict(headers or {}),
             ) as response,
         ):

@@ -27,6 +27,7 @@ from daimon.adapters.discord.card import card_view, notice_card
 from daimon.adapters.discord.origin import interaction_origin
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
+from daimon.core.card_text import discord_literal
 from daimon.core.confirmation import (
     ApprovedConfirmation,
     ConfirmationAnswer,
@@ -88,12 +89,12 @@ LEAD_DETAILS_REFUSED_MESSAGE = "You can't read this lead, so its details aren't 
 type LeadDetailsCheck = Callable[[ConfirmationPrompt, str], Awaitable[tuple[str, ...]]]
 
 
-def _body(card: ConfirmationCard) -> list[str]:
-    lines = [f"**{_safe_text(card.headline)}**"]
+def _body(card: ConfirmationCard, escape: Callable[[str], str]) -> list[str]:
+    lines = [f"**{escape(card.headline)}**"]
     if card.body:
-        lines.append(_safe_text(card.body))
+        lines.append(escape(card.body))
     if card.consequence:
-        lines.append(_safe_text(card.consequence))
+        lines.append(escape(card.consequence))
     return lines
 
 
@@ -103,7 +104,15 @@ def _safe_text(value: str) -> str:
     return re.sub(r"<#(?=\d+>)", "<#\u200b", escaped)
 
 
-def details_pages(lines: tuple[str, ...]) -> list[str] | None:
+def _escape_for(prompt: ConfirmationPrompt) -> Callable[[str], str]:
+    """A built-in integration's card (`ConfirmationPrompt.literal`) shows its values exactly
+    as written (`card_text.discord_literal`); every other card keeps `_safe_text`."""
+    return discord_literal if prompt.literal else _safe_text
+
+
+def details_pages(
+    lines: tuple[str, ...], escape: Callable[[str], str] = _safe_text
+) -> list[str] | None:
     """Escaped Details split on line boundaries into Discord-sized pages; None past the cap.
 
     Escaping comes first, so no page grows past the limit when it is sent. A
@@ -112,7 +121,7 @@ def details_pages(lines: tuple[str, ...]) -> list[str] | None:
     """
     pages: list[str] = []
     current = ""
-    for line in (_safe_text(line) for line in lines):
+    for line in (escape(line) for line in lines):
         while len(line) > DETAILS_PAGE_LIMIT:
             cut = DETAILS_PAGE_LIMIT
             run = len(line[:cut]) - len(line[:cut].rstrip("\\"))
@@ -175,7 +184,7 @@ class _ConfirmationView(discord.ui.LayoutView):
         self.audience_check: AudienceCheck | None = None
         # No accent: the bold headline ("Approved", "Denied") says the state.
         container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
-        for text in _body(card):
+        for text in _body(card, _escape_for(prompt)):
             container.add_item(discord.ui.TextDisplay(text))
         # Shown in every state: what was approved stays inspectable on the card.
         if prompt.visible_lines:
@@ -211,6 +220,8 @@ class _ConfirmationView(discord.ui.LayoutView):
             # An admin card already shows its details above the buttons.
             if not prompt.admin:
                 row.add_item(details)
+            for link in prompt.links:
+                row.add_item(discord.ui.Button(label=link.label, url=link.url))
             container.add_item(row)
         footer = _footer(card, prompt)
         if footer is not None:
@@ -336,7 +347,7 @@ class _ConfirmationView(discord.ui.LayoutView):
                     allowed_mentions=none,
                 )
                 return
-        pages = details_pages(lines)
+        pages = details_pages(lines, _escape_for(self._prompt))
         if pages is None:
             cards = [notice_card(DETAILS_UNAVAILABLE_MESSAGE)]
         else:

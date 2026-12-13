@@ -73,6 +73,7 @@ async def _notify_web(runtime: McpRuntime, origin: TurnOriginRow, card: PostedCa
                 title=card.headline,
                 details=card.facts,
                 footer=card.footer,
+                literal=card.literal,
             ),
         )
     return card_id
