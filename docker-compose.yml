@@ -1,3 +1,14 @@
+x-worker-probe: &worker-probe >-
+  import os, sys, urllib.request;
+  port = os.getenv(sys.argv[1], sys.argv[2]);
+  urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz')
+
+x-worker-healthcheck: &worker-healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 30s
+
 services:
   postgres:
     image: postgres:18-alpine
@@ -96,6 +107,9 @@ services:
     volumes:
       - ./runtime:/app/runtime:ro
     entrypoint: ["python", "-m", "daimon.adapters.discord"]
+    healthcheck:
+      <<: *worker-healthcheck
+      test: ["CMD", "python", "-c", *worker-probe, "DAIMON_DISCORD__HEALTH_PORT", "8081"]
     restart: unless-stopped
 
   # Opt-in: `docker compose --profile slack up -d`. Needs DAIMON_SLACK__* and
@@ -118,6 +132,9 @@ services:
     volumes:
       - ./runtime:/app/runtime:ro
     entrypoint: ["python", "-m", "daimon.adapters.slack"]
+    healthcheck:
+      <<: *worker-healthcheck
+      test: ["CMD", "python", "-c", *worker-probe, "DAIMON_SLACK__HEALTH_PORT", "8083"]
     restart: unless-stopped
 
   # Opt-in: `docker compose --profile teams up -d`. Needs DAIMON_TEAMS__* and
@@ -141,6 +158,9 @@ services:
     volumes:
       - ./runtime:/app/runtime:ro
     entrypoint: ["python", "-m", "daimon.adapters.teams"]
+    healthcheck:
+      <<: *worker-healthcheck
+      test: ["CMD", "python", "-c", *worker-probe, "DAIMON_TEAMS__PORT", "3978"]
     restart: unless-stopped
 
   # Opt-in: `docker compose --profile web up -d`. Needs DAIMON_WEB__* and
@@ -186,6 +206,9 @@ services:
     volumes:
       - ./runtime:/app/runtime:ro
     entrypoint: ["daimon-scheduler"]
+    healthcheck:
+      <<: *worker-healthcheck
+      test: ["CMD", "python", "-c", *worker-probe, "DAIMON_SCHEDULER__HEALTH_PORT", "8082"]
     restart: unless-stopped
 
 volumes:

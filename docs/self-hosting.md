@@ -31,7 +31,11 @@ Then check these:
   [agent identity](agent-identity.md) before enabling
   [`DAIMON_AGENT_IDENTITY__ENABLED`](configuration.md#daimon_agent_identity__enabled).
 
-Postgres backups and upgrades are in [operations](operations.md).
+Check `docker compose ps` after startup. Discord, Slack, Teams and the scheduler
+report healthy when their local HTTP listeners respond. Check the service logs
+for sign-in or connection failures even when the listener is healthy.
+
+See [operations](operations.md) for Postgres backups and upgrades.
 
 ## Run a published image
 
