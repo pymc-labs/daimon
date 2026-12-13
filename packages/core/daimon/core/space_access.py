@@ -160,6 +160,9 @@ class Place:
     nothing on a workspace that tells people apart."""
     outside_room: bool = False
     """A room the Spaces decision found outside every Space."""
+    known: bool = field(kw_only=True)
+    """Daimon proved where the call is and for whom (`call_place.CallPlace.known`). Every
+    builder states it; an unknown place reaches no key (`key_home`)."""
 
     @property
     def room_id(self) -> str | None:

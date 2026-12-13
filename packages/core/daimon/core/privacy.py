@@ -28,10 +28,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import fields
 from typing import TYPE_CHECKING, Final, NamedTuple
 
-from daimon.core.erasure import ERASABLE, Subject
+from daimon.core.erasure import ERASABLE, subject_of
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import github_links as github_links_store
-from daimon.core.stores import identity as identity_store
 from daimon.core.stores import mux_erasure as mux_erasure_store
 from daimon.core.stores import watches as watches_store
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
@@ -405,13 +404,8 @@ async def collect_purge_preview(
     plus the hand-written watches, mux state, account row and GitHub user.
     """
     async with sm() as session:
-        cli_list = await identity_store.list_cli_principals_for_account(
-            session, account_id=account_id
-        )
-        pp_list = await identity_store.list_platform_principals_for_account(
-            session, account_id=account_id
-        )
-        subject = Subject(account_id, tuple(cli_list), tuple(pp_list))
+        subject = await subject_of(session, account_id)
+        cli_list, pp_list = list(subject.cli), list(subject.platform)
         rows: dict[str, PurgePreviewRow] = {}
         for entry in ERASABLE:
             if entry.count is None:

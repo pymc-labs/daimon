@@ -45,6 +45,7 @@ from daimon.core.tool_safety import (
     COMPUTE_APPROVAL_TOOLS,
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
+    INTEGRATION_CONFIRMED_TOOLS,
     PROVIDER_MOVE_TOOLS,
     REACH_APPROVAL_TOOLS,
     WATCH_APPROVAL_TOOLS,
@@ -324,6 +325,7 @@ async def _recorded_as_gated_for(
     selection = backend_selection_enabled(runtime.settings.turn)
     confirmed = (
         frozenset(CARDED_TOOLS)
+        | INTEGRATION_CONFIRMED_TOOLS
         | backend_switch_tools(enabled=selection)
         | microsoft_send_tools(
             enabled=runtime.settings.microsoft_accounts.configured,
@@ -351,6 +353,10 @@ async def _recorded_as_gated_for(
         before_pin_set,
         before_pin_clear,
     )
+    # A bind from before the built-in integrations' writes asked holds none of them gated;
+    # it proves only a call to some other tool.
+    if INTEGRATION_CONFIRMED_TOOLS and tool_name not in INTEGRATION_CONFIRMED_TOOLS:
+        candidates += tuple(candidate - INTEGRATION_CONFIRMED_TOOLS for candidate in candidates)
     # A bind from before the thread pick asked holds only the agent switch gated, and one
     # from while provider moves applied at once holds neither; each still proves every
     # other card it gated.

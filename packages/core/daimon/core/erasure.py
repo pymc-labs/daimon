@@ -65,6 +65,7 @@ from daimon.core.stores import support_escalation as escalations
 from daimon.core.stores import teams_message_admissions as teams_messages
 from daimon.core.stores.account_records import AccountTable
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
+from daimon.core.stores.external_ids import ExternalId
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Principal = CliPrincipalRow | PlatformPrincipalRow
@@ -72,11 +73,25 @@ Principal = CliPrincipalRow | PlatformPrincipalRow
 
 @dataclass(frozen=True)
 class Subject:
-    """An account and its principals, as erasure sees them."""
+    """An account and its principals, as erasure sees them, read before anything goes: a
+    late entry still knows the chat user ids and accounts elsewhere that earlier entries
+    removed."""
 
     account_id: uuid.UUID
     cli: tuple[CliPrincipalRow, ...] = ()
     platform: tuple[PlatformPrincipalRow, ...] = ()
+    external: tuple[ExternalId, ...] = ()
+    """The account's ties to accounts elsewhere (a company email, a GitHub account)."""
+
+    @property
+    def chat_users(self) -> tuple[tuple[uuid.UUID, str, str], ...]:
+        """(tenant, chat app, user id) of each chat account."""
+        return tuple((pp.tenant_id, pp.platform, pp.external_id) for pp in self.platform)
+
+    @property
+    def external_values(self) -> tuple[tuple[str, str], ...]:
+        """(kind, value) of each tie elsewhere."""
+        return tuple((e.kind, e.value) for e in self.external)
 
     @property
     def principals(self) -> tuple[Principal, ...]:
@@ -90,6 +105,16 @@ class Subject:
     def user_keys(self) -> list[tuple[uuid.UUID, str]]:
         """(tenant, platform user) keys: rows cast before an account existed carry only these."""
         return [(pp.tenant_id, pp.external_id) for pp in self.platform]
+
+
+async def subject_of(session: AsyncSession, account_id: uuid.UUID) -> Subject:
+    """The account's subject as stored now. Purge and the preview read it once, first."""
+    return Subject(
+        account_id,
+        tuple(await identity.list_cli_principals_for_account(session, account_id=account_id)),
+        tuple(await identity.list_platform_principals_for_account(session, account_id=account_id)),
+        tuple(await external_ids.list_for_account(session, account_id=account_id)),
+    )
 
 
 Count = Callable[[AsyncSession, Subject], Awaitable[int]]
@@ -397,6 +422,24 @@ async def _count_cards(session: AsyncSession, subject: Subject) -> int:
     return await host_call_cards.count_for_account(session, account_id=subject.account_id)
 
 
+async def _history_count(session: AsyncSession, subject: Subject) -> int:
+    return await history.count_person(
+        session,
+        account_id=subject.account_id,
+        chat_users=subject.chat_users,
+        external=subject.external_values,
+    )
+
+
+async def _history_erase(session: AsyncSession, subject: Subject) -> int:
+    return await history.erase_person(
+        session,
+        account_id=subject.account_id,
+        chat_users=subject.chat_users,
+        external=subject.external_values,
+    )
+
+
 ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "gemini_records", (gemini.count_records_for_account, gemini.delete_records_for_account)
@@ -577,9 +620,12 @@ ERASABLE: tuple[Erasable, ...] = (
         (access_policy.count_notes_by_account, access_policy.clear_notes_by_account),
     ),
     # The person's copied history, and what Daimon keeps of their own GitHub access: each
-    # module erases its own rows and names its tables.
-    replace(
-        by_account("history", (history.count_for_account, history.erase_for_account)),
+    # module erases its own rows and names its tables. The history is kept by who wrote it
+    # where, so it reads the whole subject, chat user ids and accounts elsewhere included.
+    Erasable(
+        "history",
+        count=_history_count,
+        account=_history_erase,
         tables=history.TABLES,
     ),
     replace(

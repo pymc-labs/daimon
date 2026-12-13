@@ -571,6 +571,7 @@ async def tool_call_verdict(
     agent_rule: ResolvedAgentToolRule | None,
     annotations_for: AnnotationLookup | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approved: bool = False,
 ) -> ToolVerdict:
     """Decide one attended or unattended call; both deciders come through here.
 
@@ -592,6 +593,7 @@ async def tool_call_verdict(
         agent_rule=agent_rule,
         annotations=hints,
         owner_tools=owner_tools,
+        routine_approved=routine_approved,
     )
     _log_annotation_allow(policy, call, verdict, hints, attended=attended)
     return verdict
@@ -606,10 +608,12 @@ def unattended_decider(
     daimon_rules: bool = False,
     annotations_for: AnnotationLookup | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approval: Callable[[ToolCall], Awaitable[bool]] | None = None,
 ) -> ToolCallDecider:
     """Decider for runs nobody is watching: reads run, writes are refused
     unless the operator allowed them there. `owner_tools` run as their owner's
-    (`tool_safety._decide_tool_call`)."""
+    (`tool_safety._decide_tool_call`), and a routine's approved writes as approved
+    (`routine_approval`, `daimon.core.routine_approval.approval_for`)."""
 
     async def _decide(call: ToolCall) -> ToolConfirmationResult:
         if _is_unseen(call):
@@ -634,6 +638,7 @@ def unattended_decider(
             agent_rule=rule,
             annotations_for=annotations_for,
             owner_tools=owner_tools,
+            routine_approved=routine_approval is not None and await routine_approval(call),
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=False)

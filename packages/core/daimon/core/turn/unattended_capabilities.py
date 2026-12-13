@@ -60,6 +60,7 @@ from daimon.core.stores.thread_sessions import invalidate_session_tools
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     DAIMON_SERVER_NAME,
+    INTEGRATION_CONFIRMED_TOOLS,
     SERVER_SEPARATOR,
     WATCH_CONFIRMED_TOOLS,
     ToolCall,
@@ -202,12 +203,14 @@ def protected_tools(policy: ToolSafetyPolicy) -> frozenset[str]:
 
     Every one a deployment could offer, whether or not this one does: a
     session that asks on a tool it lacks costs nothing. `microsoft_write`
-    asks only with the policy on, as it does in chat.
+    asks only with the policy on, as it does in chat. A built-in integration's
+    write asks too, so a routine's approval decides it (`routine_approval`).
     """
     return (
         frozenset({"lead_intake_resolve"})
         | WATCH_CONFIRMED_TOOLS
         | frozenset(CARDED_TOOLS)
+        | INTEGRATION_CONFIRMED_TOOLS
         | backend_switch_tools(enabled=True)
         | microsoft_send_tools(enabled=True, tool_safety_on=policy.enabled)
     )

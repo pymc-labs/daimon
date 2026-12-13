@@ -32,8 +32,14 @@ class KeyAsk(Protocol):
     """Who asks and where, as the key home reads it. The agent that runs is deliberately
     absent: a key belongs to where and for whom, never to an agent.
 
-    `KeyPlace` is the one a caller builds today; the Spaces build's place satisfies it too.
+    A tool call's `daimon.core.call_place.CallPlace` satisfies it, and so does the Spaces
+    build's place; `KeyPlace` is the one a caller with no tool call builds.
     """
+
+    @property
+    def known(self) -> bool:
+        """Daimon placed the call. An unknown place reaches no key at all."""
+        ...
 
     @property
     def tenant_id(self) -> uuid.UUID: ...
@@ -64,13 +70,14 @@ class KeyAsk(Protocol):
 
 @dataclass(frozen=True)
 class KeyPlace:
-    """A `KeyAsk` built from what a turn, a routine run or a tool call knows today."""
+    """A `KeyAsk` built from what a session or a page knows, with no tool call in hand."""
 
     tenant_id: uuid.UUID
     platform: str
     room_id: str | None
     person: uuid.UUID | None
     hide_personal: bool = False
+    known: bool = True
 
     @classmethod
     def listing(cls, place: FeaturePlace) -> KeyPlace:
@@ -185,18 +192,27 @@ async def key_home(session: AsyncSession, tenant_id: uuid.UUID) -> KeyHome:
 
 
 async def saved_integrations(session: AsyncSession, ask: KeyAsk) -> frozenset[str]:
-    """The integrations with a key in reach of `ask`, from the home that answers."""
+    """The integrations with a key in reach of `ask`, from the home that answers. None for
+    an unknown place."""
+    if not ask.known:
+        return frozenset()
     return await (await key_home(session, ask.tenant_id)).saved_integrations(session, ask)
 
 
 async def saved_key(session: AsyncSession, ask: KeyAsk, integration: str) -> SavedKey | NoKey:
-    """The key a call of `integration` uses for `ask`, from the home that answers."""
+    """The key a call of `integration` uses for `ask`, from the home that answers. No key
+    for an unknown place."""
+    if not ask.known:
+        return NoKey()
     return await (await key_home(session, ask.tenant_id)).saved_key(session, ask, integration)
 
 
 async def replace_key(
     session: AsyncSession, ask: KeyAsk, integration: str, old: SavedKey, values: Mapping[str, Any]
 ) -> bool:
-    """Write a renewed key over `old` at the home that answers; False if another write won."""
+    """Write a renewed key over `old` at the home that answers; False if another write won,
+    or for an unknown place."""
+    if not ask.known:
+        return False
     home = await key_home(session, ask.tenant_id)
     return await home.replace_key(session, ask, integration, old, values)
