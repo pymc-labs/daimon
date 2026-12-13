@@ -271,6 +271,26 @@ class TenantAccessPolicyRecord(Base):
     enabled_backends_explicit: Mapped[FalseFlag]
 
 
+class AccessPolicyRevision(Base):
+    """One write of a tenant's access policy: its number, the one it was made on, who wrote
+    it, why and who approved it. An editor that showed a person the policy names the
+    revision it showed, and the write is refused when the policy moved on since."""
+
+    __tablename__ = "access_policy_revisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "rev", name="pk_access_policy_revisions"),
+        CheckConstraint("rev > 0", name="ck_access_policy_revisions_rev"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    rev: Mapped[int]
+    parent: Mapped[int | None]
+    written_by_account_id: Mapped[AccountSetNull]
+    why: Mapped[str | None]
+    approved_by: Mapped[str | None]
+    written_at: Mapped[TsNow]
+
+
 class AgentToolRuleRecord(Base):
     __tablename__ = "agent_tool_rules"
     __table_args__ = (
@@ -3493,6 +3513,66 @@ class AccountGitHubLink(Base):
     platform_user_id: Mapped[str]
     verified_via: Mapped[str]
     linked_at: Mapped[TsNow]
+
+
+class AccountExternalId(Base):
+    """One of a person's accounts elsewhere, tied to their Daimon account: a company email,
+    a GitHub account (its numeric id, login and sealed tokens), and so on, one per kind.
+
+    `how` says how the tie was made (the person's own sign-in, an admin, an import).
+    `status`, `token_generation` and `link_generation` carry a GitHub link's state as
+    `github_user_links` keeps it. Goes with the account."""
+
+    __tablename__ = "account_external_ids"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "kind", name="pk_account_external_ids"),
+        CheckConstraint("kind ~ '^[a-z][a-z0-9_]*$'", name="ck_account_external_ids_kind"),
+        CheckConstraint("status IN ('active', 'broken')", name="ck_account_external_ids_status"),
+        Index("ix_account_external_ids_value", "tenant_id", "kind", text("lower(value)")),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    kind: Mapped[str]
+    value: Mapped[str]
+    label: Mapped[str | None]
+    how: Mapped[str]
+    platform: Mapped[str | None]
+    platform_user_id: Mapped[str | None]
+    status: Mapped[str] = mapped_column(server_default="active")
+    token_generation: Mapped[int] = mapped_column(server_default="1")
+    link_generation: Mapped[int] = mapped_column(server_default="1")
+    encrypted_access_token: Mapped[bytes | None]
+    encrypted_refresh_token: Mapped[bytes | None]
+    access_expires_at: Mapped[datetime | None]
+    refresh_expires_at: Mapped[datetime | None]
+    made_by_account_id: Mapped[AccountSetNull]
+    made_at: Mapped[TsNow]
+
+
+class PendingIdentityLink(Base):
+    """A tie made for a chat user id with no Daimon account yet (an admin's or an import's):
+    it moves to `account_external_ids` when their account appears. Goes with the person's
+    erasure, by their chat user id."""
+
+    __tablename__ = "pending_identity_links"
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "tenant_id", "platform", "platform_user_id", "kind", name="pk_pending_identity_links"
+        ),
+        CheckConstraint("kind ~ '^[a-z][a-z0-9_]*$'", name="ck_pending_identity_links_kind"),
+        Index("ix_pending_identity_links_value", "tenant_id", "kind", text("lower(value)")),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    platform: Mapped[str]
+    platform_user_id: Mapped[str]
+    kind: Mapped[str]
+    value: Mapped[str]
+    label: Mapped[str | None]
+    how: Mapped[str]
+    made_by_account_id: Mapped[AccountSetNull]
+    made_at: Mapped[TsNow]
 
 
 class GitHubPersonalLinkIntent(Base):

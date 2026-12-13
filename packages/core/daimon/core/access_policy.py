@@ -128,6 +128,12 @@ def _from_lists(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def tells_people_apart(policy: TenantAccessPolicy, *, spaces_on: bool) -> bool:
+    """Whether the policy can tell the team from everyone else: by its internal roles, or,
+    while the `spaces` switch is On, by the member roles of its Spaces."""
+    return bool(policy.internal_role_ids or (spaces_on and policy.spaces))
+
+
 def is_discord_snowflake(value: str) -> bool:
     """A canonical decimal Discord id between 1 and 2**64 - 1."""
     return (
@@ -155,6 +161,12 @@ class TenantAccessPolicy(BaseModel):
     # counts as team there, so a person with no internal role does not make it contained.
     # Left out of the stored policy while empty, so a build before the mark still reads it.
     team_room_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # The team's Spaces, by name, as `daimon.core.spaces.from_yaml_spaces` compiles them. Kept
+    # as plain JSON: this module stays below `spaces`, which reads it (`spaces_of`), and the
+    # store checks it with `spaces_of` on every read and write.
+    spaces: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    # Discord rooms no Space may read from or answer about.
+    excluded_room_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     invoker_admin_bypass: bool = True
     approvals: Approvals = Field(default="inherit", exclude_if=lambda value: value == "inherit")
     approvals_set_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -225,11 +237,11 @@ class TenantAccessPolicy(BaseModel):
             raise ValueError("role ids must contain numeric role IDs")
         return tuple(dict.fromkeys(ids))
 
-    @field_validator("team_room_ids")
+    @field_validator("team_room_ids", "excluded_room_ids")
     @classmethod
     def _room_snowflakes(cls, ids: tuple[str, ...]) -> tuple[str, ...]:
         if not all(is_discord_snowflake(value) for value in ids):
-            raise ValueError("team rooms must be numeric channel IDs")
+            raise ValueError("rooms must be numeric channel IDs")
         return tuple(dict.fromkeys(ids))
 
     @model_validator(mode="after")

@@ -1090,6 +1090,9 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mux_release_requests": "mux_release_requests",
         "mux_operations": "mux_operations",
         "host_call_cards": "host_call_cards",
+        "account_external_ids": "account_external_ids",
+        "pending_identity_links": "pending_identity_links",
+        "access_policy_notes": "access_policy_notes",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1198,6 +1201,10 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         # An agent-chat session's record of where it came from: erasure clears its grant,
         # channel and account (`erasure.ERASABLE`, `agent_chat_session_links`).
         "usage_reconcile_progress": "agent_chat_account_id, no FK; cleared with grant and channel",
+        # A person's accounts elsewhere and the ties held for their chat user ids
+        # (`erasure.ERASABLE`); who made a tie for someone else is ON DELETE SET NULL.
+        "account_external_ids": "account_id FK cascade; external_ids.delete_for_account",
+        "pending_identity_links": "by chat user id; external_ids.delete_pending_for_platform_user",
     }
     # Intentional exclusions, each justified inline.
     allowlist: frozenset[str] = frozenset(
@@ -1360,6 +1367,12 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # install ends.
             "discord_member_facts",
             "discord_overwrite_facts",
+            # The numbers of a workspace's access policy writes. Erasure clears the notes
+            # (`why`, `approved_by`) the person typed on their own writes
+            # (`access_policy_notes`), then who wrote them is ON DELETE SET NULL. A note
+            # another admin typed may name the person; it is the workspace's record and
+            # stays until the workspace is retired.
+            "access_policy_revisions",
         }
     )
     assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"

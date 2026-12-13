@@ -1,0 +1,348 @@
+"""Store for a person's accounts elsewhere: a company email, a GitHub account, and so on.
+
+One home in two states. `account_external_ids` holds a tie to a Daimon account, one per
+kind. `pending_identity_links` holds a tie made for a chat user with no account yet (an
+admin's or an import's); `apply_pending` moves it once their account exists.
+
+Nothing reads these tables in place of `github_user_links` and `account_github_links` yet:
+those stay the GitHub links' home. Migration `0257_copy_github_links` copied each link
+without its tokens, every removal of an old link removes its copy (`remove_github_ties`),
+and `copy_github_links` carries everything, tokens included, when the homes switch.
+
+Every function runs in the caller's session and transaction.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Collection
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Final, cast
+
+from daimon.core._models import AccountExternalId, PendingIdentityLink
+from sqlalchemy import CursorResult, Select, delete, func, select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+EMAIL: Final = "email"
+GITHUB: Final = "github"
+
+
+@dataclass(frozen=True)
+class ExternalId:
+    """One tie: its kind, value (an email, a GitHub account's numeric id), a label (a GitHub
+    login), how it was made, the chat account it was made from, and its link state."""
+
+    kind: str
+    value: str
+    how: str
+    label: str | None = None
+    platform: str | None = None
+    platform_user_id: str | None = None
+    status: str = "active"
+    made_at: datetime | None = None
+
+
+def _of(row: AccountExternalId) -> ExternalId:
+    return ExternalId(
+        row.kind,
+        row.value,
+        row.how,
+        row.label,
+        row.platform,
+        row.platform_user_id,
+        row.status,
+        row.made_at,
+    )
+
+
+async def link(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    tie: ExternalId,
+    made_by: uuid.UUID | None = None,
+) -> None:
+    """Tie the account to `tie`, replacing its tie of that kind."""
+    values: dict[str, Any] = {
+        "kind": tie.kind,
+        "value": tie.value,
+        "how": tie.how,
+        "label": tie.label,
+        "platform": tie.platform,
+        "platform_user_id": tie.platform_user_id,
+        "status": tie.status,
+        "made_by_account_id": made_by,
+        "made_at": func.now(),
+    }
+    new = insert(AccountExternalId).values(tenant_id=tenant_id, account_id=account_id, **values)
+    await session.execute(
+        new.on_conflict_do_update(
+            index_elements=[AccountExternalId.account_id, AccountExternalId.kind], set_=values
+        )
+    )
+
+
+async def get(session: AsyncSession, *, account_id: uuid.UUID, kind: str) -> ExternalId | None:
+    """The account's tie of one kind, or None."""
+    row = await session.get(AccountExternalId, (account_id, kind))
+    return None if row is None else _of(row)
+
+
+async def accounts_with(
+    session: AsyncSession, *, tenant_id: uuid.UUID, kind: str, value: str
+) -> list[uuid.UUID]:
+    """The tenant's accounts tied to `value` (any case), oldest tie first."""
+    rows = await session.execute(
+        select(AccountExternalId.account_id)
+        .where(
+            AccountExternalId.tenant_id == tenant_id,
+            AccountExternalId.kind == kind,
+            func.lower(AccountExternalId.value) == value.lower(),
+        )
+        .order_by(AccountExternalId.made_at, AccountExternalId.account_id)
+    )
+    return list(rows.scalars())
+
+
+async def unlink(session: AsyncSession, *, account_id: uuid.UUID, kind: str) -> str | None:
+    """Remove the account's tie of one kind; the value it had, or None."""
+    return (
+        await session.execute(
+            delete(AccountExternalId)
+            .where(AccountExternalId.account_id == account_id, AccountExternalId.kind == kind)
+            .returning(AccountExternalId.value)
+        )
+    ).scalar_one_or_none()
+
+
+async def hold(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    platform_user_id: str,
+    tie: ExternalId,
+    made_by: uuid.UUID | None = None,
+) -> None:
+    """Keep a tie for a chat user with no account yet, replacing their held tie of that kind."""
+    values: dict[str, Any] = {
+        "value": tie.value,
+        "how": tie.how,
+        "label": tie.label,
+        "made_by_account_id": made_by,
+        "made_at": func.now(),
+    }
+    new = insert(PendingIdentityLink).values(
+        tenant_id=tenant_id,
+        platform=platform,
+        platform_user_id=platform_user_id,
+        kind=tie.kind,
+        **values,
+    )
+    await session.execute(
+        new.on_conflict_do_update(
+            index_elements=[
+                PendingIdentityLink.tenant_id,
+                PendingIdentityLink.platform,
+                PendingIdentityLink.platform_user_id,
+                PendingIdentityLink.kind,
+            ],
+            set_=values,
+        )
+    )
+
+
+async def held(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, platform_user_id: str
+) -> list[ExternalId]:
+    """The ties held for a chat user, by kind."""
+    rows = await session.execute(
+        select(PendingIdentityLink)
+        .where(
+            PendingIdentityLink.tenant_id == tenant_id,
+            PendingIdentityLink.platform == platform,
+            PendingIdentityLink.platform_user_id == platform_user_id,
+        )
+        .order_by(PendingIdentityLink.kind)
+    )
+    return [
+        ExternalId(r.kind, r.value, r.how, r.label, platform, platform_user_id, made_at=r.made_at)
+        for r in rows.scalars()
+    ]
+
+
+async def apply_pending(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    platform_user_id: str,
+    account_id: uuid.UUID,
+) -> int:
+    """Move the ties held for a chat user onto their account, once it exists. A kind the
+    account already has keeps its own tie; the held one is dropped. How many moved."""
+    moved = await session.execute(
+        text(
+            """
+            WITH gone AS (
+                DELETE FROM pending_identity_links
+                WHERE tenant_id = :tenant AND platform = :platform
+                  AND platform_user_id = :user
+                RETURNING kind, value, label, how, made_by_account_id, made_at
+            )
+            INSERT INTO account_external_ids (
+                tenant_id, account_id, kind, value, label, how, platform, platform_user_id,
+                made_by_account_id, made_at
+            )
+            SELECT :tenant, :account, kind, value, label, how, :platform, :user,
+                made_by_account_id, made_at
+            FROM gone
+            ON CONFLICT (account_id, kind) DO NOTHING
+            """
+        ),
+        {
+            "tenant": tenant_id,
+            "platform": platform,
+            "user": platform_user_id,
+            "account": account_id,
+        },
+    )
+    return cast(CursorResult[Any], moved).rowcount
+
+
+# ---- Erasure ----------------------------------------------------------------------------------
+
+
+async def count_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    return (
+        await session.scalar(
+            select(func.count())
+            .select_from(AccountExternalId)
+            .where(AccountExternalId.account_id == account_id)
+        )
+    ) or 0
+
+
+async def delete_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    """Remove every tie of the account (the account row would cascade them too)."""
+    done = await session.execute(
+        delete(AccountExternalId).where(AccountExternalId.account_id == account_id)
+    )
+    return cast(CursorResult[Any], done).rowcount
+
+
+def _pending(tenant_id: uuid.UUID, platform: str, platform_user_id: str) -> list[Any]:
+    return [
+        PendingIdentityLink.tenant_id == tenant_id,
+        PendingIdentityLink.platform == platform,
+        PendingIdentityLink.platform_user_id == platform_user_id,
+    ]
+
+
+async def count_pending_for_platform_user(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, platform_user_id: str
+) -> int:
+    return (
+        await session.scalar(
+            select(func.count())
+            .select_from(PendingIdentityLink)
+            .where(*_pending(tenant_id, platform, platform_user_id))
+        )
+    ) or 0
+
+
+async def delete_pending_for_platform_user(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, platform_user_id: str
+) -> int:
+    done = await session.execute(
+        delete(PendingIdentityLink).where(*_pending(tenant_id, platform, platform_user_id))
+    )
+    return cast(CursorResult[Any], done).rowcount
+
+
+# ---- The GitHub links' carry-over ------------------------------------------------------------
+
+
+async def remove_github_ties(
+    session: AsyncSession, *, account_ids: Collection[uuid.UUID] | Select[tuple[uuid.UUID]]
+) -> int:
+    """Remove the copied `github` tie of each account whose old GitHub link was removed, in
+    the same transaction. Every remover of an `account_github_links` row calls it; an
+    account's own deletion cascades both. How many went."""
+    ids = account_ids if isinstance(account_ids, Select) else list(account_ids)
+    done = await session.execute(
+        delete(AccountExternalId).where(
+            AccountExternalId.kind == GITHUB, AccountExternalId.account_id.in_(ids)
+        )
+    )
+    return cast(CursorResult[Any], done).rowcount
+
+
+async def copy_github_links(session: AsyncSession) -> int:
+    """Make every account's `github` tie match `account_github_links` and `github_user_links`,
+    in every tenant: add or update each linked account's tie (id, login, how, status,
+    generations) and remove a `github` tie whose old link is gone.
+
+    It also brings the sealed tokens and their expiry, which the migration's copy left out:
+    run it in the change that makes this table the GitHub links' home, at the moment the
+    homes switch, while the old tables are still the ones written and after the last release
+    that writes only them has stopped. Running it again changes nothing. How many ties it
+    added, changed or removed."""
+    changed = await session.execute(
+        text(
+            """
+            INSERT INTO account_external_ids (
+                tenant_id, account_id, kind, value, label, how, platform, platform_user_id,
+                status, token_generation, link_generation, encrypted_access_token,
+                encrypted_refresh_token, access_expires_at, refresh_expires_at, made_at
+            )
+            SELECT a.tenant_id, l.account_id, 'github', u.github_user_id::text, u.login,
+                l.verified_via, l.platform, l.platform_user_id, u.status, u.token_generation,
+                u.link_generation, u.encrypted_access_token, u.encrypted_refresh_token,
+                u.access_expires_at, u.refresh_expires_at, l.linked_at
+            FROM account_github_links l
+            JOIN github_user_links u ON u.github_user_id = l.github_user_id
+            JOIN accounts a ON a.id = l.account_id
+            ON CONFLICT (account_id, kind) DO UPDATE SET
+                value = excluded.value, label = excluded.label, how = excluded.how,
+                platform = excluded.platform, platform_user_id = excluded.platform_user_id,
+                status = excluded.status, token_generation = excluded.token_generation,
+                link_generation = excluded.link_generation,
+                encrypted_access_token = excluded.encrypted_access_token,
+                encrypted_refresh_token = excluded.encrypted_refresh_token,
+                access_expires_at = excluded.access_expires_at,
+                refresh_expires_at = excluded.refresh_expires_at, made_at = excluded.made_at
+            WHERE (
+                account_external_ids.value, account_external_ids.label, account_external_ids.how,
+                account_external_ids.platform, account_external_ids.platform_user_id,
+                account_external_ids.status, account_external_ids.token_generation,
+                account_external_ids.link_generation, account_external_ids.encrypted_access_token,
+                account_external_ids.encrypted_refresh_token,
+                account_external_ids.access_expires_at, account_external_ids.refresh_expires_at,
+                account_external_ids.made_at
+            ) IS DISTINCT FROM (
+                excluded.value, excluded.label, excluded.how, excluded.platform,
+                excluded.platform_user_id, excluded.status, excluded.token_generation,
+                excluded.link_generation, excluded.encrypted_access_token,
+                excluded.encrypted_refresh_token, excluded.access_expires_at,
+                excluded.refresh_expires_at, excluded.made_at
+            )
+            """
+        )
+    )
+    gone = await session.execute(
+        text(
+            """
+            DELETE FROM account_external_ids e
+            WHERE e.kind = 'github' AND NOT EXISTS (
+                SELECT 1 FROM account_github_links l
+                JOIN github_user_links u ON u.github_user_id = l.github_user_id
+                WHERE l.account_id = e.account_id
+            )
+            """
+        )
+    )
+    return cast(CursorResult[Any], changed).rowcount + cast(CursorResult[Any], gone).rowcount

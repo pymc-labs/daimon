@@ -18,6 +18,7 @@ from daimon.core.channel_audience import (
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.domain import FeatureTarget, TenantRow
@@ -400,13 +401,13 @@ async def test_on_is_refused_until_the_server_has_internal_roles(db_session: Asy
     tenant = await make_tenant(db_session, platform="discord", workspace_id="g-2")
     place = FeaturePlace(tenant_id=tenant.id, platform="discord")
 
-    async def turn(value: str) -> None:
+    async def turn(value: str, key: str = "audience_hold") -> None:
         await set_workspace_feature(
             db_session,
             None,
             tenant_id=tenant.id,
             platform="discord",
-            key="audience_hold",
+            key=key,
             value=value,
             account_id=None,
             surface="chat",
@@ -419,6 +420,17 @@ async def test_on_is_refused_until_the_server_has_internal_roles(db_session: Asy
 
     await turn("shadow")  # report only needs no roles
     assert await audience_mode(db_session, place) == "shadow"
+
+    # Spaces tell people apart by their member roles, but only once their switch is On.
+    only_spaces = TenantAccessPolicy(**from_yaml_spaces({"team": {"member_roles": ["301"]}}))
+    await set_access_policy(db_session, tenant_id=tenant.id, policy=only_spaces)
+    with pytest.raises(ChannelChangeRefused):
+        await turn("on")
+    await turn("on", key="spaces")
+    await turn("on")
+    assert await audience_mode(db_session, place) == "on"
+    await turn("off")
+    await turn("off", key="spaces")
 
     await set_access_policy(
         db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(internal_role_ids=("301",))

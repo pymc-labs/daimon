@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from daimon.core.stores import (
+    access_policy,
     account_records,
     accounts,
     agent_posts,
@@ -26,6 +27,7 @@ from daimon.core.stores import (
     direct_messages,
     dm_access,
     dm_carry_overs,
+    external_ids,
     github_connect,
     held_timers,
     host_call_cards,
@@ -549,6 +551,23 @@ ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "user_configs",
         (accounts.count_user_config_for_account, accounts.delete_user_config_for_account),
+    ),
+    # The person's accounts elsewhere (a company email, a GitHub account), and the ties an
+    # admin or an import held for their chat user ids before they had an account.
+    by_account(
+        "account_external_ids",
+        (external_ids.count_for_account, external_ids.delete_for_account),
+    ),
+    by_user(
+        "pending_identity_links",
+        _tpu(external_ids.delete_pending_for_platform_user),
+        count=_tpu(external_ids.count_pending_for_platform_user),
+    ),
+    # The notes the person typed on access settings changes they made; the account's own
+    # deletion then clears who made them.
+    by_account(
+        "access_policy_notes",
+        (access_policy.count_notes_by_account, access_policy.clear_notes_by_account),
     ),
     by_account(
         "direct_message_conversations",
