@@ -1,0 +1,25 @@
+{
+  "description": [
+    "Anthropic token use per API key, priced into estimated spend: the split the",
+    "billed report doesn't have. Answers which key is spending. The last 7 days unless",
+    "since and until are given (93 days at most). These amounts are usage times list",
+    "price and won't match an invoice; a model with no list price is named and left out.",
+    "For you, not to pass on: for billed totals, use spend_report."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "since": {
+        "default": "",
+        "description": "A day, YYYY-MM-DD (UTC), included.",
+        "type": "string"
+      },
+      "until": {
+        "default": "",
+        "description": "A day, YYYY-MM-DD (UTC), included.",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  }
+}

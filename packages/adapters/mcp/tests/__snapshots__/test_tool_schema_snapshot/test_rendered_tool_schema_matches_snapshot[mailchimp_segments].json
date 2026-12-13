@@ -1,0 +1,33 @@
+{
+  "description": [
+    "The segments of a Mailchimp audience: id, name, type (saved, static, fuzzy) and",
+    "member count. For you, not to pass on: pass a segment's id to mailchimp_members to",
+    "list its members."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "count": {
+        "default": 10,
+        "description": "Segments per call, 1-1000.",
+        "maximum": 1000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "list_id": {
+        "description": "The audience's id: its list_id in the audience list.",
+        "type": "string"
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "list_id"
+    ],
+    "type": "object"
+  }
+}

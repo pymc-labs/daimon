@@ -1,0 +1,25 @@
+{
+  "description": [
+    "The organization's billed Anthropic spend, from the provider's cost report: the",
+    "real meter, not an estimate. The total, then cost by day, model and workspace. The",
+    "last 7 days unless since and until are given (93 days at most; without until it",
+    "ends today). The report runs 1-2 days behind. For you, not to pass on: for which",
+    "API key is spending, use spend_keys."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "since": {
+        "default": "",
+        "description": "A day, YYYY-MM-DD (UTC), included.",
+        "type": "string"
+      },
+      "until": {
+        "default": "",
+        "description": "A day, YYYY-MM-DD (UTC), included.",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  }
+}

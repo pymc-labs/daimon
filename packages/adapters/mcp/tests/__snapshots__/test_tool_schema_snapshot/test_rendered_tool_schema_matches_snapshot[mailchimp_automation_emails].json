@@ -1,0 +1,19 @@
+{
+  "description": [
+    "Each email of one Mailchimp automation workflow in order: position, subject,",
+    "status, emails sent, opens, clicks and rates, to find the step that does worst."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "workflow_id": {
+        "description": "The automation's (workflow's) id in the automation list.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "workflow_id"
+    ],
+    "type": "object"
+  }
+}

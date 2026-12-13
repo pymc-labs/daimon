@@ -1,0 +1,65 @@
+{
+  "description": [
+    "The members of one known Mailchimp audience, or of one of its segments: email,",
+    "status, average open and click rate, last change and tags. A segment lists everyone",
+    "in it, or only its subscribed members. For you, not to pass on: to find one person",
+    "by email or name when the audience is unknown, use mailchimp_search; a segment's id",
+    "comes from mailchimp_segments."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "count": {
+        "default": 20,
+        "description": "Members per call, 1-1000.",
+        "maximum": 1000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "list_id": {
+        "description": "The audience's id: its list_id in the audience list.",
+        "type": "string"
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "segment_id": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only this segment's members: its id in the segments."
+      },
+      "status": {
+        "anyOf": [
+          {
+            "enum": [
+              "subscribed",
+              "unsubscribed",
+              "cleaned",
+              "pending"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only members with this status."
+      }
+    },
+    "required": [
+      "list_id"
+    ],
+    "type": "object"
+  }
+}

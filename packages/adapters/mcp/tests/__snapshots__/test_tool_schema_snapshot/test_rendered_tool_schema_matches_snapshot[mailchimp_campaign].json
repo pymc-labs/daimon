@@ -1,0 +1,35 @@
+{
+  "description": [
+    "One Mailchimp campaign's report: emails sent, abuse reports, unsubscribes,",
+    "bounces, opens and clicks; with include_content, also its body (A/B variants",
+    "labelled). Mailchimp keeps reports only for sent campaigns."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "campaign_id": {
+        "description": "The campaign's id in the campaign list.",
+        "type": "string"
+      },
+      "format": {
+        "default": "plain_text",
+        "description": "The body's form: plain_text (smaller), html or both.",
+        "enum": [
+          "html",
+          "plain_text",
+          "both"
+        ],
+        "type": "string"
+      },
+      "include_content": {
+        "default": false,
+        "description": "Also return the campaign's body, in `format`.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "campaign_id"
+    ],
+    "type": "object"
+  }
+}
