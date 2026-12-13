@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Callable
 from typing import Literal
 
 import httpx
+from mux.contracts.usage import UsageObservation
 
 from .script import Conn, Script
 
@@ -59,10 +60,12 @@ class Progress:
         self.opens = 0
         self.quiet = False
         """A connection has ended without the turn's end: reads now may fail."""
-        self.phase: Literal["status", "replay"] | None = None
-        """The host read in flight, set by `drive` around `io.status` and `io.replay`."""
+        self.phase: Literal["status", "replay", "replay_usage"] | None = None
+        """The host read in flight, set by `drive` around the IO method."""
         self.polled = False
         """A polled wire: its own poll is the read after a quiet stream."""
+        self.usage: list[UsageObservation] = []
+        self.usage_failed = 0
         self.status_failed = 0
         self.replay_failed = 0
         self.interrupts = 0
@@ -93,19 +96,28 @@ class Progress:
             return conn, self.finish()
         return conn, self.produce(conn.deliver)
 
-    def read_fails(self) -> bool:
-        """Whether this wire read, made inside the host's status read or replay
-        after a quiet stream, is one the script fails. Counted per operation."""
+    async def record_usage(self, *, observation: UsageObservation) -> bool:
+        self.usage.append(observation)
+        return True
+
+    def read_failure(self) -> httpx.Response | None:
+        """Fail only the scripted reads after a quiet stream."""
         if not self.quiet:
-            return False
+            return None
         phase = "status" if self.phase is None and self.polled else self.phase
+        if phase in ("status", "replay_usage") and self.script.status_refusal is not None:
+            if phase == "status":
+                self.status_failed += 1
+            else:
+                self.usage_failed += 1
+            return httpx.Response(self.script.status_refusal, json={"error": {"message": "denied"}})
         if phase == "status" and self.status_failed < self.script.status_failures:
             self.status_failed += 1
-            return True
-        if phase == "replay" and self.replay_failed < self.script.replay_failures:
+        elif phase == "replay" and self.replay_failed < self.script.replay_failures:
             self.replay_failed += 1
-            return True
-        return False
+        else:
+            return None
+        return httpx.Response(503, json={"error": {"type": "overloaded", "message": "try again"}})
 
     def interrupted(self) -> None:
         self.interrupts += 1
@@ -113,13 +125,11 @@ class Progress:
 
     def facts(self) -> dict[str, object]:
         return {
+            "usage": self.usage,
+            "usage_failed": self.usage_failed,
             "opens": self.opens,
             "interrupts": self.interrupts,
             "status_failed": self.status_failed,
             "replay_failed": self.replay_failed,
             "order": self.order,
         }
-
-
-def unavailable(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(503, json={"error": {"type": "overloaded", "message": "try again"}})

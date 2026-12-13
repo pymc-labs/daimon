@@ -142,10 +142,9 @@ Every turn runs through the neutral ports of [mux](mux.md).
   and the tool lines. A tool line names the tool and nothing it was called
   with, except a search query, a fetched host name or a file's base name. A
   command or URL path never reaches the card.
-- **Reconnection.** The stream closes cleanly about every ten minutes. After a
-  silent end the driver asks the provider whether the session is still
-  running, so silence is never read as a truncated success. A dropped
-  connection gets a bounded two-attempt retry.
+- **Reconnection.** Silence is never read as a truncated success. The driver
+  checks status after a silent close and during quiet OpenAI and Gemini streams.
+  Losing access ends the turn. Dropped connections get two attempts.
 - **Billing posture.** Every call declares `Billed`, which meters each model
   request, or `BillingExempt`, which meters nothing and logs why.
 - **Tool confirmation.** Every call declares what happens when the provider

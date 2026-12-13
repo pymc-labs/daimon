@@ -16,6 +16,7 @@ from copy import deepcopy
 import httpx
 import pytest
 from daimon.core.turn.gemini import PROFILE, GeminiTurnIO
+from google.genai.errors import ClientError
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ChannelRef, ModelRef, ThreadRef
 from mux.contracts.resources import AgentSpec, EnvironmentSpec, SessionSpec
@@ -82,7 +83,9 @@ class InteractionsWire(FakeTransport):
 
     async def get(self, interaction_id: str) -> Object:
         self.read_requests.append(interaction_id)
-        if self.progress.read_fails():
+        if (failure := self.progress.read_failure()) is not None:
+            if failure.is_client_error:
+                raise normalize_error(ClientError(failure.status_code, failure.json()))
             raise normalize_error(httpx.ConnectError("unavailable"))
         return self.interaction(read=True)
 
