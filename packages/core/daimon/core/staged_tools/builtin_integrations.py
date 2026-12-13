@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Final
 
-BUILTIN_INTEGRATION_TOOLS: Final[frozenset[str]] = frozenset()
-"""Every `daimon-mcp` tool of a built-in integration (`daimon.core.spaces.INTEGRATIONS`). Name
-a tool here in the change that registers it on the server."""
+from daimon.core.integration_registry import TOOLS
+
+BUILTIN_INTEGRATION_TOOLS: Final[frozenset[str]] = TOOLS
+"""Every `daimon-mcp` tool of a built-in integration, named in its row of
+`daimon.core.integration_registry` in the change that registers it on the server."""

@@ -64,6 +64,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 
+from daimon.core import integration_registry
 from daimon.core.access_policy import (
     TenantAccessPolicy,
     attach_automatic_rules,
@@ -88,20 +89,8 @@ from pydantic import ValidationError
 
 #: The one open Space of a workspace that names none.
 WORKSPACE: Final = "*"
-#: The builtin integrations a Space may attach by name.
-INTEGRATIONS: Final = frozenset(
-    {
-        "hubspot",
-        "google",
-        "toggl",
-        "notion",
-        "mailchimp",
-        "dub",
-        "linkedin",
-        "site_stats",
-        "spend",
-    }
-)
+#: The builtin integrations a Space may attach by name (`daimon.core.integration_registry`).
+INTEGRATIONS: Final = frozenset(integration_registry.BY_KEY)
 
 # Why a call got its answer; for operators and logs, never shown to a person as is.
 UNREADABLE: Final = "the permissions could not be read, so nothing is open"

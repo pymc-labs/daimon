@@ -50,6 +50,7 @@ from daimon.adapters.mcp.oauth_slack import build_oauth_slack_routes
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.slack_http import SlackHttpSession
+from daimon.adapters.mcp.staged import mount_staged_routes, register_staged_tools
 from daimon.adapters.mcp.tools import (
     agent_chat,
     agents,
@@ -665,6 +666,7 @@ def create_mcp_app(
     register_ops_issues_tools(mcp, runtime)  # failures and warnings
     register_away_tools(mcp, runtime)  # a feed's away statuses
     register_operator_token_renew_tools(mcp, runtime)  # an operator token renews itself
+    register_staged_tools(mcp, runtime)  # each staged switch's own pack (`staged.PACKS`)
 
     register_upload_tool(mcp, runtime=runtime)
 
@@ -808,6 +810,7 @@ def create_mcp_app(
         prefix = urlsplit(public_url).path.rstrip("/")
         app.add_route(prefix + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"])
     app.add_route("/readyz", _build_readyz(effective_sessionmaker), methods=["GET"])
+    mount_staged_routes(app, runtime)  # 404 until the switch is On for the request's workspace
     app.add_route(
         "/avatars/{token}/{sha12}.png",
         _build_avatar_route(effective_sessionmaker),

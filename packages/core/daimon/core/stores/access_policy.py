@@ -298,15 +298,11 @@ async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> 
 
 
 async def spaces_on(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
-    """Whether the workspace's `spaces` switch is On, read at its own platform. Imported
-    here, not at the top: the feature modules import this store."""
-    from daimon.core.features.snapshot import FeaturePlace, feature_in
+    """Whether the workspace's `spaces` switch is On. Imported here, not at the top: the
+    feature modules import this store."""
+    from daimon.core.features.staged import switch_on
 
-    tenant = await session.get(Tenant, tenant_id)
-    if tenant is None:
-        return False
-    found = await feature_in(session, None, FeaturePlace(tenant_id, tenant.platform), "spaces")
-    return found.value == "on"
+    return await switch_on(session, tenant_id, "spaces")
 
 
 def _check_spaces(policy: TenantAccessPolicy) -> None:
