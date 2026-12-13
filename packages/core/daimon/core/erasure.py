@@ -38,6 +38,8 @@ from daimon.core.stores import (
     mcp_tokens,
     monitoring,
     ops_events,
+    prompt_backups,
+    routine_approvals,
     routines,
     secret_shares,
     slack_turn_contexts,
@@ -586,6 +588,22 @@ ERASABLE: tuple[Erasable, ...] = (
             (github_user_access.count_for_account, github_user_access.delete_for_account),
         ),
         tables=github_user_access.TABLES,
+    ),
+    # Who approved or withdrew a routine's tool approval (the approval stays, the person
+    # goes), and the rewording step's backups of the person's own text.
+    replace(
+        by_account(
+            "routine_tool_approvals",
+            (routine_approvals.count_for_account, routine_approvals.erase_for_account),
+        ),
+        tables=routine_approvals.TABLES,
+    ),
+    replace(
+        by_account(
+            "prompt_rewrite_backups",
+            (prompt_backups.count_for_account, prompt_backups.erase_for_account),
+        ),
+        tables=prompt_backups.TABLES,
     ),
     by_account(
         "direct_message_conversations",

@@ -113,6 +113,8 @@ class PurgePreview(BaseModel):
     access_policy_notes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     history: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     github_user_access: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    routine_tool_approvals: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    prompt_rewrite_backups: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_people: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_admin_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
