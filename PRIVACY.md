@@ -173,6 +173,11 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
 - **Feedback and help requests** from a workspace not linked to your account.
   Ask the operator to remove them.
 - **Security logs.** The remaining detail expires under the retention above.
+- **Server membership.** Who the chat platform lists as a member of a server or
+  workspace: your platform user ID, whether you are an admin there and, on
+  Discord, your role IDs. Deleting your account leaves it, because the platform
+  would list you again at the next reload. It is removed when the platform
+  reports that you left, or when the whole workspace is retired.
 
 Operators include audit records in an export with
 `daimon audit list TENANT_UUID --account ACCOUNT_UUID --json`, paging with

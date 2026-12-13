@@ -77,6 +77,13 @@ Deliberate carve-outs:
 - `workspace_members` rows are kept: they mirror who the chat platform lists as a
   member (platform user id and admin flag, no content), and the next reload would
   restore a deleted row. They go when the install ends.
+- `discord_member_facts` rows, and member overwrites in `discord_overwrite_facts`, are
+  kept for the same reason: they mirror what Discord shows (user id, role ids, time-out,
+  an overwrite's bits), and the next sync would restore them. Deleting a current member's
+  row would also hide them from the room's viewers and open rooms they close. A member row
+  goes when the person leaves the server (`discord_raw_facts.drop_members`) or the install
+  ends. A member overwrite stays until its channel goes, a whole-set replace no longer lists
+  it, or the install ends.
 - The user's GitHub-side OAuth grant is not revoked. No GitHub API client enters
   the purge path — we delete only our encrypted credential and oauth-state rows
   from our own DB.

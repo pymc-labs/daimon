@@ -1351,8 +1351,18 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             "support_menus",
             "support_menu_places",
             "support_channels",
+            # Discord's own statement of who is in a server (a member's user id, role ids
+            # and time-out) and of a channel's overwrites, some naming a member. The next
+            # sync writes them back, and deleting a current member's row could open a room
+            # they cannot see. A member row goes when the person leaves the server
+            # (`discord_raw_facts.drop_members`) or the install ends; a member overwrite
+            # when its channel goes, a whole-set replace no longer lists it, or the
+            # install ends.
+            "discord_member_facts",
+            "discord_overwrite_facts",
         }
     )
+    assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"
 
     in_scope: dict[str, str] = {}
     for name, table in Base.metadata.tables.items():
