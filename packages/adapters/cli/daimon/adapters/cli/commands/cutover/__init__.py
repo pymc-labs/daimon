@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Annotated, Protocol
 
 import typer
-from daimon.adapters.cli.commands.cutover import reword
+from daimon.adapters.cli.commands.cutover import approvals, links, reword
 from daimon.adapters.cli.commands.cutover.names import NamesFileError, Table, load_table
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import build_runtime
@@ -39,6 +39,17 @@ reword_app = typer.Typer(
     no_args_is_help=True,
 )
 cutover_app.add_typer(reword_app, name="reword")
+approvals_app = typer.Typer(
+    help="Copy the source system's routine tool approvals, once the rewording has run.",
+    no_args_is_help=True,
+)
+cutover_app.add_typer(approvals_app, name="approvals")
+links_app = typer.Typer(
+    help="Copy people's account links (company email, GitHub account and the others the "
+    "source system holds) from the source system.",
+    no_args_is_help=True,
+)
+cutover_app.add_typer(links_app, name="links")
 
 
 class Out(Protocol):
@@ -53,7 +64,7 @@ TenantOption = Annotated[uuid.UUID, typer.Option("--tenant", help="The workspace
 _NAMES_HELP = (
     "The names file: a JSON object with servers (the tool servers that go away), renames "
     "(old name to new), gone (old name to what to use instead) and after_server (names "
-    "from gone that count only after a server's name)."
+    "from renames or gone that count only after a server's name)."
 )
 NamesOption = Annotated[Path, typer.Option("--names", help=_NAMES_HELP)]
 NewRunNamesOption = Annotated[
@@ -273,3 +284,48 @@ def drop_command(
     source system's tools, putting the old names back would only break routines. A dropped
     run can no longer be undone."""
     _cli(lambda sessions, out, _op: run_drop(sessions, out, tenant_id=tenant, run_id=run))
+
+
+ExportOption = Annotated[
+    Path, typer.Option("--export", help="The source system's export: a JSON file.")
+]
+
+
+@approvals_app.command("import")
+def approvals_import_command(
+    tenant: TenantOption,
+    export: ExportOption,
+    names: NamesOption,
+    dry_run: DryRunOption = False,
+) -> None:
+    """Import each approval that still describes its routine, at its current revision and
+    under the tool's new name; list the rest for a person. Run it after reword install.
+    Safe to run again."""
+    table = _table(names)
+    try:
+        rows = approvals.load_export(export)
+    except approvals.ExportError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--export") from exc
+    _cli(
+        lambda sessions, out, _op: approvals.run_import(
+            sessions, out, tenant_id=tenant, export=rows, table=table, dry_run=dry_run
+        )
+    )
+
+
+@links_app.command("import")
+def links_import_command(
+    tenant: TenantOption, export: ExportOption, dry_run: DryRunOption = False
+) -> None:
+    """Link each person's accounts elsewhere to their Daimon account, or hold them until
+    they first write; never replace a link that exists. List the rest for a person. Safe to
+    run again."""
+    try:
+        found = links.load_export(export)
+    except links.ExportError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--export") from exc
+    _cli(
+        lambda sessions, out, _op: links.run_import(
+            sessions, out, tenant_id=tenant, export=found, dry_run=dry_run
+        )
+    )

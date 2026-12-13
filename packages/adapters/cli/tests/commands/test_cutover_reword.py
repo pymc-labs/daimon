@@ -126,19 +126,34 @@ def _renames(**renames: str) -> dict[str, object]:
     [
         ([], "give a JSON object with the keys"),
         ({k: v for k, v in NAMES.items() if k != "after_server"}, "after_server: missing"),
-        (_with(extra={}), "extra: not a key"),
-        (_renames(acme_send=""), "renames: acme_send: give a non-empty text"),
-        (_renames(acme_send="a b"), "renames: acme_send: 'a b' is not a tool name"),
-        (_renames(acme_send="acme_purge"), "acme_send: acme_purge is itself an old name"),
-        (_renames(acme_send="acme_send.v2"), "acme_send.v2 holds the old name acme_send"),
-        (_renames(acme_send="old-tools_post"), "old-tools_post holds the old name old-tools"),
-        (_renames(acme_send="acme_read", acme_read="x_read"), "acme_read is itself an old name"),
-        (_renames(acme_send="acme_read", acme_read="acme_send"), "is itself an old name"),
-        (_renames(fetch="acme_fetch"), "renames: fetch: an ordinary word; list it in after_server"),
-        (_with(renames={"acme_purge": "acme_wipe"}), "gone: acme_purge: also in renames"),
-        (_with(gone={"bad name": "x"}), "gone: 'bad name' is not a tool or server name"),
-        (_with(after_server=["other_x"]), "after_server: 'other_x' is not a name in renames"),
-        (_with(servers={}), "after_server: lookup: name the server it follows in servers"),
+        (_with(extra={}), "key 5: not a key of the names file"),
+        ({**NAMES, "sk-live-4eC39HqLyjWDarjtT1zdp7dc": {}}, "key 5: not a key"),
+        (_renames(acme_send=""), "renames: entry 1: give a non-empty text"),
+        (_renames(acme_send="a b"), "renames: entry 1: the new name is not a tool name"),
+        (_renames(acme_send="acme_purge"), "renames: entry 1: the new name is an old name"),
+        (_renames(acme_send="acme_send_v2"), "renames: entry 1: the new name holds an old name"),
+        (_renames(acme_send="acme_send.v2"), "renames: entry 1: the new name is not a tool name"),
+        (
+            _renames(acme_send="sk-live-4eC39HqLyjWDarjtT1zdp7dc"),
+            "renames: entry 1: the new name is not",
+        ),
+        (
+            _renames(acme_send="old-tools_post"),
+            "renames: entry 1: the new name holds an old name or a server's name",
+        ),
+        (
+            _renames(acme_send="acme_read", acme_read="x_read"),
+            "renames: entry 1: the new name is an old name",
+        ),
+        (_renames(acme_send="acme_read", acme_read="acme_send"), "the new name is an old name"),
+        (
+            _renames(fetch="acme_fetch"),
+            "renames: entry 1: an ordinary word; list it in after_server",
+        ),
+        (_with(renames={"acme_purge": "acme_wipe"}), "gone: entry 1: also in renames"),
+        (_with(gone={"bad name": "x"}), "gone: entry 1: not a tool or server name"),
+        (_with(after_server=["other_x"]), "after_server: entry 1: not a name in renames"),
+        (_with(servers={}), "after_server: name the server its names follow in servers"),
     ],
 )
 def test_a_bad_names_file_fails_naming_the_bad_entry(
@@ -149,6 +164,7 @@ def test_a_bad_names_file_fails_naming_the_bad_entry(
     with pytest.raises(NamesFileError, match=r"names\.json: ") as err:
         load_table(path)
     assert says in str(err.value)
+    assert "sk-live" not in str(err.value) and "acme_send" not in str(err.value)
 
 
 _POOL = (
@@ -202,7 +218,7 @@ def test_a_names_file_holds_the_whole_table(tmp_path: Path) -> None:
     assert both.exit_code == 2 and "planned with" in both.output, "a run uses its own table"
     path.write_text(json.dumps(_with(extra={})))
     bad = runner.invoke(cutover_app, ["reword", "scan", "--tenant", tenant, "--names", str(path)])
-    assert bad.exit_code == 2 and "extra: not a key" in bad.output
+    assert bad.exit_code == 2 and "key 5: not a key" in bad.output
 
 
 class Lines(list[str]):
