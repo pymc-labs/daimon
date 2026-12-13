@@ -647,11 +647,20 @@ async def test_a_rate_limit_stops_the_pass_and_reports_how_long() -> None:
 
 
 async def test_a_retry_after_is_kept_as_said_and_a_missing_one_is_half_an_hour() -> None:
+    """Up to a year a wait is kept whole; past it, held at a year; one that can't be read
+    (no number, `nan`) is half an hour. None of them breaks the pass."""
+    year = 365 * 86400.0
     cases = (
         (None, 1800.0),
         ("99999", 99999.0),
+        (str(3 * 86400), 3 * 86400.0),
         ("soon", 1800.0),
+        ("nan", 1800.0),
+        ("-5", 0.0),
+        ("inf", year),
+        ("1e300", year),
         ("Wed, 01 Apr 2026 11:00:00 GMT", 7200.0),
+        ("Fri, 31 Dec 9999 23:59:59 GMT", year),
     )
     for header, wait in cases:
         fake = FakeRecorder(meetings=many(1), limit_after=0, retry_after=header)
