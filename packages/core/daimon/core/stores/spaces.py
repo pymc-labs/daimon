@@ -27,6 +27,7 @@ from daimon.core._models import (
     ChannelConfig,
     ConnectorToken,
     Space,
+    SpaceAgent,
     SpaceRoom,
     SpaceStatus,
     SpaceSwitchDecision,
@@ -94,6 +95,22 @@ async def space_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> SpaceIds:
         select(SpaceRoom.channel_id, SpaceRoom.space_id).where(SpaceRoom.tenant_id == tenant_id)
     )
     return SpaceIds(workspace, named, {r.channel_id: r.space_id for r in rooms})
+
+
+async def agent_space_ids(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> dict[uuid.UUID | str, uuid.UUID]:
+    """The Space each agent's rows moved to (`space_agents`), by the agent's uuid and by its
+    provider id."""
+    rows = await session.execute(
+        select(SpaceAgent.agent_uuid, SpaceAgent.ma_agent_id, SpaceAgent.space_id).where(
+            SpaceAgent.tenant_id == tenant_id
+        )
+    )
+    found: dict[uuid.UUID | str, uuid.UUID] = {}
+    for row in rows:
+        found[row.agent_uuid] = found[row.ma_agent_id] = row.space_id
+    return found
 
 
 def named_space_id(tenant_id: uuid.UUID, name: str) -> uuid.UUID:

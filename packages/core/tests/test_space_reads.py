@@ -28,6 +28,10 @@ The rule reads, against the database:
 from __future__ import annotations
 
 import ast
+import asyncio
+import contextlib
+import json
+import re
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -1971,3 +1975,1131 @@ async def test_a_place_not_established_is_never_an_empty_place(named: _Named) ->
     for name in ("unknown in a room", "a run for nobody"):
         found = await space_reads.access_at(named.sessions, PLACES[name](named)[0])
         assert isinstance(found, space_reads.Unplaced), name
+
+
+# ---- Keys: the key home at On (`space_access.KEY_HOME`) ---------------------------------------
+
+DUB, NOTION, MAILCHIMP, HUBSPOT = "dub", "notion", "mailchimp", "hubspot"
+
+
+def _key_target(integration: str) -> str:
+    from daimon.core.stores.space_keys import integration_target
+
+    return integration_target(integration)
+
+
+async def _save_keys(world: _Named, rows: tuple[tuple[str, str, str, bool], ...]) -> None:
+    """(Space, integration, a value naming whose key it is, shared across Spaces)."""
+    from daimon.core.stores.space_keys import save_shared_key
+
+    spaces = {
+        "core": named_space_id(world.tenant, "core"),
+        "ops": named_space_id(world.tenant, "ops"),
+        "workspace": workspace_space_id(world.tenant),
+    }
+    async with world.sessions.begin() as s:
+        for space, integration, value, shared in rows:
+            await save_shared_key(
+                s,
+                tenant_id=world.tenant,
+                space_id=spaces[space],
+                integration=integration,
+                values={"api_key": value},
+                shared_across_spaces=shared,
+            )
+
+
+async def _save_server_keys(
+    world: _Named,
+    rows: tuple[tuple[uuid.UUID | None, str], ...],
+    *,
+    agent_of: dict[uuid.UUID, uuid.UUID] | None = None,
+) -> list[uuid.UUID]:
+    """Tool servers' keys kept by Space, written as stored rows: (Space, None for the
+    workspace's; the address as stored). Their agent key is the Space's agent, or the
+    Space's own id. Returns the rows' ids."""
+    from daimon.core._models import AgentMcpCredential
+
+    ids: list[uuid.UUID] = []
+    async with world.sessions.begin() as s:
+        for space, url in rows:
+            home = space or workspace_space_id(world.tenant)
+            row = AgentMcpCredential(
+                id=uuid.uuid4(),
+                tenant_id=world.tenant,
+                agent_id=(agent_of or {}).get(home, home),
+                space_id=home,
+                mcp_server_url=url,
+                encrypted_token=b"not opened here",
+            )
+            s.add(row)
+            ids.append(row.id)
+    return ids
+
+
+async def _save_sign_in(
+    world: _Named,
+    person: uuid.UUID,
+    integration: str,
+    token: str,
+    *,
+    agent: uuid.UUID | None = None,
+    expires_at: datetime | None = None,
+) -> None:
+    """A person's own sign-in to `integration`, kept in the workspace's Space, beside
+    `agent` (the workspace's own id when None)."""
+    from daimon.core._models import ConnectorToken
+    from daimon.core.github_credentials import encrypt_token
+    from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
+
+    async with world.sessions.begin() as s:
+        cipher = _cipher(s)
+        assert cipher is not None
+        now = datetime.now(UTC)
+        s.add(
+            ConnectorToken(
+                tenant_id=world.tenant,
+                account_id=person,
+                # The agent key beside the Space, as the triggers fill it (a stand-in).
+                agent_id=agent or workspace_space_id(world.tenant),
+                space_id=workspace_space_id(world.tenant),
+                server_url=_key_target(integration),
+                access_token_encrypted=encrypt_token(cipher, token),
+                refresh_token_encrypted=None,
+                token_endpoint="https://vendor.example/token",
+                client_id="client",
+                client_secret_encrypted=None,
+                token_endpoint_auth_method="none",
+                refresh_owner="daimon",
+                expires_at=expires_at,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+
+def _call(world: _Named, *, room: str | None, ben: bool = False) -> CallPlace:
+    """A chat turn in `room`, or in the person's DM, as Ana (or Ben)."""
+    person, discord = (world.ben, BEN_D) if ben else (world.ana, ANA_D)
+    kind = "channel" if room else "dm"
+    return CallPlace(world.tenant, "turn", "discord", kind, person, discord, room)
+
+
+async def _key(world: _Named, ask: Any, integration: str) -> Any:
+    from daimon.core.key_home import saved_key
+
+    async with world.sessions() as s:
+        found = await saved_key(s, ask, integration)
+    return getattr(found, "values", found)
+
+
+async def test_a_key_is_reached_only_through_the_spaces_its_place_reaches(named: _Named) -> None:
+    """At On a key belongs to a Space, never to an agent: a room of a named Space reaches
+    only that Space's keys and the workspace's shared across Spaces; a person's private
+    place reaches their Spaces'; a room outside every Space and a place Daimon could not
+    establish reach none. Listing the integrations agrees with each read."""
+    from daimon.core.key_home import NoKey, saved_integrations
+
+    await _save_keys(
+        named,
+        (
+            ("core", DUB, "core-dub", False),
+            ("ops", DUB, "ops-dub", False),
+            ("workspace", NOTION, "workspace-notion", False),
+            ("workspace", MAILCHIMP, "workspace-mailchimp", True),
+        ),
+    )
+    core, ops = _call(named, room=CORE_ROOM), _call(named, room=OPS_ROOM, ben=True)
+    assert await _key(named, core, DUB) == {"api_key": "core-dub"}
+    assert await _key(named, ops, DUB) == {"api_key": "ops-dub"}
+    assert await _key(named, core, NOTION) == NoKey(kept_apart=True), "a room kept apart"
+    assert await _key(named, core, MAILCHIMP) == {"api_key": "workspace-mailchimp"}
+    assert await _key(named, _call(named, room=None), DUB) == {"api_key": "core-dub"}
+    assert await _key(named, _call(named, room=None, ben=True), DUB) == {"api_key": "ops-dub"}
+    outside = _call(named, room=GENERAL)
+    unknown = CallPlace.unknown(named.tenant, "discord")
+    for integration in (DUB, NOTION, MAILCHIMP):
+        assert await _key(named, outside, integration) == NoKey(), "a room outside every Space"
+        assert await _key(named, unknown, integration) == NoKey(), "a place not established"
+    async with named.sessions() as s:
+        assert await saved_integrations(s, core) == {DUB, MAILCHIMP}
+        assert await saved_integrations(s, ops) == {DUB, MAILCHIMP}, "shared across Spaces"
+        assert await saved_integrations(s, outside) == frozenset()
+        assert await saved_integrations(s, unknown) == frozenset()
+
+
+async def test_a_persons_own_sign_in_is_theirs_alone_and_left_out_where_others_read(
+    named: _Named,
+) -> None:
+    """A person's own sign-in (an integration that allows one) is used in their private
+    place before the shared key; in a room others read, and for anyone else, only the
+    shared key in reach is."""
+    await _save_keys(named, (("core", HUBSPOT, "core-hubspot", False),))
+    await _save_sign_in(named, named.ana, HUBSPOT, "ana-own-token")
+    mine = await _key(named, _call(named, room=None), HUBSPOT)
+    assert mine["access_token"] == "ana-own-token"
+    assert await _key(named, _call(named, room=CORE_ROOM), HUBSPOT) == {"api_key": "core-hubspot"}
+    bens = await _key(named, _call(named, room=None, ben=True), HUBSPOT)
+    assert "access_token" not in getattr(bens, "keys", lambda: ())(), "never another's sign-in"
+
+
+async def test_no_key_of_another_workspace_is_read_or_written(named: _Named) -> None:
+    """A version names a row; read or written for another workspace it is not found."""
+    from daimon.core.key_home import NoKey, SavedKey
+    from daimon.core.stores import space_keys
+
+    await _save_keys(named, (("core", DUB, "core-dub", False),))
+    found = await _key_saved(named, _call(named, room=CORE_ROOM), DUB)
+    assert isinstance(found, SavedKey)
+    async with named.sessions.begin() as s:
+        other = (await make_tenant(s)).id
+    try:
+        async with named.sessions.begin() as s:
+            assert (
+                await space_keys.read_values(
+                    s, tenant_id=other, integration=DUB, whose="shared", version=found.version
+                )
+                is None
+            )
+            assert not await space_keys.replace_values(
+                s,
+                tenant_id=other,
+                integration=DUB,
+                whose="shared",
+                version=found.version,
+                values={"x": "y"},
+            )
+        elsewhere = CallPlace(other, "turn", "discord", "channel", named.ana, ANA_D, CORE_ROOM)
+        assert await _key(named, elsewhere, DUB) == NoKey()
+    finally:
+        async with named.sessions.begin() as s:
+            await delete_tenant(s, tenant_id=other)
+    assert await _key(named, _call(named, room=CORE_ROOM), DUB) == {"api_key": "core-dub"}
+
+
+async def _key_saved(world: _Named, ask: Any, integration: str) -> Any:
+    from daimon.core.key_home import saved_key
+
+    async with world.sessions() as s:
+        return await saved_key(s, ask, integration)
+
+
+async def _renew(
+    world: _Named, ask: Any, old: Any, values: dict[str, str], started: asyncio.Event
+) -> tuple[bool, Any]:
+    """As `tools/integrations/linkedin/auth.py` `renew` does: write over the copy it
+    renewed in a transaction, and when another wrote first, read the saved copy in the same
+    transaction."""
+    from daimon.core.key_home import replace_key, saved_key
+
+    async with world.sessions() as s, s.begin():
+        started.set()
+        saved = await replace_key(s, ask, DUB, old, values)
+        return saved, None if saved else await saved_key(s, ask, DUB)
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+async def test_two_renewals_of_one_copy_save_one_and_the_other_reads_it(
+    named: _Named, first: str
+) -> None:
+    """Two renewals of the same saved copy on two connections: the one that writes first
+    is saved, the other's write is refused once the first commits, and it reads the
+    winner's copy, in either order."""
+    from daimon.core.key_home import SavedKey, replace_key
+
+    await _save_keys(named, (("core", DUB, "old", False),))
+    ask = _call(named, room=CORE_ROOM)
+    old = await _key_saved(named, ask, DUB)
+    assert isinstance(old, SavedKey)
+    winner, loser = ("a", "b") if first == "a" else ("b", "a")
+    async with named.sessions() as s, s.begin():
+        assert await replace_key(s, ask, DUB, old, {"api_key": winner})
+        started = asyncio.Event()
+        racing = asyncio.create_task(_renew(named, ask, old, {"api_key": loser}, started))
+        await started.wait()
+        await asyncio.sleep(0.05)
+        assert not racing.done(), "the second write waits on the first's row"
+    saved, read = await racing
+    assert not saved
+    assert read.values == {"api_key": winner}, "the loser reads the winner's copy"
+    assert await _key(named, ask, DUB) == {"api_key": winner}
+
+
+async def test_a_renewal_whose_commit_fails_leaves_the_copy_for_the_next(named: _Named) -> None:
+    """A write that is rolled back saves nothing, and the waiting renewal of the same copy
+    is then saved."""
+    from daimon.core.key_home import SavedKey, replace_key
+
+    await _save_keys(named, (("core", DUB, "old", False),))
+    ask = _call(named, room=CORE_ROOM)
+    old = await _key_saved(named, ask, DUB)
+    assert isinstance(old, SavedKey)
+    async with named.sessions() as s:
+        await s.begin()
+        assert await replace_key(s, ask, DUB, old, {"api_key": "lost"})
+        started = asyncio.Event()
+        racing = asyncio.create_task(_renew(named, ask, old, {"api_key": "kept"}, started))
+        await started.wait()
+        await asyncio.sleep(0.05)
+        await s.rollback()
+    saved, _ = await racing
+    assert saved
+    assert await _key(named, ask, DUB) == {"api_key": "kept"}
+    again, _ = await _renew(named, ask, old, {"api_key": "again"}, asyncio.Event())
+    assert not again, "the copy it read is gone"
+
+
+async def test_a_key_never_shows_in_a_log_or_a_refusal(
+    named: _Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An opened key shows its values in no representation, log line or error that carries
+    it. A saved key that can't be opened is logged by its version alone, and the call gets
+    the plain no-key refusal, which names no value."""
+    import traceback
+
+    from daimon.core import key_home
+    from daimon.core._models import AgentMcpCredential
+    from sqlalchemy import update
+
+    await _save_keys(named, (("core", DUB, "secret-value-1", False),))
+    ask = _call(named, room=CORE_ROOM)
+    with structlog.testing.capture_logs() as logs:
+        opened = await _key_saved(named, ask, DUB)
+        async with named.sessions() as s, s.begin():
+            await key_home.replace_key(s, ask, DUB, opened, {"api_key": "secret-value-2"})
+        renewed = await _key_saved(named, ask, DUB)
+    assert isinstance(opened, key_home.SavedKey)
+    assert opened.values == {"api_key": "secret-value-1"}
+    assert renewed.values == {"api_key": "secret-value-2"}
+    try:
+        raise RuntimeError(opened, renewed)
+    except RuntimeError as err:
+        raised = "".join(traceback.format_exception(err))
+    shown = repr(opened) + str(renewed) + repr(logs) + raised
+    assert "secret-value" not in shown
+    async with named.sessions.begin() as s:
+        await s.execute(
+            update(AgentMcpCredential)
+            .where(AgentMcpCredential.tenant_id == named.tenant)
+            .values(encrypted_token=b"not a token")
+        )
+    with structlog.testing.capture_logs() as logs:
+        found = await _key_saved(named, ask, DUB)
+    assert found == key_home.NoKey(kept_apart=True)
+    text = key_home.no_key_text("Dub", ask, found)
+    assert text == (
+        "This conversation is kept apart and has no Dub account of its own. Ask an "
+        "admin to connect Dub here."
+    )
+    assert [e["event"] for e in logs] == ["space_keys.unreadable"]
+    assert "secret-value-1" not in repr(logs) + text + repr(found)
+
+
+def test_the_no_key_wording_is_one_set_for_every_path() -> None:
+    """The integrations host words a missing key with core's helper, never its own copy."""
+    from daimon.core import key_home
+
+    unknown = CallPlace.unknown(uuid.uuid4(), "discord")
+    known = CallPlace(uuid.uuid4(), "turn", "discord", "channel", None, None, "C1")
+    assert key_home.no_key_text("Dub", unknown, key_home.NoKey()).startswith(
+        "Daimon couldn't tell where this request comes from"
+    )
+    assert key_home.no_key_text("Dub", known, key_home.NoKey()) == (
+        "Dub isn't connected here. Ask an admin to connect it."
+    )
+    host = ROOT / "adapters/mcp/daimon/adapters/mcp/tools/integrations/_host.py"
+    assert "isn't connected here" not in host.read_text(), "one wording, in core"
+
+
+async def test_a_persons_erasure_and_a_workspace_retirement_remove_their_keys(
+    named: _Named,
+) -> None:
+    """A person's own integration sign-in goes with their erasure entry; a workspace's
+    keys are in the tables its retirement empties."""
+    from daimon.core.erasure import ERASABLE
+    from daimon.core.stores.tenant_retirement import purge_tables
+
+    await _save_sign_in(named, named.ana, HUBSPOT, "ana-own-token")
+    entry = next(e for e in ERASABLE if e.key == "connector_tokens")
+    assert entry is not None
+    from daimon.core.stores import connector_tokens
+
+    async with named.sessions.begin() as s:
+        assert await connector_tokens.delete_connector_tokens_for_account(s, account_id=named.ana)
+    mine = await _key(named, _call(named, room=None), HUBSPOT)
+    assert "access_token" not in getattr(mine, "keys", lambda: ())()
+    purged = {t.name for t in purge_tables()}
+    assert {"agent_mcp_credentials", "connector_tokens"} <= purged
+
+
+async def test_a_handle_open_before_the_switch_went_on_reads_keys_by_place_next_call(
+    named: _Named,
+) -> None:
+    """Nothing about a key is held by a chat thread or an MCP handle: each call asks the key
+    home, which reads the switch then. Off it is today's answer (no integration key); the
+    next call after the switch goes On reads by place."""
+    from daimon.core._models import FeatureValue
+    from daimon.core.key_home import NoKey
+    from sqlalchemy import update
+
+    await _save_keys(named, (("core", DUB, "core-dub", False),))
+    ask = _call(named, room=CORE_ROOM)
+    async with named.sessions.begin() as s:
+        await s.execute(
+            update(FeatureValue)
+            .where(FeatureValue.tenant_id == named.tenant, FeatureValue.key == "spaces")
+            .values(value="off")
+        )
+    assert await _key(named, ask, DUB) == NoKey()
+    async with named.sessions.begin() as s:
+        await s.execute(
+            update(FeatureValue)
+            .where(FeatureValue.tenant_id == named.tenant, FeatureValue.key == "spaces")
+            .values(value=ON)
+        )
+    assert await _key(named, ask, DUB) == {"api_key": "core-dub"}
+
+
+async def test_an_agents_page_lists_the_servers_and_rules_of_its_own_space(named: _Named) -> None:
+    """At On an agent's page shows the keys and rules of the Space its rows moved to, or the
+    workspace's for an agent with none, never an integration's key as a server."""
+    from daimon.core._models import SpaceAgent
+    from daimon.core.space_access import KEY_HOME
+
+    pinned, other = uuid.uuid4(), uuid.uuid4()
+    core = named_space_id(named.tenant, "core")
+    async with named.sessions.begin() as s:
+        s.add(
+            SpaceAgent(
+                tenant_id=named.tenant,
+                agent_uuid=pinned,
+                ma_agent_id="agent_core",
+                agent_name="core-agent",
+                space_id=core,
+            )
+        )
+    await _save_keys(named, (("core", DUB, "core-dub", False),))
+    await _save_server_keys(
+        named,
+        ((core, "https://core.example/mcp"), (None, "https://all.example/mcp")),
+        agent_of={core: pinned},
+    )
+    await _named_rules(named, (("core", None, "get_session", "deny"),))
+    assert KEY_HOME is not None
+    async with named.sessions() as s:
+        urls = await KEY_HOME.credential_urls(s, named.tenant, {pinned: (), other: ()})
+        rules = await KEY_HOME.tool_rules(s, named.tenant, {"agent_core": "core-agent"})
+    assert urls == {
+        pinned: frozenset({"https://core.example/mcp"}),
+        other: frozenset({"https://all.example/mcp"}),
+    }
+    assert [(r.agent_id, r.agent_name, r.tool_key, r.rule) for r in rules] == [
+        ("agent_core", "core-agent", f"{DAIMON_SERVER_NAME}/get_session", "deny")
+    ]
+
+
+async def test_resaving_a_key_changes_whether_other_spaces_reach_it(named: _Named) -> None:
+    """A key re-saved as shared across Spaces, or as not, takes its new sharing with its
+    new value: a room of another Space starts, or stops, reaching it."""
+    elsewhere = _call(named, room=OPS_ROOM, ben=True)
+    await _save_keys(named, (("workspace", MAILCHIMP, "first", True),))
+    assert await _key(named, elsewhere, MAILCHIMP) == {"api_key": "first"}
+    await _save_keys(named, (("workspace", MAILCHIMP, "second", False),))
+    assert await _key(named, elsewhere, MAILCHIMP) == _no_key(kept_apart=True)
+    await _save_keys(named, (("workspace", MAILCHIMP, "third", True),))
+    assert await _key(named, elsewhere, MAILCHIMP) == {"api_key": "third"}
+
+
+def _no_key(*, kept_apart: bool) -> Any:
+    from daimon.core.key_home import NoKey
+
+    return NoKey(kept_apart=kept_apart)
+
+
+def _changed_at(version: str) -> datetime:
+    return datetime.fromisoformat(version.removeprefix("oauth:").partition("@")[2])
+
+
+async def test_each_write_leaves_a_new_version_when_the_clock_reads_no_later(
+    named: _Named,
+) -> None:
+    """A saved copy whose change time is ahead of the clock (as two writes in one clock
+    tick would leave) still gets a new, later version from each write: a renewal, a
+    person's renewal and a re-save."""
+    from daimon.core._models import AgentMcpCredential, ConnectorToken
+    from daimon.core.key_home import replace_key
+    from sqlalchemy import update
+
+    await _save_keys(named, (("core", DUB, "one", False),))
+    await _save_sign_in(named, named.ana, HUBSPOT, "ana-one")
+    ahead = datetime.now(UTC) + timedelta(days=1)
+    async with named.sessions.begin() as s:
+        for table in (AgentMcpCredential, ConnectorToken):
+            await s.execute(
+                update(table).where(table.tenant_id == named.tenant).values(updated_at=ahead)
+            )
+    for ask, integration, values in (
+        (_call(named, room=CORE_ROOM), DUB, {"api_key": "two"}),
+        (_call(named, room=None), HUBSPOT, {"access_token": "ana-two"}),
+    ):
+        old = await _key_saved(named, ask, integration)
+        async with named.sessions() as s, s.begin():
+            assert await replace_key(s, ask, integration, old, values)
+        new = await _key_saved(named, ask, integration)
+        assert _changed_at(old.version) == ahead
+        assert _changed_at(new.version) == ahead + timedelta(microseconds=1)
+    await _save_keys(named, (("core", DUB, "three", False),))
+    third = await _key_saved(named, _call(named, room=CORE_ROOM), DUB)
+    assert _changed_at(third.version) == ahead + timedelta(microseconds=2)
+
+
+#: Each unit (a function, a method, or a module's own body) that reads or writes a key table
+#: in a statement that does not leave an integration's key out (`stores.key_targets`), or
+#: names a key table outside any statement, and why. Found from the code by
+#: `test_every_query_of_the_key_tables_leaves_integration_keys_out_or_says_why`.
+READS_INTEGRATION_KEYS: dict[tuple[str, str], str] = {
+    ("daimon.core.erasure", "<module>"): (
+        "names its erasure entry; the purge it runs removes every sign-in of a person's"
+    ),
+    ("daimon.core.stores.agent_rekey", "<module>"): (
+        "an agent's new key moves its rows, so an integration key the Space's agent holds "
+        "stays with that Space"
+    ),
+    ("daimon.core.agent_mcp_credentials", "_lock_agent_credentials"): (
+        "the table's name keys an advisory lock; no row is read"
+    ),
+    ("daimon.core.stores.agent_mcp_credentials", "upsert_credential"): (
+        "a tool server's writer: refuses an integration's address before it writes"
+    ),
+    ("daimon.core.stores.agent_mcp_credentials", "replace_token_by_id"): (
+        "by primary key, from a read that leaves integration keys out; skips one in Python"
+    ),
+    ("daimon.core.stores.agent_mcp_credentials", "delete_credential_by_id"): (
+        "by primary key, from a read that leaves integration keys out; skips one in Python"
+    ),
+    ("daimon.core.stores.connector_tokens", "_owner"): (
+        "a condition on whose row it is; every query that uses it leaves integration keys out"
+    ),
+    ("daimon.core.stores.connector_tokens", "upsert_connector_token"): (
+        "a tool server's writer: refuses an integration's address before it writes"
+    ),
+    ("daimon.core.stores.connector_tokens", "delete_connector_tokens_for_account"): (
+        "a person's erasure removes every sign-in of theirs"
+    ),
+    ("daimon.core.stores.connector_tokens", "delete_connector_tokens_for_agent"): (
+        "a deleted agent's rows go with it"
+    ),
+    ("daimon.core.stores.connector_tokens", "count_connector_tokens_for_account"): (
+        "counts what the erasure above removes"
+    ),
+    ("daimon.core.stores.space_keys", "read_values"): (
+        "the key home's read of one copy, only at its integration's exact target"
+    ),
+    ("daimon.core.stores.space_keys", "_sign_in_values"): "opens that copy's sign-in",
+    ("daimon.core.stores.space_keys", "replace_values"): (
+        "the key home's write over one copy, only at its integration's exact target"
+    ),
+    ("daimon.core.stores.space_keys", "save_shared_key"): (
+        "saves an integration's key at the target it builds itself"
+    ),
+    ("daimon.core.stores.space_keys", "save_own_sign_in"): (
+        "saves a person's own sign-in at the target it builds itself"
+    ),
+    ("daimon.core.stores.spaces", "space_rows"): (
+        "reads by Space for the key home and for tool servers; `space_access.resolve_place` "
+        "and `credential_urls` leave integration keys out of a tool server's answer"
+    ),
+}
+
+#: Migrations that name a key table, and why: each runs once, before any release reads.
+MIGRATIONS_NAMING_KEY_TABLES: dict[str, str] = {
+    "0010_agent_mcp_credentials.py": "creates the table",
+    "0196_connector_tokens.py": "creates the table",
+    "0258_spaces_stage_a.py": "adds the Space column, its backfill and triggers",
+}
+
+#: Scripts that name a key table, and why. None does.
+SCRIPTS_NAMING_KEY_TABLES: dict[str, str] = {}
+
+_KEY_MODELS = frozenset({"AgentMcpCredential", "ConnectorToken"})
+_KEY_TABLE_IN_TEXT = re.compile(r"\b(agent_mcp_credentials|connector_tokens)\b")
+_MODULE_PATH = re.compile(r"\bdaimon(\.\w+)+")
+_STATEMENTS = frozenset({"select", "update", "delete", "insert", "text", "exists"})
+#: What leaves an integration's key out inside one statement.
+_LEAVES_OUT = frozenset({"tool_servers_only", "_TOOL_SERVER"})
+
+
+def _key_query_problems(source: str) -> dict[str, list[int]]:
+    """Per unit of `source`, the lines of each statement that reads or writes a key table
+    without leaving integration keys out in that statement, and of each mention of a key
+    table outside any statement (a raw table name, a model handed on). Follows import
+    aliases, the models module under any name, and names rebound to a model."""
+    tree = ast.parse(source)
+    parents: dict[ast.AST, ast.AST] = {}
+    docstrings: set[int] = set()
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+        if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+            first = node.body[0] if node.body else None
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
+                docstrings.add(id(first.value))
+    models: set[str] = set()
+    builders: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                local = alias.asname or alias.name
+                if alias.name in _KEY_MODELS:
+                    models.add(local)
+                elif (node.module or "").startswith("sqlalchemy") and alias.name in _STATEMENTS:
+                    builders.add(local)
+
+    def mentions(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in models
+        if isinstance(node, ast.Attribute):
+            return node.attr in _KEY_MODELS
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstrings:
+                return False
+            # A module's dotted path (`daimon.core.agent_mcp_credentials`) names no table.
+            plain = _MODULE_PATH.sub("", node.value)
+            return node.value in _KEY_MODELS or bool(_KEY_TABLE_IN_TEXT.search(plain))
+        return False
+
+    changed = True
+    while changed:  # names rebound to a model, at any depth
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign | ast.AnnAssign) and node.value and mentions(node.value):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name) and target.id not in models:
+                        models.add(target.id)
+                        changed = True
+
+    def is_statement(call: ast.Call) -> bool:
+        func = call.func
+        if isinstance(func, ast.Name):
+            return func.id in builders
+        if isinstance(func, ast.Attribute):
+            if func.attr == "get":  # a read by primary key: `session.get(Model, id)`
+                return bool(call.args) and mentions(call.args[0])
+            return func.attr in _STATEMENTS and isinstance(func.value, ast.Name)
+        return False
+
+    def top(node: ast.AST) -> ast.AST:
+        while True:
+            up = parents.get(node)
+            if (
+                isinstance(up, ast.Attribute)
+                and up.value is node
+                or isinstance(up, ast.Call)
+                and up.func is node
+            ):
+                node = up
+            else:
+                return node
+
+    def leaves_out(node: ast.AST) -> bool:
+        return any(
+            (isinstance(n, ast.Name) and n.id in _LEAVES_OUT)
+            or (isinstance(n, ast.Attribute) and n.attr in _LEAVES_OUT)
+            for n in ast.walk(node)
+        )
+
+    units: list[tuple[str, list[ast.AST]]] = [("<module>", [])]
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            units.append((node.name, [node]))
+        elif isinstance(node, ast.ClassDef):
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef):
+                    units.append((f"{node.name}.{item.name}", [item]))
+                elif not isinstance(item, ast.Expr):
+                    units[0][1].append(item)
+        elif not isinstance(node, ast.Import | ast.ImportFrom):
+            units[0][1].append(node)
+    problems: dict[str, list[int]] = {}
+    for name, roots in units:
+        nodes = [n for root in roots for n in ast.walk(root)]
+        statements = {
+            id(t): t for t in (top(n) for n in nodes if isinstance(n, ast.Call) and is_statement(n))
+        }
+        covered: set[int] = set()
+        lines: list[int] = []
+        for statement in statements.values():
+            inside = list(ast.walk(statement))
+            covered.update(id(n) for n in inside)
+            if any(mentions(n) for n in inside) and not leaves_out(statement):
+                lines.append(cast(Any, statement).lineno)
+        for node in nodes:
+            if isinstance(node, ast.Call) and leaves_out(node.func):
+                covered.update(id(n) for n in ast.walk(node))
+        lines.extend(cast(Any, n).lineno for n in nodes if id(n) not in covered and mentions(n))
+        if lines:
+            problems[name] = sorted(set(lines))
+    return problems
+
+
+def _key_query_files() -> Iterator[tuple[str, Path]]:
+    """Every product, app, script and migration file, as (kind, path)."""
+    for path in _product_files():
+        yield "product", path
+    yield from (("product", p) for p in (ROOT / "mux").glob("**/*.py"))
+    yield from (("product", p) for p in (ROOT.parent / "apps").glob("*/src/**/*.py"))
+    yield from (("script", p) for p in (ROOT.parent / "scripts").glob("**/*.py"))
+    yield from (("migration", p) for p in (ROOT / "core/alembic").glob("**/*.py"))
+
+
+def test_every_query_of_the_key_tables_leaves_integration_keys_out_or_says_why() -> None:
+    """An integration's key shares the two key tables with tool servers' keys. In product
+    code, every statement (`select`, `update`, `delete`, `insert`, `text`, `exists`, a read
+    by primary key) that touches either table leaves those rows out within that statement,
+    and no table is named outside a statement; otherwise its unit is listed with its reason
+    (the key home itself, the guarded writers, erasure and retirement, which must still
+    remove them, an agent's re-key, which moves them). Every script and migration that names
+    a table is listed by file. A listing that no longer applies fails."""
+    found: dict[tuple[str, str], list[int]] = {}
+    files: dict[str, set[str]] = {"script": set(), "migration": set()}
+    for kind, path in _key_query_files():
+        text = path.read_text()
+        if not any(n in text for n in (*_KEY_MODELS, "agent_mcp_credentials", "connector_tokens")):
+            continue
+        problems = _key_query_problems(text)
+        if kind != "product":
+            if problems:
+                files[kind].add(path.name)
+            continue
+        name = (
+            _module(path)
+            if "daimon" in path.parts
+            else ".".join(path.relative_to(ROOT.parent).parts)[:-3]
+        )
+        if name in ("daimon.core._models", "daimon.core.stores.key_targets"):
+            continue
+        found.update(((name, unit), lines) for unit, lines in problems.items())
+    assert {
+        site: lines for site, lines in found.items() if site not in READS_INTEGRATION_KEYS
+    } == {}
+    assert [site for site in READS_INTEGRATION_KEYS if site not in found] == [], "stale"
+    assert files["migration"] == set(MIGRATIONS_NAMING_KEY_TABLES)
+    assert files["script"] == set(SCRIPTS_NAMING_KEY_TABLES)
+
+
+_FIXTURE_HEAD = """
+from daimon.core import _models as models
+from daimon.core._models import AgentMcpCredential
+from daimon.core._models import ConnectorToken as CT
+from daimon.core.stores.key_targets import tool_servers_only
+from sqlalchemy import select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "flagged"),
+    [
+        ("async def f(s):\n    return await s.scalars(select(CT))", {"f": [9]}),
+        ("def f():\n    return select(models.AgentMcpCredential.id)", {"f": [9]}),
+        ('def f(s):\n    return s.execute(text("SELECT * FROM connector_tokens"))', {"f": [9]}),
+        ('def f(c):\n    c.exec_driver_sql("delete from agent_mcp_credentials")', {"f": [9]}),
+        ('def f():\n    return text("select 1 from public.connector_tokens")', {"f": [9]}),
+        (
+            "def f():\n    a = select(CT).where(tool_servers_only(CT.server_url))\n"
+            "    b = select(CT.id)\n    return a, b",
+            {"f": [10]},
+        ),
+        ("async def f(s, i):\n    return await s.get(AgentMcpCredential, i)", {"f": [9]}),
+        ("Table = CT\n\ndef f():\n    return select(Table)", {"<module>": [8], "f": [11]}),
+        ("def f():\n    return pg_insert(CT).values(x=1)", {"f": [9]}),
+        (
+            'def f():\n    """Reads agent_mcp_credentials, filtered."""\n'
+            "    return select(CT).where(tool_servers_only(CT.server_url))",
+            {},
+        ),
+    ],
+    ids=[
+        "aliased import",
+        "module alias",
+        "raw sql text",
+        "raw sql string",
+        "schema-qualified sql",
+        "second unfiltered query",
+        "by primary key",
+        "rebound name",
+        "dialect insert",
+        "filtered, docstring",
+    ],
+)
+def test_the_key_query_scanner_flags_each_unfiltered_form(
+    body: str, flagged: dict[str, list[int]]
+) -> None:
+    """The scanner finds a key table through an aliased import, the models module under
+    another name, a rebound name and raw SQL, flags each statement on its own (a second
+    unfiltered query beside a filtered one) and a read by primary key, and passes a
+    filtered query and a docstring."""
+    assert _key_query_problems(_FIXTURE_HEAD + body) == flagged
+
+
+class _RecordingVault:
+    """A provider's vault that records each call and holds nothing at first."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def handler(self, request: Any) -> Any:
+        import httpx
+
+        self.calls.append(f"{request.method} {request.url.path} {request.content.decode()}")
+        if request.method == "GET":
+            return httpx.Response(
+                200, json={"data": [], "has_more": False, "first_id": None, "last_id": None}
+            )
+        body = json.loads(request.content or b"{}")
+        auth = body.get("auth", {})
+        return httpx.Response(
+            200,
+            json={
+                "id": f"vcrd_{len(self.calls)}",
+                "type": "vault_credential",
+                "vault_id": "vlt_1",
+                "auth": {"type": auth.get("type"), "mcp_server_url": auth.get("mcp_server_url")},
+                "metadata": body.get("metadata"),
+                "display_name": None,
+                "created_at": "2026-12-01T00:00:00Z",
+                "updated_at": "2026-12-01T00:00:00Z",
+                "archived_at": None,
+            },
+        )
+
+    def client(self) -> Any:
+        import httpx
+        from anthropic import AsyncAnthropic
+
+        http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.handler), base_url="https://api.anthropic.com"
+        )
+        return AsyncAnthropic(api_key="test", http_client=http, max_retries=0)
+
+
+@pytest.mark.parametrize("switch", ["off", "shadow", "on"])
+async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switch_value(
+    named: _Named, monkeypatch: pytest.MonkeyPatch, switch: str
+) -> None:
+    """With a Space's integration key and a person's integration sign-in held beside the
+    Space's agent, at Off, Report only and On: no vault mirror, grant mirror or renewal
+    sends them to the provider or touches them, no tool server's listing or read shows them,
+    and a tool server's key is refused their target. The agent's own tool server key is
+    mirrored as before, and the key home still reads its key at On."""
+    from daimon.core import agent_mcp_credentials as mirror
+    from daimon.core._models import ConnectorToken, FeatureValue, SpaceAgent
+    from daimon.core.mux_backend import resource_scope
+    from daimon.core.stores import agent_mcp_credentials as credential_store
+    from daimon.core.stores import connector_tokens as tokens_store
+    from daimon.core.stores.integration_reads import list_shared_credentials
+    from daimon.core.stores.key_targets import IntegrationTargetRefused
+    from daimon.testing.crypto import make_fernet
+    from sqlalchemy import select, update
+
+    agent = derive_agent_uuid(tenant_id=named.tenant, ma_agent_id="agent_core")
+    core = named_space_id(named.tenant, "core")
+    async with named.sessions.begin() as s:
+        s.add(
+            SpaceAgent(
+                tenant_id=named.tenant,
+                agent_uuid=agent,
+                ma_agent_id="agent_core",
+                agent_name="core-agent",
+                space_id=core,
+            )
+        )
+        await s.execute(
+            update(FeatureValue)
+            .where(FeatureValue.tenant_id == named.tenant, FeatureValue.key == "spaces")
+            .values(value=switch)
+        )
+    await _save_keys(named, (("core", DUB, "dub-secret", False),))
+    due = datetime.now(UTC) - timedelta(hours=1)
+    await _save_sign_in(named, named.ana, HUBSPOT, "hubspot-secret", agent=agent, expires_at=due)
+    fernet = make_fernet()
+    await mirror.save_agent_mcp_credential(
+        sessionmaker=named.sessions,
+        fernet=fernet,
+        tenant_id=named.tenant,
+        agent_id=agent,
+        mcp_server_url=LINEAR,
+        plaintext_token="linear-token",
+    )
+    async with named.sessions() as s:
+        held = await s.scalar(
+            select(ConnectorToken).where(ConnectorToken.tenant_id == named.tenant)
+        )
+    assert held is not None and held.agent_id == agent
+
+    async def vault_id(*_args: Any, **_kwargs: Any) -> str:
+        return "vlt_1"
+
+    monkeypatch.setattr(mirror, "ensure_agent_mcp_vault", vault_id)
+    monkeypatch.setattr(mirror, "ensure_shared_mcp_vault", vault_id)
+    vault = _RecordingVault()
+    client = vault.client()
+    common: dict[str, Any] = {
+        "sessionmaker": named.sessions,
+        "fernet": fernet,
+        "tenant_id": named.tenant,
+        "agent_id": agent,
+    }
+    await mirror.sync_agent_mcp_credentials(
+        client,
+        **common,
+        account_id=named.ana,
+        jwt_secret=b"x" * 32,
+        public_url=DAIMON,
+        now=datetime.now(UTC),
+    )
+    await mirror.sync_shared_mcp_credentials(client, **common, owner=uuid.uuid4())
+    await mirror.mirror_stored_credentials(
+        client,
+        **common,
+        lock_account_id=named.ana,
+        vault_id="vlt_1",
+        scope=resource_scope(tenant_id=str(named.tenant), account_id=str(named.ana)),
+    )
+    sent = "\n".join(vault.calls)
+    assert "linear.example.test" in sent, "the tool server's own key is mirrored as before"
+    for secret in ("daimon:integration", "dub-secret", "hubspot-secret"):
+        assert secret not in sent
+
+    async with named.sessions() as s:
+        after = await s.get(ConnectorToken, held.id)
+        assert after is not None
+        assert (after.updated_at, after.refresh_started_at) == (held.updated_at, None), (
+            "no renewal claimed the integration's sign-in"
+        )
+        listed = [
+            *(r.mcp_server_url for r in await credential_store.list_credentials(
+                s, tenant_id=named.tenant, agent_id=agent
+            )),
+            *(r.mcp_server_url for rows in (await credential_store.list_credentials_many(
+                s, tenant_id=named.tenant, agent_ids=[agent]
+            )).values() for r in rows),
+            *(url for _, url, _ in await credential_store.list_credential_revisions(
+                s, tenant_id=named.tenant, agent_id=agent
+            )),
+            *(r.server_url for r in await list_shared_credentials(
+                s, tenant_id=named.tenant, agent_ids=[agent]
+            )),
+            *await tokens_store.list_connector_token_urls(
+                s, tenant_id=named.tenant, agent_id=agent, account_id=named.ana
+            ),
+            *(r.server_url for r in await tokens_store.list_connector_tokens(
+                s, tenant_id=named.tenant, agent_id=agent, account_id=named.ana
+            )),
+        ]  # fmt: skip
+        assert set(listed) == {LINEAR}
+        assert (
+            await tokens_store.get_connector_token_by_id(
+                s, tenant_id=named.tenant, token_id=held.id
+            )
+            is None
+        )
+        access = await space_reads.access_at(
+            named.sessions, space_reads.at(_call(named, room=CORE_ROOM))
+        )
+        assert not isinstance(access, space_reads.Unplaced)
+        assert not any("daimon:integration" in url for url in access.credentials)
+    with pytest.raises(IntegrationTargetRefused):
+        await mirror.save_agent_mcp_credential(
+            **{**common, "sessionmaker": named.sessions},
+            mcp_server_url=" DAIMON:integration/dub",
+            plaintext_token="x",
+        )
+    async with named.sessions() as s:
+        with pytest.raises(IntegrationTargetRefused):
+            await tokens_store.upsert_connector_token(
+                s,
+                tenant_id=named.tenant,
+                account_id=named.ana,
+                agent_id=agent,
+                server_url="daimon:integration/hubspot",
+                access_token_encrypted=b"x",
+                refresh_token_encrypted=None,
+                token_endpoint="https://vendor.example/token",
+                client_id="client",
+                client_secret_encrypted=None,
+                token_endpoint_auth_method="none",
+                scope=None,
+                resource=None,
+                expires_at=None,
+                refresh_owner="daimon",
+                now=datetime.now(UTC),
+            )
+    expected = {"api_key": "dub-secret"} if switch == "on" else _no_key(kept_apart=False)
+    assert await _key(named, _call(named, room=CORE_ROOM), DUB) == expected
+
+
+#: Addresses a stored row may hold from before, each with whether a tool server's read
+#: leaves it out (`key_targets.is_integration_target`).
+AWKWARD_ADDRESSES: tuple[tuple[str, str, bool], ...] = (
+    ("registered key", "daimon:integration/dub", True),
+    ("unregistered key", "daimon:integration/not_a_key", True),
+    ("bare prefix", "daimon:integration/", True),
+    ("no slash", "daimon:integration", False),
+    ("leading tab", "\tdaimon:integration/dub", True),
+    ("trailing newline", "daimon:integration/dub\n", True),
+    ("carriage return, form feed, vertical tab", "\r\x0c\x0bdaimon:integration/dub ", True),
+    ("leading non-breaking space", " daimon:integration/dub", False),
+    ("trailing em space", "daimon:integration/dub ", True),
+    ("leading ideographic space", "　daimon:integration/dub", False),
+    ("leading zero-width space", "​daimon:integration/dub", False),
+    ("mixed case", "DAIMON:Integration/dub", True),
+    ("Turkish dotless i", "daımon:integration/dub", False),
+    ("Turkish dotted capital I", "DAİMON:integration/dub", False),
+    ("full-width letters", "ｄａｉｍｏｎ:integration/dub", False),
+    ("doubled slash", "daimon:integration//dub", True),
+    ("trailing slash", "daimon:integration/dub/", True),
+    ("percent-encoded colon", "daimon%3Aintegration/dub", False),
+    ("percent-encoded slash", "daimon:integration%2Fdub", False),
+    ("a tool server", "https://tools.example/mcp", False),
+)
+
+
+async def test_python_and_sql_leave_out_the_same_rows_and_every_recognized_one(
+    named: _Named,
+) -> None:
+    """Each awkward address, stored directly as an old row in both key tables: Python's
+    answer equals SQL's, a row the key home recognizes (its exact target) is left out of
+    every tool server's read, and a tool server's writer refuses the address whenever any
+    rule (normalized, `canonical_mcp_url`, exact) reads it as an integration's target. So
+    every row a writer can make is exactly an integration's target, or none under any rule."""
+    from daimon.core._models import AgentMcpCredential, ConnectorToken
+    from daimon.core.integration_registry import REGISTRY
+    from daimon.core.mcp_server_url import canonical_mcp_url
+    from daimon.core.stores import agent_mcp_credentials as credential_store
+    from daimon.core.stores import connector_tokens as tokens_store
+    from daimon.core.stores import key_targets
+    from daimon.core.stores.space_keys import integration_target
+    from sqlalchemy import select
+
+    exact = {integration_target(i.key) for i in REGISTRY}
+    assert all(key_targets.is_integration_target(t) for t in exact)
+    agent = uuid.uuid4()
+    now = datetime.now(UTC)
+    async with named.sessions.begin() as s:
+        for _, address, _ in AWKWARD_ADDRESSES:
+            s.add(
+                AgentMcpCredential(
+                    id=uuid.uuid4(),
+                    tenant_id=named.tenant,
+                    agent_id=agent,
+                    mcp_server_url=address,
+                    encrypted_token=b"k",
+                )
+            )
+            s.add(
+                ConnectorToken(
+                    tenant_id=named.tenant,
+                    account_id=named.ana,
+                    agent_id=agent,
+                    server_url=address,
+                    access_token_encrypted=b"k",
+                    token_endpoint="https://vendor.example/token",
+                    client_id="client",
+                    token_endpoint_auth_method="none",
+                    refresh_owner="daimon",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+    async with named.sessions() as s:
+        sql: dict[str, bool] = {}
+        sql_tokens: dict[str, bool] = {}
+        for table, column, into in (
+            (AgentMcpCredential, AgentMcpCredential.mcp_server_url, sql),
+            (ConnectorToken, ConnectorToken.server_url, sql_tokens),
+        ):
+            found = await s.execute(
+                select(column, key_targets.tool_servers_only(column)).where(table.agent_id == agent)
+            )
+            into.update((url, bool(kept)) for url, kept in found.all())
+        read = {
+            r.mcp_server_url
+            for r in await credential_store.list_credentials(
+                s, tenant_id=named.tenant, agent_id=agent
+            )
+        }
+        read_tokens = await tokens_store.list_connector_token_urls(
+            s, tenant_id=named.tenant, agent_id=agent, account_id=named.ana
+        )
+    for label, address, left_out in AWKWARD_ADDRESSES:
+        python = key_targets.is_integration_target(address)
+        assert (python, not sql[address], not sql_tokens[address]) == (left_out,) * 3, label
+        assert (address in read, address in read_tokens) == (not left_out,) * 2, label
+        if address in exact:
+            assert left_out, f"{label}: the key home reads it, so no tool server may"
+        reads_as_target = python or canonical_mcp_url(address).startswith(
+            key_targets.INTEGRATION_TARGET
+        )
+        assert key_targets.reserved_address(address) == reads_as_target, label
+        with contextlib.suppress(key_targets.IntegrationTargetRefused):
+            key_targets.refuse_integration_target(address)
+            assert not reads_as_target and address not in exact, label
+
+
+async def test_the_integration_writers_write_only_a_registered_integrations_exact_target(
+    named: _Named,
+) -> None:
+    """A shared key and a person's own sign-in are saved only for a name the registry
+    holds, at the target the writer builds; any other name is refused before a write, and a
+    person's sign-in only where the integration has one. The key home reads both back."""
+    from daimon.core._models import AgentMcpCredential, ConnectorToken
+    from daimon.core.stores import space_keys
+    from sqlalchemy import select
+
+    space = workspace_space_id(named.tenant)
+    async with named.sessions.begin() as s:
+        for name in ("DUB", " dub", "dub/", "daimon:integration/dub", "unknown"):
+            with pytest.raises(space_keys.UnknownIntegration):
+                await space_keys.save_shared_key(
+                    s, tenant_id=named.tenant, space_id=space, integration=name, values={}
+                )
+        with pytest.raises(space_keys.UnknownIntegration):
+            await space_keys.save_own_sign_in(
+                s,
+                tenant_id=named.tenant,
+                space_id=space,
+                account_id=named.ana,
+                integration=DUB,
+                values={"access_token": "a", "client_id": "c", "token_endpoint": "e"},
+            )
+        await space_keys.save_shared_key(
+            s,
+            tenant_id=named.tenant,
+            space_id=named_space_id(named.tenant, "core"),
+            integration=DUB,
+            values={"api_key": "k"},
+        )
+        await space_keys.save_own_sign_in(
+            s,
+            tenant_id=named.tenant,
+            space_id=space,
+            account_id=named.ana,
+            integration=HUBSPOT,
+            values={
+                "access_token": "ana-token",
+                "client_id": "client",
+                "token_endpoint": "https://vendor.example/token",
+                "expires_at": 4_000_000_000,
+            },
+        )
+    async with named.sessions() as s:
+        stored = {
+            *await s.scalars(select(AgentMcpCredential.mcp_server_url)),
+            *await s.scalars(select(ConnectorToken.server_url)),
+        }
+    assert stored == {"daimon:integration/dub", "daimon:integration/hubspot"}
+    assert await _key(named, _call(named, room=CORE_ROOM), DUB) == {"api_key": "k"}
+    mine = await _key(named, _call(named, room=None), HUBSPOT)
+    assert (mine["access_token"], mine["expires_at"]) == ("ana-token", 4_000_000_000)

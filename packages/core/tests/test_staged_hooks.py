@@ -161,7 +161,8 @@ async def test_today_s_key_home_holds_no_integration_key_for_anyone(
     db_session: AsyncSession,
 ) -> None:
     """Before Spaces no built-in integration has a key: not an agent's row at its key
-    target, not anyone's, anywhere. Servers' keys stay by agent."""
+    target, not anyone's, anywhere. Servers' keys stay by agent, and a row at an
+    integration's key target is never listed as a server (`stores.key_targets`)."""
     tenant = (await make_tenant(db_session)).id
     agent = derive_agent_uuid(tenant_id=tenant, ma_agent_id="agent_a")
     for url in ("daimon:integration/hubspot", "https://elsewhere.example/mcp"):
@@ -189,7 +190,6 @@ async def test_today_s_key_home_holds_no_integration_key_for_anyone(
             assert await key_home.saved_key(db_session, ask, integration) == NoKey()
             assert not await home.replace_key(db_session, ask, integration, old, {"token": "u"})
     assert (await home.credential_urls(db_session, tenant, {agent: ()}))[agent] == {
-        "daimon:integration/hubspot",
         "https://elsewhere.example/mcp",
     }
 

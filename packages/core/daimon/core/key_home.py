@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 from daimon.core.features.staged import switch_on
@@ -87,9 +87,10 @@ class KeyPlace:
 
 @dataclass(frozen=True)
 class SavedKey:
-    """One integration's saved key, opened, for one call."""
+    """One integration's saved key, opened, for one call. Its values are never in its
+    representation, so a log line or an error that shows it shows no secret."""
 
-    values: Mapping[str, Any]
+    values: Mapping[str, Any] = field(repr=False)
     whose: Literal["person", "shared"]
     """A person's own sign-in, or a key saved for everyone who may use it there."""
     version: str
@@ -102,6 +103,26 @@ class NoKey:
 
     kept_apart: bool = False
     """The room is kept apart and has no key of its own: an admin connects it there."""
+
+
+UNPLACED: Final = (
+    "Daimon couldn't tell where this request comes from, so it used no {name} account. "
+    "Ask again in a chat with Daimon."
+)
+NOT_CONNECTED: Final = "{name} isn't connected here. Ask an admin to connect it."
+KEPT_APART: Final = (
+    "This conversation is kept apart and has no {name} account of its own. Ask an admin to "
+    "connect {name} here."
+)
+
+
+def no_key_text(name: str, ask: KeyAsk, found: NoKey) -> str:
+    """Why a call has no key for `name` (the name a person says), and what they can do: the
+    one wording every path that finds no key uses. A place Daimon couldn't establish says
+    so; a room kept apart says it has no account of its own."""
+    if not ask.known:
+        return UNPLACED.format(name=name)
+    return (KEPT_APART if found.kept_apart else NOT_CONNECTED).format(name=name)
 
 
 class KeyHome(Protocol):

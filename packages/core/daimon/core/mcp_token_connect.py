@@ -35,6 +35,7 @@ from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.mcp_vault import add_external_mcp_credential
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
+from daimon.core.stores.key_targets import refuse_integration_target
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -68,10 +69,13 @@ async def connect_mcp_server_with_token(
 ) -> None:
     """Attach, then publish the agent-wide token, then the submitter's vault copy.
 
-    Raises `McpServerReplaceRefusedError` (nothing published),
+    Raises `IntegrationTargetRefused` for an address kept for built-in integrations
+    (`stores.key_targets.reserved_address`: nothing attached or stored),
+    `McpServerReplaceRefusedError` (nothing published),
     `McpAgentGoneError` / `McpAttachFailedError` (nothing stored) or
     `McpTokenWriteFailedError` (attached; the token may be partly stored).
     """
+    refuse_integration_target(mcp_server_url)
     scope = resource_scope(
         tenant_id=str(tenant_id),
         account_id=str(account_id),

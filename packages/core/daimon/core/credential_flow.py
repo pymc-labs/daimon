@@ -54,6 +54,7 @@ from daimon.core.posted_controls import (
 from daimon.core.stores import credential_requests
 from daimon.core.stores.agent_files import AgentEnvEncryptionRequiredError
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
+from daimon.core.stores.key_targets import IntegrationTargetRefused, reserved_address
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -247,7 +248,8 @@ def spent_outcome(reason: RefusalReason) -> CredentialRequestOutcome:
     """The audit outcome of a spent request closed with `reason`."""
     if reason == "token_rejected":
         return "token_rejected"
-    return "policy_refused" if reason == "mcp_permission_required" else "write_failed"
+    refused = ("mcp_permission_required", "address_reserved")
+    return "policy_refused" if reason in refused else "write_failed"
 
 
 async def refuse_spent(
@@ -325,6 +327,10 @@ async def submit_mcp(
             log.error(f"{port.log_prefix}.mcp_missing_server_url", agent_id=str(consumed.agent_id))
             await refuse_spent(port, consumed, "target_unavailable")
             return await port.reply("This request is missing its server URL — please ask again.")
+        if reserved_address(url):
+            # Before the token is sent anywhere: no server is asked, attached or saved.
+            attempt.retry_allowed = False
+            return await refuse_spent(port, consumed, "address_reserved")
         log.info(f"{port.log_prefix}.mcp.submit", mcp_server_url=url, token_present=bool(value))
         # Ask the server first. A token it rejects would otherwise be stored,
         # mirrored into every caller's vault and attached, and every turn from
@@ -347,6 +353,9 @@ async def submit_mcp(
                 now=now,
                 connect=config.connect,
             )
+        except IntegrationTargetRefused:
+            attempt.retry_allowed = False
+            return await refuse_spent(port, consumed, "address_reserved")
         except McpServerReplaceRefusedError:
             attempt.retry_allowed = False
             # A server or token for this URL appeared after the pre-consume check.
