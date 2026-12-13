@@ -101,18 +101,43 @@ async def test_the_rewording_step_carries_approvals_to_the_new_revision_and_back
     for tool in tools:
         await _approve(db_session, t, r, "old", tool=tool, by=admin.id)
 
-    async def move(old: str, new: str) -> int:
+    async def move(old: str, new: str, ids: list[uuid.UUID] | None = None) -> list[uuid.UUID]:
         return await store.move_revision(
-            db_session, tenant_id=t, routine_id=r, old_revision=old, new_revision=new
+            db_session, tenant_id=t, routine_id=r, old_revision=old, new_revision=new, ids=ids
         )
 
-    assert await move("old", "new") == 2
+    moved = await move("old", "new")
+    assert len(moved) == 2
     for tool in tools:
         assert await _live(db_session, t, r, "new", tool=tool)
         assert not await _live(db_session, t, r, "old", tool=tool)
-    assert await move("new", "old") == 2
+    assert await move("new", "old") == moved
     for tool in tools:
         assert await _live(db_session, t, r, "old", tool=tool)
+
+    # With ids, only those still live at the revision move: not a later approval of another
+    # tool, and not one withdrawn since.
+    first = await move("old", "new")
+    later = await _approve(db_session, t, r, "new", tool="hubspot_update", by=admin.id)
+    assert later is not None
+    await store.remove(
+        db_session, tenant_id=t, routine_id=r, tool=tools[1], removed_by_account_id=admin.id
+    )
+    kept = await _live(db_session, t, r, "new", tool=TOOL)
+    assert kept is not None
+    still = await store.live_at(db_session, tenant_id=t, routine_id=r, revision="new", ids=first)
+    assert still == [kept.id]
+    assert await store.pin_vendor_account(
+        db_session, tenant_id=t, approval_id=kept.id, vendor_account="team@example.com"
+    )
+    assert await move("new", "old", first) == still
+    back = await _live(db_session, t, r, "old", tool=TOOL)
+    assert back is not None
+    assert (back.id, back.vendor_account, back.approved_by_account_id) == (
+        kept.id, "team@example.com", admin.id,
+    ), "the same approval, its vendor account and approver kept"  # fmt: skip
+    assert await _live(db_session, t, r, "new", tool="hubspot_update"), "not moved: not ours"
+    assert not await _live(db_session, t, r, "old", tool=tools[1]), "withdrawn stays withdrawn"
 
 
 async def test_an_approval_acts_as_the_first_vendor_account_only(db_session: AsyncSession) -> None:
