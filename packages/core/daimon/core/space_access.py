@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from daimon.core.access_policy import tells_people_apart
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.spaces import OPEN_WORKSPACE, WORKSPACE, Audience
-from daimon.core.stores import key_targets
+from daimon.core.stores import agent_files, key_targets
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_tool_rules import (
@@ -606,6 +606,51 @@ async def workspace_rules(
         [*_just(spaces.workspace), *spaces.pinned.values(), *spaces.named.values()]
     )
     return await space_store.space_rules(session, tenant_id=tenant_id, rules_from=every)
+
+
+# ---- The .env keys ----------------------------------------------------------------------------
+
+
+def resolve_env(
+    place: Place, spaces: Spaces, files: Iterable[agent_files.SpaceFile]
+) -> list[agent_files.SpaceFile]:
+    """The `.env` keys a session at `place` gets, by name in byte order, as
+    `stores.agent_files.list_agent_files` orders them.
+
+    The rule of a tool server's shared key (`resolve_credentials`): per name, the first
+    Space in reach wins, and a room kept apart also gets the workspace's keys shared across
+    Spaces, after its own. A name that two Spaces in reach of a place with no room both hold
+    is left out, and only that name: which value to use would be a guess."""
+    visible = visible_spaces(place, spaces)
+    files = tuple(files)
+    colliding: set[str] = set()
+    if isinstance(place.room, NoRoom) and len(visible.order) > 1:
+        holders: dict[str, set[uuid.UUID]] = {}
+        for f in files:
+            if f.space_id in visible.order:
+                holders.setdefault(f.key, set()).add(f.space_id)
+        colliding = {key for key, held in holders.items() if len(held) > 1}
+    best: dict[str, tuple[int, agent_files.SpaceFile]] = {}
+    for f in files:
+        if f.key in colliding:
+            continue
+        level = _shared_rank(f.space_id, f.shared_across_spaces, visible, spaces)
+        if level is not None and (f.key not in best or level < best[f.key][0]):
+            best[f.key] = (level, f)
+    return [best[key][1] for key in sorted(best)]
+
+
+async def env_files(session: AsyncSession, access: Access) -> list[agent_files.SpaceFile]:
+    """The `.env` keys the place `access` was read for reaches (`resolve_env`), without
+    their values."""
+    visible = visible_spaces(access.place, access.spaces)
+    found = await agent_files.list_space_files(
+        session,
+        tenant_id=access.place.tenant_id,
+        space_ids=visible.order,
+        shared_from=_just(access.spaces.workspace) if visible.kept_apart else (),
+    )
+    return resolve_env(access.place, access.spaces, found)
 
 
 # ---- The key home -----------------------------------------------------------------------------

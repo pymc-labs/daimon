@@ -26,6 +26,9 @@ Tool rules:
   On, the rules of every Space in the workspace, as Off reads every room's.
 - `own_tool_denies` and `own_tool_gated`: the MCP server's backstop on Daimon's own tools
   (`adapters.mcp.middleware.tool_rule_backstop`).
+
+Keys read as `key_mode` says: by place On, by agent Off, and none with no value for the
+switch. The `.env` keys: `env_rows`, the file a session mounts, and `env_file`, one key of it.
 """
 
 from __future__ import annotations
@@ -40,8 +43,13 @@ import structlog
 from daimon.core import space_access
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
-from daimon.core.stores import agent_mcp_credentials, agent_tool_rules, key_targets
-from daimon.core.stores.domain import AgentMcpCredentialRow
+from daimon.core.stores import (
+    agent_files,
+    agent_mcp_credentials,
+    agent_tool_rules,
+    key_targets,
+)
+from daimon.core.stores.domain import AgentFileRow, AgentMcpCredentialRow
 from daimon.core.tool_safety import ResolvedAgentToolRule
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -1077,6 +1085,67 @@ async def hidden_server_names(
     )
 
 
+# ---- The .env keys ----------------------------------------------------------------------------
+
+
+async def _env_at(
+    sessions: async_sessionmaker[AsyncSession], session: AsyncSession, place: PlaceFor
+) -> list[agent_files.SpaceFile]:
+    """On: the `.env` keys `place` reaches (`space_access.env_files`), none where the place
+    is not established."""
+    found = await access_at(sessions, place)
+    if isinstance(found, Unplaced):
+        log.info("space_reads.env_unplaced", why=found.why)
+        return []
+    return await space_access.env_files(session, found)
+
+
+async def env_rows(
+    sessions: async_sessionmaker[AsyncSession],
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    switch: Switch,
+    place: PlaceFor,
+) -> list[AgentFileRow]:
+    """The `.env` a session at `place` mounts, with values, ordered by key in byte order:
+    the running agent's rows below On (`stores.agent_files.list_agent_files`, the place
+    never asked), the place's On, and none with no value for the switch (`key_mode`)."""
+    mode = await key_mode(switch)
+    if mode == "by agent":
+        return await agent_files.list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+    if mode == "none":
+        return []
+    picked = await _env_at(sessions, session, place)
+    return await agent_files.files_of(session, tenant_id=tenant_id, picked=picked)
+
+
+async def env_file(
+    sessions: async_sessionmaker[AsyncSession],
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    key: str,
+    switch: Switch,
+    place: PlaceFor,
+) -> AgentFileRow | None:
+    """One `.env` key, with its value, as `env_rows` reads: the running agent's below On
+    (`stores.agent_files.get_agent_file`), the place's On, and None with no value for the
+    switch."""
+    mode = await key_mode(switch)
+    if mode == "by agent":
+        return await agent_files.get_agent_file(
+            session, tenant_id=tenant_id, agent_id=agent_id, key=key
+        )
+    if mode == "none":
+        return None
+    picked = [f for f in await _env_at(sessions, session, place) if f.key == key]
+    found = await agent_files.files_of(session, tenant_id=tenant_id, picked=picked)
+    return found[0] if found else None
+
+
 __all__ = [
     "Denials",
     "KeyMode",
@@ -1091,6 +1160,8 @@ __all__ = [
     "agent_page_keys",
     "at",
     "current_turn",
+    "env_file",
+    "env_rows",
     "hidden_server_names",
     "key_mode",
     "nowhere",

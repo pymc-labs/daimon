@@ -17,8 +17,11 @@ import pytest
 from daimon.adapters.mcp.tools import secret_shares as tool
 from daimon.adapters.mcp.tools.setup_target import HELPER_REFUSAL
 from daimon.core import secret_share_flow as flow
+from daimon.core import space_reads
+from daimon.core.space_reads import Switch
 from daimon.core.stores import secret_shares as store
 from daimon.core.stores.secret_shares import ShareView
+from daimon.core.turn.approvals import SWITCH_UNREAD_STEP, SWITCH_UNREAD_WHAT
 from fastmcp.exceptions import ToolError
 
 SHARE = ShareView(uuid.uuid4(), "1", "1", "Toggl", None, None, datetime.now(UTC))
@@ -51,7 +54,8 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     owns = AsyncMock(return_value=True)
     monkeypatch.setattr(tool, "caller_owns_agent", owns)
     key = MagicMock(content="s3cret", last_set_by_account_id=None)
-    monkeypatch.setattr(tool, "get_agent_file", AsyncMock(return_value=key))
+    env_file = AsyncMock(return_value=key)
+    monkeypatch.setattr(space_reads, "env_file", env_file)
     monkeypatch.setattr(tool, "_require_bot_token", MagicMock(return_value="token"))
     monkeypatch.setattr(tool, "_require_guild_id", MagicMock(return_value="7"))
     members = {
@@ -69,6 +73,7 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "origin": origin,
         "admin": admin,
         "owns": owns,
+        "env_file": env_file,
     }
 
 
@@ -86,20 +91,21 @@ def _runtime() -> Any:
     return MagicMock(session_factory=factory)
 
 
-def _auth() -> Any:
+def _auth(switch: Switch | None = None) -> Any:
     return MagicMock(
         platform="discord",
         platform_user_id="1",
         tenant_id=uuid.uuid4(),
         agent_id=None,
         external_id="5",
+        spaces=switch or Switch(False),
     )
 
 
-async def _call(recipient_id: str | None) -> tool.ShareSecretResult:
+async def _call(recipient_id: str | None, auth: Any = None) -> tool.ShareSecretResult:
     return await tool.share_secret_with_impl(
         _runtime(),
-        _auth(),
+        auth or _auth(),
         origin_context_id=str(uuid.uuid4()),
         label="Toggl",
         key_name="TOGGL_API_TOKEN",
@@ -176,6 +182,27 @@ async def test_a_helper_an_unattended_turn_or_a_foreign_sender_is_refused(
     wired["origin"].return_value = _origin(**changes)
     with pytest.raises(ToolError, match=re.escape(refusal)):
         await _call(None)
+    wired["create"].assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("switch", "refusal"),
+    [
+        (Switch(False), "This agent has no key named TOGGL_API_TOKEN."),
+        (Switch(None), f"{SWITCH_UNREAD_WHAT} {SWITCH_UNREAD_STEP}"),
+    ],
+    ids=["no-such-key-here", "switch-unread"],
+)
+async def test_a_key_the_place_does_not_reach_or_an_unread_switch_sends_nothing(
+    wired: dict[str, Any], switch: Switch, refusal: str
+) -> None:
+    """The key is read as the request's switch says (`space_reads.env_file`). None found
+    is no such key; with no value for the switch, the agent hears why and what to do."""
+    wired["env_file"].return_value = None
+    auth = _auth(switch)
+    with pytest.raises(ToolError, match=re.escape(refusal)):
+        await _call(None, auth)
+    assert wired["env_file"].await_args.kwargs["switch"] is switch
     wired["create"].assert_not_awaited()
 
 

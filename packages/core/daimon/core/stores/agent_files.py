@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime
 
 import structlog
@@ -16,7 +17,7 @@ from daimon.core.env_file import ENV_NAME_PATTERN, env_name_hard_denied
 from daimon.core.errors import StoreError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.stores.domain import AgentFileRow
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -334,6 +335,64 @@ async def list_agent_file_revisions(
         .order_by(AgentFile.key.collate("C"))
     )
     return tuple((key, updated_at) for key, updated_at in result)
+
+
+@dataclass(frozen=True)
+class SpaceFile:
+    """A stored key as a read by place weighs it: its Space and name, never its value."""
+
+    space_id: uuid.UUID
+    shared_across_spaces: bool
+    agent_id: uuid.UUID
+    key: str
+
+
+async def list_space_files(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    space_ids: Sequence[uuid.UUID],
+    shared_from: Sequence[uuid.UUID],
+) -> list[SpaceFile]:
+    """The keys kept in `space_ids`, and those in `shared_from` an admin shared across
+    Spaces, without their values (`daimon.core.space_access.env_files`)."""
+    if not space_ids and not shared_from:
+        return []
+    result = await session.execute(
+        select(
+            AgentFile.space_id, AgentFile.shared_across_spaces, AgentFile.agent_id, AgentFile.key
+        ).where(
+            AgentFile.tenant_id == tenant_id,
+            or_(
+                AgentFile.space_id.in_(space_ids),
+                and_(AgentFile.space_id.in_(shared_from), AgentFile.shared_across_spaces),
+            ),
+        )
+    )
+    return [
+        SpaceFile(space_id, shared, agent_id, key)
+        for space_id, shared, agent_id, key in result
+        if space_id is not None
+    ]
+
+
+async def files_of(
+    session: AsyncSession, *, tenant_id: uuid.UUID, picked: Sequence[SpaceFile]
+) -> list[AgentFileRow]:
+    """The rows `picked` names, with their values, ordered by key as `list_agent_files`."""
+    if not picked:
+        return []
+    result = await session.execute(
+        select(AgentFile)
+        .where(
+            AgentFile.tenant_id == tenant_id,
+            tuple_(AgentFile.agent_id, AgentFile.key).in_([(f.agent_id, f.key) for f in picked]),
+        )
+        .order_by(AgentFile.key.collate("C"))
+    )
+    rows = result.scalars().all()
+    cipher = _cipher(session) if rows else None
+    return [_row(cipher, o) for o in rows]
 
 
 async def delete_agent_file(
