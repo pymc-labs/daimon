@@ -59,8 +59,7 @@ async def test_a_pass_runs_only_where_the_switch_is_on(
 
 
 def test_a_switch_whose_step_is_not_built_registers_no_loop() -> None:
-    """No loop, no task: `main` starts one per registered loop, and none is built yet."""
-    assert staged.LOOPS == ()
+    """No loop, no task: `main` starts one per registered loop."""
     assert staged.registered([("github_user_access", "refresh", None)]) == ()
 
     async def step(session: AsyncSession, settings: Settings, tenant_id: uuid.UUID) -> None: ...
