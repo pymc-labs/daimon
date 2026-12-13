@@ -96,6 +96,48 @@ docker compose --profile teams up -d
 Add `--build` to either command only if you build from source. See
 [Slack](slack.md) and [Microsoft Teams](teams.md).
 
+## Copy Discord chat for history search
+
+The `history_sync` service copies Discord chat into Daimon's own history store. It copies a
+server only while Spaces or the history search is Report only or On for it. Nobody can
+search the copy yet.
+
+It copies text and announcement rooms the bot can read, with their active public threads
+and forum posts. It skips private threads, voice rooms and rooms the access policy leaves
+out. Each pass goes on from where the last one stopped.
+
+1. As a database admin, create the store's roles. Each login needs a connection limit:
+
+   ```sql
+   CREATE ROLE definer NOLOGIN NOINHERIT;
+   CREATE ROLE sync_writer LOGIN NOINHERIT CONNECTION LIMIT 5 PASSWORD '<password>';
+   CREATE ROLE reader LOGIN NOINHERIT CONNECTION LIMIT 10 PASSWORD '<password>';
+   CREATE ROLE replayer LOGIN NOINHERIT CONNECTION LIMIT 2 PASSWORD '<password>';
+   ```
+
+2. As the login that runs migrations, hand the store to them. It lists anything it could
+   not set, with the statement to run:
+
+   ```bash
+   docker compose exec postgres psql -U daimon -d daimon -c 'SELECT history.settle();'
+   ```
+
+3. Set [`DAIMON_HISTORY_SYNC__DATABASE_URL`](configuration.md#daimon_history_sync__database_url)
+   in `.env` to the `sync_writer` login, for example
+   `postgresql+asyncpg://sync_writer:<password>@postgres:5432/daimon`.
+4. Start the service:
+
+   ```bash
+   docker compose --profile history up -d
+   ```
+
+Without that setting the service logs `history_sync.off` and copies nothing. The pass
+limits are
+[`DAIMON_HISTORY_SYNC__ROOM_PAGES_PER_PASS`](configuration.md#daimon_history_sync__room_pages_per_pass)
+and
+[`DAIMON_HISTORY_SYNC__WORKSPACE_PAGES_PER_PASS`](configuration.md#daimon_history_sync__workspace_pages_per_pass).
+Without Docker, run `uv run python -m daimon.adapters.history_sync`.
+
 ## Run the processes by hand
 
 Use this to run without Docker for the application processes. It needs
@@ -138,6 +180,7 @@ Each of these is off until you set it up:
 | Context providers | a binding per tenant and an HTTPS provider | [Context providers](context-providers.md) |
 | Lead intake | `daimon leads configure` and the encryption keys above | [Lead intake](lead-intake.md) |
 | Cold Discord DMs | a DM agent named per server | [Direct messages](direct-messages.md) |
+| Discord history copy | the `history_sync` service and its own database login | [Copy Discord chat](#copy-discord-chat-for-history-search) |
 
 Discord role and membership checks run in the scheduler, MCP service and web
 app as well as the Discord service. Set `DAIMON_DISCORD__BOT_TOKEN` on all four

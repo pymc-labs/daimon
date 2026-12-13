@@ -215,5 +215,26 @@ services:
       test: ["CMD", "python", "-c", *worker-probe, "DAIMON_SCHEDULER__HEALTH_PORT", "8082"]
     restart: unless-stopped
 
+  # Copies chat into the history store for workspaces whose Spaces or history search is
+  # Report only or On. Opt in with `--profile history`; it needs the store's own login in
+  # DAIMON_HISTORY_SYNC__DATABASE_URL, and without it only logs that it is off.
+  history_sync:
+    build: .
+    profiles: ["history"]
+    stop_grace_period: 30s
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DAIMON_DATABASE__URL: postgresql+asyncpg://${POSTGRES_USER:-daimon}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (see .env.example)}@postgres:5432/${POSTGRES_DB:-daimon}
+    entrypoint: ["python", "-m", "daimon.adapters.history_sync"]
+    healthcheck:
+      <<: *worker-healthcheck
+      test: ["CMD", "python", "-c", *worker-probe, "DAIMON_HISTORY_SYNC__HEALTH_PORT", "8084"]
+    restart: unless-stopped
+
 volumes:
   postgres_data:

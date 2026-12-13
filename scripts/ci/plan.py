@@ -179,9 +179,10 @@ def _shards(suite: str, count: int, paths: str, **extra: str | int) -> list[Leg]
 
 
 _CORE = (
-    "qa/live/tests packages/core packages/adapters/cli packages/adapters/scheduler"
-    " packages/adapters/sidecar packages/testing tests/integration tests/platform_contract"
-    " tests/test_*.py tests/performance tests/write_workflows"
+    "qa/live/tests packages/core packages/adapters/cli packages/adapters/history_sync"
+    " packages/adapters/scheduler packages/adapters/sidecar packages/testing"
+    " tests/integration tests/platform_contract tests/test_*.py tests/performance"
+    " tests/write_workflows"
 )
 #: The legs of the ci.yml jobs whose matrix the plan fills in: a pull request gets only
 #: the legs of its selected suites, so an unselected leg never starts. Add a shard here.
