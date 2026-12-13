@@ -67,6 +67,11 @@ UNGATED: dict[tuple[str, str], Mention] = {
         "resolved in the same pass as the session's other features, so it is not read again",
         read_by=("core/daimon/core/features/snapshot.py", "resolve_features"),
     ),
+    ("core/daimon/core/history_copy.py", "<module>"): Mention(
+        "the copy of a workspace's history is kept from Report only, so Report only measures "
+        "on what On reads; it changes nothing a person sees "
+        "(`adapters/history_sync/tests/test_history_sync.py`)"
+    ),
     ("core/daimon/core/spaces.py", "<module>"): Mention("the access policy's `spaces:` key"),
     ("core/daimon/core/spaces.py", "_specs"): Mention("the access policy's `spaces:` key"),
     ("core/daimon/core/spaces.py", "from_yaml_spaces"): Mention("the `spaces:` key"),

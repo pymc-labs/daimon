@@ -18,6 +18,7 @@ members = [
     "daimon",
     "daimon-adapter-cli",
     "daimon-adapter-discord",
+    "daimon-adapter-history-sync",
     "daimon-adapter-mcp",
     "daimon-adapter-scheduler",
     "daimon-adapter-sidecar",
@@ -862,6 +863,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "daimon-adapter-cli" },
     { name = "daimon-adapter-discord" },
+    { name = "daimon-adapter-history-sync" },
     { name = "daimon-adapter-mcp" },
     { name = "daimon-adapter-scheduler" },
     { name = "daimon-adapter-sidecar" },
@@ -910,6 +912,7 @@ mux-test = [
 requires-dist = [
     { name = "daimon-adapter-cli", editable = "packages/adapters/cli" },
     { name = "daimon-adapter-discord", editable = "packages/adapters/discord" },
+    { name = "daimon-adapter-history-sync", editable = "packages/adapters/history_sync" },
     { name = "daimon-adapter-mcp", editable = "packages/adapters/mcp" },
     { name = "daimon-adapter-mcp", extras = ["billing"], marker = "extra == 'billing'", editable = "packages/adapters/mcp" },
     { name = "daimon-adapter-scheduler", editable = "packages/adapters/scheduler" },
@@ -1014,6 +1017,29 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pydantic-settings", specifier = ">=2.4" },
     { name = "python-ulid", specifier = ">=3,<4" },
+    { name = "sentry-sdk", specifier = ">=2.61" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2" },
+    { name = "structlog", specifier = ">=24" },
+]
+
+[[package]]
+name = "daimon-adapter-history-sync"
+version = "0.3.0"
+source = { editable = "packages/adapters/history_sync" }
+dependencies = [
+    { name = "asyncpg" },
+    { name = "daimon-core" },
+    { name = "httpx" },
+    { name = "sentry-sdk" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "asyncpg", specifier = ">=0.29" },
+    { name = "daimon-core", editable = "packages/core" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "sentry-sdk", specifier = ">=2.61" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2" },
     { name = "structlog", specifier = ">=24" },
