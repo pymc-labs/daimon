@@ -10,12 +10,13 @@ others, and it stops between pages when told to.
 
 After a workspace's Discord pass, and whatever that pass did, a meetings pass copies the
 meetings of the recorder collections its Spaces hold (`meetings_source.copy_meetings`), and
-a posts pass the public posts of its one company page (`posts_source.copy_posts`), each on
-its own, only while `history_search` is Report only or On (`history_copy.sources_wanted`),
-whether or not a chat copy is kept; otherwise each removes what is left of its copy and
-never calls its source. A personal recording is never read. When the recorder or LinkedIn
-asks to wait, nothing calls it for that workspace until then: the time is kept in the
-store, so a restart or another worker waits too.
+a posts pass the public posts of its one company page (`posts_source.copy_posts`), and a
+Drive pass the Drive folders its Spaces hold (`drive_source.copy_drive`), each on its own,
+only while `history_search` is Report only or On
+(`history_copy.sources_wanted`), whether or not a chat copy is kept; otherwise each removes
+what is left of its copy and never calls its source. A personal recording is never read.
+When the recorder, LinkedIn or Drive asks to wait, nothing calls it for that workspace until
+then: the time is kept in the store, so a restart or another worker waits too.
 
 With an embeddings client, meaning vectors are computed on a path of their own, beside the
 copy passes (`meaning.embed_windows`): pass after pass, for each workspace whose history
@@ -41,6 +42,10 @@ from daimon.adapters.history_sync.discord_source import (
     Stopped,
     copy_server,
 )
+from daimon.adapters.history_sync.drive_api import DriveApi
+from daimon.adapters.history_sync.drive_source import Budget as DriveBudget
+from daimon.adapters.history_sync.drive_source import Result as DriveResult
+from daimon.adapters.history_sync.drive_source import copy_drive, drop_unheld
 from daimon.adapters.history_sync.meaning import embed_windows
 from daimon.adapters.history_sync.meetings_source import Budget as MeetingsBudget
 from daimon.adapters.history_sync.meetings_source import Result as MeetingsResult
@@ -49,14 +54,18 @@ from daimon.adapters.history_sync.posts_source import Budget as PostsBudget
 from daimon.adapters.history_sync.posts_source import Result as PostsResult
 from daimon.adapters.history_sync.posts_source import copy_posts
 from daimon.adapters.history_sync.recorder import Recorders
-from daimon.adapters.history_sync.store import MEETINGS, POSTS, SCHEMA, Vectors, Writer
+from daimon.adapters.history_sync.store import DRIVE, MEETINGS, POSTS, SCHEMA, Vectors, Writer
 from daimon.core.history_copy import (
+    DriveAccess,
+    DriveAccessMissing,
     PageKey,
     PageKeyMissing,
     company_page_key,
     copy_wanted,
+    drive_access,
     embedding_wanted,
     held_collections,
+    held_folders,
     sources_wanted,
 )
 from daimon.core.history_meaning import Embedder
@@ -69,6 +78,8 @@ log = structlog.get_logger(__name__)
 
 PageKeyRead = Callable[[AsyncSession, uuid.UUID], Awaitable[PageKey | PageKeyMissing]]
 """The workspace's one company page key (`history_copy.company_page_key`)."""
+DriveAccessRead = Callable[[AsyncSession, uuid.UUID], Awaitable[DriveAccess | DriveAccessMissing]]
+"""The workspace's one Drive reader (`history_copy.drive_access`)."""
 
 
 def _now() -> datetime:
@@ -97,6 +108,10 @@ class HistorySync:
         company_page: CompanyPage | None = None,
         page_key: PageKeyRead = company_page_key,
         post_pages: int = 10,
+        drive: DriveApi | None = None,
+        reader: DriveAccessRead = drive_access,
+        drive_pages: int = 20,
+        drive_reads: int = 50,
         embedder: Embedder | None = None,
         embed_batch: int = 100,
         embed_cap: int = 0,
@@ -119,6 +134,10 @@ class HistorySync:
         self._company_page = company_page
         self._page_key = page_key
         self._post_pages = post_pages
+        self._drive = drive
+        self._reader = reader
+        self._drive_pages = drive_pages
+        self._drive_reads = drive_reads
         self._embedder = embedder
         self._embed_batch = embed_batch
         self._embed_cap = embed_cap
@@ -133,6 +152,9 @@ class HistorySync:
         # Per workspace, the key read's answer with no key at which its last posts pass found
         # nothing to change: no pass runs for it while the answer stays the same.
         self._posts_idle: dict[uuid.UUID, PageKeyMissing] = {}
+        # Per workspace, the folders and the reader read's answer with no reader at which its
+        # last Drive pass found nothing to change: no pass runs while both stay the same.
+        self._drive_idle: dict[uuid.UUID, tuple[frozenset[str], DriveAccessMissing]] = {}
 
     async def run(self, *, interval_s: float) -> None:
         """Copy passes, and beside them meaning passes, each `interval_s` apart, until told
@@ -157,8 +179,9 @@ class HistorySync:
 
     async def embed_once(self) -> None:
         """One meaning pass over every Discord workspace whose history search lets its
-        windows go to the provider: its chat, its meetings, then its posts, each under its own
-        meaning lock. One workspace's failure is logged and leaves the others' alone."""
+        windows go to the provider: its chat, its meetings, its posts, then its Drive files,
+        each under its own meaning lock. One workspace's failure is logged and leaves the
+        others alone."""
         embedder = self._embedder
         if embedder is None:
             return
@@ -171,7 +194,7 @@ class HistorySync:
                 async with self._sessions() as session:
                     if not await embedding_wanted(session, tenant.id, tenant.platform):
                         continue
-                for origin in (ORIGIN, MEETINGS, POSTS):
+                for origin in (ORIGIN, MEETINGS, POSTS, DRIVE):
                     if self._stop.is_set():
                         return
                     await self._embed(tenant, embedder, origin)
@@ -207,8 +230,8 @@ class HistorySync:
 
     async def pass_once(self) -> None:
         """One pass over every Discord workspace, each within its budget: its chat copy where
-        one is kept, then its meetings, then its posts, each on its own. One step's failure
-        is logged and leaves the other steps and the other workspaces alone."""
+        one is kept, then its meetings, its posts and its Drive folders, each on its own. One
+        step's failure is logged and leaves the other steps and the other workspaces alone."""
         for tenant in await list_tenants_by_platform(self._sessions, platform="discord"):
             if self._stop.is_set():
                 return
@@ -227,7 +250,11 @@ class HistorySync:
                 )
             if self._stop.is_set():
                 return
-            for source, step in ((MEETINGS, self._meetings), (POSTS, self._posts)):
+            for source, step in (
+                (MEETINGS, self._meetings),
+                (POSTS, self._posts),
+                (DRIVE, self._drive_folders),
+            ):
                 if self._stop.is_set():
                     return
                 try:
@@ -312,6 +339,92 @@ class HistorySync:
             pages=result.pages,
             put=result.put,
             dropped=result.dropped,
+            swept=result.swept,
+            removed=result.removed,
+            complete=result.complete,
+            waiting_until=None
+            if result.waiting_until is None
+            else result.waiting_until.isoformat(),
+            failed=result.failed,
+            retry_after=result.retry_after,
+        )
+        return result
+
+    async def _drive_folders(self, tenant: TenantRow) -> None:
+        """The Drive pass, whatever the chat copy does: the folders some Space holds are
+        copied while `history_search` is Report only or On and the workspace has a Drive
+        reader; otherwise the pass removes the copy, or says why there is none. The reader
+        is asked for only while some folder is held, and only after each folder no Space
+        holds now is removed: a reader that cannot be read then keeps the folders still held
+        and nothing else. Nothing runs while the switch or the Spaces cannot be read
+        (nothing is removed then), nor once a pass with no reader found nothing to change
+        (`Result.idle`), until the folders or the answer change."""
+        async with self._sessions() as session:
+            wanted = await sources_wanted(session, tenant.id, tenant.platform)
+            if wanted is None:
+                return
+            folders = await held_folders(session, tenant.id) if wanted else frozenset[str]()
+            if folders is None:
+                log.warning("history_sync.spaces_unreadable", tenant_id=str(tenant.id))
+                return
+        if folders and self._drive_idle.get(tenant.id, (None, None))[0] != folders:
+            await self._drop_unheld(tenant, folders)
+        async with self._sessions() as session:
+            access = await self._reader(session, tenant.id) if folders else "no_access"
+        if not isinstance(access, DriveAccess) and self._drive_idle.get(tenant.id) == (
+            folders,
+            access,
+        ):
+            return
+        self._drive_idle.pop(tenant.id, None)
+        result = await self._copy_drive(tenant, folders, access)
+        if result is not None and result.idle and not isinstance(access, DriveAccess):
+            self._drive_idle[tenant.id] = (folders, access)
+
+    async def _drop_unheld(self, tenant: TenantRow, folders: frozenset[str]) -> None:
+        """Remove the folders no Space holds now, before the reader is asked for. Left to the
+        pass when another writer holds the Drive lock: that writer removes them too."""
+        async with Writer.hold(self._writer, tenant.id, DRIVE, schema=self._schema) as writer:
+            if writer is None:
+                return
+            removed = await drop_unheld(writer, folders)
+        if removed:
+            log.info(
+                "history_sync.drive_dropped",
+                tenant_id=str(tenant.id),
+                source=DRIVE,
+                removed=removed,
+            )
+
+    async def _copy_drive(
+        self,
+        tenant: TenantRow,
+        folders: frozenset[str],
+        access: DriveAccess | DriveAccessMissing,
+    ) -> DriveResult | None:
+        """One Drive pass; None when another writer holds the Drive lock."""
+        async with Writer.hold(self._writer, tenant.id, DRIVE, schema=self._schema) as writer:
+            if writer is None:
+                log.info("history_sync.busy", tenant_id=str(tenant.id), source=DRIVE)
+                return None
+            result = await copy_drive(
+                writer,
+                self._drive,
+                access,
+                folders,
+                budget=DriveBudget(self._drive_pages, self._drive_reads),
+                stop=self._stop,
+                clock=self._clock,
+            )
+        log.info(
+            "history_sync.drive_done",
+            tenant_id=str(tenant.id),
+            source=DRIVE,
+            pages=result.pages,
+            listed=result.listed,
+            changed=result.changed,
+            read=result.read,
+            held=result.held,
             swept=result.swept,
             removed=result.removed,
             complete=result.complete,

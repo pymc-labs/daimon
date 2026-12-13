@@ -115,7 +115,7 @@ class CompanyPage:
         except httpx.HTTPError as err:
             raise PageError("LinkedIn did not answer") from err
         if resp.status_code == 429:
-            raise RateLimited(_retry_after(resp, self._clock))
+            raise RateLimited(retry_after(resp, self._clock))
         if resp.status_code in (401, 403):
             raise ReconnectNeeded("LinkedIn refused the company page's key")
         if resp.status_code != 200:
@@ -257,9 +257,11 @@ def plain(commentary: str) -> str:
     return _ESCAPED.sub(lambda m: m.group(1), text).strip()
 
 
-def _retry_after(resp: httpx.Response, clock: Callable[[], datetime]) -> float:
-    """The seconds a 429 asks for, as seconds or as a date, whole up to `RETRY_MOST_S`; an
-    hour when it says none that can be read."""
+def retry_after(
+    resp: httpx.Response, clock: Callable[[], datetime], default: float = RETRY_DEFAULT_S
+) -> float:
+    """The seconds a 429 asks for, as seconds or as a date, whole up to `RETRY_MOST_S`;
+    `default` (an hour) when it says none that can be read."""
     said = resp.headers.get("retry-after", "").strip()
     try:
         wait = float(said)
@@ -267,12 +269,12 @@ def _retry_after(resp: httpx.Response, clock: Callable[[], datetime]) -> float:
         try:
             when = cast("datetime", parsedate_to_datetime(said))
         except (TypeError, ValueError, IndexError):
-            return RETRY_DEFAULT_S
+            return default
         if when.tzinfo is None:
             when = when.replace(tzinfo=UTC)
         wait = (when - clock()).total_seconds()
     if math.isnan(wait):
-        return RETRY_DEFAULT_S
+        return default
     return min(max(wait, 0.0), RETRY_MOST_S)
 
 
@@ -289,4 +291,5 @@ __all__ = [
     "ReconnectNeeded",
     "listing",
     "plain",
+    "retry_after",
 ]

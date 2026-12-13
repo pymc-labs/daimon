@@ -19,6 +19,7 @@ import httpx
 import structlog
 from daimon.adapters.history_sync.company_page import CompanyPage
 from daimon.adapters.history_sync.discord_source import DiscordReader
+from daimon.adapters.history_sync.drive_api import DriveApi
 from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import writer_engine
 from daimon.adapters.history_sync.worker import HistorySync
@@ -108,6 +109,7 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
     recorders = Recorders(sessions, recorder_http, timeout_s=sync.recorder_timeout_s)
     posts_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.posts_timeout_s))
     company_page = CompanyPage(posts_http, version=sync.posts_api_version.strip())
+    drive_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.drive_timeout_s))
     worker = HistorySync(
         sessions,
         writer,
@@ -123,6 +125,9 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         meeting_reads=sync.meeting_reads_per_pass,
         company_page=company_page,
         post_pages=sync.post_pages_per_pass,
+        drive=DriveApi(drive_http),
+        drive_pages=sync.drive_pages_per_pass,
+        drive_reads=sync.drive_reads_per_pass,
         embedder=None
         if key is None or meaning is None
         else Embedder(key.get_secret_value(), client=meaning),
@@ -139,6 +144,7 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
             await meaning.aclose()
         await recorder_http.aclose()
         await posts_http.aclose()
+        await drive_http.aclose()
         await writer.dispose()
         await engine.dispose()
     return 0

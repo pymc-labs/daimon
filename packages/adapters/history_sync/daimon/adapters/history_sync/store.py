@@ -99,6 +99,47 @@ class Post:
     text: str
 
 
+DRIVE = "drive"
+"""The Drive folders' origin in the store."""
+
+
+def drive_unit(folder: str) -> str:
+    """The store's unit of a Drive folder a Space holds: its listing and its state."""
+    return f"{DRIVE}:{folder}"
+
+
+@dataclass(frozen=True, slots=True)
+class DriveFile:
+    """One file as a listing of a Drive folder shows it."""
+
+    id: str
+    name: str
+    mime: str
+    modified_at: datetime
+    version: int
+    """Drive's version of the file: it grows with every change to it."""
+    size: int | None
+    """Its size in bytes, for a file Drive stores as it is; None for a Google file."""
+    trashed: bool
+    by: str | None
+    """Who last changed it, as a person key (`email::<address>`); None when Drive says
+    no address."""
+    by_name: str | None
+    """Their name as Drive shows it."""
+
+
+@dataclass(frozen=True, slots=True)
+class DriveDue:
+    """A copied Drive file whose sharing, or text too, is due a read."""
+
+    id: str
+    mime: str
+    version: int
+    size: int | None
+    text_due: bool
+    """Its text changed since it was read, or was never read."""
+
+
 @dataclass(frozen=True, slots=True)
 class Stored:
     """What the store keeps of one meeting the recorder lists."""
@@ -144,6 +185,20 @@ def meeting_parts(lines: Sequence[tuple[str, str]]) -> list[int]:
         parts.append(part)
         size += len(speaker) + len(line) + 2
     return parts
+
+
+def doc_parts(text: str) -> list[str]:
+    """A document's text in searched parts of about `PART_CHARS` characters: whole lines
+    where they fit (`cut_lines`, `meeting_parts`); one empty part for a document with no
+    text, so its name is still found."""
+    lines = cut_lines([("", line) for line in text.split("\n")])
+    parts: list[list[str]] = []
+    for (_, line), part in zip(lines, meeting_parts(lines), strict=True):
+        if part == len(parts):
+            parts.append([])
+        parts[part].append(line)
+    joined = ["\n".join(lines).strip() for lines in parts]
+    return [p for p in joined if p] or [""]
 
 
 def writer_engine(url: str) -> AsyncEngine:
@@ -589,6 +644,115 @@ class Writer:
         removed; how many."""
         return int(
             await self._call(f"SELECT {self._s}.sweep_posts(CAST(:t AS uuid), :unit)", unit=unit)
+        )
+
+    # ---- Drive folders ------------------------------------------------------------------
+
+    async def drive_units(self) -> set[str]:
+        """Every Drive folder unit the copy holds anything of: files it reaches, or state."""
+        async with self._conn.begin():
+            rows = await self._conn.execute(
+                text(f"SELECT {self._s}.drive_units(CAST(:t AS uuid))"), {"t": self.tenant_id}
+            )
+            return {unit for (unit,) in rows}
+
+    async def drive_listed(self, unit: str, files: Sequence[DriveFile], *, fresh: bool) -> int:
+        """One page of the folder's whole listing under way: each file's facts, that the
+        folder reaches it, and that the listing saw it; a stored file's new name and its
+        trash apply at once. `fresh` on its first page forgets what an earlier listing that
+        never ended saw. How many stored files changed."""
+        rows = [
+            {
+                "id": f.id,
+                "name": f.name,
+                "mime": f.mime,
+                "modified": f.modified_at.isoformat(),
+                "version": f.version,
+                "size": f.size,
+                "trashed": f.trashed,
+                "by": f.by,
+                "by_name": f.by_name,
+            }
+            for f in files
+        ]
+        return int(
+            await self._call(
+                f"SELECT {self._s}.put_drive_listed(CAST(:t AS uuid), :unit,"
+                " CAST(:files AS jsonb), :fresh)",
+                unit=unit,
+                files=json.dumps(rows),
+                fresh=fresh,
+            )
+        )
+
+    async def drive_kept(self, unit: str) -> int:
+        """How many files the folder reaches."""
+        return int(
+            await self._call(f"SELECT {self._s}.drive_kept(CAST(:t AS uuid), :unit)", unit=unit)
+        )
+
+    async def sweep_drive(self, unit: str) -> int:
+        """The folder's whole listing ended: what it did not show leaves the folder, and each
+        file no folder reaches is removed; how many were."""
+        return int(
+            await self._call(f"SELECT {self._s}.sweep_drive(CAST(:t AS uuid), :unit)", unit=unit)
+        )
+
+    async def drop_drive_root(self, unit: str) -> int:
+        """A folder no Space holds: it reaches nothing, each file no other folder reaches is
+        removed, and its state is forgotten; how many files were removed."""
+        return int(
+            await self._call(
+                f"SELECT {self._s}.drop_drive_root(CAST(:t AS uuid), :unit)", unit=unit
+            )
+        )
+
+    async def drive_due(self, limit: int) -> list[DriveDue]:
+        """At most `limit` files whose sharing, or text too, is due a read."""
+        async with self._conn.begin():
+            rows = await self._conn.execute(
+                text(
+                    "SELECT ext_id, mime, version, size, text_due"
+                    f" FROM {self._s}.drive_due(CAST(:t AS uuid), :n)"
+                ),
+                {"t": self.tenant_id, "n": limit},
+            )
+            return [DriveDue(i, m, v, s, d) for i, m, v, s, d in rows]
+
+    async def put_drive_file(
+        self,
+        file_id: str,
+        version: int,
+        *,
+        everyone: bool,
+        people: Sequence[str],
+        texts: Sequence[str] | None,
+    ) -> bool:
+        """One file's sharing, whole, and its text in parts when given (None keeps the
+        stored text), as read at `version`; whether the store changed."""
+        stamp = await self.stamp()
+        return bool(
+            await self._call(
+                f"SELECT {self._s}.put_drive_file(CAST(:t AS uuid), :id, :version, :everyone,"
+                " CAST(:people AS text[]), CAST(:texts AS text[]), :stamp)",
+                id=file_id,
+                version=version,
+                everyone=everyone,
+                people=list(people),
+                texts=None if texts is None else list(texts),
+                stamp=stamp,
+            )
+        )
+
+    async def drive_tried(self, file_id: str) -> None:
+        """A read of the file failed: other files go first for an hour."""
+        await self._call(f"SELECT {self._s}.drive_tried(CAST(:t AS uuid), :id)::text", id=file_id)
+
+    async def hold_drive_file(self, file_id: str) -> bool:
+        """Drive answered that the file is gone or not the reader's: hidden and kept until a
+        listing shows it again; whether it was shown until now."""
+        return bool(
+            await self._call(f"SELECT {self._s}.hold_drive_file(CAST(:t AS uuid), :id)", id=file_id)
         )
 
 
