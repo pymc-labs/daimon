@@ -428,9 +428,51 @@ async def test_a_deny_from_a_call_with_no_place_says_what_happened_and_what_to_d
     assert world.ran == []
 
 
+async def test_a_space_s_deny_held_because_the_switch_has_no_value_says_what_to_do(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Space's deny read because Daimon had no value for the workspace's Spaces switch:
+    its refusal says Daimon couldn't check the workspace's settings, and to try again or
+    ask an admin, not that the place was unknown or that this agent's rule denied it."""
+
+    async def unread(*_a: object, **_k: object) -> space_reads.Denials:
+        key = "daimon-mcp/post_update"
+        return space_reads.Denials([key], switch_unread=[key])
+
+    monkeypatch.setattr(space_reads, "own_tool_denies", unread)
+    _chat(monkeypatch, world)
+    with pytest.raises(ToolError) as refused:
+        await _direct(world)
+    text = str(refused.value)
+    assert "Daimon couldn't check your team's settings just now" in text
+    assert "Try again in a moment. If it keeps happening, ask an admin or an owner." in text
+    assert "where this request came from" not in text and REFUSED not in text
+    assert world.ran == []
+
+
 # The `daimon-mcp/*` wildcard: a default-deny for the agent's whole Daimon surface.
 
 ALL_REFUSED = "this agent's tool rules deny all Daimon tools"
+
+
+async def test_the_agent_s_own_wildcard_deny_names_the_cause_before_a_space_s_unread_deny(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent denies every Daimon tool and a Space's deny on this one tool was read
+    without the switch: the refusal names the agent's rule, not settings to retry."""
+
+    async def both(*_a: object, **_k: object) -> space_reads.Denials:
+        key = "daimon-mcp/post_update"
+        return space_reads.Denials([key, "daimon-mcp/*"], switch_unread=[key])
+
+    monkeypatch.setattr(space_reads, "own_tool_denies", both)
+    _chat(monkeypatch, world)
+    with pytest.raises(ToolError) as refused:
+        await _direct(world)
+    text = str(refused.value)
+    assert ALL_REFUSED in text
+    assert "couldn't check your team's settings" not in text
+    assert world.ran == []
 
 
 async def test_a_wildcard_deny_refuses_every_call_including_the_search_proxies(

@@ -36,7 +36,12 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores import agent_mcp_credentials as credential_store
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
-from daimon.core.turn.approvals import agent_rule_lookup, rule_for
+from daimon.core.turn.approvals import (
+    SWITCH_UNREAD_STEP,
+    SWITCH_UNREAD_WHAT,
+    agent_rule_lookup,
+    rule_for,
+)
 from daimon.core.workflows.action_step import Claim, NotClaimed, ToolFailed
 from daimon.core.workflows.code_worker import Targets
 from daimon.core.workflows.polls import Polled, PollFailed, PollPaused
@@ -216,6 +221,11 @@ class McpToolClient:
         if rule is None or rule.rule == "allow" or (rule.rule == "ask" and asked):
             return
         deny = rule.rule == "deny"
+        if isinstance(rule, space_reads.SwitchUnreadRule):
+            # Daimon had no value for the Spaces switch: a Space's restriction held.
+            raise ToolFailed(
+                SWITCH_UNREAD_WHAT, sent=False, transient=True, step=SWITCH_UNREAD_STEP
+            )
         if isinstance(rule, space_reads.PlacelessRule):
             # Daimon couldn't tell where the step runs: the strictest rule set anywhere held.
             raise ToolFailed(

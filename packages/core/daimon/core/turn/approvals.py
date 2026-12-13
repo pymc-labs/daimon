@@ -523,6 +523,26 @@ PLACELESS_STEP: Final = (
 )
 
 
+#: What happened and what to do when a call is held back by a Space's ask or deny that a
+#: rule read added because Daimon had no value for the workspace's Spaces switch
+#: (`space_reads.SwitchUnreadRule`). Every path that words that refusal uses these.
+SWITCH_UNREAD_WHAT: Final = (
+    "Daimon couldn't check your team's settings just now, so it held this back."
+)
+SWITCH_UNREAD_STEP: Final = (
+    "Try again in a moment. If it keeps happening, ask an admin or an owner."
+)
+
+
+def switch_unread_refusal(key: str) -> str:
+    """The refusal of `key` by a Space's restriction read while the switch had no value."""
+    return (
+        f"Refused: Daimon couldn't check your team's settings just now, so it held back "
+        f"{key}. Do not retry it now. Say this in one line in your answer: "
+        f"{SWITCH_UNREAD_WHAT} {SWITCH_UNREAD_STEP}"
+    )
+
+
 def placeless_refusal(key: str, rule: Literal["ask", "deny"]) -> str:
     """The refusal of `key` by a rule read for a call with no place Daimon could establish."""
     what = "denies it" if rule == "deny" else "needs a person to approve it, and nobody is here"
@@ -536,12 +556,16 @@ def refusal_message(
     call: ToolCall, verdict: ToolVerdict, rule: ResolvedAgentToolRule | None = None
 ) -> str:
     """What the model is told when `call` is refused without a person. `rule` is the rule
-    the verdict read: one read where Daimon couldn't place the call says so, and what
-    resolves it."""
-    from daimon.core.space_reads import PlacelessRule
+    the verdict read: one read where Daimon couldn't place the call, or couldn't read the
+    workspace's Spaces switch, says which, and what resolves it."""
+    from daimon.core.space_reads import PlacelessRule, SwitchUnreadRule
 
     if verdict.reason == "denied_by_operator":
         return operator_refusal(call.key)
+    if verdict.reason in ("agent_rule_deny", "agent_rule_ask") and isinstance(
+        rule, SwitchUnreadRule
+    ):
+        return switch_unread_refusal(call.key)
     if verdict.reason in ("agent_rule_deny", "agent_rule_ask") and isinstance(rule, PlacelessRule):
         return placeless_refusal(call.key, "deny" if verdict.reason == "agent_rule_deny" else "ask")
     if verdict.reason == "agent_rule_deny":

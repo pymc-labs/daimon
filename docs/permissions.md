@@ -33,8 +33,7 @@ inside it with `daimon channels rule set --thread <id> --readers inside`. A
 thread takes the strictest of its own, its channel's and its category's rule.
 
 On Discord, a direct @mention in a `writers: none` channel gets a lock
-reaction and a DM naming the rule, so "not allowed here" does not look like
-"Daimon is down". It sends at most one per person per channel within
+reaction and a DM naming the rule. It sends at most one per person per channel within
 [the cooldown](configuration.md#daimon_discord__protected_channel_notice_cooldown_min).
 
 ## What a channel rule limits
@@ -109,15 +108,16 @@ Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
 
 - **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
   applies in its channel and its threads. `deny` beats `ask`, which beats
-  `allow`; the operator's deny list beats all.
+  `allow`; the operator's deny list beats all. While Daimon cannot read the
+  Spaces setting, every Space's `ask` and `deny` also apply; ask again shortly.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
   for a read and refuses unattended outside
   [workflows](workflows.md#grants-and-the-rule-of-two). `deny` always refuses.
 - **Always allow.** With both settings on, a card for a third-party write also
-  shows **Always allow**. A current admin, who may be someone other than the
-  requester, can press it to save an agent-wide `allow` for chat. A non-admin's
-  click leaves the card pending.
+  shows **Always allow**. Any current admin, not only the requester, can press
+  it to save an agent-wide `allow` for chat. A non-admin's click leaves the
+  card pending.
 
 Daimon's tools take rules under `daimon-mcp/<tool>`. An older tool's rule binds any
 newer tool's call that could do its job. An agent-wide `deny` on `daimon-mcp/*`,
@@ -137,7 +137,7 @@ pins it. For a server listed in
 the server's own read-only and destructive hints decide instead.
 
 A rule on a publish tool makes it ask in every channel and refuse in routines,
-even where the rule does not name the channel.
+whatever channel the rule names.
 
 > **Warning:** OpenAI, Gemini and self-hosted agents cannot ask first on
 > Daimon's tools. Their turn is refused when the agent has an `ask` rule or a
