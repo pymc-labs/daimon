@@ -5842,6 +5842,80 @@ class DiscordChannelAudience(Base):
     computed_at: Mapped[datetime]
 
 
+class DiscordGuildFacts(Base):
+    """A Discord server as Discord states it, and the `DiscordAudienceState` generation its raw
+    facts (this table and the four below) were written with. Raw facts of another generation
+    are stale. Written by `daimon.core.stores.discord_raw_facts` only."""
+
+    __tablename__ = "discord_guild_facts"
+
+    tenant_id: Mapped[TenantPk]
+    guild_id: Mapped[str]
+    owner_id: Mapped[str]
+    generation: Mapped[int] = mapped_column(BigInteger)
+    written_at: Mapped[datetime]
+
+
+class DiscordRoleFacts(Base):
+    """One Discord role's permission bits."""
+
+    __tablename__ = "discord_role_facts"
+
+    tenant_id: Mapped[TenantPk]
+    role_id: Mapped[str] = mapped_column(primary_key=True)
+    permissions: Mapped[int] = mapped_column(BigInteger)
+
+
+class DiscordChannelFacts(Base):
+    """One Discord channel, category or thread: its channel type and its parent."""
+
+    __tablename__ = "discord_channel_facts"
+
+    tenant_id: Mapped[TenantPk]
+    channel_id: Mapped[str] = mapped_column(primary_key=True)
+    type: Mapped[int] = mapped_column(SmallInteger)
+    parent_id: Mapped[str | None]
+    name: Mapped[str] = mapped_column(server_default=text("''"))
+
+
+class DiscordOverwriteFacts(Base):
+    """One permission overwrite on a channel: `target_type` 0 is a role, 1 a member."""
+
+    __tablename__ = "discord_overwrite_facts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "channel_id"],
+            ["discord_channel_facts.tenant_id", "discord_channel_facts.channel_id"],
+            ondelete="CASCADE",
+            name="fk_discord_overwrite_facts_channel",
+        ),
+        CheckConstraint("target_type IN (0, 1)", name="ck_discord_overwrite_facts_target_type"),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    channel_id: Mapped[str] = mapped_column(primary_key=True)
+    target_type: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    target_id: Mapped[str] = mapped_column(primary_key=True)
+    allow: Mapped[int] = mapped_column(BigInteger)
+    deny: Mapped[int] = mapped_column(BigInteger)
+
+
+class DiscordMemberFacts(Base):
+    """One member of a Discord server: their role ids, whether a bot, and any time-out.
+
+    Not erased with an account, as `WorkspaceMember`: it holds what Discord shows every
+    member, the next sync would write it back, and without it the member would vanish from
+    the viewers of the rooms they can see. It goes when they leave the server."""
+
+    __tablename__ = "discord_member_facts"
+
+    tenant_id: Mapped[TenantPk]
+    user_id: Mapped[str] = mapped_column(primary_key=True)
+    role_ids: Mapped[list[str]]
+    is_bot: Mapped[FalseFlag]
+    timed_out_until: Mapped[datetime | None]
+
+
 class AwayStatus(Base):
     """One period a person is away or has limited availability.
 
