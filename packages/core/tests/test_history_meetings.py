@@ -346,10 +346,12 @@ async def test_the_meetings_migration_undoes_and_redoes_cleanly(db_session: Asyn
     callers = await _one(db_session, "SELECT count(*) FROM history.callers")
     first = "SELECT prosrc LIKE '%WITH ranks%' FROM pg_proc WHERE oid = CAST('history.search(uuid,text[],text[],text,real[],text,text,timestamptz,timestamptz,integer)' AS regprocedure)"  # fmt: skip
     assert await _one(db_session, first) is False, "the first search calls the new one"
+    await connection.run_sync(_run(MIGRATIONS[6].downgrade))
     await connection.run_sync(_run(MIGRATIONS[5].downgrade))
     assert await _one(db_session, "SELECT to_regclass('history.meeting_lines')") is None
     assert await _one(db_session, first) is True, "the first search body is back"
-    assert await _one(db_session, "SELECT count(*) FROM history.callers") == callers - 13
+    assert await _one(db_session, "SELECT count(*) FROM history.callers") == callers - 18
     await connection.run_sync(_run(MIGRATIONS[5].upgrade))
+    await connection.run_sync(_run(MIGRATIONS[6].upgrade))
     assert await _one(db_session, first) is False
     assert await _one(db_session, "SELECT count(*) FROM history.callers") == callers

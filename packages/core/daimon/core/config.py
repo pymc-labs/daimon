@@ -3531,6 +3531,34 @@ class HistorySyncSettings(BaseModel):
         gt=0,
         description="Most seconds one call to the meeting recorder may take.",
     )
+    posts_url: str = Field(
+        default="https://api.linkedin.com/rest",
+        description=(
+            "LinkedIn's API address, for copying the public posts of the workspace's company "
+            "page with its LinkedIn key; the key's token is sent to this address, whatever "
+            "host it names. Empty copies no posts."
+        ),
+    )
+    posts_api_version: str = Field(
+        default="202611",
+        description=(
+            "The LinkedIn API version the posts copy asks for (`Linkedin-Version`, as "
+            "YYYYMM). Set a newer one before LinkedIn retires this one."
+        ),
+    )
+    post_pages_per_pass: int = Field(
+        default=10,
+        ge=1,
+        description=(
+            "Most pages of 100 posts one pass reads from the company page for one workspace. "
+            "The next pass goes on where it stopped."
+        ),
+    )
+    posts_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description="Most seconds one call to LinkedIn for the company page's posts may take.",
+    )
     health_port: int = Field(
         default=8084, description="Port of the worker's liveness responder (`/healthz`)."
     )

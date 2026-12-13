@@ -52,6 +52,7 @@ MIGRATIONS = [
         "history_search",
         "history_meaning_reads",
         "history_meetings",
+        "history_company_posts",
     )
 ]
 ANA, BEN = "730000000000000001", "730000000000000002"
@@ -763,16 +764,18 @@ async def test_the_migration_undoes_and_redoes_cleanly(db_session: AsyncSession)
     callers = await _one(db_session, "SELECT count(*) FROM history.callers")
     builds = "SELECT prosrc LIKE '%CREATE INDEX parts_near%' FROM pg_proc WHERE oid = CAST('history.settle(name,name,name,name)' AS regprocedure)"  # fmt: skip
     assert await _one(db_session, builds) is False, "the safe settle builds no index"
+    await connection.run_sync(_run(MIGRATIONS[6].downgrade))
     await connection.run_sync(_run(MIGRATIONS[5].downgrade))
     await connection.run_sync(_run(MIGRATIONS[4].downgrade))
     assert await _one(db_session, builds) is True, "the first settle is back, last"
     await connection.run_sync(_run(MIGRATIONS[3].downgrade))
     assert await _one(db_session, "SELECT to_regclass('history.seen')") is None
     assert await _one(db_session, "SELECT to_regprocedure('history._scoped(uuid)')") is None
-    assert await _one(db_session, "SELECT count(*) FROM history.callers") == callers - 26
+    assert await _one(db_session, "SELECT count(*) FROM history.callers") == callers - 31
     await connection.run_sync(_run(MIGRATIONS[3].upgrade))
     await connection.run_sync(_run(MIGRATIONS[4].install))
     await connection.run_sync(_run(MIGRATIONS[5].install))
+    await connection.run_sync(_run(MIGRATIONS[6].install))
     assert await _one(db_session, "SELECT count(*) FROM history.callers") == callers
 
 

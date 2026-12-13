@@ -82,6 +82,23 @@ class Meeting:
     """Its notes and transcript, in order: (speaker, text); notes have no speaker."""
 
 
+POSTS = "posts"
+"""The company page's origin in the store."""
+
+
+@dataclass(frozen=True, slots=True)
+class Post:
+    """One public post of the company page, as the store keeps it."""
+
+    id: str
+    """The post, as `urn:li:share:<number>` or `urn:li:ugcPost:<number>`."""
+    at: datetime
+    """When it was published."""
+    title: str
+    """The title of the article it shares; empty when it shares none."""
+    text: str
+
+
 @dataclass(frozen=True, slots=True)
 class Stored:
     """What the store keeps of one meeting the recorder lists."""
@@ -522,6 +539,56 @@ class Writer:
         await self._call(
             f"SELECT {self._s}.changes_read(CAST(:t AS uuid), CAST(:ids AS text[]))",
             ids=list(deliveries),
+        )
+
+    # ---- company posts ------------------------------------------------------------------
+
+    async def put_post(self, unit: str, post: Post) -> bool:
+        """Store one public post of the page whole, replacing what was stored of it; whether
+        the store changed. An edit takes the new text at once and empties its vector."""
+        stamp = await self.stamp()
+        return bool(
+            await self._call(
+                f"SELECT {self._s}.put_post(CAST(:t AS uuid), :unit, :id, :at, :title, :text,"
+                " :stamp)",
+                unit=unit,
+                id=post.id,
+                at=post.at,
+                title=post.title,
+                text=post.text,
+                stamp=stamp,
+            )
+        )
+
+    async def drop_post(self, post_id: str) -> bool:
+        """A post deleted at the page or no longer public: removed; whether it was stored."""
+        return bool(
+            await self._call(f"SELECT {self._s}.drop_post(CAST(:t AS uuid), :id)", id=post_id)
+        )
+
+    async def posts_kept(self, unit: str) -> int:
+        """How many posts the copy holds."""
+        return int(
+            await self._call(f"SELECT {self._s}.posts_kept(CAST(:t AS uuid), :unit)", unit=unit)
+        )
+
+    async def posts_listed(self, unit: str, post_ids: Sequence[str], *, fresh: bool) -> None:
+        """Public posts the page's whole listing under way showed, kept across passes until
+        the listing ends (`sweep_posts`); `fresh` on its first page forgets what an earlier
+        listing that never ended showed."""
+        await self._call(
+            f"SELECT {self._s}.put_posts_listed(CAST(:t AS uuid), :unit, CAST(:ids AS text[]),"
+            " :fresh)",
+            unit=unit,
+            ids=list(post_ids),
+            fresh=fresh,
+        )
+
+    async def sweep_posts(self, unit: str) -> int:
+        """The page's whole listing ended: the stored posts it did not show as public are
+        removed; how many."""
+        return int(
+            await self._call(f"SELECT {self._s}.sweep_posts(CAST(:t AS uuid), :unit)", unit=unit)
         )
 
 

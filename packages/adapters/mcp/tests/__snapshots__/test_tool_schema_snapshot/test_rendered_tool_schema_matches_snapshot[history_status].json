@@ -1,8 +1,9 @@
 {
   "description": [
-    "Say how up to date the copy of the team's chat history and meetings is, for each",
-    "room the person asking may read here and each meeting collection opened here:",
-    "whether it can be searched now, up to when it is copied, and since when.",
+    "Say how up to date the copy of the team's chat history, meetings and company posts",
+    "is, for each room the person asking may read here, each meeting collection opened",
+    "here, and the company posts: whether it can be searched now, up to when it is",
+    "copied, and since when.",
     "",
     "Rooms and meetings others in this conversation may not read are not listed."
   ],
