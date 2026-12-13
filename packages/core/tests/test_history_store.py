@@ -29,6 +29,7 @@ LATER = (
     load_migration("history_chat_copy"),
     load_migration("history_chat_upkeep"),
     load_migration("history_search"),
+    load_migration("history_meaning_reads"),
 )
 TABLES = {
     "origins",
@@ -387,6 +388,13 @@ async def test_a_migrating_login_that_is_not_a_superuser_settles_the_store(
     assert await _one(db_session, "SELECT to_regclass(:t)", t=f"{schema}.seen") is None
     assert await _one(db_session, "SELECT current_user") == migrator
     await connection.run_sync(_run(lambda: LATER[2].install(schema, roles)))
+    # The meaning search replaces `settle` as the login that owns it and `put_message` as
+    # the owner role, and its downgrade puts both back as the same.
+    for step in (LATER[3].uninstall, LATER[3].install):
+        await connection.run_sync(_run(lambda s=step: s(schema, roles)))
+        assert await _one(db_session, "SELECT current_user") == migrator
+    owners = await _owners(db_session, schema)
+    assert (owners["settle"], owners["put_message"]) == (migrator, roles.definer)
     await db_session.execute(text("RESET ROLE"))
 
 

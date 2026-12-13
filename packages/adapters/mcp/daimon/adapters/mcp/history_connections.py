@@ -1,8 +1,9 @@
 """The history tools' connections for one MCP application, owned by its lifespan.
 
-The `reader` login's engine and the HTTP client for checks with Discord open on first use,
-inside the serving loop (the app factory runs before it exists). The application's lifespan
-closes both at shutdown (`close`) and forgets them, so a later lifespan opens new ones.
+The `reader` login's engine, and the HTTP client shared by checks with Discord and the
+embeddings provider's search-words client (`embedder`), open on first use, inside the
+serving loop (the app factory runs before it exists). The application's lifespan closes them
+at shutdown (`close`) and forgets them, so a later lifespan opens new ones.
 Discord's waits for each bot (`Waits`) live here too, one table per application.
 """
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 from typing import Final
 
 import httpx
+from daimon.core.history_meaning import Embedder
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 WAITS_KEPT: Final = 1024
@@ -61,11 +63,13 @@ class Waits:
 
 
 class HistoryConnections:
-    """The `reader` login's engines and the HTTP client of the checks with Discord."""
+    """The `reader` login's engines, the HTTP client of the checks with Discord and of the
+    embeddings provider, and that provider's client."""
 
     def __init__(self) -> None:
         self._engines: dict[str, AsyncEngine] = {}
         self._client: httpx.AsyncClient | None = None
+        self._embedder: tuple[str, httpx.AsyncClient, Embedder] | None = None
         self.waits = Waits()
 
     def engine(self, url: str) -> AsyncEngine:
@@ -83,10 +87,19 @@ class HistoryConnections:
             self._client = httpx.AsyncClient(timeout=httpx.Timeout(5.0))
         return self._client
 
+    def embedder(self, key: str) -> Embedder:
+        """The embeddings provider's client for search words, on the shared HTTP client."""
+        client = self.client()
+        if self._embedder is None or self._embedder[:2] != (key, client):
+            self._embedder = (key, client, Embedder(key, client=client, attempts=1))
+        return self._embedder[2]
+
     async def close(self) -> None:
-        """Close the client and dispose of the engines, and forget them and the waits."""
+        """Close the client and dispose of the engines, and forget them, the embeddings
+        client and the waits."""
         client, engines = self._client, list(self._engines.values())
         self._client = None
+        self._embedder = None
         self._engines.clear()
         self.waits.clear()
         try:

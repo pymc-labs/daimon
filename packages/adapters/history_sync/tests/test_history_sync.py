@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -43,6 +43,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.features import snapshot
+from daimon.core.history_meaning import MODEL, URL, Embedder
 from daimon.core.logging_setup import configure_log_level
 from daimon.core.stores import history as history_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -61,6 +62,7 @@ STORE = load_migration("history_store")
 CHAT = load_migration("history_chat_copy")
 UPKEEP = load_migration("history_chat_upkeep")
 SEARCH = load_migration("history_search")
+MEANING = load_migration("history_meaning_reads")
 GUILD = "800000000000000001"
 BOT = "900000000000000001"
 START = datetime(2026, 3, 2, 9, 0, tzinfo=UTC)
@@ -335,6 +337,10 @@ class World:
         sweep_pages: int = 0,
         at: datetime | None = None,
         real_sleep: bool = False,
+        embedder: Embedder | None = None,
+        embed_batch: int = 100,
+        embed_cap: int = 0,
+        embed_seconds: float = 30.0,
     ) -> HistorySync:
         """The worker; by default it reads nothing again for edits and deletions, and its
         clock is now (`at` sets it)."""
@@ -352,6 +358,10 @@ class World:
             workspace_pages=workspace_pages,
             recheck_pages=recheck_pages,
             sweep_pages=sweep_pages,
+            embedder=embedder,
+            embed_batch=embed_batch,
+            embed_cap=embed_cap,
+            embed_seconds=embed_seconds,
             schema=self.schema,
             clock=clock,
         )
@@ -409,6 +419,7 @@ async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
         await conn.run_sync(_run(lambda: CHAT.install(schema, roles)))
         await conn.run_sync(_run(lambda: UPKEEP.install(schema, roles)))
         await conn.run_sync(_run(lambda: SEARCH.install(schema, roles)))
+        await conn.run_sync(_run(lambda: MEANING.install(schema, roles)))
     url = db_committing_engine.url.render_as_string(hide_password=False)
     writer = writer_engine(url)
     _on_connect(writer, f'SET ROLE "{roles.sync_writer}"')
@@ -1411,3 +1422,226 @@ def test_the_worker_login_url_is_a_postgres_url_and_never_shown() -> None:
     with pytest.raises(ValueError, match="postgresql") as err:
         HistorySyncSettings(database_url=SecretStr("mysql://sync_writer:hunter2@db/x"))
     assert "hunter2" not in str(err.value)
+
+
+# --- meaning vectors -----------------------------------------------------------------------
+
+
+Reply = httpx.Response | Callable[[list[str]], Awaitable[httpx.Response | None]]
+
+
+def _provider(*replies: Reply) -> tuple[list[dict[str, Any]], Embedder, list[float]]:
+    """The embeddings provider at the HTTP boundary: `replies` first (a response, or a step
+    given the texts that may wait and may answer), then vectors."""
+    sent: list[dict[str, Any]] = []
+    slept: list[float] = []
+    queue = list(replies)
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append({"url": str(request.url), "auth": request.headers["Authorization"], **body})
+        reply = queue.pop(0) if queue else None
+        if callable(reply):
+            reply = await reply(body["input"])
+        if reply is not None:
+            return reply
+        rows = [{"index": i, "embedding": [3.0, 4.0] + [0.0] * 1022} for i in range(len(body["input"]))]  # fmt: skip
+        return httpx.Response(200, json={"data": rows})
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    return sent, Embedder("provider-key", client=client, sleep=sleep), slept
+
+
+async def _with_vectors(world: World) -> tuple[int, int]:
+    ((vectors, texts),) = await world.rows(
+        "SELECT count(*) FILTER (WHERE embedding IS NOT NULL), count(*) FILTER (WHERE text <> '')"
+        " FROM {s}.parts"
+    )
+    return vectors, texts
+
+
+def _embedded(logs: list[Any]) -> dict[str, Any]:
+    return next(e for e in logs if e["event"] == "history_sync.embed_done")
+
+
+async def test_a_meaning_pass_gives_new_windows_vectors_within_its_cap(world: World) -> None:
+    """The newest windows without a vector go to the provider in batches, as their room's
+    name and text, up to the pass's cap; the rest wait for the next pass."""
+    await world.switch("history_search", "on")
+    sent, embedder, _ = _provider()
+    worker = world.worker(embedder=embedder, embed_batch=2, embed_cap=3)
+    await worker.pass_once()
+    assert sent == [], "the copy pass sends nothing"
+    with capture_logs() as logs:
+        await worker.embed_once()
+    assert (_embedded(logs)["embedded"], _embedded(logs)["stopped"]) == (3, None)
+    assert [len(s["input"]) for s in sent] == [2, 1]
+    assert {(s["url"], s["model"], s["auth"]) for s in sent} == {
+        (URL, MODEL, "Bearer provider-key")
+    }
+    assert all(
+        text.startswith("#") or " in #" in text.split("\n")[0] for s in sent for text in s["input"]
+    )
+    vectors, texts = await _with_vectors(world)
+    assert vectors == 3 < texts
+    ((vector,),) = await world.rows(
+        "SELECT embedding FROM {s}.parts WHERE embedding IS NOT NULL LIMIT 1"
+    )
+    assert vector[:3] == pytest.approx([0.6, 0.8, 0.0]) and len(vector) == 384, (
+        "the first 384, scaled to one"
+    )
+    await world.worker(embedder=embedder, embed_cap=1000).embed_once()
+    assert await _with_vectors(world) == (texts, texts)
+
+
+async def test_with_history_search_off_nothing_goes_to_the_provider_though_spaces_copies(
+    world: World,
+) -> None:
+    """The key is set and Spaces keeps the copy, but history search is Off: no window is
+    sent. Report only sends them, as On does."""
+    await world.switch("spaces", "shadow")
+    await world.switch("history_search", "off")
+    sent, embedder, _ = _provider()
+    worker = world.worker(embedder=embedder, embed_cap=100)
+    await worker.pass_once()
+    await worker.embed_once()
+    assert sent == [] and (await _with_vectors(world))[0] == 0
+    assert (await _with_vectors(world))[1] > 0, "the copy was kept"
+    await world.switch("history_search", "shadow")
+    await worker.embed_once()
+    assert sent and (await _with_vectors(world))[0] > 0
+
+
+async def test_the_provider_s_limits_end_the_vectors_and_the_next_pass_goes_on(
+    world: World,
+) -> None:
+    """A rate limit is waited out as the provider asks, then tried again; past the tries the
+    pass's vectors stop, and the next pass goes on."""
+    await world.switch("history_search", "on")
+    limited = httpx.Response(429, headers={"Retry-After": "0.5"})
+    sent, embedder, slept = _provider(*([limited] * 4))
+    worker = world.worker(embedder=embedder, embed_cap=100)
+    await worker.pass_once()
+    with capture_logs() as logs:
+        await worker.embed_once()
+    assert (_embedded(logs)["embedded"], _embedded(logs)["stopped"]) == (0, "busy")
+    assert (len(sent), slept) == (4, [0.5, 0.5, 0.5])
+    await worker.embed_once()
+    vectors, texts = await _with_vectors(world)
+    assert vectors == texts > 0
+
+
+async def test_copying_goes_on_in_every_workspace_while_the_provider_is_slow(
+    world: World,
+) -> None:
+    """While the provider holds a request, copy passes go on, over this workspace and the
+    next; told to stop, the meaning pass gives up the request and the worker ends."""
+    await world.switch("history_search", "on")
+    other = uuid.uuid4()
+    async with world.sessions.begin() as s:
+        await make_tenant(s, workspace_id="800000000000000777", id=other)
+        await set_feature_value(
+            s,
+            tenant_id=other,
+            target=FeatureTarget("workspace"),
+            key="spaces",
+            value="shadow",
+            set_by=None,
+            surface="cli",
+        )
+    asked = asyncio.Event()
+
+    async def slow(_texts: list[str]) -> None:
+        asked.set()
+        await asyncio.Event().wait()  # never answers; the stop ends it
+
+    sent, embedder, _ = _provider(slow)
+    try:
+        await world.worker().pass_once()  # windows to send
+        worker = world.worker(embedder=embedder, embed_cap=100)
+        with capture_logs() as logs:
+            running = asyncio.create_task(worker.run(interval_s=0.01))
+            await asyncio.wait_for(asked.wait(), 5)
+
+            def copied(tenant: uuid.UUID) -> int:
+                return sum(
+                    e.get("tenant_id") == str(tenant) and e["event"].startswith("history_sync.pass")
+                    for e in logs
+                )
+
+            mine, theirs = copied(world.tenant_id), copied(other)
+            world.fake.say(GENERAL, "said while the provider waits")
+            for _ in range(500):
+                if copied(world.tenant_id) > mine + 1 and copied(other) > theirs + 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert copied(world.tenant_id) > mine + 1 and copied(other) > theirs + 1
+            assert not running.done() and len(sent) == 1, "the provider still holds the request"
+            assert "said while the provider waits" in " ".join(await world.texts(GENERAL))
+            world.stop.set()
+            await asyncio.wait_for(running, 5)
+        assert _embedded(logs)["stopped"] == "stopped"
+    finally:
+        async with world.sessions.begin() as s:
+            await delete_tenant(s, tenant_id=other)
+
+
+async def test_a_pass_s_vectors_stop_at_its_time_limit_and_between_batches_when_told(
+    world: World,
+) -> None:
+    await world.switch("history_search", "on")
+    await world.worker().pass_once()
+
+    async def never(_texts: list[str]) -> None:
+        await asyncio.Event().wait()
+
+    sent, embedder, _ = _provider(never)
+    with capture_logs() as logs:
+        await world.worker(embedder=embedder, embed_cap=100, embed_seconds=0.05).embed_once()
+    assert (_embedded(logs)["stopped"], len(sent)) == ("time", 1)
+
+    async def stop_after(_texts: list[str]) -> None:
+        world.stop.set()  # answered, then no batch after it
+
+    sent, embedder, _ = _provider(stop_after)
+    with capture_logs() as logs:
+        await world.worker(embedder=embedder, embed_batch=2, embed_cap=100).embed_once()
+    assert (_embedded(logs)["embedded"], _embedded(logs)["stopped"], len(sent)) == (2, "stopped", 1)
+
+
+async def test_a_window_the_provider_refuses_alone_is_marked_and_the_rest_go_on(
+    world: World,
+) -> None:
+    """A batch refused for its text is sent again one by one: the window refused alone is
+    marked and not sent again until its text changes. A provider that refuses every window
+    alone, or refuses the key, marks nothing."""
+    await world.switch("history_search", "on")
+    world.fake.say(NEWS, "the poison pill")
+    await world.worker().pass_once()
+
+    async def refuse_poison(texts: list[str]) -> httpx.Response | None:
+        return httpx.Response(400) if any("poison" in t for t in texts) else None
+
+    sent, embedder, _ = _provider(*([refuse_poison] * 400))
+    with capture_logs() as logs:
+        await world.worker(embedder=embedder, embed_batch=100, embed_cap=1000).embed_once()
+    vectors, texts = await _with_vectors(world)
+    assert (_embedded(logs)["refused"], _embedded(logs)["stopped"], vectors) == (1, None, texts - 1)
+    refused = await world.rows("SELECT text FROM {s}.parts WHERE refused = version")
+    assert len(refused) == 1 and "poison" in refused[0][0]
+    count = len(sent)
+    await world.worker(embedder=embedder, embed_cap=1000).embed_once()
+    assert len(sent) == count, "not sent again"
+
+    async with world.sessions.begin() as s:
+        await s.execute(text(f"UPDATE {world.schema}.parts SET embedding = NULL, refused = NULL"))
+    for reply, why in ((httpx.Response(400), "failed"), (httpx.Response(401), "failed")):
+        sent, embedder, _ = _provider(*([reply] * 400))
+        with capture_logs() as logs:
+            await world.worker(embedder=embedder, embed_cap=1000).embed_once()
+        assert _embedded(logs)["stopped"] == why
+        assert await world.rows("SELECT 1 FROM {s}.parts WHERE refused IS NOT NULL") == []
+        assert len(sent) == (1 + min(texts, 100) if reply.status_code == 400 else 1)

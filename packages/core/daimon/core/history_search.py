@@ -6,8 +6,12 @@ history store's read functions as the `reader` login (`history.search`, `history
 and their siblings), which check each row against the decision's rooms and thread rule
 inside the database. Nothing here reads a table, and nothing here judges a room.
 
-A search ranks windows (a room's messages in a two-hour bucket) by their words, best first.
-What a person sees is released in a second step: each window and message is checked as it
+A search ranks windows (a room's messages in a two-hour bucket) by their words and, when
+the asker has a way to compute meaning (`Asking.meaning`), by the nearness of their meaning
+to the query's, fused into one order inside the store (`history.search`). A reading lists a
+place's messages oldest or newest first (`read_messages`); a status says how fresh the copy
+of each room the place may read is (`copy_status`). What a person sees is released in a
+second step: each window and message is checked as it
 is now, the receipt is written, and the text shown is the text just checked. A copied
 message shows as it is only while the copy worker has read it again from Discord within a
 bound (`HistorySearchSettings`); an older one is first confirmed with Discord
@@ -28,10 +32,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
 from daimon.core.call_place import CallPlace
@@ -51,6 +55,8 @@ OPEN_PAGE: Final = 200
 
 Connect = Callable[[], AbstractAsyncContextManager[AsyncConnection]]
 """A connection of the `reader` login inside a transaction of its own."""
+Meaning = Callable[[str], Awaitable[Sequence[float] | None]]
+"""A search's words as a meaning vector (`history_meaning.Embedder.query`), or None."""
 
 
 CheckFailed = Literal["denied", "limited", "failed"]
@@ -130,7 +136,50 @@ class Found:
     lost: bool = False
     """A room was left out whole: Discord refused Daimon its messages just now."""
     more_after: str | None = None
-    """An opened window goes on past this part: the next part starts after this id."""
+    """An opened window or a reading goes on past this part: the next part starts after
+    this id."""
+    listed: tuple[Message, ...] = ()
+    """A reading's messages, in the order it asked for."""
+
+
+@dataclass(frozen=True)
+class Reading:
+    """What a reading lists, within what the place may show."""
+
+    room: tuple[str, ...] = ()
+    """One room, by its Discord id, as `Filters.room`. Empty for every room."""
+    thread: str | None = None
+    """One thread, by its Discord id."""
+    people: tuple[str, ...] = ()
+    """Only messages by these Discord user ids."""
+    words: str | None = None
+    """Only messages with any of these words."""
+    since: datetime | None = None
+    until: datetime | None = None
+    newest_first: bool = False
+
+
+CopyState = Literal["shown", "copying", "stale", "unreadable", "gone", "not_copied"]
+
+
+@dataclass(frozen=True)
+class RoomCopy:
+    """How the copy of one room the place may read stands now."""
+
+    room: str
+    """The room, by its history key."""
+    state: CopyState
+    """`shown`: searched now; `copying`: its first copy is under way; `stale`: being
+    brought up to date; `unreadable`: Daimon can't read it now; `gone`: deleted;
+    `not_copied`: nothing copied yet."""
+    copied_at: datetime | None
+    """Its copy is complete up to this time."""
+    since: datetime | None
+    """When its first copied message was sent."""
+
+    @property
+    def channel(self) -> str:
+        return self.room.rsplit(":", 1)[1]
 
 
 @dataclass(frozen=True)
@@ -150,6 +199,8 @@ class Asking:
     budget: timedelta = timedelta(seconds=5)
     """Most time the checks with Discord take in one call; what is unchecked then is left
     out."""
+    meaning: Meaning | None = None
+    """Computes a search's meaning; None ranks by words alone and sends nothing."""
 
 
 async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Found:
@@ -168,15 +219,19 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
         "since": filters.since,
         "until": filters.until,
     }
+    # The words leave Daimon only when the place may read some room.
+    vector = None
+    if ask.meaning is not None and audience.chat_rooms and query.strip():
+        vector = await ask.meaning(query)
     async with ask.connect() as conn:
         await _scope(conn, tenant)
         rows = await conn.execute(
             text(
                 f"SELECT part_id FROM {ask.schema}.search(CAST(:t AS uuid), CAST(:rooms AS text[]),"
-                " CAST(:threads AS text[]), :q, :room, :author, :since, :until, :n)"
-                " ORDER BY rank"
+                " CAST(:threads AS text[]), :q, CAST(:vector AS real[]), :room, :author, :since,"
+                " :until, :n) ORDER BY rank"
             ),
-            {**_where(tenant, audience), **words, "n": limit},
+            {**_where(tenant, audience), **words, "vector": vector, "n": limit},
         )
         windows = [row[0] for row in rows]
         waiting = await _scalar(
@@ -196,7 +251,15 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
                 **words,
             },
         )
-    found = await _release(ask, decision, windows, query)
+    async with ask.connect() as conn:
+        await _scope(conn, tenant)
+        candidates = await _candidates(
+            conn,
+            f"{ask.schema}.candidates(CAST(:t AS uuid), CAST(:parts AS uuid[]),"
+            " CAST(:rooms AS text[]), CAST(:threads AS text[]), :within, NULL, NULL)",
+            {**_where(tenant, audience), "parts": windows, "within": ask.within},
+        )
+    found = await _release(ask, decision, windows, query, candidates)
     return replace(found, held_back=bool(held_back), waiting=bool(waiting))
 
 
@@ -204,7 +267,110 @@ async def open_window(ask: Asking, window: uuid.UUID, *, after: str | None = Non
     """One part of a window: its messages the place may show now with ids after `after`, at
     most `OPEN_PAGE`, and where the next part starts (`Found.more_after`)."""
     first = await _decided(ask.sessions, ask.place)
-    return await _release(ask, first, [window], "", after=after or "0", page=OPEN_PAGE)
+    after = after or "0"
+    async with ask.connect() as conn:
+        await _scope(conn, ask.place.tenant_id)
+        candidates = await _candidates(
+            conn,
+            f"{ask.schema}.candidates(CAST(:t AS uuid), CAST(:parts AS uuid[]),"
+            " CAST(:rooms AS text[]), CAST(:threads AS text[]), :within, :after, :n)",
+            {
+                **_where(ask.place.tenant_id, first.audience),
+                "parts": [window],
+                "within": ask.within,
+                "after": after,
+                "n": OPEN_PAGE + 1,
+            },
+        )
+    return await _release(ask, first, [window], "", candidates, after=after, page=OPEN_PAGE)
+
+
+async def read_messages(
+    ask: Asking, reading: Reading, *, limit: int, after: str | None = None
+) -> Found:
+    """The place's messages, oldest first or newest first, past the message `after`, at most
+    `limit` (up to `OPEN_PAGE`), and where the next part starts (`Found.more_after`). Each
+    is released as a search's are."""
+    first = await _decided(ask.sessions, ask.place)
+    audience = first.audience
+    page = max(1, min(limit, OPEN_PAGE))
+    own = await _own_audience(ask) if reading.room else None
+    room = _room_key(reading.room, audience)
+    if reading.room and room is None:
+        return Found(held_back=_room_key(reading.room, own) is not None)
+    prefix = next(iter(audience.chat_rooms), "").rpartition(":")[0]
+    if not prefix:
+        return Found()
+    async with ask.connect() as conn:
+        await _scope(conn, ask.place.tenant_id)
+        candidates = await _candidates(
+            conn,
+            f"{ask.schema}.listing(CAST(:t AS uuid), CAST(:rooms AS text[]),"
+            " CAST(:threads AS text[]), :room, :thread, CAST(:people AS text[]), :words,"
+            " :since, :until, :within, :after, :newest, :n)",
+            {
+                **_where(ask.place.tenant_id, audience),
+                "room": room,
+                "thread": None if reading.thread is None else f"{prefix}:{reading.thread}",
+                "people": list(reading.people) or None,
+                "words": (reading.words or "").strip() or None,
+                "since": reading.since,
+                "until": reading.until,
+                "within": ask.within,
+                "after": after,
+                "newest": reading.newest_first,
+                "n": page + 1,
+            },
+        )
+    windows = [w for w in dict.fromkeys(c.window for c in candidates[:page]) if w is not None]
+    found = await _release(
+        ask, first, windows, reading.words or "", candidates, after=after, page=page, by_id=True
+    )
+    order = {c.id: i for i, c in enumerate(candidates)}
+    listed = sorted((m for w in found.windows for m in w), key=lambda m: order[m.id])
+    return replace(found, windows=(), listed=tuple(listed))
+
+
+async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
+    """How the copy of each room the place may read stands, and of no other room. The place
+    is decided again after the read, under the access policy's write fence, as a release's
+    last decision is (`_released`)."""
+    tenant = ask.place.tenant_id
+    busy = False
+    decision = await _decided(ask.sessions, ask.place)
+    for _ in range(_ATTEMPTS):
+        async with ask.connect() as conn:
+            await _scope(conn, tenant)
+            rows = (
+                await conn.execute(
+                    text(
+                        "SELECT unit, state, copied_at, first_id FROM"
+                        f" {ask.schema}.status(CAST(:t AS uuid), CAST(:rooms AS text[]))"
+                    ),
+                    _where(tenant, decision.audience),
+                )
+            ).all()
+        async with ask.sessions() as fence:
+            try:
+                await lock_policy_writes_shared(fence, tenant_id=tenant)
+            except FenceUnavailable:
+                busy = True
+                await _pause()
+                decision = await _decided(ask.sessions, ask.place)
+                continue
+            last = await _decided(ask.sessions, ask.place)
+        if _basis(last) == _basis(decision):
+            return tuple(
+                RoomCopy(unit, state, copied_at, None if first is None else _sent(first))
+                for unit, state, copied_at, first in rows
+            )
+        decision, busy = last, False
+    raise Busy if busy else PlaceUnknown
+
+
+def _sent(message_id: str) -> datetime:
+    """When a Discord message was sent, from its id."""
+    return datetime.fromtimestamp(((int(message_id) >> 22) + 1420070400000) / 1000, UTC)
 
 
 async def _decided(sessions: async_sessionmaker[AsyncSession], place: CallPlace) -> PlaceDecision:
@@ -234,61 +400,53 @@ async def _own_audience(ask: Asking) -> Audience | None:
     return audience if audience.place == "private" else None
 
 
+async def _candidates(conn: AsyncConnection, call: str, params: dict[str, Any]) -> list[_Stale]:
+    """The messages a read function lists (`candidates`, `listing`), in its order."""
+    return [
+        _Stale(str(unit), str(room), str(msg_id), int(stamp), edited_at, bool(seen), window)
+        for window, unit, room, msg_id, stamp, edited_at, seen in await conn.execute(
+            text(f"SELECT part_id, unit, room, id, stamp, edited_at, seen FROM {call}"), params
+        )
+    ]
+
+
 async def _release(
     ask: Asking,
     first: PlaceDecision,
     windows: list[uuid.UUID],
     query: str,
+    candidates: Sequence[_Stale],
     *,
     after: str | None = None,
     page: int | None = None,
+    by_id: bool = False,
 ) -> Found:
     """Confirm older messages with Discord, decide the place again, and release.
 
-    `first` lists the candidates: every message of the windows, or for a part of one
-    window (`page`) those after `after`, at most `page`. A part ends before the first
-    older message this call could not ask Discord about, so the next part starts there.
-    Once Discord was asked, which takes time, the place is decided again, and the release
-    takes that decision's rooms and thread rule (`_released`)."""
-    tenant = ask.place.tenant_id
-    limit = None if page is None else page + 1
-    async with ask.connect() as conn:
-        await _scope(conn, tenant)
-        candidates = [
-            _Stale(str(unit), str(room), str(msg_id), int(stamp), edited_at, bool(seen))
-            for unit, room, msg_id, stamp, edited_at, seen in await conn.execute(
-                text(
-                    f"SELECT unit, room, id, stamp, edited_at, seen FROM {ask.schema}.candidates("
-                    "CAST(:t AS uuid), CAST(:parts AS uuid[]), CAST(:rooms AS text[]),"
-                    " CAST(:threads AS text[]), :within, :after, :n)"
-                ),
-                {
-                    **_where(tenant, first.audience),
-                    "parts": windows,
-                    "within": ask.within,
-                    "after": after,
-                    "n": limit,
-                },
-            )
-        ]
+    `candidates` are what `first` lists, in the reading's order: every message of the
+    windows, or for a part (`page`) at most `page` of them past `after`, one more telling
+    whether the reading goes on. A part ends before the first older message this call could
+    not ask Discord about, so the next part starts there. Once Discord was asked, which
+    takes time, the place is decided again, and the release takes that decision's rooms
+    and thread rule (`_released`). A part of a window releases its messages up to the last
+    listed (`through`); a reading (`by_id`) releases the messages listed and no other."""
     more = page is not None and len(candidates) > page
-    candidates = candidates[:page]
+    candidates = list(candidates[:page])
     checked = await _confirm(ask, [c for c in candidates if not c.seen])
-    cut = min(
-        (i for room, i in checked.frontier.items() if room not in checked.denied), default=None
-    )
-    kept = [c for c in candidates if cut is not None and int(c.id) < cut]
-    if page is not None and cut is not None and kept:
+    stop = next((i for i, c in enumerate(candidates) if checked.unasked(c)), None)
+    if page is not None and stop:
         # The part ends where the checks stopped; the next starts there. With nothing
         # before that point, what is unchecked is left out so the reading moves on.
-        candidates, more = kept, True
-    through = None if page is None else (candidates[-1].id if candidates else after)
+        candidates, more = candidates[:stop], True
+    last = candidates[-1].id if candidates else after
+    through = last if page is not None and not by_id else None
+    ids = [c.id for c in candidates] if by_id else None
     decision = await place_decision(ask.sessions, ask.place) if checked.asked else first
     busy = False
     for _ in range(_ATTEMPTS):
         try:
             found = await _released(
-                ask, decision, windows, query, candidates, checked, after, through
+                ask, decision, windows, query, candidates, checked, after, through, ids
             )
         except _MovedOn as moved:
             decision, busy = moved.decision, False
@@ -298,7 +456,7 @@ async def _release(
             await _pause()
             decision = await place_decision(ask.sessions, ask.place)
             continue
-        return replace(found, more_after=through if more else None)
+        return replace(found, more_after=last if more else None)
     raise Busy if busy else PlaceUnknown
 
 
@@ -337,6 +495,7 @@ async def _released(
     checked: _Checked,
     after: str | None,
     through: str | None,
+    ids: list[str] | None = None,
 ) -> Found:
     """One release on `decision`. Its boundary is the commit of the reader transaction.
 
@@ -376,7 +535,7 @@ async def _released(
                         " CAST(:account AS uuid), :place, :tool, CAST(:parts AS uuid[]),"
                         " CAST(:rooms AS text[]), CAST(:threads AS text[]), :q, :within,"
                         " CAST(:checked AS text[]), CAST(:stamps AS bigint[]),"
-                        " CAST(:denied AS text[]), :after, :through)"
+                        " CAST(:denied AS text[]), :after, :through, CAST(:ids AS text[]))"
                     ),
                     {
                         **_where(tenant, audience),
@@ -389,8 +548,9 @@ async def _released(
                         "checked": [c.id for c in confirmed],
                         "stamps": [c.stamp for c in confirmed],
                         "denied": sorted(checked.denied),
-                        "after": after,
+                        "after": None if ids is not None else after,
                         "through": through,
+                        "ids": ids,
                     },
                 )
             ).all()
@@ -444,6 +604,7 @@ class _Stale:
     edited_at: datetime | None
     seen: bool = False
     """The worker read it again within the bound: shown without asking Discord."""
+    window: uuid.UUID | None = None
 
 
 @dataclass
@@ -459,6 +620,11 @@ class _Checked:
     frontier: dict[str, int] = field(default_factory=dict[str, int])
     """Per room with older messages not yet asked about when the checks ended (the cap,
     the time budget, a rate limit, a failed read), the first of them."""
+
+    def unasked(self, row: _Stale) -> bool:
+        """`row` is an older message Discord was not asked about in this call."""
+        first = self.frontier.get(row.room)
+        return not row.seen and first is not None and int(row.id) >= first
 
 
 async def _confirm(ask: Asking, stale: Sequence[_Stale]) -> _Checked:
@@ -559,7 +725,12 @@ __all__ = [
     "Filters",
     "Found",
     "Message",
+    "Meaning",
     "PlaceUnknown",
+    "Reading",
+    "RoomCopy",
+    "copy_status",
     "open_window",
+    "read_messages",
     "search",
 ]

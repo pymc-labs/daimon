@@ -15,6 +15,7 @@ import signal
 import sys
 from datetime import timedelta
 
+import httpx
 import structlog
 from daimon.adapters.history_sync.discord_source import DiscordReader
 from daimon.adapters.history_sync.store import writer_engine
@@ -22,6 +23,7 @@ from daimon.adapters.history_sync.worker import HistorySync
 from daimon.core.config import Settings, load_settings
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.health import start_liveness_responder
+from daimon.core.history_meaning import Embedder
 from daimon.core.logging_setup import configure_logging
 from daimon.core.observability import init_sentry
 from daimon.core.runtime_health import log_runtime_started, runtime_health
@@ -91,6 +93,10 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
     )
     writer = writer_engine(sync.database_url.get_secret_value())
     discord = DiscordReader(settings.discord.bot_token.get_secret_value(), stop=stop)
+    key = settings.history_search.embeddings_key
+    meaning = None if key is None else httpx.AsyncClient(timeout=httpx.Timeout(30.0))
+    if meaning is None:
+        log.info("history_sync.meaning_off", why="DAIMON_HISTORY_SEARCH__EMBEDDINGS_KEY is unset")
     sessions = build_session_factory(
         engine,
         crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
@@ -106,12 +112,20 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         recheck=timedelta(hours=sync.recheck_hours),
         recheck_pages=sync.recheck_pages_per_room,
         sweep_pages=sync.sweep_pages_per_room,
+        embedder=None
+        if key is None or meaning is None
+        else Embedder(key.get_secret_value(), client=meaning),
+        embed_batch=sync.embed_batch_size,
+        embed_cap=sync.embed_windows_per_pass,
+        embed_seconds=sync.embed_seconds_per_pass,
     )
     try:
         async with runtime_health(PROCESS, engine, settings.observability.health_interval_s):
             await worker.run(interval_s=sync.pass_interval_s)
     finally:
         await discord.aclose()
+        if meaning is not None:
+            await meaning.aclose()
         await writer.dispose()
         await engine.dispose()
     return 0

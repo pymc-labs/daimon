@@ -160,6 +160,33 @@ and
 [`DAIMON_HISTORY_SYNC__WORKSPACE_PAGES_PER_PASS`](configuration.md#daimon_history_sync__workspace_pages_per_pass).
 Without Docker, run `uv run python -m daimon.adapters.history_sync`.
 
+### Search by meaning
+
+Search matches words. With an OpenRouter key in
+[`DAIMON_HISTORY_SEARCH__EMBEDDINGS_KEY`](configuration.md#daimon_history_search__embeddings_key)
+on both services, it also finds messages by meaning, with the model
+`perplexity/pplx-embed-v1-0.6b`. Without the key nothing is sent to OpenRouter.
+
+The key sends chat to OpenRouter only for a server whose history search is Report only or
+On. With history search Off nothing is sent, even while Spaces keeps the copy. The
+`history_sync` service sends each copied stretch of chat: the room's name, the messages and
+the names of attached files, cut at 8,000 characters. It sends a stretch again after an
+edit, a deletion or an erasure.
+
+The MCP service sends the words of each search as the person typed them. It searches only
+while history search is On.
+
+Each pass sends at most
+[`DAIMON_HISTORY_SYNC__EMBED_WINDOWS_PER_PASS`](configuration.md#daimon_history_sync__embed_windows_per_pass)
+stretches per server, newest first, for at most
+[`DAIMON_HISTORY_SYNC__EMBED_SECONDS_PER_PASS`](configuration.md#daimon_history_sync__embed_seconds_per_pass)
+seconds. It runs beside the copy, so copying goes on while OpenRouter is slow.
+
+When OpenRouter refuses a batch for its text, each stretch in it is sent again alone. A
+stretch refused alone is skipped until its text changes, but only when another stretch of
+that batch got through. A lone refused stretch, or a batch refused entirely, is tried again
+next pass.
+
 ## Run the processes by hand
 
 Use this to run without Docker for the application processes. It needs

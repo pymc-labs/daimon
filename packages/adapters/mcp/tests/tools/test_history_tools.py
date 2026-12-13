@@ -30,7 +30,7 @@ from daimon.core import history_search, private_answer
 from daimon.core.call_place import CallPlace
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.features.tool_gate import gated_tools
-from daimon.core.history_search import Asking, Filters, Found, Message
+from daimon.core.history_search import Asking, Filters, Found, Message, Reading, RoomCopy
 from daimon.core.private_answer import Withheld
 from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
 from daimon.core.stores.domain import FeatureTarget
@@ -254,6 +254,16 @@ async def _call(
         asked.append(("open", (window, after)))
         return found
 
+    async def read_messages(
+        ask: Asking, reading: Reading, *, limit: int, after: str | None = None
+    ) -> Found:
+        asked.append(("read", (reading, limit, after)))
+        return found
+
+    async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
+        asked.append(("status", None))
+        return STATUS
+
     async def held_back(_runtime: object, _place: CallPlace) -> str:
         return _host.HELD_BACK
 
@@ -267,6 +277,8 @@ async def _call(
     monkeypatch.setattr(_host, "held_back", held_back)
     monkeypatch.setattr(history_search, "search", search)
     monkeypatch.setattr(history_search, "open_window", open_window)
+    monkeypatch.setattr(history_search, "read_messages", read_messages)
+    monkeypatch.setattr(history_search, "copy_status", copy_status)
     monkeypatch.setattr(chat, "get_user_names", users)
     monkeypatch.setattr(chat, "get_channel_names", rooms)
     mcp = FastMCP("pack")
@@ -356,6 +368,85 @@ async def test_opening_an_item_shows_every_message_whole_and_a_long_one_in_parts
     assert asked == [("open", (uuid.UUID(int=1), "2"))]
     with pytest.raises(ToolError, match="isn't one Daimon gave"):
         await _call(monkeypatch, "get_history_item", {"item": f"{item}/later"}, found)
+
+
+STATUS = (
+    RoomCopy(KEY + ROOM, "shown", SENT, SENT - dt.timedelta(days=400)),
+    RoomCopy(KEY + THREAD, "unreadable", None, None),
+)
+
+
+async def test_a_reading_lists_messages_whole_and_reads_on_from_where_it_ended(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    long = "word " * 400
+    found = Found(listed=(_message("1", text=long), _message("2")), more_after="2")
+    answer, asked = await _call(
+        monkeypatch,
+        "read_history_messages",
+        {"room": "<#720000000000000001>", "words": "launch", "newest_first": True, "limit": 999},
+        found,
+    )
+    reading = Reading(room=(ROOM,), words="launch", newest_first=True)
+    assert asked == [("read", (reading, chat.READ_MAX, None))]
+    assert [m["text"] for m in answer["messages"]] == [long, "launch note 2"]
+    assert (answer["more"], answer["note"]) == ("2", chat.READ_MORE)
+    _, asked = await _call(monkeypatch, "read_history_messages", {"after": "2"}, Found())
+    assert asked == [("read", (Reading(), chat.READ_LIMIT, "2"))]
+    answer, _ = await _call(monkeypatch, "read_history_messages", {}, Found(held_back=True))
+    assert (answer["note"], answer["held_back"]) == (chat.NO_MESSAGES, _host.HELD_BACK)
+    with pytest.raises(ToolError, match="isn't a place to read on from"):
+        await _call(monkeypatch, "read_history_messages", {"after": "yesterday"}, Found())
+
+
+async def test_the_status_names_each_room_and_says_what_its_copy_means_for_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer, asked = await _call(monkeypatch, "history_status", {}, Found())
+    assert asked == [("status", None)]
+    assert answer["rooms"] == [
+        {
+            "room": "#general",
+            "state": chat.STATES["shown"],
+            "up_to_date_at": "2026-12-01 09:30 UTC",
+            "since": "2025-10-27 09:30 UTC",
+        },
+        {
+            "room": "#launch plan",
+            "state": chat.STATES["unreadable"],
+            "up_to_date_at": None,
+            "since": None,
+        },
+    ]
+
+
+async def test_the_embeddings_key_alone_turns_meaning_on_with_one_client_per_application(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = (await make_tenant(db_session)).id
+    await db_session.commit()
+    await _switch(db_session_factory, tenant, "on")
+
+    async def auth(_: object) -> Any:
+        return SimpleNamespace(tenant_id=tenant)
+
+    async def call_place(*_: object) -> CallPlace:
+        return _place(tenant)
+
+    monkeypatch.setattr(_host, "_auth", auth)
+    monkeypatch.setattr(_host, "call_place", call_place)
+    runtime = _runtime(db_session_factory)
+    assert (await _host.begin(runtime, cast(Any, None), "search_history")).meaning is None
+    runtime.settings.history_search.embeddings_key = SecretStr("provider-key")
+    first = await _host.begin(runtime, cast(Any, None), "search_history")
+    second = await _host.begin(runtime, cast(Any, None), "history_status")
+    assert first.meaning is not None and first.meaning == second.meaning
+    await runtime.history.close()
+    third = await _host.begin(runtime, cast(Any, None), "search_history")
+    assert third.meaning != first.meaning, "a closed application's client is not reused"
+    await runtime.history.close()
 
 
 # --- Discord as it is now ------------------------------------------------------------------
@@ -521,14 +612,21 @@ async def test_off_and_report_only_offer_no_history_tool_and_run_none_of_its_cod
     monkeypatch.setattr(
         "daimon.adapters.mcp.middleware.mcp_identity.get_access_token", lambda: token
     )
-    arguments = {"search_history": {"query": "launch"}, "get_history_item": {"item": "x"}}
+    arguments = {
+        "search_history": {"query": "launch"},
+        "get_history_item": {"item": "x"},
+        "read_history_messages": {},
+        "history_status": {},
+    }
     listed: dict[str, set[str]] = {}
     refusals: dict[str, set[str]] = {}
     async with Client(_server(db_session_factory)) as client:
         for value in ("off", "shadow", "on"):
             if value != "off":
                 await _switch(db_session_factory, tenant, value)
-            found = await client.call_tool("search_tools", {"query": "search history item"})
+            found = await client.call_tool(
+                "search_tools", {"query": "search read history messages item status"}
+            )
             shown = {t.name for t in await client.list_tools()} | {
                 name for name in HISTORY_SEARCH_TOOLS if name in str(found.content)
             }

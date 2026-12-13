@@ -8,6 +8,10 @@ the copied history runs before all of it passes:
 2. This Daimon has the history search's own database login (`DAIMON_DATABASE__READER_URL`).
 3. Where the call is and for whom (`call_place`). An unknown place reads nothing.
 
+With the embeddings key set, a search also ranks by meaning: its words, as the person wrote
+them, go to the embeddings provider (`daimon.core.history_meaning`); without it nothing is
+sent and search ranks by words alone.
+
 What is read, and what may show at the place, is `daimon.core.history_search`'s: the one
 place decision, checked again before release, inside the store's read functions.
 
@@ -129,6 +133,9 @@ async def begin(runtime: McpRuntime, ctx: Context, tool: str) -> Asking:
         within=timedelta(minutes=settings.seen_within_minutes),
         checks=settings.discord_checks_per_call,
         budget=timedelta(seconds=settings.discord_check_seconds),
+        meaning=None
+        if settings.embeddings_key is None
+        else runtime.history.embedder(settings.embeddings_key.get_secret_value()).query,
     )
 
 

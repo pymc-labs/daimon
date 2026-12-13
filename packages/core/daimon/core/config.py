@@ -3475,6 +3475,32 @@ class HistorySyncSettings(BaseModel):
             "is seen within one round: a room of 50,000 messages takes 500 passes at 1."
         ),
     )
+    embed_batch_size: int = Field(
+        default=100,
+        ge=1,
+        le=256,
+        description=(
+            "Search windows sent to the embeddings provider in one request, when "
+            "DAIMON_HISTORY_SEARCH__EMBEDDINGS_KEY is set."
+        ),
+    )
+    embed_windows_per_pass: int = Field(
+        default=4000,
+        ge=0,
+        description=(
+            "Most search windows of one workspace given a meaning vector in one pass. The "
+            "vectors are computed beside the copy, never inside it; the rest wait for the next "
+            "pass. 0 computes none."
+        ),
+    )
+    embed_seconds_per_pass: float = Field(
+        default=120.0,
+        gt=0,
+        description=(
+            "Most seconds one workspace's meaning vectors take in one pass, waits for the "
+            "embeddings provider included. The rest wait for the next pass."
+        ),
+    )
     health_port: int = Field(
         default=8084, description="Port of the worker's liveness responder (`/healthz`)."
     )
@@ -3517,6 +3543,18 @@ class HistorySearchSettings(BaseModel):
         description=(
             "Most seconds one search or open spends checking older messages with Discord. "
             "Messages not checked by then are left out of that answer."
+        ),
+    )
+    embeddings_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "OpenRouter key for search by meaning (model perplexity/pplx-embed-v1-0.6b). Set, "
+            "for each workspace whose history search is Report only or On, the copy worker "
+            "sends OpenRouter the text of each copied window: the room's name, its messages "
+            "and the names of their attached files, cut at 8,000 characters. While history "
+            "search is On, the history tools send it the words of each search. With history "
+            "search Off nothing is sent, even while Spaces keeps the copy. Unset, nothing is "
+            "sent and search matches words only."
         ),
     )
 
