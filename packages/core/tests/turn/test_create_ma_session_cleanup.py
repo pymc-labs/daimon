@@ -387,6 +387,10 @@ async def test_successful_recovery_archives_nothing(
     assert not replacement.adopted and replacement.ma_session_id == "sess_1"
     assert sorted(r.ma_session_id for r in rows) == ["sess_1", "sess_old"]
     assert upstream.archived == []
+    places = {r.ma_session_id: (r.origin_platform, r.public_thread) for r in rows}
+    assert places == {"sess_1": ("discord", False), "sess_old": (None, False)}, (
+        "a session made by the turn path records where it runs; an older one has no place"
+    )
 
 
 async def test_recovery_adopting_another_turns_replacement_archives_nothing(

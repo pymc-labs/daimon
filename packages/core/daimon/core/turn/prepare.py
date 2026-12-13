@@ -80,7 +80,7 @@ from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
-from daimon.core.stores.domain import BackendAgent, TransferKind
+from daimon.core.stores.domain import BackendAgent, SessionPlace, TransferKind
 from daimon.core.stores.thread_sessions import (
     create_thread_session,
     get_live_thread_session,
@@ -658,6 +658,12 @@ async def insert_mapping(
         predecessor_id=predecessor_id,
         transfer_file_id=transfer_file_id,
         transfer_kind=transfer_kind,
+        place=SessionPlace(
+            platform,
+            admission.origin_channel_id,
+            admission.origin_thread_id,
+            admission.grant is not None and admission.grant.public_thread,
+        ),
     )
     return FreshSession(
         ma_session_id=created.ma_session_id,
