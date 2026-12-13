@@ -16,6 +16,7 @@ from daimon.core.confirmation import (
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     DAIMON_SERVER_NAME,
+    INTEGRATION_CONFIRMED_TOOLS,
     OPEN_TOOL_SAFETY,
     ToolCall,
     ToolSafetyPolicy,
@@ -70,9 +71,9 @@ def _deps(*, configured: bool, tool_safety: ToolSafetyPolicy = OPEN_TOOL_SAFETY)
 
 
 def test_turns_select_microsoft_send_only_when_configured() -> None:
-    # Every turn holds the standing actions and the carded undo/change tools; only the
-    # Microsoft tools below follow the configuration.
-    always = _STANDING | frozenset(CARDED_TOOLS)
+    # Every turn holds the standing actions, the carded undo/change tools and the built-in
+    # integrations' writes; only the Microsoft tools below follow the configuration.
+    always = _STANDING | frozenset(CARDED_TOOLS) | INTEGRATION_CONFIRMED_TOOLS
     on = confirmed_tools_for_turn(_deps(configured=True))
     assert on - always == {"microsoft_send"}, "configured: sessions ask before Microsoft sends"
     safe = confirmed_tools_for_turn(

@@ -138,15 +138,28 @@ def json_block(text: str) -> str:
 
 
 def requested_call_card(row: HostCallCardRow) -> PostedCard:
-    """The card as posted: the exact call it approves, and Approve / Deny for its requester."""
+    """The card as posted: the exact call it approves, and Approve / Deny for its requester.
+
+    A built-in integration's write shows what its chat card shows, from the same helper
+    (`confirmation.integration_card`): the question, then what follows and each fact the
+    decision needs. Any other tool shows the call's input as JSON."""
+    from daimon.core.confirmation import integration_card
     from daimon.core.posted_controls import CardButton, PostedCard
 
-    args = json.dumps(canonical_args(row.reference.get("args", {})), indent=2, ensure_ascii=False)
+    raw = row.reference.get("args", {})
+    given = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
+    card = integration_card(row.tool_name, given)
+    if card is not None:
+        headline, facts = card.title, (card.consequence, *card.facts)
+    else:
+        args = json.dumps(canonical_args(given), indent=2, ensure_ascii=False)
+        headline = row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}"
+        facts = (json_block(args),)
     return PostedCard(
         kind="call",
         state="requested",
-        headline=row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}",
-        facts=(json_block(args),),
+        headline=headline,
+        facts=facts,
         buttons=(
             CardButton(
                 label="Approve", style="primary", custom_id=card_custom_id(row.id, "approve")

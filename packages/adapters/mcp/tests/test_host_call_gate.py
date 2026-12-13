@@ -352,6 +352,24 @@ async def test_ask_records_and_cards_a_gated_tool_when_called_by_name_or_proxy(
     assert rig.ran == [], "the tool body does not run before the press"
 
 
+async def test_an_integration_write_s_card_shows_its_row_s_card(rig: Rig) -> None:
+    """The call card asks the question and shows the facts the chat card shows
+    (`confirmation.integration_card`), not the tool's name or its input as JSON."""
+    rig.extra = ("dub_create",)
+    _attach(rig)
+
+    await _call(rig, rig.identity(), "dub_create", {"url": "https://www.example.com/a"})
+
+    await _card(rig)
+    posted = cast(Any, rig.posted[0])
+    assert posted.headline == "Make a Dub short link?", posted.headline
+    assert posted.facts == (
+        "Anyone who has the short link is sent on to where it goes.",
+        "Goes to: https://www.example.com/a",
+        "Short name: Chosen by Dub",
+    ), posted.facts
+
+
 @pytest.mark.parametrize(
     "changes",
     [

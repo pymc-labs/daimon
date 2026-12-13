@@ -1,0 +1,93 @@
+{
+  "description": [
+    "List the team's Dub short links with their UTM values, tags and totals (clicks,",
+    "leads, sales). Use it to find a link, check its UTM values, or see the best ones."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "domain": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only links on this short domain."
+      },
+      "page": {
+        "default": 1,
+        "description": "Page number, from 1.",
+        "minimum": 1,
+        "type": "integer"
+      },
+      "page_size": {
+        "default": 100,
+        "description": "Links per page, at most 100.",
+        "maximum": 100,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "search": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Part of a slug or destination URL."
+      },
+      "sort_by": {
+        "anyOf": [
+          {
+            "enum": [
+              "createdAt",
+              "clicks",
+              "saleAmount",
+              "lastClicked"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "sort_order": {
+        "anyOf": [
+          {
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "tag_names": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only links with this tag."
+      }
+    },
+    "type": "object"
+  }
+}

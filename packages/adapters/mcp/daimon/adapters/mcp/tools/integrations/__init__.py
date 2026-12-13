@@ -1,9 +1,10 @@
 """The `daimon-mcp` tools and web routes of the built-in integrations.
 
 The `builtin_integrations` switch's pack (`daimon.adapters.mcp.staged`): the server calls
-`register_tools` and `routes` once. Name each tool, and which of them write or ask first, in
-its integration's row of `daimon.core.integration_registry` in the change that registers it
-here.
+`register_tools` and `routes` once. Each integration is a package here (`FAMILIES`) whose
+`register` adds its tools; every tool runs through `_host.begin` first. Name each tool, and
+which of them write (every write asks), in its integration's row of
+`daimon.core.integration_registry` in the change that registers it here.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
+from daimon.adapters.mcp.tools.integrations import dub
 from daimon.core.features.staged import StagedSwitch
 
 if TYPE_CHECKING:
@@ -20,10 +22,14 @@ if TYPE_CHECKING:
 
 SWITCH: Final[StagedSwitch] = "builtin_integrations"
 
+FAMILIES: Final = (dub,)
+"""Each integration's package, with `register(mcp, runtime)`."""
+
 
 def register_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     """Add the pack's tools to the server."""
-    del mcp, runtime
+    for family in FAMILIES:
+        family.register(mcp, runtime)
 
 
 def routes(runtime: McpRuntime) -> Sequence[StagedRoute]:
