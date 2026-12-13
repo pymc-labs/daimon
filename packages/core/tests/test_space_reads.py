@@ -34,8 +34,8 @@ import json
 import re
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -73,6 +73,7 @@ from daimon.core.turn.approvals import (
     SWITCH_UNREAD_WHAT,
     agent_rule_lookup,
     daimon_rule_tools_for,
+    switch_unread_refusal,
 )
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event
@@ -116,7 +117,19 @@ OLD_READS: dict[str, frozenset[str]] = {
             "active_grant_for_repo",
         }
     ),
-    "daimon.core.mcp_oauth.connector_tokens": frozenset({"connector_access_token"}),
+    "daimon.core.mcp_oauth.connector_tokens": frozenset(
+        {"connector_access_token", "connector_token_for_turn"}
+    ),
+    # A person's own sign-ins and the sign-ins for everyone, kept beside the agent.
+    "daimon.core.stores.connector_tokens": frozenset(
+        {
+            "get_connector_token",
+            "get_connector_token_by_id",
+            "list_connector_token_urls",
+            "list_connector_tokens",
+            "count_connector_tokens_for_account",
+        }
+    ),
     "daimon.core.stores.agent_files": frozenset({"list_agent_files"}),
 }
 
@@ -151,27 +164,26 @@ KEEPS: dict[Site, str] = {
         "_self_list_files_impl",
         "list_agent_files",
     ): ("an agent's own private notes belong to the agent, not to a place"),
+    ("core/daimon/core/agent_mcp_credentials.py", "store_agent_mcp_token", "list_credentials"): (
+        "a writer's check against the row its write by agent replaces; the Spaces build's "
+        "triggers place that row in the agent's Space"
+    ),
+    ("core/daimon/core/mcp_attach.py", "decide_mcp_connect", "list_credentials"): (
+        "a writer's check whether its key by agent replaces one already saved, before "
+        "`store_agent_mcp_token` writes it"
+    ),
+    ("core/daimon/core/erasure.py", "<module>", "count_connector_tokens_for_account"): (
+        "a person's erasure counts their own sign-ins to delete them, wherever they are kept"
+    ),
 }
 
 #: Areas not yet routed through the seam, each site counted (the plan's 71 + 11 sites less
 #: the tool call rules, today's answer and the notes kept). A routed site leaves this table.
 NOT_YET_AREAS: dict[str, dict[Site, int]] = {
+    # The vault mirror and existing sessions: the next change. A session's vaults are
+    # shared by every thread of its person and agent, so what each mounts by place is
+    # decided there, with the sessions open when the switch turns On.
     "keys and sign-ins": {
-        (
-            "core/daimon/core/agent_mcp_credentials.py",
-            "store_agent_mcp_token",
-            "list_credentials",
-        ): 1,
-        (
-            "core/daimon/core/turn/deps.py",
-            "build_turn_deps",
-            "resolve_agent_mcp_credentials",
-        ): 1,
-        (
-            "adapters/mcp/daimon/adapters/mcp/connector_relay.py",
-            "relay_token",
-            "connector_access_token",
-        ): 1,
         (
             "adapters/mcp/daimon/adapters/mcp/tools/_session_gate.py",
             "_recorded_as_gated_for",
@@ -181,40 +193,6 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
             "adapters/mcp/daimon/adapters/mcp/tools/agent_chat.py",
             "_mirror_shared_mcp_tokens",
             "sync_agent_mcp_credentials",
-        ): 1,
-        (
-            "adapters/mcp/daimon/adapters/mcp/tools/skill_uploads.py",
-            "_load_mcp_skill",
-            "resolve_agent_mcp_credentials",
-        ): 1,
-        (
-            "adapters/mcp/daimon/adapters/mcp/tools/watches.py",
-            "create_mcp_watch",
-            "resolve_hidden_mcp_server_names",
-        ): 1,
-        (
-            "adapters/mcp/daimon/adapters/mcp/watch_polling.py",
-            "authorize_source",
-            "resolve_hidden_mcp_server_names",
-        ): 1,
-        (
-            "adapters/mcp/daimon/adapters/mcp/watch_polling.py",
-            "poll_credential",
-            "list_credentials",
-        ): 1,
-        (
-            "core/daimon/core/agent_lifecycle.py",
-            "strip_credentialed_mcp_servers",
-            "list_credentials",
-        ): 1,
-        ("core/daimon/core/agent_view.py", "_listed_tools", "resolve_agent_mcp_credentials"): 1,
-        ("core/daimon/core/agent_view.py", "load_agent_facts", "list_credentials_many"): 1,
-        ("core/daimon/core/here_card.py", "load_here_card", "list_credentials"): 1,
-        ("core/daimon/core/mcp_attach.py", "decide_mcp_connect", "list_credentials"): 1,
-        (
-            "core/daimon/core/mcp_tool_annotations.py",
-            "agent_mcp_token_for._token_for",
-            "resolve_agent_mcp_credentials",
         ): 1,
         (
             "core/daimon/core/session_preparation_stages.py",
@@ -237,6 +215,12 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
             "sync_agent_mcp_credentials",
         ): 1,
         ("core/daimon/core/sessions.py", "create_session", "mirror_stored_credentials"): 1,
+        # The person's own sign-ins renewed before the vault mirror copies them.
+        (
+            "core/daimon/core/mcp_oauth/connector_tokens.py",
+            "refresh_due_grants",
+            "list_connector_tokens",
+        ): 1,
         ("core/daimon/core/sessions.py", "create_session", "resolve_hidden_mcp_server_names"): 1,
         ("core/daimon/core/sessions.py", "create_session", "sync_shared_mcp_credentials"): 1,
         (
@@ -249,7 +233,6 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
             "project_session_resources",
             "resolve_hidden_mcp_server_names",
         ): 1,
-        ("core/daimon/core/workflows/tool_client.py", "stored_credentials", "list_credentials"): 1,
     },
     "repository grants": {
         (
@@ -443,7 +426,7 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
 AREA_COUNTS: dict[str, int] = {
     "tool rule settings": 12,
     "repository grants": 34,
-    "keys and sign-ins": 25,
+    "keys and sign-ins": 12,
     "the .env keys": 10,
 }
 
@@ -456,6 +439,21 @@ PART_OF_A_READ: dict[Site, str] = {
         "_read_agent_mcp_credentials",
         "list_credentials",
     ): "the stored tokens of `resolve_agent_mcp_credentials` and `mirror_stored_credentials`",
+    (
+        "core/daimon/core/mcp_oauth/connector_tokens.py",
+        "grant_access_token",
+        "get_connector_token_by_id",
+    ): "the sign-in `space_reads.server_token` chose by place, opened by its id",
+    (
+        "core/daimon/core/mcp_oauth/connector_tokens.py",
+        "refresh_connector_token",
+        "get_connector_token_by_id",
+    ): "a renewal reads again, by its id, the sign-in its caller already chose",
+    (
+        "core/daimon/core/mcp_oauth/connector_tokens.py",
+        "_await_other_refresh",
+        "get_connector_token_by_id",
+    ): "a renewal reads again, by its id, the sign-in its caller already chose",
 }
 
 #: Every read that has no place, and why (`space_reads.nowhere`). On, it is `Unplaced`: a
@@ -470,15 +468,12 @@ NO_PLACE: dict[tuple[str, str], str] = {
     ("core/daimon/core/workflows/service.py", "_catalog.rules_of"): (
         "a workflow's agent-wide rules name no room"
     ),
-    ("core/daimon/core/workflows/tool_client.py", "McpToolClient._check_rule"): (
-        "a workflow step in no room"
-    ),
     ("adapters/mcp/daimon/adapters/mcp/middleware/mcp_identity.py", "IdentityMiddleware._place"): (
         "a server with no runtime"
     ),
 }
 
-#: The rule reads that take a `place=`.
+#: The rule and key reads that take a `place=`.
 PLACED_READS = frozenset(
     {
         "agent_rule_lookup",
@@ -487,6 +482,19 @@ PLACED_READS = frozenset(
         "dm_session_authority",
         "tool_rule_refusal",
         "needs_host_gate",
+        # The tool servers' keys.
+        "shared_key_urls",
+        "shared_key_rows",
+        "shared_keys",
+        "server_token",
+        "hidden_server_names",
+        "session_annotations",
+        "agent_mcp_token_for",
+        "mcp_context_prefix",
+        "poll_credential",
+        "stored_credentials",
+        "agent_token",
+        "live_listing",
     }
 )
 
@@ -552,11 +560,82 @@ PLACE_SOURCES: dict[tuple[str, str, str], str] = {
     ("core/daimon/core/workflows/service.py", "_catalog.rules_of", "agent_rule_lookup"): (
         "run_in or nowhere"
     ),
+    # Handed in by `McpToolClient.call`, from `space_reads.workflow_home(...)`.
     (
         "core/daimon/core/workflows/tool_client.py",
         "McpToolClient._check_rule",
         "agent_rule_lookup",
-    ): ("run_in or nowhere"),
+    ): ("$place"),
+    # ---- The tool servers' keys.
+    ("adapters/mcp/daimon/adapters/mcp/connector_relay.py", "relay_token", "server_token"): (
+        "of_origin"
+    ),
+    (
+        "adapters/mcp/daimon/adapters/mcp/tools/_agent_chat_safety.py",
+        "_annotations_for",
+        "session_annotations",
+    ): ("place_for"),
+    ("adapters/mcp/daimon/adapters/mcp/tools/skill_uploads.py", "_load_mcp_skill", "shared_keys"): (
+        "place_for"
+    ),
+    (
+        "adapters/mcp/daimon/adapters/mcp/tools/watches.py",
+        "check_edited_mcp_arguments",
+        "poll_credential",
+    ): ("of_watch"),
+    # `place` is `space_reads.speaking_in(...)`, where the watch will report.
+    (
+        "adapters/mcp/daimon/adapters/mcp/tools/watches.py",
+        "create_mcp_watch",
+        "hidden_server_names",
+    ): ("$place"),
+    ("adapters/mcp/daimon/adapters/mcp/tools/watches.py", "create_mcp_watch", "poll_credential"): (
+        "$place"
+    ),
+    (
+        "adapters/mcp/daimon/adapters/mcp/watch_polling.py",
+        "authorize_source",
+        "hidden_server_names",
+    ): ("$rules_place"),
+    ("adapters/mcp/daimon/adapters/mcp/watch_polling.py", "poll_credential", "shared_key_rows"): (
+        "$place"
+    ),
+    ("adapters/mcp/daimon/adapters/mcp/watch_polling.py", "read_mcp", "poll_credential"): (
+        "of_watch"
+    ),
+    ("core/daimon/core/here_card.py", "load_here_card", "shared_key_urls"): "speaking_in",
+    (
+        "core/daimon/core/mcp_tool_annotations.py",
+        "agent_mcp_token_for._token_for",
+        "shared_keys",
+    ): ("$place"),
+    ("core/daimon/core/space_reads.py", "shared_keys", "shared_key_rows"): "$place",
+    ("core/daimon/core/turn/run.py", "run_prepared_turn_impl._run", "agent_mcp_token_for"): (
+        "$rules_place"
+    ),
+    ("core/daimon/core/turn/run.py", "run_prepared_turn_impl.briefing", "mcp_context_prefix"): (
+        "$rules_place"
+    ),
+    ("core/daimon/core/turn/unattended.py", "session_annotations", "agent_mcp_token_for"): (
+        "$place"
+    ),
+    ("core/daimon/core/turn/unattended.py", "unattended_posture", "session_annotations"): (
+        "$place"
+    ),
+    # A workflow poll's place is `space_reads.of_workflow(...)` (`workflows.polls._read`).
+    ("core/daimon/core/workflows/catalog.py", "live_listing", "agent_token"): "$place",
+    ("core/daimon/core/workflows/service.py", "publish_checks", "live_listing"): "workflow_home",
+    ("core/daimon/core/workflows/tool_client.py", "McpPollClient._credential", "agent_token"): (
+        "$place"
+    ),
+    ("core/daimon/core/workflows/tool_client.py", "McpToolClient._token", "agent_token"): "$place",
+    ("core/daimon/core/workflows/tool_client.py", "McpToolClient._stored", "stored_credentials"): (
+        "$place"
+    ),
+    ("core/daimon/core/workflows/tool_client.py", "agent_token", "stored_credentials"): "$place",
+    ("core/daimon/core/workflows/tool_client.py", "stored_credentials", "shared_key_rows"): (
+        "$place"
+    ),
     ("core/daimon/core/workspace_transfer.py", "transfer_workspace", "unattended_posture"): (
         "run_in or nowhere"
     ),
@@ -573,6 +652,10 @@ BUILT_AS: dict[str, tuple[str, ...]] = {
     "nowhere": ("unknown in a room", "unknown with no room"),
     "_run_place": ("a routine's run", "a workflow step in its room", "unknown with no room"),
     "of_long_job": ("a long job in its room", "a long job in a DM"),
+    # `of_watch` is `speaking_in` at a saved watch; a card asked in a room or DM is the same.
+    "speaking_in": ("a watch in its thread", "a watch in a DM"),
+    # `run_in` at the workflow's room, else `nowhere`.
+    "workflow_home": ("a run in a room", "unknown with no room"),
     "place_for": (
         "a chat room",
         "a DM",
@@ -932,13 +1015,33 @@ def test_every_old_read_is_routed_or_listed() -> None:
     assert {read for path, _, read in sites if path == SEAM} >= CALL_RULES
 
 
+#: The reads by agent the seam itself keeps, each below On only: the tool call rules
+#: (`get_for_call`, `daimon_rule_tools` and the two backstop reads), and the tool servers'
+#: keys (`shared_key_urls`, `shared_key_rows`, `shared_keys`, `agent_page_keys`,
+#: `server_token`, `hidden_server_names`, `source_key_urls`).
+SEAM_READS = Counter(
+    {
+        "get_for_call": 1,
+        "daimon_rule_tools": 1,
+        "deny_rules_for_trusted_tool": 1,
+        "gate_rules_for_trusted_tool": 1,
+        "list_credentials": 3,
+        "resolve_agent_mcp_credentials": 2,
+        "connector_access_token": 1,
+        "resolve_hidden_mcp_server_names": 1,
+    }
+)
+
+
 def test_the_areas_left_are_counted() -> None:
     """The plan's 71 + 11 sites: the reads that decide a tool call are routed; the rest are
     known and counted by area, so the next area starts from this list."""
     counts = {area: sum(sites.values()) for area, sites in NOT_YET_AREAS.items()}
     assert counts == AREA_COUNTS
-    seam = sum(n for (path, _, _), n in _sites().items() if path == SEAM)
-    assert seam == 4, "get_for_call, daimon_rule_tools and the two backstop reads"
+    seam = Counter(
+        read for (path, _, read), n in _sites().items() if path == SEAM for _ in range(n)
+    )
+    assert seam == SEAM_READS, "each read by agent the seam keeps below On"
 
 
 def test_every_read_with_no_place_says_why() -> None:
@@ -1279,20 +1382,37 @@ SWITCH_READS: dict[tuple[str, str], str] = {
         "an MCP identity built outside a request (none in a served request)"
     ),
     ("adapters/mcp/daimon/adapters/mcp/watch_polling.py", "authorize_source"): "a watch poll",
-    ("adapters/mcp/daimon/adapters/mcp/connector_relay.py", "ConnectorRelay._call"): (
-        "a relayed connector call"
+    ("adapters/mcp/daimon/adapters/mcp/connector_relay.py", "ConnectorRelay.handle"): (
+        "a relayed connector call (its key and its rules)"
     ),
     ("adapters/mcp/daimon/adapters/mcp/identity_relay.py", "build_identity_relay_route.handler"): (
         "a call relayed to a signed-identity server, read only where it signs a room"
     ),
+    ("adapters/mcp/daimon/adapters/mcp/watch_polling.py", "run_poll"): (
+        "a watch poll run (its rules, its key and its recheck); `authorize_source` reads its own "
+        "only when called without one"
+    ),
+    ("adapters/mcp/daimon/adapters/mcp/tools/watches.py", "check_edited_mcp_arguments"): (
+        "the check of a watch's edited arguments (its access and its key)"
+    ),
+    ("core/daimon/core/here_card.py", "load_here_card"): "a here card",
+    ("core/daimon/core/agent_view.py", "_listed_tools"): "an agent page's tool lists",
+    ("core/daimon/core/agent_view.py", "load_agent_facts"): "the agents list, once for all",
+    ("core/daimon/core/agent_lifecycle.py", "strip_credentialed_mcp_servers"): (
+        "a fork or a conversion of one agent"
+    ),
+    ("core/daimon/core/workflows/catalog.py", "live_listing"): "a workflow's live tool listing",
     ("adapters/cli/daimon/adapters/cli/run/command.py", "_run_with_defaults"): "a CLI run",
     ("core/daimon/core/long_jobs_ma.py", "ManagedLongJobPort.drive"): "a long job's drive",
     ("core/daimon/core/headless_runner.py", "run_turn_impl"): (
         "a headless run handed its deadline (with none, the time-limit read carries it)"
     ),
     ("core/daimon/core/workflows/service.py", "_catalog"): "a workflow catalogue",
-    ("core/daimon/core/workflows/tool_client.py", "McpToolClient._check_rule"): (
-        "a workflow step's tool call"
+    ("core/daimon/core/workflows/tool_client.py", "McpToolClient.call"): (
+        "a workflow step's tool call (its rules and its key)"
+    ),
+    ("core/daimon/core/workflows/tool_client.py", "McpPollClient._credential"): (
+        "a workflow poll's key"
     ),
     ("core/daimon/core/workspace_transfer.py", "transfer_workspace"): (
         "a workspace move called directly (the move a turn starts hands in its turn's switch)"
@@ -2309,8 +2429,8 @@ async def test_each_workflow_step_meets_its_own_places_rules_not_another_spaces(
 ) -> None:
     """Two Spaces with conflicting rules: a step in `core`'s room meets `core`'s deny, a
     step in `ops`'s room meets `ops`'s, and both meet the workspace's ask, whether the step
-    runs headless (`headless_runner._run_place`) or calls a tool directly (`run_in`, as
-    `workflows.tool_client` builds it)."""
+    runs headless (`headless_runner._run_place`) or calls a tool directly (`workflow_home`,
+    as `workflows.tool_client` builds it)."""
     await _named_rules(
         named,
         (
@@ -2324,7 +2444,10 @@ async def test_each_workflow_step_meets_its_own_places_rules_not_another_spaces(
         for room, person in ((CORE_ROOM, named.ana), (OPS_ROOM, named.ben))
         for way, place in (
             ("headless", _step_place(named, room, person)),
-            ("direct", space_reads.run_in(named.sessions, named.tenant, room=room, person=person)),
+            (
+                "direct",
+                space_reads.workflow_home(named.sessions, named.tenant, room=room, person=person),
+            ),
         )
     }
     found: dict[tuple[str, str, str], str | None] = {}
@@ -2811,6 +2934,620 @@ async def test_an_agents_page_lists_the_servers_and_rules_of_its_own_space(named
     assert [(r.agent_id, r.agent_name, r.tool_key, r.rule) for r in rules] == [
         ("agent_core", "core-agent", f"{DAIMON_SERVER_NAME}/get_session", "deny")
     ]
+
+
+# ---- The tool servers' keys, read by place ----------------------------------------------------
+
+CORE_MCP, OPS_MCP = "https://core.example/mcp", "https://ops.example/mcp"
+ALL_MCP, KEPT_MCP = "https://all.example/mcp", "https://kept.example/mcp"
+
+
+async def _save_server_tokens(
+    world: _Named,
+    fernet: Any,
+    rows: tuple[tuple[str, str, str, bool], ...],
+    *,
+    agent: uuid.UUID | None = None,
+) -> None:
+    """Tool servers' keys a read can open: (Space, address, token, shared across Spaces),
+    beside `agent` (the agent key the Spaces build's triggers fill) or the Space's own id."""
+    from daimon.core._models import AgentMcpCredential
+    from daimon.core.github_credentials import encrypt_token
+
+    spaces = {
+        "core": named_space_id(world.tenant, "core"),
+        "ops": named_space_id(world.tenant, "ops"),
+        "workspace": workspace_space_id(world.tenant),
+    }
+    async with world.sessions.begin() as s:
+        for space, url, token, shared in rows:
+            s.add(
+                AgentMcpCredential(
+                    tenant_id=world.tenant,
+                    agent_id=agent or spaces[space],
+                    space_id=spaces[space],
+                    mcp_server_url=url,
+                    encrypted_token=encrypt_token(fernet, token),
+                    shared_across_spaces=shared,
+                )
+            )
+
+
+def _grants_for(monkeypatch: pytest.MonkeyPatch, *urls: str) -> None:
+    """Someone else signed in to each of `urls`: a server nobody shares a key for is left
+    off the caller's session (`resolve_hidden_mcp_server_names`)."""
+    from daimon.core import agent_mcp_credentials as mirror
+
+    async def grants(*_: object, **__: object) -> list[Any]:
+        return [
+            SimpleNamespace(mcp_server_url=url, agent_id=uuid.uuid4(), account_id=uuid.uuid4())
+            for url in urls
+        ]
+
+    monkeypatch.setattr(mirror.flows_store, "list_completed_grants", grants)
+
+
+@dataclass(frozen=True)
+class _KeyReads:
+    """Every key read of the seam, for one agent, switch and place."""
+
+    world: _Named
+    fernet: Any
+    agent: uuid.UUID
+    switch: space_reads.Switch
+    place: space_reads.PlaceFor
+    person: uuid.UUID
+
+    async def keys(self) -> set[tuple[str, str]]:
+        found = await space_reads.shared_keys(self.world.sessions, self.fernet, **self._at())
+        return {(k.mcp_server_url, k.token) for k in found}
+
+    async def rows(self) -> set[uuid.UUID]:
+        found = await space_reads.shared_key_rows(self.world.sessions, **self._at())
+        return {row.id for row in found}
+
+    async def urls(self) -> frozenset[str]:
+        async with self.world.sessions() as session:
+            return await space_reads.shared_key_urls(session, self.world.sessions, **self._at())
+
+    async def token(self, url: str, *, hide_personal: bool = False) -> str | None:
+        return await space_reads.server_token(
+            self.world.sessions,
+            self.fernet,
+            server_url=url,
+            requester=self.person,
+            hide_personal=hide_personal,
+            **self._at(),
+        )
+
+    async def hidden(self, servers: dict[str, str]) -> frozenset[str]:
+        return await space_reads.hidden_server_names(
+            self.world.sessions, account_id=self.person, server_urls=servers, **self._at()
+        )
+
+    def _at(self) -> dict[str, Any]:
+        return {
+            "tenant_id": self.world.tenant,
+            "agent_id": self.agent,
+            "switch": self.switch,
+            "place": self.place,
+        }
+
+
+async def _never_placed() -> CallPlace:
+    raise AssertionError("a key read below On never asks the place")
+
+
+@pytest.mark.parametrize("resolved", ["held", "by the request"])
+@pytest.mark.parametrize("value", [OFF, "shadow"])
+async def test_below_on_each_key_read_is_the_read_by_agent_and_adds_no_statement(
+    named: _Named, monkeypatch: pytest.MonkeyPatch, value: str, resolved: str
+) -> None:
+    """Off and Report only: every key read gives what the read by agent gives, in the same
+    order, never asks the place, and issues no statement the read by agent did not, but the
+    switch read of a request or job that holds none (`Switch.read`). The three callers that
+    read the switch themselves (the agent page, the agents list, a fork) are run whole, and
+    each issues the statements it issued before Spaces, with the read it made then in place
+    of the seam's, one for one: the same results, the same SQL in the same order."""
+    from decimal import Decimal
+
+    from daimon.core import agent_mcp_credentials as mirror
+    from daimon.core import agent_view
+    from daimon.core.agent_lifecycle import strip_credentialed_mcp_servers
+    from daimon.core.mcp_oauth.connector_tokens import connector_access_token
+    from daimon.core.stores import agent_mcp_credentials as credential_store
+    from daimon.testing.crypto import make_fernet
+    from daimon.testing.ma_models import ma_agent
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+    from sqlalchemy import update
+
+    fernet = make_fernet()
+    agent = derive_agent_uuid(tenant_id=named.tenant, ma_agent_id="ag_parity")
+    await _save_server_tokens(
+        named,
+        fernet,
+        (("core", LINEAR, "agent-linear", False), ("core", CORE_MCP, "agent-core", False)),
+        agent=agent,
+    )
+    await _save_server_tokens(named, fernet, (("ops", OPS_MCP, "another-agent", False),))
+    async with named.sessions.begin() as s:
+        await s.execute(
+            update(FeatureValue)
+            .where(FeatureValue.tenant_id == named.tenant, FeatureValue.key == "spaces")
+            .values(value=value)
+        )
+    _grants_for(monkeypatch, KEPT_MCP, CORE_MCP)
+    servers = {"core": CORE_MCP, "kept": KEPT_MCP, "linear": LINEAR}
+    common = {"tenant_id": named.tenant, "agent_id": agent}
+    statements: list[str] = []
+
+    def count(*args: Any) -> None:
+        statements.append(str(args[2]))
+
+    async def counted(read: Callable[[], Awaitable[Any]]) -> tuple[Any, list[str]]:
+        statements.clear()
+        found = await read()
+        return found, list(statements)
+
+    def switch_read(sql: str) -> bool:
+        return "FROM tenants" in sql or "feature_values" in sql
+
+    def switch(*, platform: str | None = "discord") -> space_reads.Switch:
+        if resolved == "held":
+            return _switch_of(value)
+        return space_reads.Switch.read(
+            named.sessions, None, tenant_id=named.tenant, platform=platform
+        )
+
+    def reads() -> _KeyReads:
+        return _KeyReads(named, fernet, agent, switch(), _never_placed, named.ana)
+
+    async def stored_urls() -> frozenset[str]:
+        async with named.sessions() as s:
+            rows = await credential_store.list_credentials(s, **common)
+        return frozenset(r.mcp_server_url for r in rows)
+
+    async def stored_rows() -> list[uuid.UUID]:
+        async with named.sessions() as s:
+            return [r.id for r in await credential_store.list_credentials(s, **common)]
+
+    async def opened() -> list[tuple[str, str]]:
+        found = await mirror.resolve_agent_mcp_credentials(
+            sessionmaker=named.sessions, fernet=fernet, **common
+        )
+        return [(k.mcp_server_url, k.token) for k in found]
+
+    async def bearer() -> str | None:
+        return await connector_access_token(
+            named.sessions,
+            server_url=CORE_MCP,
+            requester_account_id=named.ana,
+            hide_personal=False,
+            fernet=fernet,
+            **common,
+        )
+
+    async def hidden() -> frozenset[str]:
+        return await mirror.resolve_hidden_mcp_server_names(
+            named.sessions, account_id=named.ana, server_urls=servers, **common
+        )
+
+    async def seam_keys() -> list[tuple[str, str]]:
+        found = await space_reads.shared_keys(
+            named.sessions, fernet, switch=switch(), place=_never_placed, **common
+        )
+        return [(k.mcp_server_url, k.token) for k in found]
+
+    async def seam_rows() -> list[uuid.UUID]:
+        found = await space_reads.shared_key_rows(
+            named.sessions, switch=switch(), place=_never_placed, **common
+        )
+        return [row.id for row in found]
+
+    forked = [{"name": name, "url": url} for name, url in servers.items()]
+    parity = ma_agent(
+        id="ag_parity",
+        name="parity",
+        tenant_id=named.tenant,
+        mcp_servers=[{"name": n, "type": "url", "url": u} for n, u in servers.items()],
+    )
+
+    class Lister:
+        """The page's tool lister: records each server it is asked to list, and its key."""
+
+        def __init__(self) -> None:
+            self.seen: list[tuple[str, str]] = []
+
+        async def list_tools(self, server: Any, *, cache_as: Any = None) -> tuple[()]:
+            self.seen.append((server.name, server.token))
+            return ()
+
+    lister = Lister()
+    deps = agent_view.AgentViewDeps(
+        client=build_fake_anthropic(MARouter().dispatch),
+        session_factory=named.sessions,
+        markup=Decimal(1),
+        mcp_tools=cast(Any, lister),
+        fernet=fernet,
+    )
+
+    async def page() -> list[tuple[str, str]]:
+        lister.seen.clear()
+        await agent_view._listed_tools(  # pyright: ignore[reportPrivateUsage]
+            deps, tenant_id=named.tenant, agent=parity, account_id=named.ana
+        )
+        return list(lister.seen)
+
+    async def agents_list() -> frozenset[str]:
+        (facts,) = await agent_view.load_agent_facts(
+            deps,
+            tenant_id=named.tenant,
+            agents=[parity],
+            spend_since=datetime(2000, 1, 1, tzinfo=UTC),
+        )
+        return facts.credential_urls
+
+    # The read each caller made before Spaces, verbatim, in the seam read's place.
+    async def page_before(
+        sessions: Any, opened_with: Any, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, switch: Any
+    ) -> Any:
+        return await mirror.resolve_agent_mcp_credentials(
+            sessionmaker=sessions, fernet=opened_with, tenant_id=tenant_id, agent_id=agent_id
+        )
+
+    async def list_before(
+        session: AsyncSession, *, tenant_id: uuid.UUID, agents: Any, switch: Any
+    ) -> dict[uuid.UUID, frozenset[str]]:
+        rows = await credential_store.list_credentials_many(
+            session, tenant_id=tenant_id, agent_ids=list(agents)
+        )
+        return {a: frozenset(r.mcp_server_url for r in rows.get(a, ())) for a in agents}
+
+    async def fork_before(
+        session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, urls: Any, switch: Any
+    ) -> frozenset[str]:
+        rows = await credential_store.list_credentials(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+        return frozenset(r.mcp_server_url for r in rows)
+
+    async def fork() -> list[str]:
+        found, _ = await strip_credentialed_mcp_servers(
+            sessionmaker=named.sessions,
+            tenant_id=named.tenant,
+            source_agent_uuid=agent,
+            mcp_servers=[dict(f) for f in forked],
+            tools=None,
+        )
+        return [str(f["name"]) for f in found or ()]
+
+    engine = cast("AsyncEngine", named.sessions.kw["bind"]).sync_engine
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        # What a switch held by no caller costs, read once: by the request's platform, and
+        # by the workspace's own (the agents list, a fork).
+        _, first = await counted(lambda: switch().state())
+        at_platform = len(first)
+        assert (at_platform == 0) == (resolved == "held")
+        assert all(map(switch_read, first)), first
+        # A fork holds no switch at all: it reads the workspace's own.
+        _, first = await counted(
+            lambda: space_reads.Switch.read(
+                named.sessions, None, tenant_id=named.tenant, platform=None
+            ).state()
+        )
+        at_workspace = len(first)
+        for name, by_agent, by_seam, switch_cost in (
+            ("a call's keys", opened, seam_keys, at_platform),
+            ("their rows", stored_rows, seam_rows, at_platform),
+            ("the here card", stored_urls, lambda: reads().urls(), at_platform),
+            ("the relay", bearer, lambda: reads().token(CORE_MCP), at_platform),
+            ("hidden servers", hidden, lambda: reads().hidden(servers), at_platform),
+        ):
+            today, today_sql = await counted(by_agent)
+            seam, seam_sql = await counted(by_seam)
+            assert seam == today, (name, seam, today)
+            # The read's own statements are today's, in order; besides them, at most one
+            # switch read (fewer once the feature values are cached), and none when held.
+            assert [q for q in seam_sql if not switch_read(q)] == today_sql, name
+            assert 0 < len(seam_sql) - len(today_sql) <= switch_cost or switch_cost == 0, name
+            assert len(seam_sql) == len(today_sql) or switch_cost > 0, name
+        for name, caller, seam_read, before in (
+            ("the agent page", page, "agent_page_keys", page_before),
+            ("the agents list", agents_list, "saved_key_urls", list_before),
+            ("a fork", fork, "source_key_urls", fork_before),
+        ):
+            await caller()  # warm the caches the caller fills, so both runs start alike
+            made: list[str] = []
+
+            async def made_before(
+                *args: Any,
+                _before: Any = before,
+                _made: list[str] = made,
+                _read: str = seam_read,
+                **kwargs: Any,
+            ) -> Any:
+                _made.append(_read)
+                return await _before(*args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(space_reads, seam_read, made_before)
+                today, today_sql = await counted(caller)
+            assert made == [seam_read], f"{name} reads its keys through {seam_read} alone"
+            seam, seam_sql = await counted(caller)
+            assert seam == today, (name, seam, today)
+            # Statement for statement, in order, but the switch read the caller now makes.
+            kept = [q for q in seam_sql if not switch_read(q)]
+            assert kept == [q for q in today_sql if not switch_read(q)], name
+            added = len(seam_sql) - len(kept) - sum(map(switch_read, today_sql))
+            assert 0 <= added <= at_workspace, (name, added)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert {k for k, _ in await seam_keys()} == {CORE_MCP, LINEAR}, "the agent's own"
+    assert await reads().hidden(servers) == {"kept"}
+    assert await fork() == ["kept"], "a fork keeps only the server with no saved key"
+    assert await agents_list() == {CORE_MCP, LINEAR}, "the page lists the agent's saved keys"
+    assert {n for n, _ in await page()} >= {"core", "linear"}, "listed with the agent's keys"
+
+
+async def test_by_agent_and_by_place_reach_the_same_keys_where_the_places_space_keeps_them(
+    named: _Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage A: an agent's keys kept in the Space of the room it answers in read the same
+    by agent (Off) and by place (On), for every key read."""
+    from daimon.testing.crypto import make_fernet
+
+    fernet, agent = make_fernet(), uuid.uuid4()
+    await _save_server_tokens(
+        named,
+        fernet,
+        (("core", CORE_MCP, "core-token", False), ("core", LINEAR, "linear-token", False)),
+        agent=agent,
+    )
+    _grants_for(monkeypatch, KEPT_MCP, CORE_MCP)
+    servers = {"core": CORE_MCP, "kept": KEPT_MCP, "linear": LINEAR}
+    room = space_reads.at(_call(named, room=CORE_ROOM))
+    off = _KeyReads(named, fernet, agent, _switch_of(OFF), _never_placed, named.ana)
+    on = _KeyReads(named, fernet, agent, _switch_of(ON), room, named.ana)
+    for read in ("keys", "rows", "urls"):
+        assert await getattr(on, read)() == await getattr(off, read)(), read
+    for url in (CORE_MCP, LINEAR, KEPT_MCP):
+        assert await on.token(url) == await off.token(url), url
+    assert await on.hidden(servers) == await off.hidden(servers) == {"kept"}
+    assert await on.keys() == {(CORE_MCP, "core-token"), (LINEAR, "linear-token")}
+
+
+async def test_at_on_a_tool_servers_key_is_reached_only_through_its_places_spaces(
+    named: _Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On, keys are the opposite of rules: a room of a named Space reaches its own Space's
+    keys and those an admin shared across Spaces; a room outside every Space, a place Daimon
+    could not establish, a run for nobody and a run with no room reach none. A server whose key is out of
+    reach is left off for a person not signed in. No key is ever logged."""
+    from daimon.testing.crypto import make_fernet
+
+    fernet, agent = make_fernet(), uuid.uuid4()
+    await _save_server_tokens(
+        named,
+        fernet,
+        (
+            ("core", CORE_MCP, "core-token", False),
+            ("ops", OPS_MCP, "ops-token", False),
+            ("workspace", ALL_MCP, "all-token", True),
+            ("workspace", KEPT_MCP, "kept-token", False),
+        ),
+    )
+    _grants_for(monkeypatch, CORE_MCP, OPS_MCP, ALL_MCP, KEPT_MCP)
+    servers = {"core": CORE_MCP, "ops": OPS_MCP, "all": ALL_MCP, "kept": KEPT_MCP}
+    places: dict[str, tuple[space_reads.PlaceFor, uuid.UUID, set[str]]] = {
+        "core's room": (
+            space_reads.at(_call(named, room=CORE_ROOM)),
+            named.ana,
+            {CORE_MCP, ALL_MCP},
+        ),
+        "ops's room": (
+            space_reads.at(_call(named, room=OPS_ROOM, ben=True)),
+            named.ben,
+            {OPS_MCP, ALL_MCP},
+        ),
+        "a watch in core's room": (
+            space_reads.of_watch(_watch(named, "thread")),
+            named.ana,
+            {CORE_MCP, ALL_MCP},
+        ),
+        "a run as Ana in core's room": (
+            space_reads.workflow_home(
+                named.sessions, named.tenant, room=CORE_ROOM, person=named.ana
+            ),
+            named.ana,
+            {CORE_MCP, ALL_MCP},
+        ),
+        "a run for nobody in core's room": (
+            space_reads.workflow_home(named.sessions, named.tenant, room=CORE_ROOM, person=None),
+            named.ana,
+            set(),
+        ),
+        "a room outside every Space": (
+            space_reads.at(_call(named, room=GENERAL)),
+            named.ana,
+            set(),
+        ),
+        "unknown": (space_reads.nowhere(named.tenant, "a test"), named.ana, set()),
+        "a run with no room": (
+            space_reads.workflow_home(named.sessions, named.tenant, room=None, person=None),
+            named.ana,
+            set(),
+        ),
+    }
+    tokens = {
+        CORE_MCP: "core-token",
+        OPS_MCP: "ops-token",
+        ALL_MCP: "all-token",
+        KEPT_MCP: "kept-token",
+    }
+    with structlog.testing.capture_logs() as logs:
+        for name, (place, person, reached) in places.items():
+            on = _KeyReads(named, fernet, agent, _switch_of(ON), place, person)
+            assert await on.keys() == {(url, tokens[url]) for url in reached}, name
+            assert await on.urls() == reached, name
+            assert len(await on.rows()) == len(reached), name
+            for url, token in tokens.items():
+                assert await on.token(url) == (token if url in reached else None), (name, url)
+            hidden = await on.hidden(servers)
+            assert hidden == {n for n, url in servers.items() if url not in reached}, name
+    logged = json.dumps([dict(e) for e in logs], default=str)
+    assert not any(token in logged for token in tokens.values()), "a key is never logged"
+    assert "space_reads.keys_unplaced" in logged, "a place not established says why"
+
+
+async def _save_shared_sign_in(world: _Named, space: str, url: str, token: str) -> None:
+    """A sign-in for everyone to the tool server at `url`, kept in `space`."""
+    from daimon.core._models import ConnectorToken
+    from daimon.core.github_credentials import encrypt_token
+    from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
+
+    home = named_space_id(world.tenant, space)
+    async with world.sessions.begin() as s:
+        cipher = _cipher(s)
+        assert cipher is not None
+        now = datetime.now(UTC)
+        s.add(
+            ConnectorToken(
+                tenant_id=world.tenant,
+                account_id=None,
+                agent_id=home,
+                space_id=home,
+                server_url=url,
+                access_token_encrypted=encrypt_token(cipher, token),
+                refresh_token_encrypted=None,
+                token_endpoint="https://vendor.example/token",
+                client_id="client",
+                client_secret_encrypted=None,
+                token_endpoint_auth_method="none",
+                refresh_owner="daimon",
+                expires_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+
+async def _ana_in_both(world: _Named) -> None:
+    """Ana holds both named Spaces' member roles: her DM reaches `core` and `ops`."""
+    both = replace(
+        FACTS, members=(Member(ANA_D, (GUILD, STAFF, CORE_ROLE, OPS_ROLE)), *FACTS.members[1:])
+    )
+    async with world.sessions.begin() as s:
+        now = datetime.now(UTC)
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=world.tenant, rooms={}, now=now, fresh_until=now + timedelta(hours=1)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=world.tenant, facts=both, generation=generation, now=now
+        )
+
+
+@pytest.mark.parametrize("sign_in_in", ["core", "ops"])
+async def test_a_saved_key_and_a_sign_in_for_everyone_that_collide_reach_nothing_anywhere(
+    named: _Named, monkeypatch: pytest.MonkeyPatch, sign_in_in: str
+) -> None:
+    """On, at a place with no room that reaches two Spaces, a saved key in one and a sign-in
+    for everyone in the other for the same server collide: every reader (a call's key, its
+    rows, the here card's servers, the relay's bearer, the hidden servers) finds no
+    credential, as the relay does. Before the sign-in is saved, each reaches the key."""
+    from daimon.testing.crypto import make_fernet
+
+    fernet, agent = make_fernet(), uuid.uuid4()
+    await _ana_in_both(named)
+    key_in = "ops" if sign_in_in == "core" else "core"
+    await _save_server_tokens(named, fernet, ((key_in, CORE_MCP, "core-token", False),))
+    _grants_for(monkeypatch, CORE_MCP)
+    dm = _KeyReads(
+        named, fernet, agent, _switch_of(ON), space_reads.at(_call(named, room=None)), named.ana
+    )
+    assert await dm.keys() == {(CORE_MCP, "core-token")}, "alone, the saved key is reached"
+    assert await dm.token(CORE_MCP) == "core-token"
+    await _save_shared_sign_in(named, sign_in_in, CORE_MCP, "everyone-token")
+    assert await dm.keys() == set(), "a call's key"
+    assert await dm.rows() == set()
+    assert await dm.urls() == frozenset(), "the here card's servers with a key"
+    assert await dm.token(CORE_MCP) is None, "the relay's bearer"
+    assert await dm.hidden({"core": CORE_MCP}) == {"core"}, "no shared credential opens it"
+
+
+@pytest.mark.parametrize(
+    "unknown",
+    ["unknown", "no snapshot", "a snapshot without the switch", "a failed read", "no workspace"],
+)
+async def test_a_switch_with_no_value_reaches_no_key_and_never_asks_the_place(
+    named: _Named, monkeypatch: pytest.MonkeyPatch, unknown: str
+) -> None:
+    """A switch whose value Daimon does not have is never Off for a key: every key read
+    reaches no shared key (not the agent's, which the read by agent would hand out), asks
+    no place and reads no key row. Covers a call's key, the tool-list read (annotations)
+    and the here card's servers."""
+    from daimon.core.features import snapshot
+    from daimon.core.mcp_tool_annotations import agent_mcp_token_for
+    from daimon.testing.crypto import make_fernet
+
+    fernet, agent = make_fernet(), uuid.uuid4()
+    await _save_server_tokens(
+        named, fernet, (("core", CORE_MCP, "core-token", False),), agent=agent
+    )
+    _grants_for(monkeypatch, CORE_MCP)
+
+    async def broken(*_: object, **__: object) -> FeatureSnapshot:
+        raise RuntimeError("the feature read failed")
+
+    if unknown == "a failed read":
+        monkeypatch.setattr(snapshot, "resolve_features", broken)
+    place = FeaturePlace(named.tenant, "discord")
+    switch = {
+        "unknown": lambda: space_reads.Switch.unknown("a test"),
+        "no snapshot": lambda: space_reads.Switch.of(None),
+        "a snapshot without the switch": lambda: space_reads.Switch.of(
+            FeatureSnapshot(place, 0, {})
+        ),
+        "a failed read": lambda: space_reads.Switch.read(
+            named.sessions, None, tenant_id=named.tenant, platform="discord"
+        ),
+        "no workspace": lambda: space_reads.Switch.read(
+            named.sessions, None, tenant_id=uuid.uuid4(), platform=None
+        ),
+    }[unknown]()
+    assert await switch.state() == "unreadable" and not await switch.on()
+    reads = _KeyReads(named, fernet, agent, switch, _never_placed, named.ana)
+    statements: list[str] = []
+
+    def count(*args: Any) -> None:
+        statements.append(str(args[2]))
+
+    engine = cast("AsyncEngine", named.sessions.kw["bind"]).sync_engine
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        assert await reads.keys() == set(), "a call's key"
+        assert await reads.rows() == set()
+        assert await reads.urls() == frozenset(), "the here card's servers with a key"
+        assert await reads.token(CORE_MCP) is None, "the relay's bearer"
+        token_for = agent_mcp_token_for(
+            named.sessions,
+            fernet=fernet,
+            tenant_id=named.tenant,
+            agent_id=agent,
+            switch=switch,
+            place=_never_placed,
+        )
+        assert await token_for(CORE_MCP) is None, "a tool-list read sends no key"
+        assert await space_reads.key_mode(switch) == "none"
+        keyed = [s for s in statements if "agent_mcp_credentials" in s or "connector_tokens" in s]
+        assert keyed == [], "no key row is read"
+        assert await reads.hidden({"core": CORE_MCP}) == {"core"}, "no shared key opens it"
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    text = space_reads.unknown_key_text("linear")
+    assert text == switch_unread_refusal("linear"), "one wording with a held tool rule"
+    assert SWITCH_UNREAD_WHAT in text and SWITCH_UNREAD_STEP in text and "linear" in text
+    assert str(space_reads.KeysUnknown("linear")) == text
 
 
 async def test_resaving_a_key_changes_whether_other_spaces_reach_it(named: _Named) -> None:

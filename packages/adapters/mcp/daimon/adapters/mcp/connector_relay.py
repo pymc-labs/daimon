@@ -111,7 +111,11 @@ class RelayTurn:
 
 
 LoadConnectors = Callable[["RelayTurn", "TurnOriginRow"], Awaitable[Mapping[str, Connector]]]
-TokenFor = Callable[[RelayTurn, Connector], Awaitable[str | None]]
+TokenFor = Callable[
+    [RelayTurn, "TurnOriginRow", Connector, space_reads.Switch], Awaitable[str | None]
+]
+"""The bearer for one relayed call: the turn, its record (its place), the connector, and
+the request's `spaces` switch."""
 OpenSession = Callable[[str, str], AbstractAsyncContextManager[McpToolSession]]
 PostCard = Callable[[RelayTurn, "TurnOriginRow", "HostCallCardRow"], Awaitable[bool]]
 Tools = tuple[dict[str, JsonValue], ...]
@@ -269,7 +273,18 @@ class ConnectorRelay:
             return _error(request_id, -32601, "Method not found")
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
-        token = await self._token_for(turn, connector)
+        # One switch for the request: the token and the rules read the same value.
+        switch = space_reads.Switch.read(
+            self._sessionmaker, self._settings, tenant_id=origin.tenant_id, platform=origin.platform
+        )
+        token = await self._token_for(turn, origin, connector, switch)
+        github = is_github_connector(connector.url, self._public_url)
+        if token is None and not github and await space_reads.key_mode(switch) == "none":
+            # The switch had no value: no key was read, which no reconnect would change.
+            self._report(turn, "connector.reconnect_needed", key, "switch_unknown")
+            tool = params.get("name") if method == "tools/call" else None
+            held = f"{key}/{tool}" if isinstance(tool, str) and tool else key
+            return _error(request_id, -32001, space_reads.unknown_key_text(held))
         if token is None:
             log.info(
                 "connector_relay.reconnect_needed",
@@ -278,13 +293,14 @@ class ConnectorRelay:
                 account_id=str(turn.requester),
             )
             self._report(turn, "connector.reconnect_needed", key, "no_token")
-            github = is_github_connector(connector.url, self._public_url)
             return _error(request_id, -32001, GITHUB_TEXT if github else RECONNECT_TEXT)
         try:
             if method == "tools/list":
                 listed = await self._list(turn, connector, token)
                 return _reply(request_id, {"tools": cast(JsonValue, list(listed))})
-            return _reply(request_id, await self._call(turn, origin, connector, token, params))
+            return _reply(
+                request_id, await self._call(turn, origin, connector, token, params, switch)
+            )
         except McpCallError as error:
             log.warning(
                 "connector_relay.call_failed",
@@ -385,6 +401,7 @@ class ConnectorRelay:
         connector: Connector,
         token: str,
         params: Mapping[str, JsonValue],
+        switch: space_reads.Switch,
     ) -> dict[str, JsonValue]:
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or not isinstance(args, dict):
@@ -429,12 +446,7 @@ class ConnectorRelay:
                 origin,
                 {connector.key: connector.url},
                 # The relay's own credential holds no room: the turn's record places it.
-                switch=space_reads.Switch.read(
-                    self._sessionmaker,
-                    self._settings,
-                    tenant_id=origin.tenant_id,
-                    platform=origin.platform,
-                ),
+                switch=switch,
                 place=space_reads.of_origin(origin, held=None),
             ),
         )
@@ -552,21 +564,24 @@ async def relay_token(
     sessionmaker: async_sessionmaker[AsyncSession],
     fernet: MultiFernet,
     turn: RelayTurn,
+    origin: TurnOriginRow,
     connector: Connector,
+    switch: space_reads.Switch,
     *,
     http_factory: HttpFactory | None = None,
 ) -> str | None:
-    """The requester's own token, or on a shared thread only an agent-wide one."""
-    from daimon.core.mcp_oauth.connector_tokens import connector_access_token
-
-    return await connector_access_token(
+    """The requester's own token, or on a shared thread only an agent-wide one; at On, the
+    one credential the turn's place reaches (`space_reads.server_token`)."""
+    return await space_reads.server_token(
         sessionmaker,
+        fernet,
         tenant_id=turn.tenant_id,
         agent_id=turn.agent_id,
         server_url=connector.url,
-        requester_account_id=turn.requester,
+        requester=turn.requester,
         hide_personal=turn.shared,
-        fernet=fernet,
+        switch=switch,
+        place=space_reads.of_origin(origin, held=None),
         http_factory=http_factory,
     )
 
@@ -715,12 +730,14 @@ def build_connector_relay(
             return {}
         return connectors_of(spec) if turn.carded else harness_connectors(spec)
 
-    async def token_for(turn: RelayTurn, connector: Connector) -> str | None:
+    async def token_for(
+        turn: RelayTurn, origin: TurnOriginRow, connector: Connector, switch: space_reads.Switch
+    ) -> str | None:
         if runtime.fernet is None:
             return None
         if connector.url == github_router_url(public_url):
             return await routers.bearer(turn, runtime.fernet)
-        return await relay_token(sessionmaker, runtime.fernet, turn, connector)
+        return await relay_token(sessionmaker, runtime.fernet, turn, origin, connector, switch)
 
     async def post_card(turn: RelayTurn, origin: TurnOriginRow, row: HostCallCardRow) -> bool:
         identity = AuthIdentity(

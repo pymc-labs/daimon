@@ -22,6 +22,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import card_satisfied
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _session_gate
+from daimon.adapters.mcp.tools._call_place import switch_for
 from daimon.adapters.mcp.tools._channel_policy import require_dm_grant, require_dm_recipient_allowed
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.discord._client import (
@@ -38,8 +39,7 @@ from daimon.adapters.mcp.watch_polling import (
     operator_denied,
     poll_credential,
 )
-from daimon.core import channel_backend
-from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
+from daimon.core import channel_backend, space_reads
 from daimon.core.config import Settings, env_dm_policy, load_watches_settings
 from daimon.core.confirmation import watch_card_skipped
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -695,7 +695,19 @@ async def create_mcp_watch(
             evidence=evidence or (),
         )
         server_name = attached_server(agent, server_url, tool)
-        hidden = await resolve_hidden_mcp_server_names(
+        # Its polls' keys: the agent's below the `spaces` switch's On, On where it reports.
+        switch = switch_for(runtime, auth)
+        place = space_reads.speaking_in(
+            auth.tenant_id,
+            platform=binding.platform,
+            room=binding.parent_channel_id,
+            thread=binding.thread_id,
+            dm=delivery == "dm",
+            owner=auth.account_id,
+        )
+        if await space_reads.key_mode(switch) == "none":
+            raise space_reads.KeysUnknown(server_name)
+        hidden = await space_reads.hidden_server_names(
             runtime.session_factory,
             tenant_id=auth.tenant_id,
             agent_id=derive_agent_uuid(
@@ -703,6 +715,8 @@ async def create_mcp_watch(
             ),
             account_id=auth.account_id,
             server_urls={str(item.name): str(item.url) for item in agent.mcp_servers},
+            switch=switch,
+            place=place,
         )
         if server_name in hidden:
             raise ValueError(
@@ -718,6 +732,8 @@ async def create_mcp_watch(
                 owner_account_id=auth.account_id,
                 server_url=server_url,
                 credential=listed.credential,
+                switch=switch,
+                place=place,
                 # No watch yet: the listing names nobody, as no tool is called.
                 relay=RelayBinding(str(agent.name)),
             )
@@ -1042,7 +1058,11 @@ async def check_edited_mcp_arguments(
 ) -> None:
     """New arguments for an MCP server poll must fit the tool the owner approved, as its
     server lists it now with the poll's own credential."""
-    _, _, server_name, agent_name = await polling.authorize_source(runtime, row)
+    # One switch for the check, as for a poll: its access and its key read one value.
+    switch = space_reads.Switch.read(
+        runtime.session_factory, runtime.settings, tenant_id=row.tenant_id, platform=row.platform
+    )
+    _, _, server_name, agent_name = await polling.authorize_source(runtime, row, switch=switch)
     server_url = str(row.source_state.get("server_url"))
     tool = str(row.source_state.get("tool"))
     token = await poll_credential(
@@ -1052,6 +1072,8 @@ async def check_edited_mcp_arguments(
         owner_account_id=row.owner_account_id,
         server_url=server_url,
         credential=str(row.source_state.get("credential")),
+        switch=switch,
+        place=space_reads.of_watch(row),
         # Unbound, as at create: a listing names nobody and is no poll of this watch.
         relay=RelayBinding(agent_name),
     )

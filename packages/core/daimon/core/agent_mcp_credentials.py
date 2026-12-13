@@ -869,8 +869,12 @@ async def resolve_hidden_mcp_server_names(
     account_id: uuid.UUID,
     server_urls: Mapping[str, str],
     daimon_refreshes: bool = False,
+    shared_urls: Collection[str] | None = None,
 ) -> frozenset[str]:
     """The servers to leave off this caller's session, read from the DB.
+
+    `shared_urls` are the servers with a shared key, when the caller read them already
+    (by place: `space_reads.hidden_server_names`); None reads the agent's own.
 
     `daimon_refreshes` (a non-MA backend) also reads the caller's connector
     tokens, so a grant without one reads as not signed in.
@@ -892,9 +896,13 @@ async def resolve_hidden_mcp_server_names(
         )
         if not grants:
             return frozenset()
-        credentials = await cred_store.list_credential_revisions(
-            session, tenant_id=tenant_id, agent_id=agent_id
-        )
+        shared = (
+            [url for _, url, _ in await cred_store.list_credential_revisions(
+                session, tenant_id=tenant_id, agent_id=agent_id
+            )]
+            if shared_urls is None
+            else list(shared_urls)
+        )  # fmt: skip
         token_urls = (
             await connector_tokens_store.list_connector_token_urls(
                 session, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
@@ -906,7 +914,7 @@ async def resolve_hidden_mcp_server_names(
         grants,
         agent_id=agent_id,
         account_id=account_id,
-        shared_server_urls=[url for _, url, _ in credentials],
+        shared_server_urls=shared,
         server_urls=server_urls,
         connector_token_urls=token_urls,
     )

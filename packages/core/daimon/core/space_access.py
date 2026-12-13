@@ -15,11 +15,13 @@ which Spaces are in reach; the agent that runs is never an input.
 3. A place with no room reaches every Space its decision opened for the person, and
    nothing when there is no decision.
 
-Inside what is in reach, per tool server, the person's own sign-in beats a shared key and
-the first Space in reach beats a later one; a shared thread and a call for nobody get
-shared keys only. A room kept apart also reaches the workspace's keys and grants an admin
-shared across Spaces. A person's own sign-in saved in the workspace's Space follows them to
-any place with no room: it opens only their own account. Tool rules combine as the
+Inside what is in reach, per tool server, the first Space in reach beats a later one, and
+inside one Space the person's own sign-in beats a shared key; a shared thread and a call
+for nobody get shared keys only. A room kept apart also reaches the workspace's keys and
+grants an admin shared across Spaces. A person's own sign-in saved in the workspace's Space
+follows them to any place with no room, ranked after every Space in reach: it opens only
+their own account. (A built-in integration puts the person's own sign-in first; see
+`SpaceKeyHome`.) Tool rules combine as the
 strictest wins; a room's own rule joins only in that room; the workspace's deny and ask
 rules, its deny on a whole server (`daimon-mcp/*`) among them, hold everywhere. Where two
 Spaces in reach of a place with no room both hold a shared key for one server, neither is
@@ -298,7 +300,10 @@ class Credential:
 def resolve_credentials(
     place: Place, spaces: Spaces, *, keys: Iterable[KeyRow], sign_ins: Iterable[SignInRow]
 ) -> dict[str, Credential]:
-    """Per tool server (its canonical URL), the one credential a call at `place` uses."""
+    """Per tool server (its canonical URL), the one credential a call at `place` uses: the
+    first Space in reach wins, and inside one Space the person's own sign-in beats a shared
+    key, so a shared key of an earlier Space beats a sign-in of a later one. A sign-in that
+    follows the person (the workspace's, at a place with no room) ranks after them all."""
     visible = visible_spaces(place, spaces)
     best: dict[str, tuple[tuple[int, int], Credential]] = {}
 
@@ -814,6 +819,26 @@ class SpaceKeyHome:
         ]
 
 
+async def agent_space_keys(
+    session: AsyncSession, tenant_id: uuid.UUID, agent: uuid.UUID
+) -> tuple[KeyRow, ...]:
+    """The tool servers' keys saved in the Space an agent's rows moved to (`space_agents`),
+    or the workspace's for an agent with none: what an agent's page lists its servers'
+    tools with. Never a sign-in, never an integration's key."""
+    homes = await _agent_spaces(session, tenant_id, uuids=[agent])
+    if agent not in homes:
+        return ()
+    rows = await space_store.space_rows(
+        session, tenant_id=tenant_id, person=None, visible=[homes[agent]]
+    )
+    return tuple(
+        k
+        for k in rows.keys
+        if not k.version.startswith("oauth:")
+        and not key_targets.is_integration_target(k.server_url)
+    )
+
+
 async def _agent_spaces(
     session: AsyncSession,
     tenant_id: uuid.UUID,
@@ -881,6 +906,7 @@ __all__ = [
     "RuleRow",
     "SignInRow",
     "SpaceKeyHome",
+    "agent_space_keys",
     "Spaces",
     "Standing",
     "Visible",

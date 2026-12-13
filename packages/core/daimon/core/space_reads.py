@@ -3,8 +3,9 @@
 Each read is given the workspace's `spaces` switch as its caller already holds it
 (`Switch`): from the turn's feature snapshot, or read once for a request or job that has
 none, so a read below On asks the database nothing it did not ask before. Off and Report
-only, it reads exactly what it read before Spaces: the running agent's rows, and a switch
-that cannot be read counts as Off. On, it reads what the caller's place reaches
+only, it reads exactly what it read before Spaces: the running agent's rows. A switch
+whose value Daimon does not have is not Off: a tool rule keeps today's answer, and a key
+read reaches no shared key (`key_mode`). On, it reads what the caller's place reaches
 (`space_access`), and the agent that runs is not an input. The caller says where it is
 with a `PlaceFor`, built only from a verified `daimon.core.call_place.CallPlace`; it is
 asked only when the switch is On.
@@ -30,25 +31,30 @@ Tool rules:
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
 import structlog
 from daimon.core import space_access
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_server_url import same_mcp_url
-from daimon.core.stores import agent_tool_rules
+from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
+from daimon.core.stores import agent_mcp_credentials, agent_tool_rules, key_targets
+from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.core.tool_safety import ResolvedAgentToolRule
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from cryptography.fernet import MultiFernet
+    from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
     from daimon.core.call_place import CallPlace
     from daimon.core.config import Settings
     from daimon.core.features.snapshot import FeatureSnapshot
     from daimon.core.long_job_models import LongJob
+    from daimon.core.mcp_oauth.connector_tokens import HttpFactory
     from daimon.core.stores.domain import TurnOriginRow, WatchRow
+    from daimon.core.stores.workflow_runs import RunRow
 
 log = structlog.get_logger(__name__)
 
@@ -226,20 +232,41 @@ def of_origin(origin: TurnOriginRow, *, held: str | None) -> PlaceFor:
 
 def of_watch(watch: WatchRow) -> PlaceFor:
     """A watch's poll: where it reports (its thread, or its owner's DM), for its owner."""
+    return speaking_in(
+        watch.tenant_id,
+        platform=watch.platform,
+        room=watch.parent_channel_id,
+        thread=watch.thread_id,
+        dm=watch.delivery == "dm",
+        owner=watch.owner_account_id,
+    )
+
+
+def speaking_in(
+    tenant_id: uuid.UUID,
+    *,
+    platform: str,
+    room: str,
+    thread: str | None,
+    dm: bool,
+    owner: uuid.UUID | None,
+) -> PlaceFor:
+    """Where a watch reports, saved or about to be (its thread, or its owner's DM), for its
+    owner: the place of its every poll (`of_watch`). Also where a person asks what answers
+    here (`here_card.load_here_card`): the room, thread or DM they asked in, for them."""
     from daimon.core.call_place import of_run
 
-    dm = watch.delivery == "dm"
-    room = space_access.normalize_channel_id(watch.parent_channel_id)
-    thread = space_access.normalize_channel_id(watch.thread_id)
-    thread = None if dm or thread == room else thread
+    room_id = space_access.normalize_channel_id(room)
+    thread_id = space_access.normalize_channel_id(thread)
+    thread_id = None if dm or thread_id == room_id else thread_id
     return at(
         of_run(
-            watch.tenant_id,
-            platform=watch.platform,
-            kind="dm" if dm else "thread" if thread else "channel",
-            person=watch.owner_account_id,
-            room=None if dm else room,
-            thread=thread,
+            tenant_id,
+            platform=platform,
+            kind="dm" if dm else "thread" if thread_id else "channel",
+            person=owner,
+            room=None if dm else room_id,
+            thread=thread_id,
         )
     )
 
@@ -276,6 +303,91 @@ def run_in(
             room=room,
             thread=thread if kind == "thread" else None,
         )
+
+    return place_for
+
+
+def workflow_home(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *,
+    room: str | None,
+    person: uuid.UUID | None,
+) -> PlaceFor:
+    """A workflow's run, step or check at `room` (its run's room, else its home), for
+    `person` when it runs as someone; a workflow with no room is in no place."""
+    if room is None:
+        return nowhere(tenant_id, "a workflow with no room")
+    return run_in(sessions, tenant_id, room=room, person=person)
+
+
+def of_workflow(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    *,
+    run_as: uuid.UUID | Literal["publisher"] | None,
+) -> PlaceFor:
+    """A workflow's trigger poll, which has no run yet, at its home (its live version's,
+    else the workflow's, as `workflows.gate.home_features` reads it): as `run_as`, or as
+    the run it starts runs, its live version's publisher. A running workflow's wait is
+    placed by its run (`of_workflow_run`). Read only when the place is asked."""
+    from daimon.core.call_place import CallPlace
+    from daimon.core.stores.workflows import get_version, get_workflow
+    from daimon.core.workflows.spec import parse_spec
+
+    async def place_for() -> CallPlace:
+        async with sessions() as session:
+            found = await get_workflow(session, tenant_id=tenant_id, workflow_id=workflow_id)
+            live = (
+                None
+                if found is None or found.live_version is None
+                else await get_version(
+                    session,
+                    tenant_id=tenant_id,
+                    workflow_id=workflow_id,
+                    number=found.live_version,
+                )
+            )
+        if found is None:
+            return CallPlace.unknown(tenant_id)
+        home = parse_spec(live.spec).home if live is not None else None
+        room = home.channel if home is not None else found.home_channel_id
+        person = (
+            (live.published_by_account_id if live is not None else None)
+            if run_as == "publisher"
+            else run_as
+        )
+        return await workflow_home(sessions, tenant_id, room=room, person=person)()
+
+    return place_for
+
+
+def of_workflow_run(sessions: async_sessionmaker[AsyncSession], run: RunRow) -> PlaceFor:
+    """A step of a running workflow that has no turn (a poll wait): the room the run started
+    in, else the home of the version the run is pinned to, for the person it runs as. Only
+    what the run itself fixed places it, so a version published while it waits never moves
+    it: with neither, the place is unknown and reaches no shared key, never the workflow's
+    current home, which a publish rewrites. Read only when the place is asked."""
+    from daimon.core.workflows.runs import spec_of
+
+    async def place_for() -> CallPlace:
+        from daimon.core.call_place import CallPlace
+
+        started = (run.origin or {}).get("channel")
+        room = str(started) if started else None
+        if room is None:
+            try:
+                async with sessions() as session:
+                    spec = await spec_of(session, run)
+            except LookupError:  # the pinned version is gone: nothing the run fixed is left
+                return CallPlace.unknown(run.tenant_id)
+            if spec.home is None:
+                return CallPlace.unknown(run.tenant_id)
+            room = spec.home.channel
+        return await workflow_home(
+            sessions, run.tenant_id, room=room, person=run.run_as_account_id
+        )()
 
     return place_for
 
@@ -633,8 +745,342 @@ async def own_tool_gated(
     )
 
 
+# ---- Tool servers' keys -----------------------------------------------------------------------
+
+
+KeyMode = Literal["by agent", "by place", "none"]
+"""How a key read answers: today's read by agent, the read by place, or no shared key."""
+
+
+async def key_mode(switch: Switch) -> KeyMode:
+    """How a key read answers: by place On, today's read by agent Off or Report only, and no
+    shared key for a switch whose value Daimon does not have (`Switch.state`).
+
+    The one place a key read meets the switch. A missing value is never read as Off: the
+    read by agent would hand out the agent's keys wherever the call is, keys the place may
+    not reach at On. A caller that ends a call for want of a key says why with
+    `unknown_key_text`; an unattended run raises `KeysUnknown` and tries again later."""
+    state = await switch.state()
+    if state == "unreadable":
+        return "none"
+    return "by place" if state == "on" else "by agent"
+
+
+def unknown_key_text(name: str) -> str:
+    """What the agent is told of a call held back because the switch had no value, `name`
+    being what was held (a tool server, or its tool as `server/tool`): the one wording for
+    an unreadable switch, a held tool rule's too (`turn.approvals.switch_unread_refusal`).
+    A workflow step shows a person `SWITCH_UNREAD_WHAT` and `SWITCH_UNREAD_STEP` itself."""
+    from daimon.core.turn.approvals import switch_unread_refusal
+
+    return switch_unread_refusal(name)
+
+
+class KeysUnknown(ValueError):
+    """A call needs a tool server's key and the switch had no value (`key_mode` "none"):
+    its text is `unknown_key_text`. A tool shows it; an unattended run keeps its schedule
+    and tries again, as for any feature it could not read."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(unknown_key_text(name))
+
+
+def _row_of(version: str) -> uuid.UUID | None:
+    """The row a key's version names (`stores.spaces.KeyRow.version`)."""
+    row, at, _ = version.removeprefix("oauth:").partition("@")
+    try:
+        return uuid.UUID(row) if at else None
+    except ValueError:
+        return None
+
+
+async def _shared_at(
+    sessions: async_sessionmaker[AsyncSession], place: PlaceFor
+) -> tuple[space_access.Credential, ...]:
+    """On: the saved shared key `place` reaches for each tool server, in the order
+    `space_access.resolve_credentials` ranks them (a Space in reach first), never a
+    person's own sign-in or an integration's key. A place not established reaches none.
+
+    Decided over every shared credential, a sign-in for everyone included, as the relay
+    decides (`server_token`); only then narrowed to saved keys. A server whose shared
+    credential here is a sign-in, or whose shared credentials collide, has no saved key."""
+    found = await access_at(sessions, place)
+    if isinstance(found, Unplaced):
+        log.info("space_reads.keys_unplaced", why=found.why)
+        return ()
+    keys = [k for k in found.rows.keys if not key_targets.is_integration_target(k.server_url)]
+    shared = space_access.resolve_credentials(
+        replace(found.place, hide_personal=True), found.spaces, keys=keys, sign_ins=()
+    )
+    return tuple(k for k in shared.values() if not k.version.startswith("oauth:"))
+
+
+async def _key_rows(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    versions: Sequence[str],
+) -> tuple[AgentMcpCredentialRow, ...]:
+    ids = [row for row in map(_row_of, versions) if row is not None]
+    async with sessions() as session:
+        return await agent_mcp_credentials.list_credentials_by_id(
+            session, tenant_id=tenant_id, ids=ids
+        )
+
+
+def _opened(fernet: MultiFernet, rows: Sequence[AgentMcpCredentialRow]) -> tuple[Any, ...]:
+    from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
+    from daimon.core.github_credentials import decrypt_token
+
+    return tuple(
+        ResolvedMcpCredential(
+            mcp_server_url=row.mcp_server_url,
+            token=decrypt_token(fernet, row.encrypted_token),
+            version=row.updated_at.isoformat(),
+        )
+        for row in rows
+    )
+
+
+async def shared_key_rows(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    switch: Switch,
+    place: PlaceFor,
+) -> tuple[AgentMcpCredentialRow, ...]:
+    """The saved shared keys of tool servers a call may use, still encrypted: below On the
+    agent's (`agent_id`, its derived key), On the ones `place` reaches, one per server."""
+    mode = await key_mode(switch)
+    if mode == "none":
+        return ()
+    if mode == "by agent":
+        async with sessions() as session:
+            return await agent_mcp_credentials.list_credentials(
+                session, tenant_id=tenant_id, agent_id=agent_id
+            )
+    return await _key_rows(
+        sessions, tenant_id, [k.version for k in await _shared_at(sessions, place)]
+    )
+
+
+async def shared_key_urls(
+    session: AsyncSession,
+    sessions: async_sessionmaker[AsyncSession] | None,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    switch: Switch,
+    place: PlaceFor,
+) -> frozenset[str]:
+    """The tool servers with a shared key a call may use, never a key itself: below On the
+    agent's, read in `session`; On the ones `place` reaches, which needs `sessions`; none
+    for a switch with no value."""
+    mode = await key_mode(switch)
+    if mode == "none" or (mode == "by place" and sessions is None):
+        return frozenset()
+    if mode == "by agent" or sessions is None:
+        rows = await agent_mcp_credentials.list_credentials(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+        return frozenset(row.mcp_server_url for row in rows)
+    return frozenset(k.server_url for k in await _shared_at(sessions, place))
+
+
+async def shared_keys(
+    sessions: async_sessionmaker[AsyncSession],
+    fernet: MultiFernet,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    switch: Switch,
+    place: PlaceFor,
+) -> tuple[ResolvedMcpCredential, ...]:
+    """`shared_key_rows`, opened: what Daimon's own calls to a tool server send (a turn's
+    briefing, a skill's download, a tool list's annotations)."""
+    mode = await key_mode(switch)
+    if mode == "none":
+        return ()
+    if mode == "by agent":
+        from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
+
+        return await resolve_agent_mcp_credentials(
+            sessionmaker=sessions, fernet=fernet, tenant_id=tenant_id, agent_id=agent_id
+        )
+    rows = await shared_key_rows(
+        sessions, tenant_id=tenant_id, agent_id=agent_id, switch=switch, place=place
+    )
+    return _opened(fernet, rows)
+
+
+async def agent_page_keys(
+    sessions: async_sessionmaker[AsyncSession],
+    fernet: MultiFernet,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    switch: Switch,
+) -> tuple[ResolvedMcpCredential, ...]:
+    """What an agent's page lists its servers' tools with, opened. A page is no place: it
+    reads where the page lists its servers' keys from (`saved_key_urls`). Below On the
+    agent's keys, today's read untouched; On the keys of the Space its rows moved to
+    (`space_access.agent_space_keys`); none for a switch with no value."""
+    from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
+
+    mode = await key_mode(switch)
+    if mode == "none":
+        return ()
+    if mode == "by agent":
+        return await resolve_agent_mcp_credentials(
+            sessionmaker=sessions, fernet=fernet, tenant_id=tenant_id, agent_id=agent_id
+        )
+    async with sessions() as session:
+        keys = await space_access.agent_space_keys(session, tenant_id, agent_id)
+    return _opened(fernet, await _key_rows(sessions, tenant_id, [k.version for k in keys]))
+
+
+async def saved_key_urls(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agents: Mapping[uuid.UUID, Iterable[str]],
+    switch: Switch,
+) -> dict[uuid.UUID, frozenset[str]]:
+    """Per agent (its uuid to its servers' URLs), which servers have a saved key, as its page
+    shows them and a fork leaves them out: an address, never a key. On, the key home's (the
+    Space the agent's rows moved to); below On, and for a switch with no value, the agent's,
+    today's read untouched, so a fork never keeps a server whose key it lacks."""
+    from daimon.core.key_home import AGENT_KEY_HOME
+
+    home = space_access.KEY_HOME
+    if home is None or await switch.state() != "on":
+        home = AGENT_KEY_HOME
+    return await home.credential_urls(session, tenant_id, agents)
+
+
+async def source_key_urls(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    urls: Iterable[str],
+    switch: Switch,
+) -> frozenset[str]:
+    """The servers of one agent a fork copies from (`urls`) that have a saved key, which
+    the fork leaves out: an address, never a key. On, the key home's (`saved_key_urls`);
+    below On, and for a switch with no value, today's read of the agent's own rows, the
+    same statement as before Spaces."""
+    if space_access.KEY_HOME is not None and await switch.state() == "on":
+        found = await saved_key_urls(
+            session, tenant_id=tenant_id, agents={agent_id: urls}, switch=switch
+        )
+        return found[agent_id]
+    rows = await agent_mcp_credentials.list_credentials(
+        session, tenant_id=tenant_id, agent_id=agent_id
+    )
+    return frozenset(row.mcp_server_url for row in rows)
+
+
+async def server_token(
+    sessions: async_sessionmaker[AsyncSession],
+    fernet: MultiFernet,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    server_url: str,
+    requester: uuid.UUID,
+    hide_personal: bool,
+    switch: Switch,
+    place: PlaceFor,
+    http_factory: HttpFactory | None = None,
+) -> str | None:
+    """The bearer one relayed call to `server_url` uses, or None (reconnect). Below On:
+    today's read by agent (`connector_access_token`: the person's own sign-in, the agent's
+    sign-in for everyone, then its saved key). On: the one credential `place` reaches for
+    the server (`space_access.resolve_credentials`: a Space in reach first, and within a
+    Space a person's own sign-in first; none on a thread others read, `hide_personal`), a
+    sign-in renewed first when near expiry."""
+    from daimon.core.mcp_oauth.connector_tokens import connector_access_token, grant_access_token
+
+    mode = await key_mode(switch)
+    if mode == "none":
+        return None
+    if mode == "by agent":
+        return await connector_access_token(
+            sessions,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            server_url=server_url,
+            requester_account_id=requester,
+            hide_personal=hide_personal,
+            fernet=fernet,
+            http_factory=http_factory,
+        )
+    found = await access_at(sessions, place)
+    if isinstance(found, Unplaced):
+        log.info("space_reads.keys_unplaced", why=found.why)
+        return None
+    tool_servers = [
+        k for k in found.rows.keys if not key_targets.is_integration_target(k.server_url)
+    ]
+    sign_ins = [
+        k for k in found.rows.sign_ins if not key_targets.is_integration_target(k.server_url)
+    ]
+    reached = space_access.resolve_credentials(
+        replace(found.place, hide_personal=True) if hide_personal else found.place,
+        found.spaces,
+        keys=tool_servers,
+        sign_ins=sign_ins,
+    )
+    credential = reached.get(canonical_mcp_url(server_url))
+    row = None if credential is None else _row_of(credential.version)
+    if credential is None or row is None:
+        return None
+    if credential.whose == "person" or credential.version.startswith("oauth:"):
+        return await grant_access_token(
+            sessions, tenant_id=tenant_id, token_id=row, fernet=fernet, http_factory=http_factory
+        )
+    opened = _opened(fernet, await _key_rows(sessions, tenant_id, [credential.version]))
+    return opened[0].token if opened else None
+
+
+async def hidden_server_names(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+    server_urls: Mapping[str, str],
+    switch: Switch,
+    place: PlaceFor,
+) -> frozenset[str]:
+    """The servers that need each person's own sign-in for this caller
+    (`resolve_hidden_mcp_server_names`): a server with a shared key is open to everyone.
+    Below On the agent's shared keys count; On the ones `place` reaches."""
+    from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
+
+    mode = await key_mode(switch)
+    shared = (
+        None
+        if mode == "by agent"
+        else [k.server_url for k in await _shared_at(sessions, place)]
+        if mode == "by place"
+        else []
+    )
+    return await resolve_hidden_mcp_server_names(
+        sessions,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        account_id=account_id,
+        server_urls=server_urls,
+        shared_urls=shared,
+    )
+
+
 __all__ = [
     "Denials",
+    "KeyMode",
+    "KeysUnknown",
     "PlaceFor",
     "PlacelessRule",
     "SwitchUnreadRule",
@@ -642,9 +1088,14 @@ __all__ = [
     "Switch",
     "Unplaced",
     "access_at",
+    "agent_page_keys",
     "at",
     "current_turn",
+    "hidden_server_names",
+    "key_mode",
     "nowhere",
+    "of_workflow",
+    "of_workflow_run",
     "of_long_job",
     "of_origin",
     "of_watch",
@@ -654,4 +1105,13 @@ __all__ = [
     "rule_reader",
     "rule_tools",
     "run_in",
+    "saved_key_urls",
+    "source_key_urls",
+    "server_token",
+    "shared_key_rows",
+    "shared_key_urls",
+    "shared_keys",
+    "speaking_in",
+    "unknown_key_text",
+    "workflow_home",
 ]

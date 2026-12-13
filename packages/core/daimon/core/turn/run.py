@@ -1964,6 +1964,7 @@ async def run_prepared_turn_impl(
                 recheck=lambda: decide_before_send(deps, admission, attended=not unattended)(),
             ),
             cancel=attempt_cancel,
+            place=rules_place,
         )
         briefing_cell[:] = [(admission, text)]
         return text
@@ -2337,6 +2338,8 @@ async def run_prepared_turn_impl(
                     agent_id=derive_agent_uuid(
                         tenant_id=tenant_id, ma_agent_id=str(prepared.admission.agent.id)
                     ),
+                    switch=rules_switch,
+                    place=rules_place,
                 ),
                 relays=await tenant_relay_catalogues(
                     deps.settings.mcp_identity,

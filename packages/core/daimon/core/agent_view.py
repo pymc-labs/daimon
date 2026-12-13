@@ -22,6 +22,7 @@ from anthropic.types.beta.beta_managed_agents_anthropic_skill_params import (
     BetaManagedAgentsAnthropicSkillParams,
 )
 from cryptography.fernet import MultiFernet
+from daimon.core import space_reads
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_editing import (
     BUILTIN_NAMES,
@@ -30,7 +31,6 @@ from daimon.core.agent_editing import (
 )
 from daimon.core.agent_editing import system_agent_rejection as _system_agent_rejection
 from daimon.core.agent_guidance import without_credential_guidance
-from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.agent_reach import build_agent_reach
 from daimon.core.credit_views import billed
@@ -70,7 +70,6 @@ from daimon.core.stores import (
     turn_outcomes,
     usage_events,
 )
-from daimon.core.stores import agent_mcp_credentials as credentials_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores.access_policy import load_access_policy
@@ -828,16 +827,20 @@ async def _listed_tools(
     account_id: uuid.UUID,
 ) -> dict[str, tuple[ListedTool, ...]]:
     """Each server's own tool list where one can be read: with the agent's shared
-    token, or for the deployment's own server with a token minted for the viewer."""
+    token (`space_reads.agent_page_keys`), or for the deployment's own server with a token
+    minted for the viewer."""
     lister = deps.mcp_tools
     if lister is None or not agent.mcp_servers:
         return {}
     credentials = (
-        await resolve_agent_mcp_credentials(
-            sessionmaker=deps.session_factory,
-            fernet=deps.fernet,
+        await space_reads.agent_page_keys(
+            deps.session_factory,
+            deps.fernet,
             tenant_id=tenant_id,
             agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
+            switch=space_reads.Switch.read(
+                deps.session_factory, None, tenant_id=tenant_id, platform=None
+            ),
         )
         if deps.fernet is not None
         else ()
@@ -948,6 +951,9 @@ async def load_agent_facts(
         )
     shared = await _named_places(shared, deps, tenant_id)
     helper_docs = await _helper_docs(deps, tenant_id=tenant_id, agents=agents, ids=helper_ids)
+    # The `spaces` switch, read once for the list before the session below opens.
+    switch = space_reads.Switch.read(deps.session_factory, None, tenant_id=tenant_id, platform=None)
+    await switch.state()
     async with deps.session_factory() as session:
         # The credit pages' source: billed spend by agent, markup included.
         costs = (
@@ -964,8 +970,12 @@ async def load_agent_facts(
         }
         owners = await agent_owners.owners_of_many(session, tenant_id, uuids.values())
         co_owners = await agent_owners.co_owners_of_many(session, tenant_id, uuids.values())
-        credentials = await credentials_store.list_credentials_many(
-            session, tenant_id=tenant_id, agent_ids=uuids.values()
+        # The servers with a saved key, where the agent's page lists keys from.
+        credentials = await space_reads.saved_key_urls(
+            session,
+            tenant_id=tenant_id,
+            agents={uuids[agent.id]: [str(s.url) for s in agent.mcp_servers] for agent in agents},
+            switch=switch,
         )
         backends = await agent_backends.current_many(session, tenant_id, uuids.values())
         rules = await agent_tool_rules.list_rules(
@@ -1015,9 +1025,7 @@ async def load_agent_facts(
                     skill_descriptions=deps.skill_descriptions,
                     backend=backends.get(agent_uuid),
                     tool_rules=rules_by_agent.get(agent.id, []),
-                    credential_urls=frozenset(
-                        row.mcp_server_url for row in credentials.get(agent_uuid, ())
-                    ),
+                    credential_urls=credentials.get(agent_uuid, frozenset()),
                     places=places_of(
                         names=tuple(n for n in agent_pin_names(agent.name, agent.metadata) if n),
                         ma_agent_id=agent.id,

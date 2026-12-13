@@ -20,7 +20,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -51,6 +51,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.scope import DeploymentDefault
+from daimon.core.space_reads import Switch
 from daimon.core.stores import agent_tool_rules, session_settle_state
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import FeatureTarget
@@ -1358,8 +1359,16 @@ def test_annotation_credentials_use_the_sessions_agent(
         return
     assert result is lookup_builder.return_value
     token_builder.assert_called_once_with(
-        factory, fernet=runtime.fernet, tenant_id=_TENANT_ID, agent_id=_AGENT_UUID
+        factory,
+        fernet=runtime.fernet,
+        tenant_id=_TENANT_ID,
+        agent_id=_AGENT_UUID,
+        switch=ANY,
+        place=ANY,
     )
+    # The request's switch and the call's place (`_call_place`), as its rules read them.
+    built = token_builder.call_args.kwargs
+    assert isinstance(built["switch"], Switch) and callable(built["place"])
     lookup_builder.assert_called_once_with(
         server_urls={"linear": _LINEAR_URL},
         trusted=("linear",),

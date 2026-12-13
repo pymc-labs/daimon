@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any, Final, Protocol
 
 import structlog
+from daimon.core import space_reads
 from daimon.core.config import Settings
 from daimon.core.continuity.watch_projection import (
     MAX_KEYS,
@@ -69,9 +70,17 @@ class Polled:
 
 class PollClient(Protocol):
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        *,
+        place: space_reads.PlaceFor,
     ) -> Polled:
-        """Call the read tool `server/tool` as `agent`. Raises `PollPaused` or `PollFailed`."""
+        """Call the read tool `server/tool` as `agent`, with the key its workflow's `place`
+        reaches when the workspace reads by place. Raises `PollPaused` or `PollFailed`."""
         ...
 
 
@@ -81,10 +90,13 @@ async def _read(
     agent: str,
     tool: str,
     args: dict[str, JsonValue],
+    *,
+    place: space_reads.PlaceFor,
 ) -> Polled:
-    """The one place a poll reaches a tool. The client decides the call (reads only, through
-    `decide_unattended_call`) against the tool's live listing before it sends anything."""
-    polled = await client.read(tenant_id, agent, tool, args)
+    """The one place a poll reaches a tool, at `place`: a trigger's workflow's home, or a
+    wait's run. The client decides the call (reads only, through `decide_unattended_call`)
+    against the tool's live listing before it sends anything."""
+    polled = await client.read(tenant_id, agent, tool, args, place=place)
     project(polled.result, ".", limits=SOURCE)  # refuses a result past the bounds
     return polled
 
@@ -165,7 +177,17 @@ async def _poll_trigger(
     except ExpressionError as err:
         raise PollFailed(f"The arguments failed: {err}") from err
     assert isinstance(args, dict)
-    polled = await _read(client, trigger.tenant_id, config.agent, config.tool, args)
+    # As the run it starts would run: its live version's publisher.
+    polled = await _read(
+        client,
+        trigger.tenant_id,
+        config.agent,
+        config.tool,
+        args,
+        place=space_reads.of_workflow(
+            sm, trigger.tenant_id, trigger.workflow_id, run_as="publisher"
+        ),
+    )
     rows = _rows(polled.result, config)
     async with sm.begin() as session:
         current = await store.get_trigger(session, trigger.id, lock=True)
@@ -316,7 +338,15 @@ async def _check_wait(
     except ExpressionError as err:
         return int(await waits.settle_poll(sm, settings, wait, failure=str(err), now=now))
     assert isinstance(args, dict)
-    polled = await _read(client, run.tenant_id, poll.agent, poll.tool, args)
+    # Placed by its own run, never by a version published while it waits.
+    polled = await _read(
+        client,
+        run.tenant_id,
+        poll.agent,
+        poll.tool,
+        args,
+        place=space_reads.of_workflow_run(sm, run),
+    )
     try:
         done = passes(poll.until, {**context, "result": polled.result}, now=now)
     except MappingError as err:

@@ -33,7 +33,6 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
-from daimon.core.stores import agent_mcp_credentials as credential_store
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.core.turn.approvals import (
@@ -156,8 +155,30 @@ class McpToolClient:
                 sent=False,
                 step="Ask an admin to allow it for the agent.",
             )
-        await self._check_rule(work, agent_id, names[0], tool, url, channel=channel, asked=asked)
-        token = await self._token(work, agent_id, url)
+        tenant_id = work.run.tenant_id
+        # One switch and one place for the call: its rules and its key read the same.
+        switch = space_reads.Switch.read(self.sm, self.settings, tenant_id=tenant_id, platform=None)
+        # The room the run started in, for the person it runs as (`run_as`).
+        place = space_reads.workflow_home(
+            self.sm, tenant_id, room=channel, person=work.run.run_as_account_id
+        )
+        await self._check_rule(
+            work,
+            agent_id,
+            names[0],
+            tool,
+            url,
+            channel=channel,
+            asked=asked,
+            switch=switch,
+            place=place,
+        )
+        if await space_reads.key_mode(switch) == "none":
+            # No value for the `spaces` switch: no key is read; a later attempt may have one.
+            raise ToolFailed(
+                SWITCH_UNREAD_WHAT, sent=False, transient=True, step=SWITCH_UNREAD_STEP
+            )
+        token = await self._token(work, agent_id, url, switch=switch, place=place)
         sent = False  # set once the session is up, so a failure at `initialize` never counts
         try:
             async with (
@@ -177,10 +198,39 @@ class McpToolClient:
                 token is None
                 and not sent
                 and err.status in _SIGN_IN_REFUSED
-                and not await self._stored(work, agent_id, url)
+                and not await self._stored(work, agent_id, url, switch=switch, place=place)
             )
             text, step = failure_text(kind, names[0], no_sign_in=turned_away)
             raise ToolFailed(text, sent=sent, transient=kind in _TRANSIENT, step=step) from err
+
+    async def _token(
+        self,
+        work: StepWork,
+        agent_id: str,
+        url: str,
+        *,
+        switch: space_reads.Switch,
+        place: space_reads.PlaceFor,
+    ) -> str | None:
+        return await agent_token(
+            self.sm, self.settings, work.run.tenant_id, agent_id, url, switch=switch, place=place
+        )
+
+    async def _stored(
+        self,
+        work: StepWork,
+        agent_id: str,
+        url: str,
+        *,
+        switch: space_reads.Switch,
+        place: space_reads.PlaceFor,
+    ) -> bool:
+        """Whether a shared key for the server is in reach, readable or not."""
+        return bool(
+            await stored_credentials(
+                self.sm, work.run.tenant_id, agent_id, url, switch=switch, place=place
+            )
+        )
 
     async def _check_rule(
         self,
@@ -192,6 +242,8 @@ class McpToolClient:
         *,
         channel: str | None,
         asked: bool,
+        switch: space_reads.Switch,
+        place: space_reads.PlaceFor,
     ) -> None:
         """The agent's tool rules as a step's turn reads them (`rule_for`), at `channel`: a deny
         refuses, and an ask refuses unless a person approved this exact call (`asked`)."""
@@ -201,15 +253,8 @@ class McpToolClient:
             tenant_id=tenant_id,
             agent_id=agent_id,
             server_urls={server: url},
-            switch=space_reads.Switch.read(
-                self.sm, self.settings, tenant_id=tenant_id, platform=None
-            ),
-            # The room the run started in, for the person it runs as (`run_as`).
-            place=space_reads.run_in(
-                self.sm, tenant_id, room=channel, person=work.run.run_as_account_id
-            )
-            if channel is not None
-            else space_reads.nowhere(tenant_id, "a workflow step in no room"),
+            switch=switch,
+            place=place,
             channel_id=channel,
         )
         call = ToolCall(tool_use_id="", server_name=server, tool_name=tool)
@@ -245,33 +290,41 @@ class McpToolClient:
             else "Bind this Action to an Approval, or ask an admin to allow the tool.",
         )
 
-    async def _token(self, work: StepWork, agent_id: str, url: str) -> str | None:
-        return await agent_token(self.sm, self.settings, work.run.tenant_id, agent_id, url)
-
-    async def _stored(self, work: StepWork, agent_id: str, url: str) -> bool:
-        """Whether the agent has a credential for the server, readable or not."""
-        return bool(await stored_credentials(self.sm, work.run.tenant_id, agent_id, url))
-
 
 async def stored_credentials(
-    sm: Sessions, tenant_id: uuid.UUID, agent_id: str, url: str
+    sm: Sessions,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    url: str,
+    *,
+    switch: space_reads.Switch,
+    place: space_reads.PlaceFor,
 ) -> list[AgentMcpCredentialRow]:
-    """The agent's credential rows for exactly this server URL."""
-    async with sm() as s:
-        rows = await credential_store.list_credentials(
-            s,
-            tenant_id=tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
-        )
+    """The shared key rows for exactly this server URL (`space_reads.shared_key_rows`: the
+    agent's below the `spaces` switch's On, the one `place` reaches On)."""
+    rows = await space_reads.shared_key_rows(
+        sm,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
+        switch=switch,
+        place=place,
+    )
     return [r for r in rows if same_ascii_mcp_url(r.mcp_server_url, url)]
 
 
 async def agent_token(
-    sm: Sessions, settings: Settings, tenant_id: uuid.UUID, agent_id: str, url: str
+    sm: Sessions,
+    settings: Settings,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    url: str,
+    *,
+    switch: space_reads.Switch,
+    place: space_reads.PlaceFor,
 ) -> str | None:
-    """The agent's own credential for exactly this server URL, or None when it has none."""
+    """The shared key for exactly this server URL, or None when none is reached."""
     keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
-    matches = await stored_credentials(sm, tenant_id, agent_id, url)
+    matches = await stored_credentials(sm, tenant_id, agent_id, url, switch=switch, place=place)
     if not matches or not keys:
         return None
     if len(matches) > 1:
@@ -291,7 +344,14 @@ class McpPollClient:
     agent_id: Callable[[uuid.UUID, str], Awaitable[str]]
 
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        *,
+        place: space_reads.PlaceFor,
     ) -> Polled:
         server, _, name = tool.partition("/")
         agent_id = await self.agent_id(tenant_id, agent)
@@ -307,7 +367,7 @@ class McpPollClient:
             raise PollPaused("tool_unlisted") from err
         if listed.credential == "owner":
             raise PollPaused("tool_unlisted")  # a workflow has no owner key to read with
-        token = await self._credential(tenant_id, agent_id, url, listed.credential)
+        token = await self._credential(tenant_id, agent_id, url, listed.credential, place)
         try:
             async with mcp_tool_session(ascii_mcp_url(url), token, limits=WATCH_LIMITS) as s:
                 entry = await self._listing(s, server, name, args)
@@ -316,12 +376,18 @@ class McpPollClient:
             raise PollFailed(f"The read failed ({err.kind})") from err
 
     async def _credential(
-        self, tenant_id: uuid.UUID, agent_id: str, url: str, kind: str
+        self, tenant_id: uuid.UUID, agent_id: str, url: str, kind: str, place: space_reads.PlaceFor
     ) -> str | None:
         if kind == "none":
             return None
+        switch = space_reads.Switch.read(self.sm, self.settings, tenant_id=tenant_id, platform=None)
+        if await space_reads.key_mode(switch) == "none":
+            # Not a missing key: the next interval tries again.
+            raise PollFailed("the spaces switch could not be read")
         try:
-            token = await agent_token(self.sm, self.settings, tenant_id, agent_id, url)
+            token = await agent_token(
+                self.sm, self.settings, tenant_id, agent_id, url, switch=switch, place=place
+            )
         except ToolFailed as err:
             raise PollFailed(str(err)) from err
         if token is None:

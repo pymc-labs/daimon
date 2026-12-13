@@ -12,6 +12,7 @@ from typing import Literal, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import space_reads
 from daimon.core.config import Settings
 from daimon.core.defaults.loader import load_environment_specs
 from daimon.core.defaults.ma_index import (
@@ -264,11 +265,14 @@ async def live_listing(
     agents: Sequence[BetaManagedAgentsAgent],
     spec: Spec,
     default_agent: str | None,
+    *,
+    place: space_reads.PlaceFor,
 ) -> tuple[frozenset[str], dict[str, dict[str, JsonValue]], frozenset[str]]:
     """The live tools, their input schemas and the servers needing a sign-in, for the
     `Catalog`: each server an Action calls, listed with its agent's credential as the call
     sends it (`tool_client.agent_token`). A server that can't be listed now leaves its
-    Actions unchecked; one that refuses the credential needs a sign-in."""
+    Actions unchecked; one that refuses the credential needs a sign-in. The key is the one
+    the workflow's `place` reaches when the workspace reads by place."""
     from daimon.core.mcp_server_url import ascii_mcp_url
     from daimon.core.mcp_tool_call import McpCallError, mcp_tool_session
     from daimon.core.workflows.action_step import ToolFailed
@@ -279,6 +283,7 @@ async def live_listing(
     live: set[str] = set()
     inputs: dict[str, dict[str, JsonValue]] = {}
     sign_in: set[str] = set()
+    switch = space_reads.Switch.read(sm, settings, tenant_id=tenant_id, platform=None)
     for node in spec.nodes.values():
         step = node.do if isinstance(node, ForEachNode) else node
         if not isinstance(step, ActionNode):
@@ -292,7 +297,12 @@ async def live_listing(
         if (agent.id, server) not in listings:
             listing: tuple[dict[str, JsonValue], ...] | None = None
             try:
-                token = await agent_token(sm, settings, tenant_id, agent.id, urls[0])
+                if await space_reads.key_mode(switch) == "none":
+                    # No value for the switch: list nothing now, and never call it a sign-in.
+                    raise ValueError("the spaces switch could not be read")
+                token = await agent_token(
+                    sm, settings, tenant_id, agent.id, urls[0], switch=switch, place=place
+                )
                 async with mcp_tool_session(ascii_mcp_url(urls[0]), token) as session:
                     listing = await session.list_tools()
             except McpCallError as err:

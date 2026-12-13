@@ -42,7 +42,6 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     is_public_thread,
 )
 from daimon.core import space_reads
-from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 from daimon.core.authz import Action, Place, Surface, authorize, build_agent_ref
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
 from daimon.core.config import load_watches_settings
@@ -83,7 +82,6 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
-from daimon.core.stores import agent_mcp_credentials as credential_store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import get_account
 from daimon.core.stores.direct_messages import is_dm_thread
@@ -163,6 +161,9 @@ SOURCE_BUDGET = UrlBudget()
 
 #: How far a watch whose server is busy steps back in the claim queue (plus jitter).
 BUSY_DEFER_S = 60
+#: How long a poll whose feature or `spaces` switch could not be read waits before its
+#: next claim, before jitter of up to half as long again.
+UNREAD_DEFER_S = 60
 OFF_DEFER_S = 600
 """How long a watch that may not run now (Off here, expired) waits before it is claimed again."""
 
@@ -212,11 +213,14 @@ async def poll_credential(
     owner_account_id: uuid.UUID,
     server_url: str,
     credential: str,
+    switch: space_reads.Switch,
+    place: space_reads.PlaceFor,
     relay: RelayBinding | None = None,
     hold: TurnHold | None = None,
 ) -> str | None:
-    """Decrypt exactly one credential for this exact URL: the agent-wide one, the
-    watch owner's own key (looked up by tenant and owner, never another owner's), or none.
+    """Decrypt exactly one credential for this exact URL: the shared key (the agent's
+    below the `spaces` switch's On, the one `place` reaches On), the watch owner's own key
+    (looked up by tenant and owner, never another owner's), or none.
 
     Credential "relay" instead mints the owner a short-lived credential for this
     Daimon's own relay URL, signing the `relay` binding (the watch it polls for, if
@@ -259,12 +263,13 @@ async def poll_credential(
         if sealed is None:
             raise CredentialMissing
         return decrypt_token(runtime.fernet, sealed)
-    async with runtime.session_factory() as db:
-        rows = await credential_store.list_credentials(
-            db,
-            tenant_id=tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
-        )
+    rows = await space_reads.shared_key_rows(
+        runtime.session_factory,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
+        switch=switch,
+        place=place,
+    )
     matches = [row for row in rows if same_ascii_mcp_url(row.mcp_server_url, server_url)]
     if len(matches) != 1:
         raise PollAccessRevoked("Watch credential unavailable")
@@ -345,6 +350,8 @@ async def authorize_poll(
 async def authorize_source(
     runtime: McpRuntime,
     watch: WatchRow,
+    *,
+    switch: space_reads.Switch | None = None,
 ) -> tuple[AuthIdentity, ChannelReadPolicy, str | None, str]:
     """Recheck access for every poll, before and after the read. Also returns the name
     the agent attaches an MCP source under now (None for a native source) and the
@@ -398,8 +405,9 @@ async def authorize_source(
     if place.parent_channel_id != watch.parent_channel_id:
         raise PollAccessRevoked("Watch destination changed")
     source_place: Place | None = None
-    # The poll's rules: read by agent below On, and On where the watch reports, for its owner.
-    rules_switch = space_reads.Switch.read(
+    # The poll's rules and keys: read by agent below On, and On where the watch reports,
+    # for its owner; with the poll's own switch when it read one (`run_poll`).
+    rules_switch = switch or space_reads.Switch.read(
         runtime.session_factory,
         runtime.settings,
         tenant_id=watch.tenant_id,
@@ -462,12 +470,17 @@ async def authorize_source(
         tool = str(watch.source_state.get("tool"))
         server_name = attached_server(agent, server_url, tool)
         server_urls = {str(server.name): str(server.url) for server in agent.mcp_servers}
-        hidden = await resolve_hidden_mcp_server_names(
+        if await space_reads.key_mode(rules_switch) == "none":
+            # No value for the switch: no key is reached, and no server reads as hidden.
+            raise space_reads.KeysUnknown(server_name)
+        hidden = await space_reads.hidden_server_names(
             runtime.session_factory,
             tenant_id=watch.tenant_id,
             agent_id=derive_agent_uuid(tenant_id=watch.tenant_id, ma_agent_id=watch.agent_id),
             account_id=watch.owner_account_id,
             server_urls=server_urls,
+            switch=rules_switch,
+            place=rules_place,
         )
         if server_name in hidden:
             raise PollAccessRevoked("Watched server needs the owner's own sign-in")
@@ -550,7 +563,13 @@ async def read_native(
 
 
 async def read_mcp(
-    runtime: McpRuntime, watch: WatchRow, *, server_name: str, credential: str, agent_name: str
+    runtime: McpRuntime,
+    watch: WatchRow,
+    *,
+    server_name: str,
+    credential: str,
+    agent_name: str,
+    switch: space_reads.Switch,
 ) -> JsonValue:
     """One `tools/list` and one `tools/call` on the exact registered URL.
 
@@ -576,6 +595,8 @@ async def read_mcp(
             owner_account_id=watch.owner_account_id,
             server_url=server_url,
             credential=credential,
+            switch=switch,
+            place=space_reads.of_watch(watch),
             relay=RelayBinding(agent_name, watch_id=watch.id, owner=watch.owner_external_id),
             hold=hold,
         )
@@ -708,7 +729,16 @@ async def run_poll(runtime: McpRuntime, watch_id: uuid.UUID, lease: str) -> bool
                     key=key,
                     evidence=evidence_fields,
                 )
-            auth, read, server_name, agent_name = await authorize_source(runtime, watch)
+            # One switch for the poll: its rules, its key and its recheck read one value.
+            switch = space_reads.Switch.read(
+                runtime.session_factory,
+                runtime.settings,
+                tenant_id=watch.tenant_id,
+                platform=watch.platform,
+            )
+            auth, read, server_name, agent_name = await authorize_source(
+                runtime, watch, switch=switch
+            )
             if not load_watches_settings().enabled:
                 return False
             if server_name is None:
@@ -721,6 +751,7 @@ async def run_poll(runtime: McpRuntime, watch_id: uuid.UUID, lease: str) -> bool
                     server_name=server_name,
                     credential=listed.credential,
                     agent_name=agent_name,
+                    switch=switch,
                 )
                 kind = "mcp_v1"
             # The raw read is bounded and projected; only the projection is kept.
@@ -744,7 +775,7 @@ async def run_poll(runtime: McpRuntime, watch_id: uuid.UUID, lease: str) -> bool
             saved: JsonValue = {"document": kind, "projection": value}
             bounded(saved, BASELINE)
             # Recheck membership/policy after network I/O before persisting evidence.
-            await authorize_source(runtime, watch)
+            await authorize_source(runtime, watch, switch=switch)
             async with runtime.session_factory.begin() as db:
                 if await leased_poll(db, watch_id, lease, now=datetime.now(UTC)) is None:
                     await release_poll_lease(db, watch_id, lease)
@@ -771,11 +802,16 @@ async def run_poll(runtime: McpRuntime, watch_id: uuid.UUID, lease: str) -> bool
         async with runtime.session_factory.begin() as db:
             await defer_busy_poll(db, watch_id, lease, until=until)
         return False
-    except WatchFeatureUnreadable:
-        _log_poll_failed(runtime, watch_id, watch, kind="WatchFeatureUnreadable")
-        # The feature could not be read, which is not Off: keep the watch, retry next claim.
+    except (WatchFeatureUnreadable, space_reads.KeysUnknown) as unread:
+        _log_poll_failed(runtime, watch_id, watch, kind=type(unread).__name__)
+        # A feature or the `spaces` switch could not be read, which is not Off: keep the
+        # watch and count no error, but give up its place in the claim queue for a bounded
+        # while, so watches that can be read are claimed first.
+        until = datetime.now(UTC) + timedelta(
+            seconds=UNREAD_DEFER_S + random.uniform(0, UNREAD_DEFER_S / 2)
+        )
         async with runtime.session_factory.begin() as db:
-            await release_poll_lease(db, watch_id, lease)
+            await defer_busy_poll(db, watch_id, lease, until=until)
         return False
     except ToolUnlisted:
         _log_poll_failed(runtime, watch_id, watch, kind="ToolUnlisted")

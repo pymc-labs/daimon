@@ -47,7 +47,7 @@ from typing import TYPE_CHECKING, Literal
 import structlog
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
-from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
+from daimon.core import space_reads
 from daimon.core.mcp_identity import relay_base
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
@@ -66,6 +66,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     # Type only: `daimon.core.turn` imports this module through `turn.run`.
     from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+    from daimon.core.space_reads import PlaceFor, Switch
 
 __all__ = [
     "RelayCatalogues",
@@ -202,14 +203,22 @@ def agent_mcp_token_for(
     fernet: MultiFernet | None,
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
+    switch: Switch,
+    place: PlaceFor,
 ) -> TokenFor:
-    """The agent-wide credential for a server URL, or `None` when none is stored."""
+    """The shared key for a server URL (`space_reads.shared_keys`: the agent's below On,
+    the one `place` reaches On), or `None` when none is saved."""
 
     async def _token_for(url: str) -> str | None:
         if fernet is None:
             return None
-        credentials = await resolve_agent_mcp_credentials(
-            sessionmaker=sessionmaker, fernet=fernet, tenant_id=tenant_id, agent_id=agent_id
+        credentials = await space_reads.shared_keys(
+            sessionmaker,
+            fernet,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            switch=switch,
+            place=place,
         )
         return next(
             (c.token for c in credentials if same_mcp_url(c.mcp_server_url, url)),

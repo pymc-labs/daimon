@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Literal
 
 from anthropic import AsyncAnthropic
+from daimon.core import space_reads
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.agent_details import AgentDetails, GitHubDeploymentFacts, load_agent_details
 from daimon.core.agent_pins import agent_pin_names
@@ -41,7 +42,7 @@ from daimon.core.scope import (
     TenantScopeRef,
 )
 from daimon.core.setup_conversations import get_setup_agent
-from daimon.core.stores import agent_mcp_credentials, mcp_oauth_flows, scoped_config_read
+from daimon.core.stores import mcp_oauth_flows, scoped_config_read
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import McpOAuthGrantRow, Platform
 from daimon.core.stores.identity import (
@@ -581,12 +582,28 @@ async def load_here_card(
         # Keep aliases local to this card; get_agent's response stays unchanged.
         rule_names = agent_pin_names(ma_agent.name, ma_agent.metadata)
         agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=details.ma_agent_id)
-        mcp_urls = {
-            row.mcp_server_url
-            for row in await agent_mcp_credentials.list_credentials(
-                session, tenant_id=tenant_id, agent_id=agent_id
+        # The servers with a shared key where the card is asked, for the person asking.
+        mcp_urls = set(
+            await space_reads.shared_key_urls(
+                session,
+                records,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                switch=space_reads.Switch.read(
+                    records, settings, tenant_id=tenant_id, platform=platform
+                )
+                if records is not None
+                else space_reads.Switch.unknown("here card without records"),
+                place=space_reads.speaking_in(
+                    tenant_id,
+                    platform=platform,
+                    room=channel_id,
+                    thread=thread_id,
+                    dm=is_dm,
+                    owner=caller_account_id,
+                ),
             )
-        }
+        )
         if caller_account_id is not None:
             grants = await mcp_oauth_flows.list_completed_grants(
                 session,

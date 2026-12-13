@@ -1645,8 +1645,9 @@ async def release_poll_lease(session: AsyncSession, watch_id: uuid.UUID, lease: 
 async def defer_busy_poll(
     session: AsyncSession, watch_id: uuid.UUID, lease: str, *, until: datetime
 ) -> None:
-    """Its server's budget is spent: release the lease and give up its place in the claim
-    queue, so watches on other servers are claimed first. Not an error."""
+    """Its server's budget is spent, or a feature it needs could not be read: release the
+    lease and give up its place in the claim queue until `until`, so other watches are
+    claimed first. Not an error."""
     await session.execute(
         update(Watch)
         .where(Watch.id == watch_id, Watch.lease_owner == lease)

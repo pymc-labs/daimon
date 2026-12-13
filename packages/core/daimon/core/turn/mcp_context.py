@@ -19,7 +19,8 @@ one request.
 The call obeys the rules the model's own call would: a tool switched off or
 set to `always_ask` in the agent's toolset, or one tool safety would not run
 unasked (a deny or ask rule, or a write by name unless `effects` marks it a
-read), is not called. Only shared tokens (`agent_mcp_credentials`): an OAuth
+read), is not called. Only shared tokens (`space_reads.shared_keys`: the agent's
+below the `spaces` switch's On, those the turn's place reaches at On): an OAuth
 sign-in is personal and its token is never readable here. Routines, hand-offs,
 unprompted replies, held, shared and sealed turns ask nothing, nor does a turn
 whose admission changed since it was prepared.
@@ -55,6 +56,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth.urls import assert_public_https_url
 from daimon.core.mcp_rpc import McpStatusError, mcp_headers, mcp_request, open_mcp_session
 from daimon.core.mcp_server_url import canonical_mcp_url
+from daimon.core.space_reads import PlaceFor, Switch, key_mode
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, decide_tool_call
 from daimon.core.turn.progress_plans import plan_thread_scope_id
 from daimon.core.untrusted import untrusted_block
@@ -175,10 +177,10 @@ class ContextMemo:
 
 
 class CredentialsLoader(Protocol):
-    """`resolve_agent_mcp_credentials` with its database and keys bound."""
+    """`space_reads.shared_keys` with its database and keys bound."""
 
     async def __call__(
-        self, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+        self, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, switch: Switch, place: PlaceFor
     ) -> tuple[ResolvedMcpCredential, ...]: ...
 
 
@@ -193,6 +195,8 @@ class TurnContextFetch(Protocol):
         thread_scope: str,
         prompt: str,
         permitted: ToolPermitted,
+        switch: Switch,
+        place: PlaceFor,
     ) -> str: ...
 
 
@@ -457,6 +461,8 @@ def build_turn_context_fetch(
         thread_scope: str,
         prompt: str,
         permitted: ToolPermitted,
+        switch: Switch,
+        place: PlaceFor,
     ) -> str:
         if not servers or (tenants and tenant_id not in tenants):
             return ""
@@ -472,11 +478,18 @@ def build_turn_context_fetch(
             if not candidates:
                 return ""
             found = context_servers(
-                candidates, await credentials(tenant_id=tenant_id, agent_id=agent_id)
+                candidates,
+                await credentials(
+                    tenant_id=tenant_id, agent_id=agent_id, switch=switch, place=place
+                ),
             )
             tokened = {canonical_mcp_url(server.url) for server in found}
+            # By place, a server without a key here may have one in another place of the
+            # same agent, and a switch with no value may have one next turn: only a read
+            # by agent rests it.
+            by_agent = await key_mode(switch) == "by agent"
             for _, url in candidates:
-                if canonical_mcp_url(url) not in tokened:
+                if by_agent and canonical_mcp_url(url) not in tokened:
                     key = (tenant_id, agent_id, canonical_mcp_url(url))
                     known.resting.remember(key, True, for_s=REST_S)
             targets: list[ContextServer] = []
@@ -570,8 +583,10 @@ async def mcp_context_prefix(
     request_text: str | None,
     permitted: ToolPermitted,
     cancel: asyncio.Event,
+    place: PlaceFor,
 ) -> str:
-    """The servers' answers about this turn's message, else ``""``.
+    """The servers' answers about this turn's message, else ``""``. The shared keys are
+    read for the turn's `place` when its admission read the `spaces` switch On.
 
     Only a person's own chat message addressed to the agent is asked about
     (`request_text`, which the chat adapters pass): never a routine, a hand-off,
@@ -596,6 +611,8 @@ async def mcp_context_prefix(
             thread_scope=plan_thread_scope_id(platform, admission.origin_channel_id, thread_id),
             prompt=prompt,
             permitted=permitted,
+            switch=Switch.of(admission.features),
+            place=place,
         )
     )
     stop = asyncio.create_task(cancel.wait())

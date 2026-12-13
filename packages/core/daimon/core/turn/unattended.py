@@ -350,8 +350,11 @@ def session_annotations(
     agent_id: uuid.UUID | None = None,
     relays: RelayCatalogues | None = None,
     relay_token: RelayToken | None = None,
+    switch: Switch,
+    place: PlaceFor,
 ) -> AnnotationLookup | None:
-    """Bind trusted catalogues and credentials to the session being executed."""
+    """Bind trusted catalogues and credentials to the session being executed; the shared
+    keys are read at `place` when `switch` is On (`space_reads.shared_keys`)."""
     if not policy.enabled or not policy.trusted_annotations:
         return None
     return mcp_annotation_lookup(
@@ -363,6 +366,8 @@ def session_annotations(
             tenant_id=tenant_id,
             agent_id=agent_id
             or derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
+            switch=switch,
+            place=place,
         )
         if session_factory is not None and tenant_id is not None
         else no_mcp_token,
@@ -440,6 +445,8 @@ def unattended_posture(
                 agent_id=agent_id,
                 relays=relays,
                 relay_token=relay_token,
+                switch=switch,
+                place=place,
             ),
         )
     )

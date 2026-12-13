@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from cryptography.fernet import MultiFernet
-from daimon.core import mcp_tool_annotations
+from daimon.core import mcp_tool_annotations, space_reads
 from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
 from daimon.core.config import McpIdentitySettings
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, relay_url
@@ -325,17 +325,25 @@ async def test_the_token_is_the_agent_wide_credential_for_that_url(
             ),
         )
 
-    monkeypatch.setattr(mcp_tool_annotations, "resolve_agent_mcp_credentials", _credentials)
+    async def _shared(*_: object, **__: object) -> tuple[ResolvedMcpCredential, ...]:
+        return await _credentials()
+
+    monkeypatch.setattr(mcp_tool_annotations.space_reads, "shared_keys", _shared)
+    held = {
+        "switch": space_reads.Switch(False),
+        "place": space_reads.nowhere(uuid.uuid4(), "a test"),
+    }
     token_for = agent_mcp_token_for(
         AsyncMock(),
         fernet=cast(MultiFernet, object()),
         tenant_id=uuid.uuid4(),
         agent_id=uuid.uuid4(),
+        **held,
     )
     assert await token_for(_BRIDGE_URL) == "t1"
     assert await token_for("https://other.example.com/mcp") is None
     no_keys = agent_mcp_token_for(
-        AsyncMock(), fernet=None, tenant_id=uuid.uuid4(), agent_id=uuid.uuid4()
+        AsyncMock(), fernet=None, tenant_id=uuid.uuid4(), agent_id=uuid.uuid4(), **held
     )
     assert await no_keys(_BRIDGE_URL) is None
 
