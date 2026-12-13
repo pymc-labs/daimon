@@ -19,6 +19,7 @@ only view type built here. That is also why the card carries no message
 from __future__ import annotations
 
 import discord
+from daimon.core.card_text import discord_literal
 from daimon.core.posted_controls import CardButton, PostedCard
 
 __all__ = ["build_card_view"]
@@ -72,7 +73,9 @@ def build_card_view(card: PostedCard) -> discord.ui.LayoutView:
     container.add_item(discord.ui.TextDisplay(f"**{card.headline}**"))
     if card.facts:
         container.add_item(discord.ui.Separator(visible=False))
-        container.add_item(discord.ui.TextDisplay("\n\n".join(f"-# {fact}" for fact in card.facts)))
+        # Other people's text is escaped, so Discord shows it as written.
+        facts = (discord_literal(f) if card.literal else f for f in card.facts)
+        container.add_item(discord.ui.TextDisplay("\n\n".join(f"-# {fact}" for fact in facts)))
     if card.buttons:
         container.add_item(discord.ui.Separator(visible=False))
         action_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow()

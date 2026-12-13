@@ -84,6 +84,7 @@ class WebCards:
                     consequence=prompt.consequence,
                     details=prompt.detail_lines,
                     always_allowed=scope is not None,
+                    literal=prompt.literal,
                 )
                 row = await lifecycle().end_segment(card)
                 return _PostedCard(prompt, thread_id, card, row, scope, subject)

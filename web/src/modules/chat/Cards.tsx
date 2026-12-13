@@ -31,6 +31,28 @@ function Settled({ icon, label, children, tone }: { icon: LucideIcon; label: str
 
 const frame = "rounded-xl border bg-background p-4"
 
+/** A built-in integration's facts, each shown exactly as written: spaces, tabs and line
+ * breaks kept. A fact's label ends at its first colon before a space or a line break. */
+function LiteralFacts({ card }: { card: Extract<Card, { kind: "approval" }> }) {
+  return (
+    <>
+      {card.consequence && <p className="mt-0.5 whitespace-pre-wrap text-sm text-muted-foreground">{card.consequence}</p>}
+      <dl className="mt-3 space-y-1.5 rounded-lg bg-muted px-3 py-2.5 text-xs">
+        {card.details.map((d) => {
+          const found = /^([^\n]*?):( |\n)/.exec(d)
+          const [label, value] = found ? [found[1], d.slice(found[0].length)] : ["", d]
+          return (
+            <div key={d} className="flex gap-3">
+              <dt className="w-14 shrink-0 leading-5 text-muted-foreground">{label}</dt>
+              <dd className="min-w-0 whitespace-pre-wrap break-words leading-5">{value}</dd>
+            </div>
+          )
+        })}
+      </dl>
+    </>
+  )
+}
+
 function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind: "approval" }> }) {
   if (card.state !== "pending") {
     const [label, icon] = card.state === "denied" ? ["Denied", ShieldX] as const : card.state === "always" ? ["Always allowed", ShieldCheck] as const : ["Approved once", ShieldCheck] as const
@@ -42,18 +64,22 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
         <Icon icon={ShieldQuestion} />
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium">{card.title}</div>
-          {card.consequence && <p className="mt-0.5 text-sm text-muted-foreground">{card.consequence}</p>}
-          <dl className="mt-3 space-y-1.5 rounded-lg bg-muted px-3 py-2.5 text-xs">
-            {card.details.map((d) => {
-              const i = d.indexOf(": ")
-              return (
-                <div key={d} className="flex gap-3">
-                  <dt className="w-14 shrink-0 leading-5 text-muted-foreground">{d.slice(0, i)}</dt>
-                  <dd className="min-w-0 leading-5">{d.slice(i + 2)}</dd>
-                </div>
-              )
-            })}
-          </dl>
+          {card.literal ? <LiteralFacts card={card} /> : (
+            <>
+              {card.consequence && <p className="mt-0.5 text-sm text-muted-foreground">{card.consequence}</p>}
+              <dl className="mt-3 space-y-1.5 rounded-lg bg-muted px-3 py-2.5 text-xs">
+                {card.details.map((d) => {
+                  const i = d.indexOf(": ")
+                  return (
+                    <div key={d} className="flex gap-3">
+                      <dt className="w-14 shrink-0 leading-5 text-muted-foreground">{d.slice(0, i)}</dt>
+                      <dd className="min-w-0 leading-5">{d.slice(i + 2)}</dd>
+                    </div>
+                  )
+                })}
+              </dl>
+            </>
+          )}
           <div className="mt-3 flex flex-wrap gap-2">
             <Button size="sm" disabled={busy} onClick={() => onAnswer({ answer: "approve" })}>{card.always_allowed ? "Approve once" : "Approve"}</Button>
             {card.always_allowed && <Button size="sm" variant="outline" disabled={busy} onClick={() => onAnswer({ answer: "always" })}>Always allow</Button>}

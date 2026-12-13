@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Final
 
+from daimon.core.card_text import teams_literal
 from daimon.core.posted_controls.cards import ENV_FILE_KEPT_LINE, PostedCard, card_for_request
 
 __all__ = [
@@ -82,7 +83,9 @@ def build_adaptive_card(card: PostedCard, *, token: str | None = None) -> dict[s
     card = teams_wording(card)
     body: list[dict[str, object]] = [_text(card.headline, weight="Bolder")]
     # Title, body, buttons and footer each sit apart, a blank line's gap between.
-    body += [_text(fact, isSubtle=True, spacing="Medium") for fact in card.facts]
+    # Other people's text goes in a text run, which Teams shows as written.
+    fact_block = teams_literal if card.literal else _text
+    body += [fact_block(fact, isSubtle=True, spacing="Medium") for fact in card.facts]
     actions: list[dict[str, object]] = []
     for button in card.buttons:
         if button.url is not None:

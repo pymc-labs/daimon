@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from dataclasses import field as _field  # `Fact.field` shadows it in that class
 from types import MappingProxyType
 from typing import Final
 
@@ -32,6 +33,25 @@ class Fact:
     field: str
     missing: str | None = None
     """What the card says when the call leaves `field` out; None leaves the line out."""
+    words: Mapping[str, str] = _field(default_factory=lambda: MappingProxyType[str, str]({}))
+    """A person's words for a value the call names in code ("PUBLIC": "Anyone")."""
+    limit: int = 160
+    """The most of the value the card's face shows; a longer one keeps its start and its
+    end. Details show it whole (`confirmation.integration_card`)."""
+    link: str | None = None
+    """A web address made from the value (`{}` stands for it), shown in its place so a
+    person can open what the write acts on."""
+    listed: str | None = None
+    """The value is a list typed as text with this separator: the card shows each item as
+    the write sends it (`listed_items`), one a line, and nothing when there is none."""
+
+
+def listed_items(text: object, separator: str) -> list[str]:
+    """The items of a list typed as text, as a write sends them and its card shows them:
+    split at `separator`, each without the spaces around it, an empty one left out."""
+    if not isinstance(text, str):
+        return []
+    return [item.strip() for item in text.split(separator) if item.strip()]
 
 
 @dataclass(frozen=True)
@@ -60,12 +80,34 @@ class Integration:
     """A person may sign in to the vendor as themselves, beside the workspace's key."""
     cards: Mapping[str, WriteCard] = field(default_factory=lambda: MappingProxyType({}))
     """Each write's approval card (`confirmation.integration_card`)."""
+    destructive: frozenset[str] = frozenset()
+    """Writes that can't be undone: their hint says so, and their card ends with
+    `CANNOT_UNDO`."""
 
     @property
     def key_target(self) -> str:
         """Where the integration's saved key lives, beside tool server URLs."""
         return f"daimon:integration/{self.key}"
 
+
+CANNOT_UNDO: Final = "This can't be undone."
+"""The last words of every destructive write's card, added in one place."""
+
+_SEEN_BY: Final = MappingProxyType(
+    {
+        "PUBLIC": "Anyone",
+        "LOGGED_IN": "Anyone signed in to LinkedIn",
+        "CONNECTIONS": "The page's connections",
+    }
+)
+_AS: Final = Fact("Posted as", "page_name")
+_POST_LINK: Final = Fact(
+    # A published post's address (Posts API, "Create Dark Posts"; li-lms-2026-11, read
+    # 2026-12-13): https://www.linkedin.com/feed/update/<post id>/
+    "The post on LinkedIn",
+    "post_urn",
+    link="https://www.linkedin.com/feed/update/{}/",
+)
 
 REGISTRY: Final[tuple[Integration, ...]] = (
     Integration("hubspot", person_sign_in=True),
@@ -98,12 +140,79 @@ REGISTRY: Final[tuple[Integration, ...]] = (
                     "Make a Dub short link",
                     "No short link made",
                     "Anyone who has the short link is sent on to where it goes.",
-                    (Fact("Goes to", "url"), Fact("Short name", "key", "Chosen by Dub")),
+                    (
+                        Fact("Goes to", "url"),
+                        Fact("Short name", "key", "Chosen by Dub"),
+                        # Shorter on the card's face, so ten facts stay readable there (and
+                        # inside Teams' message size); Details show each whole.
+                        Fact("Short link site", "domain", limit=80),
+                        Fact("Tags", "tag_names", limit=80, listed=","),
+                        Fact("Note for the team", "comments"),
+                        Fact("UTM source", "utm_source", limit=80),
+                        Fact("UTM medium", "utm_medium", limit=80),
+                        Fact("UTM campaign", "utm_campaign", limit=80),
+                        Fact("UTM term", "utm_term", limit=80),
+                        Fact("UTM content", "utm_content", limit=80),
+                    ),
                 )
             }
         ),
     ),
-    Integration("linkedin"),
+    Integration(
+        "linkedin",
+        tools=frozenset(
+            {
+                "linkedin_posts",
+                "linkedin_stats",
+                "linkedin_create",
+                "linkedin_update",
+                "linkedin_delete",
+            }
+        ),
+        writes=frozenset({"linkedin_create", "linkedin_update", "linkedin_delete"}),
+        confirmed=MappingProxyType(
+            {
+                "linkedin_create": "commentary",
+                "linkedin_update": "post_urn",
+                "linkedin_delete": "post_urn",
+            }
+        ),
+        cards=MappingProxyType(
+            {
+                "linkedin_create": WriteCard(
+                    "Post on LinkedIn as the company",
+                    "Nothing was posted",
+                    "It goes out at once, in the company's name, with no draft first.",
+                    (
+                        _AS,
+                        Fact("Post", "commentary", limit=800),
+                        Fact("Who can see it", "visibility", "Anyone", words=_SEEN_BY),
+                        Fact("Link", "article_url", limit=200),
+                        Fact("Link title", "article_title"),
+                        Fact("Link description", "article_description", limit=200),
+                    ),
+                ),
+                "linkedin_update": WriteCard(
+                    "Change the text of a company post on LinkedIn",
+                    "The post was not changed",
+                    "The new text replaces the old at once.",
+                    (
+                        _AS,
+                        _POST_LINK,
+                        Fact("Text now", "current_text", limit=400),
+                        Fact("New text", "commentary", limit=800),
+                    ),
+                ),
+                "linkedin_delete": WriteCard(
+                    "Delete a company post from LinkedIn",
+                    "The post was not deleted",
+                    "It goes at once, and what people already saw can't be recalled.",
+                    (_AS, _POST_LINK, Fact("Post", "current_text", limit=800)),
+                ),
+            }
+        ),
+        destructive=frozenset({"linkedin_update", "linkedin_delete"}),
+    ),
     Integration("site_stats"),
     Integration("spend", tools=frozenset({"spend_report", "spend_keys"})),
 )
@@ -118,6 +227,7 @@ CONFIRMED: Final[Mapping[str, str]] = MappingProxyType(
 CARDS: Final[Mapping[str, WriteCard]] = MappingProxyType(
     {tool: card for i in REGISTRY for tool, card in i.cards.items()}
 )
+DESTRUCTIVE: Final[frozenset[str]] = frozenset[str]().union(*(i.destructive for i in REGISTRY))
 
 
 def keyless_tools(saved: frozenset[str]) -> frozenset[str]:

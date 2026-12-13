@@ -20,6 +20,7 @@ from daimon.adapters.discord.tool_confirmation import (
     discord_confirmation_hook,
 )
 from daimon.core.authz import Subject
+from daimon.core.card_text import discord_literal
 from daimon.core.confirmation import (
     ApprovedConfirmation,
     ConfirmationAnswer,
@@ -35,6 +36,19 @@ from daimon.core.posted_controls.confirmation import (
 )
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.testing.integration_cards import (
+    HOSTILE,
+    HOSTILE_LINES,
+    MULTI_LINE,
+    MULTI_LINE_SHOWN,
+    POST_CHANGE,
+    POST_LINK,
+    call_card,
+    chat_prompt,
+    discord_markup,
+    discord_reads,
+    largest_cards,
+)
 
 _tool_rule_card_reference = partial(
     ToolRuleCardReference,
@@ -873,6 +887,77 @@ def test_details_past_the_page_cap_are_unavailable_rather_than_cut() -> None:
     assert confirmation_module.details_pages(("x" * 2000,) * 4) is not None
     assert confirmation_module.details_pages(("x" * 2000,) * 5) is None
     assert confirmation_module.details_pages(("\\" * 3000,)) is not None
+
+
+#: Discord's cap on the text of one message's components.
+_MESSAGE_TEXT_LIMIT = 4000
+
+
+def test_a_multi_line_post_shows_its_paragraphs_in_discord_details_and_call_card() -> None:
+    from daimon.adapters.discord.posted_controls import build_card_view
+
+    pages = confirmation_module.details_pages(
+        chat_prompt(*MULTI_LINE).detail_lines, discord_literal
+    )
+    assert pages is not None
+    shown = "\n".join(pages).split("\n")
+    posted = "\n".join(_texts(build_card_view(call_card(*MULTI_LINE)))).split("\n")
+    for lines in (shown, posted):
+        start = lines.index(next(line for line in lines if line.endswith(MULTI_LINE_SHOWN[0])))
+        assert tuple(lines[start + 1 : start + len(MULTI_LINE_SHOWN)]) == MULTI_LINE_SHOWN[1:]
+
+
+def test_other_people_s_text_shows_as_typed_on_every_discord_card() -> None:
+    """Markdown, links, mentions, a code fence, a heading, emoji and timestamp codes in a
+    post show as the characters typed on the chat card's face, in its Details and on the
+    call card: every mark escaped, so nothing formats, links or mentions anyone."""
+    from daimon.adapters.discord.posted_controls import build_card_view
+    from daimon.core.confirmation import integration_card
+
+    made = integration_card(*HOSTILE)
+    assert made is not None
+    assert all(f"  │ {line}" in made.details[1] for line in HOSTILE_LINES)
+    prompt = chat_prompt(*HOSTILE)
+    card = build_confirmation_card(prompt, state="pending", token="t" * 64)
+    face = "\n".join(_texts(build_confirmation_view(card, prompt)))
+    pages = confirmation_module.details_pages(prompt.detail_lines, discord_literal)
+    assert pages is not None
+    posted = "\n".join(_texts(build_card_view(call_card(*HOSTILE))))
+    for drawn, fact in (
+        (face, made.facts[1]),
+        ("\n".join(pages), made.details[1]),
+        (posted, made.details[1]),
+    ):
+        escaped = discord_literal(fact)
+        assert escaped in drawn
+        assert discord_reads(escaped) == fact and discord_markup(escaped) == []
+
+
+def test_a_post_s_change_links_to_the_post_with_a_button_daimon_built() -> None:
+    from daimon.adapters.discord.posted_controls import build_card_view
+
+    prompt = chat_prompt(*POST_CHANGE)
+    card = build_confirmation_card(prompt, state="pending", token="t" * 64)
+    for view in (build_confirmation_view(card, prompt), build_card_view(call_card(*POST_CHANGE))):
+        assert [(b.label, b.url) for b in _buttons(view) if b.url] == [POST_LINK]
+
+
+@pytest.mark.parametrize("case", sorted(largest_cards()))
+async def test_the_largest_integration_card_fits_discord_whole(case: str) -> None:
+    """The largest write card `integration_card` accepts: its face fits one message, its
+    Details hold every fact whole, and the call card's face holds them all."""
+    from daimon.adapters.discord.posted_controls import build_card_view
+
+    tool, given = largest_cards()[case]
+    prompt = chat_prompt(tool, given)
+    pages = confirmation_module.details_pages(prompt.detail_lines, discord_literal)
+    assert pages is not None, "Details show every fact whole"
+    face = build_confirmation_view(
+        build_confirmation_card(prompt, state="pending", token="t" * 64), prompt
+    )
+    assert sum(map(len, _texts(face))) <= _MESSAGE_TEXT_LIMIT
+    posted = call_card(tool, given)
+    assert sum(map(len, _texts(build_card_view(posted)))) <= _MESSAGE_TEXT_LIMIT
 
 
 async def test_lead_details_are_refused_to_a_clicker_who_cannot_read_the_lead() -> None:

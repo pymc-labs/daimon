@@ -11,6 +11,7 @@ from typing import Annotated, Final, Literal, cast
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.integrations import _host
 from daimon.adapters.mcp.tools.integrations.dub import api, rules
+from daimon.core.integration_registry import listed_items
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field, JsonValue
@@ -204,7 +205,17 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             return DubAnalytics(group_by=grouped, totals=totals, note=note)
         return DubAnalytics(group_by=grouped, records=_records(body))
 
-    @mcp.tool(annotations=_host.tool_annotations("dub_create"))
+    @mcp.tool(
+        annotations=_host.tool_annotations("dub_create"),
+        description=_host.write_description(
+            "Make a new Dub short link, with UTM values and tags if given: a public redirect "
+            "anyone with it can follow. Each one waits for a person's approval first. There "
+            "is no tool to change a link afterwards, so settle the values before making "
+            "several.",
+            "After an error, call dub_links with search set to the URL or slug before trying "
+            "again: the link may already exist.",
+        ),
+    )
     async def dub_create(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         url: Annotated[str, Field(description="The destination URL to shorten.")],
@@ -232,16 +243,8 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         utm_term: str | None = None,
         utm_content: str | None = None,
     ) -> DubCreated:
-        """Make a new Dub short link, with UTM values and tags if given: a public redirect
-        anyone with it can follow. Each one waits for approval first. There is no tool to
-        change a link afterwards, so settle the values before making several. After an
-        error, call dub_links with search set to the URL or slug before trying again: the
-        link may already exist."""
-        tags = (
-            [t.strip() for t in tag_names.split(",") if t.strip()]
-            if tag_names is not None
-            else None
-        )
+        # The tags the card lists, each as it reads there (`listed_items`); none for none.
+        tags = listed_items(tag_names, ",") or None
         given = {
             "url": url, "key": key, "domain": domain, "tag_names": tag_names,
             "comments": comments, "utm_source": utm_source, "utm_medium": utm_medium,
@@ -250,7 +253,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         use = await _host.begin(runtime, ctx, DUB, "dub_create", given)
         link = rules.Link(url, utm_campaign, utm_source, utm_medium, utm_content, utm_term, tags)
         try:
-            tags = rules.apply(rules.saved(use.key.values), link)
+            rules.apply(rules.saved(use.key.values), link)
         except rules.Unreadable as exc:
             raise ToolError(
                 _host.refusal(rules.UNREADABLE, agent=f"what an admin must fix: {exc}")
@@ -271,7 +274,8 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             use.key,
             "POST",
             "/links",
-            body={k: v for k, v in body.items() if v is not None},
+            # What the card shows: a value left empty is left out of both.
+            body={k: v for k, v in body.items() if v is not None and v != ""},
             conflict=taken,
         )
         return DubCreated(done=CREATED, link=_link(made, "POST"))

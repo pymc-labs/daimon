@@ -39,6 +39,7 @@ from daimon.adapters.mcp.tools._session_gate import session_card_gap
 from daimon.adapters.mcp.tools._untrusted import UntrustedResult
 from daimon.core import key_home
 from daimon.core.call_place import CallPlace
+from daimon.core.confirmation import CardRefusal, integration_card
 from daimon.core.features.staged import switch_on
 from daimon.core.integration_registry import BY_KEY, INTEGRATION_OF
 from daimon.core.key_home import NoKey, SavedKey
@@ -91,7 +92,12 @@ class Table(Answer):
 
 
 FOR_AGENT: Final = "For you, not to pass on:"
-"""Starts the part of a refusal meant for the agent alone (`refusal`)."""
+"""Starts the part of a refusal or a tool's description meant for the agent alone."""
+ROUTINE_WRITE: Final = (
+    "in a conversation it waits for a person's press on its card; a routine a person "
+    "approved with this write in it may run it unattended."
+)
+"""When a write runs (`begin`): every write's description says it, to the agent alone."""
 HELD_BACK: Final = (
     "Some results were left out because other people can read this conversation. Say that "
     "some were left out, without guessing what they say. The person can ask Daimon in a "
@@ -116,6 +122,12 @@ OFF: Final = (
 )
 
 
+def write_description(person: str, agent: str) -> str:
+    """A write tool's description: `person` for anyone, then, for the agent alone, when the
+    write runs (`ROUTINE_WRITE`) and `agent`."""
+    return f"{person} {FOR_AGENT} {ROUTINE_WRITE} {agent}"
+
+
 def refusal(person: str, *, agent: str | None = None) -> str:
     """A refusal's text. `person` is what happened and the person's next step, in their
     words, for the agent to pass on; `agent` is a separate sentence for the agent alone,
@@ -124,10 +136,11 @@ def refusal(person: str, *, agent: str | None = None) -> str:
 
 
 def tool_annotations(tool: str) -> ToolAnnotations:
-    """What the tool's registry row says it is: a read, or a write that asks."""
+    """What the tool's registry row says it is: a read, or a write that asks, and whether
+    that write can be undone."""
     row = BY_KEY[INTEGRATION_OF[tool]]
-    write = tool in row.writes
-    return ToolAnnotations(readOnlyHint=not write, destructiveHint=False, openWorldHint=True)
+    write, gone = tool in row.writes, tool in row.destructive
+    return ToolAnnotations(readOnlyHint=not write, destructiveHint=gone, openWorldHint=True)
 
 
 async def begin(
@@ -145,6 +158,7 @@ async def begin(
         if not await switch_on(session, auth.tenant_id, "builtin_integrations"):
             raise ToolError(OFF.format(name=family.name))
     if tool in BY_KEY[family.key].writes:
+        _shown_as_sent(tool, arguments)
         await _require_proof(runtime, auth, tool, arguments)
     place = await call_place(runtime, auth)
     async with runtime.session_factory() as session:
@@ -152,6 +166,16 @@ async def begin(
     if isinstance(found, NoKey):
         raise ToolError(no_key(family, place, found))
     return Use(place, found)
+
+
+def _shown_as_sent(tool: str, arguments: Mapping[str, object]) -> None:
+    """A write sends only what its card shows exactly as sent, whether or not a card was
+    drawn for this call (a routine's write runs on its approval): the same refusal as the
+    card's (`confirmation.integration_card`)."""
+    try:
+        integration_card(tool, arguments)
+    except CardRefusal as refused:
+        raise ToolError(str(refused)) from None
 
 
 def no_key(family: Family, place: CallPlace, found: NoKey) -> str:
@@ -202,6 +226,7 @@ async def held_back(runtime: McpRuntime, place: CallPlace) -> str:
 
 __all__ = [
     "FOR_AGENT",
+    "ROUTINE_WRITE",
     "Answer",
     "Family",
     "Table",
@@ -211,4 +236,5 @@ __all__ = [
     "no_key",
     "refusal",
     "tool_annotations",
+    "write_description",
 ]

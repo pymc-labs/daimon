@@ -28,13 +28,19 @@ from daimon.adapters.mcp.tools import integrations
 from daimon.adapters.mcp.tools.integrations import _host, _vendor
 from daimon.core import private_answer
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
-from daimon.core.confirmation import prompt_for_tool_call
+from daimon.core.confirmation import TOO_LONG_FOR_CARD, integration_card, prompt_for_tool_call
 from daimon.core.features.model_input import SessionToolset
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, resolve_one
 from daimon.core.features.tool_gate import gated_tools
 from daimon.core.host_calls import requested_call_card
-from daimon.core.integration_registry import BY_KEY, INTEGRATION_OF, REGISTRY, TOOLS
+from daimon.core.integration_registry import (
+    BY_KEY,
+    CANNOT_UNDO,
+    INTEGRATION_OF,
+    REGISTRY,
+    TOOLS,
+)
 from daimon.core.key_home import NoKey, SavedKey
 from daimon.core.posted_controls.confirmation import (
     build_confirmation_card,
@@ -95,10 +101,21 @@ async def test_the_pack_registers_the_registry_s_tools_each_as_its_row_says() ->
     assert gated_tools(("builtin_integrations",)) >= TOOLS, "Off hides every one"
     for row in REGISTRY:
         assert row.writes == frozenset(row.confirmed), f"{row.key}: every write asks"
+        assert row.destructive <= row.writes, f"{row.key}: only a write can't be undone"
         for tool in row.tools:
             hints = tools[tool].annotations
             assert hints is not None and hints.readOnlyHint is (tool not in row.writes), tool
-            assert hints.openWorldHint is True and hints.destructiveHint is False, tool
+            assert hints.openWorldHint is True, tool
+            assert hints.destructiveHint is (tool in row.destructive), (
+                f"{tool}: the hint says it can't be undone exactly when its row does"
+            )
+            person, _, agent = (tools[tool].description or "").partition(_host.FOR_AGENT)
+            assert (_host.ROUTINE_WRITE in agent) is (tool in row.writes), (
+                f"{tool}: a write tells the agent, alone, when it runs without a press"
+            )
+            assert tool not in row.writes or not set(re.findall(r"[a-z_]+", person)) & set(tools), (
+                f"{tool}: a write names a tool only to the agent"
+            )
         for tool, field in row.confirmed.items():
             assert field in tools[tool].parameters.get("required", []), (
                 f"{tool}: every call names {field}, so every call asks"
@@ -139,13 +156,51 @@ async def test_every_write_has_its_own_approval_card_in_plain_words() -> None:
                 build_confirmation_card(prompt, state="pending", token="tok")
             )
             assert card.consequence in drawn and tool not in drawn, drawn
+            assert (CANNOT_UNDO in (prompt.consequence or "")) is (tool in row.destructive), (
+                f"{tool}: the card says it can't be undone exactly when its row does"
+            )
             assert all(f"{fact.label}: " in drawn for fact in card.facts if fact.missing), drawn
             # The call card of a turn with no card of its own (OpenAI, Gemini) says the same.
             posted = requested_call_card(_call_row(tool, dict(call.input)))
             assert posted.headline == prompt.title
-            assert posted.facts == (card.consequence, *prompt.detail_lines), posted.facts
-            assert prompt.consequence == "\n".join(posted.facts)
+            said = integration_card(tool, call.input)
+            assert said is not None and said.consequence.startswith(card.consequence)
+            assert (
+                posted.facts
+                == (said.consequence, *said.details)
+                == (said.consequence, *prompt.detail_lines)
+            ), "the call card's face and the chat card's Details show every fact whole"
+            assert prompt.consequence == "\n".join((said.consequence, *said.facts))
             assert not any(tool in fact or "```" in fact for fact in posted.facts), posted.facts
+
+
+async def test_a_write_too_long_for_a_whole_card_is_refused_before_any_card() -> None:
+    """In a conversation, a write whose card can't show every fact whole is refused in
+    plain words, and no card is asked for (the call card's path: `test_host_call_gate`)."""
+    from unittest.mock import AsyncMock
+
+    from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+    from daimon.core.turn.approvals import chat_tool_confirmation
+    from daimon.core.turn.posture import PolicyApproval
+
+    confirm = AsyncMock(return_value="approved")
+    posture = chat_tool_confirmation(
+        OPEN_TOOL_SAFETY,
+        requester_platform_user_id="requester",
+        confirm=confirm,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        confirmed_tools=INTEGRATION_CONFIRMED_TOOLS,
+    )
+    assert isinstance(posture, PolicyApproval)
+    call = ToolCall(
+        tool_use_id="t",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name="dub_create",
+        input={"url": "https://e.com/" + "a" * 3000},
+    )
+    result = await posture.decide(call)
+    assert result.allow is False and result.deny_message == TOO_LONG_FOR_CARD
+    confirm.assert_not_awaited()
 
 
 def _call_row(tool: str, args: dict[str, object]) -> HostCallCardRow:
@@ -173,6 +228,7 @@ def test_dub_s_card_shows_where_the_link_goes_and_its_short_name() -> None:
         "Anyone who has the short link is sent on to where it goes.",
         "Goes to: https://www.example.com/blog/a-post",
         "Short name: spring",
+        "Tags: x",
     ), "the call card of a turn with none of its own"
     named = card(**given)
     assert "Make a Dub short link?" in named

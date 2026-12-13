@@ -27,6 +27,7 @@ from daimon.adapters.slack.gating import is_external_interactive
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.authz import Subject, origin_ids
+from daimon.core.card_text import SLACK_TEXT_LIMIT, slack_literal, slack_runs, slack_size
 from daimon.core.confirmation import (
     ApprovedConfirmation,
     ConfirmationAnswer,
@@ -321,6 +322,11 @@ class SlackConfirmationCards:
                     _plain_message_text("\n".join(posted.prompt.detail_lines))
                     or "No additional details.",
                     plain=True,
+                    # A built-in integration's Details in plain text, as written;
+                    # every other card's stay message text.
+                    blocks=details_blocks(posted.prompt.detail_lines)
+                    if posted.prompt.literal
+                    else None,
                 )
             return
         if always_token := parse_always_custom_id(action_id):
@@ -461,11 +467,38 @@ def _card_update(
     )
 
 
-async def _ephemeral(posted: _PostedCard, user: str, text: str, *, plain: bool = False) -> None:
-    """A refusal as a red card; ``plain`` is for the tool's own details, shown as content."""
+#: Slack's most characters in one section's text, and blocks in one message.
+_MESSAGE_BLOCKS_LIMIT = 50
+
+
+def details_blocks(lines: tuple[str, ...]) -> list[dict[str, Any]] | None:
+    """Details as plain-text sections, which Slack shows exactly as written (emoji codes
+    and all), a section per run of lines that fits one once encoded
+    (`card_text.slack_runs`); None when a line is longer than a section or the lines need
+    more sections than a message takes, for the text alone."""
+    if not lines or any(slack_size(line) > SLACK_TEXT_LIMIT for line in lines):
+        return None
+    runs = slack_runs(lines)
+    if len(runs) > _MESSAGE_BLOCKS_LIMIT:
+        return None
+    return [{"type": "section", "text": slack_literal(run)} for run in runs]
+
+
+async def _ephemeral(
+    posted: _PostedCard,
+    user: str,
+    text: str,
+    *,
+    plain: bool = False,
+    blocks: list[dict[str, Any]] | None = None,
+) -> None:
+    """A refusal as a red card; ``plain`` is for the tool's own details, shown as content,
+    in ``blocks`` when given (``text`` then is the notification's)."""
     fields: dict[str, Any] = (
         {"text": text, "mrkdwn": False, "parse": "none"} if plain else notice_fields(text)
     )
+    if plain and blocks:
+        fields["blocks"] = blocks
     try:
         await posted.client.chat_postEphemeral(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
             channel=posted.channel,

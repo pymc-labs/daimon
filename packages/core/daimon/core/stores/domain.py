@@ -1940,6 +1940,9 @@ class WebApprovalCard(BaseModel):
     details: tuple[str, ...] = ()
     footer: str | None = None
     always_allowed: bool = False
+    #: A built-in integration's write: its facts are shown exactly as written, spaces and
+    #: line breaks kept (`ConfirmationPrompt.literal`).
+    literal: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class WebRefusalCard(BaseModel):

@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from daimon.core.card_text import discord_literal
 from daimon.core.posted_controls import CardButton, PostedCard
 
 import discord
@@ -86,7 +87,9 @@ def build_card_view(
     container.add_item(discord.ui.TextDisplay(f"**{card.headline}**"))
     if card.facts:
         container.add_item(discord.ui.Separator(visible=False))
-        container.add_item(discord.ui.TextDisplay("\n\n".join(f"-# {fact}" for fact in card.facts)))
+        # Other people's text is escaped, so Discord shows it as written.
+        facts = (discord_literal(f) if card.literal else f for f in card.facts)
+        container.add_item(discord.ui.TextDisplay("\n\n".join(f"-# {fact}" for fact in facts)))
     if card.buttons:
         container.add_item(discord.ui.Separator(visible=False))
         row_size = 5 if button_factory is not None else len(card.buttons)

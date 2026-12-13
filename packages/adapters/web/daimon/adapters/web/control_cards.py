@@ -100,6 +100,7 @@ class WebControlCards:
             title=notice.title,
             details=notice.details,
             footer=notice.footer,
+            literal=notice.literal,
         )
         await show_card(self._deps.sessionmaker, self._lifecycle_of, thread_id, card)
         log.info("web.control_card.raised")

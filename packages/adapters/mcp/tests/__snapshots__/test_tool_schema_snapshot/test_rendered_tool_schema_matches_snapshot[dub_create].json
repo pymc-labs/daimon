@@ -1,10 +1,6 @@
 {
   "description": [
-    "Make a new Dub short link, with UTM values and tags if given: a public redirect",
-    "anyone with it can follow. Each one waits for approval first. There is no tool to",
-    "change a link afterwards, so settle the values before making several. After an",
-    "error, call dub_links with search set to the URL or slug before trying again: the",
-    "link may already exist."
+    "Make a new Dub short link, with UTM values and tags if given: a public redirect anyone with it can follow. Each one waits for a person's approval first. There is no tool to change a link afterwards, so settle the values before making several. For you, not to pass on: in a conversation it waits for a person's press on its card; a routine a person approved with this write in it may run it unattended. After an error, call dub_links with search set to the URL or slug before trying again: the link may already exist."
   ],
   "parameters": {
     "additionalProperties": false,

@@ -1,0 +1,78 @@
+{
+  "description": [
+    "Statistics for the company's LinkedIn page from the last 12 months: how its posts",
+    "did (clicks, likes, comments, impressions, reposts and unique impressions), its",
+    "followers, or its page views. With no dates they are totals over all time; with",
+    "dates, one row per day, week or month. Followers by date are the gains, organic and",
+    "paid, up to 2 days ago; with no dates, the follower count. Chosen posts get totals",
+    "only, one row each. At most 90 rows. For you, not to pass on: for post ids and text",
+    "use linkedin_posts."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "end_date": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Last day, YYYY-MM-DD (UTC), included."
+      },
+      "granularity": {
+        "default": "DAY",
+        "description": "Bucket size for a dated query; WEEK only for followers.",
+        "enum": [
+          "DAY",
+          "WEEK",
+          "MONTH"
+        ],
+        "type": "string"
+      },
+      "share_urns": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only with stat_type=shares and no dates: posts, one row each."
+      },
+      "start_date": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "First day, YYYY-MM-DD (UTC); needs end_date."
+      },
+      "stat_type": {
+        "description": "shares (post engagement), followers or page_views.",
+        "enum": [
+          "shares",
+          "followers",
+          "page_views"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "stat_type"
+    ],
+    "type": "object"
+  }
+}

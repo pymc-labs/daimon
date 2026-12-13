@@ -25,3 +25,37 @@ describe("refusal card", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 })
+
+const rows = (container: HTMLElement) =>
+  [...container.querySelectorAll("dl > div")].map((row) => [row.querySelector("dt")?.textContent, row.querySelector("dd")?.textContent, row.querySelector("dd")?.className])
+
+describe("approval card", () => {
+  it("shows a built-in integration's values as written: Markdown as typed, spaces, tabs and line breaks kept", () => {
+    const post = "Post:\n  │ **Spring** <@123> [a](https://x.example)\n  │\n  │ Who can see it: Anyone\n  │   two  spaces\tand a tab"
+    const approval: Card = {
+      id: "a1", kind: "approval", state: "pending", title: "Post on LinkedIn as the company?", literal: true,
+      consequence: "It goes out at once.\nPosted as: Example Co", details: ["Goes to: https://www.example.com/a", post], always_allowed: false,
+    }
+    const { container } = render(<CardView card={approval} busy={false} onAnswer={() => {}} onSwitchBack={vi.fn()} />)
+    const wraps = "min-w-0 whitespace-pre-wrap break-words leading-5"
+    expect(rows(container)).toEqual([["Goes to", "https://www.example.com/a", wraps], ["Post", post.slice("Post:\n".length), wraps]])
+    expect(container.querySelector("p")?.className).toContain("whitespace-pre-wrap")
+    expect(container.querySelector("strong, a, b")).toBeNull()
+  })
+
+  it("draws every other card as before: single-line facts, spaces, a line with no label (pinned from the base)", () => {
+    const approval: Card = {
+      id: "a2", kind: "approval", state: "pending", title: "Create issue?", consequence: "Visible to the team.\nTwo lines",
+      details: ["Title: Bug  in   login", "Link: https://x.example/a <@123> :smile:", "1. first", "No colon here"], always_allowed: false,
+    }
+    const { container } = render(<CardView card={approval} busy={false} onAnswer={() => {}} onSwitchBack={vi.fn()} />)
+    const plain = "min-w-0 leading-5"
+    expect(rows(container)).toEqual([
+      ["Title", "Bug  in   login", plain],
+      ["Link", "https://x.example/a <@123> :smile:", plain],
+      ["1. firs", ". first", plain],
+      ["No colon her", "o colon here", plain],
+    ])
+    expect(container.querySelector("p")?.className).toBe("mt-0.5 text-sm text-muted-foreground")
+  })
+})

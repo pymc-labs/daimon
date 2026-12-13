@@ -30,6 +30,7 @@ from daimon.core import host_calls, routine_approval, space_reads, tool_safety
 from daimon.core.authz import Subject
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.confirmation import (
+    TOO_LONG_FOR_CARD,
     ServerSkillUpdateCard,
     compute_card_skipped,
     confirmed_tools_for_turn,
@@ -368,6 +369,21 @@ async def test_an_integration_write_s_card_shows_its_row_s_card(rig: Rig) -> Non
         "Goes to: https://www.example.com/a",
         "Short name: Chosen by Dub",
     ), posted.facts
+
+
+async def test_an_integration_write_too_long_for_a_whole_card_is_refused_before_a_card(
+    rig: Rig,
+) -> None:
+    """A card that can't show every fact whole is never posted, so nobody approves a write
+    on partial sight; the refusal says why in plain words."""
+    rig.extra = ("dub_create",)
+    _attach(rig)
+
+    with pytest.raises(ToolError) as caught:
+        await _call(rig, rig.identity(), "dub_create", {"url": "https://e.com/" + "a" * 3000})
+
+    assert str(caught.value) == TOO_LONG_FOR_CARD
+    assert await _cards(rig) == [] and rig.posted == [] and rig.ran == []
 
 
 @pytest.mark.parametrize(

@@ -48,6 +48,7 @@ from daimon.core.confirmation import (
     WRITE_BODY_BYTES,
     WRITE_BODY_LIMIT,
     WRITE_PATH_LIMIT,
+    ConfirmationPrompt,
     prompt_for_tool_call,
     write_body_size,
 )
@@ -78,6 +79,17 @@ from daimon.core.turn.notices import TerminationNotice
 from daimon.core.turn.state import ContentBlock, ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_summary
 from daimon.core.turn.termination import TerminationReason
+from daimon.testing.integration_cards import (
+    HOSTILE,
+    HOSTILE_LINES,
+    MULTI_LINE,
+    MULTI_LINE_SHOWN,
+    POST_CHANGE,
+    POST_LINK,
+    call_card,
+    chat_prompt,
+    largest_cards,
+)
 from microsoft_teams.api import (
     Account,
     Attachment,
@@ -458,6 +470,15 @@ def _microsoft_confirmation(case: str) -> AdaptiveCard:
     return confirmation_adaptive_card(confirmation, prompt)
 
 
+def _integration_confirmation(case: str) -> AdaptiveCard:
+    return _integration_confirmation_of(chat_prompt(*largest_cards()[case]))
+
+
+def _integration_confirmation_of(prompt: ConfirmationPrompt) -> AdaptiveCard:
+    confirmation = build_confirmation_card(prompt, state="pending", token="t" * 64)
+    return confirmation_adaptive_card(confirmation, prompt)
+
+
 MESSAGES: dict[str, Callable[[], MessageSource]] = {
     "status": lambda: card.status_card(_turn_state(), now=99 * 3600.0, cancel_key="k" * 64),
     "answer": _answer,
@@ -526,7 +547,83 @@ MESSAGES: dict[str, Callable[[], MessageSource]] = {
         f"confirmation_{case}": lambda case=case: _microsoft_confirmation(case)
         for case in MICROSOFT_CARDS
     },
+    # The largest built-in integration write cards: the chat card, whose Details show every
+    # fact whole, and the call card, whose face does.
+    **{
+        f"integration_{case}": lambda case=case: _integration_confirmation(case)
+        for case in largest_cards()
+    },
+    **{
+        f"integration_call_{case}": lambda case=case: build_adaptive_card(
+            call_card(*largest_cards()[case]), token=None
+        )
+        for case in largest_cards()
+    },
 }
+
+
+def test_a_multi_line_post_shows_its_paragraphs_in_teams_details_and_call_card() -> None:
+    """Every line of the post, under its label after a mark, in one text run of the chat
+    card's Details and in one text of the call card."""
+    whole = "\n".join(MULTI_LINE_SHOWN)
+    chat = _integration_confirmation_of(chat_prompt(*MULTI_LINE))
+    called = build_adaptive_card(call_card(*MULTI_LINE), token=None)
+    for sent in (chat.model_dump(by_alias=True, exclude_none=True), called):
+        assert whole in _all_text(sent), "the paragraphs, each line marked"
+
+
+def _texts_by_type(value: object) -> list[tuple[str, str]]:
+    """Each element's type and text, through the whole card."""
+    if isinstance(value, list):
+        return [t for item in cast(list[object], value) for t in _texts_by_type(item)]
+    if isinstance(value, dict):
+        found = cast(dict[str, object], value)
+        text = found.get("text")
+        own = [(str(found.get("type")), text)] if isinstance(text, str) else []
+        return own + [t for item in found.values() for t in _texts_by_type(item)]
+    return []
+
+
+def test_other_people_s_text_shows_as_typed_on_every_teams_card() -> None:
+    """Markdown, links, mentions, a code fence and a heading in a post reach the chat card's
+    face and Details and the call card only in text runs, which Teams draws without
+    Markdown; no text block, which Teams formats, carries any of it."""
+    chat = _integration_confirmation_of(chat_prompt(*HOSTILE))
+    called = build_adaptive_card(call_card(*HOSTILE), token=None)
+    for sent in (chat.model_dump(by_alias=True, exclude_none=True), called):
+        holding = [(kind, text) for kind, text in _texts_by_type(sent) if HOSTILE_LINES[0] in text]
+        assert holding and {kind for kind, _ in holding} == {"TextRun"}, holding
+        assert any(all(line in text for line in HOSTILE_LINES) for _, text in holding)
+
+
+def test_a_post_s_change_links_to_the_post_with_a_button_daimon_built() -> None:
+    chat = _integration_confirmation_of(chat_prompt(*POST_CHANGE))
+    called = build_adaptive_card(call_card(*POST_CHANGE), token=None)
+    for sent in (chat.model_dump(by_alias=True, exclude_none=True), called):
+        opens = [a for a in _actions(sent) if a.get("type") == "Action.OpenUrl"]
+        assert [(a["title"], a["url"]) for a in opens] == [POST_LINK]
+
+
+def _actions(value: object) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [a for item in cast(list[object], value) for a in _actions(item)]
+    if isinstance(value, dict):
+        found = cast(dict[str, Any], value)
+        own = [found] if str(found.get("type", "")).startswith("Action.") else []
+        return own + [a for item in found.values() for a in _actions(item)]
+    return []
+
+
+def _all_text(value: object) -> list[str]:
+    if isinstance(value, list):
+        return [t for item in cast(list[object], value) for t in _all_text(item)]
+    if isinstance(value, dict):
+        found = cast(dict[str, object], value)
+        own = [found["text"]] if isinstance(found.get("text"), str) else []
+        return own + [t for item in found.values() for t in _all_text(item)]
+    return []
+
+
 # Dialogs are invoke responses, never posted, so the message cap does not apply.
 DIALOGS: dict[str, Callable[[], AdaptiveCard | TaskModuleResponse]] = {
     "new_agent_form": lambda: setup_card.new_agent_form(

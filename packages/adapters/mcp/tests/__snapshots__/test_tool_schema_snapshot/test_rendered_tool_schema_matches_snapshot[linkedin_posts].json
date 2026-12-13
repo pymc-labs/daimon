@@ -1,0 +1,29 @@
+{
+  "description": [
+    "The company page's LinkedIn posts, most recently changed first (an edited old",
+    "post sorts to the top): each post's id, who can see it, its state, whether it has an",
+    "attachment, when it was made and last changed (UTC), and its text. The title names",
+    "the page. For you, not to pass on: a write takes the page's name from the title and",
+    "a post's text from here; for a post's impressions, clicks and likes use",
+    "linkedin_stats with stat_type=shares."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "count": {
+        "default": 10,
+        "description": "Posts to return, 1-100.",
+        "maximum": 100,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "start": {
+        "default": 0,
+        "description": "Where the next page starts.",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "type": "object"
+  }
+}

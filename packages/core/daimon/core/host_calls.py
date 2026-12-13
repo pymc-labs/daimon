@@ -140,17 +140,23 @@ def json_block(text: str) -> str:
 def requested_call_card(row: HostCallCardRow) -> PostedCard:
     """The card as posted: the exact call it approves, and Approve / Deny for its requester.
 
-    A built-in integration's write shows what its chat card shows, from the same helper
-    (`confirmation.integration_card`): the question, then what follows and each fact the
-    decision needs. Any other tool shows the call's input as JSON."""
+    A built-in integration's write, a call to Daimon's own tools (`ROUTE_DAIMON`), shows
+    what its chat card shows, from the same helper (`confirmation.integration_card`): the
+    question, then what follows and each fact the decision needs, whole and drawn exactly as
+    written (`PostedCard.literal`), as this card has no Details, and a link button for each
+    page the decision is about. Any other tool, an external tool server's tool of the same
+    name included (`ROUTE_CONNECTOR`), shows the call's input as JSON."""
     from daimon.core.confirmation import integration_card
     from daimon.core.posted_controls import CardButton, PostedCard
 
     raw = row.reference.get("args", {})
     given = cast("dict[str, object]", raw) if isinstance(raw, dict) else {}
-    card = integration_card(row.tool_name, given)
+    own = row.reference.get("route") == ROUTE_DAIMON
+    card = integration_card(row.tool_name, given) if own else None
+    links: tuple[CardButton, ...] = ()
     if card is not None:
-        headline, facts = card.title, (card.consequence, *card.facts)
+        headline, facts = card.title, (card.consequence, *card.details)
+        links = tuple(CardButton(label=to.label, style="link", url=to.url) for to in card.links)
     else:
         args = json.dumps(canonical_args(given), indent=2, ensure_ascii=False)
         headline = row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}"
@@ -160,11 +166,13 @@ def requested_call_card(row: HostCallCardRow) -> PostedCard:
         state="requested",
         headline=headline,
         facts=facts,
+        literal=card is not None,
         buttons=(
             CardButton(
                 label="Approve", style="primary", custom_id=card_custom_id(row.id, "approve")
             ),
             CardButton(label="Deny", style="secondary", custom_id=card_custom_id(row.id, "deny")),
+            *links,
         ),
         footer=FOOTER,
         requester_platform_user_id=row.requester_platform_user_id,

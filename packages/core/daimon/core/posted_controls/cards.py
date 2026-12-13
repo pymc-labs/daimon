@@ -198,6 +198,9 @@ class PostedCard(BaseModel):
     state: CardState
     headline: str
     facts: tuple[str, ...] = ()
+    literal: bool = False
+    """The facts are other people's text, drawn exactly as written: no formatting, link,
+    mention or emoji code (`daimon.core.card_text`)."""
     buttons: tuple[CardButton, ...] = ()
     footer: str | None = None
     requester_platform_user_id: str | None = None

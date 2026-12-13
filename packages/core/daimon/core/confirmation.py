@@ -30,13 +30,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from daimon.core.agent_configuration import (
     ConfigurationReference,
     configuration_refusal,
     provider_preview_digest,
 )
+from daimon.core.card_text import discord_literal, hidden_characters, slack_size
 from daimon.core.features.registry import DEFAULT, FEATURES
 from daimon.core.finer_drops import MODEL_SETTING_DROPS
 from daimon.core.microsoft_write_paths import write_kind
@@ -64,6 +65,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 if TYPE_CHECKING:
     from daimon.core.channel_backend import AgentBackendService, AgentSettings
+    from daimon.core.integration_registry import Fact
     from daimon.core.turn.deps import TurnDeps
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -74,6 +76,7 @@ __all__ = [
     "ApprovedConfirmation",
     "ConfirmationHook",
     "ConfirmationPrompt",
+    "CardLink",
     "IntegrationCard",
     "ToolRuleCardReference",
     "ServerSkillUpdateCard",
@@ -127,6 +130,16 @@ class ToolRuleCardReference(BaseModel):
     channel_revision: int = Field(default=0, ge=0)
 
 
+class CardLink(BaseModel):
+    """A web address Daimon built for a card, drawn as a link button: never one read from
+    inside a value the card shows."""
+
+    model_config = ConfigDict(frozen=True)
+
+    label: str
+    url: str
+
+
 #: What a card shows outside Details, in every state.
 MAX_VISIBLE_LINES = 8
 MAX_VISIBLE_LINE_LENGTH = 120
@@ -166,6 +179,12 @@ class ConfirmationPrompt(BaseModel):
     # A publish that may leave a lasting public link (a report, any notebook
     # upload, a file in a notebook): never answered for a test bot.
     lasting_public_link: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: Pages the decision is about, as buttons beside Approve and Deny while it waits.
+    links: tuple[CardLink, ...] = Field(default=(), exclude_if=lambda value: not value)
+    #: A built-in integration's write (`integration_card`): every platform shows its text
+    #: exactly as written (`daimon.core.card_text`). Other cards keep their own rendering
+    #: (`tests/parity/test_literal_cards_scope.py`).
+    literal: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def _aware_expiry(self) -> ConfirmationPrompt:
@@ -524,6 +543,8 @@ def prompt_for_tool_call(
     denied_action: str
     consequence: str | None = None
     detail_lines: tuple[str, ...]
+    links: tuple[CardLink, ...] = ()
+    literal = False
     if call.tool_name in {"request_provider_allowlist"} and own_server:
         reference = ConfigurationReference.model_validate(
             {
@@ -779,13 +800,17 @@ def prompt_for_tool_call(
         denied_action = "Watch not changed"
         consequence = "Reports queued before the change are dropped."
         detail_lines = _watch_edit_lines(data)
+    # Only Daimon's own tool: another server's tool of the same name, or any tool through
+    # the connector relay (no server is its own), takes the ordinary card below.
     elif own_server and (card := integration_card(call.tool_name, data)) is not None:
         action = card.action
         title = card.title
         denied_action = card.denied_action
-        # The facts stay on the card: the person approves exactly these.
+        # The facts stay on the card, clipped for size; Details show each one whole.
         consequence = "\n".join((card.consequence, *card.facts))
-        detail_lines = card.facts
+        detail_lines = card.details
+        links = card.links
+        literal = True
     else:
         verb = call.tool_name.replace("_", " ").capitalize()
         subject = title_value or name
@@ -805,7 +830,66 @@ def prompt_for_tool_call(
         # Every publish: a slug-only notebook re-upload can land on an existing
         # permanent or editable notebook, which the call's own flags don't show.
         lasting_public_link=publishing,
+        links=links,
+        literal=literal,
     )
+
+
+#: The most of a built-in integration's write that a card shows whole. A call card (a turn
+#: with no card of its own) has no Details, so every fact is on its face: Discord shows at most
+#: 4,000 characters of text in one message, and Slack 3,000 in one block of text, counted once
+#: encoded (`card_text.slack_size`). Discord's Details, each value escaped character for
+#: character (`card_text.discord_literal`), go in at most 4 pages of 2,000; Teams refuses a
+#: message over about 28 KB. `whole_card_size` and `fact_size` count.
+WHOLE_CARD_CHARS: Final[int] = 3600
+WHOLE_FACT_CHARS: Final[int] = 3000
+WHOLE_CARD_BYTES: Final[int] = 12000
+TOO_LONG_FOR_CARD: Final = (
+    "This is too long for an approval card to show in full, so nothing was asked and "
+    "nothing changed. Use shorter text, or make the change at the service itself."
+)
+HIDDEN_ON_CARD: Final = (
+    'The text under "{label}" has hidden characters that can\'t be shown for approval, so '
+    "nothing was asked and nothing changed. Remove them and ask again."
+)
+#: What starts each line of a value that has several, so none of them starts at the margin
+#: and passes for another fact; a mark, not only spaces, as some cards trim leading spaces.
+VALUE_LINE: Final = "  │ "
+
+
+def whole_fact(label: str, value: str) -> str:
+    """One fact as a card shows it, its value exactly as written. A value of one line follows
+    its label ("Goes to: …"); a value of several goes under it, each line after `VALUE_LINE`,
+    blank lines and spaces kept, so its paragraphs show as they will appear."""
+    lines = value.split("\n")
+    if len(lines) == 1:
+        return f"{label}: {value}"
+    marked = (f"{VALUE_LINE}{line}" if line else VALUE_LINE.rstrip() for line in lines)
+    return "\n".join((f"{label}:", *marked))
+
+
+def _face_fact(label: str, value: str, limit: int) -> str:
+    """One fact for the card's face, as `whole_fact` draws it, its value cut in the middle
+    (`…`) until the value takes at most `limit` characters as drawn, line marks included."""
+    size = limit
+    while True:
+        drawn = whole_fact(label, _clip_middle(value, size))
+        over = len(drawn) - len(label) - 2 - limit
+        if over <= 0 or size == 1:
+            return drawn
+        size = max(1, size - over)
+
+
+def fact_size(text: str) -> int:
+    """How many characters `text` takes on a card, as the platform that escapes it most
+    draws it: Discord's backslashes or Slack's entities."""
+    return max(len(discord_literal(text)), slack_size(text))
+
+
+def whole_card_size(lines: Sequence[str]) -> tuple[int, int]:
+    """How many characters (`fact_size`), and UTF-8 bytes, `lines` take on a card."""
+    text = "\n".join(lines)
+    return fact_size(text), len(text.encode())
 
 
 @dataclass(frozen=True)
@@ -817,32 +901,77 @@ class IntegrationCard:
     denied_action: str
     consequence: str
     facts: tuple[str, ...]
-    """One line per fact the decision needs, each `<label>: <value>`."""
+    """One entry per fact the decision needs (`whole_fact`), a long value clipped in the
+    middle for the card's face."""
+    details: tuple[str, ...]
+    """The same facts, each value whole: what the card's Details show, and a call card's
+    face. Every value the write sends is one of them, exactly as it is sent."""
+    links: tuple[CardLink, ...] = ()
+    """The page each `Fact.link` names, as a button Daimon builds."""
+
+
+def _card_value(fact: Fact, value: object) -> str:
+    """What the card shows for one input: its value as written, a person's word for a code."""
+    shown = str(value)
+    if hidden_characters(shown):
+        raise CardRefusal(HIDDEN_ON_CARD.format(label=fact.label))
+    return fact.words.get(shown, shown) if isinstance(value, str) else shown
 
 
 def integration_card(tool_name: str, data: Mapping[str, object]) -> IntegrationCard | None:
     """The card for a built-in integration's write (`integration_registry.CARDS`); None for
-    any other tool. Every card path reads it here: the chat card (`prompt_for_tool_call`)
-    and the call card of a turn with none of its own (`host_calls`)."""
-    from daimon.core.integration_registry import CARDS
+    any other tool. Every card path reads it here: the chat card (`prompt_for_tool_call`),
+    the call card of a turn with none of its own (`host_calls`), and the write itself before
+    it sends (`daimon.adapters.mcp.tools.integrations._host.begin`).
+
+    Raises `CardRefusal` when a card can't show every value exactly as it is sent: a value
+    with hidden characters (`card_text.hidden_characters`, `HIDDEN_ON_CARD`), or more than a
+    card holds whole as drawn, escapes and line marks included (`TOO_LONG_FOR_CARD`). So
+    nobody approves a write on partial sight, and no card is sent."""
+    from daimon.core.integration_registry import CANNOT_UNDO, CARDS, DESTRUCTIVE, listed_items
 
     card = CARDS.get(tool_name)
     if card is None:
         return None
     facts: list[str] = []
+    details: list[str] = []
+    links: list[CardLink] = []
     for fact in card.facts:
         value = data.get(fact.field)
+        if fact.listed is not None and isinstance(value, str):
+            # Each item as the write sends it (`listed_items`), one a line.
+            value = "\n".join(listed_items(value, fact.listed))
         if value is None or value == "":
             if fact.missing is not None:
                 facts.append(f"{fact.label}: {fact.missing}")
+                details.append(f"{fact.label}: {fact.missing}")
             continue
-        facts.append(f"{fact.label}: {_clip_middle(_one_line(value), 160)}")
+        shown = _card_value(fact, value)
+        if fact.link is not None:
+            shown = fact.link.format(quote(shown, safe=":"))
+            links.append(
+                CardLink(label=f"Open {fact.label[:1].lower()}{fact.label[1:]}", url=shown)
+            )
+        facts.append(_face_fact(fact.label, shown, fact.limit))
+        details.append(whole_fact(fact.label, shown))
+    consequence = (
+        f"{card.consequence} {CANNOT_UNDO}" if tool_name in DESTRUCTIVE else card.consequence
+    )
+    chars, size = whole_card_size((consequence, *details))
+    if (
+        chars > WHOLE_CARD_CHARS
+        or size > WHOLE_CARD_BYTES
+        or any(fact_size(line) > WHOLE_FACT_CHARS for line in details)
+    ):
+        raise CardRefusal(TOO_LONG_FOR_CARD)
     return IntegrationCard(
         action=card.action,
         title=f"{card.action}?",
         denied_action=card.denied,
-        consequence=card.consequence,
+        consequence=consequence,
         facts=tuple(facts),
+        details=tuple(details),
+        links=tuple(links),
     )
 
 

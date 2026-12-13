@@ -73,6 +73,7 @@ from microsoft_teams.cards import (
     AdaptiveCard,
     CardElement,
     Container,
+    OpenUrlAction,
     RichTextBlock,
     TextBlock,
     TextRun,
@@ -207,6 +208,7 @@ def confirmation_adaptive_card(
                 actions=[
                     *actions,
                     ToggleVisibilityAction(title="Details", target_elements=["approval-details"]),
+                    *(OpenUrlAction(title=link.label, url=link.url) for link in prompt.links),
                 ],
             )
         )
