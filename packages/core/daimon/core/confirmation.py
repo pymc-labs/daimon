@@ -852,9 +852,18 @@ HIDDEN_ON_CARD: Final = (
     'The text under "{label}" has hidden characters that can\'t be shown for approval, so '
     "nothing was asked and nothing changed. Remove them and ask again."
 )
+NOT_ONE_LINE: Final = (
+    'Something under "{label}" has a line break, or a name with spaces at its ends, so the '
+    "approval card can't show it as it will be sent. Nothing was asked and nothing changed. "
+    "Make that change at the service itself."
+)
 #: What starts each line of a value that has several, so none of them starts at the margin
 #: and passes for another fact; a mark, not only spaces, as some cards trim leading spaces.
 VALUE_LINE: Final = "  │ "
+#: Indents an item's values under its name (`Fact.each`).
+ITEM_LINE: Final = "  "
+#: What a card shows for an item's empty value; a value written "blank" shows in quotes.
+BLANK: Final = "blank"
 
 
 def whole_fact(label: str, value: str) -> str:
@@ -918,6 +927,40 @@ def _card_value(fact: Fact, value: object) -> str:
     return fact.words.get(shown, shown) if isinstance(value, str) else shown
 
 
+def _item_value(fact: Fact, value: object) -> str:
+    """One value of an item, as written: refused when it has hidden characters, or a line
+    break, which would let it pass for another line of the card."""
+    shown = _card_value(fact, value)
+    if "\n" in shown:
+        raise CardRefusal(NOT_ONE_LINE.format(label=fact.label))
+    return shown
+
+
+def each_value(fact: Fact, items: Sequence[object]) -> str:
+    """A list of items as the card shows it (`Fact.each`): each item's name on a line, then
+    under it each of its values whole, in quotes so their ends show, one a line. A name must
+    not start or end with a space, which would make it read as one of the lines under it."""
+    each = fact.each
+    assert each is not None
+    lines: list[str] = []
+    for item in items:
+        found: Mapping[str, object] = (
+            cast(Mapping[str, object], item) if isinstance(item, Mapping) else {}
+        )
+        title = _item_value(fact, found.get(each.title, ""))
+        if not title or title != title.strip():
+            raise CardRefusal(NOT_ONE_LINE.format(label=fact.label))
+        lines.append(title)
+        for label, key in each.lines:
+            value = found.get(key)
+            values = cast(list[object], value) if isinstance(value, list) else [value]
+            shown = [_item_value(fact, v) for v in values if v is not None and v != ""]
+            lines += [f'{ITEM_LINE}{label}: "{v}"' for v in shown] or [
+                f"{ITEM_LINE}{label}: {BLANK}"
+            ]
+    return "\n".join(lines)
+
+
 def integration_card(tool_name: str, data: Mapping[str, object]) -> IntegrationCard | None:
     """The card for a built-in integration's write (`integration_registry.CARDS`); None for
     any other tool. Every card path reads it here: the chat card (`prompt_for_tool_call`),
@@ -941,6 +984,9 @@ def integration_card(tool_name: str, data: Mapping[str, object]) -> IntegrationC
         if fact.listed is not None and isinstance(value, str):
             # Each item as the write sends it (`listed_items`), one a line.
             value = "\n".join(listed_items(value, fact.listed))
+        if fact.each is not None and isinstance(value, list):
+            # Each item in the lines its `Each` sets out, every value whole and as sent.
+            value = each_value(fact, cast(list[object], value))
         if value is None or value == "":
             if fact.missing is not None:
                 facts.append(f"{fact.label}: {fact.missing}")
@@ -955,7 +1001,9 @@ def integration_card(tool_name: str, data: Mapping[str, object]) -> IntegrationC
         facts.append(_face_fact(fact.label, shown, fact.limit))
         details.append(whole_fact(fact.label, shown))
     consequence = (
-        f"{card.consequence} {CANNOT_UNDO}" if tool_name in DESTRUCTIVE else card.consequence
+        f"{card.consequence} {card.cannot_undo or CANNOT_UNDO}"
+        if tool_name in DESTRUCTIVE
+        else card.consequence
     )
     chars, size = whole_card_size((consequence, *details))
     if (

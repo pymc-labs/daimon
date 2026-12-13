@@ -1,0 +1,93 @@
+{
+  "description": [
+    "Change fields of one HubSpot contact, company, deal or ticket. Each change waits for a person's approval first, and its card shows the record's name and, under each field's label, its value now and the new one, exactly as sent. It is refused if the record's name, a label or a value now isn't exactly what HubSpot has. A value with a line break can't be shown on the card, so it can't be changed here. A change can start HubSpot automations or emails, which changing it back will not undo, and a new owner may get an email from HubSpot. For you, not to pass on: in a conversation it waits for a person's press on its card; a routine a person approved with this write in it may run it unattended. Take the record's id, its name, and each field's internal name, label and value now from hubspot_find, exactly as shown there, a value now of several choices as the list shown. Give a choice by its label, several choices as a list of labels, and an owner by their email; a stage of another pipeline with that pipeline in the same request. Never ask for a field whose cannot_change is set: tell the person that sentence. After an error that says Daimon can't tell whether it was done, look with hubspot_find before anything else and never send the change again before you have looked."
+  ],
+  "parameters": {
+    "$defs": {
+      "Change": {
+        "additionalProperties": false,
+        "description": "One field to change: what the card shows and what is sent.",
+        "properties": {
+          "field": {
+            "description": "The field's internal name, from fields in hubspot_find.",
+            "type": "string"
+          },
+          "label": {
+            "description": "The field's label, exactly as the column in hubspot_find names it.",
+            "type": "string"
+          },
+          "new": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "The new value, exactly as it should read: a choice by its label, an owner by their email, and for a field that takes several choices, the list of their labels. Empty text, or an empty list, clears it."
+          },
+          "now": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "default": "",
+            "description": "The value now, exactly as hubspot_find shows it: for a field that takes several choices, the list it shows; empty when blank."
+          }
+        },
+        "required": [
+          "field",
+          "label",
+          "new"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "changes": {
+        "description": "The fields to change, 1-10.",
+        "items": {
+          "$ref": "#/$defs/Change"
+        },
+        "type": "array"
+      },
+      "object_type": {
+        "description": "contacts, companies, deals or tickets.",
+        "enum": [
+          "contacts",
+          "companies",
+          "deals",
+          "tickets"
+        ],
+        "type": "string"
+      },
+      "record_id": {
+        "description": "The record's id, from hubspot_find.",
+        "type": "string"
+      },
+      "record_name": {
+        "description": "The record's name, exactly as hubspot_find shows it.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "object_type",
+      "record_id",
+      "record_name",
+      "changes"
+    ],
+    "type": "object"
+  }
+}

@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, unquote
 
 import httpx
@@ -625,3 +625,48 @@ async def test_no_secret_comes_back_in_an_error(rig: Rig, linkedin: LinkedIn) ->
     assert not any(s in text for s in (TOKEN, *GRANT.values()))
     assert text.startswith("LinkedIn doesn't allow this with the saved sign-in: [hidden]")
     assert _host.FOR_AGENT not in text
+
+
+def _replaced_after(
+    rig: Rig, linkedin: LinkedIn, monkeypatch: pytest.MonkeyPatch, host: str, calls: int
+) -> None:
+    """After `calls` requests to `host`, the saved key is another page's (organization 43),
+    as an admin reconnecting LinkedIn would leave it."""
+    seen: list[httpx.Request] = []
+
+    async def route(request: httpx.Request) -> httpx.Response:
+        if request.url.host == host:
+            if len(seen) == calls:
+                rig.home.keys["linkedin"] = SavedKey(
+                    {**cast(SavedKey, rig.home.keys["linkedin"]).values, "organization": "43"},
+                    "shared", "v2",
+                )  # fmt: skip
+            seen.append(request)
+        return await linkedin._route(request)  # pyright: ignore[reportPrivateUsage]
+
+    monkeypatch.setattr(_vendor, "TRANSPORT", httpx.MockTransport(route))
+
+
+async def test_a_key_replaced_for_another_page_during_a_call_stops_it(
+    rig: Rig, linkedin: LinkedIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key that can't renew its token: replaced after LinkedIn's first answer, the update
+    is never sent."""
+    _replaced_after(rig, linkedin, monkeypatch, "api.linkedin.com", 1)
+    with pytest.raises(ToolError) as caught:
+        await rig.call("linkedin_update", UPDATE)
+    assert str(caught.value) == auth.CHANGED
+    assert [c for c in linkedin.calls if c.method == "POST"] == []
+
+
+async def test_a_renewal_that_finds_another_page_stops_and_never_falls_back(
+    rig: Rig, linkedin: LinkedIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The token is due but not yet expired; while it is renewed the key is replaced by
+    another page's, so the renewal's write loses and the call stops."""
+    _granted(rig, access_token=TOKEN, expires_at=int(time.time()) + 60)
+    _replaced_after(rig, linkedin, monkeypatch, "www.linkedin.com", 0)
+    with pytest.raises(ToolError) as caught:
+        await rig.call("linkedin_posts", {})
+    assert str(caught.value) == auth.CHANGED
+    assert linkedin.calls == [], "nothing sent with the token in hand"

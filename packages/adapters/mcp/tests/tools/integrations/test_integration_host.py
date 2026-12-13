@@ -83,7 +83,8 @@ async def _pack_tools() -> dict[str, Tool]:
 
 def _arguments(tool: Tool) -> dict[str, Any]:
     """A value for each required parameter, by its schema's type."""
-    by_type = {"string": "https://example.com/a", "integer": 1, "number": 1, "boolean": False}
+    by_type: dict[str, object] = {"string": "https://example.com/a", "integer": 1, "number": 1,
+                                  "boolean": False, "array": []}  # fmt: skip
     props: dict[str, Any] = tool.parameters.get("properties", {})
     out: dict[str, Any] = {}
     for name in tool.parameters.get("required", []):
@@ -156,7 +157,8 @@ async def test_every_write_has_its_own_approval_card_in_plain_words() -> None:
                 build_confirmation_card(prompt, state="pending", token="tok")
             )
             assert card.consequence in drawn and tool not in drawn, drawn
-            assert (CANNOT_UNDO in (prompt.consequence or "")) is (tool in row.destructive), (
+            undo = card.cannot_undo or CANNOT_UNDO
+            assert (undo in (prompt.consequence or "")) is (tool in row.destructive), (
                 f"{tool}: the card says it can't be undone exactly when its row does"
             )
             assert all(f"{fact.label}: " in drawn for fact in card.facts if fact.missing), drawn
@@ -379,6 +381,35 @@ async def test_the_boundary_stops_reading_an_answer_at_its_limit(
             )  # fmt: skip
         assert str(caught.value).startswith(says), str(caught.value)
         assert len(sent) <= 7, f"read {len(sent)} chunks past a limit of 5"
+
+
+def _dropped(_envelope: object) -> None:
+    """Sentry's transport in a test: sends nothing."""
+
+
+async def test_no_trace_header_reaches_a_vendor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sentry's httpx integration adds its trace headers to every call a traced process
+    makes, with the deployment's environment and release; the boundary sends none of them."""
+    import sentry_sdk
+    from sentry_sdk.integrations.httpx import HttpxIntegration
+
+    vendor = fake_vendor(monkeypatch, "api.example.com", lambda _: httpx.Response(200, json={}))
+    sentry_sdk.init(
+        dsn="https://key@sentry.example/1", traces_sample_rate=1.0, default_integrations=False,
+        integrations=[HttpxIntegration()], transport=_dropped,
+    )  # fmt: skip
+    try:
+        with sentry_sdk.start_transaction(name="call"):
+            async with httpx.AsyncClient(transport=_vendor.TRANSPORT) as plain:
+                await plain.get("https://api.example.com/traced")
+            await _vendor.send(
+                "Example", "https://api.example.com", "GET", "/x", secret="s", check=""
+            )
+    finally:
+        sentry_sdk.init()
+    traced, sent = vendor.calls
+    assert "sentry-trace" in traced.headers, "the process is traced"
+    assert not set(_vendor.TRACE_HEADERS) & set(sent.headers)
 
 
 def test_vendor_text_hides_the_key_before_it_is_clipped() -> None:

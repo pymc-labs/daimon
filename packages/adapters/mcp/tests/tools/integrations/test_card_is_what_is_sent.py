@@ -4,17 +4,19 @@ card's values produce, and a value a card can't show as it will appear is refuse
 card and before the vendor.
 
 The contract closes over both ends. Every input of every write in
-`integration_registry.CARDS` is a card fact or listed in `NOT_A_FACT` with its reason; every
-fact is sent (`SENDS`, which builds its part of the request from the value the card shows) or
-only checked against the vendor (`CHECKED`); and every part of the request is a fact's or a
-fixed part of the vendor's protocol listed with its reason (`PROTOCOL`). A new input, or a new
-part of the request, fails until it is shown on the card or listed with a reason
-(`test_an_unlisted_input_or_request_part_fails_the_contract`).
+`integration_registry.CARDS`, and every input of each item of a list of items
+(`changes[].new`), is a card fact (an item's, for a `Fact.each`) or listed in `NOT_A_FACT`
+with its reason; every fact is sent (`Write.sends`, which builds its part of the request from
+the value the card shows) or only checked against the vendor (`CHECKED`); and every part of
+the request is a fact's or a fixed part of the vendor's protocol listed with its reason
+(`Write.protocol`). A new input, or a new part of the request, fails until it is shown on the
+card or listed with a reason (`test_an_unlisted_input_or_request_part_fails_the_contract`).
 """
 
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -26,6 +28,7 @@ import pytest
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import integrations
 from daimon.adapters.mcp.tools.integrations.linkedin import little
+from daimon.core import space_access
 from daimon.core.confirmation import (
     HIDDEN_ON_CARD,
     VALUE_LINE,
@@ -33,14 +36,20 @@ from daimon.core.confirmation import (
     IntegrationCard,
     integration_card,
 )
-from daimon.core.integration_registry import CARDS
+from daimon.core.integration_registry import CARDS, Fact
 from daimon.core.key_home import SavedKey
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
-from .conftest import Rig, fake_vendor
+from .conftest import Rig, fake_vendor, save_key
 from .test_dub import SECRET as DUB_SECRET
 from .test_dub import _dub  # pyright: ignore[reportPrivateUsage]
+from .test_hubspot import CHANGE as HUBSPOT_CHANGE
+from .test_hubspot import FIELDS as HUBSPOT_FIELDS
+from .test_hubspot import GROUPS as HUBSPOT_GROUPS
+from .test_hubspot import KEY as HUBSPOT_KEY
+from .test_hubspot import OWNERS as HUBSPOT_OWNERS
+from .test_hubspot import HubSpot
 from .test_linkedin import COMPANY, ORG, SAID, TOKEN, LinkedIn
 
 #: Text a person may write, with what a card could change: runs of spaces, a tab, a blank
@@ -72,6 +81,44 @@ def _post_path(link: str) -> Flat:
     return {"path": f"/rest/posts/{quote(urn, safe='')}"}
 
 
+def _hubspot_labels(fields: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Each label a card can show for a field, and the fields it names: HubSpot's label, or
+    where two fields share it, it with the field's group beside it ("Phone number (Billing)"),
+    as HubSpot shows a group."""
+    groups = {g["name"]: g["label"] for g in HUBSPOT_GROUPS}
+    shared = Counter(f["label"] for f in fields)
+    out: dict[str, list[dict[str, Any]]] = {}
+    for f in fields:
+        label = (
+            f["label"] if shared[f["label"]] == 1 else f"{f['label']} ({groups[f['groupName']]})"
+        )
+        out.setdefault(label, []).append(f)
+    return out
+
+
+def _hubspot_values(shown: str) -> Flat:
+    """Each field's new value from the lines the card shows (`Fact.each`): the field by its
+    label, which must name one field, a choice by its label, an owner by their email, each
+    turned into what the fake HubSpot stores, as HubSpot documents them."""
+    by_label = _hubspot_labels(HUBSPOT_FIELDS)
+    owners = {o["email"]: o["id"] for o in HUBSPOT_OWNERS}
+    news: dict[str, list[str]] = {}
+    for line in shown.split("\n"):
+        if not line.startswith(" "):
+            news[line] = []
+        elif line.startswith("  New: ") and line != "  New: blank":
+            news[list(news)[-1]].append(line.removeprefix('  New: "').removesuffix('"'))
+    out: Flat = {}
+    for label, values in news.items():
+        [field] = by_label[label]  # one field, or the card's label doesn't say which
+        choices = {o["label"]: o["value"] for o in field["options"]}
+        stored = [owners[v] if field.get("referencedObjectType") == "OWNER"
+                  else choices.get(v, v) for v in values]  # fmt: skip
+        out[f"body.properties.{field['name']}"] = ";".join(stored)
+    return out
+
+
+_HUBSPOT_ID = HUBSPOT_CHANGE["record_id"]
 _LINKEDIN_HEADERS: Flat = {
     "header.authorization": f"Bearer {TOKEN}",
     "header.linkedin-version": "202611",
@@ -145,33 +192,70 @@ WRITES: dict[str, Write] = {
          **{k: (v, "LinkedIn's protocol and the page's sign-in") for k, v in
             _LINKEDIN_HEADERS.items()}},
     ),
+    "hubspot_change": Write(
+        HUBSPOT_CHANGE,
+        {"object_type": lambda v: {"path": f"/crm/objects/2026-09/{v}/{_HUBSPOT_ID}"},
+         "changes": _hubspot_values},
+        {"method": ("PATCH", "HubSpot's update-a-record call"),
+         "header.authorization": (f"Bearer {HUBSPOT_KEY['token']}",
+                                  "the saved key, never shown")},
+    ),
 }  # fmt: skip
 #: Facts a write checks against the vendor before it sends, and never sends.
 CHECKED: dict[str, frozenset[str]] = {
+    "hubspot_change": frozenset({"record_name"}),
     "linkedin_create": frozenset({"page_name"}),
     "linkedin_update": frozenset({"page_name", "current_text"}),
     "linkedin_delete": frozenset({"page_name", "current_text"}),
 }
 #: Inputs of a write that are not on its card, each with why.
-NOT_A_FACT: dict[str, dict[str, str]] = {}
+NOT_A_FACT: dict[str, dict[str, str]] = {
+    "hubspot_change": {
+        "record_id": "the record's id, never shown: it names the record in the address, and "
+        "the tool reads that record first and sends nothing unless its name is the Record shown",
+        "changes[].field": "a field's internal name, never shown: it names the field the "
+        "label on the card stands for, and the tool sends nothing unless HubSpot gives that "
+        "field exactly that label and no other field of the record type reads the same "
+        "(a shared label is shown with the field's group)",
+    },
+}
+
+
+def _schema_inputs(schema: dict[str, Any]) -> frozenset[str]:
+    """A tool's input parameters, and for a list of items each item's (`changes[].new`)."""
+    defs: dict[str, Any] = schema.get("$defs", {})
+    out: set[str] = set()
+    for name, prop in cast(dict[str, Any], schema.get("properties", {})).items():
+        out.add(name)
+        ref = cast(dict[str, Any], prop.get("items", {})).get("$ref", "")
+        if ref:
+            item = defs[ref.rsplit("/", 1)[-1]]
+            out |= {f"{name}[].{part}" for part in item.get("properties", {})}
+    return frozenset(out)
 
 
 async def _inputs() -> dict[str, frozenset[str]]:
-    """Each write's input parameters, from the schema the pack registers."""
+    """Each write's inputs, from the schema the pack registers."""
     mcp = FastMCP("pack")
     integrations.register_tools(mcp, cast(McpRuntime, SimpleNamespace(session_factory=None)))
     tools = {t.name: t for t in await mcp.local_provider.list_tools()}
-    return {w: frozenset(tools[w].parameters.get("properties", {})) for w in CARDS}
+    return {w: _schema_inputs(tools[w].parameters) for w in CARDS}
 
 
 def input_gaps(tool: str, inputs: frozenset[str]) -> list[str]:
     """The inputs of `tool` neither on its card nor listed, and the facts neither sent nor
     checked."""
     facts = {f.field for f in CARDS[tool].facts}
+    facts |= {
+        f"{f.field}[].{key}"
+        for f in CARDS[tool].facts if f.each is not None
+        for key in (f.each.title, *(k for _, k in f.each.lines))
+    }  # fmt: skip
     listed = set(NOT_A_FACT.get(tool, {}))
     sent, checked = set(WRITES[tool].sends), CHECKED.get(tool, frozenset())
     gaps = [f"input {i} is not on the card" for i in sorted(inputs - facts - listed)]
-    gaps += [f"fact {f} is neither sent nor checked" for f in sorted(facts - sent - checked)]
+    whole = {f for f in facts if "[]." not in f}
+    gaps += [f"fact {f} is neither sent nor checked" for f in sorted(whole - sent - checked)]
     gaps += [f"{f} is listed but is no input" for f in sorted((sent | checked | listed) - inputs)]
     return gaps
 
@@ -236,8 +320,14 @@ async def test_every_input_of_every_write_is_on_its_card_or_listed() -> None:
     assert all(reason for reasons in NOT_A_FACT.values() for reason in reasons.values())
 
 
-def _vendor(tool: str, rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[httpx.Request]]:  # fmt: skip
-    """The tool's vendor fake: the requests it was sent."""
+async def _vendor(tool: str, rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Callable[[], list[httpx.Request]]:  # fmt: skip
+    """The tool's vendor fake: the requests it was sent. HubSpot's key is saved only where
+    the rig reads the real key home (`home_rig`)."""
+    if tool.startswith("hubspot_"):
+        if rig.home is not space_access.KEY_HOME:
+            await save_key(rig, "hubspot", HUBSPOT_KEY)
+        hubspot = HubSpot(monkeypatch)
+        return lambda: hubspot.calls
     if tool.startswith("dub_"):
         rig.home.keys["dub"] = SavedKey({"api_key": DUB_SECRET}, "shared", "v1")
         dub = fake_vendor(monkeypatch, "api.dub.co", _dub)
@@ -253,17 +343,45 @@ def _write(calls: list[httpx.Request]) -> httpx.Request:
     return next(r for r in reversed(calls) if r.method in ("POST", "PATCH", "PUT", "DELETE"))
 
 
+@pytest.fixture
+def write_rig(request: pytest.FixtureRequest, tool: str) -> Rig:
+    """The rig for `tool`: HubSpot's reads its key through the real key home (`home_rig`)."""
+    return request.getfixturevalue("home_rig" if tool.startswith("hubspot_") else "rig")
+
+
 @pytest.mark.parametrize("tool", sorted(WRITES))
 async def test_the_whole_request_is_what_the_card_shows(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch, tool: str
+    write_rig: Rig, monkeypatch: pytest.MonkeyPatch, tool: str
 ) -> None:
+    rig = write_rig
     args = WRITES[tool].args
-    calls = _vendor(tool, rig, monkeypatch)
+    calls = await _vendor(tool, rig, monkeypatch)
     card = integration_card(tool, args)
     assert card is not None
     await rig.call(tool, args)
     assert request_gaps(tool, card, flat(_write(calls()))) == [], tool
     assert all(reason for _, reason in WRITES[tool].protocol.values()), tool
+
+
+async def test_a_hubspot_label_names_one_field_or_nothing_is_sent(
+    home_rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The contract reads a field from its label on the card, so a label must name one field:
+    the fixture's shared "Phone number" does with its group; "Region", shared in one group,
+    names two, and the write refuses it before HubSpot hears anything."""
+    labels = _hubspot_labels(HUBSPOT_FIELDS)
+    assert [f["name"] for f in labels["Phone number (Contact information)"]] == ["phone"]
+    assert [f["name"] for f in labels["Region (Contact information)"]] == ["region", "region_2"]
+    calls = await _vendor("hubspot_change", home_rig, monkeypatch)
+    region = {"field": "region_2", "label": "Region", "now": "", "new": "North"}
+    with pytest.raises(ToolError) as caught:
+        await home_rig.call("hubspot_change", {**HUBSPOT_CHANGE, "changes": [region]})
+    assert 'more than one field called "Region"' in str(caught.value)
+    assert _write_or_none(calls()) is None
+
+
+def _write_or_none(calls: list[httpx.Request]) -> httpx.Request | None:
+    return next((r for r in calls if r.method in ("POST", "PATCH", "PUT", "DELETE")), None)
 
 
 async def test_an_unlisted_input_or_request_part_fails_the_contract(
@@ -274,7 +392,9 @@ async def test_an_unlisted_input_or_request_part_fails_the_contract(
     tool = "linkedin_create"
     inputs = (await _inputs())[tool]
     assert input_gaps(tool, inputs | {"schedule_at"}) == ["input schedule_at is not on the card"]
-    calls = _vendor(tool, rig, monkeypatch)
+    nested = (await _inputs())["hubspot_change"] | {"changes[].note"}
+    assert input_gaps("hubspot_change", nested) == ["input changes[].note is not on the card"]
+    calls = await _vendor(tool, rig, monkeypatch)
     args = WRITES[tool].args
     card = integration_card(tool, args)
     assert card is not None
@@ -304,13 +424,26 @@ HIDDEN = {
 }
 
 
+def _with(tool: str, fact: Fact, text: str) -> list[dict[str, Any]]:
+    """The write's call with `text` in the fact: in place of its value, and for a list of
+    items, in each value the card shows of its first item."""
+    args = WRITES[tool].args
+    calls = [{**args, fact.field: text}]
+    if fact.each is not None:
+        items: list[dict[str, Any]] = args[fact.field]
+        for key in (fact.each.title, *(k for _, k in fact.each.lines)):
+            calls.append({**args, fact.field: [{**items[0], key: text}, *items[1:]]})
+    return calls
+
+
 @pytest.mark.parametrize("text", HIDDEN.values(), ids=list(HIDDEN))
 def test_every_write_refuses_hidden_characters_in_any_fact_before_any_card(text: str) -> None:
     for tool, card in CARDS.items():
         for fact in card.facts:
-            with pytest.raises(CardRefusal) as caught:
-                integration_card(tool, {**WRITES[tool].args, fact.field: text})
-            assert str(caught.value) == HIDDEN_ON_CARD.format(label=fact.label)
+            for call in _with(tool, fact, text):
+                with pytest.raises(CardRefusal) as caught:
+                    integration_card(tool, call)
+                assert str(caught.value) == HIDDEN_ON_CARD.format(label=fact.label)
 
 
 async def test_a_write_with_hidden_characters_never_reaches_the_vendor(
@@ -318,10 +451,10 @@ async def test_a_write_with_hidden_characters_never_reaches_the_vendor(
 ) -> None:
     """Refused by the write itself too, so a routine's write, which has no card, sends none."""
     for tool in sorted(WRITES):
-        calls = _vendor(tool, rig, monkeypatch)
-        name = next(f.field for f in CARDS[tool].facts if f.field in WRITES[tool].sends)
+        calls = await _vendor(tool, rig, monkeypatch)
+        fact = next(f for f in CARDS[tool].facts if f.field in WRITES[tool].sends and not f.words)
         with pytest.raises(ToolError) as caught:
-            await rig.call(tool, {**WRITES[tool].args, name: "a‮b"})
+            await rig.call(tool, _with(tool, fact, "a‮b")[-1])
         assert "hidden characters" in str(caught.value)
         assert calls() == [], tool
 

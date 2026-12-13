@@ -44,6 +44,20 @@ class Fact:
     listed: str | None = None
     """The value is a list typed as text with this separator: the card shows each item as
     the write sends it (`listed_items`), one a line, and nothing when there is none."""
+    each: Each | None = None
+    """The value is a list of items, each shown in the lines `Each` sets out."""
+
+
+@dataclass(frozen=True)
+class Each:
+    """How a card shows each item of a list of items: the item's value at `title` on a line
+    of its own, then, indented under it, one line per `(label, key)` with the item's value at
+    `key` in quotes, "blank" when it is empty, or a list's values one a line. Every value is
+    shown whole on one line (`confirmation.integration_card` refuses a line break), so a line
+    is never part of another value."""
+
+    title: str
+    lines: tuple[tuple[str, str], ...]
 
 
 def listed_items(text: object, separator: str) -> list[str]:
@@ -65,6 +79,9 @@ class WriteCard:
     consequence: str
     """One line on what follows from approving."""
     facts: tuple[Fact, ...] = ()
+    cannot_undo: str | None = None
+    """For a destructive write, what can't be undone, which its card ends with; None for
+    `CANNOT_UNDO`."""
 
 
 @dataclass(frozen=True)
@@ -81,8 +98,8 @@ class Integration:
     cards: Mapping[str, WriteCard] = field(default_factory=lambda: MappingProxyType({}))
     """Each write's approval card (`confirmation.integration_card`)."""
     destructive: frozenset[str] = frozenset()
-    """Writes that can't be undone: their hint says so, and their card ends with
-    `CANNOT_UNDO`."""
+    """Writes that can't be undone, whole or in part: their hint says so, and their card ends
+    with what can't be (`WriteCard.cannot_undo`, else `CANNOT_UNDO`)."""
 
     @property
     def key_target(self) -> str:
@@ -91,7 +108,8 @@ class Integration:
 
 
 CANNOT_UNDO: Final = "This can't be undone."
-"""The last words of every destructive write's card, added in one place."""
+"""The last words of every destructive write's card, added in one place, unless its card
+names what can't be undone (`WriteCard.cannot_undo`)."""
 
 _SEEN_BY: Final = MappingProxyType(
     {
@@ -99,6 +117,9 @@ _SEEN_BY: Final = MappingProxyType(
         "LOGGED_IN": "Anyone signed in to LinkedIn",
         "CONNECTIONS": "The page's connections",
     }
+)
+_RECORD_TYPES: Final = MappingProxyType(
+    {"contacts": "Contact", "companies": "Company", "deals": "Deal", "tickets": "Ticket"}
 )
 _AS: Final = Fact("Posted as", "page_name")
 _POST_LINK: Final = Fact(
@@ -110,7 +131,41 @@ _POST_LINK: Final = Fact(
 )
 
 REGISTRY: Final[tuple[Integration, ...]] = (
-    Integration("hubspot", person_sign_in=True),
+    Integration(
+        "hubspot",
+        tools=frozenset({"hubspot_find", "hubspot_change"}),
+        writes=frozenset({"hubspot_change"}),
+        confirmed=MappingProxyType({"hubspot_change": "changes"}),
+        cards=MappingProxyType(
+            {
+                "hubspot_change": WriteCard(
+                    "Change a HubSpot record",
+                    "Nothing was changed in HubSpot",
+                    "HubSpot saves the new values at once. A new owner may get an email from "
+                    "HubSpot.",
+                    (
+                        Fact("Record", "record_name"),
+                        Fact("Type", "object_type", words=_RECORD_TYPES),
+                        # Each field by its label, its value now and the new one: a choice
+                        # by its label, an owner by their email.
+                        Fact(
+                            "Values",
+                            "changes",
+                            "none",
+                            limit=400,
+                            each=Each("label", (("Now", "now"), ("New", "new"))),
+                        ),
+                    ),
+                    # A changed field can start a HubSpot workflow or email, which changing
+                    # it back doesn't recall.
+                    cannot_undo="This can start HubSpot automations or emails. Changing it "
+                    "back will not undo them.",
+                )
+            }
+        ),
+        person_sign_in=True,
+        destructive=frozenset({"hubspot_change"}),
+    ),
     Integration("google"),
     Integration("toggl"),
     Integration("notion"),

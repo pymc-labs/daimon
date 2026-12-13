@@ -31,6 +31,7 @@ from daimon.core._models import (
     PlatformPrincipal,
     PrincipalLink,
     SecurityAuditEvent,
+    Space,
     SupportEscalation,
     TaskContinuation,
     Tenant,
@@ -189,6 +190,17 @@ async def make_account(
     session.add(orm)
     await session.flush()
     return AccountRow.model_validate(orm)
+
+
+async def make_workspace_space(session: AsyncSession, *, tenant_id: uuid.UUID) -> uuid.UUID:
+    """The workspace's own Space, as the Spaces build makes it; its id
+    (`stores.spaces.workspace_space_id`)."""
+    from daimon.core.stores.spaces import workspace_space_id
+
+    space = workspace_space_id(tenant_id)
+    session.add(Space(id=space, tenant_id=tenant_id, kind="workspace", label="workspace"))
+    await session.flush()
+    return space
 
 
 async def make_held_update(
