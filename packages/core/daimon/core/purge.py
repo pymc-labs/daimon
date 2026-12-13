@@ -117,8 +117,6 @@ Deliberate carve-outs:
 
 from __future__ import annotations
 
-import asyncio
-import random
 import uuid
 from collections.abc import Iterable
 from dataclasses import fields, replace
@@ -130,6 +128,7 @@ from anthropic import APIError, AsyncAnthropic
 from daimon.core import platform_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.db_transient import retry_transaction, sqlstate
 from daimon.core.erasure import ERASABLE, Principal, subject_of
 from daimon.core.errors import UserFacingError
 from daimon.core.ma import SessionDeletionReport, delete_sessions_for_account
@@ -348,14 +347,17 @@ def _queued_name_keys(principals: Iterable[Principal]) -> list[platform_names.Us
     ]
 
 
-async def _purge_account_transaction(
-    session: AsyncSession, *, account_id: uuid.UUID
-) -> tuple[
+#: What one purge transaction hands back: the report, what mux kept, the names to forget
+#: and the provider sessions to delete after commit.
+type _Purged = tuple[
     PurgeReport,
     mux_erasure_store.MuxRetained,
     list[platform_names.UserKey],
     tuple[mux_erasure_store.ProviderSession, ...],
-]:
+]
+
+
+async def _purge_account_transaction(session: AsyncSession, *, account_id: uuid.UUID) -> _Purged:
     """Everything `purge_account` deletes locally, in the caller's transaction.
 
     Takes the account lock, then the erasure locks (see `stores.mux_erasure` for the lock
@@ -448,6 +450,8 @@ async def _purge_account_transaction(
 #: than this means something is stuck, and the person is told the deletion did not happen.
 PURGE_LOCK_TIMEOUT = "5s"
 PURGE_ATTEMPTS = 5
+#: Seconds, low and high, a purge waits before its next attempt, times the attempt.
+PURGE_RETRY_PAUSE = (0.1, 0.4)
 _RETRYABLE_SQLSTATES = frozenset({"40P01", "55P03"})  # deadlock_detected, lock_not_available
 
 
@@ -455,38 +459,29 @@ class AccountPurgeFailed(UserFacingError):
     """The purge could not finish and rolled back: nothing was deleted."""
 
 
-def _retryable(error: DBAPIError) -> bool:
-    cause: object = error.orig
-    state = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
-    return state in _RETRYABLE_SQLSTATES
-
-
 async def _purge_account_with_retries(
     sm: async_sessionmaker[AsyncSession], *, account_id: uuid.UUID
-) -> tuple[
-    PurgeReport,
-    mux_erasure_store.MuxRetained,
-    list[platform_names.UserKey],
-    tuple[mux_erasure_store.ProviderSession, ...],
-]:
-    for attempt in range(1, PURGE_ATTEMPTS + 1):
-        try:
-            async with sm() as session, session.begin():
-                await session.execute(text(f"SET LOCAL lock_timeout = '{PURGE_LOCK_TIMEOUT}'"))
-                return await _purge_account_transaction(session, account_id=account_id)
-        except DBAPIError as error:
-            if not _retryable(error):
-                raise
-            log.warning(
-                "purge.account_retry", account_id=str(account_id), attempt=attempt, error=str(error)
-            )
-            if attempt == PURGE_ATTEMPTS:
-                raise AccountPurgeFailed(
-                    "Deleting your account didn't finish, so nothing was deleted. "
-                    "Try again in a minute."
-                ) from error
-            await asyncio.sleep(random.uniform(0.1, 0.4) * attempt)
-    raise AssertionError("unreachable")
+) -> _Purged:
+    async def purge(session: AsyncSession) -> _Purged:
+        await session.execute(text(f"SET LOCAL lock_timeout = '{PURGE_LOCK_TIMEOUT}'"))
+        return await _purge_account_transaction(session, account_id=account_id)
+
+    try:
+        return await retry_transaction(
+            sm,
+            purge,
+            states=_RETRYABLE_SQLSTATES,
+            attempts=PURGE_ATTEMPTS,
+            pause=PURGE_RETRY_PAUSE,
+            event="purge.account_retry",
+            account_id=str(account_id),
+        )
+    except DBAPIError as error:
+        if sqlstate(error) not in _RETRYABLE_SQLSTATES:
+            raise
+        raise AccountPurgeFailed(
+            "Deleting your account didn't finish, so nothing was deleted. Try again in a minute."
+        ) from error
 
 
 async def purge_account(

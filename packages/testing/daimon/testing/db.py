@@ -296,6 +296,7 @@ def build_test_engine(
     schema: str,
     *,
     poolclass: type[Pool] | None = None,
+    settings: Mapping[str, str] | None = None,
     **engine_kwargs: object,
 ) -> AsyncEngine:
     """Build an engine whose every connection is pinned to ``schema``.
@@ -303,7 +304,8 @@ def build_test_engine(
     ``search_path`` and ``application_name`` ride in asyncpg's startup packet,
     so they hold for the connection's whole life (pool reuse, ``RESET ALL``).
     ``application_name`` doubles as the liveness beacon ``sweep_orphan_schemas``
-    looks for in ``pg_stat_activity``. Extra keyword arguments go straight to
+    looks for in ``pg_stat_activity``. ``settings`` adds server settings to that
+    packet (``LOSES_DEADLOCKS``). Extra keyword arguments go straight to
     ``create_async_engine``.
     """
     _check_identifier(schema)
@@ -320,6 +322,7 @@ def build_test_engine(
                 # in a minute with the lock named, instead of idling to the job
                 # timeout. Tests that wait for a lock on purpose set a shorter one.
                 "lock_timeout": _LOCK_TIMEOUT,
+                **(settings or {}),
             }
         },
         execution_options={"crypto_keys": _TEST_CRYPTO_KEYS},
@@ -329,19 +332,36 @@ def build_test_engine(
     return engine
 
 
-def sibling_nullpool_engine(engine: AsyncEngine) -> AsyncEngine:
+def sibling_nullpool_engine(
+    engine: AsyncEngine, *, settings: Mapping[str, str] | None = None
+) -> AsyncEngine:
     """A new NullPool engine on the same database and schema as ``engine``.
 
     For code under test that disposes the engine it is handed: disposing a shared
     pooled engine replaces its pool, which the next test would inherit. The caller
-    owns the sibling and may let that code dispose it.
+    owns the sibling and may let that code dispose it. ``settings`` as for
+    ``build_test_engine``.
     """
     schema = isolated_test_schema(engine)
     if schema is None:
         raise ValueError("sibling_nullpool_engine needs an engine from build_test_engine")
     return build_test_engine(
-        engine.url.render_as_string(hide_password=False), schema, poolclass=NullPool
+        engine.url.render_as_string(hide_password=False),
+        schema,
+        poolclass=NullPool,
+        settings=settings,
     )
+
+
+#: Server settings for the two sides of a test that drives transactions into a deadlock.
+#: Postgres looks for a ring once, `deadlock_timeout` after a transaction starts to wait,
+#: and aborts the transaction whose look finds it. With equal timeouts which side that is
+#: depends on how fast the machine is; give the side the test means to lose (the one whose
+#: wait closes the ring) `LOSES_DEADLOCKS` and the other `OUTWAITS_DEADLOCKS`, and the
+#: loser is fixed and found in 50 ms. `deadlock_timeout` needs a superuser role, which the
+#: local and CI test databases connect as.
+LOSES_DEADLOCKS: Mapping[str, str] = {"deadlock_timeout": "50ms"}
+OUTWAITS_DEADLOCKS: Mapping[str, str] = {"deadlock_timeout": "1min"}
 
 
 def isolated_test_schema(engine: AsyncEngine) -> str | None:
