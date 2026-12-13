@@ -204,12 +204,13 @@ are the same.
 
 ### A routine in its owner's DM
 
-A routine that posts to its owner's DM signs `routine`, the owner as `sub`, the owner's
-DM as `channel` and `room: dm`, with no `msg`. Daimon opens that DM before the run,
-sending nothing. It signs only while the call comes from that routine's live run, and the
-routine is enabled, unedited, still posting to that owner's DM and running this agent.
-A pause or an edit removes these claims from the next call, which is then signed as
-without the setting. An agent that does not mount `daimon-mcp` never signs them.
+A routine that posts to its owner's DM signs `routine`, the owner's DM as `channel` and its
+`room`, with no `msg`. The owner is `sub` if that `room` is `dm`, else `owner` (with
+[Spaces](features.md#spaces) On and no Space open). Daimon opens that DM before the run,
+sending nothing. It signs only during that routine's live run, while the routine is
+enabled, unedited, still posting to that owner's DM and running this agent.
+A pause or an edit removes these claims from the next call, signed as without the
+setting. An agent that does not mount `daimon-mcp` never signs them.
 
 Switching `dm_routine_claims` on lets a stored prompt read for its owner with nobody
 watching, as a fresh DM from the owner would, without writes. The model or an admin may

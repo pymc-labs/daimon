@@ -33,7 +33,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import structlog
 from daimon.core import space_access
@@ -67,24 +67,37 @@ class Switch:
 
     `of` takes it from a feature snapshot already resolved (a turn's `Admission.features`),
     and asks nothing. `read` is for a request or job with no snapshot: it resolves one the
-    first time a read asks, and never again. A switch that cannot be read counts as Off,
-    logged once, so a read keeps today's answer and availability."""
+    first time a read asks, and never again. A switch whose value Daimon does not have (a
+    read that failed, no snapshot, a snapshot without the switch, a workspace not found) is
+    not `on`, logged once, so a rule read keeps today's answer and availability; `state`
+    tells such a switch apart from one confirmed Off."""
 
-    __slots__ = ("_on", "_read")
+    __slots__ = ("_on", "_read", "_unreadable")
 
-    def __init__(self, on: bool | None, read: Callable[[], Awaitable[bool]] | None = None) -> None:
+    def __init__(
+        self, on: bool | None, read: Callable[[], Awaitable[bool | None]] | None = None
+    ) -> None:
+        """`on` True or False is a value read; None with `read` resolves it when asked, and
+        None alone is a value Daimon does not have (`unknown`)."""
         self._on = on
         self._read = read
+        self._unreadable = on is None and read is None
+
+    @classmethod
+    def unknown(cls, why: str) -> Switch:
+        """A switch whose value Daimon does not have, and why: not On, and not Off either."""
+        log.warning("space_reads.switch_unknown", why=why)
+        return cls(None)
 
     @classmethod
     def of(cls, features: FeatureSnapshot | None) -> Switch:
-        """From a resolved snapshot. None (a hand-built admission) is Off."""
+        """From a resolved snapshot. None (a hand-built admission), and a snapshot without
+        the switch (resolved by a release before it), hold no value: `unknown`."""
         if features is None:
-            return cls(False)
+            return cls.unknown("no feature snapshot")
         found = features.features.get("spaces")
         if found is None:
-            log.warning("space_reads.switch_not_in_snapshot", place=str(features.place.platform))
-            return cls(False)
+            return cls.unknown(f"a {features.place.platform} snapshot without the switch")
         return cls(found.value == "on")
 
     @classmethod
@@ -99,7 +112,7 @@ class Switch:
         """Resolved once, when a read first asks: for a request or job with no snapshot.
         With no `platform`, the workspace's own."""
 
-        async def resolve() -> bool:
+        async def resolve() -> bool | None:
             from daimon.core.features.snapshot import FeaturePlace, resolve_features
             from daimon.core.stores.tenants import get_tenant
 
@@ -109,23 +122,39 @@ class Switch:
                     async with sessions() as session:
                         tenant = await get_tenant(session, tenant_id)
                     if tenant is None:
-                        return False
+                        log.warning("space_reads.switch_unknown", why="no such workspace")
+                        return None
                     where = tenant.platform
                 features = await resolve_features(
                     sessions, settings, FeaturePlace(tenant_id, where), keys=("spaces",)
                 )
             except Exception:  # named boundary: an unreadable switch keeps today's read
                 log.warning("space_reads.switch_read_failed", exc_info=True)
-                return False
-            return cls.of(features)._on is True
+                return None
+            return await cls.of(features).value()
 
         return cls(None, resolve)
 
     async def on(self) -> bool:
-        if self._on is None:
-            assert self._read is not None
-            self._on = await self._read()
-        return self._on
+        """On. A switch that cannot be read is not On."""
+        return await self.state() == "on"
+
+    async def value(self) -> bool | None:
+        """True On, False confirmed Off, None a value Daimon does not have."""
+        state = await self.state()
+        return None if state == "unreadable" else state == "on"
+
+    async def state(self) -> Literal["on", "off", "unreadable"]:
+        """On, confirmed Off (Report only included), or no value (`unknown`, a read that
+        failed): for a reader that must not take a missing value for Off
+        (`daimon.core.signed_room.spaces_room`)."""
+        if self._on is None and self._read is not None:
+            found = await self._read()
+            self._read = None
+            self._on, self._unreadable = found is True, found is None
+        if self._unreadable:
+            return "unreadable"
+        return "on" if self._on else "off"
 
 
 # ---- Places -----------------------------------------------------------------------------------

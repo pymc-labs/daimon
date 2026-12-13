@@ -1276,6 +1276,9 @@ SWITCH_READS: dict[tuple[str, str], str] = {
     ("adapters/mcp/daimon/adapters/mcp/connector_relay.py", "ConnectorRelay._call"): (
         "a relayed connector call"
     ),
+    ("adapters/mcp/daimon/adapters/mcp/identity_relay.py", "build_identity_relay_route.handler"): (
+        "a call relayed to a signed-identity server, read only where it signs a room"
+    ),
     ("adapters/cli/daimon/adapters/cli/run/command.py", "_run_with_defaults"): "a CLI run",
     ("core/daimon/core/long_jobs_ma.py", "ManagedLongJobPort.drive"): "a long job's drive",
     ("core/daimon/core/headless_runner.py", "run_turn_impl"): (

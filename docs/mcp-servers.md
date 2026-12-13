@@ -110,26 +110,27 @@ The token carries these claims:
 | `ws` | `<platform>:<workspace id>` |
 | `sub` | `<platform>:<user id>` of the person who asked |
 | `channel`, `msg` | the channel, thread or DM the asking message is in, and that message |
-| `room` | on Discord, with `channel`: the kind of place the answer goes to |
+| `room` | with `channel`: the kind of place the answer goes to |
 | `routine` | with `"routine_claims": true`: the routine whose run posts to `channel` |
 | `wake` | with `"wake_claims": true`: why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
 | `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
 | `chat` | with `"agent_chat_claims": true`: `agent`, in [an agent chat](unattended.md#an-agent-chat) |
 
-`room` is `dm` for a direct message. In a room it is `contained` or `narrow` as
-[Rooms with outside people](outside-people.md#contained-and-narrow-rooms) defines them,
-and `team` for any other room. Contained wins over narrow, and a room Daimon cannot judge
-is `contained`. Daimon judges the room again on every request, whatever that feature is
-set to.
+Below Spaces On, only Discord calls carry `room`: `dm` in a direct message, `contained` or
+`narrow` as [Rooms with outside people](outside-people.md#contained-and-narrow-rooms)
+defines them, else `team`. Contained wins, and an unjudged room is `contained`. With
+[Spaces](features.md#spaces) On, a `room` other than `contained` needs a Space open there; a
+private thread is `contained` unless the person manages its threads. If Daimon cannot read
+the Spaces setting, `room` is `contained` on every platform.
 
 When Daimon opens a thread for its answer, `room` judges that thread while `channel` stays
-the message's channel; a new public thread reads as its channel. A routine that posts to a
-thread Daimon has not sorted yet, such as an archived one, signs `narrow`.
+the message's channel; a new public thread reads as its channel. A routine posting to a
+thread Daimon has not sorted yet, such as an archived one, signs `narrow`, or `contained`
+with Spaces On.
 
-On a server with `"routine_claims": true`, a routine run that posts
-to a Discord room carries `routine`, that room as `channel`, its `room` and its `owner`
-while that run is live. A DM run needs
+With `"routine_claims": true`, a live routine run posting
+to a Discord room carries `routine`, that room as `channel`, its `room` and its `owner`. A DM run needs
 [`dm_routine_claims`](unattended.md#a-routine-in-its-owners-dm) too. Update all Daimon
 processes together. Agent chat and outsiders name no person.
 
@@ -137,17 +138,16 @@ processes together. Agent chat and outsiders name no person.
 The web app's tool list names no person either.
 <!-- /knowledge -->
 
-On a server with `"wake_claims": true`, Daimon signs `wake` only for these turns:
+With `"wake_claims": true`, Daimon signs `wake` only for these turns:
 
 | Turn | `wake` | Signed with it |
 | --- | --- | --- |
 | A person's turn that is still running | `turn` | `sub`, `channel`, `msg` and `room`, as without the setting |
 | A queued turn that runs in its own thread, or a watch report in the new thread it opened | its reason: `timer`, `watch_fired`, `watch_report`, `job_finished`, `task_handoff`, `private_input_applied`, `github_access_ready` or `confirmed_call` | that thread as `channel`, its `room` judged as for a routine, no `sub` or `msg` |
-| A watch report in its owner's DM, with `dm_routine_claims` too | `watch_report` | the owner as `sub`, their DM as `channel`, `room: dm`, no `msg` |
+| A watch report in its owner's DM, with `dm_routine_claims` too | `watch_report` | their DM as `channel` and its `room`, no `msg`; the owner as `sub` if `dm` |
 | A helper, a timer in a DM or channel, a sender from another organisation | none | what it signs without the setting |
 
-The settings are independent: `wake_claims` allows calls with no new message even with
-`routine_claims` off:
+The settings are independent; `wake_claims` works with `routine_claims` off:
 
 | `routine_claims` | `wake_claims` | Calls with no new message the server can tell apart |
 | --- | --- | --- |

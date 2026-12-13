@@ -21,7 +21,7 @@ import asyncio
 import ssl
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import cast
 
@@ -33,6 +33,7 @@ from daimon.adapters.mcp.tools.watches import callback_watch_terms
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
 from daimon.core.agent_chat_requester import driver_signed_in
 from daimon.core.audience_gate import read_audience_mode
+from daimon.core.call_place import CallPlace, of_routine, of_run, of_turn
 from daimon.core.channel_audience import settled_audience
 from daimon.core.config import SignedIdentityServer, load_watches_settings
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -71,7 +72,8 @@ from daimon.core.mcp_identity import (
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
-from daimon.core.signed_room import SignedRoom, routine_room, turn_room
+from daimon.core.signed_room import SignedRoom, dm_room, routine_room, turn_room
+from daimon.core.space_reads import Switch
 from daimon.core.stores import watches
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.domain import (
@@ -366,6 +368,8 @@ async def _thread_wake(
     person: str,
     platform: str,
     now: datetime,
+    switch: Switch,
+    held: str | None,
 ) -> tuple[ContinuationReason, str, SignedRoom] | None:
     """The reason, thread and room kind of the queued continuation `origin` runs, or None.
 
@@ -376,6 +380,7 @@ async def _thread_wake(
     the new thread its firing made (`stores.watches.watch_seed` rechecks the watch). A turn
     in the channel itself, a DM or channel scope and a helper find none. The room is judged
     as a routine posting there judges it (`routine_room`), never as the turn's own. Reads only.
+    At On it is the Spaces answer for the turn's own place, that same thread.
     """
     thread = origin.thread_id
     if (
@@ -405,11 +410,33 @@ async def _thread_wake(
         "channel_id": thread,
         "parent_channel_id": row.parent_channel_id,
     }
+    at = of_turn(origin, person=origin.account_id, asker_user_id=person, held=held)
     found = await routine_room(
         sessionmaker, tenant_id=tenant_id, platform=platform, destination=destination,
-        person=person, now=now,
+        person=person, now=now, switch=switch, at=at,
     )  # fmt: skip
     return None if found is None else (row.reason, found[0], found[1])
+
+
+def _held_room(claims: Mapping[str, object]) -> str | None:
+    """The room the credential is held to, from the hold Daimon signed in it. A hold that
+    cannot be read was refused before any claim is made."""
+    raw = claims.get(HOLD_CLAIM)
+    return None if raw is None else parse_hold_claim(raw).channel_id
+
+
+def _own_dm(
+    tenant_id: uuid.UUID,
+    *,
+    platform: str,
+    account_id: uuid.UUID,
+    person: str | None,
+    held: str | None,
+) -> CallPlace:
+    """A run's post to the DM of the person the credential is for (a private agent step,
+    a watch report): their own place."""
+    place = of_run(tenant_id, platform=platform, kind="dm", person=account_id, room=None)
+    return replace(place, asker_user_id=person, held=held)
 
 
 async def _running_wake(
@@ -1039,8 +1066,20 @@ def build_identity_relay_route(
             assert tokens is not None
             place = origin_turn_place(origin) if origin is not None else None
             signed_for = person if isinstance(person, str) else None
+            # The room claim's every input is verified: the turn record, the routine or
+            # step row, the credential's person and its signed hold. The switch is read
+            # once for the request, and only where a claim is made.
+            held_room = _held_room(claims)
+            switch = Switch.read(sessionmaker, None, tenant_id=tenant_id, platform=platform or None)
             room = (
-                await turn_room(sessionmaker, origin, person=signed_for, now=now)
+                await turn_room(
+                    sessionmaker,
+                    origin,
+                    person=signed_for,
+                    now=now,
+                    switch=switch,
+                    held=held_room,
+                )
                 if origin is not None and origin.platform_channel_id
                 else None
             )
@@ -1072,6 +1111,8 @@ def build_identity_relay_route(
                         destination=routine_conversation(routine),
                         person=signed_for,
                         now=now,
+                        switch=switch,
+                        at=of_routine(routine, platform=platform, owner=None, held=held_room),
                     )
                     if routine is not None
                     else None
@@ -1108,7 +1149,13 @@ def build_identity_relay_route(
                 # (opened by the fire, never the origin's) and room `dm`. Any check failing
                 # leaves the call as it is without the setting.
                 routine_id, signed_routine = str(binding.routine_id), dm_routine
-                place, room = TurnPlace(channel_id=binding.dm_channel, message_id=None), "dm"
+                place = TurnPlace(channel_id=binding.dm_channel, message_id=None)
+                room = await dm_room(
+                    sessionmaker,
+                    of_routine(dm_routine, platform=platform, owner=account_id, held=held_room),
+                    switch=switch,
+                    now=now,
+                )
             elif (
                 server.routine_claims
                 and origin is None
@@ -1126,6 +1173,8 @@ def build_identity_relay_route(
                     destination=routine_conversation(step.subject),
                     person=signed_for,
                     now=now,
+                    switch=switch,
+                    at=of_routine(step.subject, platform=platform, owner=None, held=held_room),
                 )
                 if destination is not None:
                     signed_step = step
@@ -1140,7 +1189,12 @@ def build_identity_relay_route(
                     and person == binding.owner
                 ):
                     signed_step = step
-                    place, room = TurnPlace(channel_id=binding.dm_channel, message_id=None), "dm"
+                    place = TurnPlace(channel_id=binding.dm_channel, message_id=None)
+                    own = _own_dm(
+                        tenant_id, platform=platform, account_id=account_id, person=person,
+                        held=held_room,
+                    )  # fmt: skip
+                    room = await dm_room(sessionmaker, own, switch=switch, now=now)
             wake: WakeReason | None = None
             if (
                 server.wake_claims
@@ -1165,7 +1219,12 @@ def build_identity_relay_route(
                         account_id=account_id, person=person, platform=platform, now=now,
                     )
                 ):  # fmt: skip
-                    wake, room = "watch_report", "dm"
+                    own = _own_dm(
+                        tenant_id, platform=platform, account_id=account_id, person=person,
+                        held=held_room,
+                    )  # fmt: skip
+                    wake = "watch_report"
+                    room = await dm_room(sessionmaker, own, switch=switch, now=now)
                     place = TurnPlace(channel_id=binding.dm_channel, message_id=None)
                 elif (
                     running := await _thread_wake(
@@ -1176,6 +1235,8 @@ def build_identity_relay_route(
                         person=person,
                         platform=platform,
                         now=now,
+                        switch=switch,
+                        held=held_room,
                     )
                 ) is not None:
                     wake, channel, room = running

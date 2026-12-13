@@ -20,7 +20,12 @@ import pytest
 import yaml
 from daimon.core import spaces
 from daimon.core.access_policy import ChannelRule, room_fact_rules
-from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+from daimon.core.channel_visibility import (
+    DISCORD_ADMINISTRATOR,
+    DISCORD_MANAGE_THREADS,
+    DISCORD_READ_HISTORY,
+    DISCORD_VIEW_CHANNEL,
+)
 from daimon.core.spaces import (
     PATHS,
     WORKSPACE,
@@ -111,6 +116,27 @@ def world(
         "room_facts": dict(room_facts or {}),
         "policy": dict(policy),
     }
+
+
+def with_bits(
+    facts: Mapping[str, Any], room: str, person: str, bits: int, *, view: bool = True
+) -> dict[str, Any]:
+    """`facts` with `person`'s own overwrite in `room` allowing `bits` too, and denying the
+    view with `view=False`."""
+    allow, deny = (VR | bits, 0) if view else (bits, VR)
+    rooms = [
+        {
+            **r,
+            "overwrites": [
+                [o[0], o[1], allow, deny] if o[0] == 1 and o[1] == person else o
+                for o in r["overwrites"]
+            ],
+        }
+        if r["id"] == room
+        else r
+        for r in facts["rooms"]
+    ]
+    return {**facts, "rooms": rooms}
 
 
 def compiled(yaml_spaces: Mapping[str, Any], **kw: Any) -> dict[str, Any]:
@@ -301,6 +327,15 @@ def test_a_workspace_with_no_spaces_keeps_its_one_open_space_on_every_path() -> 
     assert spaces.asker_standing(facts, "m").spaces == (WORKSPACE,)
     assert signed_room_of(facts, Call(ROOM, "m", GENERAL)) == "team"
     assert signed_room_of(stale, Call(ROOM, "m", GENERAL)) == "contained"
+    # The decision keeps the workspace open in a private place on stale facts; the claim a
+    # server trusts does not: stale or missing facts, or a person they do not list, sign
+    # contained on every private path.
+    missing = {k: v for k, v in facts.items() if k not in ("guild", "rooms", "members")}
+    for path in PRIVATE_PATHS:
+        assert signed_room_of(facts, Call(path, "m")) == "dm", path
+        for f, who in ((stale, "m"), (missing, "m"), (facts, "stranger"), (facts, None)):
+            assert decide(f, Call(path, who)).spaces in ((WORKSPACE,), ()), path
+            assert signed_room_of(f, Call(path, who)) == "contained", (path, who)
 
 
 def test_stale_facts_an_unreadable_policy_and_a_missing_hold_mode_fail_closed() -> None:
@@ -366,7 +401,30 @@ def test_threads_follow_their_parent_room() -> None:
     lacking = decide(facts, Call(ROOM, "alice", unseen, parent=SMALL, public_thread=True))
     assert lacking.spaces == ("team",)
     assert decide(facts, Call(ROOM, "alice", unseen, parent=SMALL)).reason == spaces.UNKNOWN_ROOM
-    assert signed_room_of(facts, Call(ROOM, "alice", private)) == "narrow"
+    # Viewing a private thread's parent is not viewing the thread: the facts do not record who
+    # was added to it, so only a person who sees every thread of the room claims it.
+    assert signed_room_of(facts, Call(ROOM, "alice", private, parent=SMALL)) == "contained"
+    assert signed_room_of(facts, Call(ROOM, "alice", public, parent=SMALL)) == "narrow"
+    manages = with_bits(facts, SMALL, "alice", DISCORD_MANAGE_THREADS)
+    assert signed_room_of(manages, Call(ROOM, "alice", private, parent=SMALL)) == "narrow"
+    assert signed_room_of(manages, Call(ROOM, "bob", private, parent=SMALL)) == "contained"
+    assert signed_room_of(manages, Call(ROOM, "alice", public, parent=SMALL)) == "narrow"
+    admin = {**facts, "roles": {**facts["roles"], TEAM_A: DISCORD_ADMINISTRATOR}}
+    assert signed_room_of(admin, Call(ROOM, "bob", private, parent=SMALL)) == "narrow"
+    held = Call(DM, "alice", None, held=private)
+    assert signed_room_of(facts, held) == "contained"
+    assert signed_room_of(manages, held) == "narrow"
+    # Manage Threads with no view of the room views none of its threads.
+    blind = with_bits(manages, SMALL, "alice", DISCORD_MANAGE_THREADS, view=False)
+    assert signed_room_of(blind, Call(ROOM, "alice", private, parent=SMALL)) == "contained"
+    # A thread named under a parent the facts do not record, or with none, claims nothing,
+    # held calls included: a hold on the named parent is not a hold on the thread's room.
+    for parent in (None, GENERAL):
+        assert signed_room_of(facts, Call(ROOM, "alice", private, parent=parent)) == "contained"
+        assert signed_room_of(facts, Call(ROOM, "alice", public, parent=parent)) == "contained"
+    named = Call(ROOM, "alice", public, parent=GENERAL, held=GENERAL)
+    assert signed_room_of(facts, named) == "contained"
+    assert signed_room_of(facts, Call(ROOM, "alice", SMALL, parent=GENERAL)) == "contained"
 
 
 def test_excluded_rooms_and_the_policy_room_rules_limit_chat() -> None:
@@ -417,6 +475,11 @@ def test_signed_room_claims() -> None:
     assert claim("alice", ALUMNI) == "contained"
     assert claim("alice", GENERAL, world(PEOPLE, ROOMS, TEAM_POLICY, fresh=False)) == "contained"
     assert claim("alumnus", None) == "contained"  # a private place with no Space
+    # A member who keeps her role but can no longer view the room claims nothing there.
+    lost = world(PEOPLE, {**ROOMS, GENERAL: ("bob", "ben")}, TEAM_POLICY)
+    assert decide(lost, Call(ROOM, "alice", GENERAL)).spaces == ("team",)
+    assert claim("alice", GENERAL, lost) == "contained"
+    assert claim("bob", GENERAL, lost) == "narrow"  # she still holds the role
 
 
 def test_a_held_call_claims_the_room_it_is_held_to_or_nothing() -> None:
@@ -428,6 +491,11 @@ def test_a_held_call_claims_the_room_it_is_held_to_or_nothing() -> None:
     assert signed_room_of(TEAM, Call(DM, "ben", None, held=SMALL)) == "contained"
     assert signed_room_of(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL)) == "contained"
     assert signed_room_of(TEAM, Call(DM, "alice", None, held=ALUMNI)) == "contained"
+    # Held to a room the person no longer views, or on stale facts.
+    lost = world(PEOPLE, {**ROOMS, SMALL: ("alice",)}, TEAM_POLICY)
+    assert signed_room_of(lost, Call(DM, "bob", None, held=SMALL)) == "contained"
+    stale = world(PEOPLE, ROOMS, TEAM_POLICY, fresh=False)
+    assert signed_room_of(stale, Call(DM, "bob", None, held=GENERAL)) == "contained"
 
 
 # ---- The policy file ---------------------------------------------------------------------------

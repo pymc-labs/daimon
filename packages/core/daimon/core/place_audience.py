@@ -83,6 +83,19 @@ async def place_decision(
     return PlaceDecision(spaces.decide(facts, place.spaces_call(asker, reads)), rev, generation)
 
 
+async def signed_room_at(
+    sessions: async_sessionmaker[AsyncSession], place: CallPlace, *, now: datetime | None = None
+) -> spaces.SignedRoomClaim:
+    """The signed `room` claim of a call at `place` (`spaces.signed_room_of`), decided on
+    the facts `place_decision` reads, so the claim and the decision agree. A policy that
+    cannot be read signs `contained`, which names no Space."""
+    now = now or datetime.now(UTC)
+    facts, _, _ = await place_facts(sessions, place, now=now)
+    if facts is None:
+        return "contained"
+    return spaces.signed_room_of(facts, place.spaces_call(facts["asker"].get("discord")))
+
+
 async def place_facts(
     sessions: async_sessionmaker[AsyncSession],
     place: CallPlace,
@@ -162,4 +175,4 @@ async def _asker_discord(session: AsyncSession, place: CallPlace) -> str | None:
     )
 
 
-__all__ = ["PlaceDecision", "decide_place", "place_decision", "place_facts"]
+__all__ = ["PlaceDecision", "decide_place", "place_decision", "place_facts", "signed_room_at"]

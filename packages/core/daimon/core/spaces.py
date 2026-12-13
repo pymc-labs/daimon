@@ -77,6 +77,7 @@ from daimon.core.authz import Action, OwnDmRead, Subject, authorize
 from daimon.core.authz import Place as AuthzPlace
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
+    DISCORD_MANAGE_THREADS,
     DISCORD_READ_HISTORY,
     DISCORD_VIEW_CHANNEL,
     DiscordMember,
@@ -649,6 +650,18 @@ class _Facts:
     def viewers(self, channel: str) -> tuple[str, ...]:
         return tuple(sorted(u for u, p in self.people.items() if self.bits(p, channel) & _VIEW))
 
+    def sees_private_threads(self, person: DiscordMember, channel: str) -> bool:
+        """Whether the person views every private thread of `channel`'s room: Manage Threads
+        there, or an administrator. Who was added to one private thread is not in the facts,
+        so a thread's own members are not known from them."""
+        base = discord_base_permissions(person, guild_id=self.guild_id, role_permissions=self.roles)
+        held = discord_channel_permissions(
+            person, guild_id=self.guild_id, base_permissions=base, overwrites=self.rooms[channel]
+        )
+        return bool(held & DISCORD_ADMINISTRATOR) or (
+            bool(held & _VIEW) and bool(held & DISCORD_MANAGE_THREADS)
+        )
+
     def here(self, channel: str) -> str:
         """The room a channel belongs to: a thread's parent, or the channel itself."""
         kind, parent = self.meta[channel]
@@ -1063,24 +1076,38 @@ def signed_room_of(facts: Mapping[str, Any], call: Call) -> SignedRoomClaim:
     call's claim is its held room's.
 
     - `dm`: a private place where `decide` opened a Space.
-    - `contained`: no Space is open here: a refused held call, stale facts, an unknown
-      channel, an outside, ambiguous or guest-only room, or a private place with no Space.
-    - `narrow`: a private thread, or a room some of the Space's members cannot view while
-      every viewer is a member.
+    - `contained`: no Space is open here: a refused held call, stale or missing facts, a
+      person the facts do not list, an unknown channel, a thread named under a parent the
+      facts do not record, a room the person cannot view, a private thread the facts do not
+      show the person in, an outside, ambiguous or guest-only room, or a private place with
+      no Space.
+    - `narrow`: a private thread of a person who manages its room's threads, or a room
+      some of the Space's members cannot view while every viewer is a member.
     - `team`: any other room a Space is open in, a room with guests included.
+
+    A remote server trusts the claim, so it asks more than `decide`: fresh facts that list
+    the person, in a private place too (where `decide` keeps a workspace that names no
+    Space open on stale facts), a thread under the parent they record, and a room the
+    person still views. Viewing a private thread's parent is not viewing the thread, and the
+    facts do not record who was added to one, so a private thread claims more than
+    `contained` only for a person who views every thread there (`sees_private_threads`).
+    These checks are here, not in `decide`, so no other reader of the decision changes.
     """
     found = decide(facts, call)
     if not found.spaces or found.place not in ("private", "space"):
+        return "contained"
+    f = _fresh(facts)
+    asker = call.asker_discord
+    if f is None or asker is None or asker not in f.people or not _parent_agrees(f, call):
         return "contained"
     if found.place == "private":
         return "dm"
     held = call.held is not None and call.held not in (call.channel, call.parent)
     channel = call.held if held else call.channel
-    f = _fresh(facts)
-    if f is None or channel is None or channel not in f.meta:
+    if channel is None or channel not in f.rooms or asker not in f.viewers(f.here(channel)):
         return "contained"
     if f.meta[channel][0] == _PRIVATE_THREAD:
-        return "narrow"
+        return "narrow" if f.sees_private_threads(f.people[asker], channel) else "contained"
     pol = _policy(facts)
     sp = None if pol is None else pol.spaces.get(found.spaces[0])
     if sp is None:
@@ -1090,6 +1117,15 @@ def signed_room_of(facts: Mapping[str, Any], call: Call) -> SignedRoomClaim:
         return "team"
     holders = {u for u, p in f.people.items() if p.role_ids & sp.members}
     return "narrow" if holders and not holders <= viewers else "team"
+
+
+def _parent_agrees(f: _Facts, call: Call) -> bool:
+    """The call's thread sits under the parent the facts record, and a room is named with no
+    parent. A channel the facts lack is left to the caller, which signs it `contained`."""
+    if call.channel is None or call.channel not in f.meta:
+        return True
+    kind, recorded = f.meta[call.channel]
+    return call.parent == recorded if kind in _THREADS else call.parent is None
 
 
 @dataclass(frozen=True)
