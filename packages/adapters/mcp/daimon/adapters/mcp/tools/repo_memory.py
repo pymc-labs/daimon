@@ -18,7 +18,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import readers_limited_at
 from daimon.core.repo_memory import MemoryOrigin, new_entry
 from daimon.core.stores.github_access import AuthorizedRepo
-from daimon.core.stores.github_connect import requester_linked_github_user_id
+from daimon.core.stores.github_links import signed_in_github_user_id
 from daimon.core.stores.repo_memory import delete_entry, get_entry, list_entries, save_entry
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -86,7 +86,7 @@ async def resolve_repo(
     if target is None:
         raise ToolError("That repository is outside this agent's active GitHub grants.")
     async with runtime.session_factory() as session:
-        user_id = await requester_linked_github_user_id(session, account_id=auth.account_id)
+        user_id = await signed_in_github_user_id(session, account_id=auth.account_id)
     config = runtime.settings.github_app
     if (
         user_id is None
@@ -94,7 +94,10 @@ async def resolve_repo(
         or not config.client_id
         or not config.client_secret
     ):
-        raise ToolError("Reading another repository requires your linked GitHub read access.")
+        raise ToolError(
+            "Reading another repository needs your own GitHub sign-in with read access to it."
+            " Sign in with GitHub, then ask again."
+        )
     async with httpx.AsyncClient() as client:
         permissions = await linked_permissions(
             runtime.session_factory,

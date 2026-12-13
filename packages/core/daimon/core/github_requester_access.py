@@ -95,40 +95,15 @@ class PermissionCache:
                 del self._entries[key]
 
 
-async def list_github_pages(
-    client: httpx.AsyncClient,
-    path: str,
-    token: str,
-    key: str,
-    *,
-    params: Mapping[str, str] | None = None,
-) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
-    page = 1
-    while True:
-        response = await client.get(
-            f"https://api.github.com{path}",
-            params={**(params or {}), "per_page": 100, "page": page},
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-        )
-        response.raise_for_status()
-        body: object = response.json()
-        if isinstance(body, dict):
-            parsed = TypeAdapter(dict[str, object]).validate_python(body)
-            body = parsed[key]
-        batch = TypeAdapter(list[dict[str, object]]).validate_python(body)
-        rows.extend(batch)
-        if len(batch) < 100:
-            return rows
-        page += 1
-
-
 async def requester_permissions(
     client: httpx.AsyncClient,
     *,
     token: str,
     installation_id: int,
 ) -> dict[int, Access]:
+    # Imported here: the connect flow reaches the session code, which imports this module.
+    from daimon.core.github_connect_flow import list_github_pages
+
     rows = await list_github_pages(
         client, f"/user/installations/{installation_id}/repositories", token, "repositories"
     )

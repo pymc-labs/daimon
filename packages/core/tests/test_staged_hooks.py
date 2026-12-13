@@ -2,9 +2,10 @@
 
 `switch_on` is the one test: Report only (`shadow`) counts as Off. The hooks are the key
 home (`key_home`), the signed `room` claim (`signed_room`), the tools of an integration
-with no key in reach (`FeatureSnapshot.integrations_saved`), and the integration table's
-names and writes (`integration_registry`). The MCP packs and the scheduler loops have
-their own tests in their adapters.
+with no key in reach (`FeatureSnapshot.integrations_saved`), the integration table's
+names and writes (`integration_registry`), and who is linked to GitHub
+(`stores.github_links`). The MCP packs and the scheduler loops have their own tests in
+their adapters.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Any
 
 import pytest
 from daimon.core import integration_registry, key_home, space_access, spaces, tool_safety
-from daimon.core._models import AgentMcpCredential, FeatureValue
+from daimon.core._models import AccountExternalId, AgentMcpCredential, FeatureValue
 from daimon.core.features.model_input import SessionToolset
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.features.staged import STAGED_SWITCHES, StagedSwitch, switch_on
@@ -28,8 +29,9 @@ from daimon.core.key_home import KeyAsk, KeyHome, KeyPlace, NoKey, SavedKey
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.signed_room import SignedRoom, routine_room
 from daimon.core.staged_tools.builtin_integrations import BUILTIN_INTEGRATION_TOOLS
+from daimon.core.stores import github_links
 from daimon.core.stores.agent_tool_rules import AgentToolRule
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -288,6 +290,31 @@ async def test_a_signed_room_is_the_spaces_answer_only_where_spaces_is_on(
     await _set(db_session, tenant, "spaces", "on")
     await db_session.commit()
     assert await room() == ("C1", "team")
+
+
+async def test_who_is_linked_to_github_is_read_from_the_identity_home_only_where_the_switch_is_on(
+    db_session: AsyncSession,
+) -> None:
+    """An imported tie with no sign-in is the one link only the identity home holds, so the
+    answer shows which home was read."""
+    for value in ("off", "shadow", "on"):
+        row = await make_tenant(db_session, workspace_id=f"gh-{value}")
+        tenant, account = row.id, (await make_account(db_session, tenant=row)).id
+        number = {"off": 61, "shadow": 62, "on": 63}[value]
+        db_session.add(
+            AccountExternalId(
+                tenant_id=tenant,
+                account_id=account,
+                kind="github",
+                value=str(number),
+                label="imported",
+                how="imported",
+            )
+        )
+        await _set(db_session, tenant, "github_user_access", value)
+        found = await github_links.linked_github_identity(db_session, account_id=account)
+        assert found == (number if value == "on" else None), value
+        assert await github_links.account_link_status(db_session, account_id=account) is None
 
 
 async def test_an_integration_with_no_key_in_reach_offers_no_tools_where_the_switch_is_on(

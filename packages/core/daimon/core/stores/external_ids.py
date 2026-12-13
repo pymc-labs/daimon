@@ -4,10 +4,14 @@ One home in two states. `account_external_ids` holds a tie to a Daimon account, 
 kind. `pending_identity_links` holds a tie made for a chat user with no account yet (an
 admin's or an import's); `apply_pending` moves it once their account exists.
 
-Nothing reads these tables in place of `github_user_links` and `account_github_links` yet:
-those stay the GitHub links' home. Migration `0257_copy_github_links` copied each link
-without its tokens, every removal of an old link removes its copy (`remove_github_ties`),
-and `copy_github_links` carries everything, tokens included, when the homes switch.
+A GitHub link's sign-in, its sealed tokens, lives in `github_user_links` alone until the
+release that drops that table. Its identity (the GitHub account's number and login, how and
+from which chat account it was made, its status and link generation) is also kept here, in
+the account's `github` tie: `stores.github_links` reads who is linked from it where the
+`github_user_access` switch is On, and writes it there (`sync_github_identities`).
+Migration `0257_copy_github_links` copied each link without its tokens, every removal of an
+old link removes its copy (`remove_github_ties`), and `copy_github_links` carries
+everything, tokens included, once, in the release that drops the old tables.
 
 Every function runs in the caller's session and transaction.
 """
@@ -22,8 +26,9 @@ from datetime import datetime
 from typing import Any, Final, cast
 
 from daimon.core._models import AccountExternalId, PendingIdentityLink
-from sqlalchemy import CursorResult, Select, delete, func, select, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import CursorResult, Select, bindparam, delete, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY, insert
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 EMAIL: Final = "email"
@@ -391,11 +396,11 @@ async def copy_github_links(session: AsyncSession) -> int:
     `github` tie whose old link is gone, except one the import made (`IMPORTED`): that one
     never had an old link.
 
-    It also brings the sealed tokens and their expiry, which the migration's copy left out:
-    run it in the change that makes this table the GitHub links' home, at the moment the
-    homes switch, while the old tables are still the ones written and after the last release
-    that writes only them has stopped. Running it again changes nothing. How many ties it
-    added, changed or removed."""
+    It also brings the sealed tokens and their expiry, which the migration's copy and
+    `sync_github_identities` leave out. Nothing calls it while Daimon runs: the release that
+    drops the old tables runs it once, after the last release that writes only them has
+    stopped, so no refresh can rotate a token it has not copied. Running it again changes
+    nothing. How many ties it added, changed or removed."""
     changed = await session.execute(
         text(
             """
@@ -449,6 +454,70 @@ async def copy_github_links(session: AsyncSession) -> int:
             )
             """
         ),
+        {"imported": IMPORTED},
+    )
+    return cast(CursorResult[Any], changed).rowcount + cast(CursorResult[Any], gone).rowcount
+
+
+async def sync_github_identities(
+    session: AsyncSession, *, account_ids: Collection[uuid.UUID]
+) -> int:
+    """Make the `github` tie of each of `account_ids` carry its link's identity as
+    `account_github_links` and `github_user_links` hold it: the GitHub account's number and
+    login, how and from which chat account it was made, when, its status and link generation.
+    Never a token or the token generation: those stay in `github_user_links`. An account with
+    no old link loses a tie it made by signing in, and keeps an imported one (`IMPORTED`).
+    How many ties it added, changed or removed.
+
+    It locks the ties it writes and, for a new tie, its account and workspace rows (key
+    share, the foreign keys' check), and waits on a tie another transaction is adding:
+    `stores.github_links` runs it in a savepoint that gives up rather than wait."""
+    if not account_ids:
+        return 0
+    ids = bindparam("ids", sorted(set(account_ids)), type_=ARRAY(PG_UUID(as_uuid=True)))
+    changed = await session.execute(
+        text(
+            """
+            INSERT INTO account_external_ids (
+                tenant_id, account_id, kind, value, label, how, platform, platform_user_id,
+                status, link_generation, made_at
+            )
+            SELECT a.tenant_id, l.account_id, 'github', u.github_user_id::text, u.login,
+                l.verified_via, l.platform, l.platform_user_id, u.status, u.link_generation,
+                l.linked_at
+            FROM account_github_links l
+            JOIN github_user_links u ON u.github_user_id = l.github_user_id
+            JOIN accounts a ON a.id = l.account_id
+            WHERE l.account_id = ANY(:ids)
+            ORDER BY l.account_id
+            ON CONFLICT (account_id, kind) DO UPDATE SET
+                value = excluded.value, label = excluded.label, how = excluded.how,
+                platform = excluded.platform, platform_user_id = excluded.platform_user_id,
+                status = excluded.status, link_generation = excluded.link_generation,
+                made_at = excluded.made_at
+            WHERE (
+                account_external_ids.value, account_external_ids.label, account_external_ids.how,
+                account_external_ids.platform, account_external_ids.platform_user_id,
+                account_external_ids.status, account_external_ids.link_generation,
+                account_external_ids.made_at
+            ) IS DISTINCT FROM (
+                excluded.value, excluded.label, excluded.how, excluded.platform,
+                excluded.platform_user_id, excluded.status, excluded.link_generation,
+                excluded.made_at
+            )
+            """
+        ).bindparams(ids),
+    )
+    gone = await session.execute(
+        text(
+            """
+            DELETE FROM account_external_ids e
+            WHERE e.kind = 'github' AND e.how <> :imported AND e.account_id = ANY(:ids)
+              AND NOT EXISTS (
+                SELECT 1 FROM account_github_links l WHERE l.account_id = e.account_id
+              )
+            """
+        ).bindparams(ids),
         {"imported": IMPORTED},
     )
     return cast(CursorResult[Any], changed).rowcount + cast(CursorResult[Any], gone).rowcount

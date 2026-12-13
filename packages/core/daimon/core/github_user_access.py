@@ -35,6 +35,7 @@ import httpx
 import structlog
 from daimon.core.github_app_auth import build_app_jwt, mint_installation_listing_token
 from daimon.core.github_rate_limit import is_rate_limit_response, rate_limit_retry_after
+from daimon.core.stores import github_links
 from daimon.core.stores import github_user_access as store
 from daimon.core.stores.github_user_access import DueAnswer, Level, Visibility
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -364,21 +365,31 @@ def _http() -> httpx.AsyncClient:
 async def refresh_workspace(
     session: AsyncSession, settings: Settings, tenant_id: uuid.UUID
 ) -> None:
-    """Bring one workspace's cached GitHub access up to date, in the transaction it is given.
-    Nothing to do where Daimon has no GitHub App."""
+    """Bring one workspace's cached GitHub access up to date, in the transaction it is given,
+    then bring its people's GitHub link ties in line (`github_links.sync_workspace`): last,
+    so what that writes is held only until the pass commits. It skips an account rather than
+    wait more than `github_links.TIE_WAIT` on a lock. No access to ask about where Daimon
+    has no GitHub App."""
     app = settings.github_app
-    if app.app_id is None or app.private_key is None:
-        return
-    now = datetime.now(UTC)
-    async with _http() as http:
-        done = await refresh(session, tenant_id, GitHub(http, app, now=now), now=now)
-    _log.info(
-        "github_user_access.refresh",
-        tenant_id=str(tenant_id),
-        written=done.written,
-        unchanged=done.unchanged,
-        failed=done.failed,
-        renamed=done.renamed,
-        forgotten=done.forgotten,
-        stopped=done.stopped,
-    )
+    if app.app_id is not None and app.private_key is not None:
+        now = datetime.now(UTC)
+        async with _http() as http:
+            done = await refresh(session, tenant_id, GitHub(http, app, now=now), now=now)
+        _log.info(
+            "github_user_access.refresh",
+            tenant_id=str(tenant_id),
+            written=done.written,
+            unchanged=done.unchanged,
+            failed=done.failed,
+            renamed=done.renamed,
+            forgotten=done.forgotten,
+            stopped=done.stopped,
+        )
+    written, skipped = await github_links.sync_workspace(session, tenant_id=tenant_id)
+    if written or skipped:
+        _log.info(
+            "github_user_access.link_ties",
+            tenant_id=str(tenant_id),
+            written=written,
+            skipped=skipped,
+        )

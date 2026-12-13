@@ -12,8 +12,6 @@ from datetime import datetime
 from typing import Any, cast
 
 from daimon.core._models import (
-    Account,
-    AccountGitHubLink,
     AgentFile,
     AgentGitHubGrant,
     ChannelConfig,
@@ -208,13 +206,7 @@ async def delete_tenant(
 
     Raises StoreError when the tenant does not exist.
     """
-    github_user_ids = set(
-        await session.scalars(
-            select(AccountGitHubLink.github_user_id)
-            .join(Account, Account.id == AccountGitHubLink.account_id)
-            .where(Account.tenant_id == tenant_id)
-        )
-    )
+    github_user_ids = await github_links_store.workspace_github_users(session, tenant_id=tenant_id)
     tenant = await session.get(Tenant, tenant_id)
     if tenant is not None and tenant.platform == "slack":
         # Tokens are keyed by Slack team, not tenant, so no cascade reaches them.

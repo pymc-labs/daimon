@@ -13,7 +13,6 @@ from typing import Any, Literal, cast
 from cryptography.fernet import MultiFernet
 from daimon.core._models import (
     Account,
-    AccountGitHubLink,
     AgentGitHubGrant,
     AgentGitHubGrantDraft,
     CliPrincipal,
@@ -747,14 +746,6 @@ async def bind_discord_connect_click(
     row.origin_followup_expires_at = followup_expires_at
     await session.flush()
     return intent.encrypted_token, intent.agent_name
-
-
-async def requester_linked_github_user_id(
-    session: AsyncSession, *, account_id: uuid.UUID
-) -> int | None:
-    return await session.scalar(
-        select(AccountGitHubLink.github_user_id).where(AccountGitHubLink.account_id == account_id)
-    )
 
 
 async def expire_pending_invitation(
