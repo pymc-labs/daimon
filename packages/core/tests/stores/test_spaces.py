@@ -12,7 +12,7 @@ from daimon.core.stores import spaces as store
 from daimon.core.stores.space_release import AGENT_KEY_LEVEL, SPACE_KEY_LEVEL, ReleaseTooOld
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 
@@ -106,3 +106,56 @@ async def test_a_process_below_the_floor_refuses_and_the_drop_sees_who_is_runnin
             db_session, process="mcp@host:3", release="r1", level=AGENT_KEY_LEVEL
         )
     assert refused.value.floor == SPACE_KEY_LEVEL
+
+
+async def test_writing_named_pins_locks_each_room_it_pins_or_unpins(
+    db_session: AsyncSession, db_committing_engine: AsyncEngine
+) -> None:
+    """`put_named_spaces` holds every room pinned to a named Space now and every room it
+    pins (`space_lock_rooms`, migration `0263_named_space_pins_stay`) until it commits, so an
+    agent pin change on one of them waits on nothing and leaves it alone. Needs a test
+    database at that migration."""
+    tenant = await make_tenant(db_session)
+    north = store.named_space_id(tenant.id, "north")
+    db_session.add(Space(id=north, tenant_id=tenant.id, kind="space", label="north"))
+    await db_session.flush()
+    db_session.add(SpaceRoom(tenant_id=tenant.id, channel_id="20", space_id=north))
+    await db_session.flush()
+    await store.put_named_spaces(db_session, tenant_id=tenant.id, rooms={"north": ("21",)})
+
+    async def free(room: str) -> bool:
+        async with db_committing_engine.connect() as other:
+            return bool(
+                await other.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(space_room_key(:t, :r))"),
+                    {"t": tenant.id, "r": room},
+                )
+            )
+
+    assert not await free("20"), "unpinned by this write"
+    assert not await free("21"), "pinned by this write"
+    assert await free("22"), "untouched"
+
+
+async def test_a_room_put_in_a_room_set_before_the_lock_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    """The caller checked the rooms before `put_named_spaces` locked them; it looks again."""
+    tenant = await make_tenant(db_session)
+    kept = store.room_set_id(tenant.id, "helper")
+    db_session.add(
+        Space(
+            id=kept,
+            tenant_id=tenant.id,
+            kind="room_set",
+            label="rooms of helper",
+            pinned_agent_name="helper",
+        )
+    )
+    await db_session.flush()
+    db_session.add(SpaceRoom(tenant_id=tenant.id, channel_id="30", space_id=kept))
+    await db_session.flush()
+    with pytest.raises(store.RoomKeptForAgent, match="room 30 is kept for the agent 'helper'"):
+        await store.put_named_spaces(db_session, tenant_id=tenant.id, rooms={"north": ("30",)})
+    ids = await store.space_ids(db_session, tenant_id=tenant.id)
+    assert ids.named == {} and ids.pinned == {"30": kept}

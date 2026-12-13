@@ -5,7 +5,8 @@ Every workspace has one `workspace` Space, made with it. A room set is the Space
 an agent pinned to rooms; a `space` is one the access policy names. Rows keyed by a Space
 name it in `space_id` beside their agent while both keys live; triggers from migration
 `0258_spaces_stage_a` keep the two in step. Nothing reads these by Space while the `spaces`
-switch is Off. `space_rows` reads what a Space holds for `daimon.core.space_access`.
+switch is Off. `space_rows` reads what a Space holds for `daimon.core.space_access`;
+`put_named_spaces` writes the Spaces an access policy names, for `daimon spaces apply`.
 
 Callers own the transaction.
 """
@@ -14,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final, Literal, cast
@@ -23,13 +24,16 @@ from daimon.core._models import (
     AgentGitHubGrant,
     AgentMcpCredential,
     AgentToolRuleRecord,
+    ChannelConfig,
     ConnectorToken,
     Space,
     SpaceRoom,
     SpaceStatus,
     SpaceSwitchDecision,
+    TenantGitHubRepo,
 )
-from sqlalchemy import and_, or_, select
+from daimon.core.errors import StoreError
+from sqlalchemy import and_, delete, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -90,6 +94,123 @@ async def space_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> SpaceIds:
         select(SpaceRoom.channel_id, SpaceRoom.space_id).where(SpaceRoom.tenant_id == tenant_id)
     )
     return SpaceIds(workspace, named, {r.channel_id: r.space_id for r in rooms})
+
+
+def named_space_id(tenant_id: uuid.UUID, name: str) -> uuid.UUID:
+    """The id of the Space the access policy names `name` in a workspace."""
+    return _md5_uuid(f"space:{tenant_id}:name:{name}")
+
+
+@dataclass(frozen=True)
+class Pin:
+    """A room kept in a Space of its own: which kind of Space, and its name."""
+
+    kind: Literal["space", "room_set"]
+    label: str
+
+
+async def room_pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, Pin]:
+    """Each room kept in a Space of its own, by room."""
+    rows = await session.execute(
+        select(SpaceRoom.channel_id, Space.kind, Space.label, Space.pinned_agent_name)
+        .join(Space, Space.id == SpaceRoom.space_id)
+        .where(SpaceRoom.tenant_id == tenant_id)
+    )
+    return {
+        r.channel_id: Pin("space", r.label)
+        if r.kind == "space"
+        else Pin("room_set", r.pinned_agent_name or r.label)
+        for r in rows
+    }
+
+
+async def agent_pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, str]:
+    """Each room an agent is pinned to (`channel_config`), by room: that agent's name. A
+    room pinned to a named Space keeps that pin whatever its agent pin says (migration
+    `0263_named_space_pins_stay`), so `daimon spaces check` reads both to find the rooms
+    pinned to two things."""
+    rows = await session.execute(
+        select(ChannelConfig.channel_id, ChannelConfig.agent_name).where(
+            ChannelConfig.tenant_id == tenant_id, ChannelConfig.agent_name.is_not(None)
+        )
+    )
+    return {r.channel_id: r.agent_name for r in rows}
+
+
+class RoomKeptForAgent(StoreError):
+    """A room `put_named_spaces` would pin to a named Space is kept in an agent's room set."""
+
+    def __init__(self, room: str, agent: str) -> None:
+        super().__init__(f"room {room} is kept for the agent {agent!r}")
+        self.room, self.agent = room, agent
+
+
+async def lock_rooms(
+    session: AsyncSession, *, tenant_id: uuid.UUID, rooms: Collection[str]
+) -> None:
+    """Hold each room's pin for the rest of the transaction (`space_lock_rooms`, migration
+    `0263_named_space_pins_stay`): a writer of named pins takes every room it pins or unpins,
+    once, before it writes. An agent pin change on a held room leaves the room alone and
+    marks the workspace stale instead of waiting, so the two never deadlock."""
+    await session.execute(
+        text("SELECT space_lock_rooms(:tenant_id, :rooms)"),
+        {"tenant_id": tenant_id, "rooms": sorted(set(rooms))},
+    )
+
+
+async def put_named_spaces(
+    session: AsyncSession, *, tenant_id: uuid.UUID, rooms: Mapping[str, Collection[str]]
+) -> None:
+    """Make the workspace's named Spaces what the access policy says: a row for each name in
+    `rooms`, with exactly its pinned rooms. A Space no longer named keeps its row and what is
+    kept in it, but no room.
+
+    It first locks every room pinned to a named Space now and every room in `rooms`
+    (`lock_rooms`), then reads again who holds each room it will pin: a room kept in an
+    agent's room set raises `RoomKeptForAgent`, since pinning it would move it out of that
+    set. The caller's earlier check of the same ran before the lock."""
+    named = select(Space.id).where(Space.tenant_id == tenant_id, Space.kind == "space")
+    held = await session.scalars(
+        select(SpaceRoom.channel_id).where(
+            SpaceRoom.tenant_id == tenant_id, SpaceRoom.space_id.in_(named)
+        )
+    )
+    wanted = {room for kept in rooms.values() for room in kept}
+    await lock_rooms(session, tenant_id=tenant_id, rooms={*held, *wanted})
+    pins = await room_pins(session, tenant_id=tenant_id)
+    for room in sorted(wanted):
+        pin = pins.get(room)
+        if pin is not None and pin.kind == "room_set":
+            raise RoomKeptForAgent(room, pin.label)
+    for name in rooms:
+        await session.execute(
+            insert(Space)
+            .values(
+                id=named_space_id(tenant_id, name), tenant_id=tenant_id, kind="space", label=name
+            )
+            .on_conflict_do_nothing(index_elements=[Space.id])
+        )
+    await session.execute(
+        delete(SpaceRoom).where(SpaceRoom.tenant_id == tenant_id, SpaceRoom.space_id.in_(named))
+    )
+    values = [
+        {"tenant_id": tenant_id, "channel_id": room, "space_id": named_space_id(tenant_id, name)}
+        for name, kept in rooms.items()
+        for room in kept
+    ]
+    if values:
+        await session.execute(insert(SpaceRoom).values(values))
+    await session.flush()
+
+
+async def connected_repo_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, int]:
+    """The workspace's connected GitHub repositories: `owner/name` to its repository id."""
+    rows = await session.execute(
+        select(TenantGitHubRepo.repo_full_name, TenantGitHubRepo.repo_id).where(
+            TenantGitHubRepo.tenant_id == tenant_id, TenantGitHubRepo.status == "active"
+        )
+    )
+    return {r.repo_full_name: r.repo_id for r in rows}
 
 
 # ---- What a Space holds, read by Space and never by agent -----------------------------------
