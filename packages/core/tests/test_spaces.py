@@ -341,6 +341,22 @@ def test_a_held_call_shows_only_in_the_own_place_of_someone_who_views_the_room()
     assert decide(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL)).reason == spaces.HELD_ELSEWHERE
 
 
+def test_a_space_room_reads_rooms_its_viewers_read_whole_but_never_another_pinned_space() -> None:
+    """Chat follows Discord's read rule: a room outside pinned Spaces that every viewer reads
+    whole is read, outside viewers and all; a pinned room of another Space never is."""
+    rooms = {
+        **ROOMS,
+        ALUMNI: ("alice", "bob", "ben", "alumnus"),
+        ACME_ROOM: ("alice", "bob", "ben", "acme_u"),
+    }
+    facts = world(PEOPLE, rooms, TEAM_POLICY)
+    got = ask(facts, "alice", GENERAL)
+    assert (got.spaces, got.reason) == (("team",), spaces.IN_SPACE)
+    assert key(ALUMNI) in got.chat_rooms, "an unassigned room every viewer reads whole"
+    assert key(ACME_ROOM) not in got.chat_rooms, "a pinned room of another Space"
+    assert ask(facts, "alice", ACME_ROOM).chat_rooms == (key(ACME_ROOM),), "fenced both ways"
+
+
 def test_threads_follow_their_parent_room() -> None:
     public, private = "730000000000000001", "730000000000000002"
     facts = world(PEOPLE, ROOMS, TEAM_POLICY, threads={public: (SMALL, 11), private: (SMALL, 12)})
@@ -400,6 +416,18 @@ def test_signed_room_claims() -> None:
     assert claim("alice", ACME_ROOM) == "team"
     assert claim("alice", ALUMNI) == "contained"
     assert claim("alice", GENERAL, world(PEOPLE, ROOMS, TEAM_POLICY, fresh=False)) == "contained"
+    assert claim("alumnus", None) == "contained"  # a private place with no Space
+
+
+def test_a_held_call_claims_the_room_it_is_held_to_or_nothing() -> None:
+    # Held and allowed: the held room's claim, never the private place's.
+    assert signed_room_of(TEAM, Call(DM, "bob", None, held=SMALL)) == "narrow"
+    assert signed_room_of(TEAM, Call(DM, "bob", None, held=GENERAL)) == "team"
+    assert signed_room_of(TEAM, Call(WEB, "alice", None, held=ACME_ROOM)) == "team"
+    # Held and refused, from a DM by someone who cannot view the room, or from another room.
+    assert signed_room_of(TEAM, Call(DM, "ben", None, held=SMALL)) == "contained"
+    assert signed_room_of(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL)) == "contained"
+    assert signed_room_of(TEAM, Call(DM, "alice", None, held=ALUMNI)) == "contained"
 
 
 # ---- The policy file ---------------------------------------------------------------------------

@@ -34,6 +34,11 @@ what the Spaces open. Four outcomes:
    unreadable policy, a room Daimon has no facts for, a viewer from outside, more than one
    matching Space, and a guest who asks all land here.
 
+Chat follows Discord's own read rule. A room of a Space without rooms reads every room
+outside pinned Spaces that the asker and all its viewers read whole, even a room with outside
+viewers of its own. Pinned Spaces are fenced both ways: their rooms read only their own Space's
+rooms, and no other room or Space reads them.
+
 The facts snapshot is a JSON object, read in one database snapshot:
 
 - `now`: ISO time; `state`: `{"complete": bool, "fresh_until": ISO time | null}`.
@@ -1056,28 +1061,33 @@ SignedRoomClaim = Literal["dm", "team", "narrow", "contained"]
 
 
 def signed_room_of(facts: Mapping[str, Any], call: Call) -> SignedRoomClaim:
-    """The `room` claim of a signed MCP call.
+    """The `room` claim of a signed MCP call, from the place `decide` judged it in: a held
+    call's claim is its held room's.
 
-    - `dm`: a private place.
-    - `contained`: no Space is open here, the facts are stale, or the channel is unknown.
+    - `dm`: a private place where `decide` opened a Space.
+    - `contained`: no Space is open here: a refused held call, stale facts, an unknown
+      channel, an outside, ambiguous or guest-only room, or a private place with no Space.
     - `narrow`: a private thread, or a room some of the Space's members cannot view while
       every viewer is a member.
     - `team`: any other room a Space is open in, a room with guests included.
     """
-    row = PATHS.get(call.path)
-    if row is not None and row.kind == "private":
-        return "dm"
-    open_here = matched_spaces(facts, call)
-    f = _fresh(facts)
-    if not open_here or f is None or call.channel is None or call.channel not in f.meta:
+    found = decide(facts, call)
+    if not found.spaces or found.place not in ("private", "space"):
         return "contained"
-    if f.meta[call.channel][0] == _PRIVATE_THREAD:
+    if found.place == "private":
+        return "dm"
+    held = call.held is not None and call.held not in (call.channel, call.parent)
+    channel = call.held if held else call.channel
+    f = _fresh(facts)
+    if f is None or channel is None or channel not in f.meta:
+        return "contained"
+    if f.meta[channel][0] == _PRIVATE_THREAD:
         return "narrow"
     pol = _policy(facts)
-    sp = None if pol is None else pol.spaces.get(open_here[0])
+    sp = None if pol is None else pol.spaces.get(found.spaces[0])
     if sp is None:
         return "team"
-    viewers = set(f.viewers(f.here(call.channel)))
+    viewers = set(f.viewers(f.here(channel)))
     if any(not (f.people[u].role_ids & sp.members) for u in viewers):
         return "team"
     holders = {u for u, p in f.people.items() if p.role_ids & sp.members}
