@@ -34,6 +34,8 @@ FILES: dict[str, str] = {
     ".gitignore": "tooling",
     ".pre-commit-config.yaml": "tooling",
     "azure.yaml": "repo",
+    "Makefile": "repo",
+    "scripts/setup-test-db.sh": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
     "scripts/ci/migration_upgrade.py": "migration-check",
     "scripts/ci/image_tls_check.py": "image-check",

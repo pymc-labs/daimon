@@ -31,15 +31,31 @@ Dependency rule (enforced by `import-linter` in CI):
 
 ## Dev setup
 
+Sync the workspace and start a local Postgres. Skip the Compose command if
+Postgres is already running. Compose reads the stack settings in `.env`
+(see [self-hosting](docs/self-hosting.md)).
+
 ```bash
 uv sync --all-extras --all-packages
-docker compose up -d postgres
-docker compose exec postgres createdb -U daimon daimon_test_nc_dev
-DAIMON_DATABASE_URL=postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test_nc_dev \
-  uv run alembic upgrade head
+docker compose up -d --wait postgres
+```
+
+With Bash and Make, run `make test`. It creates the test database if missing,
+migrates it and runs pytest. Pass a selection with
+`make test PYTEST_ARGS="-q tests/test_changelog.py"`. For a different port,
+credentials or worktree name, export `DAIMON_DATABASE__TEST_URL` first.
+The example below shows the default. To use pytest directly, source the
+helper from Bash so it exports the URL for the rest of the session.
+
+```bash
 export DAIMON_DATABASE__TEST_URL=postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test_nc_dev
+source scripts/setup-test-db.sh
 uv run pytest
 ```
+
+`make up` builds and starts the stack. `make migrate` runs
+`uv run alembic upgrade head` against the application database selected by
+`DAIMON_DATABASE_URL` or `DAIMON_DATABASE__URL` in your shell.
 
 Tests run against a real Postgres, not an in-memory fake. Session-scoped fixtures
 create process-owned schemas (`test_w<pid>_<nonce>`) and drop them at teardown;
@@ -73,7 +89,8 @@ uv run pre-commit install
 
 ## Quality gates
 
-Every PR must keep these four green:
+Use `make lint` for Ruff and import checks, `make typecheck` for Pyright and
+`make check` for both plus `make test`. Every PR must pass these checks.
 
 ```bash
 uv run pytest                              # tests (needs Postgres, see above)
