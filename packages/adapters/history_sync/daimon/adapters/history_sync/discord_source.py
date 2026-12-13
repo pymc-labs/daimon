@@ -64,7 +64,7 @@ from typing import Any, cast
 
 import httpx
 import structlog
-from daimon.adapters.history_sync.store import ChatMessage, MarkWhy, Seen, Writer
+from daimon.adapters.history_sync.store import ChatMessage, MarkWhy, Read, Seen, Writer
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
     DISCORD_READ_HISTORY,
@@ -601,7 +601,13 @@ class _Unit:
         else:
             self.note(f"more to copy in {room}")  # the unit's other rooms get their share
 
-    async def _page(self, room: Room, raw: Sequence[Mapping[str, Any]], seen: Seen | None) -> None:
+    async def _page(
+        self,
+        room: Room,
+        raw: Sequence[Mapping[str, Any]],
+        seen: Seen | None,
+        read: Read | None = None,
+    ) -> None:
         messages = [
             m
             for m in (
@@ -616,6 +622,7 @@ class _Unit:
             cursor=self.state.token(),
             stamp=await self.writer.stamp(),
             seen=seen,
+            read=read,
         )
 
     async def observe(self, room: str, why: MarkWhy, evidence: str) -> bool:
@@ -727,7 +734,8 @@ class _Unit:
         while True:
             if self.halted() or pages >= self.budget.room_pages:
                 return False
-            raw = await self.reader.messages_after(room.id, self.state.read.get(room.id, "0"))
+            after, asked = self.state.read.get(room.id, "0"), self.clock()
+            raw = await self.reader.messages_after(room.id, after)
             self.reached.add(room.id)
             if room.id == _parent(self.unit) and self.state.lost.pop(room.id, None):
                 # It reads again: the mark goes before this page, which a room marked gone
@@ -738,7 +746,10 @@ class _Unit:
             if not raw:
                 return True
             self.state.read[room.id] = str(raw[-1]["id"])
-            await self._page(room, raw, None)
+            through = str(raw[-1]["id"]) if len(raw) == PAGE else None
+            await self._page(
+                room, raw, None, Read(room_key(self.guild_id, room.id), after, through, asked)
+            )
             if len(raw) < PAGE:
                 return True
 
@@ -807,6 +818,7 @@ class _Unit:
             if self.halted():
                 self.note_halt()
                 return
+            asked = self.clock()
             raw = await self.reader.messages_before(room.id, before)
             self.reached.add(room.id)
             self.budget.used += 1
@@ -823,7 +835,7 @@ class _Unit:
                 self.state.recent[room.id] = str(oldest)
             ids = tuple(str(r["id"]) for r in raw)
             await self._page(
-                room, raw, Seen(room_key(self.guild_id, room.id), str(after), through, ids)
+                room, raw, Seen(room_key(self.guild_id, room.id), str(after), through, ids, asked)
             )
             if done:
                 return
@@ -860,6 +872,7 @@ class _Unit:
                     await self.thread_gone(room_id)
                     continue
                 self.rooms[room_id] = room
+            asked = self.clock()
             raw = await self.reader.messages_after(room_id, after)
             self.reached.add(room_id)
             pages += 1
@@ -871,7 +884,8 @@ class _Unit:
             ids = tuple(str(r["id"]) for r in raw)
             # Within the room, or on to the next room's round once this room's is done.
             self.state.sweep = [room_id, str(raw[-1]["id"])] if full else following
-            await self._page(room, raw, Seen(room_key(self.guild_id, room_id), after, through, ids))
+            seen = Seen(room_key(self.guild_id, room_id), after, through, ids, asked)
+            await self._page(room, raw, seen)
 
 
 async def copy_server(

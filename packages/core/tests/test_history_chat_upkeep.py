@@ -248,6 +248,31 @@ async def test_erasure_removes_a_person_and_keeps_them_out(db_session: AsyncSess
     assert await history_store.erase_person(db_session, **unknown) == 0, "no such workspace"
 
 
+async def test_erasure_unlinks_a_receipt_from_a_workspace_with_no_chat_account(
+    db_session: AsyncSession,
+) -> None:
+    """A person searching from a command line or an AI app has an account in a workspace and
+    no chat account there: their receipts are unlinked all the same."""
+    schema, _, tenant = await _upkeep(db_session)
+    account = Account(tenant_id=tenant)
+    db_session.add(account)
+    await db_session.flush()
+    receipt = (
+        f"INSERT INTO {schema}.receipts (id, tenant_id, account_id, place, tool, outcome)"
+        " VALUES (:id, :t, :a, 'handle:mcp:personal:', 'search_history', 'released')"
+    )
+    await db_session.execute(text(receipt), {"id": uuid.uuid4(), "t": tenant, "a": account.id})
+    person: dict[str, Any] = {
+        "account_id": account.id,
+        "chat_users": (),
+        "external": (),
+        "schema": schema,
+    }
+    assert await history_store.erase_person(db_session, **person) == 0
+    linked = f"SELECT count(*) FROM {schema}.receipts WHERE account_id IS NOT NULL"
+    assert await _one(db_session, linked) == 0
+
+
 async def test_the_migration_undoes_and_redoes_cleanly(db_session: AsyncSession) -> None:
     connection = await db_session.connection()
     if await _one(db_session, "SELECT to_regprocedure('history.drop_room(uuid,text)') IS NULL"):

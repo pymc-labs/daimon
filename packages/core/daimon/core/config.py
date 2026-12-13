@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -45,6 +45,22 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 if TYPE_CHECKING:
     from daimon.core.specs import SettingsFeature
+
+
+_POSTGRES_SCHEMES: Final = ("postgresql+asyncpg://", "postgresql://", "postgres://")
+
+
+def asyncpg_url(value: SecretStr | None) -> SecretStr | None:
+    """A Postgres URL of a login of its own, for SQLAlchemy's asyncpg driver: `postgres://`
+    and `postgresql://` become `postgresql+asyncpg://`. Checked without the value in the
+    error, since it holds a password."""
+    if value is None:
+        return None
+    url = value.get_secret_value()
+    scheme = next((s for s in _POSTGRES_SCHEMES if url.startswith(s)), None)
+    if scheme is None:
+        raise ValueError("must be a postgresql://, postgres:// or postgresql+asyncpg:// URL")
+    return SecretStr(_POSTGRES_SCHEMES[0] + url.removeprefix(scheme))
 
 
 class DatabaseSettings(BaseModel):
@@ -101,6 +117,19 @@ class DatabaseSettings(BaseModel):
             "preparations wait in memory instead of timing out in the DB pool."
         ),
     )
+    reader_url: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Postgres connection string for the history search's own login (`reader`), which "
+            "may run only the history store's read functions. Unset, the history tools "
+            "search nothing, say so to the person, and log `history_search.off` once."
+        ),
+    )
+
+    @field_validator("reader_url")
+    @classmethod
+    def _reader_postgres_url(cls, value: SecretStr | None) -> SecretStr | None:
+        return asyncpg_url(value)
 
 
 class AnthropicSettings(BaseModel):
@@ -3453,12 +3482,43 @@ class HistorySyncSettings(BaseModel):
     @field_validator("database_url")
     @classmethod
     def _postgres_url(cls, value: SecretStr | None) -> SecretStr | None:
-        """A Postgres URL, checked without the value in the error: it holds a password."""
-        if value is not None and not value.get_secret_value().startswith(
-            ("postgresql://", "postgresql+asyncpg://", "postgres://")
-        ):
-            raise ValueError("must be a postgresql:// or postgresql+asyncpg:// URL")
-        return value
+        return asyncpg_url(value)
+
+
+class HistorySearchSettings(BaseModel):
+    """The history tools' search of copied Discord chat. A copied message is shown as it is
+    only while the copy worker has read it again from Discord recently; an older one is
+    first checked with Discord, and left out if it is gone, changed or can't be checked."""
+
+    seen_within_minutes: int = Field(
+        default=30,
+        ge=1,
+        le=1440,
+        description=(
+            "How recently the copy worker must have read a message again from Discord for "
+            "search to show it without asking Discord. The worker reads the last day of "
+            "each room again every pass, so most recent messages need no check."
+        ),
+    )
+    discord_checks_per_call: int = Field(
+        default=10,
+        ge=0,
+        le=50,
+        description=(
+            "Most Discord reads one search or open makes to check older messages, each "
+            "covering up to 100 messages of one room. Messages past this are left out of "
+            "that answer. 0 shows only messages read again recently."
+        ),
+    )
+    discord_check_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        le=60,
+        description=(
+            "Most seconds one search or open spends checking older messages with Discord. "
+            "Messages not checked by then are left out of that answer."
+        ),
+    )
 
 
 class Settings(BaseSettings):
@@ -3472,6 +3532,7 @@ class Settings(BaseSettings):
     ops_events: OpsEventsSettings = Field(default_factory=OpsEventsSettings)
     retention: RetentionSettings = Field(default_factory=RetentionSettings)
     history_sync: HistorySyncSettings = Field(default_factory=HistorySyncSettings)
+    history_search: HistorySearchSettings = Field(default_factory=HistorySearchSettings)
     security_audit_retention_days: int | None = Field(
         default=None,
         ge=0,

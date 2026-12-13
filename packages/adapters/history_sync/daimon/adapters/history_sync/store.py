@@ -61,14 +61,31 @@ def writer_engine(url: str) -> AsyncEngine:
 
 
 @dataclass(frozen=True, slots=True)
+class Read:
+    """A range of a room's ids read whole from Discord: (`after`, `through`], no upper end
+    when `through` is None, asked for at `at`. Search shows a copied message without asking
+    Discord again only while such a range covers it recently enough (`history.put_read`)."""
+
+    room: str
+    after: str
+    through: str | None
+    at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Seen:
     """A range of a room's ids read again whole: (`after`, `through`], no upper end when
-    `through` is None, and the ids Discord returned in it."""
+    `through` is None, the ids Discord returned in it, and when it was asked for."""
 
     room: str
     after: str
     through: str | None
     ids: tuple[str, ...]
+    at: datetime | None = None
+
+    @property
+    def read(self) -> Read:
+        return Read(self.room, self.after, self.through, self.at)
 
 
 MarkWhy = Literal["gone", "no_access"]
@@ -150,11 +167,13 @@ class Writer:
         cursor: Mapping[str, Any],
         stamp: int,
         seen: Seen | None = None,
+        read: Read | None = None,
     ) -> int:
         """A page of messages, the stored ones of its range it did not return removed
-        (`seen`), and the unit's state past them, in one transaction; how many messages
-        changed the store."""
+        (`seen`), the range it read whole recorded (`seen`, else `read`), and the unit's
+        state past them, in one transaction; how many messages changed the store."""
         changed = 0
+        read = seen.read if seen is not None else read
         async with self._conn.begin():
             for m in messages:
                 changed += bool(
@@ -205,6 +224,19 @@ class Writer:
                         },
                     )
                 ).scalar_one()
+            if read is not None:
+                await self._conn.execute(
+                    text(
+                        f"SELECT {self._s}.put_read(CAST(:t AS uuid), :room, :after, :through, :at)"
+                    ),
+                    {
+                        "t": self.tenant_id,
+                        "room": read.room,
+                        "after": read.after,
+                        "through": read.through,
+                        "at": read.at,
+                    },
+                )
             await self._put_state(unit, cursor, stamp)
         return changed
 

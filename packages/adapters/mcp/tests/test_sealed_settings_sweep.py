@@ -33,6 +33,7 @@ from daimon.core.integration_registry import TOOLS as INTEGRATION_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
+from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
 from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
@@ -261,10 +262,12 @@ _MEMORY = "memory or files of the caller's own session; the isolation view hides
 _CARD = "needs live provider (a request card posted into a channel); the agent and channel go through the isolation view and the caller's origin"
 
 _INTEGRATION = "a built-in integration's tool: it reads or writes the vendor's own data with the saved key; it changes no channel or agent setting"
+_HISTORY = "a history search tool: it reads the copied chat the asking place may see; it changes no channel or agent setting"
 
 #: Every other tool of `/mcp`, with why it is not swept.
 EXEMPT: dict[str, str] = {
     **dict.fromkeys(INTEGRATION_TOOLS, _INTEGRATION),
+    **dict.fromkeys(HISTORY_SEARCH_TOOLS, _HISTORY),
     "replace_away_statuses": _TENANT,
     "renew_operator_token": "the caller's own operator token: swaps itself for a fresh one; it changes no channel's or agent's settings",
     "list_workflows": _READS,

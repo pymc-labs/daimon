@@ -1,0 +1,274 @@
+"""The one contract every history tool runs through.
+
+A tool's first step is `begin`, with its own name. It decides, in this order, and no read of
+the copied history runs before all of it passes:
+
+1. The workspace's `history_search` switch is On (`switch_on`). The capability gate refuses
+   the call first; this holds for any path that reaches the tool another way.
+2. This Daimon has the history search's own database login (`DAIMON_DATABASE__READER_URL`).
+3. Where the call is and for whom (`call_place`). An unknown place reads nothing.
+
+What is read, and what may show at the place, is `daimon.core.history_search`'s: the one
+place decision, checked again before release, inside the store's read functions.
+
+Results are other people's messages, marked as such (`Answer`). A tool that left something
+out because others read the place says so in `held_back` (`held_back`). Errors are a `ToolError`
+with one sentence on what happened and one on what the person can do, in their words;
+anything only the agent needs is a separate sentence for it alone (`refusal`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from collections.abc import Callable, Sequence
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Final, cast
+
+import httpx
+import structlog
+from daimon.adapters.mcp.history_connections import Waits
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._call_place import call_place
+from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._untrusted import UntrustedResult
+from daimon.core.call_place import CallPlace
+from daimon.core.features.registry import FEATURES
+from daimon.core.features.staged import switch_on
+from daimon.core.features.surface import ask_to_turn_on
+from daimon.core.history_search import CHECK_PAGE, Asking, CheckFailed, Connect
+from daimon.core.private_answer import record_withheld
+from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
+from fastmcp import Context
+from fastmcp.exceptions import ToolError
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from mcp.types import ToolAnnotations
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+log = structlog.get_logger(__name__)
+
+DISCORD_API: Final = "https://discord.com/api/v10"
+READ: Final = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+
+
+class Answer(UntrustedResult):
+    """What every history tool returns: the messages are other people's text."""
+
+    note: str | None = None
+    """What the person should know about this answer: nothing found, rooms still being
+    copied, or older messages left out."""
+    held_back: str | None = None
+    """Set when the tool left something out because others read this place: say so, and
+    never guess what was left out."""
+
+
+FOR_AGENT: Final = "For you, not to pass on:"
+"""Starts the part of a refusal meant for the agent alone (`refusal`)."""
+HELD_BACK: Final = (
+    "Some results were left out because other people can read this conversation. Say that "
+    "some were left out, without guessing what they say."
+)
+OFF: Final = "History search is turned off here, so nothing was searched. " + ask_to_turn_on(
+    FEATURES["history_search"]
+)
+NOT_SET_UP: Final = (
+    "History search isn't set up on this Daimon yet, so nothing was searched. Ask whoever "
+    "runs Daimon to finish setting it up."
+)
+UNPLACED: Final = (
+    "Daimon couldn't tell where this request comes from, so it searched nothing. Ask again "
+    "in a chat with Daimon."
+)
+UNKNOWN_HERE: Final = (
+    "Daimon can't tell right now who can read this conversation, so it showed nothing. Try "
+    "again in a few minutes, or ask in a private chat with Daimon."
+)
+
+_said_off: list[bool] = []
+
+
+def refusal(person: str, *, agent: str | None = None) -> str:
+    """A refusal's text. `person` is what happened and the person's next step, in their
+    words, for the agent to pass on; `agent` is a separate sentence for the agent alone,
+    which may name the tool to call next."""
+    return person if agent is None else f"{person} {FOR_AGENT} {agent}"
+
+
+async def begin(runtime: McpRuntime, ctx: Context, tool: str) -> Asking:
+    """Every check before a read, in the module's order; who asks where, and how."""
+    if tool not in HISTORY_SEARCH_TOOLS:
+        raise RuntimeError(f"{tool} is not named in HISTORY_SEARCH_TOOLS")
+    auth = await _auth(ctx)
+    async with runtime.session_factory() as session:
+        if not await switch_on(session, auth.tenant_id, "history_search"):
+            raise ToolError(OFF)
+    connect = reader(runtime)
+    if connect is None:
+        raise ToolError(NOT_SET_UP)
+    place = await call_place(runtime, auth)
+    if not place.known:
+        raise ToolError(UNPLACED)
+    discord = runtime.settings.discord
+    settings = runtime.settings.history_search
+    return Asking(
+        sessions=runtime.session_factory,
+        connect=connect,
+        place=place,
+        tool=tool,
+        check=None
+        if discord is None
+        else DiscordMessages(
+            discord.bot_token.get_secret_value(),
+            client=runtime.history.client(),
+            waits=runtime.history.waits,
+        ),
+        within=timedelta(minutes=settings.seen_within_minutes),
+        checks=settings.discord_checks_per_call,
+        budget=timedelta(seconds=settings.discord_check_seconds),
+    )
+
+
+def reader(runtime: McpRuntime) -> Connect | None:
+    """A transaction of the `reader` login, or None without its URL (logged once). Its
+    engine belongs to the application (`runtime.history`), which disposes of it at
+    shutdown."""
+    url = runtime.settings.database.reader_url
+    if url is None:
+        if not _said_off:
+            _said_off.append(True)
+            log.warning(
+                "history_search.off",
+                reason="DAIMON_DATABASE__READER_URL is unset; the history tools search nothing",
+            )
+        return None
+    engine = runtime.history.engine(url.get_secret_value())
+
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[AsyncConnection]:
+        async with engine.begin() as conn:
+            yield conn
+
+    return connect
+
+
+class DiscordMessages:
+    """Discord's messages as they are now, for the release's check of older ones
+    (`history_search.DiscordCheck`): one read of a channel's messages after an id.
+
+    Every check of the application shares its HTTP client and its record of Discord's
+    waits (`HistoryConnections`), by bot token: while Discord has asked this bot to wait,
+    globally or for a channel, a check returns `"limited"` without asking. The Discord
+    adapter and the copy worker keep waits of their own."""
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        client: httpx.AsyncClient,
+        waits: Waits,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._token = token
+        self._bot = hashlib.sha256(token.encode()).hexdigest()[:16]
+        self._client = client
+        self._waits = waits
+        self._clock = clock
+
+    async def __call__(
+        self, channel_id: str, after: str
+    ) -> Sequence[tuple[str, datetime | None]] | CheckFailed:
+        now = self._clock()
+        if self._waits.until(self._bot, channel_id, now) > now:
+            return "limited"
+        try:
+            response = await self._client.get(
+                f"{DISCORD_API}/channels/{channel_id}/messages",
+                params={"after": after, "limit": CHECK_PAGE},
+                headers={"Authorization": f"Bot {self._token}"},
+            )
+        except httpx.HTTPError:
+            return "failed"
+        if response.status_code == 429:
+            self._wait(response, channel_id, limited=True)
+            return "limited"
+        if response.status_code in (403, 404):
+            return "denied"  # no longer readable, or gone
+        if response.status_code != 200:
+            return "failed"
+        self._wait(response, channel_id, limited=False)
+        try:
+            rows = response.json()
+            return [
+                (
+                    str(row["id"]),
+                    None
+                    if row.get("edited_timestamp") is None
+                    else datetime.fromisoformat(str(row["edited_timestamp"])),
+                )
+                for row in rows
+            ]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return "failed"
+
+    def _wait(self, response: httpx.Response, channel_id: str, *, limited: bool) -> None:
+        """Keep the wait Discord asks for: after a 429 (`retry_after`, for every channel
+        when it is global), or once a channel's allowance is used up."""
+        headers = response.headers
+        if limited:
+            body = _object(response)
+            seconds = _seconds(body.get("retry_after"), headers.get("Retry-After"))
+            every = bool(body.get("global")) or headers.get("X-RateLimit-Global") == "true"
+        elif headers.get("X-RateLimit-Remaining") == "0":
+            seconds = _seconds(headers.get("X-RateLimit-Reset-After"), None)
+            every = False
+        else:
+            return
+        now = self._clock()
+        self._waits.hold(self._bot, "*" if every else channel_id, now + seconds, now)
+
+
+def _object(response: httpx.Response) -> dict[str, object]:
+    """The response's JSON object; empty when it is none."""
+    try:
+        body: object = response.json()
+    except ValueError:
+        return {}
+    return cast(dict[str, object], body) if isinstance(body, dict) else {}
+
+
+def _seconds(*given: object) -> float:
+    """The first of `given` that reads as seconds; one second when none does."""
+    for value in given:
+        try:
+            seconds = float(str(value))
+        except ValueError:
+            continue
+        if seconds >= 0:
+            return seconds
+    return 1.0
+
+
+async def held_back(runtime: McpRuntime, place: CallPlace) -> str:
+    """The tool left content out at `place` for its asker: the sentence for
+    `Answer.held_back`. It is also handed to the private answer offer
+    (`private_answer.record_withheld`), which keeps nothing until that offer sets its log
+    (`private_answer.WITHHELD`); no text offers a private answer before then."""
+    async with runtime.session_factory() as session, session.begin():
+        await record_withheld(session, place)
+    return HELD_BACK
+
+
+__all__ = [
+    "FOR_AGENT",
+    "READ",
+    "Answer",
+    "DiscordMessages",
+    "begin",
+    "held_back",
+    "reader",
+    "refusal",
+]

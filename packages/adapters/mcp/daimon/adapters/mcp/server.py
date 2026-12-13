@@ -27,6 +27,7 @@ from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier, agent_converted
 from daimon.adapters.mcp.bundles import build_bundles_route
 from daimon.adapters.mcp.checkout import billing_cancel, billing_success, build_checkout_route
 from daimon.adapters.mcp.coding_key_claim import build_coding_key_claim_route
+from daimon.adapters.mcp.history_connections import HistoryConnections
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
@@ -371,6 +372,7 @@ def create_mcp_app(
         else None
     )
     slack_http = SlackHttpSession()
+    history = HistoryConnections()
     # Teams members' own Microsoft 365: the Entra app, the crypto keys its
     # refresh tokens are stored under, and the public root its callback uses.
     microsoft = (
@@ -488,6 +490,7 @@ def create_mcp_app(
                 await identity_middleware.drain_audit()
                 await drain_ops_events()
                 await slack_http.close()
+                await history.close()
                 for client in relay_clients.values():
                     await client.aclose()
                 if github_router_client is not None:
@@ -570,6 +573,7 @@ def create_mcp_app(
         artifact_store=artifact_store,
         teams_client=teams_client,
         slack_http=slack_http,
+        history=history,
         microsoft=microsoft,
         identity_key=node_identity_key(effective_settings),
     )
