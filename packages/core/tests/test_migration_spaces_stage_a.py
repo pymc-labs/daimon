@@ -432,13 +432,14 @@ class _Writer:
         ]
         return next((k for k in keys if self.agent_key not in k), keys[0])
 
-    async def change(self, row: Any, agent: Any) -> Any:
-        """An older writer's UPDATE of the agent key of one row."""
+    async def change(self, row: Any, *, agent: Any = None, space: Any = None) -> Any:
+        """An UPDATE of one row's agent key (an older writer) or Space key (a newer one)."""
         key = self.conflict_target()
+        values = {self.agent_key: agent} if space is None else {self.space_key: space}
         result = await self.session.execute(
             self.table.update()
             .where(*(self.table.c[c] == row[c] for c in key))
-            .values({self.agent_key: agent})
+            .values(values)
             .returning(*self.table.c)
         )
         return result.one()._mapping  # pyright: ignore[reportPrivateUsage]
@@ -523,12 +524,28 @@ async def test_both_keys_stay_in_step_for_older_and_newer_writers(
 
     if name in NEVER_UPDATED:
         return
-    moved = await write.change(new, a)
+    moved = await write.change(new, agent=a)
     assert write.pair(moved) == (a, set_a), "an agent changed by an older writer takes its Space"
+
+    # A newer writer changes only the Space: an agent's own row takes the Space's agent (or
+    # its stand-in); a request or token keeps the agent that asked.
+    to_b = await write.change(moved, space=set_b)
+    to_workspace = await write.change(to_b, space=workspace)
+    if name in ASKED:
+        assert write.pair(to_b) == (a, set_b), "a request keeps its asker in another Space"
+        assert write.pair(to_workspace) == (a, workspace)
+    else:
+        assert write.pair(to_b) == (b, set_b), "an agent's row takes the new Space's agent"
+        assert write.pair(to_workspace) == (stand_in, workspace)
+    if name == "agent_tool_rules":
+        assert (to_b["agent_name"], to_workspace["agent_name"]) == ("b", "space"), (
+            "the name follows the agent, as on insert"
+        )
+
     if name in ASKED:
         (helper,) = await write.insert(await write.row(a, set_b))
         other = "agent_c" if text_agent else uuid.uuid4()
-        kept = await write.change(helper, other)
+        kept = await write.change(helper, agent=other)
         assert write.pair(kept) == (other, set_b), "a Space named for the place stays"
 
 
