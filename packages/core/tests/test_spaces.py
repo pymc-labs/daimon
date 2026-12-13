@@ -445,8 +445,8 @@ def test_a_held_call_claims_the_room_it_is_held_to_or_nothing() -> None:
             "pinned in both",
         ),
         ({"a": {"member_roles": [ACME], "bogus": []}}, {}, "unknown keys"),
-        ({"a": {"member_roles": ["ROLE_PLACEHOLDER"]}}, {}, "not a numeric Discord id"),
-        ({"a": {"member_roles": [ACME], "rooms": ["general"]}}, {}, "not a numeric Discord id"),
+        ({"a": {"member_roles": ["ROLE_PLACEHOLDER"]}}, {}, "not a numeric id"),
+        ({"a": {"member_roles": [ACME], "rooms": ["general"]}}, {}, "not a numeric id"),
         ({"a": {"member_roles": [ACME], "integrations": ["linear"]}}, {}, "unknown integrations"),
         (
             {"a": {"member_roles": [ACME], "repos_read": ["example-org/missing"]}},

@@ -104,14 +104,14 @@ INTEGRATIONS: Final = frozenset(
 )
 
 # Why a call got its answer; for operators and logs, never shown to a person as is.
-UNREADABLE: Final = "the access policy could not be read, so nothing is open"
+UNREADABLE: Final = "the permissions could not be read, so nothing is open"
 NO_PATH: Final = "an entry point with no row in PATHS"
 NO_PERSON: Final = "a call for nobody: no verified person and no valid owner"
-NO_DISCORD: Final = "a person with no Discord link: Space roles come from Discord only"
+NO_DISCORD: Final = "a person with no linked account where the Space roles are kept"
 STALE: Final = "the room facts are missing or past their freshness"
 UNKNOWN_ROOM: Final = "a room Daimon holds no facts for"
 HELD_ELSEWHERE: Final = "held to a room, but asked where people who cannot read that room see it"
-OPEN_WORKSPACE: Final = "the workspace names no Space: its one Space is open"
+OPEN_WORKSPACE: Final = "the team names no Space: its one Space is open"
 MEMBER: Final = "the person holds member roles of these Spaces"
 NOT_MEMBER: Final = "the person holds no member role of any Space"
 IN_SPACE: Final = "every viewer holds this Space's roles"
@@ -120,9 +120,7 @@ OUTSIDE: Final = "a viewer holds no Space's roles"
 OUTSIDE_SPACE: Final = "a viewer is not allowed in this Space's rooms"
 AMBIGUOUS: Final = "the viewers match more than one Space without pinned rooms"
 GUEST_ONLY: Final = "the person asking is only a guest of this Space"
-NO_FACTS: Final = (
-    "no room facts on this platform: Daimon cannot learn who reads a Slack or Teams channel"
-)
+NO_FACTS: Final = "no room facts on this chat app: Daimon cannot learn who reads a channel here"
 
 PlaceKind = Literal["private", "space", "outside", "unknown"]
 _FACTS: Final = "facts"
@@ -144,7 +142,9 @@ class PathRow(NamedTuple):
 PATHS: Final[Mapping[PathKey, PathRow]] = {
     ("turn", "discord", "dm"): PathRow("channel type", "private", "a DM with the person asking"),
     ("turn", "discord", "channel"): PathRow("room facts", _FACTS, "a channel or thread"),
-    ("turn", "discord", "group"): PathRow("none", "unknown", "Discord bots are not in group DMs"),
+    ("turn", "discord", "group"): PathRow(
+        "none", "unknown", "a bot is never added to a group DM here"
+    ),
     ("turn", "slack", "dm"): PathRow("channel id D...", "private", "a direct message"),
     ("turn", "slack", "channel"): PathRow("none", "outside", NO_FACTS),
     ("turn", "slack", "group"): PathRow("none", "outside", NO_FACTS),
@@ -165,7 +165,7 @@ PATHS: Final[Mapping[PathKey, PathRow]] = {
     ("routine", "teams", "thread"): PathRow("none", "outside", NO_FACTS),
     ("routine", "teams", None): PathRow("none", "unknown", "no destination recorded"),
     ("handle", "mcp", "personal"): PathRow(
-        "one person's credential", "private", "a personal MCP connection"
+        "one person's credential", "private", "a personal connection from an AI app"
     ),
     ("handle", "discord", "bound"): PathRow("room facts", _FACTS, "a key bound to a room"),
     ("handle", "slack", "bound"): PathRow("none", "outside", NO_FACTS),
@@ -295,7 +295,7 @@ def _discord_ids(value: object, *, where: str, strict: bool) -> tuple[str, ...]:
     for entry in _entries(value, where=where):
         text = _text(entry, where=where)
         if strict and not is_discord_snowflake(text):
-            raise ValueError(f"{where} holds {text!r}, which is not a numeric Discord id")
+            raise ValueError(f"{where} holds {text!r}, which is not a numeric id")
         ids.append(text)
     return tuple(dict.fromkeys(ids))
 
