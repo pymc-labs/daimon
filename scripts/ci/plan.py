@@ -222,6 +222,8 @@ JOBS: dict[str, tuple[str, ...]] = {
     },
     "pytest-staging-config": ("staging-config",),
     "pytest-discord": ("discord",),
+    # The history store with its meaning index: only a history change selects it.
+    "pytest-pgvector": ("pgvector",),
     "mux-standalone": ("mux",),
     "pytest-notebook-host": ("notebook-host",),
     "shard-check": ("shard-check",),
@@ -257,6 +259,13 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "report-host": ("report",),
 }
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
+#: The history store and its worker: their tests also run on a server with pgvector.
+_HISTORY = re.compile(
+    r"^packages/(?:adapters/history_sync/"
+    r"|core/alembic/versions/[0-9]+[a-z]?_history_[^/]*\.py$"
+    r"|core/daimon/core/stores/history\.py$"
+    r"|core/tests/test_history_[^/]*\.py$)"
+)
 
 
 def area(path: str) -> str:
@@ -292,6 +301,8 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
         suites.update(ALL_SUITES if name == "all" else SUITES[name])
         if _JOURNEY.search(path):
             suites.add("journeys")
+        if _HISTORY.match(path):
+            suites.add("pgvector")
     if paths is None:
         suites.update(ALL_SUITES)
     jobs = sorted(job for job, owned in JOBS.items() if suites & set(owned))
