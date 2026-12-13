@@ -547,6 +547,50 @@ async def test_a_catalogue_that_changed_since_consent_revokes_and_refuses(templa
     assert minted and all(r.revoked_at is not None for r in minted), "refused credential revoked"
 
 
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize(("value", "kept"), [("off", True), ("shadow", True), ("on", False)])
+async def test_a_tool_added_behind_a_staged_switch_keeps_a_stored_copy_valid_until_on(
+    template, monkeypatch, value, kept
+):
+    """A stored copy's catalogue was captured before a staged switch's tools existed. Off or
+    Report only, they stay hidden, so `listed - hidden == expected - hidden` holds and the
+    credential is minted; On, the copy must be captured again first."""
+    from daimon.core.capability_tools import CAPABILITY_KEYS
+    from daimon.core.features import tool_gate
+    from daimon.core.features.registry import FEATURES
+    from daimon.core.features.resolver import ResolvedFeature
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
+    from daimon.core.mcp_oauth import discovery
+
+    request, *_ = template
+    staged = [key for key in CAPABILITY_KEYS if "shadow" in FEATURES[key].values]
+    assert len(staged) == 4, "history_search, builtin_integrations, github_user_access, spaces"
+    added = {key: f"{key}_tool" for key in staged}
+    for key, name in added.items():
+        monkeypatch.setitem(tool_gate._TOOLS, key, frozenset({name}))
+    tier = "default" if value == "off" else "deployment"
+    found = {key: ResolvedFeature(key, value, tier) for key in staged}
+    snapshot = FeatureSnapshot(FeaturePlace(request.tenant_id, "discord"), 1, found)
+    request = replace(request, admission=replace(request.admission, features=snapshot))
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    real = discovery.list_mcp_tools
+
+    async def with_added(url, token):
+        return await real(url, token) | set(added.values())
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", with_added)
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    if kept:
+        assert await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+        await runtime.end_of_turn()
+        return
+    with capture_logs() as logs, pytest.raises(ScopeViolation):
+        await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+    [logged] = [e for e in logs if e["event"] == "template_mcp.catalogue_mismatched"]
+    assert logged["extra"] == sorted(added.values()), "On lists them: the copy is stale"
+
+
 async def _tokens(db, request):
     from daimon.core._models import McpToken
     from sqlalchemy import select
