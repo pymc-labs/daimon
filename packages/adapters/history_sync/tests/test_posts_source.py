@@ -1,7 +1,7 @@
 """The company posts pass and LinkedIn's client, against the real history store as the
 worker's own login, and a fake LinkedIn at the HTTP boundary (`httpx.MockTransport`). The
-key read is faked by what the pass is given: its real source is `company_page_key`. Nothing
-waits; the clock is injected."""
+pass is given its key; the worker reads it through the real key home (`company_page_key`)
+from a key saved as an admin saves one. Nothing waits; the clock is injected."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+from daimon.adapters.history_sync import company_page as company_page_module
 from daimon.adapters.history_sync import worker as worker_module
 from daimon.adapters.history_sync.company_page import (
     PAGE_SIZE,
@@ -27,11 +28,15 @@ from daimon.adapters.history_sync.posts_source import (
     OVERLAP,
     RELIST_AFTER,
     Budget,
+    Renew,
     Result,
     copy_posts,
 )
 from daimon.adapters.history_sync.store import POSTS, Writer
+from daimon.core._models import Space
 from daimon.core.history_copy import PageKey, PageKeyMissing
+from daimon.core.stores import space_keys
+from daimon.core.stores.spaces import workspace_space_id
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
@@ -41,7 +46,6 @@ from .test_history_sync import World
 
 world = chat.world  # the worker's store, as the chat copy's tests use it
 NOW = datetime(2026, 4, 1, 9, 0, tzinfo=UTC)
-URL = "https://api.example.test/rest"
 ORG = "urn:li:organization:5001"
 KEY = PageKey(ORG, "page-token")
 
@@ -106,7 +110,7 @@ class FakeLinkedIn:
 
 def _page(fake: FakeLinkedIn, at: datetime = NOW) -> CompanyPage:
     http = httpx.AsyncClient(transport=httpx.MockTransport(fake.handle))
-    return CompanyPage(http, url=URL, version="202611", clock=lambda: at)
+    return CompanyPage(http, version="202611", clock=lambda: at)
 
 
 async def _pass(
@@ -117,6 +121,7 @@ async def _pass(
     pages: int = 10,
     at: datetime = NOW,
     stop: asyncio.Event | None = None,
+    renew: Renew | None = None,
 ) -> Result:
     async with Writer.hold(world.writer, world.tenant_id, POSTS, schema=world.schema) as writer:
         assert writer is not None
@@ -127,6 +132,7 @@ async def _pass(
             budget=Budget(pages),
             stop=stop or asyncio.Event(),
             clock=lambda: at,
+            **({} if renew is None else {"renew": renew}),
         )
 
 
@@ -179,7 +185,7 @@ async def test_a_listing_copies_the_public_posts_and_nothing_else(world: World) 
         "start": "0",
         "sortBy": "CREATED",
     }
-    assert str(call.url).startswith(f"{URL}/posts?")
+    assert str(call.url).startswith("https://api.linkedin.com/rest/posts?")
     assert call.headers["authorization"] == "Bearer page-token"
     assert (call.headers["linkedin-version"], call.headers["x-restli-method"]) == (
         "202611",
@@ -381,6 +387,79 @@ async def test_what_the_key_read_answers_decides_the_copy(world: World) -> None:
     assert fake.calls[-1].url.params["author"] == "urn:li:organization:6002"
 
 
+async def test_an_expired_token_is_renewed_after_the_wait_or_needs_connecting_again(
+    world: World,
+) -> None:
+    """A token past its expiry is not sent. While LinkedIn's wait holds, no renewal is
+    tried. With no renewal (the copy's own, for now), the page needs connecting again and
+    the copy is kept, once; a renewal's new token is what the listing sends."""
+    fake = FakeLinkedIn([element(1)])
+    await _pass(world, fake)
+    expired = PageKey(ORG, "old-token", NOW)
+    renewals: list[PageKey] = []
+
+    async def renewed(key: PageKey) -> PageKey:
+        renewals.append(key)
+        return PageKey(ORG, "new-token", NOW + timedelta(hours=2))
+
+    fake.answers.append(httpx.Response(429, headers={"Retry-After": "60"}))
+    at = NOW + RELIST_AFTER
+    await _pass(world, fake, at=at)
+    calls = len(fake.calls)
+    waiting = await _pass(world, fake, expired, at=at, renew=renewed)
+    assert waiting.waiting_until is not None and renewals == [] and len(fake.calls) == calls
+
+    at += timedelta(minutes=1)
+    refused = await _pass(world, fake, expired, at=at)
+    assert refused.failed == "sign_in" and len(fake.calls) == calls
+    assert await _pass_row(world) == ("sign_in", True) and set(await _stored(world)) == {_share(1)}
+    again = await _pass(world, fake, expired, at=at)
+    assert again.failed == "sign_in" and len(fake.calls) == calls
+
+    done = await _pass(world, fake, expired, at=at, renew=renewed)
+    assert done.complete and renewals == [expired] and await _pass_row(world) == (None, True)
+    assert fake.calls[-1].headers["authorization"] == "Bearer new-token"
+
+
+async def test_the_worker_reads_with_the_key_an_admin_saved_whatever_builtin_integrations_says(
+    world: World,
+) -> None:
+    """Through the real key home: the LinkedIn key saved in the workspace's own Space is
+    the page and token the copy reads with, while `history_search` is Report only, with
+    `builtin_integrations` Off. A saved key past its expiry reads nothing and asks for
+    connecting again."""
+    async with world.sessions.begin() as s:
+        space = workspace_space_id(world.tenant_id)
+        s.add(Space(id=space, tenant_id=world.tenant_id, kind="workspace", label="workspace"))
+        await s.flush()
+        await space_keys.save_shared_key(
+            s,
+            tenant_id=world.tenant_id,
+            space_id=space,
+            integration="linkedin",
+            values={"organization": "5001", "access_token": "t" * 40},
+        )
+    await world.switch("history_search", "shadow")
+    await world.switch("builtin_integrations", "off")
+    fake = FakeLinkedIn([element(1)])
+    await world.worker(at=NOW, company_page=_page(fake)).pass_once()
+    assert set(await _stored(world)) == {_share(1)}
+    assert [(c.url.params["author"], c.headers["authorization"]) for c in fake.calls] == [
+        (ORG, f"Bearer {'t' * 40}")
+    ]
+
+    async with world.sessions.begin() as s:
+        await space_keys.save_shared_key(
+            s,
+            tenant_id=world.tenant_id,
+            space_id=space,
+            integration="linkedin",
+            values={"organization": "5001", "access_token": "t" * 40, "expires_at": 1},
+        )
+    await world.worker(at=NOW + RELIST_AFTER, company_page=_page(fake)).pass_once()
+    assert len(fake.calls) == 1 and await _pass_row(world) == ("sign_in", True)
+
+
 async def test_a_stop_ends_the_pass_between_pages(world: World) -> None:
     fake = FakeLinkedIn([element(n) for n in range(150)])
     stop = asyncio.Event()
@@ -477,6 +556,31 @@ async def _yes(*_args: Any) -> bool:
 )
 def test_a_post_reads_as_it_does_on_the_page(said: str, reads: str) -> None:
     assert plain(said) == reads
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "http://api.linkedin.com/rest",
+        "https://api.example.test/rest",
+        "https://api.linkedin.com.example.test/rest",
+        "https://api.linkedin.com:8443/rest",
+        "https://user@evil.example.test/rest",
+    ],
+    ids=["plain-http", "another-host", "suffixed-host", "another-port", "userinfo-host"],
+)
+async def test_the_token_goes_to_linkedin_s_https_api_alone(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    """A request anywhere but HTTPS to LinkedIn's API host is refused before the token is
+    put on it, and nothing is sent. A client that follows redirects is refused outright."""
+    fake = FakeLinkedIn([element(1)])
+    monkeypatch.setattr(company_page_module, "POSTS_URL", address)
+    with pytest.raises(PageError):
+        await _page(fake).posts(KEY, 0)
+    assert fake.calls == []
+    with pytest.raises(ValueError):
+        CompanyPage(httpx.AsyncClient(follow_redirects=True), version="202611")
 
 
 def test_a_page_ends_when_it_holds_fewer_posts_than_asked_or_reaches_the_total() -> None:

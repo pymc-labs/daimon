@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast
 
@@ -127,6 +127,49 @@ async def read_values(
     except (InvalidToken, ValueError):
         log.warning("space_keys.unreadable", version=version)
         return None
+
+
+async def read_shared_keys(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    integration: str,
+    spaces: Collection[uuid.UUID],
+) -> list[tuple[uuid.UUID, Mapping[str, Any] | None, str]]:
+    """Each key saved for everyone in one of `spaces` for `integration`, at its exact target:
+    (its Space, its values opened, its version), in Space id order. A row that can't be
+    opened has no values (logged by its version alone). A person's own sign-in is never
+    read here. Only `key_home.workspace_page_key` calls this (a contract test lists it)."""
+    target = integration_target(integration)
+    cipher = _cipher(session)
+    if cipher is None or not spaces:
+        return []
+    rows = await session.execute(
+        select(
+            AgentMcpCredential.space_id,
+            AgentMcpCredential.id,
+            AgentMcpCredential.updated_at,
+            AgentMcpCredential.encrypted_token,
+        )
+        .where(
+            AgentMcpCredential.tenant_id == tenant_id,
+            AgentMcpCredential.space_id.in_(list(spaces)),
+            AgentMcpCredential.mcp_server_url == target,
+        )
+        .order_by(AgentMcpCredential.space_id)
+    )
+    found: list[tuple[uuid.UUID, Mapping[str, Any] | None, str]] = []
+    for row in rows:
+        if row.space_id is None:
+            continue
+        version = f"{row.id}@{row.updated_at.isoformat()}"
+        try:
+            values: Mapping[str, Any] | None = _key_values(cipher, row.encrypted_token)
+        except (InvalidToken, ValueError):
+            log.warning("space_keys.unreadable", version=version)
+            values = None
+        found.append((row.space_id, values, version))
+    return found
 
 
 def _key_values(cipher: MultiFernet, encrypted: bytes) -> Mapping[str, Any]:
@@ -453,6 +496,7 @@ __all__ = [
     "copy_key_target",
     "integration_target",
     "read_copy_key",
+    "read_shared_keys",
     "read_values",
     "replace_copy_key",
     "replace_values",

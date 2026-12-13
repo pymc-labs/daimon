@@ -239,15 +239,23 @@ async def test_the_posts_migration_undoes_and_redoes_cleanly(db_session: AsyncSe
     assert await _one(db_session, "SELECT count(*) FROM history.callers") == callers
 
 
+#: Who names each read of the company page key, other than where it is defined.
+PAGE_KEY_CALLERS: dict[str, set[str]] = {
+    "company_page_key": {"daimon.adapters.history_sync.worker"},
+    "workspace_page_key": {"daimon.core.history_copy"},
+    "read_shared_keys": {"daimon.core.key_home"},
+}
+
+
 def test_only_the_posts_worker_reads_the_company_page_key() -> None:
-    """Found from the code: every product module that names the key read, other than where
-    it is defined, is the posts worker's."""
+    """Found from the code: the store's read only from the key home, the key home's only
+    from the copy's key read, and that only from the posts worker."""
     root = Path(__file__).parents[3] / "packages"
-    found: set[str] = set()
+    found: dict[str, set[str]] = {name: set() for name in PAGE_KEY_CALLERS}
     for path in sorted(root.rglob("daimon/**/*.py")):
         parts = path.relative_to(root).with_suffix("").parts
         source = path.read_text()
-        if "tests" in parts or "company_page_key" not in source:
+        if "tests" in parts or not any(name in source for name in found):
             continue
         for node in ast.walk(ast.parse(source)):
             names = (
@@ -256,6 +264,7 @@ def test_only_the_posts_worker_reads_the_company_page_key() -> None:
                 else [a.name for a in node.names] if isinstance(node, ast.ImportFrom)
                 else []
             )  # fmt: skip
-            if "company_page_key" in names:
-                found.add(".".join(parts[parts.index("daimon") :]))
-    assert found == {"daimon.adapters.history_sync.worker"}
+            for name in names:
+                if name in found:
+                    found[name].add(".".join(parts[parts.index("daimon") :]))
+    assert found == PAGE_KEY_CALLERS

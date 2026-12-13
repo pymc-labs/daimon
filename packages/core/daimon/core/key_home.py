@@ -10,6 +10,10 @@ While the workspace's `spaces` switch is not On, or the Spaces build has not ans
 and rules by agent, and no integration key anywhere, since none is saved before Spaces. At
 On it is the Spaces one, which reads who asks as well as where: two people in the same
 private room may reach different Spaces' keys.
+
+Two reads are for a whole workspace and no place: the keys the history copy holds
+(`copy_key`), and the workspace's one company page key the posts copy reads
+(`workspace_page_key`).
 """
 
 from __future__ import annotations
@@ -267,3 +271,49 @@ async def replace_copy_key(
     return await space_keys.replace_copy_key(
         session, tenant_id=tenant_id, name=name, version=old.version, values=values
     )
+
+
+# ---- The workspace's one company page key, for the posts copy ----------------------------
+
+
+async def workspace_page_key(
+    session: AsyncSession, tenant_id: uuid.UUID
+) -> SavedKey | Literal["no_key", "two_pages"]:
+    """The workspace's one LinkedIn key, read for the workspace and nothing else: never a
+    call's key, and no place reaches it here. Only `history_copy.company_page_key` calls
+    this (a contract test lists it).
+
+    The keys read are the ones saved for everyone at LinkedIn's exact address
+    (`space_keys.read_shared_keys`) in the workspace's own Space, the Spaces its access
+    policy names now, and the rooms kept apart (`space_access.load_spaces`), whatever the
+    `spaces` and `builtin_integrations` switches. A person's own sign-in is never read.
+
+    - The key saved in the workspace's own Space, when there is one.
+    - Else the key of the one Space that holds one. Keys in several Spaces for the same
+      page (`history_copy.page_of`) are one page: the key of the Space with the lowest id
+      is used, so every pass reads, and renews, the same one.
+    - `"two_pages"`: Spaces hold keys for different pages, or a key whose page can't be
+      read beside a key for a page.
+    - `"no_key"`: no such Space holds a LinkedIn key.
+
+    A key that can't be opened comes back with no values: its page can't be read."""
+    from daimon.core import space_access
+    from daimon.core.history_copy import page_of
+    from daimon.core.stores import space_keys
+
+    spaces = await space_access.load_spaces(session, tenant_id, on=True)
+    live = {*spaces.named.values(), *spaces.pinned.values()}
+    if spaces.workspace is not None:
+        live.add(spaces.workspace)
+    rows = await space_keys.read_shared_keys(
+        session, tenant_id=tenant_id, integration="linkedin", spaces=live
+    )
+    keys = {space: SavedKey(values or {}, "shared", version) for space, values, version in rows}
+    if spaces.workspace is not None and spaces.workspace in keys:
+        return keys[spaces.workspace]
+    if not keys:
+        return "no_key"
+    pages = {page_of(key.values) for key in keys.values()}
+    if len(pages) > 1:
+        return "two_pages"
+    return keys[min(keys)]

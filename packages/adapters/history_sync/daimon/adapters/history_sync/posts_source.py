@@ -14,7 +14,9 @@ Each pass, by what the key read answered:
   why nothing is copied; nothing is read and no page is picked.
 - Connect again: the unit notes `sign_in`; the copy is kept, and is hidden once older than
   its bound; nothing is read.
-- A key: a copy of another page is removed first. Then the page's posts are listed, newest
+- A key: a copy of another page is removed first. A token past its expiry is renewed
+  (`renew`) after LinkedIn's wait is checked and before any listing; a renewal that fails
+  notes `sign_in`, as LinkedIn refusing the key does. Then the page's posts are listed, newest
   first by when they were made, at most `Budget.pages` pages a pass; the next pass goes on
   where this one stopped. Each page after the first starts `OVERLAP` posts before the
   previous one ended, so a post deleted between two reads moves no other post past both.
@@ -38,10 +40,10 @@ is read again.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from daimon.adapters.history_sync.company_page import (
     PAGE_SIZE,
@@ -68,6 +70,18 @@ STEP = PAGE_SIZE - OVERLAP
 _POSITION = ("start", "started", "seen")
 _KEPT = ("page", "done_at")
 _MARKS = ("sign_in", "two_pages")
+
+
+Renew = Callable[[PageKey], Awaitable[PageKey | Literal["sign_in"]]]
+"""A renewal of the page key's token: the key with a new token, or `"sign_in"` when it
+can't be renewed and the page needs connecting again."""
+
+
+async def no_renewal(key: PageKey) -> Literal["sign_in"]:
+    """The renewal the copy has until LinkedIn's renewal is shared in core: none, so a token
+    past its expiry needs connecting again."""
+    del key
+    return "sign_in"
 
 
 class Api(Protocol):
@@ -194,6 +208,7 @@ async def copy_posts(
     budget: Budget,
     stop: asyncio.Event,
     clock: Callable[[], datetime],
+    renew: Renew = no_renewal,
 ) -> Result:
     """One bounded pass for one workspace; never raises for LinkedIn's failures."""
     result = Result()
@@ -217,6 +232,11 @@ async def copy_posts(
         done = _when("done_at", state.kept)
         if not state.position and done is not None and clock() - done < RELIST_AFTER:
             return result
+        if key.expires_at is not None and clock() >= key.expires_at:
+            renewed = await renew(key)
+            if not isinstance(renewed, PageKey) or renewed.organization != key.organization:
+                raise ReconnectNeeded("the company page's key expired and was not renewed")
+            key = renewed
         await _listing(writer, page, key, budget, stop, clock, result, state)
     except _Halt:
         pass
