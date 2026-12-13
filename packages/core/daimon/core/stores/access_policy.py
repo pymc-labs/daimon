@@ -21,10 +21,10 @@ import structlog
 from daimon.core._models import Tenant, TenantAccessPolicyRecord
 from daimon.core.access_policy import (
     OPEN_ACCESS_POLICY,
-    OPEN_RULE,
-    ChannelRule,
+    AutomaticRules,
     TenantAccessPolicy,
     attach_automatic_rules,
+    room_fact_rules,
 )
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.provider_keys import default_enabled_backends
@@ -263,7 +263,6 @@ async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> 
     )
 
 
-_INSIDE_RULE = ChannelRule(readers="inside")
 _SHADOW_LOGGED: dict[uuid.UUID, float] = {}
 _SHADOW_EVERY = 60.0
 
@@ -277,9 +276,7 @@ async def audience_mode(session: AsyncSession, tenant_id: uuid.UUID) -> str:
     return await read_mode(session, FeaturePlace(tenant_id, "discord"))
 
 
-_Automatic = tuple[dict[str, ChannelRule], bool, bool, dict[str, str]]
-"""The rules, whether a room with no fact is narrow, whether the facts are missing, and each
-public thread's parent."""
+_Automatic = AutomaticRules
 _CACHE_KEY = "audience_automatic_rules"
 _Held = tuple[object, dict[uuid.UUID, _Automatic | None]]
 """A transaction and what was read inside it."""
@@ -342,12 +339,8 @@ async def _automatic_rules(session: AsyncSession, tenant_id: uuid.UUID) -> _Auto
         for room in rooms
         if room.public_thread and room.parent_id is not None
     }
-    rules = {
-        room.channel_id: _INSIDE_RULE if room.narrow else OPEN_RULE
-        for room in rooms
-        if room.channel_id not in public_threads
-    }
-    return rules, True, not usable, public_threads  # a room with no fact is narrow
+    narrow = {room.channel_id: room.narrow for room in rooms}
+    return room_fact_rules(narrow, usable=usable, public_threads=public_threads)
 
 
 async def _stored_rooms(
