@@ -6,6 +6,11 @@ Rows that reference an agent by id already follow it. Audit and history rows
 `long_job_policy_history`, `routine_sandbox_history`), settled or retired
 `task_continuations` and the immutable neutral catalog keep the name they
 recorded. Workflow specs name agents by key inside JSON: see `workflow_agent_rename`.
+
+A workspace prepared for Spaces lists its agents by name (`space_move_agents`), and the room
+pin trigger (`space_place_room`) finds a pinned agent there by name, then its room set by the
+agent's uuid. So a rename moves those names first (`_SPACE_NAME_COLUMNS`), before the pins
+whose trigger reads them; a room set keeps the name it was made from.
 """
 
 from __future__ import annotations
@@ -79,6 +84,13 @@ _KEYED_NAME_COLUMNS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("dm_agent_grants", "agent_name", ("tenant_id",)),
     ("user_skills", "agent_name", ("tenant_id", "principal_id", "name")),
 )
+# A prepared workspace's names for its agents: its agent listing, each agent's room set's
+# agent and the default agent. Moved only once the workspace is prepared, and before the pins.
+_SPACE_NAME_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("space_move_agents", "agent_name"),
+    ("space_agents", "agent_name"),
+    ("space_status", "default_agent_name"),
+)
 _POLICY_NAME_KEYS = ("agent_rules", "agent_channel_pins")
 
 SelfHostedState = Literal["pending", "absent", "taken", "ambiguous"]
@@ -145,6 +157,7 @@ async def rename_agent_references(
     session: AsyncSession, *, tenant_id: uuid.UUID, old: str, new: str
 ) -> None:
     """Point every live reference to `old` at `new`. Idempotent."""
+    await _rename_space_agent(session, tenant_id=tenant_id, old=old, new=new)
     for table_name, column_name in _LIVE_NAME_COLUMNS:
         table = _table(table_name)
         where = _live_filters(table, column_name, tenant_id=tenant_id, old=old)
@@ -161,6 +174,31 @@ async def rename_agent_references(
         .values(agent_name=new)
     )
     await rename_workflow_agents(session, tenant_id=tenant_id, old=old, new=new)
+
+
+async def _rename_space_agent(
+    session: AsyncSession, *, tenant_id: uuid.UUID, old: str, new: str
+) -> None:
+    """In a workspace prepared for Spaces, its listing names the agent `new`, so the pins
+    moved next keep the agent's room set, keys and rules, and a renamed default stays the
+    default. One read in a workspace not prepared, and nothing written."""
+    if not await _prepared(session, tenant_id):
+        return
+    for table_name, column_name in _SPACE_NAME_COLUMNS:
+        table = _table(table_name)
+        where = _live_filters(table, column_name, tenant_id=tenant_id, old=old)
+        await session.execute(update(table).where(*where).values({column_name: new}))
+
+
+async def _prepared(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
+    """Whether the workspace is prepared for Spaces: only then do its Space rows name agents."""
+    status = _table("space_status")
+    found = await session.scalar(
+        select(status.c.prepared_at).where(
+            status.c.tenant_id == tenant_id, status.c.prepared_at.is_not(None)
+        )
+    )
+    return found is not None
 
 
 async def count_agent_references(
@@ -193,6 +231,14 @@ async def count_agent_references(
         _table("user_config"),
         _user_config_filters(tenant_id=tenant_id, old=old),
     )
+    if await _prepared(session, tenant_id):
+        for table_name, column_name in _SPACE_NAME_COLUMNS:
+            table = _table(table_name)
+            await _count(
+                f"{table_name}.{column_name}",
+                table,
+                _live_filters(table, column_name, tenant_id=tenant_id, old=old),
+            )
     counts["workflows.spec"] = await count_workflow_agents(
         session, tenant_id=tenant_id, old=old, new=new
     )
@@ -264,6 +310,11 @@ async def rename_policy_keys(
 
     Called once the agent holds `new`, so an agent still named `old` keeps its
     rules and never takes another agent's. Returns the policy keys that moved.
+
+    Takes no policy-write fence (`lock_policy_writes_exclusive`), so a reader holding it
+    shared never refuses a rename. The fence would keep no reader right: the place
+    decisions it guards read no agent's rule, and tidy, which holds an agent to its rule,
+    reads the agent's name before it takes the fence.
     """
     policy = await session.scalar(
         select(TenantAccessPolicyRecord.policy)

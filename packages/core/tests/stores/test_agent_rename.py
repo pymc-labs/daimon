@@ -12,6 +12,7 @@ from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.agent_rename import (
     _KEYED_NAME_COLUMNS,  # pyright: ignore[reportPrivateUsage]
     _LIVE_NAME_COLUMNS,  # pyright: ignore[reportPrivateUsage]
+    _SPACE_NAME_COLUMNS,  # pyright: ignore[reportPrivateUsage]
     count_agent_references,
     policy_keys_to_move,
     rename_agent_references,
@@ -287,12 +288,8 @@ _KEPT_NAME_COLUMNS = {
     ("turn_origins", "helper_key"): "a helper turn's session key, not a name",
     ("usage_reconcile_progress", "agent_chat_grant"): "an agent-chat session's grant, not a name",
     ("usage_reconcile_progress", "agent_chat_channel"): "a channel id, not a name",
-    # What preparing a workspace for Spaces saw. A rename moves the room pins, whose
-    # trigger then marks a prepared workspace for preparing again.
+    # The pin trigger finds a renamed agent's room set by the agent's uuid, not this name.
     ("spaces", "pinned_agent_name"): "the name a room set was made from",
-    ("space_agents", "agent_name"): "the provider's listing when the workspace was prepared",
-    ("space_move_agents", "agent_name"): "the provider's listing when the workspace was prepared",
-    ("space_status", "default_agent_name"): "the default agent when the workspace was prepared",
 }
 # Moved outside the column lists: by `rename_selfhosted_agent` and by hand.
 _OTHER_RENAMED = {("selfhosted_agents", "name"), ("user_config", "agent_name")}
@@ -312,6 +309,7 @@ def test_agent_name_columns_when_schema_walked_then_each_is_renamed_or_kept() ->
         *_LIVE_NAME_COLUMNS,
         *((table, column) for table, column, _ in _KEYED_NAME_COLUMNS),
         *_OTHER_RENAMED,
+        *_SPACE_NAME_COLUMNS,
         *_KEPT_NAME_COLUMNS,
     }
     assert found <= handled, f"rename or keep each agent-name column: {found - handled}"
