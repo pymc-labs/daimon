@@ -279,6 +279,37 @@ _AUTOMATIC_KEYS: Final = frozenset(
 )
 
 
+_INSIDE_RULE: Final = ChannelRule(readers="inside")
+
+AutomaticRules = tuple[dict[str, ChannelRule], bool, bool, dict[str, str]]
+"""The rules, whether a room with no fact is narrow, whether the facts are missing, and each
+public thread's parent: the arguments `attach_automatic_rules` takes."""
+
+
+def room_fact_rules(
+    narrow: Mapping[str, bool],
+    *,
+    usable: bool,
+    public_threads: Mapping[str, str] | None = None,
+) -> AutomaticRules:
+    """The automatic narrow-room rule from a Discord server's stored room facts while its
+    audience hold is on: a narrow room reads `inside`, a room known open `OPEN_RULE`, and a
+    room with no fact is narrow. Facts that are not usable know no room.
+
+    `public_threads` maps each public thread to its parent: it has its parent's audience,
+    so it takes no rule of its own. The policy store and `daimon.core.spaces` both call it.
+    """
+    if not usable:
+        return {}, True, True, {}
+    threads = dict(public_threads or {})
+    rules = {
+        room: _INSIDE_RULE if is_narrow else OPEN_RULE
+        for room, is_narrow in narrow.items()
+        if room not in threads
+    }
+    return rules, True, False, threads
+
+
 def attach_automatic_rules(
     policy: TenantAccessPolicy,
     rules: dict[str, ChannelRule],
