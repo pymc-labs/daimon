@@ -1,0 +1,33 @@
+{
+  "description": [
+    "Find Mailchimp members by email address or name across every audience, or one:",
+    "exact matches first, then loose ones. For you, not to pass on: to list everyone in",
+    "a known audience, use mailchimp_members."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "list_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Search one audience only."
+      },
+      "query": {
+        "description": "Email address, part of one, or a name.",
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "type": "object"
+  }
+}

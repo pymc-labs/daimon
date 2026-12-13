@@ -1,0 +1,26 @@
+{
+  "description": [
+    "Mailchimp automation workflows with their report summary (opens, clicks, rates).",
+    "For you, not to pass on: for each email of one workflow, use",
+    "mailchimp_automation_emails."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "count": {
+        "default": 10,
+        "description": "Automations per call, 1-1000.",
+        "maximum": 1000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "type": "object"
+  }
+}

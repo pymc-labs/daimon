@@ -272,6 +272,30 @@ def test_every_vendor_call_goes_through_the_shared_boundary() -> None:
         assert sends, f"{row.key} calls its vendor through _vendor.send"
 
 
+_ID = re.compile(r"(^|_)ids?$|^(segment|list|workflow|campaign|link|tag)_?id$", re.IGNORECASE)
+
+
+def test_no_title_or_label_is_built_from_an_id() -> None:
+    """A title or a label is what a person reads: it names the thing, or says plainly that
+    it has no name. Ids stay in the structured fields the agent reads."""
+    for path in sorted(PACK.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            shown: list[ast.expr] = []
+            if isinstance(node, ast.keyword) and node.arg in {"title", "label"}:
+                shown.append(node.value)
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in {"title", "label"} for t in node.targets
+            ):
+                shown.append(node.value)
+            for value in shown:
+                used = [
+                    n.id if isinstance(n, ast.Name) else n.attr
+                    for n in ast.walk(value)
+                    if isinstance(n, ast.Name | ast.Attribute)
+                ]
+                assert not [u for u in used if _ID.search(u)], (path, ast.unparse(value))
+
+
 async def test_the_boundary_stops_reading_an_answer_at_its_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -430,7 +454,14 @@ async def test_content_held_back_is_said_and_offered_privately(
 
 
 #: What a person might search the tools for: every integration's words.
-_QUERY = "Dub short links analytics create"
+async def _search(client: Client[Any]) -> str:
+    """What `search_tools` finds for each pack tool's own words: it returns five at most,
+    so one query can't find them all."""
+    found = [
+        await client.call_tool("search_tools", {"query": name.replace("_", " ")})
+        for name in sorted(TOOLS)
+    ]
+    return " ".join(str(f.content) for f in found)
 
 
 def _server(sessionmaker: async_sessionmaker[AsyncSession]) -> FastMCP:
@@ -487,9 +518,9 @@ async def test_off_the_tools_are_not_offered_and_none_of_their_code_runs(
                         session, tenant_id=tenant, target=FeatureTarget("workspace"),
                         key="builtin_integrations", value=value, set_by=None, surface="cli",
                     )  # fmt: skip
-            found = await client.call_tool("search_tools", {"query": _QUERY})
+            found = await _search(client)
             shown = {t.name for t in await client.list_tools()} | {
-                name for name in TOOLS if name in str(found.content)
+                name for name in TOOLS if name in found
             }
             listed[value] = shown & TOOLS
             refusals[value] = set()
@@ -579,7 +610,7 @@ async def test_off_a_chat_s_catalogue_keeps_the_writes_and_nothing_runs(
     writes = frozenset(w for row in REGISTRY for w in row.writes)
     async with Client(_server(db_session_factory)) as client:
         listed = {t.name for t in await client.list_tools()} & TOOLS
-        found = str((await client.call_tool("search_tools", {"query": _QUERY})).content)
+        found = await _search(client)
         for name in sorted(TOOLS):
             with pytest.raises(ToolError):
                 await client.call_tool(name, _arguments(tools[name]))

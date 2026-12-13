@@ -18,9 +18,9 @@ so no test reaches a vendor.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Any, Final, cast
 
 import httpx
 from daimon.adapters.mcp.tools.integrations._host import refusal
@@ -39,6 +39,10 @@ class Unreadable(ValueError):
     """The answer is not the JSON the integration expects."""
 
 
+Secret = str | Sequence[str]
+"""One saved secret, or every secret a call carries (a token, a client secret)."""
+
+
 @dataclass(frozen=True)
 class Reply:
     """A vendor's answer, read within `LIMIT`, with the key already hidden in `text`."""
@@ -46,7 +50,7 @@ class Reply:
     status: int
     headers: httpx.Headers
     text: str
-    secret: str
+    secret: Secret
 
     def data(self) -> object:
         """The decoded JSON, with the key hidden in every string; `Unreadable` if none."""
@@ -70,10 +74,10 @@ async def send(
     method: str,
     path: str,
     *,
-    secret: str,
+    secret: Secret,
     check: str,
     headers: Mapping[str, str] | None = None,
-    params: Mapping[str, str | int] | None = None,
+    params: Mapping[str, str | int | Sequence[str]] | None = None,
     body: Mapping[str, object] | None = None,
 ) -> Reply:
     """One call to `vendor`. `check` is what the agent does before a write is tried again
@@ -85,7 +89,7 @@ async def send(
             http.stream(
                 method,
                 path,
-                params=dict(params) if params else None,
+                params=cast("dict[str, Any]", dict(params)) if params else None,
                 json=dict(body) if body is not None else None,
                 headers=dict(headers or {}),
             ) as response,
@@ -96,11 +100,52 @@ async def send(
                 if len(read) > LIMIT:
                     raise ToolError(too_large(vendor, write, check))
             text = bytes(read).decode(response.encoding or "utf-8", errors="replace")
+    except httpx.InvalidURL:  # a vendor's cursor too long to send: not an `HTTPError`
+        raise ToolError(unreadable(vendor, write, check)) from None
     except httpx.TimeoutException:
         raise ToolError(unanswered(write, check, f"{vendor} took too long to answer")) from None
     except httpx.HTTPError:
         raise ToolError(unanswered(write, check, f"{vendor} didn't answer")) from None
     return Reply(response.status_code, response.headers, hide(text, secret), secret)
+
+
+def refused(
+    vendor: str,
+    status: int,
+    reason: str | None,
+    *,
+    write: bool,
+    check: str,
+    signed_in: str = "key",
+    find: str | None = None,
+) -> str:
+    """A vendor's refusal (`status` 400 or more) in a person's words. `reason` is the
+    vendor's own, already through `plain`; `signed_in` names what Daimon used ("key",
+    "sign-in"); `find` tells the agent where a right id comes from."""
+    why = f": {reason.rstrip('.')}" if reason else ""
+    nothing = " Nothing was changed." if write else ""
+    if status == 401:
+        return (
+            f"{vendor} refused Daimon's saved {signed_in}{why}. Ask an admin to connect "
+            f"{vendor} again."
+        )
+    if status == 403:
+        return (
+            f"{vendor} doesn't allow this with the saved {signed_in}{why}.{nothing} Ask an "
+            f"admin to check what it may do."
+        )
+    if status == 404:
+        return refusal(f"{vendor} has nothing by that id{why}.{nothing}", agent=find)
+    if status == 429:
+        return f"{vendor} is limiting calls right now.{nothing} Try again in a few minutes."
+    if status >= 500:
+        if write:
+            return refusal(
+                f"{vendor} had a problem{why}, so Daimon can't tell whether it was done.",
+                agent=check,
+            )
+        return f"{vendor} had a problem{why}. Try again in a minute."
+    return f"{vendor} refused this{why}.{nothing} Change what {vendor} names, then try again."
 
 
 def unanswered(write: bool, check: str, what: str) -> str:
@@ -123,24 +168,32 @@ def unreadable(vendor: str, write: bool, check: str) -> str:
     return refusal(f"{what}, so Daimon can't tell whether it was done.", agent=check)
 
 
-def hide(text: str, secret: str) -> str:
-    """`text` with `secret` replaced."""
-    return text.replace(secret, HIDDEN) if secret else text
+def _each(secret: Secret) -> list[str]:
+    """Every secret, longest first, so one inside another is hidden whole."""
+    found = [secret] if isinstance(secret, str) else list(secret)
+    return sorted((s for s in found if s), key=len, reverse=True)
 
 
-def plain(value: object, secret: str, limit: int) -> str:
+def hide(text: str, secret: Secret) -> str:
+    """`text` with every secret replaced."""
+    for one in _each(secret):
+        text = text.replace(one, HIDDEN)
+    return text
+
+
+def plain(value: object, secret: Secret, limit: int) -> str:
     """Vendor text for a person: the key hidden first, then on one line, then clipped, so
     no part of the key is left at the clip."""
     text = " ".join(hide(str(value), secret).split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def redact(value: object, secret: str) -> object:
-    """`value` (decoded JSON) with `secret` taken out of every string in it."""
-    if not secret:
+def redact(value: object, secret: Secret) -> object:
+    """`value` (decoded JSON) with every secret taken out of every string in it."""
+    if not _each(secret):
         return value
     if isinstance(value, str):
-        return value.replace(secret, HIDDEN)
+        return hide(value, secret)
     if isinstance(value, list):
         return [redact(item, secret) for item in cast(list[object], value)]
     if isinstance(value, dict):
@@ -156,11 +209,13 @@ __all__ = [
     "LIMIT",
     "TRANSPORT",
     "Reply",
+    "Secret",
     "Unreadable",
     "client",
     "hide",
     "plain",
     "redact",
+    "refused",
     "send",
     "too_large",
     "unanswered",

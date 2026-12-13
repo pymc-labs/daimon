@@ -1,0 +1,82 @@
+{
+  "description": [
+    "Mailchimp campaigns: title, subject line, sender name, status, type, send time,",
+    "emails sent, audience and recipient count, filtered by status, audience or send",
+    "time. For you, not to pass on: for one campaign's report or body, use",
+    "mailchimp_campaign."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "before_send_time": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Sent before this time, ISO 8601."
+      },
+      "count": {
+        "default": 10,
+        "description": "Campaigns per call, 1-50.",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "list_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only campaigns to this audience."
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "since_send_time": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Sent at or after this time, ISO 8601."
+      },
+      "status": {
+        "anyOf": [
+          {
+            "enum": [
+              "save",
+              "paused",
+              "schedule",
+              "sending",
+              "sent"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only campaigns with this status."
+      }
+    },
+    "type": "object"
+  }
+}

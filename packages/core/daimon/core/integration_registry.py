@@ -72,7 +72,21 @@ REGISTRY: Final[tuple[Integration, ...]] = (
     Integration("google"),
     Integration("toggl"),
     Integration("notion"),
-    Integration("mailchimp"),
+    Integration(
+        "mailchimp",
+        tools=frozenset(
+            {
+                "mailchimp_audiences",
+                "mailchimp_members",
+                "mailchimp_search",
+                "mailchimp_segments",
+                "mailchimp_campaigns",
+                "mailchimp_campaign",
+                "mailchimp_automations",
+                "mailchimp_automation_emails",
+            }
+        ),
+    ),
     Integration(
         "dub",
         tools=frozenset({"dub_links", "dub_analytics", "dub_create"}),
@@ -91,7 +105,7 @@ REGISTRY: Final[tuple[Integration, ...]] = (
     ),
     Integration("linkedin"),
     Integration("site_stats"),
-    Integration("spend"),
+    Integration("spend", tools=frozenset({"spend_report", "spend_keys"})),
 )
 BY_KEY: Final[Mapping[str, Integration]] = MappingProxyType({i.key: i for i in REGISTRY})
 TOOLS: Final[frozenset[str]] = frozenset[str]().union(*(i.tools for i in REGISTRY))

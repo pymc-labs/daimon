@@ -47,6 +47,7 @@ from daimon.core.routine_approval import approval_for
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
+from pydantic import JsonValue
 
 from mcp.types import ToolAnnotations
 
@@ -74,6 +75,19 @@ class Answer(UntrustedResult):
     held_back: str | None = None
     """Set when the tool left something out because others read this place: say so, and
     never guess what was left out."""
+
+
+class Table(Answer):
+    """Rows of the vendor's records, each a list in the order of `columns`."""
+
+    title: str
+    columns: list[str]
+    rows: list[list[JsonValue]]
+    total: int | None = None
+    """How many there are in all, when the vendor says."""
+    next_offset: int | None = None
+    """Call again with this offset for more; None when this was the last of them."""
+    note: str | None = None
 
 
 FOR_AGENT: Final = "For you, not to pass on:"
@@ -197,6 +211,7 @@ __all__ = [
     "FOR_AGENT",
     "Answer",
     "Family",
+    "Table",
     "Use",
     "begin",
     "held_back",

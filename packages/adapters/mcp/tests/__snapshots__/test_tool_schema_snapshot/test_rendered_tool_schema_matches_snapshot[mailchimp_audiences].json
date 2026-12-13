@@ -1,0 +1,26 @@
+{
+  "description": [
+    "Mailchimp audiences (formerly lists) with growth and engagement: member,",
+    "unsubscribe and cleaned counts, open and click rate. For you, not to pass on: each",
+    "row's id is the list_id the other mailchimp tools take."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "count": {
+        "default": 10,
+        "description": "Audiences per call, 1-1000.",
+        "maximum": 1000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "type": "object"
+  }
+}
