@@ -101,11 +101,14 @@ def _upgrade_in_this_transaction() -> None:
     MIGRATION.build_indexes(concurrently=False)
 
 
-# The later migration that replaces this one's room-pin function bodies. The pin tests run on
-# both: with no named Space, a workspace behaves exactly as before it.
+# The later migrations that replace this one's room-pin function bodies. The pin tests run on
+# each: with no named Space and no rename, a workspace behaves exactly as before them.
 LATER = load_migration("named_space_pins_stay")
+FOLLOWS = load_migration("space_pin_follows_rename")
 THEN = pytest.mark.parametrize(
-    "then", [(), (LATER,)], ids=["spaces_stage_a", "named_space_pins_stay"]
+    "then",
+    [(), (LATER,), (LATER, FOLLOWS)],
+    ids=["spaces_stage_a", "named_space_pins_stay", "space_pin_follows_rename"],
 )
 
 

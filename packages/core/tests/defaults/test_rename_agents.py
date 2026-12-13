@@ -6,6 +6,8 @@ import asyncio
 import datetime as dt
 import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -28,8 +30,10 @@ from daimon.core.defaults.rename_agents import (
 )
 from daimon.core.defaults.report import Action, ApplyReport, ResourceOutcome
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores.access_policy import lock_policy_writes_shared
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.testing.db import build_test_engine, isolated_test_schema
 from daimon.testing.factories import make_account, make_routine, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
@@ -402,6 +406,65 @@ async def test_apply_when_provider_rename_fails_after_commit_then_rerun_finishes
     assert list(live) == ["default"] and live["default"]["id"] == "ag_daimon", (
         f"the same agent now holds the new name: {live}"
     )
+
+
+@asynccontextmanager
+async def _other_connection(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
+    """A transaction on a second connection to the test's own schema, as another request
+    would hold it; the policy fence is per schema, so it must be the same one."""
+    schema = isolated_test_schema(db_engine)
+    assert schema is not None, "the other connection needs the test's own schema"
+    url = db_engine.url.render_as_string(hide_password=False)
+    engine = build_test_engine(url, schema, pool_size=1, max_overflow=0)
+    try:
+        async with async_sessionmaker(engine).begin() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("path", ["seeded", "seeded-selfhosted-only", "person"])
+async def test_rename_when_a_reader_holds_the_policy_fence_then_moves_its_rules_too(
+    path: str,
+    tmp_path: Path,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """No rename takes the policy-write fence: while a reader holds it shared, the seeded
+    rename, with or without an agent at the provider, and a person's rename finish whole."""
+    state = FakeMAState()
+    if path == "person":
+        await _tenant_with_routines(db_session, _OWN)
+        _seed(state, _own_agent())
+        old, new = _OWN, "helper"
+    else:
+        await _selfhosted(db_session, db_session_factory, *(["daimon"] if "only" in path else []))
+        db_session.add(
+            TenantAccessPolicyRecord(
+                tenant_id=_TENANT, policy={"agent_rules": {"daimon": {"x": 1}}}
+            )
+        )
+        await db_session.commit()
+        if path == "seeded":
+            _seed(state, _legacy_daimon())
+        old, new = "daimon", "default"
+
+    async with _other_connection(db_engine) as reader:
+        await lock_policy_writes_shared(reader, tenant_id=_TENANT)
+        if path == "person":
+            await _rename_own(db_session_factory, state, new=new)
+        else:
+            report = await _apply(db_session_factory, state, _tree(tmp_path), dry_run=False)
+            assert ("default", Action.RENAMED) in _actions(report), f"renamed: {report}"
+
+    routines = await _names(db_session, "SELECT agent_name FROM routines WHERE tenant_id = :t")
+    assert routines == [new] and old not in _live(state)
+    policy = await db_session.scalar(
+        text("SELECT policy->'agent_rules' FROM tenant_access_policies WHERE tenant_id = :t"),
+        {"t": _TENANT},
+    )
+    assert policy == {new: {"x": 1}}, "the per-agent policy rule moved with the agent"
 
 
 async def test_apply_when_listing_fails_while_planning_then_fails_and_skips_the_agent_pass(
