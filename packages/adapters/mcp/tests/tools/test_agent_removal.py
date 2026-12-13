@@ -9,7 +9,7 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import SkillListResponse
-from daimon.adapters.mcp.auth.resolver import Role
+from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools.agent_removal import (
     _detach_mcp_server_impl,
@@ -21,6 +21,7 @@ from daimon.adapters.mcp.tools.agents import AgentInfo
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
+from daimon.core.space_reads import Switch
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
@@ -39,6 +40,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..harness import auth_identity
 
 _ALLOW_ALL: dict[str, Any] = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+
+
+def _keys_identity(
+    account_id: uuid.UUID, tenant_id: uuid.UUID, role: Role = Role.ADMIN, **fields: Any
+) -> AuthIdentity:
+    """An identity whose request read the `spaces` switch Off: today's keys by agent."""
+    return auth_identity(account_id, tenant_id, role, spaces=Switch(False), **fields)
 
 
 def _make_settings() -> MagicMock:
@@ -928,7 +936,7 @@ async def test_list_agent_keys_impl_returns_sorted_key_names_only(
             set_by_account_id=None,
         )
 
-    auth = auth_identity(
+    auth = _keys_identity(
         uuid.uuid4(), tenant_id, role=Role.USER, bound_channel_id="C_KEYS", agent_id=agent_uuid
     )
     result = await _list_agent_keys_impl(
@@ -945,7 +953,7 @@ async def test_list_agent_keys_impl_returns_empty_list_when_none_set(
         tenant_id=tenant_id, agent_name="demo", agent_id="ag_empty", account_id=uuid.uuid4()
     )
 
-    auth = auth_identity(
+    auth = _keys_identity(
         uuid.uuid4(),
         tenant_id,
         role=Role.USER,
@@ -966,7 +974,7 @@ async def test_list_agent_keys_impl_raises_when_agent_not_found(
     router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
     client = build_fake_anthropic(router.dispatch)
 
-    auth = auth_identity(uuid.uuid4(), tenant_id, role=Role.USER)
+    auth = _keys_identity(uuid.uuid4(), tenant_id, role=Role.USER)
     with pytest.raises(ToolError, match="not found"):
         await _list_agent_keys_impl(
             _runtime(client, session_factory=db_session_factory), auth, agent_name="ghost"
@@ -1001,7 +1009,7 @@ async def test_list_agent_keys_impl_never_returns_a_stored_value(
             set_by_account_id=None,
         )
 
-    auth = auth_identity(
+    auth = _keys_identity(
         uuid.uuid4(), tenant_id, role=Role.USER, bound_channel_id="C_KEYS", agent_id=agent_uuid
     )
     result = await _list_agent_keys_impl(
@@ -1022,7 +1030,7 @@ async def test_list_agent_keys_impl_callable_by_non_admin_on_default_agent(
         tenant_id=tenant_id, agent_name="scoped-agent", agent_id="ag_scoped", account_id=account_id
     )
 
-    auth = auth_identity(
+    auth = _keys_identity(
         account_id, tenant_id, role=Role.USER, bound_channel_id="C_KEYS", agent_id=uuid.uuid4()
     )
     result = await _list_agent_keys_impl(
@@ -1051,16 +1059,134 @@ async def test_remove_agent_key_impl_removes_existing_key(
             set_by_account_id=None,
         )
 
-    auth = auth_identity(uuid.uuid4(), tenant_id, token_kind="cli")
+    auth = _keys_identity(uuid.uuid4(), tenant_id, token_kind="cli")
     runtime = _runtime(client, session_factory=db_session_factory)
     result = await _remove_agent_key_impl(runtime, auth, agent_name="demo", key="API_KEY")
     assert result.removed is True
     assert result.agent_name == "demo"
     assert result.key == "API_KEY"
 
-    admin = auth_identity(auth.account_id, tenant_id, token_kind="cli")
+    admin = _keys_identity(auth.account_id, tenant_id, token_kind="cli")
     remaining = await _list_agent_keys_impl(runtime, admin, agent_name="demo")
     assert remaining == [], "a follow-up listing must no longer contain the removed key"
+
+
+def _nowhere(tenant_id: uuid.UUID) -> Any:
+    """`place_for` for a call Daimon cannot place."""
+    from daimon.core import space_reads
+    from daimon.core.call_place import CallPlace
+
+    def place_for(_runtime: object, _auth: object) -> Any:
+        return space_reads.at(CallPlace.unknown(tenant_id))
+
+    return place_for
+
+
+@pytest.mark.parametrize("on", [True, None], ids=["on", "no value"])
+async def test_list_and_remove_agent_key_never_reach_the_agents_own_rows_unless_off(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    on: bool | None,
+) -> None:
+    """Spaces On, the list and the removal are where the call is (`key_saves`): a place with
+    no Space lists none of the agent's own keys and removes nothing. With no value for the
+    switch both refuse in the one wording, and nothing is removed."""
+    from daimon.adapters.mcp.tools import agent_removal
+    from daimon.core import space_reads
+    from daimon.core.stores.agent_files import list_agent_files
+
+    tenant_id = uuid.uuid4()
+    client = _agent_only_router(
+        tenant_id=tenant_id, agent_name="demo", agent_id="ag_env", account_id=uuid.uuid4()
+    )
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="ag_env")
+    async with db_session_factory() as session, session.begin():
+        await make_tenant(session, platform="discord", id=tenant_id)
+        await put_agent_file(
+            session,
+            tenant_id=tenant_id,
+            agent_id=agent_uuid,
+            key="API_KEY",
+            content="v1",
+            set_by_account_id=None,
+        )
+    monkeypatch.setattr(agent_removal, "place_for", _nowhere(tenant_id))
+    auth = auth_identity(uuid.uuid4(), tenant_id, token_kind="cli", spaces=Switch(on))
+    runtime = _runtime(client, session_factory=db_session_factory)
+    if on:
+        assert await _list_agent_keys_impl(runtime, auth, agent_name="demo") == []
+        removed = await _remove_agent_key_impl(runtime, auth, agent_name="demo", key="API_KEY")
+        assert removed.removed is False
+    else:
+        for call, held in (
+            (_list_agent_keys_impl(runtime, auth, agent_name="demo"), "the list of saved keys"),
+            (_remove_agent_key_impl(runtime, auth, agent_name="demo", key="API_KEY"), "API_KEY"),
+        ):
+            with pytest.raises(ToolError) as refused:
+                await call
+            assert str(refused.value) == space_reads.unknown_key_text(held)
+    async with db_session_factory() as session:
+        kept = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
+    assert [row.key for row in kept] == ["API_KEY"], "the agent's own row is untouched"
+
+
+async def test_remove_agent_key_removes_only_the_copy_the_list_showed(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spaces On, a removal acts on the copy `list_agent_keys` last showed at that place,
+    kept server side while the tools' answers stay names only: a copy replaced since the list
+    is refused, and a key the list showed as one only an admin changes is refused with the
+    list's own line. Neither reaches the store."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from daimon.adapters.mcp.tools import agent_removal
+    from daimon.core import key_saves
+
+    tenant_id = uuid.uuid4()
+    client = _agent_only_router(
+        tenant_id=tenant_id, agent_name="demo", agent_id="ag_seen", account_id=uuid.uuid4()
+    )
+    async with db_session_factory() as session, session.begin():
+        await make_tenant(session, platform="discord", id=tenant_id)
+    monkeypatch.setattr(agent_removal, "place_for", _nowhere(tenant_id))
+    space, at = uuid.uuid4(), datetime.now(UTC)
+    shown = [
+        key_saves.Listed("API_KEY", at, "listed@1", space, True),
+        key_saves.Listed("SHARED", at, "listed@2", space, False, key_saves.SHARED_NOTE),
+    ]
+    asked: list[tuple[str, str | None]] = []
+
+    async def here_at(*_a: object, **_k: object) -> Any:
+        return SimpleNamespace(admin=False)
+
+    async def listed(*_a: object, **_k: object) -> list[key_saves.Listed]:
+        return shown
+
+    async def remove(_sessions: object, _here: object, *, key: str, version: str | None) -> bool:
+        asked.append((key, version))
+        raise key_saves.KeySaveRefused("replaced", "since", kind="stale")
+
+    monkeypatch.setattr(key_saves, "here_at", here_at)
+    monkeypatch.setattr(key_saves, "listed", listed)
+    monkeypatch.setattr(key_saves, "remove", remove)
+    auth = auth_identity(uuid.uuid4(), tenant_id, token_kind="cli", spaces=Switch(True))
+    runtime = _runtime(client, session_factory=db_session_factory)
+    assert await _list_agent_keys_impl(runtime, auth, agent_name="demo") == ["API_KEY", "SHARED"]
+    with pytest.raises(ToolError) as stale:
+        await _remove_agent_key_impl(runtime, auth, agent_name="demo", key="API_KEY")
+    assert str(stale.value) == (
+        "API_KEY changed after the keys were listed, so it was not removed. "
+        "List the keys again and check with them before removing it."
+    )
+    assert asked == [("API_KEY", "listed@1")], "the removal names the version listed"
+    with pytest.raises(ToolError) as shared:
+        await _remove_agent_key_impl(runtime, auth, agent_name="demo", key="SHARED")
+    assert str(shared.value) == (
+        f"SHARED: {key_saves.SHARED_NOTE} The key is unchanged. Do not retry."
+    )
+    assert asked == [("API_KEY", "listed@1")], "a shared key never reaches the store"
 
 
 async def test_remove_agent_key_impl_is_idempotent_when_key_absent(
@@ -1071,7 +1197,7 @@ async def test_remove_agent_key_impl_is_idempotent_when_key_absent(
         tenant_id=tenant_id, agent_name="demo", agent_id="ag_env2", account_id=uuid.uuid4()
     )
 
-    auth = auth_identity(uuid.uuid4(), tenant_id, token_kind="cli")
+    auth = _keys_identity(uuid.uuid4(), tenant_id, token_kind="cli")
     result = await _remove_agent_key_impl(
         _runtime(client, session_factory=db_session_factory),
         auth,
@@ -1089,7 +1215,7 @@ async def test_remove_agent_key_impl_raises_when_agent_not_found(
     router.add("GET", r"/v1/agents", lambda _r, _m: list_response([]))
     client = build_fake_anthropic(router.dispatch)
 
-    auth = auth_identity(uuid.uuid4(), tenant_id, role=Role.USER)
+    auth = _keys_identity(uuid.uuid4(), tenant_id, role=Role.USER)
     with pytest.raises(ToolError, match="not found"):
         await _remove_agent_key_impl(
             _runtime(client, session_factory=db_session_factory),
@@ -1132,12 +1258,12 @@ async def test_remove_agent_key_impl_refuses_non_admin_on_default_agent_and_dele
         tenant_id=tenant_id, agent_name="scoped-agent", agent_id="ag_scoped2", account_id=account_id
     )
 
-    auth = auth_identity(account_id, tenant_id, role=Role.USER)
+    auth = _keys_identity(account_id, tenant_id, role=Role.USER)
     runtime = _runtime(client, session_factory=db_session_factory)
     with pytest.raises(ToolError, match="needs an admin"):
         await _remove_agent_key_impl(runtime, auth, agent_name="scoped-agent", key="SHARED_KEY")
 
-    admin = auth_identity(account_id, tenant_id, token_kind="cli")
+    admin = _keys_identity(account_id, tenant_id, token_kind="cli")
     assert await _list_agent_keys_impl(runtime, admin, agent_name="scoped-agent") == [
         "SHARED_KEY"
     ], "a refused removal must leave the stored key exactly where it was"
@@ -1154,7 +1280,7 @@ async def test_remove_agent_key_impl_allows_admin_on_default_agent(
         tenant_id=tenant_id, agent_name="scoped-agent", agent_id="ag_scoped3", account_id=account_id
     )
 
-    auth = auth_identity(account_id, tenant_id, token_kind="cli")
+    auth = _keys_identity(account_id, tenant_id, token_kind="cli")
     result = await _remove_agent_key_impl(
         _runtime(client, session_factory=db_session_factory),
         auth,
@@ -1190,7 +1316,7 @@ async def test_remove_agent_key_impl_refuses_non_admin_when_agent_unreachable(
         account_id=account_id,
     )
 
-    auth = auth_identity(account_id, tenant_id, role=Role.USER)
+    auth = _keys_identity(account_id, tenant_id, role=Role.USER)
     with pytest.raises(ToolError, match="admin"):
         await _remove_agent_key_impl(
             _runtime(client, session_factory=db_session_factory),
@@ -1220,7 +1346,7 @@ async def test_remove_agent_key_impl_succeeds_against_seeded_agent_with_no_daimo
             set_by_account_id=None,
         )
 
-    auth = auth_identity(uuid.uuid4(), tenant_id, token_kind="cli")
+    auth = _keys_identity(uuid.uuid4(), tenant_id, token_kind="cli")
     result = await _remove_agent_key_impl(
         _runtime(client, session_factory=db_session_factory),
         auth,
@@ -1263,12 +1389,12 @@ async def test_remove_agent_key_impl_isolates_between_agents_in_same_tenant(
             set_by_account_id=None,
         )
 
-    auth = auth_identity(uuid.uuid4(), tenant_id, token_kind="cli")
+    auth = _keys_identity(uuid.uuid4(), tenant_id, token_kind="cli")
     runtime = _runtime(client, session_factory=db_session_factory)
     result = await _remove_agent_key_impl(runtime, auth, agent_name="agent-a", key="SHARED")
     assert result.removed is True
 
-    admin = auth_identity(auth.account_id, tenant_id, token_kind="cli")
+    admin = _keys_identity(auth.account_id, tenant_id, token_kind="cli")
     remaining = await _list_agent_keys_impl(runtime, admin, agent_name="agent-b")
     assert remaining == ["SHARED"], "removing from agent-a must not affect agent-b's SHARED key"
 
@@ -1315,7 +1441,7 @@ async def _assert_remove_then_add_refused(
             set_by_account_id=None,
         )
     runtime = _runtime(client, session_factory=db_session_factory)
-    auth = auth_identity(uuid.uuid4(), tenant_id, role=Role.USER)
+    auth = _keys_identity(uuid.uuid4(), tenant_id, role=Role.USER)
 
     with pytest.raises(ToolError, match="needs an admin"):
         await _remove_agent_key_impl(runtime, auth, agent_name=agent_name, key="GITLAB_TOKEN")

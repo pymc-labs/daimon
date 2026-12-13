@@ -2,29 +2,36 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import { api } from "@/lib/api"
-import type { AgentKey, AgentToolRule, AgentToolRules, CodingKey, ConnectBatch, ConnectStatus, GoogleBinding, KnowledgeStores, MintedCodingKey, PersonRef } from "../types"
+import type { AgentKey, AgentToolRule, AgentToolRules, CodingKey, ConnectBatch, ConnectStatus, GoogleBinding, KeySpace, KnowledgeStores, MintedCodingKey, PersonRef } from "../types"
 
 const fail = (e: Error) => toast.error(e.message)
 
 const keysKey = (id: string) => ["agents", id, "keys"] as const
 const codingKey = (id: string) => ["agents", id, "coding-keys"] as const
+const spacesKey = (id: string) => ["agents", id, "key-spaces"] as const
 
 /** The names of the agent's stored keys; `enabled` is whether the reader sees setup. */
 export const useAgentKeys = (id: string, enabled: boolean) =>
   useQuery({ queryKey: keysKey(id), queryFn: () => api.get<AgentKey[]>(`/api/agents/${id}/keys`), enabled, retry: false })
 
-/** Store a value under a name, or remove a name. The value is sent once and never read back. */
+/** Where a key saved here can go. Two or more is a choice the person makes ("Who can use this key"); none or one is no choice. */
+export const useKeySpaces = (id: string, enabled: boolean) =>
+  useQuery({ queryKey: spacesKey(id), queryFn: () => api.get<KeySpace[]>(`/api/agents/${id}/key-spaces`), enabled, retry: false })
+
+/** Store a value under a name, or remove a name. The value is sent once and never read back. `space` and `version` are sent only when known: the Space chosen, and the copy a change acts on. */
 export function useAgentKeyWrites(id: string) {
   const qc = useQueryClient()
   const done = () => qc.invalidateQueries({ queryKey: keysKey(id) })
   return {
     save: useMutation({
-      mutationFn: (b: { key: string; value: string }) => api.put<AgentKey>(`/api/agents/${id}/keys/${encodeURIComponent(b.key)}`, { value: b.value }),
+      mutationFn: (b: { key: string; value: string; space?: string; version?: string }) =>
+        api.put<AgentKey>(`/api/agents/${id}/keys/${encodeURIComponent(b.key)}`, { value: b.value, ...(b.space ? { space: b.space } : {}), ...(b.version ? { version: b.version } : {}) }),
       onSuccess: done,
       onError: fail,
     }),
     remove: useMutation({
-      mutationFn: (key: string) => api.del<{ removed: boolean }>(`/api/agents/${id}/keys/${encodeURIComponent(key)}`),
+      mutationFn: (k: { key: string; version?: string }) =>
+        api.del<{ removed: boolean }>(`/api/agents/${id}/keys/${encodeURIComponent(k.key)}${k.version ? `?version=${encodeURIComponent(k.version)}` : ""}`),
       onSuccess: done,
       onError: fail,
     }),

@@ -6,18 +6,18 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import structlog
 from cryptography.fernet import InvalidToken, MultiFernet
-from daimon.core._models import AgentFile
+from daimon.core._models import AgentFile, SpaceAgent
 from daimon.core.agent_env_crypto import decode_value, encode_value
 from daimon.core.config import load_crypto_settings
 from daimon.core.env_file import ENV_NAME_PATTERN, env_name_hard_denied
 from daimon.core.errors import StoreError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.stores.domain import AgentFileRow
-from sqlalchemy import and_, delete, func, or_, select, text, tuple_, update
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -345,6 +345,12 @@ class SpaceFile:
     shared_across_spaces: bool
     agent_id: uuid.UUID
     key: str
+    updated_at: datetime
+
+    @property
+    def version(self) -> str:
+        """The row and when it last changed: a replace or delete by Space acts on it."""
+        return f"{self.space_id}@{self.updated_at.isoformat()}"
 
 
 async def list_space_files(
@@ -360,7 +366,11 @@ async def list_space_files(
         return []
     result = await session.execute(
         select(
-            AgentFile.space_id, AgentFile.shared_across_spaces, AgentFile.agent_id, AgentFile.key
+            AgentFile.space_id,
+            AgentFile.shared_across_spaces,
+            AgentFile.agent_id,
+            AgentFile.key,
+            AgentFile.updated_at,
         ).where(
             AgentFile.tenant_id == tenant_id,
             or_(
@@ -370,8 +380,8 @@ async def list_space_files(
         )
     )
     return [
-        SpaceFile(space_id, shared, agent_id, key)
-        for space_id, shared, agent_id, key in result
+        SpaceFile(space_id, shared, agent_id, key, at)
+        for space_id, shared, agent_id, key, at in result
         if space_id is not None
     ]
 
@@ -393,6 +403,118 @@ async def files_of(
     rows = result.scalars().all()
     cipher = _cipher(session) if rows else None
     return [_row(cipher, o) for o in rows]
+
+
+# ---- Keys kept by Space ---------------------------------------------------------------------
+#
+# With Spaces On a person's key is saved into a Space (`daimon.core.key_saves`), at exactly
+# (Space, key), as `stores.space_keys` keeps an integration's key: the agent key beside it
+# is the Space's agent, or the Space's own id. Every write moves the row's change time past
+# its last one, so two writes never leave one version (`SpaceFile.version`). These do not
+# authorize: the caller has checked that the person may change keys in that Space.
+
+
+def _agent_of_space(space_id: uuid.UUID) -> ColumnElement[uuid.UUID]:
+    """The agent key beside a Space, as the Spaces triggers' `agent_of_space` fills it."""
+    agent = select(SpaceAgent.agent_uuid).where(SpaceAgent.space_id == space_id).scalar_subquery()
+    return func.coalesce(agent, space_id)
+
+
+def _next_stamp() -> ColumnElement[datetime]:
+    return func.greatest(func.clock_timestamp(), AgentFile.updated_at + timedelta(microseconds=1))
+
+
+async def lock_space_keys(
+    session: AsyncSession, *, tenant_id: uuid.UUID, space_id: uuid.UUID
+) -> None:
+    """Hold one Space's key-set lock until the transaction ends: a writer that reads the
+    Space's key names and then adds one takes it first (`lock_agent_keys`' reason)."""
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"space_keys:{tenant_id}:{space_id}"},
+    )
+
+
+async def put_space_file(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    space_id: uuid.UUID,
+    key: str,
+    content: str,
+    set_by_account_id: uuid.UUID | None,
+    expected_updated_at: datetime | None,
+) -> AgentFileRow | None:
+    """Save `key` in `space_id` only while it is as the caller read it, in one statement:
+    absent (`expected_updated_at` None), or the copy changed at `expected_updated_at`.
+    None when another write won (`put_agent_file_if_unchanged`'s rule)."""
+    _require_storable(key, content)
+    cipher = _write_cipher(session)
+    content, encoding = encode_value(cipher, content)
+    where = (
+        AgentFile.tenant_id == tenant_id,
+        AgentFile.space_id == space_id,
+        AgentFile.key == key,
+    )
+    if expected_updated_at is None:
+        stmt = (
+            pg_insert(AgentFile)
+            .values(
+                tenant_id=tenant_id,
+                agent_id=_agent_of_space(space_id),
+                space_id=space_id,
+                key=key,
+                content=content,
+                encoding=encoding,
+                created_by_account_id=set_by_account_id,
+                last_set_by_account_id=set_by_account_id,
+                updated_at=func.clock_timestamp(),
+            )
+            .on_conflict_do_nothing()
+            .returning(AgentFile)
+            .execution_options(populate_existing=True)
+        )
+    else:
+        stmt = (
+            update(AgentFile)
+            .where(*where, AgentFile.updated_at == expected_updated_at)
+            .values(
+                content=content,
+                encoding=encoding,
+                updated_at=_next_stamp(),
+                last_set_by_account_id=set_by_account_id,
+            )
+            .returning(AgentFile)
+            .execution_options(populate_existing=True)
+        )
+    async with _encoding_writer(session):
+        result = await session.execute(stmt)
+    orm = result.scalar_one_or_none()
+    await session.flush()
+    return None if orm is None else _row(cipher, orm)
+
+
+async def delete_space_file(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    space_id: uuid.UUID,
+    key: str,
+    updated_at: datetime,
+) -> bool:
+    """Delete `key` from `space_id` only while it is the copy changed at `updated_at`;
+    whether it did."""
+    result = await session.execute(
+        delete(AgentFile)
+        .where(
+            AgentFile.tenant_id == tenant_id,
+            AgentFile.space_id == space_id,
+            AgentFile.key == key,
+            AgentFile.updated_at == updated_at,
+        )
+        .returning(AgentFile.key)
+    )
+    return result.first() is not None
 
 
 async def delete_agent_file(

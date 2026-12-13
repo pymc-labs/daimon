@@ -272,6 +272,28 @@ def test_a_private_place_uses_every_member_space_without_repositories() -> None:
     )
 
 
+def test_a_key_is_saved_in_a_rooms_space_and_only_its_members_count() -> None:
+    """Where a key saved at a place may go (`save_standing`): a room's one Space whoever
+    asks, so an admin who is no member can save there; a private place's member Spaces.
+    Only a member role counts: a guest who may use a room's Space is no member of it."""
+
+    def save(facts: Mapping[str, Any], who: str, room: str | None = None) -> tuple[Any, ...]:
+        found = spaces.save_standing(facts, Call(ROOM if room else DM, who, room))
+        return found.spaces, found.member
+
+    assert save(TEAM, "acme_u", ACME_ROOM) == (("acme",), ("acme",))
+    assert ask(TEAM, "alice", ACME_ROOM).spaces == ("acme",), "alice may use acme's room"
+    assert save(TEAM, "alice", ACME_ROOM) == (("acme",), ()), "as a guest, not a member"
+    assert ask(TEAM, "guest", WITH_GUESTS).spaces == ()
+    assert save(TEAM, "guest", WITH_GUESTS) == (("team",), ()), "the room's Space still stands"
+    assert save(TEAM, "alice", ALUMNI) == ((), ()), "a room outside every Space"
+    assert save(TEAM, "dual") == (("acme", "globex"), ("acme", "globex"))
+    assert save(TEAM, "guest") == ((), ()), "a guest alone has no Space of their own"
+    open_team = world({"m": []}, {GENERAL: ("m",)}, compiled({}))
+    assert save(open_team, "m", GENERAL) == ((WORKSPACE,), (WORKSPACE,))
+    assert save({}, "m", GENERAL) == ((), ()), "a policy that cannot be read is nowhere"
+
+
 def test_disjoint_spaces_without_rooms_stay_apart_and_an_overlap_fails_closed() -> None:
     policy = compiled(
         {

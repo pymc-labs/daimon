@@ -24,10 +24,25 @@ _NOT_SET_UP = "Coding keys aren't set up on this install."
 class KeyDoc(BaseModel):
     key: str
     updated_at: datetime
+    # Spaces On only; left out of the answer otherwise, so Off and Report only answer
+    # exactly `key` and `updated_at`.
+    version: str | None = None
+    can_change: bool | None = None
+    note: str | None = None
+    space: uuid.UUID | None = None
+    space_label: str | None = None
+
+
+class KeySpaceDoc(BaseModel):
+    id: uuid.UUID
+    label: str
 
 
 class KeyBody(BaseModel):
     value: SecretStr
+    # Spaces On: the Space it goes into ("Who can use this key"), and the copy it replaces.
+    space: uuid.UUID | None = None
+    version: str | None = None
 
 
 class Removed(BaseModel):
@@ -74,7 +89,7 @@ class ConnectStatusDoc(BaseModel):
 def agent_keys_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter(prefix="/api/agents")
 
-    @router.get("/{agent_id}/keys")
+    @router.get("/{agent_id}/keys", response_model_exclude_none=True)
     async def list_keys(caller: Viewer, agent_id: str) -> list[KeyDoc]:  # pyright: ignore[reportUnusedFunction]
         try:
             rows = await agent_keys.list_key_names(
@@ -82,9 +97,30 @@ def agent_keys_router(runtime: WebRuntime) -> APIRouter:
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-        return [KeyDoc(key=r.key, updated_at=r.updated_at) for r in rows]
+        return [
+            KeyDoc(
+                key=r.key,
+                updated_at=r.updated_at,
+                version=r.version,
+                can_change=r.can_change,
+                note=r.note,
+                space=r.space,
+                space_label=r.space_label,
+            )
+            for r in rows
+        ]
 
-    @router.put("/{agent_id}/keys/{key}")
+    @router.get("/{agent_id}/key-spaces")
+    async def list_key_spaces(caller: Viewer, agent_id: str) -> list[KeySpaceDoc]:  # pyright: ignore[reportUnusedFunction]
+        try:
+            found = await agent_keys.key_spaces(
+                change_deps(runtime).edit, actor=actor_of(caller), ma_agent_id=agent_id
+            )
+        except AgentEditError as exc:
+            raise edit_refusal(exc) from exc
+        return [KeySpaceDoc(id=s.id, label=s.label) for s in found]
+
+    @router.put("/{agent_id}/keys/{key}", response_model_exclude_none=True)
     async def set_key(caller: Editor, agent_id: str, key: str, body: KeyBody) -> KeyDoc:  # pyright: ignore[reportUnusedFunction]
         try:
             row = await agent_keys.set_key(
@@ -94,13 +130,17 @@ def agent_keys_router(runtime: WebRuntime) -> APIRouter:
                 key=key,
                 value=body.value.get_secret_value(),
                 audited=recorded(runtime, caller, "Set agent key", key),
+                space=body.space,
+                version=body.version,
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
         return KeyDoc(key=row.key, updated_at=row.updated_at)
 
     @router.delete("/{agent_id}/keys/{key}")
-    async def remove_key(caller: Editor, agent_id: str, key: str) -> Removed:  # pyright: ignore[reportUnusedFunction]
+    async def remove_key(  # pyright: ignore[reportUnusedFunction]
+        caller: Editor, agent_id: str, key: str, version: str | None = None
+    ) -> Removed:
         try:
             removed = await agent_keys.remove_key(
                 change_deps(runtime).edit,
@@ -108,6 +148,7 @@ def agent_keys_router(runtime: WebRuntime) -> APIRouter:
                 ma_agent_id=agent_id,
                 key=key,
                 audited=recorded(runtime, caller, "Removed agent key", key),
+                version=version,
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc

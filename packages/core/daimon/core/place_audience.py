@@ -96,6 +96,18 @@ async def signed_room_at(
     return spaces.signed_room_of(facts, place.spaces_call(facts["asker"].get("discord")))
 
 
+async def save_standing_at(
+    sessions: async_sessionmaker[AsyncSession], place: CallPlace, *, now: datetime | None = None
+) -> spaces.SaveStanding:
+    """Where a key saved at `place` may go (`spaces.save_standing`), decided on the facts
+    `place_decision` reads. A policy that cannot be read is nowhere."""
+    now = now or datetime.now(UTC)
+    facts, _, _ = await place_facts(sessions, place, now=now)
+    if facts is None:
+        return spaces.SaveStanding((), (), spaces.UNREADABLE)
+    return spaces.save_standing(facts, place.spaces_call(facts["asker"].get("discord")))
+
+
 async def place_facts(
     sessions: async_sessionmaker[AsyncSession],
     place: CallPlace,
@@ -175,4 +187,11 @@ async def _asker_discord(session: AsyncSession, place: CallPlace) -> str | None:
     )
 
 
-__all__ = ["PlaceDecision", "decide_place", "place_decision", "place_facts", "signed_room_at"]
+__all__ = [
+    "PlaceDecision",
+    "decide_place",
+    "place_decision",
+    "place_facts",
+    "save_standing_at",
+    "signed_room_at",
+]
