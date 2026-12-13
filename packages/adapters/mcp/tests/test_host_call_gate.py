@@ -26,7 +26,7 @@ from daimon.adapters.mcp.middleware.host_call_gate import (
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._outbound import TurnScope, approve
-from daimon.core import host_calls, routine_approval, tool_safety
+from daimon.core import host_calls, routine_approval, space_reads, tool_safety
 from daimon.core.authz import Subject
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.confirmation import (
@@ -444,6 +444,8 @@ async def _claude_outcome(
         rules_for=agent_rule_lookup(
             rig.sessions,
             tenant_id=rig.tenant_id,
+            switch=space_reads.Switch(False),
+            place=space_reads.nowhere(rig.tenant_id, "a test"),
             agent_id=_MA_AGENT,
             server_urls={DAIMON_SERVER_NAME: _URL},
             also_urls={DAIMON_SERVER_NAME: _URL},
@@ -583,7 +585,7 @@ async def test_a_rule_on_an_ungated_tool_is_decided_as_on_claude(
             trusted_servers=frozenset({DAIMON_SERVER_NAME}),
             confirmed_tools=protected_tools(policy),
             rules_for=agent_rule_lookup(
-                rig.sessions, tenant_id=rig.tenant_id, agent_id=_MA_AGENT,
+                rig.sessions, tenant_id=rig.tenant_id, switch=space_reads.Switch(False), place=space_reads.nowhere(rig.tenant_id, "a test"), agent_id=_MA_AGENT,
                 server_urls={DAIMON_SERVER_NAME: _URL}, also_urls={DAIMON_SERVER_NAME: _URL},
                 channel_id=_CHANNEL,
             ),

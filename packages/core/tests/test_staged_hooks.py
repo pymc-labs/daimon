@@ -73,6 +73,19 @@ UNGATED: dict[tuple[str, str], Mention] = {
         "resolved in the same pass as the session's other features, so it is not read again",
         read_by=("core/daimon/core/features/snapshot.py", "resolve_features"),
     ),
+    ("core/daimon/core/space_reads.py", "of"): Mention(
+        "the switch a turn's feature snapshot already holds, so a read by place asks nothing",
+        read_by=("core/daimon/core/space_reads.py", "of"),
+    ),
+    ("core/daimon/core/space_reads.py", "resolve"): Mention(
+        "a request with no snapshot resolves the switch once, and tests it in `Switch.of`",
+        read_by=("core/daimon/core/space_reads.py", "of"),
+    ),
+    ("core/daimon/core/headless_runner.py", "unattended_limits"): Mention(
+        "a headless run resolves the switch in the time-limit read it already takes, and "
+        "tests it in `Switch.of`",
+        read_by=("core/daimon/core/space_reads.py", "of"),
+    ),
     ("core/daimon/core/history_copy.py", "<module>"): Mention(
         "the copy of a workspace's history is kept from Report only, so Report only measures "
         "on what On reads; it changes nothing a person sees "

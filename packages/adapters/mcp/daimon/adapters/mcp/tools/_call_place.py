@@ -12,14 +12,10 @@ from datetime import UTC, datetime
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
-from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_routine, of_turn
+from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_turn
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.routine_approval import revision_now
+from daimon.core.space_reads import PlaceFor, Switch, routine_fire
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.core.stores.identity import find_platform_principal
-from daimon.core.stores.lead_intake import fire_revision
-from daimon.core.stores.routines import get_routine
-from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.turn_origins import get_session_origin
 
 
@@ -50,6 +46,32 @@ async def call_place(runtime: McpRuntime, auth: AuthIdentity) -> CallPlace:
     return unknown
 
 
+def place_for(runtime: McpRuntime, auth: AuthIdentity) -> PlaceFor:
+    """This call's place for a read by place (`daimon.core.space_reads`), worked out only
+    when the workspace reads by place."""
+
+    async def place() -> CallPlace:
+        return await call_place(runtime, auth)
+
+    return place
+
+
+def switch_for(runtime: McpRuntime, auth: AuthIdentity) -> Switch:
+    """The workspace's `spaces` switch for this request: the one the identity middleware
+    read for it and set on its identity (`AuthIdentity.spaces`), so the backstop, the host
+    call gate, session checks and every tool of one request read one value. An identity
+    built outside a request (no middleware ran) reads its own, once, with the server's
+    settings."""
+    if auth.spaces is not None:
+        return auth.spaces
+    return Switch.read(
+        runtime.session_factory,
+        runtime.settings,
+        tenant_id=auth.tenant_id,
+        platform=auth.platform or None,
+    )
+
+
 def _personal(auth: AuthIdentity) -> bool:
     """The credential is one person's own, and nobody else reads what it gets: a registered
     personal CLI key with no execution binding (`AuthIdentity.is_personal_user`), or the
@@ -59,35 +81,19 @@ def _personal(auth: AuthIdentity) -> bool:
 
 
 async def _routine_place(runtime: McpRuntime, auth: AuthIdentity, unknown: CallPlace) -> CallPlace:
-    """A routine's fire, for the owner and destination it started with while it is live.
-    An edit since it began (another owner, room, prompt or agent) places it nowhere."""
+    """A routine's fire (`space_reads.routine_fire`), for the run that signed this call."""
     assert auth.routine_id is not None
     if auth.execution_id is None:
         return unknown
     async with runtime.session_factory() as session:
-        started = await fire_revision(session, auth.tenant_id, auth.routine_id, auth.execution_id)
-        row = await get_routine(session, auth.routine_id, tenant_id=auth.tenant_id)
-        if started is None or row is None or await revision_now(session, row) != started:
-            return unknown
-        platform = auth.platform
-        if platform is None:
-            tenant = await get_tenant(session, auth.tenant_id)
-            platform = tenant.platform if tenant is not None else None
-        if platform is None:
-            return unknown
-        owner = (
-            await find_platform_principal(
-                session,
-                tenant_id=auth.tenant_id,
-                platform=platform,
-                external_id=row.created_by_user_id,
-            )
-            if row.created_by_user_id
-            else None
+        return await routine_fire(
+            session,
+            tenant_id=auth.tenant_id,
+            routine_id=auth.routine_id,
+            execution_id=auth.execution_id,
+            platform=auth.platform,
+            held=unknown.held,
         )
-    return of_routine(
-        row, platform=platform, owner=owner.account_id if owner else None, held=unknown.held
-    )
 
 
 async def _web_origin(runtime: McpRuntime, auth: AuthIdentity) -> TurnOriginRow | None:
@@ -114,4 +120,4 @@ async def _web_origin(runtime: McpRuntime, auth: AuthIdentity) -> TurnOriginRow 
     return origin
 
 
-__all__ = ["call_place"]
+__all__ = ["call_place", "place_for", "switch_for"]

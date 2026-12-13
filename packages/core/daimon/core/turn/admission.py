@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 import structlog
 from anthropic import APIError, APIStatusError
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
-from daimon.core import channel_backend
+from daimon.core import channel_backend, space_reads
 from daimon.core.access_policy import (
     TenantAccessPolicy,
     agent_invoker_roles,
@@ -1829,12 +1829,38 @@ async def _admit_gates(
         policy, grant, source_sealed, await _dm_memory_read_only(deps, grant)
     )
 
-    # The agent's rules on daimon's own tools, read once per turn (no query
-    # unless tool safety and agent rules are both on).
+    # The agent's rules on daimon's own tools, read once per turn (no query unless tool
+    # safety and agent rules are both on). Read here, by agent, as below On a turn reads
+    # them; where the features the turn runs with say the workspace reads by place
+    # (`spaces` On), `with_features` reads them again by place.
     daimon_rule_tools = await daimon_rule_tools_for(
-        deps.sessionmaker, deps.tool_safety, tenant_id=tenant_id, agent_id=agent.id
+        deps.sessionmaker,
+        deps.tool_safety,
+        tenant_id=tenant_id,
+        agent_id=agent.id,
+        switch=space_reads.Switch(False),
     )
     mark("daimon_rule_tools")
+    by_place: list[frozenset[str]] = []
+    rules_agent_id = agent.id
+
+    async def with_features(admission: Admission) -> Admission:
+        """`admission` with the features its turn runs with; On, the pause list by place."""
+        features = await features_at(admission)
+        switch = space_reads.Switch.of(features)
+        if not await switch.on():
+            return replace(admission, features=features)
+        if not by_place:
+            by_place.append(
+                await daimon_rule_tools_for(
+                    deps.sessionmaker,
+                    deps.tool_safety,
+                    tenant_id=tenant_id,
+                    agent_id=rules_agent_id,
+                    switch=switch,
+                )
+            )
+        return replace(admission, features=features, daimon_rule_tools=by_place[0])
 
     backend_counterpart: AgentRevision | None = None
     backend_agent_revision: AgentBackendRevision | None = None
@@ -1902,7 +1928,7 @@ async def _admit_gates(
             backend_agent_revision=agent_revision,
             backend_thread_id=_thread_of(agent_revision),
         )
-        provisional = replace(provisional, features=await features_at(provisional))
+        provisional = await with_features(provisional)
         try:
             pinned = await counterpart_pin(
                 deps,
@@ -2274,7 +2300,7 @@ async def _admit_gates(
         web=await _web_links(deps, tenant_id, principal.account_id, chat_admin=effective_admin),
         **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
     )
-    result = replace(result, features=await features_at(result))
+    result = await with_features(result)
     await require_tool_limits_hold(deps, result)
     if follow_generation is not None:
         # Admitted: this conversation follows its agent (M03), only if its slot is
@@ -2839,7 +2865,11 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     asks_before_publishing = _asks_before_publishing(policy, grant)
     approval_gate = _approval_gate_for(deps, policy, grant, admission.agent.id)
     rule_tools = await daimon_rule_tools_for(
-        deps.sessionmaker, deps.tool_safety, tenant_id=grant.tenant_id, agent_id=admission.agent.id
+        deps.sessionmaker,
+        deps.tool_safety,
+        tenant_id=grant.tenant_id,
+        agent_id=admission.agent.id,
+        switch=space_reads.Switch.of(admission.features),
     )
     # A room that became contained since admission answers with no signed-identity
     # server: the session is built from this agent.
@@ -3288,6 +3318,7 @@ async def _capture_backend_source(
                 deps.tool_safety,
                 tenant_id=context.tenant_id,
                 agent_id=actual.id,
+                switch=space_reads.Switch(False),
             )
             admission = Admission(
                 context.account_id,
@@ -3332,6 +3363,19 @@ async def _capture_backend_source(
             )
             features = without_long_term_memory(features) if relay else features
             admission = replace(admission, features=features)
+            on = space_reads.Switch.of(features)
+            if await on.on():
+                # The workspace reads by place: the pause list as the place says.
+                admission = replace(
+                    admission,
+                    daimon_rule_tools=await daimon_rule_tools_for(
+                        deps.sessionmaker,
+                        deps.tool_safety,
+                        tenant_id=context.tenant_id,
+                        agent_id=actual.id,
+                        switch=on,
+                    ),
+                )
             mark("admission")
             request = ProviderPreparationRequest(
                 deps,

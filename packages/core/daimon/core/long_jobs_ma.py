@@ -12,6 +12,7 @@ from decimal import ROUND_CEILING
 
 import anthropic
 from anthropic.types.beta import BetaManagedAgentsSession
+from daimon.core import space_reads
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import (
@@ -273,6 +274,10 @@ class ManagedLongJobPort:
             ):
                 raise WorkerVanished("Approved environment changed before launch")
         record = await self.recorder(job)
+        # One read of the `spaces` switch for this drive: its gates and its decider share it.
+        switch = space_reads.Switch.read(
+            self.sm, self.settings, tenant_id=job.tenant_id, platform=job.platform
+        )
         with unattended_sends(
             session_gate(
                 self.client,
@@ -282,6 +287,7 @@ class ManagedLongJobPort:
                 public_url=None,
                 session_factory=self.sm,
                 tenant_id=job.tenant_id,
+                switch=switch,
                 entry_point="long_job",
             )
         ):
@@ -307,6 +313,8 @@ class ManagedLongJobPort:
                     public_url=None,
                     session_factory=self.sm,
                     tenant_id=job.tenant_id,
+                    switch=switch,
+                    place=space_reads.of_long_job(job),
                     entry_point="long_job",
                 ),
             )

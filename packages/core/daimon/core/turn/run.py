@@ -27,6 +27,7 @@ from anthropic.types.beta.beta_managed_agents_system_content_block_param import 
     BetaManagedAgentsSystemContentBlockParam,
 )
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
+from daimon.core import space_reads
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import (
@@ -1912,6 +1913,15 @@ async def run_prepared_turn_impl(
         if before_send is not None:
             await before_send()
 
+    # Where this turn reads its rules when the workspace reads by place: its own turn. Whether
+    # it does is the `spaces` switch its features were admitted with, for the whole turn.
+    rules_switch = space_reads.Switch.of(prepared.admission.features)
+    rules_place = space_reads.current_turn(
+        deps.sessionmaker,
+        tenant_id,
+        platform=platform,
+        held=prepared.admission.hold.channel_id if prepared.admission.hold is not None else None,
+    )
     rules_for = (
         agent_rule_lookup(
             deps.sessionmaker,
@@ -1919,6 +1929,8 @@ async def run_prepared_turn_impl(
             agent_id=str(prepared.admission.agent.id),
             server_urls={s.name: s.url for s in prepared.admission.agent.mcp_servers},
             also_urls=daimon_endpoint(deps.public_url),
+            switch=rules_switch,
+            place=rules_place,
             channel_id=channel_for_tool_rules(
                 platform=platform,
                 channel_id=prepared.admission.origin_channel_id,
@@ -2101,6 +2113,7 @@ async def run_prepared_turn_impl(
                             admission,
                             session_id,
                             tenant_id=tenant_id,
+                            place=rules_place,
                             read_session=read_session,
                             entry_point=unattended_entry_point(origin),
                             sandbox=dm_routine_sandbox.get(),
@@ -2117,6 +2130,7 @@ async def run_prepared_turn_impl(
                                 public_url=deps.public_url,
                                 session_factory=deps.sessionmaker,
                                 tenant_id=tenant_id,
+                                switch=rules_switch,
                                 read_session=read_session,
                                 entry_point=unattended_entry_point(origin),
                                 principal_check=grant_owner_check(deps, admission, tenant_id),
@@ -2157,6 +2171,7 @@ async def run_prepared_turn_impl(
                                         allow_builtins=capability_policy("wake").allow_builtins,
                                         allow_skills=capability_policy("wake").allow_skills,
                                         tool_allowlist=_JOB_ALLOWLIST,
+                                        switch=rules_switch,
                                     )
                                 else:
                                     constrained = await watch_capabilities(
@@ -2165,6 +2180,7 @@ async def run_prepared_turn_impl(
                                         public_url=deps.public_url,
                                         sessions=deps.sessionmaker,
                                         tenant_id=tenant_id,
+                                        switch=rules_switch,
                                     )
                                 if original_snapshot is None and constrained.changed:
                                     await invalidate_cached_tools(
@@ -2349,6 +2365,8 @@ async def run_prepared_turn_impl(
             agent_id=str(prepared.admission.agent.id),
             server_urls={s.name: s.url for s in prepared.admission.agent.mcp_servers},
             also_urls=daimon_endpoint(deps.public_url),
+            switch=rules_switch,
+            place=rules_place,
             channel_id=rules_channel,
         )
         if unattended:
@@ -2431,6 +2449,8 @@ async def run_prepared_turn_impl(
                     tenant_id=tenant_id,
                     agent_id=str(prepared.admission.agent.id),
                     server_urls={s.name: s.url for s in prepared.admission.agent.mcp_servers},
+                    switch=rules_switch,
+                    place=rules_place,
                     channel_id=channel_for_tool_rules(
                         platform=platform,
                         channel_id=prepared.admission.origin_channel_id,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -303,25 +303,32 @@ async def daimon_rule_tools(
     any other `*` row is ignored. A name that is not a plain tool name becomes
     a toolset config MA would refuse, so it is logged and skipped.
     """
-    prefix = f"{DAIMON_SERVER_NAME}/"
     rows = (
         await session.scalars(
             select(AgentToolRuleRecord).where(
                 AgentToolRuleRecord.tenant_id == tenant_id,
                 AgentToolRuleRecord.agent_id == agent_id,
-                AgentToolRuleRecord.tool_key.startswith(prefix),
+                AgentToolRuleRecord.tool_key.startswith(f"{DAIMON_SERVER_NAME}/"),
             )
         )
     ).all()
+    return daimon_rule_names((r.tool_key, r.rule, r.channel_id) for r in _current(rows))
+
+
+def daimon_rule_names(rows: Iterable[tuple[str, str | None, str | None]]) -> frozenset[str]:
+    """The daimon tools rules hold an ask or deny on (`daimon_rule_tools`), from each rule's
+    `(tool_key, rule, channel_id)` as the current tool names see them. Shared with the
+    Spaces read (`daimon.core.space_reads.rule_tools`)."""
+    prefix = f"{DAIMON_SERVER_NAME}/"
     names: set[str] = set()
-    for row in _current(rows):
-        if row.rule not in ("ask", "deny"):
+    for tool_key, rule, channel_id in rows:
+        if rule not in ("ask", "deny") or not tool_key.startswith(prefix):
             continue
         # A rule still under a renamed tool's old key holds the tool by its new name.
-        key = _NEW_KEY.get(row.tool_key, row.tool_key)
+        key = _NEW_KEY.get(tool_key, tool_key)
         name = key.removeprefix(prefix)
         if name == WILDCARD_TOOL:
-            if row.rule != "deny" or row.channel_id is not None:
+            if rule != "deny" or channel_id is not None:
                 continue
         elif not valid_tool_name(name):
             _log.warning("tool_safety.rule_name_skipped", tool=key[:160])

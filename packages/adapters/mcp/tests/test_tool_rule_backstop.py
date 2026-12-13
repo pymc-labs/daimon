@@ -18,6 +18,7 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
 )
 from daimon.adapters.mcp.middleware.tool_rule_backstop import needs_host_gate
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
+from daimon.core import space_reads
 from daimon.core.authz import Subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.operator_tokens import scope_tag
@@ -407,6 +408,26 @@ async def test_a_failed_rule_read_refuses_the_call(
     assert world.ran == []
 
 
+async def test_a_deny_from_a_call_with_no_place_says_what_happened_and_what_to_do(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On, a call Daimon couldn't place meets the strictest rule set anywhere: its refusal
+    says so and what resolves it, not that this agent's own rule denied it."""
+
+    async def placeless(*_a: object, **_k: object) -> space_reads.Denials:
+        return space_reads.Denials(["daimon-mcp/post_update"], placeless=True)
+
+    monkeypatch.setattr(space_reads, "own_tool_denies", placeless)
+    _chat(monkeypatch, world)
+    with pytest.raises(ToolError) as refused:
+        await _direct(world)
+    text = str(refused.value)
+    assert "couldn't tell where this request came from" in text
+    assert "ask again in the channel" in text and "ask an admin" in text
+    assert REFUSED not in text
+    assert world.ran == []
+
+
 # The `daimon-mcp/*` wildcard: a default-deny for the agent's whole Daimon surface.
 
 ALL_REFUSED = "this agent's tool rules deny all Daimon tools"
@@ -588,6 +609,8 @@ async def test_an_ask_on_an_older_tool_sends_a_provider_turns_new_tool_call_to_t
         return await needs_host_gate(
             world.sessionmaker,
             identity=identity,
+            switch=space_reads.Switch(False),
+            place=space_reads.nowhere(identity.tenant_id, "a test"),
             tool_name="schedule",
             policy=ON,
             public_url=PUBLIC_URL,

@@ -1270,6 +1270,7 @@ async def bind_session_impl(
         # this module for the types above, and importing it back at module
         # scope would make either module unimportable first. The import is
         # cached after the first bind.
+        from daimon.core import space_reads
         from daimon.core.mcp_tool_annotations import relay_catalogues
         from daimon.core.session_preparation import (
             PreparationBusy,
@@ -1295,6 +1296,8 @@ async def bind_session_impl(
             public_url=deps.public_url,
             platform=platform,
             channel_id=admission.budget_channel_id,
+            # The move's checkpoint reads rules by the switch this turn was admitted with.
+            switch=space_reads.Switch.of(admission.features),
             relays=relay_catalogues(
                 deps.settings.mcp_identity,
                 public_url=deps.public_url,

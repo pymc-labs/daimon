@@ -16,10 +16,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.tools._call_place import place_for, switch_for
 from daimon.core import host_calls
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.security_audit import record_denial
+from daimon.core.space_reads import PlaceFor, Switch
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
@@ -159,6 +161,14 @@ class HostCallGate:
         """Whether the host call gate is off on this credential's platform."""
         return not deployment_on(self._runtime.settings, "host_call_gate", identity.platform or "")
 
+    def place_of(self, identity: AuthIdentity) -> PlaceFor:
+        """Where `identity`'s call is, for a read by place (`tools._call_place.place_for`)."""
+        return place_for(self._runtime, identity)
+
+    def switch_of(self, identity: AuthIdentity) -> Switch:
+        """The `spaces` switch of `identity`'s request (`tools._call_place.switch_for`)."""
+        return switch_for(self._runtime, identity)
+
     async def ask(
         self, context: MiddlewareContext, identity: AuthIdentity, run: CallNext
     ) -> object:
@@ -237,6 +247,8 @@ class HostCallGate:
                 self._runtime.session_factory,
                 origin,
                 {DAIMON_SERVER_NAME: self._server},
+                switch=self.switch_of(identity),
+                place=self.place_of(identity),
                 also_urls={DAIMON_SERVER_NAME: self._server},
             ),
         )
@@ -268,7 +280,7 @@ class HostCallGate:
             return await run(context)
         if verdict.outcome != "ask":
             # An unattended, operator or rule refusal, in Claude's words.
-            raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict))
+            raise _refuse(f"verdict_{verdict.reason}", refusal_message(call, verdict, rule))
         if off:
             raise _refuse("off")
         expires_at = now + timedelta(seconds=min(policy.confirmation_timeout_s, SWITCH_CARD_MAX_S))

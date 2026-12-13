@@ -13,6 +13,7 @@ from typing import Any, Literal, cast, get_args
 import anthropic
 import httpx
 import pytest
+from daimon.core import space_reads
 from daimon.core.mcp_tool_call import CallFailure, McpCallError
 from daimon.core.tool_safety import ResolvedAgentToolRule, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import RuleLookup
@@ -98,7 +99,7 @@ def _client(
     return McpToolClient(cast(Any, None), cast(Any, None), settings, cast(Any, None))
 
 
-WORK: Any = SimpleNamespace(run=SimpleNamespace(tenant_id=uuid.uuid4()))
+WORK: Any = SimpleNamespace(run=SimpleNamespace(tenant_id=uuid.uuid4(), run_as_account_id=None))
 
 
 async def _failure(client: McpToolClient, timeout_s: float | None = None) -> ToolFailed:
@@ -222,6 +223,21 @@ async def test_the_agents_tool_rules_at_the_steps_channel_decide_the_call(
             await client.call(WORK, URL, "notion-get-self", {}, asked=asked, channel="C1")
         assert not caught.value.sent, "a refused call never went out"
     assert channels == ["C1"], "the rules are read at the step's channel"
+
+
+@pytest.mark.parametrize(
+    ("rule", "says"), [("deny", "refuses this tool"), ("ask", "asks a person")]
+)
+async def test_a_rule_met_because_the_step_has_no_place_says_so_and_what_to_do(
+    monkeypatch: pytest.MonkeyPatch, rule: str, says: str
+) -> None:
+    """A step with no channel meets the strictest rule set anywhere (`PlacelessRule`): the
+    failure says Daimon couldn't tell where the step runs, and how to give it one."""
+    client = _client(monkeypatch, rules=space_reads.PlacelessRule.model_validate({"rule": rule}))
+    failed = await _failure(client)
+    assert "couldn't tell which channel this step runs in" in str(failed) and says in str(failed)
+    assert failed.step == "Give the workflow a home channel, or ask an admin."
+    assert not failed.sent
 
 
 @pytest.mark.parametrize(

@@ -10,7 +10,14 @@ from typing import Any, cast
 
 import pytest
 from daimon.core import key_home, spaces
-from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_routine, of_turn
+from daimon.core.call_place import (
+    CallPlace,
+    of_bound_key,
+    of_personal,
+    of_routine,
+    of_run,
+    of_turn,
+)
 from daimon.core.key_home import KeyAsk, NoKey
 
 TENANT = uuid.uuid4()
@@ -90,6 +97,27 @@ PLACES: dict[str, tuple[CallPlace, spaces.PathKey, str | None, str | None, bool]
         None,
         None,
         True,
+    ),
+    "run-room": (
+        of_run(TENANT, platform="discord", kind="channel", person=ANA, room="C1"),
+        ("run", "discord", "channel"),
+        "C1",
+        None,
+        True,
+    ),
+    "run-thread": (
+        of_run(TENANT, platform="discord", kind="thread", person=None, room="C1", thread="T1"),
+        ("run", "discord", "thread"),
+        "C1",
+        "T1",
+        True,
+    ),
+    "run-dm": (
+        of_run(TENANT, platform="discord", kind="dm", person=ANA, room="D1"),
+        ("run", "discord", "dm"),
+        None,
+        None,
+        False,
     ),
     "bound-key": (
         of_bound_key(TENANT, platform="discord", person=ANA, room="C1", held=None),

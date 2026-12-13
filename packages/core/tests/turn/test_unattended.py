@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from daimon.core import space_reads
 from daimon.core.mux_backend import platform_scope
 from daimon.core.tool_safety import (
     SessionAnnotationLookup,
@@ -78,6 +79,8 @@ async def test_posture_is_always_the_unattended_decider(
         public_url=None,
         session_factory=MagicMock(),
         tenant_id=uuid.uuid4(),
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(uuid.uuid4(), "a test"),
     )
     assert isinstance(posture, PolicyApproval)
     assert (await posture.decide(_call(tool))).allow is allowed
@@ -97,6 +100,8 @@ async def test_posture_reads_annotations_only_through_its_seam(trusted: bool) ->
         public_url=None,
         session_factory=MagicMock(),
         tenant_id=uuid.uuid4(),
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(uuid.uuid4(), "a test"),
         annotations_for=SessionAnnotationLookup.by_attached_name(("linear",), lookup),
     )
     assert (await posture.decide(_call("memory_flag_list"))).allow is trusted
@@ -136,6 +141,7 @@ async def test_a_dm_session_reads_a_signed_relay_server_with_its_own_relay_crede
         admission,
         session.id,
         tenant_id=tenant_id,
+        place=space_reads.nowhere(tenant_id, "a test"),
         read_session=AsyncMock(return_value=session),
     )
 
@@ -176,6 +182,8 @@ async def test_a_posture_given_no_relay_context_reads_no_hints() -> None:
                 public_url=None,
                 session_factory=None,
                 tenant_id=None,
+                switch=space_reads.Switch(False),
+                place=space_reads.nowhere(uuid.uuid4(), "a test with no workspace"),
                 relays=relays,
             )
             assert (await posture.decide(_call("memory_flag_list"))).allow is allowed
@@ -190,6 +198,8 @@ async def test_a_posture_given_no_relay_context_reads_no_hints() -> None:
         public_url=None,
         session_factory=None,
         tenant_id=None,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(uuid.uuid4(), "a test with no workspace"),
         annotations_for=plain,
     )
     assert not (await posture.decide(_call("memory_flag_list"))).allow
@@ -218,6 +228,7 @@ async def test_gate_rewrites_default_and_per_tool_configs_policy_on_or_off(
             public_url=None,
             session_factory=MagicMock(),
             tenant_id=uuid.uuid4(),
+            switch=space_reads.Switch(False),
         )
     finally:
         await client.close()
@@ -273,6 +284,7 @@ async def _gate(session: Any, policy: ToolSafetyPolicy, *, status: int = 200) ->
             public_url="https://daimon.example/mcp",
             session_factory=MagicMock(),
             tenant_id=uuid.uuid4(),
+            switch=space_reads.Switch(False),
         )
     finally:
         await client.close()
@@ -330,6 +342,8 @@ async def test_posture_refuses_a_protected_final_action(
         public_url="https://daimon.example/mcp",
         session_factory=MagicMock(),
         tenant_id=uuid.uuid4(),
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(uuid.uuid4(), "a test"),
     )
     call = ToolCall(tool_use_id="tu", server_name="daimon-mcp", tool_name=tool, input=tool_input)
     assert (await posture.decide(call)).allow is allowed
@@ -349,6 +363,8 @@ async def test_microsoft_write_is_protected_only_with_safety_on(
         public_url="https://daimon.example/mcp",
         session_factory=MagicMock(),
         tenant_id=uuid.uuid4(),
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(uuid.uuid4(), "a test"),
     )
     call = ToolCall(
         tool_use_id="tu",
@@ -396,6 +412,7 @@ async def test_nonhuman_session_gate_refuses_role_gated_agent(
             session_factory=factory,
             tenant_id=uuid.uuid4(),
             entry_point=cast(UnattendedEntryPoint, entry_point),
+            switch=space_reads.Switch(False),
         )
 
 
@@ -434,6 +451,7 @@ async def test_unattended_wake_allows_ungated_agent_with_unrelated_role_rule(
             session_factory=MagicMock(),
             tenant_id=uuid.uuid4(),
             entry_point="wake",
+            switch=space_reads.Switch(False),
         )
     [agent] = updates
     assert agent["tools"][0]["default_config"]["permission_policy"] == {"type": "always_ask"}

@@ -33,7 +33,7 @@ from daimon.adapters.mcp.connector_relay import (
     relay_turn,
     route_github,
 )
-from daimon.core import host_calls
+from daimon.core import host_calls, space_reads
 from daimon.core.authz import Subject
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
@@ -670,6 +670,8 @@ async def test_an_agent_tool_rule_decides_a_relayed_call_as_on_claude(
     lookup = agent_rule_lookup(
         rig.sessions,
         tenant_id=rig.tenant_id,
+        switch=space_reads.Switch(False),
+        place=space_reads.nowhere(rig.tenant_id, "a test"),
         agent_id=_MA_AGENT,
         server_urls={_KEY: _UP},
         channel_id="channel-1",

@@ -25,7 +25,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final, Literal
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
@@ -43,7 +43,7 @@ from daimon.core.confirmation import (
 )
 from daimon.core.defaults.metadata import is_private_routine_stamp
 from daimon.core.own_tools import candidate_old_names
-from daimon.core.stores import agent_tool_rules, server_skills
+from daimon.core.stores import server_skills
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     WILDCARD_TOOL,
@@ -75,6 +75,7 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.space_reads import PlaceFor, Switch
     from daimon.core.stores.domain import TurnOriginRow
 
 log = structlog.get_logger(__name__)
@@ -127,16 +128,19 @@ def agent_rule_lookup(
     tenant_id: uuid.UUID,
     agent_id: str,
     server_urls: Mapping[str, str],
+    switch: Switch,
+    place: PlaceFor,
     channel_id: str | None = None,
     also_urls: Mapping[str, str] | None = None,
 ) -> RuleLookup:
-    """Capture a session's agent and endpoint bindings; read the row per call.
+    """Capture a session's agent and endpoint bindings; read the rules per call.
 
     `also_urls` names a second endpoint a server's rules may be bound to. The
     session re-points a `daimon-mcp` entry that names a foreign URL at the
     deployment's own (`heal_reserved_server`), so a rule saved against either
     address is about the server the session really talks to; the stricter of
-    the matches applies.
+    the matches applies. Where the workspace reads by place (`switch` On), the
+    rules are the ones `place` reaches (`daimon.core.space_reads.rule_reader`).
     """
 
     async def _lookup(call: ToolCall) -> ResolvedAgentToolRule | None:
@@ -152,42 +156,29 @@ def agent_rule_lookup(
         # Only the deployment's own daimon server has a wildcard, and only when
         # the caller named its endpoint (`also_urls`), as the session does.
         wildcard = name == DAIMON_SERVER_NAME and name in (also_urls or {})
+        # Imported here: the reads by place import the turn record, which imports this.
+        from daimon.core import space_reads
+
         async with factory() as session:
+            read = await space_reads.rule_reader(
+                factory,
+                session,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                switch=switch,
+                place=place,
+            )
             for url in urls:
-                resolved = stricter_agent_tool_rule(
-                    resolved,
-                    await agent_tool_rules.get_for_call(
-                        session,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        tool_key=call.key,
-                        server_url=url,
-                        channel_id=channel_id,
-                    ),
-                )
+                resolved = stricter_agent_tool_rule(resolved, await read(call.key, url, channel_id))
                 if name == DAIMON_SERVER_NAME:
                     # A new own tool keeps the rules of the older tools the call stands for.
                     for old in candidate_old_names(call.tool_name, call.input):
                         resolved = stricter_agent_tool_rule(
-                            resolved,
-                            await agent_tool_rules.get_for_call(
-                                session,
-                                tenant_id=tenant_id,
-                                agent_id=agent_id,
-                                tool_key=f"{name}/{old}",
-                                server_url=url,
-                                channel_id=channel_id,
-                            ),
+                            resolved, await read(f"{name}/{old}", url, channel_id)
                         )
                 if wildcard:
                     # `daimon-mcp/*`: only an agent-wide deny means anything.
-                    sweeping = await agent_tool_rules.get_for_call(
-                        session,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        tool_key=f"{name}/{WILDCARD_TOOL}",
-                        server_url=url,
-                    )
+                    sweeping = await read(f"{name}/{WILDCARD_TOOL}", url, None)
                     if sweeping is not None and sweeping.rule == "deny":
                         resolved = stricter_agent_tool_rule(resolved, sweeping)
         return resolved
@@ -200,10 +191,13 @@ def origin_rule_lookup(
     origin: TurnOriginRow,
     server_urls: Mapping[str, str],
     *,
+    switch: Switch,
+    place: PlaceFor,
     also_urls: Mapping[str, str] | None = None,
 ) -> RuleLookup:
     """The rules a call relayed for `origin`'s turn reads: its agent's, and its channel's as a
-    chat turn's (`channel_for_tool_rules`), never a DM's."""
+    chat turn's (`channel_for_tool_rules`), never a DM's; at `place` where the workspace
+    reads by place."""
     from daimon.core.turn_origin import origin_place
 
     return agent_rule_lookup(
@@ -212,6 +206,8 @@ def origin_rule_lookup(
         agent_id=origin.responder_ma_agent_id,
         server_urls=server_urls,
         also_urls=also_urls,
+        switch=switch,
+        place=place,
         channel_id=None
         if origin_place(origin) == "dm"
         else channel_for_tool_rules(
@@ -226,12 +222,15 @@ async def daimon_rule_tools_for(
     *,
     tenant_id: uuid.UUID | None,
     agent_id: str,
+    switch: Switch,
 ) -> frozenset[str]:
     """The daimon tools this agent has an ask or deny rule on, for a session's tools.
 
     Empty, with no read, while rules are not applied (`tool_safety.enabled` and
     `agent_rules`). Read once per bind, so a rule added or cleared reaches the
-    session's tools hash, and with it the session, on the next turn.
+    session's tools hash, and with it the session, on the next turn. `switch` is the
+    workspace's `spaces` switch as the turn's features hold it
+    (`daimon.core.space_reads.rule_tools`).
     """
     if (
         tenant_id is None
@@ -239,9 +238,11 @@ async def daimon_rule_tools_for(
         or not getattr(policy, "agent_rules", False)
     ):
         return frozenset()
+    from daimon.core import space_reads
+
     async with factory() as session:
-        return await agent_tool_rules.daimon_rule_tools(
-            session, tenant_id=tenant_id, agent_id=agent_id
+        return await space_reads.rule_tools(
+            session, tenant_id=tenant_id, agent_id=agent_id, switch=switch
         )
 
 
@@ -513,10 +514,36 @@ def build_decision_events(
     return events
 
 
-def refusal_message(call: ToolCall, verdict: ToolVerdict) -> str:
-    """What the model is told when `call` is refused without a person."""
+#: What resolves a refusal by a rule read where Daimon couldn't tell where the call was made
+#: (`space_reads.PlacelessRule`): the call's own room or agent rule may not be what refused it.
+PLACELESS_STEP: Final = (
+    "Tell the person in one line: Daimon couldn't tell where this request came from, so "
+    "the strictest rule set anywhere applied. They can ask again in the channel where it "
+    "should run, or ask an admin."
+)
+
+
+def placeless_refusal(key: str, rule: Literal["ask", "deny"]) -> str:
+    """The refusal of `key` by a rule read for a call with no place Daimon could establish."""
+    what = "denies it" if rule == "deny" else "needs a person to approve it, and nobody is here"
+    return (
+        f"Refused: Daimon couldn't tell where this request came from, so the strictest rule "
+        f"set anywhere for {key} applies, and it {what}. Do not retry it. {PLACELESS_STEP}"
+    )
+
+
+def refusal_message(
+    call: ToolCall, verdict: ToolVerdict, rule: ResolvedAgentToolRule | None = None
+) -> str:
+    """What the model is told when `call` is refused without a person. `rule` is the rule
+    the verdict read: one read where Daimon couldn't place the call says so, and what
+    resolves it."""
+    from daimon.core.space_reads import PlacelessRule
+
     if verdict.reason == "denied_by_operator":
         return operator_refusal(call.key)
+    if verdict.reason in ("agent_rule_deny", "agent_rule_ask") and isinstance(rule, PlacelessRule):
+        return placeless_refusal(call.key, "deny" if verdict.reason == "agent_rule_deny" else "ask")
     if verdict.reason == "agent_rule_deny":
         return f"Refused: this agent's tool rule denies {call.key}. Do not retry it."
     if verdict.reason == "agent_rule_ask":
@@ -654,7 +681,7 @@ def unattended_decider(
         if verdict.outcome == "allow":
             return ToolConfirmationResult(allow=True, verdict=verdict)
         return ToolConfirmationResult(
-            allow=False, deny_message=refusal_message(call, verdict), verdict=verdict
+            allow=False, deny_message=refusal_message(call, verdict, rule), verdict=verdict
         )
 
     return _decide
@@ -775,7 +802,9 @@ def interactive_decider(
         if verdict.outcome == "allow":
             return ToolConfirmationResult(allow=True)
         if verdict.outcome == "deny":
-            return ToolConfirmationResult(allow=False, deny_message=refusal_message(call, verdict))
+            return ToolConfirmationResult(
+                allow=False, deny_message=refusal_message(call, verdict, rule)
+            )
         asked = now()
         timeout = card_timeout(policy, now=asked)
         if timeout < CARD_TURN_MARGIN:
@@ -848,6 +877,7 @@ def interactive_decider(
                                 ToolVerdict(
                                     outcome="deny", effect="write", reason="agent_rule_deny"
                                 ),
+                                latest,
                             )
                             if not read_failed
                             else f"Refused: could not check this agent's rule for {call.key}."

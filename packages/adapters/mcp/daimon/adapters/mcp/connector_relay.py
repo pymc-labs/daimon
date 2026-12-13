@@ -23,7 +23,7 @@ import structlog
 from daimon.adapters.mcp.auth.verifier import CHAT_EXECUTION_CLAIM, TOKEN_JTI_CLAIM
 from daimon.adapters.mcp.identity_relay import read_capped_body
 from daimon.adapters.mcp.middleware.host_call_gate import schema_problem
-from daimon.core import host_calls
+from daimon.core import host_calls, space_reads
 from daimon.core.connector_relay import (
     CACHE_TTL_S,
     RELAY_PATH,
@@ -425,7 +425,17 @@ class ConnectorRelay:
             attended=origin.attended,
             step=step,
             rules_for=origin_rule_lookup(
-                self._sessionmaker, origin, {connector.key: connector.url}
+                self._sessionmaker,
+                origin,
+                {connector.key: connector.url},
+                # The relay's own credential holds no room: the turn's record places it.
+                switch=space_reads.Switch.read(
+                    self._sessionmaker,
+                    self._settings,
+                    tenant_id=origin.tenant_id,
+                    platform=origin.platform,
+                ),
+                place=space_reads.of_origin(origin, held=None),
             ),
         )
         verdict = decision.verdict

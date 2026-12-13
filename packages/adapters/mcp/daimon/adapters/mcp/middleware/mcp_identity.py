@@ -26,6 +26,7 @@ import functools
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, TypedDict, cast
 
@@ -54,6 +55,7 @@ from daimon.adapters.mcp.middleware.tool_rule_backstop import (
     needs_host_gate,
     tool_rule_refusal,
 )
+from daimon.core import space_reads
 from daimon.core.admin_authority import AuthorityCache, resolve_authority
 from daimon.core.anthropic_guard import AnthropicDisabled, without_anthropic
 from daimon.core.channel_backend import is_selfhosted_channel
@@ -71,6 +73,7 @@ from daimon.core.operator_tokens import scope_tag
 from daimon.core.own_tools import has_new_own_tools
 from daimon.core.security_audit import capture_decision, record_denial
 from daimon.core.session_seal import SEAL_CLAIM, parse_seal_claim
+from daimon.core.space_reads import PlaceFor
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
 from daimon.core.stores.domain import McpTokenKind, Role
@@ -85,6 +88,7 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn_hold import TurnHold
 from fastmcp.exceptions import AuthorizationError, NotFoundError, ToolError
+from fastmcp.server.context import Context
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms.visibility import disable_components, enable_components
@@ -98,6 +102,17 @@ HELD_DENIAL_REASON = "held_tool_not_allowed"
 
 #: Requests whose answer depends on which tools a chat agent may see.
 _TOOL_METHODS = frozenset({"tools/list", "tools/call"})
+#: The request-scoped state key of the request's `spaces` switch (`_request_switch`).
+_SWITCH_STATE = "spaces_switch"
+
+
+@dataclass(frozen=True)
+class _HeldSwitch:
+    """A request's `spaces` switch, and the workspace it was read for."""
+
+    tenant_id: uuid.UUID
+    switch: space_reads.Switch
+
 
 #: Requests whose answer depends on the caller's admin standing.
 _AUTHORITY_METHODS = _TOOL_METHODS | {
@@ -557,6 +572,7 @@ class IdentityMiddleware(Middleware):
                 daimon_tools = enabled
 
         identity = AuthIdentity(
+            spaces=await self._request_switch(fastmcp_ctx, tenant_id, platform),
             routine_id=signed_uuid("routine_id"),
             workflow_run_id=signed_uuid("workflow_run_id"),
             execution_id=signed_uuid("execution_id"),
@@ -644,6 +660,8 @@ class IdentityMiddleware(Middleware):
                 tool_name=str(getattr(context.message, "name", "")),
                 policy=self._tool_safety,
                 public_url=self._public_url,
+                switch=_switch(identity),
+                place=self._place(identity),
                 arguments=_call_arguments(context.message),
             )
             if rule_refusal is not None:
@@ -696,6 +714,10 @@ class IdentityMiddleware(Middleware):
     ) -> object:
         if context.method not in {"tools/call", "resources/read", "prompts/get"}:
             return await call_next(context)
+        if identity.spaces is None:
+            # An identity handed in from outside `on_request` (a nested dispatch): it reads
+            # the request's switch as one built here does.
+            identity = replace(identity, spaces=await self._switch_for_context(context, identity))
         if identity.confirmed_call_id is not None:
             # A one-shot credential runs only its approved call (`host_call_gate`).
             gate = self._require_host_call_gate()
@@ -713,6 +735,8 @@ class IdentityMiddleware(Middleware):
                 tool_name=name,
                 policy=self._tool_safety,
                 public_url=self._public_url,
+                switch=_switch(identity),
+                place=self._place(identity),
                 arguments=_call_arguments(context.message),
             ):
                 return await self._require_host_call_gate().ask(
@@ -725,6 +749,44 @@ class IdentityMiddleware(Middleware):
     def attach_host_call_gate(self, gate: HostCallGate) -> None:
         """Set once the runtime exists; the middleware is built before it."""
         self._host_call_gate = gate
+
+    def _place(self, identity: AuthIdentity) -> PlaceFor:
+        """The call's place for its rules (`tools._call_place.place_for`), from the server's
+        runtime, which comes with its host call gate. A server built without one proves no
+        place."""
+        if self._host_call_gate is None:
+            return space_reads.nowhere(identity.tenant_id, "a server with no runtime")
+        return self._host_call_gate.place_of(identity)
+
+    async def _switch_for_context(
+        self, context: MiddlewareContext, identity: AuthIdentity
+    ) -> space_reads.Switch:
+        """The request's switch for `identity`, from the request's state where it has one."""
+        if context.fastmcp_context is not None:
+            return await self._request_switch(
+                context.fastmcp_context, identity.tenant_id, identity.platform
+            )
+        return space_reads.Switch.read(
+            self._sessionmaker, self._settings, tenant_id=identity.tenant_id, platform=None
+        )
+
+    async def _request_switch(
+        self, fastmcp_ctx: Context, tenant_id: uuid.UUID, platform: str | None
+    ) -> space_reads.Switch:
+        """This request's `spaces` switch: read once, when a rule read first asks, with the
+        server's settings, and kept in the request's own state (fastmcp's request-scoped
+        state, gone when the request ends). A proxied call re-enters this middleware inside
+        the same request and gets the same switch; the next request reads its own."""
+        held = await fastmcp_ctx.get_state(_SWITCH_STATE)
+        if isinstance(held, _HeldSwitch) and held.tenant_id == tenant_id:
+            return held.switch
+        switch = space_reads.Switch.read(
+            self._sessionmaker, self._settings, tenant_id=tenant_id, platform=platform
+        )
+        await fastmcp_ctx.set_state(
+            _SWITCH_STATE, _HeldSwitch(tenant_id, switch), serializable=False
+        )
+        return switch
 
     def _require_host_call_gate(self) -> HostCallGate:
         if self._host_call_gate is None:
@@ -804,6 +866,12 @@ class IdentityMiddleware(Middleware):
         if context.method in _TOOL_METHODS:
             await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await call_next(context)
+
+
+def _switch(identity: AuthIdentity) -> space_reads.Switch:
+    """The request's `spaces` switch, set on its identity when the identity was built."""
+    assert identity.spaces is not None  # `IdentityMiddleware._request_switch`
+    return identity.spaces
 
 
 def _call_arguments(message: object) -> Mapping[str, object] | None:

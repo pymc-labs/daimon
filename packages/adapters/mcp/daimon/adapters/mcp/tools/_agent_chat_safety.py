@@ -44,6 +44,7 @@ from daimon.adapters.mcp.resource_ports import (
     retrieve_session,
 )
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._call_place import place_for, switch_for
 from daimon.adapters.mcp.tools._ctx import (
     MembershipUnknown,
     _policy_gate,  # pyright: ignore[reportPrivateUsage]
@@ -382,6 +383,7 @@ async def gate(runtime: McpRuntime, auth: AuthIdentity, session: BetaManagedAgen
             public_url=_public_url(runtime),
             session_factory=runtime.session_factory,
             tenant_id=auth.tenant_id,
+            switch=switch_for(runtime, auth),
             entry_point="mcp_chat",
         )
     except AdmissionDenied as err:
@@ -801,6 +803,8 @@ async def _answer(
         public_url=_public_url(runtime),
         session_factory=runtime.session_factory,
         tenant_id=auth.tenant_id,
+        switch=switch_for(runtime, auth),
+        place=place_for(runtime, auth),
         channel_id=rules_channel_id,
         annotations_for=annotations_for,
         entry_point="mcp_chat",

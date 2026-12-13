@@ -22,8 +22,8 @@ one open Space, `WORKSPACE`, that holds its keys and repositories and attaches n
 `Audience`: the place, the Spaces open there, the Discord rooms whose chat may be read, and
 what the Spaces open. Four outcomes:
 
-1. A private place (a Discord DM, the web app, a personal MCP connection, an owner-DM routine):
-   every Space whose member roles the person holds, without its repositories (a person's
+1. A private place (a Discord DM, the web app, a personal MCP connection, an owner-DM routine
+   or watch): every Space whose member roles the person holds, without its repositories (a person's
    own GitHub access decides those), and the rooms outside pinned Spaces they read whole.
 2. A pinned room whose viewers all hold that Space's roles, asked by someone who may use
    the Space: that Space alone, and chat from its rooms.
@@ -153,6 +153,15 @@ PATHS: Final[Mapping[PathKey, PathRow]] = {
     ("routine", "teams", "channel"): PathRow("none", "outside", NO_FACTS),
     ("routine", "teams", "thread"): PathRow("none", "outside", NO_FACTS),
     ("routine", "teams", None): PathRow("none", "unknown", "no destination recorded"),
+    ("run", "discord", "dm"): PathRow("delivery", "private", "the DM of the person it runs as"),
+    ("run", "discord", "channel"): PathRow("room facts", _FACTS, "the room it posts to"),
+    ("run", "discord", "thread"): PathRow("room facts", _FACTS, "the thread it posts to"),
+    ("run", "slack", "dm"): PathRow("delivery", "private", "the DM of the person it runs as"),
+    ("run", "slack", "channel"): PathRow("none", "outside", NO_FACTS),
+    ("run", "slack", "thread"): PathRow("none", "outside", NO_FACTS),
+    ("run", "teams", "dm"): PathRow("delivery", "private", "the DM of the person it runs as"),
+    ("run", "teams", "channel"): PathRow("none", "outside", NO_FACTS),
+    ("run", "teams", "thread"): PathRow("none", "outside", NO_FACTS),
     ("handle", "mcp", "personal"): PathRow(
         "one person's credential", "private", "a personal connection from an AI app"
     ),
