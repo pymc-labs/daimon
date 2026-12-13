@@ -491,6 +491,8 @@ RUNS_NO_AGENT = frozenset(
         "_sweep_slack_event_dedup",
         "_sweep_wizard_sessions",
         "_usage_sweep_once",
+        # Every staged loop: each is a background refresh behind its switch, never a turn.
+        "staged.run_staged_loop",
     }
 )
 #: Lanes outside the scheduler's steps that run an agent unattended, kept as they were.

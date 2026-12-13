@@ -3942,6 +3942,72 @@ class PendingIdentityLink(Base):
     made_at: Mapped[TsNow]
 
 
+class GitHubAccountAccess(Base):
+    """What GitHub says one person's linked GitHub account may do with one repository, asked
+    as that account number's login (`login`), and until when the answer counts. A missing or
+    lapsed answer, or one for another GitHub account than the person's link now names, counts
+    as no access. Goes with the account."""
+
+    __tablename__ = "github_account_access"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "account_id", "repo_id", name="pk_github_account_access"),
+        CheckConstraint(
+            "level IN ('none', 'read', 'write')", name="ck_github_account_access_level"
+        ),
+        Index("ix_github_account_access_due", "tenant_id", "fresh_until"),
+        Index("ix_github_account_access_account", "account_id"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    repo_id: Mapped[int] = mapped_column(BigInteger)
+    github_user_id: Mapped[int] = mapped_column(BigInteger)
+    login: Mapped[str | None]
+    level: Mapped[str]
+    etag: Mapped[str | None]
+    checked_at: Mapped[datetime]
+    fresh_until: Mapped[datetime]
+
+
+class GitHubAccessQueue(Base):
+    """An answer a session lacked for one person and repository, for the next refresh to
+    ask GitHub. Goes with the account, and when the answer is written."""
+
+    __tablename__ = "github_access_queue"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "account_id", "repo_id", name="pk_github_access_queue"),
+        Index("ix_github_access_queue_account", "account_id"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    repo_id: Mapped[int] = mapped_column(BigInteger)
+    wanted_at: Mapped[TsNow]
+
+
+class GitHubRepoFacts(Base):
+    """A repository's visibility on GitHub, for a workspace, and until when it counts.
+    `visibility` None: asked for, not answered yet."""
+
+    __tablename__ = "github_repo_facts"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "repo_id", name="pk_github_repo_facts"),
+        CheckConstraint(
+            "visibility IN ('public', 'private', 'internal')",
+            name="ck_github_repo_facts_visibility",
+        ),
+        Index("ix_github_repo_facts_due", "tenant_id", "fresh_until"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    repo_id: Mapped[int] = mapped_column(BigInteger)
+    visibility: Mapped[str | None]
+    etag: Mapped[str | None]
+    checked_at: Mapped[datetime | None]
+    fresh_until: Mapped[datetime | None]
+    wanted_at: Mapped[TsNow]
+
+
 class GitHubPersonalLinkIntent(Base):
     __tablename__ = "github_personal_link_intents"
     __table_args__ = (
