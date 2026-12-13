@@ -5,7 +5,7 @@ Every workspace has one `workspace` Space, made with it. A room set is the Space
 an agent pinned to rooms; a `space` is one the access policy names. Rows keyed by a Space
 name it in `space_id` beside their agent while both keys live; triggers from migration
 `0258_spaces_stage_a` keep the two in step. Nothing reads these by Space while the `spaces`
-switch is Off.
+switch is Off. `space_rows` reads what a Space holds for `daimon.core.space_access`.
 
 Callers own the transaction.
 """
@@ -14,11 +14,22 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Collection
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
-from daimon.core._models import SpaceRoom, SpaceStatus, SpaceSwitchDecision
-from sqlalchemy import select
+from daimon.core._models import (
+    AgentGitHubGrant,
+    AgentMcpCredential,
+    AgentToolRuleRecord,
+    ConnectorToken,
+    Space,
+    SpaceRoom,
+    SpaceStatus,
+    SpaceSwitchDecision,
+)
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -49,6 +60,236 @@ async def space_of_room(
         select(SpaceRoom.space_id).where(
             SpaceRoom.tenant_id == tenant_id, SpaceRoom.channel_id == channel_id
         )
+    )
+
+
+@dataclass(frozen=True)
+class SpaceIds:
+    """A workspace's Space rows by what names them."""
+
+    workspace: uuid.UUID | None
+    """The workspace's own Space."""
+    named: dict[str, uuid.UUID] = field(default_factory=dict[str, uuid.UUID])
+    """Each Space the access policy names, by its name."""
+    pinned: dict[str, uuid.UUID] = field(default_factory=dict[str, uuid.UUID])
+    """Each room kept in a Space of its own (a named Space's or a room set's), by room."""
+
+
+async def space_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> SpaceIds:
+    """The workspace's Space rows: its own, the named ones, and the rooms kept in one."""
+    workspace: uuid.UUID | None = None
+    named: dict[str, uuid.UUID] = {}
+    for row in await session.execute(
+        select(Space.id, Space.kind, Space.label).where(Space.tenant_id == tenant_id)
+    ):
+        if row.kind == "workspace":
+            workspace = row.id
+        elif row.kind == "space":
+            named[row.label] = row.id
+    rooms = await session.execute(
+        select(SpaceRoom.channel_id, SpaceRoom.space_id).where(SpaceRoom.tenant_id == tenant_id)
+    )
+    return SpaceIds(workspace, named, {r.channel_id: r.space_id for r in rooms})
+
+
+# ---- What a Space holds, read by Space and never by agent -----------------------------------
+
+
+@dataclass(frozen=True)
+class KeyRow:
+    """A shared key for one tool server: a saved key, or a sign-in for everyone."""
+
+    space_id: uuid.UUID
+    server_url: str
+    version: str
+    """Which saved copy this is: the row and when it last changed."""
+    shared_across_spaces: bool = False
+
+
+@dataclass(frozen=True)
+class SignInRow:
+    """A person's own sign-in to one tool server that Daimon holds and renews."""
+
+    space_id: uuid.UUID
+    account_id: uuid.UUID
+    server_url: str
+    version: str
+
+
+RuleValue = Literal["allow", "ask", "deny"]
+RuleScope = Literal["chat", "chat_and_routines"]
+
+
+@dataclass(frozen=True)
+class RuleRow:
+    """A tool rule; with `channel_id`, one that holds in that room only. A cleared rule
+    (`rule` None) is kept: it still hides the same tool's rule under its old name."""
+
+    space_id: uuid.UUID
+    tool_key: str
+    server_url: str
+    channel_id: str | None
+    rule: RuleValue | None
+    rule_scope: RuleScope = "chat"
+
+
+@dataclass(frozen=True)
+class GrantRow:
+    """A GitHub repository grant."""
+
+    space_id: uuid.UUID
+    repo_id: int
+    baseline: str
+    ceiling: str
+    shared_across_spaces: bool = False
+
+
+@dataclass(frozen=True)
+class SpaceRows:
+    keys: tuple[KeyRow, ...] = ()
+    sign_ins: tuple[SignInRow, ...] = ()
+    rules: tuple[RuleRow, ...] = ()
+    grants: tuple[GrantRow, ...] = ()
+
+
+def _version(row_id: object, updated_at: datetime) -> str:
+    return f"{row_id}@{updated_at.isoformat()}"
+
+
+async def space_rows(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    person: uuid.UUID | None,
+    visible: Collection[uuid.UUID],
+    shared_from: Collection[uuid.UUID] = (),
+    sign_ins_from: Collection[uuid.UUID] = (),
+    rules_from: Collection[uuid.UUID] = (),
+) -> SpaceRows:
+    """The keys, sign-ins, tool rules and grants of the `visible` Spaces, plus those of
+    `shared_from` that are shared across Spaces, the person's own sign-ins saved in
+    `sign_ins_from`, and every tool rule of `rules_from`, cleared ones included.
+
+    A sign-in Daimon does not renew (the provider's copy in its vault) is not read: the
+    provider holds that one."""
+    visible, shared_from = list(visible), list(shared_from)
+    keys = await session.execute(
+        select(
+            AgentMcpCredential.space_id,
+            AgentMcpCredential.mcp_server_url,
+            AgentMcpCredential.id,
+            AgentMcpCredential.updated_at,
+            AgentMcpCredential.shared_across_spaces,
+        ).where(
+            AgentMcpCredential.tenant_id == tenant_id,
+            or_(
+                AgentMcpCredential.space_id.in_(visible),
+                and_(
+                    AgentMcpCredential.space_id.in_(shared_from),
+                    AgentMcpCredential.shared_across_spaces,
+                ),
+            ),
+        )
+    )
+    shared_sign_ins = await session.execute(
+        select(
+            ConnectorToken.space_id,
+            ConnectorToken.server_url,
+            ConnectorToken.id,
+            ConnectorToken.updated_at,
+        ).where(
+            ConnectorToken.tenant_id == tenant_id,
+            ConnectorToken.account_id.is_(None),
+            ConnectorToken.space_id.in_(visible),
+        )
+    )
+    own = (
+        await session.execute(
+            select(
+                ConnectorToken.space_id,
+                ConnectorToken.account_id,
+                ConnectorToken.server_url,
+                ConnectorToken.id,
+                ConnectorToken.updated_at,
+            ).where(
+                ConnectorToken.tenant_id == tenant_id,
+                ConnectorToken.account_id == person,
+                ConnectorToken.space_id.in_(list(sign_ins_from)),
+                ConnectorToken.refresh_owner == "daimon",
+            )
+        )
+        if person is not None
+        else ()
+    )
+    rules = await session.execute(
+        select(
+            AgentToolRuleRecord.space_id,
+            AgentToolRuleRecord.tool_key,
+            AgentToolRuleRecord.server_url,
+            AgentToolRuleRecord.channel_id,
+            AgentToolRuleRecord.rule,
+            AgentToolRuleRecord.scope,
+        ).where(
+            AgentToolRuleRecord.tenant_id == tenant_id,
+            AgentToolRuleRecord.space_id.in_(list(rules_from)),
+        )
+    )
+    grants = await session.execute(
+        select(
+            AgentGitHubGrant.space_id,
+            AgentGitHubGrant.repo_id,
+            AgentGitHubGrant.baseline_access,
+            AgentGitHubGrant.ceiling_access,
+            AgentGitHubGrant.shared_across_spaces,
+        ).where(
+            AgentGitHubGrant.tenant_id == tenant_id,
+            AgentGitHubGrant.app_visible,
+            or_(
+                AgentGitHubGrant.space_id.in_(visible),
+                and_(
+                    AgentGitHubGrant.space_id.in_(shared_from),
+                    AgentGitHubGrant.shared_across_spaces,
+                ),
+            ),
+        )
+    )
+    return SpaceRows(
+        keys=tuple(
+            KeyRow(
+                r.space_id, r.mcp_server_url, _version(r.id, r.updated_at), r.shared_across_spaces
+            )
+            for r in keys
+            if r.space_id is not None
+        )
+        + tuple(
+            KeyRow(r.space_id, r.server_url, "oauth:" + _version(r.id, r.updated_at))
+            for r in shared_sign_ins
+            if r.space_id is not None
+        ),
+        sign_ins=tuple(
+            SignInRow(r.space_id, r.account_id, r.server_url, _version(r.id, r.updated_at))
+            for r in own
+            if r.space_id is not None and r.account_id is not None
+        ),
+        rules=tuple(
+            RuleRow(
+                r.space_id,
+                r.tool_key,
+                r.server_url,
+                r.channel_id,
+                cast("RuleValue | None", r.rule),
+                cast("RuleScope", r.scope),
+            )
+            for r in rules
+            if r.space_id is not None
+        ),
+        grants=tuple(
+            GrantRow(
+                r.space_id, r.repo_id, r.baseline_access, r.ceiling_access, r.shared_across_spaces
+            )
+            for r in grants
+            if r.space_id is not None
+        ),
     )
 
 
