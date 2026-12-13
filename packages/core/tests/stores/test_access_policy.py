@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import pytest
 from daimon.core.access_policy import OPEN_ACCESS_POLICY, TenantAccessPolicy
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
+    PolicyMovedOn,
     clear_access_policy,
     load_access_policy,
+    load_access_policy_and_revision,
     set_access_policy,
 )
 from daimon.testing.factories import make_tenant
@@ -67,6 +70,97 @@ async def test_clear_removes_the_row_and_reports_whether_one_existed(
     assert await clear_access_policy(db_session, tenant_id=tenant.id) is True
     assert await clear_access_policy(db_session, tenant_id=tenant.id) is False, "nothing left"
     assert await load_access_policy(db_session, tenant_id=tenant.id) == OPEN_ACCESS_POLICY
+
+
+async def _stored(session: AsyncSession, tenant_id: object) -> dict[str, object]:
+    return (
+        await session.execute(
+            text("SELECT policy FROM tenant_access_policies WHERE tenant_id = :t"),
+            {"t": tenant_id},
+        )
+    ).scalar_one()
+
+
+async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty(
+    db_session: AsyncSession,
+) -> None:
+    """A build from before Spaces forbids unknown keys, so a row that sets none stays readable."""
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="900")
+    await set_access_policy(
+        db_session, tenant_id=tenant.id, policy=TenantAccessPolicy(sealed_channel_ids=("c1",))
+    )
+    assert not {"spaces", "excluded_room_ids"} & (await _stored(db_session, tenant.id)).keys()
+    compiled = from_yaml_spaces(
+        {"team": {"member_roles": ["301"], "meetings": ["m-1"]}}, excluded_rooms=["401"]
+    )
+    policy = TenantAccessPolicy(**compiled)
+    await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    db_session.expire_all()
+    loaded = await load_access_policy(db_session, tenant_id=tenant.id)
+    assert (loaded.spaces, loaded.excluded_room_ids) == (compiled["spaces"], ("401",))
+
+
+async def test_spaces_that_fail_their_checks_are_refused_and_a_stored_one_fails_closed(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="900")
+    no_roles = TenantAccessPolicy(spaces={"team": {"meetings": ["m-1"]}})
+    with pytest.raises(ValueError, match="role"):
+        await set_access_policy(db_session, tenant_id=tenant.id, policy=no_roles)
+    with pytest.raises(ValueError, match="numeric"):
+        TenantAccessPolicy(excluded_room_ids=("general",))
+    await db_session.execute(
+        text(
+            "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, CAST(:p AS jsonb))"
+        ),
+        {"t": tenant.id, "p": '{"spaces": {"team": {"meetings": ["m-1"]}}}'},
+    )
+    with pytest.raises(AccessPolicyUnreadable):
+        await load_access_policy(db_session, tenant_id=tenant.id)
+
+
+async def test_each_write_is_a_numbered_revision_and_an_edit_on_an_old_one_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    assert await load_access_policy_and_revision(db_session, tenant_id=tenant.id) == (
+        OPEN_ACCESS_POLICY,
+        0,
+    )
+    first = TenantAccessPolicy(invoker_user_ids=("u1",))
+    assert (
+        await set_access_policy(
+            db_session, tenant_id=tenant.id, policy=first, base=0, why="pilot", approved_by="Ana"
+        )
+        == 1
+    )
+    shown, base = await load_access_policy_and_revision(db_session, tenant_id=tenant.id)
+    assert (shown, base) == (first, 1)
+    assert await set_access_policy(db_session, tenant_id=tenant.id, policy=OPEN_ACCESS_POLICY) == 2
+    with pytest.raises(PolicyMovedOn) as moved:
+        await set_access_policy(
+            db_session,
+            tenant_id=tenant.id,
+            policy=TenantAccessPolicy(invoker_user_ids=("u2",)),
+            base=base,
+        )
+    assert (moved.value.base, moved.value.now) == (1, 2)
+    assert await clear_access_policy(db_session, tenant_id=tenant.id, base=2) is True
+    assert await clear_access_policy(db_session, tenant_id=tenant.id) is False
+    rows = (
+        await db_session.execute(
+            text(
+                "SELECT rev, parent, why, approved_by FROM access_policy_revisions"
+                " WHERE tenant_id = :t ORDER BY rev"
+            ),
+            {"t": tenant.id},
+        )
+    ).all()
+    assert [tuple(r) for r in rows] == [
+        (1, None, "pilot", "Ana"),
+        (2, 1, None, None),
+        (3, 2, None, None),
+    ], "a refused edit and a clear of nothing number nothing"
 
 
 async def test_an_empty_pin_map_is_left_out_of_the_stored_row(db_session: AsyncSession) -> None:

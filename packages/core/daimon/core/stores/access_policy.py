@@ -5,6 +5,11 @@ Caller-owned writes fail fast on contention and must unwind their transaction.
 Use policy_write_transaction for bounded retries before any reads or writes.
 A missing row is the open default. A row that no longer validates raises
 `AccessPolicyUnreadable` so every caller refuses instead of falling open.
+
+Every write is numbered in `access_policy_revisions`, with who wrote it, why and who
+approved it. An editor that showed a person the policy reads it with
+`load_access_policy_and_revision` and passes that revision as `base`; the write is refused
+with `PolicyMovedOn` when the policy moved on since.
 """
 
 from __future__ import annotations
@@ -18,13 +23,14 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import structlog
-from daimon.core._models import Tenant, TenantAccessPolicyRecord
+from daimon.core._models import AccessPolicyRevision, Tenant, TenantAccessPolicyRecord
 from daimon.core.access_policy import (
     OPEN_ACCESS_POLICY,
     AutomaticRules,
     TenantAccessPolicy,
     attach_automatic_rules,
     room_fact_rules,
+    tells_people_apart,
 )
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.provider_keys import default_enabled_backends
@@ -37,7 +43,7 @@ from daimon.core.stores.audience_facts import (
 )
 from mux.profiles import MANAGED_AGENTS
 from pydantic import ValidationError
-from sqlalchemy import CursorResult, delete, func, select
+from sqlalchemy import CursorResult, delete, func, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -57,6 +63,19 @@ class AccessPolicyUnreadable(UserFacingError):
             )
         )
         self.tenant_id = tenant_id
+
+
+class PolicyMovedOn(UserFacingError):
+    """An edit made on an older revision of the access settings: nothing was written."""
+
+    reason = "policy_moved_on"
+
+    def __init__(self, *, base: int, now: int) -> None:
+        super().__init__(
+            "The access settings changed since you opened them. Open them again and make "
+            "your change there. Nothing was changed."
+        )
+        self.base, self.now = base, now
 
 
 class AudienceHoldNeedsInternalRoles(UserFacingError):
@@ -93,7 +112,7 @@ async def _role_lists_changed(
     ):
         return
     if (
-        not policy.internal_role_ids
+        not tells_people_apart(policy, spaces_on=await spaces_on(session, tenant_id))
         and (before is None or before.internal_role_ids)
         and await audience_mode(session, tenant_id) == "on"
     ):
@@ -263,6 +282,28 @@ async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> 
     )
 
 
+async def spaces_on(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
+    """Whether the workspace's `spaces` switch is On, read at its own platform. Imported
+    here, not at the top: the feature modules import this store."""
+    from daimon.core.features.snapshot import FeaturePlace, feature_in
+
+    tenant = await session.get(Tenant, tenant_id)
+    if tenant is None:
+        return False
+    found = await feature_in(session, None, FeaturePlace(tenant_id, tenant.platform), "spaces")
+    return found.value == "on"
+
+
+def _check_spaces(policy: TenantAccessPolicy) -> None:
+    """Raise `ValueError` when the policy's Spaces do not pass `daimon.core.spaces.spaces_of`.
+    Imported here: `daimon.core.spaces` imports this store through the permissions."""
+    if not policy.spaces and not policy.excluded_room_ids:
+        return
+    from daimon.core.spaces import spaces_of
+
+    spaces_of(policy.model_dump(mode="json", include={"spaces", "excluded_room_ids"}))
+
+
 _SHADOW_LOGGED: dict[uuid.UUID, float] = {}
 _SHADOW_EVERY = 60.0
 
@@ -377,6 +418,13 @@ async def _load_stored_policy(session: AsyncSession, *, tenant_id: uuid.UUID) ->
             select(TenantAccessPolicyRecord).where(TenantAccessPolicyRecord.tenant_id == tenant_id)
         )
     ).scalar_one_or_none()
+    return await _stored_policy_of(session, tenant_id, record)
+
+
+async def _stored_policy_of(
+    session: AsyncSession, tenant_id: uuid.UUID, record: TenantAccessPolicyRecord | None
+) -> TenantAccessPolicy:
+    """The stored row as the model reads it; no row is the open default."""
     if record is None:
         return _with_default_backends(OPEN_ACCESS_POLICY)
     payload = cast(object, record.policy)
@@ -394,6 +442,7 @@ async def _load_stored_policy(session: AsyncSession, *, tenant_id: uuid.UUID) ->
     try:
         # JSON null, an array or a string fail validation like a bad field does.
         policy = TenantAccessPolicy.model_validate(payload)
+        _check_spaces(policy)
         if not await _roles_supported(session, tenant_id, policy):
             raise AccessPolicyUnreadable(
                 tenant_id=tenant_id,
@@ -402,19 +451,91 @@ async def _load_stored_policy(session: AsyncSession, *, tenant_id: uuid.UUID) ->
                 ),
             )
         return policy
-    except ValidationError as exc:
+    except (ValidationError, ValueError) as exc:
         raise AccessPolicyUnreadable(tenant_id=tenant_id) from exc
 
 
+async def policy_revision(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
+    """The tenant's latest access policy revision; 0 before its first numbered write."""
+    return (
+        await session.execute(
+            select(func.coalesce(func.max(AccessPolicyRevision.rev), 0)).where(
+                AccessPolicyRevision.tenant_id == tenant_id
+            )
+        )
+    ).scalar_one()
+
+
+async def load_access_policy_and_revision(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> tuple[TenantAccessPolicy, int]:
+    """The stored policy and its revision, read in one statement so they are of one moment:
+    what an editor shows a person, and the `base` its write names."""
+    latest = (
+        select(func.coalesce(func.max(AccessPolicyRevision.rev), 0))
+        .where(AccessPolicyRevision.tenant_id == tenant_id)
+        .scalar_subquery()
+    )
+    one = select(literal(1).label("one")).subquery()
+    rev, record = (
+        await session.execute(
+            select(latest, TenantAccessPolicyRecord)
+            .select_from(one)
+            .outerjoin(TenantAccessPolicyRecord, TenantAccessPolicyRecord.tenant_id == tenant_id)
+        )
+    ).one()
+    return await _stored_policy_of(session, tenant_id, record), int(rev)
+
+
+async def record_policy_revision(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    base: int | None = None,
+    written_by: uuid.UUID | None = None,
+    why: str | None = None,
+    approved_by: str | None = None,
+) -> int:
+    """Number a write of the policy as its next revision; the new number. `base`, when
+    given, is the revision the edit was shown on, and an older one raises `PolicyMovedOn`.
+
+    Call it after the write to `tenant_access_policies`, whose row lock then orders every
+    writer, so two writes never take one number."""
+    latest = await policy_revision(session, tenant_id=tenant_id)
+    if base is not None and base != latest:
+        raise PolicyMovedOn(base=base, now=latest)
+    await session.execute(
+        insert(AccessPolicyRevision).values(
+            tenant_id=tenant_id,
+            rev=latest + 1,
+            parent=latest or None,
+            written_by_account_id=written_by,
+            why=why,
+            approved_by=approved_by,
+        )
+    )
+    return latest + 1
+
+
 async def set_access_policy(
-    session: AsyncSession, *, tenant_id: uuid.UUID, policy: TenantAccessPolicy
-) -> None:
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    policy: TenantAccessPolicy,
+    base: int | None = None,
+    written_by: uuid.UUID | None = None,
+    why: str | None = None,
+    approved_by: str | None = None,
+) -> int:
+    """Write the tenant's policy and number it as a revision (`record_policy_revision`);
+    the new revision. Refuses Spaces that do not pass `daimon.core.spaces.spaces_of`."""
     await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
     await lock_access_policy(session, tenant_id=tenant_id)
     if not await _roles_supported(session, tenant_id, policy):
         raise ValueError(
             "Discord roles require a Discord tenant and cannot include @everyone (guild id)"
         )
+    _check_spaces(policy)
     await _role_lists_changed(session, tenant_id, policy)
     payload = policy.model_dump(mode="json")
     # A list that differs from the deployment default is a choice even when the
@@ -460,16 +581,38 @@ async def set_access_policy(
             },
         )
     )
+    rev = await record_policy_revision(
+        session,
+        tenant_id=tenant_id,
+        base=base,
+        written_by=written_by,
+        why=why,
+        approved_by=approved_by,
+    )
     await session.flush()
+    return rev
 
 
-async def clear_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
-    """Delete the tenant's row, putting it back on the open default. True if one existed."""
+async def clear_access_policy(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    base: int | None = None,
+    written_by: uuid.UUID | None = None,
+    why: str | None = None,
+) -> bool:
+    """Delete the tenant's row, putting it back on the open default, and number that as a
+    revision. True if one existed; clearing no row numbers nothing."""
     await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
     await lock_access_policy(session, tenant_id=tenant_id)
     await _role_lists_changed(session, tenant_id, TenantAccessPolicy())
     result = await session.execute(
         delete(TenantAccessPolicyRecord).where(TenantAccessPolicyRecord.tenant_id == tenant_id)
     )
+    removed = cast(CursorResult[Any], result).rowcount > 0
+    if removed:
+        await record_policy_revision(
+            session, tenant_id=tenant_id, base=base, written_by=written_by, why=why
+        )
     await session.flush()
-    return cast(CursorResult[Any], result).rowcount > 0
+    return removed

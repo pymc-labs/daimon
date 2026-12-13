@@ -8,6 +8,7 @@ from typing import Any, Literal, cast
 
 from cryptography.fernet import MultiFernet
 from daimon.core._models import Account, AccountGitHubLink, GitHubUserLink, PlatformPrincipal
+from daimon.core.stores.external_ids import remove_github_ties
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.engine import CursorResult
@@ -237,6 +238,7 @@ async def unlink_account(session: AsyncSession, *, account_id: uuid.UUID) -> int
     await bump_link_generation(session, github_user_id=user_id)
     await session.delete(row)
     await session.flush()
+    await remove_github_ties(session, account_ids=[account_id])
     await delete_unlinked_user(session, github_user_id=user_id)
     return user_id
 

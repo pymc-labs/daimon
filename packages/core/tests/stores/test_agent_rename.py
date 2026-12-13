@@ -7,6 +7,7 @@ import uuid
 
 import pytest
 from daimon.core._models import Base, TenantAccessPolicyRecord
+from daimon.core.stores.access_policy import policy_revision
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.agent_rename import (
     _KEYED_NAME_COLUMNS,  # pyright: ignore[reportPrivateUsage]
@@ -213,6 +214,10 @@ async def test_rename_references_when_policy_names_agent_then_moves_rule_unless_
     assert policy is not None, "the policy row stays"
     assert policy[key] == expected, f"{key} after the rename: {policy}"
     assert policy["channel_rules"] == {"c1": {}}, "other policy keys are untouched"
+    moved = expected != rules
+    assert await policy_revision(db_session, tenant_id=tenant.id) == int(moved), (
+        "a rewrite is numbered like every write, so an editor that showed the old names is refused"
+    )
 
 
 @pytest.mark.parametrize(

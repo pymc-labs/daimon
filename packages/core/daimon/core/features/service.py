@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
-from daimon.core.access_policy import Approvals, TenantAccessPolicy
+from daimon.core.access_policy import Approvals, TenantAccessPolicy, tells_people_apart
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.approval_admin import approval_admin
 from daimon.core.approval_gate import ApprovalChange, resolve_approval_gate, set_approval_gate
@@ -49,6 +49,7 @@ from daimon.core.features.snapshot import (
     FeaturePlace,
     approvals_from_gate,
     env_map_values,
+    feature_in,
     lacks_only_server_setup,
     resolve_one,
     support_setup,
@@ -857,9 +858,10 @@ async def _write_in(
         raise refused
     if spec.key == "audience_hold" and after.value == "on":
         policy = await load_access_policy(session, tenant_id=place.tenant_id)
-        if not policy.internal_role_ids:
-            # Without internal roles every asker counts as outside, so On would hold every
-            # turn on the server (`requester_standing`).
+        spaces = await feature_in(session, settings, place, "spaces")
+        if not tells_people_apart(policy, spaces_on=spaces.value == "on"):
+            # Without internal roles or Spaces every asker counts as outside, so On would
+            # hold every turn on the server (`requester_standing`).
             raise _refused(
                 "Set the server's internal roles before you turn this on.",
                 "audience_hold_needs_internal_roles",
