@@ -26,6 +26,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.adapters.history_sync import discord_source
 from daimon.adapters.history_sync import main as worker_main
+from daimon.adapters.history_sync.company_page import CompanyPage
 from daimon.adapters.history_sync.discord_source import (
     READ,
     DiscordReader,
@@ -34,7 +35,7 @@ from daimon.adapters.history_sync.discord_source import (
 )
 from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import ChatMessage, Writer, writer_engine
-from daimon.adapters.history_sync.worker import HistorySync
+from daimon.adapters.history_sync.worker import HistorySync, PageKeyRead
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import (
     DatabaseSettings,
@@ -44,6 +45,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.features import snapshot
+from daimon.core.history_copy import company_page_key
 from daimon.core.history_meaning import MODEL, URL, Embedder
 from daimon.core.logging_setup import configure_log_level
 from daimon.core.stores import history as history_store
@@ -65,6 +67,7 @@ UPKEEP = load_migration("history_chat_upkeep")
 SEARCH = load_migration("history_search")
 MEANING = load_migration("history_meaning_reads")
 MEETINGS = load_migration("history_meetings")
+POSTS = load_migration("history_company_posts")
 GUILD = "800000000000000001"
 BOT = "900000000000000001"
 START = datetime(2026, 3, 2, 9, 0, tzinfo=UTC)
@@ -344,6 +347,8 @@ class World:
         embed_cap: int = 0,
         embed_seconds: float = 30.0,
         recorder: Recorders | None = None,
+        company_page: CompanyPage | None = None,
+        page_key: PageKeyRead | None = None,
     ) -> HistorySync:
         """The worker; by default it reads nothing again for edits and deletions, and its
         clock is now (`at` sets it)."""
@@ -366,6 +371,8 @@ class World:
             embed_cap=embed_cap,
             embed_seconds=embed_seconds,
             recorder=recorder,
+            company_page=company_page,
+            page_key=page_key or company_page_key,
             schema=self.schema,
             clock=clock,
         )
@@ -425,6 +432,7 @@ async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
         await conn.run_sync(_run(lambda: SEARCH.install(schema, roles)))
         await conn.run_sync(_run(lambda: MEANING.install(schema, roles)))
         await conn.run_sync(_run(lambda: MEETINGS.install(schema, roles)))
+        await conn.run_sync(_run(lambda: POSTS.install(schema, roles)))
     url = db_committing_engine.url.render_as_string(hide_password=False)
     writer = writer_engine(url)
     _on_connect(writer, f'SET ROLE "{roles.sync_writer}"')
@@ -471,12 +479,13 @@ async def _nothing_copied(world: World) -> None:
 
 
 async def test_with_both_switches_off_nothing_is_read_or_written(world: World) -> None:
-    """Nothing is copied. A worker's first pass opens the copy once to see that no meetings
-    copy is left to remove, and writes nothing; later passes open nothing."""
+    """Nothing is copied. A worker's first pass opens the copy once for meetings and once for
+    posts, to see that nothing is left to remove, and writes nothing; later passes open
+    nothing."""
     await world.switch("spaces", "off")
     worker = world.worker()
     await worker.pass_once()
-    assert len(world.connections) == 1, "the meetings cleanup's one look"
+    assert len(world.connections) == 2, "the meetings and posts cleanups' one look each"
     world.connections.clear()
     await worker.pass_once()
     await _nothing_copied(world)

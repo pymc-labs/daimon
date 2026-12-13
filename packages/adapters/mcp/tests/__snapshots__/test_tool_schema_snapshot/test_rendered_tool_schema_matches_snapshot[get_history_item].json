@@ -1,7 +1,7 @@
 {
   "description": [
     "Read one stretch of the team's chat history in full: every message in it, whole,",
-    "oldest first; or one part of a meeting whole.",
+    "oldest first; or one part of a meeting, or one company post, whole.",
     "",
     "item: the item a search_history result gave, or the more an earlier part gave.",
     "",

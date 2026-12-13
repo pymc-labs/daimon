@@ -17,6 +17,7 @@ from datetime import timedelta
 
 import httpx
 import structlog
+from daimon.adapters.history_sync.company_page import CompanyPage
 from daimon.adapters.history_sync.discord_source import DiscordReader
 from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import writer_engine
@@ -113,6 +114,13 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
             url=sync.recorder_url.strip(),
             timeout_s=sync.recorder_timeout_s,
         )
+    posts_http = None
+    company_page = None
+    if sync.posts_url.strip():
+        posts_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.posts_timeout_s))
+        company_page = CompanyPage(
+            posts_http, url=sync.posts_url.strip(), version=sync.posts_api_version.strip()
+        )
     worker = HistorySync(
         sessions,
         writer,
@@ -126,6 +134,8 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
         recorder=recorders,
         meeting_pages=sync.meeting_pages_per_pass,
         meeting_reads=sync.meeting_reads_per_pass,
+        company_page=company_page,
+        post_pages=sync.post_pages_per_pass,
         embedder=None
         if key is None or meaning is None
         else Embedder(key.get_secret_value(), client=meaning),
@@ -142,6 +152,8 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
             await meaning.aclose()
         if recorder_http is not None:
             await recorder_http.aclose()
+        if posts_http is not None:
+            await posts_http.aclose()
         await writer.dispose()
         await engine.dispose()
     return 0

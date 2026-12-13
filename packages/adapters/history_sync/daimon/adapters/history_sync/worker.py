@@ -9,12 +9,13 @@ workspace and starts the next one where it stopped, so one large backfill never 
 others, and it stops between pages when told to.
 
 After a workspace's Discord pass, and whatever that pass did, a meetings pass copies the
-meetings of the recorder collections its Spaces hold (`meetings_source.copy_meetings`),
-only while `history_search` is Report only or On (`history_copy.meetings_wanted`), whether
-or not a chat copy is kept; otherwise it removes what is left of the meetings copy and never
-calls the recorder. A personal recording is never read. When
-the recorder asks to wait, nothing calls it for that workspace until then: the time is kept
-in the store, so a restart or another worker waits too.
+meetings of the recorder collections its Spaces hold (`meetings_source.copy_meetings`), and
+a posts pass the public posts of its one company page (`posts_source.copy_posts`), each on
+its own, only while `history_search` is Report only or On (`history_copy.sources_wanted`),
+whether or not a chat copy is kept; otherwise each removes what is left of its copy and
+never calls its source. A personal recording is never read. When the recorder or LinkedIn
+asks to wait, nothing calls it for that workspace until then: the time is kept in the
+store, so a restart or another worker waits too.
 
 With an embeddings client, meaning vectors are computed on a path of their own, beside the
 copy passes (`meaning.embed_windows`): pass after pass, for each workspace whose history
@@ -32,6 +33,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 import structlog
+from daimon.adapters.history_sync.company_page import CompanyPage
 from daimon.adapters.history_sync.discord_source import (
     ORIGIN,
     Budget,
@@ -43,13 +45,19 @@ from daimon.adapters.history_sync.meaning import embed_windows
 from daimon.adapters.history_sync.meetings_source import Budget as MeetingsBudget
 from daimon.adapters.history_sync.meetings_source import Result as MeetingsResult
 from daimon.adapters.history_sync.meetings_source import copy_meetings
+from daimon.adapters.history_sync.posts_source import Budget as PostsBudget
+from daimon.adapters.history_sync.posts_source import Result as PostsResult
+from daimon.adapters.history_sync.posts_source import copy_posts
 from daimon.adapters.history_sync.recorder import Recorders
-from daimon.adapters.history_sync.store import MEETINGS, SCHEMA, Vectors, Writer
+from daimon.adapters.history_sync.store import MEETINGS, POSTS, SCHEMA, Vectors, Writer
 from daimon.core.history_copy import (
+    PageKey,
+    PageKeyMissing,
+    company_page_key,
     copy_wanted,
     embedding_wanted,
     held_collections,
-    meetings_wanted,
+    sources_wanted,
 )
 from daimon.core.history_meaning import Embedder
 from daimon.core.stores.access_policy import load_access_policy
@@ -58,6 +66,9 @@ from daimon.core.stores.tenants import list_tenants_by_platform
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
+
+PageKeyRead = Callable[[AsyncSession, uuid.UUID], Awaitable[PageKey | PageKeyMissing]]
+"""The workspace's one company page key (`history_copy.company_page_key`)."""
 
 
 def _now() -> datetime:
@@ -83,6 +94,9 @@ class HistorySync:
         recorder: Recorders | None = None,
         meeting_pages: int = 10,
         meeting_reads: int = 50,
+        company_page: CompanyPage | None = None,
+        page_key: PageKeyRead = company_page_key,
+        post_pages: int = 10,
         embedder: Embedder | None = None,
         embed_batch: int = 100,
         embed_cap: int = 0,
@@ -102,6 +116,9 @@ class HistorySync:
         self._recorder = recorder
         self._meeting_pages = meeting_pages
         self._meeting_reads = meeting_reads
+        self._company_page = company_page
+        self._page_key = page_key
+        self._post_pages = post_pages
         self._embedder = embedder
         self._embed_batch = embed_batch
         self._embed_cap = embed_cap
@@ -113,6 +130,9 @@ class HistorySync:
         # Workspaces with no collection to copy whose last meetings pass found nothing of
         # the copy left: no pass runs for them until some collection is to be copied again.
         self._meetings_clear: set[uuid.UUID] = set()
+        # Per workspace, the key read's answer with no key at which its last posts pass found
+        # nothing to change: no pass runs for it while the answer stays the same.
+        self._posts_idle: dict[uuid.UUID, PageKeyMissing] = {}
 
     async def run(self, *, interval_s: float) -> None:
         """Copy passes, and beside them meaning passes, each `interval_s` apart, until told
@@ -137,8 +157,8 @@ class HistorySync:
 
     async def embed_once(self) -> None:
         """One meaning pass over every Discord workspace whose history search lets its
-        windows go to the provider: its chat, then its meetings, each under its own meaning
-        lock. One workspace's failure is logged and leaves the others' alone."""
+        windows go to the provider: its chat, its meetings, then its posts, each under its own
+        meaning lock. One workspace's failure is logged and leaves the others' alone."""
         embedder = self._embedder
         if embedder is None:
             return
@@ -151,7 +171,7 @@ class HistorySync:
                 async with self._sessions() as session:
                     if not await embedding_wanted(session, tenant.id, tenant.platform):
                         continue
-                for origin in (ORIGIN, MEETINGS):
+                for origin in (ORIGIN, MEETINGS, POSTS):
                     if self._stop.is_set():
                         return
                     await self._embed(tenant, embedder, origin)
@@ -187,8 +207,8 @@ class HistorySync:
 
     async def pass_once(self) -> None:
         """One pass over every Discord workspace, each within its budget: its chat copy where
-        one is kept, then its meetings, each on its own. One step's failure is logged and
-        leaves the other step and the other workspaces alone."""
+        one is kept, then its meetings, then its posts, each on its own. One step's failure
+        is logged and leaves the other steps and the other workspaces alone."""
         for tenant in await list_tenants_by_platform(self._sessions, platform="discord"):
             if self._stop.is_set():
                 return
@@ -207,15 +227,18 @@ class HistorySync:
                 )
             if self._stop.is_set():
                 return
-            try:
-                await self._meetings(tenant)
-            except Exception as err:
-                log.exception(
-                    "history_sync.pass_failed",
-                    tenant_id=str(tenant.id),
-                    source=MEETINGS,
-                    err_type=type(err).__name__,
-                )
+            for source, step in ((MEETINGS, self._meetings), (POSTS, self._posts)):
+                if self._stop.is_set():
+                    return
+                try:
+                    await step(tenant)
+                except Exception as err:
+                    log.exception(
+                        "history_sync.pass_failed",
+                        tenant_id=str(tenant.id),
+                        source=source,
+                        err_type=type(err).__name__,
+                    )
 
     async def _chat(self, tenant: TenantRow) -> None:
         """The chat pass, where a copy is kept, without the rooms the policy leaves out."""
@@ -232,7 +255,7 @@ class HistorySync:
         Spaces cannot be read (nothing is dropped then), nor once a pass with no collection
         found nothing left (`Result.idle`), until a collection is to be copied again."""
         async with self._sessions() as session:
-            wanted = await meetings_wanted(session, tenant.id, tenant.platform)
+            wanted = await sources_wanted(session, tenant.id, tenant.platform)
             if wanted is None:
                 return
             held = await held_collections(session, tenant.id) if wanted else frozenset[str]()
@@ -246,6 +269,59 @@ class HistorySync:
         result = await self._copy_meetings(tenant, held)
         if result is not None and result.idle:
             self._meetings_clear.add(tenant.id)
+
+    async def _posts(self, tenant: TenantRow) -> None:
+        """The posts pass, whatever the chat copy does: the company page's posts are copied
+        while `history_search` is Report only or On and the workspace has one page key;
+        otherwise the pass removes the copy, or says why there is none. Nothing runs while
+        the switch or the key cannot be read (nothing is removed then), nor once a pass with
+        no key found nothing to change (`Result.idle`), until the key read answers
+        otherwise."""
+        async with self._sessions() as session:
+            wanted = await sources_wanted(session, tenant.id, tenant.platform)
+            if wanted is None:
+                return
+            key = await self._page_key(session, tenant.id) if wanted else "no_key"
+        if not isinstance(key, PageKey) and self._posts_idle.get(tenant.id) == key:
+            return
+        self._posts_idle.pop(tenant.id, None)
+        result = await self._copy_posts(tenant, key)
+        if result is not None and result.idle and not isinstance(key, PageKey):
+            self._posts_idle[tenant.id] = key
+
+    async def _copy_posts(
+        self, tenant: TenantRow, key: PageKey | PageKeyMissing
+    ) -> PostsResult | None:
+        """One posts pass; None when another writer holds the posts lock."""
+        async with Writer.hold(self._writer, tenant.id, POSTS, schema=self._schema) as writer:
+            if writer is None:
+                log.info("history_sync.busy", tenant_id=str(tenant.id), source=POSTS)
+                return None
+            result = await copy_posts(
+                writer,
+                self._company_page,
+                key,
+                budget=PostsBudget(self._post_pages),
+                stop=self._stop,
+                clock=self._clock,
+            )
+        log.info(
+            "history_sync.posts_done",
+            tenant_id=str(tenant.id),
+            source=POSTS,
+            pages=result.pages,
+            put=result.put,
+            dropped=result.dropped,
+            swept=result.swept,
+            removed=result.removed,
+            complete=result.complete,
+            waiting_until=None
+            if result.waiting_until is None
+            else result.waiting_until.isoformat(),
+            failed=result.failed,
+            retry_after=result.retry_after,
+        )
+        return result
 
     async def _copy_discord(self, tenant: TenantRow, excluded: tuple[str, ...]) -> None:
         async with Writer.hold(self._writer, tenant.id, ORIGIN, schema=self._schema) as writer:

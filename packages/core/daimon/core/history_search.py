@@ -1,4 +1,5 @@
-"""Search and open the copied chat and meetings for a verified place: the history tools' one path.
+"""Search and open the copied chat, meetings and company posts for a verified place: the history
+tools' one path.
 
 Every read starts from the call's verified place (`daimon.core.call_place.CallPlace`) and
 the one place decision (`daimon.core.place_audience.place_decision`), and runs through the
@@ -6,8 +7,9 @@ history store's read functions as the `reader` login (`history.search`, `history
 and their siblings), which check each row against the decision's rooms and thread rule
 inside the database. Nothing here reads a table, and nothing here judges a room.
 
-A search ranks windows (a room's messages in a two-hour bucket, or a part of a meeting of a
-recorder collection that a Space opens here, `Audience.shares`) by their words and, when
+A search ranks windows (a room's messages in a two-hour bucket, a part of a meeting of a
+recorder collection that a Space opens here, `Audience.shares`, or a public post of the
+workspace's company page, which every place may find) by their words and, when
 the asker has a way to compute meaning (`Asking.meaning`), by the nearness of their meaning
 to the query's, fused into one order inside the store (`history.search`). A reading lists a
 place's messages oldest or newest first (`read_messages`); a status says how fresh the copy
@@ -40,6 +42,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
 from daimon.core.call_place import CallPlace
+from daimon.core.history_copy import POSTS_UNIT
 from daimon.core.place_audience import PlaceDecision, place_decision
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.spaces import Audience
@@ -142,12 +145,34 @@ class MeetingPart:
 
 
 @dataclass(frozen=True)
+class PostPart:
+    """One released public post of the company page, as the store holds it now."""
+
+    window: uuid.UUID
+    post: str
+    """LinkedIn's id of the post (`urn:li:share:<number>` or `urn:li:ugcPost:<number>`)."""
+    title: str
+    """The title of the article it shares; empty when it shares none."""
+    at: datetime
+    """When it was published."""
+    text: str
+    matched: bool
+
+    @property
+    def link(self) -> str:
+        """Opens the post on LinkedIn."""
+        return f"https://www.linkedin.com/feed/update/{self.post}/"
+
+
+@dataclass(frozen=True)
 class Found:
     """What may be shown, window by window in rank order, and what the answer must say."""
 
     windows: tuple[tuple[Message, ...], ...] = ()
     meetings: tuple[MeetingPart, ...] = ()
     """Parts of meetings, in rank order among themselves."""
+    posts: tuple[PostPart, ...] = ()
+    """Company posts, in rank order among themselves."""
     held_back: bool = False
     """The person's own place would show a match this place may not."""
     waiting: bool = False
@@ -180,7 +205,9 @@ class Reading:
     newest_first: bool = False
 
 
-CopyState = Literal["shown", "copying", "stale", "unreadable", "gone", "not_copied", "sign_in"]
+CopyState = Literal[
+    "shown", "copying", "stale", "unreadable", "gone", "not_copied", "sign_in", "two_pages"
+]
 
 
 @dataclass(frozen=True)
@@ -192,8 +219,10 @@ class RoomCopy:
     state: CopyState
     """`shown`: searched now; `copying`: its first copy is under way; `stale`: being
     brought up to date; `unreadable`: Daimon can't read it now; `gone`: deleted;
-    `not_copied`: nothing copied yet; `sign_in` (a meeting collection): copying stopped
-    because the recorder's sign-in needs connecting again."""
+    `not_copied`: nothing copied yet; `sign_in` (a meeting collection, the company posts):
+    copying stopped because the recorder's sign-in or the company page's key needs
+    connecting again; `two_pages` (the company posts): nothing is copied because the
+    workspace holds keys for two company pages."""
     copied_at: datetime | None
     """Its copy is complete up to this time."""
     since: datetime | None
@@ -209,6 +238,11 @@ class RoomCopy:
     def meetings(self) -> bool:
         """A recorder collection a Space opens here, not a room."""
         return self.room.startswith(MEETINGS_UNIT)
+
+    @property
+    def posts(self) -> bool:
+        """The company page's posts, not a room."""
+        return self.room == POSTS_UNIT
 
 
 @dataclass(frozen=True)
@@ -248,7 +282,8 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
         "since": filters.since,
         "until": filters.until,
     }
-    # The words leave Daimon only when the place may read some room or meeting.
+    # The words leave Daimon only when the place may read some room or meeting; elsewhere
+    # the company posts are found by their words alone.
     vector = None
     if ask.meaning is not None and (audience.chat_rooms or _meetings(audience)) and query.strip():
         vector = await ask.meaning(query)
@@ -265,7 +300,7 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
                 **words,
                 "vector": vector,
                 "n": limit,
-                "meetings": _meetings(audience),
+                "meetings": _documents(audience),
             },
         )
         windows = [row[0] for row in rows]
@@ -367,8 +402,9 @@ async def read_messages(
 
 
 async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
-    """How the copy of each room the place may read stands, and of each recorder collection a
-    Space opens here (`RoomCopy.meetings`), and of no other. The place
+    """How the copy of each room the place may read stands, of each recorder collection a
+    Space opens here (`RoomCopy.meetings`), and of the company posts (`RoomCopy.posts`)
+    unless nothing of them was ever copied or noted, and of no other. The place
     is decided again after the read, under the access policy's write fence, as a release's
     last decision is (`_released`)."""
     tenant = ask.place.tenant_id
@@ -386,7 +422,7 @@ async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
                     ),
                     {
                         **_where(tenant, decision.audience),
-                        "meetings": _meetings(decision.audience),
+                        "meetings": _documents(decision.audience),
                     },
                 )
             ).all()
@@ -403,6 +439,7 @@ async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
             return tuple(
                 RoomCopy(unit, state, copied_at, None if first is None else _sent(first), name)
                 for unit, state, copied_at, first, name in rows
+                if not (unit == POSTS_UNIT and state == "not_copied")
             )
         decision, busy = last, False
     raise Busy if busy else PlaceUnknown
@@ -592,7 +629,7 @@ async def _released(
                         "after": None if ids is not None else after,
                         "through": through,
                         "ids": ids,
-                        "meetings": _meetings(audience),
+                        "meetings": _documents(audience),
                     },
                 )
             ).all()
@@ -611,14 +648,18 @@ async def _released(
             await conn.commit()  # the release's boundary: nothing awaited since the compare
     grouped: dict[uuid.UUID, list[Message]] = {}
     meetings: list[MeetingPart] = []
+    posts: list[PostPart] = []
     for row in rows:
         if row.origin == "meetings":
             meetings.append(_meeting_part(row))
+        elif row.origin == "posts":
+            posts.append(_post_part(row))
         else:
             grouped.setdefault(row.part_id, []).append(_message(row))
     return Found(
         tuple(tuple(messages) for messages in grouped.values()),
         meetings=tuple(meetings),
+        posts=tuple(posts),
         unconfirmed=len(confirmed) < len(due),
         lost=bool(checked.denied & {c.room for c in candidates if c.unit in rooms}),
     )
@@ -740,6 +781,12 @@ def _meetings(audience: Audience) -> list[str]:
     return [f"{MEETINGS_UNIT}{s.id}" for s in audience.shares if s.kind == "meetings"]
 
 
+def _documents(audience: Audience) -> list[str]:
+    """The copies of documents a place reaches, as the store names them: the recorder
+    collections a Space opens here, and the company posts, which every place reaches."""
+    return [*_meetings(audience), POSTS_UNIT]
+
+
 def _receipt_place(place: CallPlace) -> str:
     """The place a receipt names: how the call came, the chat app, the kind and the room."""
     return ":".join(part or "" for part in (*place.path, place.speaks_in))
@@ -782,6 +829,7 @@ __all__ = [
     "Message",
     "Meaning",
     "PlaceUnknown",
+    "PostPart",
     "Reading",
     "RoomCopy",
     "copy_status",
@@ -796,6 +844,17 @@ def _meeting_part(row: Any) -> MeetingPart:  # noqa: ANN401
         window=row.part_id,
         meeting=row.id,
         collection=row.unit.removeprefix(MEETINGS_UNIT),
+        title=row.title or "",
+        at=row.sent_at,
+        text=row.text,
+        matched=row.matched,
+    )
+
+
+def _post_part(row: Any) -> PostPart:  # noqa: ANN401
+    return PostPart(
+        window=row.part_id,
+        post=row.id,
         title=row.title or "",
         at=row.sent_at,
         text=row.text,

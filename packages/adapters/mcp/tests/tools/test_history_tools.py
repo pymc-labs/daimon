@@ -36,6 +36,7 @@ from daimon.core.history_search import (
     Found,
     MeetingPart,
     Message,
+    PostPart,
     Reading,
     RoomCopy,
 )
@@ -355,6 +356,23 @@ async def test_a_meeting_part_is_shown_by_its_title_and_opened_whole(
     assert opened["meetings"][0]["text"] == long and opened["note"] is None
 
 
+async def test_a_company_post_is_shown_with_its_link_and_opened_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A search shows each matching company post, cut like a message, with its article's
+    title and its link; the item opens the post whole."""
+    long = "We are hiring. " * 100
+    post = PostPart(uuid.UUID(int=7), "urn:li:share:7001", "Join us", SENT, long, True)
+    answer, _ = await _call(monkeypatch, "search_history", {"query": "hiring"}, Found(posts=(post,)))  # fmt: skip
+    (shown,) = answer["posts"]
+    assert (shown["article"], shown["when"]) == ("Join us", "2026-12-01 09:30 UTC")
+    assert shown["link"] == "https://www.linkedin.com/feed/update/urn:li:share:7001/"
+    assert len(shown["text"]) == chat.TEXT_CHARS and shown["item"] == str(uuid.UUID(int=7))
+    assert answer["results"] == [] and answer["note"] is None
+    opened, _ = await _call(monkeypatch, "get_history_item", {"item": shown["item"]}, Found(posts=(post,)))  # fmt: skip
+    assert opened["posts"][0]["text"] == long and opened["note"] is None
+
+
 async def test_nothing_found_or_still_copying_is_said_in_plain_words(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -400,6 +418,7 @@ STATUS = (
     RoomCopy(KEY + THREAD, "unreadable", None, None),
     RoomCopy("meetings:col-1", "copying", None, None, "Team calls"),
     RoomCopy("meetings:col-2", "sign_in", SENT, None, "Board calls"),
+    RoomCopy("posts:company", "two_pages", SENT, None),
 )
 
 
@@ -453,6 +472,10 @@ async def test_the_status_names_each_room_and_says_what_its_copy_means_for_searc
             "up_to_date_at": "2026-12-01 09:30 UTC",
         },
     ]
+    assert answer["posts"] == {
+        "state": chat.POSTS_STATES["two_pages"],
+        "up_to_date_at": "2026-12-01 09:30 UTC",
+    }
 
 
 async def test_the_embeddings_key_alone_turns_meaning_on_with_one_client_per_application(
