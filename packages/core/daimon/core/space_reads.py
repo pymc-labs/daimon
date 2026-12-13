@@ -30,10 +30,10 @@ Tool rules:
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 import structlog
 from daimon.core import space_access
@@ -69,8 +69,11 @@ class Switch:
     and asks nothing. `read` is for a request or job with no snapshot: it resolves one the
     first time a read asks, and never again. A switch whose value Daimon does not have (a
     read that failed, no snapshot, a snapshot without the switch, a workspace not found) is
-    not `on`, logged once, so a rule read keeps today's answer and availability; `state`
-    tells such a switch apart from one confirmed Off."""
+    not `on`, and is logged once; `state` tells it apart from one confirmed Off. With no
+    value, a key read opens nothing more than Off does, and a rule read adds every ask and
+    deny any Space holds to the agent's own rules (`rule_reader`). A cold cache and a
+    workspace with no stored value are not missing values: they resolve to the registry's
+    default, Off."""
 
     __slots__ = ("_on", "_read", "_unreadable")
 
@@ -386,13 +389,28 @@ class PlacelessRule(ResolvedAgentToolRule):
     agent rules may not be what refused it."""
 
 
-class Denials(list[str]):
-    """The tool keys a deny refuses, and whether that deny came from a place Daimon could
-    not establish (`placeless`, as `PlacelessRule`)."""
+class SwitchUnreadRule(ResolvedAgentToolRule):
+    """A restriction read while Daimon had no value for the workspace's Spaces switch: an
+    ask or deny some Space holds for the tool, stricter than the agent's own rule. A refusal
+    it causes says Daimon couldn't check the workspace's settings, and what to do
+    (`turn.approvals.SWITCH_UNREAD_WHAT`), not that the place was unknown."""
 
-    def __init__(self, keys: Sequence[str] = (), *, placeless: bool = False) -> None:
+
+class Denials(list[str]):
+    """The tool keys a deny refuses, whether that deny came from a place Daimon could not
+    establish (`placeless`, as `PlacelessRule`), and which keys a Space's deny refuses only
+    because the switch had no value (`switch_unread`, as `SwitchUnreadRule`)."""
+
+    def __init__(
+        self,
+        keys: Sequence[str] = (),
+        *,
+        placeless: bool = False,
+        switch_unread: Collection[str] = (),
+    ) -> None:
         super().__init__(keys)
         self.placeless = placeless
+        self.switch_unread = frozenset(switch_unread)
 
 
 class RuleRead(Protocol):
@@ -419,11 +437,42 @@ async def _rules_at(
         rows = await space_access.workspace_rules(session, tenant_id, on=True)
 
         def strictest(key: str, url: str, _rooms: bool) -> ResolvedAgentToolRule | None:
-            found = space_access.strictest_anywhere(rows, tool_key=key, server_url=url)
-            return None if found is None else PlacelessRule(rule=found.rule, scope=found.scope)
+            rule = space_access.strictest_anywhere(rows, tool_key=key, server_url=url)
+            return None if rule is None else PlacelessRule(rule=rule.rule, scope=rule.scope)
 
         return strictest
     return lambda key, url, rooms: space_access.rule_for(found, key, url, room_rules=rooms)
+
+
+_RANK: Final = {"allow": 0, "ask": 1, "deny": 2}
+
+
+async def _restrictions_anywhere(
+    session: AsyncSession, tenant_id: uuid.UUID
+) -> Callable[[str, str], SwitchUnreadRule | None]:
+    """With a switch that has no value: one tool's strictest ask or deny any Space or room
+    of the workspace holds, read as On (`space_access.workspace_rules`) whatever value is
+    stored, so Space rules prepared before Spaces is On take part. Never an allow: a
+    Space's allow is not a restriction, and no stored rule means the normal policy, which
+    may still ask or refuse. One read, for every lookup after it."""
+    rows = await space_access.workspace_rules(session, tenant_id, on=True)
+
+    def restriction(key: str, url: str) -> SwitchUnreadRule | None:
+        found = space_access.strictest_restriction(rows, tool_key=key, server_url=url)
+        return None if found is None else SwitchUnreadRule(rule=found.rule, scope=found.scope)
+
+    return restriction
+
+
+def _stricter(
+    own: ResolvedAgentToolRule | None, restriction: SwitchUnreadRule | None
+) -> ResolvedAgentToolRule | None:
+    """With a switch that has no value: the agent's own rule, today's answer, unless a
+    Space's restriction is stricter. A tie, and any rule when no Space restricts the tool,
+    keep the agent's own, so nothing is ever allowed that today's read would not allow."""
+    if restriction is None or (own is not None and _RANK[own.rule] >= _RANK[restriction.rule]):
+        return own
+    return restriction
 
 
 async def rule_reader(
@@ -436,8 +485,10 @@ async def rule_reader(
     place: PlaceFor,
 ) -> RuleRead:
     """How one call's rules are read: by `agent_id` (its Managed Agents id) below On, at
-    `place` On, the place read once for all of the call's lookups."""
-    if not await switch.on():
+    `place` On, the place read once for all of the call's lookups. With a switch that
+    cannot be read, the stricter of the agent's rule and any Space's (`_stricter`)."""
+    state = await switch.state()
+    if state != "on":
 
         async def by_agent(
             tool_key: str, server_url: str, channel_id: str | None
@@ -451,7 +502,17 @@ async def rule_reader(
                 channel_id=channel_id,
             )
 
-        return by_agent
+        if state == "off":
+            return by_agent
+        restrictions = await _restrictions_anywhere(session, tenant_id)
+
+        async def held(
+            tool_key: str, server_url: str, channel_id: str | None
+        ) -> ResolvedAgentToolRule | None:
+            own = await by_agent(tool_key, server_url, channel_id)
+            return _stricter(own, restrictions(tool_key, server_url))
+
+        return held
     rule = await _rules_at(sessions, session, tenant_id=tenant_id, place=place)
 
     async def by_place(
@@ -467,13 +528,18 @@ async def rule_tools(
 ) -> frozenset[str]:
     """The Daimon tools a session pauses on (`agent_tool_rules.daimon_rule_tools`): the
     agent's ask and deny rules in any room below On, every Space's in the workspace On.
-    The rule that fits the call decides it when the call comes."""
-    if not await switch.on():
-        return await agent_tool_rules.daimon_rule_tools(
-            session, tenant_id=tenant_id, agent_id=agent_id
-        )
+    The rule that fits the call decides it when the call comes. With a switch that cannot
+    be read, both: the session pauses wherever either would."""
+    state = await switch.state()
+    own = (
+        await agent_tool_rules.daimon_rule_tools(session, tenant_id=tenant_id, agent_id=agent_id)
+        if state != "on"
+        else frozenset[str]()
+    )
+    if state == "off":
+        return own
     rows = await space_access.workspace_rules(session, tenant_id, on=True)
-    return agent_tool_rules.daimon_rule_names(
+    return own | agent_tool_rules.daimon_rule_names(
         (r.tool_key, r.rule, r.channel_id) for r in space_access.current_rules(rows)
     )
 
@@ -492,13 +558,15 @@ async def own_tool_denies(
     """Which of `tool_keys` a deny refuses for the calling chat credential, in the order
     the rules were read. Below On: the agent-wide denies of the agent `chat_agent_id` is
     derived from, on Daimon's own server at `public_url`. On: the denies at `place`; a
-    room's own deny holds except on `wildcard_key`, which holds workspace-wide."""
+    room's own deny holds except on `wildcard_key`, which holds workspace-wide. With a
+    switch that cannot be read, the agent's denies and any deny a Space holds anywhere."""
     async with sessions() as session:
-        if not await switch.on():
+        state = await switch.state()
+        if state != "on":
             rows = await agent_tool_rules.deny_rules_for_trusted_tool(
                 session, tenant_id=tenant_id, tool_keys=tool_keys
             )
-            return Denials(
+            own = Denials(
                 [
                     row.tool_key
                     for row in rows
@@ -507,6 +575,17 @@ async def own_tool_denies(
                     == chat_agent_id
                 ]
             )
+            if state == "off":
+                return own
+            restrictions = await _restrictions_anywhere(session, tenant_id)
+            more = [
+                key
+                for key in tool_keys
+                if key not in own
+                and (found := restrictions(key, public_url)) is not None
+                and found.rule == "deny"
+            ]
+            return Denials([*own, *more], switch_unread=more)
         rule = await _rules_at(sessions, session, tenant_id=tenant_id, place=place)
     found = {key: rule(key, public_url, key != wildcard_key) for key in tool_keys}
     denied = [key for key, at_place in found.items() if at_place and at_place.rule == "deny"]
@@ -525,9 +604,11 @@ async def own_tool_gated(
 ) -> bool:
     """Whether an ask rule, or a room's deny, holds on any of `tool_keys` for the calling
     chat credential: such a call goes to the host call gate. Below On: the agent's rows.
-    On: the rules at `place`."""
+    On: the rules at `place`. With a switch that cannot be read, the agent's rows or an
+    ask or deny any Space holds anywhere."""
     async with sessions() as session:
-        if not await switch.on():
+        state = await switch.state()
+        if state != "on":
             rows = [
                 row
                 for key in tool_keys
@@ -535,12 +616,16 @@ async def own_tool_gated(
                     session, tenant_id=tenant_id, tool_key=key
                 )
             ]
-            return any(
+            own = any(
                 same_mcp_url(row.server_url, public_url)
                 and derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=row.agent_id)
                 == chat_agent_id
                 for row in rows
             )
+            if state == "off" or own:
+                return own
+            restrictions = await _restrictions_anywhere(session, tenant_id)
+            return any(restrictions(key, public_url) is not None for key in tool_keys)
         rule = await _rules_at(sessions, session, tenant_id=tenant_id, place=place)
     return any(
         (found := rule(key, public_url, True)) is not None and found.rule in ("ask", "deny")
@@ -552,6 +637,7 @@ __all__ = [
     "Denials",
     "PlaceFor",
     "PlacelessRule",
+    "SwitchUnreadRule",
     "RuleRead",
     "Switch",
     "Unplaced",

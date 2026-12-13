@@ -240,6 +240,23 @@ async def test_a_rule_met_because_the_step_has_no_place_says_so_and_what_to_do(
     assert not failed.sent
 
 
+@pytest.mark.parametrize("rule", ["deny", "ask"])
+async def test_a_space_s_rule_held_because_the_switch_has_no_value_says_so_and_what_to_do(
+    monkeypatch: pytest.MonkeyPatch, rule: str
+) -> None:
+    """A Space's restriction a step meets because Daimon had no value for the workspace's
+    Spaces switch (`SwitchUnreadRule`): the failure says Daimon couldn't check the
+    workspace's settings and to try again, never that the step has no channel, and a
+    retry may get past it."""
+    client = _client(monkeypatch, rules=space_reads.SwitchUnreadRule.model_validate({"rule": rule}))
+    failed = await _failure(client)
+    assert str(failed) == (
+        "Daimon couldn't check your team's settings just now, so it held this back."
+    )
+    assert failed.step == "Try again in a moment. If it keeps happening, ask an admin or an owner."
+    assert not failed.sent and failed.transient
+
+
 @pytest.mark.parametrize(
     ("enter", "won", "claimed", "called"),
     [

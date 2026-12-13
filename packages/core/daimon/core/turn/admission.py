@@ -1831,8 +1831,9 @@ async def _admit_gates(
 
     # The agent's rules on daimon's own tools, read once per turn (no query unless tool
     # safety and agent rules are both on). Read here, by agent, as below On a turn reads
-    # them; where the features the turn runs with say the workspace reads by place
-    # (`spaces` On), `with_features` reads them again by place.
+    # them; unless the features the turn runs with confirm the `spaces` switch Off,
+    # `with_features` reads them again through the seam (by place On, the stricter of the
+    # agent's and any Space's with no value for the switch).
     daimon_rule_tools = await daimon_rule_tools_for(
         deps.sessionmaker,
         deps.tool_safety,
@@ -1845,10 +1846,11 @@ async def _admit_gates(
     rules_agent_id = agent.id
 
     async def with_features(admission: Admission) -> Admission:
-        """`admission` with the features its turn runs with; On, the pause list by place."""
+        """`admission` with the features its turn runs with; unless the switch is confirmed
+        Off, the pause list as the seam reads it (`space_reads.rule_tools`)."""
         features = await features_at(admission)
         switch = space_reads.Switch.of(features)
-        if not await switch.on():
+        if await switch.state() == "off":
             return replace(admission, features=features)
         if not by_place:
             by_place.append(
@@ -3364,8 +3366,9 @@ async def _capture_backend_source(
             features = without_long_term_memory(features) if relay else features
             admission = replace(admission, features=features)
             on = space_reads.Switch.of(features)
-            if await on.on():
-                # The workspace reads by place: the pause list as the place says.
+            if await on.state() != "off":
+                # On, the pause list as the place says; with no value for the switch, the
+                # stricter of the agent's and any Space's (`space_reads.rule_tools`).
                 admission = replace(
                     admission,
                     daimon_rule_tools=await daimon_rule_tools_for(

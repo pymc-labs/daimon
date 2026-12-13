@@ -130,13 +130,47 @@ async def tool_rule_refusal(
         )
     # Only rules on the agent's own daimon-mcp entry URL count: a server that merely
     # wears the reserved name elsewhere is not this one.
-    for denied_key in denied:
-        if denied_key != WILDCARD_TOOL_KEY:
-            return _denied(
-                identity, denied_key, chat_agent_id, wildcard=False, placeless=denied.placeless
-            )
-    if denied:
-        return _denied(identity, key, chat_agent_id, wildcard=True, placeless=denied.placeless)
+    # The agent's own deny names the cause before a Space's deny read without the switch:
+    # "try again" is wrong advice for a call the agent's rule refuses anyway.
+    named = [k for k in denied if k != WILDCARD_TOOL_KEY]
+    own = [k for k in named if k not in denied.switch_unread]
+    if own:
+        return _denied(
+            identity,
+            own[0],
+            chat_agent_id,
+            wildcard=False,
+            placeless=denied.placeless,
+            switch_unread=False,
+        )
+    whole = WILDCARD_TOOL_KEY in denied
+    if whole and WILDCARD_TOOL_KEY not in denied.switch_unread:
+        return _denied(
+            identity,
+            key,
+            chat_agent_id,
+            wildcard=True,
+            placeless=denied.placeless,
+            switch_unread=False,
+        )
+    if named:
+        return _denied(
+            identity,
+            named[0],
+            chat_agent_id,
+            wildcard=False,
+            placeless=denied.placeless,
+            switch_unread=True,
+        )
+    if whole:
+        return _denied(
+            identity,
+            key,
+            chat_agent_id,
+            wildcard=True,
+            placeless=denied.placeless,
+            switch_unread=True,
+        )
     return None
 
 
@@ -186,10 +220,18 @@ def _old_keys(tool_name: str, arguments: Mapping[str, object] | None) -> list[st
 
 
 def _denied(
-    identity: AuthIdentity, key: str, agent: uuid.UUID, *, wildcard: bool, placeless: bool
+    identity: AuthIdentity,
+    key: str,
+    agent: uuid.UUID,
+    *,
+    wildcard: bool,
+    placeless: bool,
+    switch_unread: bool = False,
 ) -> str:
     """The refusal, in the model's words. A deny read where Daimon couldn't tell where the
-    call was made (`space_reads.Denials.placeless`) says so, and what resolves it."""
+    call was made (`space_reads.Denials.placeless`), or a Space's deny read because the
+    workspace's Spaces switch had no value (`Denials.switch_unread`), says which, and what
+    resolves it."""
     log.info(
         "tool_safety.server_rule_denied",
         tool=key,
@@ -197,7 +239,12 @@ def _denied(
         agent=str(agent),
         wildcard=wildcard,
         placeless=placeless,
+        switch_unread=switch_unread,
     )
+    if switch_unread:
+        from daimon.core.turn.approvals import switch_unread_refusal
+
+        return switch_unread_refusal(key.partition("/")[2])
     if placeless:
         from daimon.core.turn.approvals import placeless_refusal
 

@@ -2519,7 +2519,7 @@ async def test_a_caller_in_an_isolated_channel_may_be_an_admin(
     assert await _stored_role(db_session, admission) == Role.ADMIN.value
 
 
-@pytest.mark.parametrize("spaces", ["off", "on"])
+@pytest.mark.parametrize("spaces", ["off", "on", "no value"])
 async def test_the_pause_list_is_read_where_the_base_reads_it_and_fails_first(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -2529,8 +2529,9 @@ async def test_the_pause_list_is_read_where_the_base_reads_it_and_fails_first(
 ) -> None:
     """Admission reads the agent's pause list by agent before it resolves the features the
     turn runs with, as it did before the `spaces` switch existed, so a failed pause-list
-    read refuses before any feature read. Only On does it read the list again, by place,
-    after those features say so; Off reads it once."""
+    read refuses before any feature read. Unless those features confirm Off, it reads the
+    list again through the seam: by place On, and, with no value for the switch (a snapshot
+    without it), the stricter of the agent's and any Space's. Off reads it once."""
     from daimon.core.features.resolver import ResolvedFeature
     from daimon.core.features.snapshot import FeatureSnapshot
     from daimon.core.turn import admission as admission_module
@@ -2543,7 +2544,7 @@ async def test_the_pause_list_is_read_where_the_base_reads_it_and_fails_first(
     real_features = admission_module.place_features
 
     async def rules(*args: Any, switch: Any, **kwargs: Any) -> frozenset[str]:
-        calls.append(f"pause list {'by place' if await switch.on() else 'by agent'}")
+        calls.append(f"pause list {await switch.state()}")
         return await real_rules(*args, switch=switch, **kwargs)
 
     async def features(*args: Any, **kwargs: Any) -> FeatureSnapshot:
@@ -2552,15 +2553,19 @@ async def test_the_pause_list_is_read_where_the_base_reads_it_and_fails_first(
         if spaces == "on":
             on = ResolvedFeature("spaces", "on", "workspace")
             found = replace(found, features={**found.features, "spaces": on})
+        if spaces == "no value":
+            kept = {k: v for k, v in found.features.items() if k != "spaces"}
+            found = replace(found, features=kept)
         return found
 
     monkeypatch.setattr(admission_module, "daimon_rule_tools_for", rules)
     monkeypatch.setattr(admission_module, "place_features", features)
     await _admit_as(db_session_factory, tmp_path, tenant)
     first_features = calls.index("features")
-    assert calls[:first_features] == ["pause list by agent"], calls
-    by_place = [call for call in calls if call == "pause list by place"]
-    assert by_place == ([] if spaces == "off" else ["pause list by place"]), calls
+    assert calls[:first_features] == ["pause list off"], calls
+    again = [call for call in calls[first_features:] if call.startswith("pause list")]
+    expected = {"off": [], "on": ["pause list on"], "no value": ["pause list unreadable"]}
+    assert again == expected[spaces], calls
 
     calls.clear()
 

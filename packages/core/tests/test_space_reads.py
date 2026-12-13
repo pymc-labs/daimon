@@ -45,7 +45,7 @@ from typing import Any, cast
 import pytest
 import pytest_asyncio
 import structlog
-from daimon.core import place_audience, space_reads
+from daimon.core import place_audience, space_access, space_reads
 from daimon.core._models import AgentToolRuleRecord, FeatureValue, Space
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_routine
@@ -66,8 +66,14 @@ from daimon.core.tool_safety import (
     ResolvedAgentToolRule,
     ToolCall,
     ToolSafetyPolicy,
+    decide_tool_call,
 )
-from daimon.core.turn.approvals import agent_rule_lookup, daimon_rule_tools_for
+from daimon.core.turn.approvals import (
+    SWITCH_UNREAD_STEP,
+    SWITCH_UNREAD_WHAT,
+    agent_rule_lookup,
+    daimon_rule_tools_for,
+)
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -1167,7 +1173,7 @@ async def test_below_on_a_lookup_issues_only_the_statements_of_the_read_by_agent
                 session, tenant_id=world.tenant, agent_id=AGENT
             )
             today_pause = len(statements) - today
-        for switch in (_switch_of(OFF), space_reads.Switch.of(None)):
+        for switch in (_switch_of(OFF), _switch_of("shadow")):
             statements.clear()
             lookup = agent_rule_lookup(
                 db_session_factory,
@@ -1339,13 +1345,36 @@ def test_a_path_with_no_snapshot_reads_the_switch_once_per_request_or_job() -> N
     assert all(n == 1 for n in sites.values()), sites
 
 
-async def test_a_switch_that_cannot_be_read_keeps_the_read_by_agent_and_logs_once(
+def test_outside_the_seam_a_branch_on_the_switch_asks_whether_it_is_off() -> None:
+    """A switch with no value is neither On nor Off. Code outside the seam that picks a rule
+    read by the switch asks `state()`, so the seam decides what no value reads (the stricter
+    of the agent's and any Space's). `on()` is the seam's own: a key read opens nothing on a
+    switch with no value."""
+    found: list[str] = []
+    for path in _product_files():
+        text = path.read_text()
+        if path.name == "space_reads.py" or ".on()" not in text:
+            continue
+        found.extend(
+            f"{path.relative_to(ROOT)}:{node.lineno}"
+            for node in ast.walk(ast.parse(text))
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "on"
+            and not node.args
+            and not node.keywords
+        )
+    assert found == [], "branch on `await switch.state()`, not `on()`"
+
+
+async def test_a_switch_that_cannot_be_read_holds_at_least_the_agent_s_rules_and_logs_once(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A request with no snapshot reads the switch once; when that fails, the driver's
-    lookup, the pause list and the backstop read by agent, as today, and it is logged once."""
+    lookup, the pause list and the backstop hold every rule the agent's own rows hold (and
+    any stricter one a Space holds), and it is logged once."""
     world = await _world(db_session)
     await _store_switch(db_session, world.tenant, ON)
     from daimon.core.features import snapshot
@@ -1388,6 +1417,377 @@ async def test_a_switch_that_cannot_be_read_keeps_the_read_by_agent_and_logs_onc
     assert f"{DAIMON_SERVER_NAME}/get_session" in denied
     failed = [e for e in logs if e["event"] == "space_reads.switch_read_failed"]
     assert len(failed) == 1
+
+
+# ---- A switch that cannot be read ---------------------------------------------------------------
+
+#: Rules another agent's rows hold, kept in the workspace's own Space: restrictions written
+#: for the workspace that the agent's own rows do not hold.
+SPACE_ONLY = (
+    (f"{DAIMON_SERVER_NAME}/list_skills", DAIMON, None, "deny"),
+    (f"{DAIMON_SERVER_NAME}/list_watches", DAIMON, OTHER_ROOM, "ask"),
+    ("linear/delete_issue", LINEAR, None, "deny"),
+)
+_RANK = {None: -1, "allow": 0, "ask": 1, "deny": 2}
+#: Every switch with no value (`Switch.unknown`), by how a path comes to hold one.
+UNKNOWN_SWITCHES = ("failed read", "no snapshot", "a snapshot without the switch")
+
+
+def _no_value(
+    kind: str,
+    sessions: async_sessionmaker[AsyncSession],
+    tenant: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> space_reads.Switch:
+    if kind == "no snapshot":
+        return space_reads.Switch.of(None)
+    if kind == "a snapshot without the switch":
+        return space_reads.Switch.of(FeatureSnapshot(FeaturePlace(tenant, "discord"), 0, {}))
+    from daimon.core.features import snapshot
+
+    async def failing(*_: object, **__: object) -> FeatureSnapshot:
+        raise OSError("the database is away")
+
+    monkeypatch.setattr(snapshot, "resolve_features", failing)
+    return space_reads.Switch.read(sessions, None, tenant_id=tenant, platform="discord")
+
+
+def _anywhere(key: str, url: str, rows: tuple[tuple[str, str, str | None, str], ...]) -> int:
+    """The strictest restriction `rows` hold for the tool anywhere, as a rank: an ask or a
+    deny, a wildcard only by its deny for a whole Space; -1 for none."""
+    return max(
+        (
+            _RANK[rule]
+            for k, u, room, rule in rows
+            if k == key
+            and u == url
+            and rule != "allow"
+            and (k != WILDCARD or (rule == "deny" and room is None))
+        ),
+        default=-1,
+    )
+
+
+async def _seams(
+    sessions: async_sessionmaker[AsyncSession], world: _World, switch: space_reads.Switch
+) -> tuple[list[ResolvedAgentToolRule | None], frozenset[str], space_reads.Denials, list[bool]]:
+    """Every seam's answer for the same calls: each lookup in a room and with none, the
+    pause list, the backstop's denies and whether the host call gate holds each tool."""
+    async with sessions() as session:
+        read = await space_reads.rule_reader(
+            sessions, session, tenant_id=world.tenant, agent_id=AGENT, switch=switch,
+            place=_never,
+        )  # fmt: skip
+        lookups = [
+            await read(key, url, room)
+            for key, url, *_ in (*RULES, *SPACE_ONLY)
+            for room in (ROOM, None)
+        ]
+        pause = await space_reads.rule_tools(
+            session, tenant_id=world.tenant, agent_id=AGENT, switch=switch
+        )
+    denied = await space_reads.own_tool_denies(
+        sessions, **world.backstop(DAIMON_KEYS), wildcard_key=WILDCARD, switch=switch,
+        place=_never,
+    )  # fmt: skip
+    gated = [
+        await space_reads.own_tool_gated(
+            sessions, **world.backstop([key]), switch=switch, place=_never
+        )
+        for key in DAIMON_KEYS
+    ]
+    return lookups, pause, denied, gated
+
+
+#: The daimon tools of `RULES` and `SPACE_ONLY`, the wildcard included.
+DAIMON_KEYS = list(
+    dict.fromkeys(k for k, *_ in (*RULES, *SPACE_ONLY) if k.startswith(f"{DAIMON_SERVER_NAME}/"))
+)
+
+
+@pytest.mark.parametrize("kind", UNKNOWN_SWITCHES)
+async def test_a_switch_with_no_value_holds_the_stricter_of_the_agent_s_rules_and_any_space_s(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """Each seam with a switch Daimon has no value for reads the agent's own rules, today's
+    answer, unless a Space holds a stricter restriction anywhere: a deny or ask kept only in
+    a Space, for another agent or room, holds, marked as read for that reason
+    (`SwitchUnreadRule`). A rule the agent holds is never loosened. The switch is never read
+    again. The final decisions: `test_a_switch_with_no_value_never_decides_...`."""
+    world = await _world(db_session)
+    space = workspace_space_id(world.tenant)
+    for key, url, room, rule in SPACE_ONLY:
+        row = _rule_row(world.tenant, space, key, url, room, rule)
+        row.agent_id, row.agent_name = "agent-other", "other"
+        db_session.add(row)
+    await db_session.flush()
+
+    today = await _seams(db_session_factory, world, _switch_of(OFF))
+    switch = _no_value(kind, db_session_factory, world.tenant, monkeypatch)
+    held = await _seams(db_session_factory, world, switch)
+
+    every = (*RULES, *SPACE_ONLY)
+    calls = [(key, url) for key, url, *_ in every for _room in (ROOM, None)]
+    for (key, url), was, now in zip(calls, today[0], held[0], strict=True):
+        anywhere = _anywhere(key, url, every)
+        rank = max(_RANK[was and was.rule], anywhere)
+        assert _RANK[now and now.rule] == rank, (key, url, was, now)
+        # Where a Space's restriction is the stricter one, it is marked as such.
+        stricter = anywhere > _RANK[was and was.rule]
+        assert isinstance(now, space_reads.SwitchUnreadRule) == stricter, (key, was, now)
+        assert not isinstance(now, space_reads.PlacelessRule), "the place is not the cause"
+        if not stricter:
+            assert now == was, (key, "the agent's own rule, as today")
+    space_only = agent_tool_rules.daimon_rule_names((k, r, room) for k, _, room, r in SPACE_ONLY)
+    assert {"list_skills", "list_watches"} <= space_only and not space_only & today[1]
+    assert held[1] == today[1] | space_only
+    assert set(held[2]) == {*today[2], f"{DAIMON_SERVER_NAME}/list_skills"}
+    assert not held[2].placeless
+    assert held[2].switch_unread == {f"{DAIMON_SERVER_NAME}/list_skills"}, (
+        "the agent's own as today"
+    )
+    assert held[3] == [
+        was or _anywhere(key, DAIMON, every) >= _RANK["ask"]
+        for key, was in zip(DAIMON_KEYS, today[3], strict=True)
+    ]
+    assert held[3] != today[3]
+    only = await space_reads.own_tool_denies(
+        db_session_factory, **world.backstop([f"{DAIMON_SERVER_NAME}/list_skills"]),
+        wildcard_key=WILDCARD, switch=switch, place=_never,
+    )  # fmt: skip
+    unread = f"{DAIMON_SERVER_NAME}/list_skills"
+    assert (list(only), set(only.switch_unread), only.placeless) == ([unread], {unread}, False)
+    assert await switch.state() == "unreadable"
+
+
+#: Final decisions, loosest first.
+_OUTCOME = {"allow": 0, "ask": 1, "deny": 2}
+
+
+async def test_a_switch_with_no_value_never_decides_a_call_more_permissively_than_today(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The final decision (`decide_tool_call`), not the rule. For each agent rule (none,
+    allow, ask, deny) crossed with each rule only another agent's Space holds (allow, ask,
+    deny), on another server's tool and on one of Daimon's own, in chat and in an
+    unattended run: a switch with no value decides no more permissively than today's read
+    by agent, nor than the Space's rule alone where that rule restricts. A Space's allow
+    changes nothing: with no agent rule, the normal policy still asks in chat and refuses an
+    unattended write."""
+    tenant = await make_tenant(db_session)
+    space = workspace_space_id(tenant.id)
+    db_session.add(Space(id=space, tenant_id=tenant.id, kind="workspace", label="workspace"))
+    await db_session.flush()
+    combos = [
+        (server, url, f"tool_{own or 'none'}_{held}", own, held)
+        for server, url in (("linear", LINEAR), (DAIMON_SERVER_NAME, DAIMON))
+        for own in (None, "allow", "ask", "deny")
+        for held in ("allow", "ask", "deny")
+    ]
+    for server, url, name, own, held in combos:
+        if own is not None:  # the agent's own row, kept in no Space: read by agent below On
+            mine = _rule_row(tenant.id, space, f"{server}/{name}", url, None, own)
+            mine.space_id = None
+            db_session.add(mine)
+        other = _rule_row(tenant.id, space, f"{server}/{name}", url, None, held)
+        other.agent_id, other.agent_name, other.scope = "agent-other", "other", "chat_and_routines"
+        db_session.add(other)
+    await db_session.flush()
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+
+    async def rules(switch: space_reads.Switch) -> list[ResolvedAgentToolRule | None]:
+        async with db_session_factory() as session:
+            read = await space_reads.rule_reader(
+                db_session_factory, session, tenant_id=tenant.id, agent_id=AGENT,
+                switch=switch, place=_never,
+            )  # fmt: skip
+            return [await read(f"{server}/{name}", url, None) for server, url, name, *_ in combos]
+
+    def decided(server: str, name: str, rule: ResolvedAgentToolRule | None, chat: bool) -> str:
+        call = ToolCall(tool_use_id="t", server_name=server, tool_name=name)
+        return decide_tool_call(
+            policy, call, attended=chat, trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+            agent_rule=rule,
+        ).outcome  # fmt: skip
+
+    today = await rules(_switch_of(OFF))
+    unread = await rules(space_reads.Switch.of(None))
+    for (server, _url, name, own, held), was, now in zip(combos, today, unread, strict=True):
+        alone = ResolvedAgentToolRule(rule=held, scope="chat_and_routines")
+        for chat in (True, False):
+            before, after = decided(server, name, was, chat), decided(server, name, now, chat)
+            case = (server, own, held, "chat" if chat else "unattended", before, after)
+            assert _OUTCOME[after] >= _OUTCOME[before], case
+            if held == "allow":
+                assert after == before, case
+            else:
+                assert _OUTCOME[after] >= _OUTCOME[decided(server, name, alone, chat)], case
+    # The loosening the fallback must never make: no agent rule, a Space's allow, a write.
+    loose = combos.index(("linear", LINEAR, "tool_none_allow", None, "allow"))
+    assert unread[loose] is None
+    assert [decided("linear", "tool_none_allow", unread[loose], c) for c in (True, False)] == [
+        "ask",
+        "deny",
+    ]
+
+
+async def test_an_off_workspace_with_space_restrictions_reads_today_unless_its_switch_has_no_value(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A workspace stored Off whose Space holds restrictions prepared before Spaces is On:
+    with no stored value, a cold cache and a stored Off, the switch reads Off (the
+    registry's default) and every seam answers as today. A snapshot without the switch
+    holds no value, so the Space's restrictions take part though the stored value is Off."""
+    from daimon.core.features import snapshot
+
+    world = await _world(db_session)
+    space = workspace_space_id(world.tenant)
+    for key, url, room, rule in SPACE_ONLY:
+        row = _rule_row(world.tenant, space, key, url, room, rule)
+        row.agent_id, row.agent_name = "agent-other", "other"
+        db_session.add(row)
+    await db_session.flush()
+
+    def read() -> space_reads.Switch:
+        snapshot.CACHE.clear()  # cold: the next read goes to the database
+        return space_reads.Switch.read(
+            db_session_factory, None, tenant_id=world.tenant, platform="discord"
+        )
+
+    today = await _seams(db_session_factory, world, _switch_of(OFF))
+    assert await read().state() == "off", "no stored value: the registry's default"
+    await _store_switch(db_session, world.tenant, OFF)
+    stored = read()
+    assert await stored.state() == "off"
+    assert await _seams(db_session_factory, world, stored) == today
+    unread = space_reads.Switch.of(FeatureSnapshot(FeaturePlace(world.tenant, "discord"), 0, {}))
+    held = await _seams(db_session_factory, world, unread)
+    assert await unread.state() == "unreadable"
+    skills = f"{DAIMON_SERVER_NAME}/list_skills"
+    assert skills not in today[2] and skills in held[2] and skills in held[2].switch_unread
+    assert "list_skills" in held[1] - today[1]
+
+
+#: Statements a seam adds, with a switch that has no value: one read of every Space's rules
+#: (`space_access.workspace_rules`), the same a call with no place makes On: the Spaces,
+#: their rooms, the access policy and the rules. The policy read may add the audience
+#: mode's feature row once a session; it is not counted.
+NO_VALUE_STATEMENTS = 4
+
+
+async def test_a_switch_with_no_value_and_no_space_rule_rows_reads_exactly_today(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A workspace whose rule rows are kept in no Space (not prepared for Spaces) gets
+    today's answer from every seam, for `NO_VALUE_STATEMENTS` more statements a seam: one
+    read of the Spaces' rules for all of a seam's lookups. The host call gate pays it only
+    where the agent's own rows do not already hold the tool."""
+    tenant = await make_tenant(db_session)
+    world = _World(tenant.id, (await make_account(db_session, tenant=tenant)).id)
+    for rule in RULES:
+        row = _rule_row(tenant.id, workspace_space_id(tenant.id), *rule)
+        row.space_id = None
+        db_session.add(row)
+    await db_session.flush()
+    switch = space_reads.Switch.of(None)
+    statements: list[str] = []
+
+    def count(*args: Any) -> None:
+        if "feature_values" not in str(args[2]):
+            statements.append(str(args[2]))
+
+    async def measured(switch: space_reads.Switch) -> tuple[object, list[int]]:
+        counts: list[int] = []
+        async with db_session_factory() as session:
+            statements.clear()
+            read = await space_reads.rule_reader(
+                db_session_factory, session, tenant_id=world.tenant, agent_id=AGENT,
+                switch=switch, place=_never,
+            )  # fmt: skip
+            lookups = [await read(k, u, room) for k, u, *_ in RULES for room in (ROOM, None)]
+            counts.append(len(statements))
+            statements.clear()
+            pause = await space_reads.rule_tools(
+                session, tenant_id=world.tenant, agent_id=AGENT, switch=switch
+            )
+            counts.append(len(statements))
+        statements.clear()
+        denied = await space_reads.own_tool_denies(
+            db_session_factory, **world.backstop(DAIMON_KEYS), wildcard_key=WILDCARD,
+            switch=switch, place=_never,
+        )  # fmt: skip
+        counts.append(len(statements))
+        statements.clear()
+        unheld = f"{DAIMON_SERVER_NAME}/list_skills"
+        gated = await space_reads.own_tool_gated(
+            db_session_factory, **world.backstop([unheld]), switch=switch, place=_never
+        )
+        counts.append(len(statements))
+        return (lookups, pause, list(denied), denied.placeless, gated), counts
+
+    connection = cast("Any", db_session.bind).sync_connection
+    event.listen(connection, "before_cursor_execute", count)
+    try:
+        today, off = await measured(_switch_of(OFF))
+        held, unknown = await measured(switch)
+    finally:
+        event.remove(connection, "before_cursor_execute", count)
+    assert held == today
+    assert [n - o for n, o in zip(unknown, off, strict=True)] == [NO_VALUE_STATEMENTS] * 4
+
+    # On, a call Daimon cannot place reads the same, and nothing else, for all its lookups.
+    event.listen(connection, "before_cursor_execute", count)
+    try:
+        statements.clear()
+        async with db_session_factory() as session:
+            read = await space_reads.rule_reader(
+                db_session_factory, session, tenant_id=world.tenant, agent_id=AGENT,
+                switch=_switch_of(ON), place=space_reads.nowhere(world.tenant, "a test"),
+            )  # fmt: skip
+            for k, u, *_ in RULES:
+                await read(k, u, ROOM)
+    finally:
+        event.remove(connection, "before_cursor_execute", count)
+    assert len(statements) == NO_VALUE_STATEMENTS, statements
+
+
+async def test_a_switch_with_no_value_whose_rules_cannot_be_read_fails_as_today(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second read failing is not swallowed: each seam raises the database's error, as
+    a failed read by agent does today, so each path shows what it shows for that."""
+    world = await _world(db_session)
+
+    async def broken(*_: object, **__: object) -> Any:
+        raise OSError("the database is away")
+
+    switch = space_reads.Switch.of(None)
+    monkeypatch.setattr(space_access, "workspace_rules", broken)
+    async with db_session_factory() as session:
+        with pytest.raises(OSError):
+            await space_reads.rule_reader(
+                db_session_factory, session, tenant_id=world.tenant, agent_id=AGENT,
+                switch=switch, place=_never,
+            )  # fmt: skip
+        with pytest.raises(OSError):
+            await space_reads.rule_tools(
+                session, tenant_id=world.tenant, agent_id=AGENT, switch=switch
+            )
+    with pytest.raises(OSError):
+        await space_reads.own_tool_denies(
+            db_session_factory, **world.backstop(), wildcard_key=WILDCARD, switch=switch,
+            place=_never,
+        )  # fmt: skip
+    with pytest.raises(OSError):
+        await space_reads.own_tool_gated(
+            db_session_factory, **world.backstop([f"{DAIMON_SERVER_NAME}/list_skills"]),
+            switch=switch, place=_never,
+        )  # fmt: skip
 
 
 # ---- Stage A on an open workspace ---------------------------------------------------------------
@@ -1950,7 +2350,8 @@ async def test_a_refusal_by_a_rule_read_with_no_place_says_so_and_what_to_do(
 ) -> None:
     """A deny a call meets because Daimon couldn't place it comes back marked
     (`PlacelessRule`), and its refusal tells the person what happened and what resolves it;
-    a placed call's refusal names the agent's own rule, as before."""
+    a placed call's refusal names the agent's own rule, as before. One a Space's restriction
+    holds because the switch had no value (`SwitchUnreadRule`) says that instead."""
     from daimon.core.tool_safety import ToolVerdict
     from daimon.core.turn.approvals import refusal_message
 
@@ -1970,6 +2371,17 @@ async def test_a_refusal_by_a_rule_read_with_no_place_says_so_and_what_to_do(
     ask = ToolVerdict(outcome="deny", effect="write", reason="agent_rule_ask")
     asked = refusal_message(call, ask, space_reads.PlacelessRule(rule="ask"))
     assert "needs a person to approve it" in asked and "ask an admin" in asked
+    # A Space's restriction read because the switch had no value: its own cause and step.
+    for verdict, rule in ((deny, "deny"), (ask, "ask")):
+        unread = refusal_message(call, verdict, space_reads.SwitchUnreadRule(rule=rule))
+        assert SWITCH_UNREAD_WHAT in unread and SWITCH_UNREAD_STEP in unread, unread
+        assert "where this request came from" not in unread and "this agent's" not in unread
+    assert SWITCH_UNREAD_WHAT == (
+        "Daimon couldn't check your team's settings just now, so it held this back."
+    )
+    assert SWITCH_UNREAD_STEP == (
+        "Try again in a moment. If it keeps happening, ask an admin or an owner."
+    )
 
 
 async def test_a_place_not_established_is_never_an_empty_place(named: _Named) -> None:

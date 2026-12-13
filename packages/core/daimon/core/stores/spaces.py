@@ -294,6 +294,37 @@ def _version(row_id: object, updated_at: datetime) -> str:
     return f"{row_id}@{updated_at.isoformat()}"
 
 
+async def space_rules(
+    session: AsyncSession, *, tenant_id: uuid.UUID, rules_from: Collection[uuid.UUID]
+) -> tuple[RuleRow, ...]:
+    """Every tool rule of the `rules_from` Spaces, cleared ones included: one statement."""
+    rows = await session.execute(
+        select(
+            AgentToolRuleRecord.space_id,
+            AgentToolRuleRecord.tool_key,
+            AgentToolRuleRecord.server_url,
+            AgentToolRuleRecord.channel_id,
+            AgentToolRuleRecord.rule,
+            AgentToolRuleRecord.scope,
+        ).where(
+            AgentToolRuleRecord.tenant_id == tenant_id,
+            AgentToolRuleRecord.space_id.in_(list(rules_from)),
+        )
+    )
+    return tuple(
+        RuleRow(
+            r.space_id,
+            r.tool_key,
+            r.server_url,
+            r.channel_id,
+            cast("RuleValue | None", r.rule),
+            cast("RuleScope", r.scope),
+        )
+        for r in rows
+        if r.space_id is not None
+    )
+
+
 async def space_rows(
     session: AsyncSession,
     *,
@@ -359,19 +390,7 @@ async def space_rows(
         if person is not None
         else ()
     )
-    rules = await session.execute(
-        select(
-            AgentToolRuleRecord.space_id,
-            AgentToolRuleRecord.tool_key,
-            AgentToolRuleRecord.server_url,
-            AgentToolRuleRecord.channel_id,
-            AgentToolRuleRecord.rule,
-            AgentToolRuleRecord.scope,
-        ).where(
-            AgentToolRuleRecord.tenant_id == tenant_id,
-            AgentToolRuleRecord.space_id.in_(list(rules_from)),
-        )
-    )
+    rules = await space_rules(session, tenant_id=tenant_id, rules_from=rules_from)
     grants = await session.execute(
         select(
             AgentGitHubGrant.space_id,
@@ -409,18 +428,7 @@ async def space_rows(
             for r in own
             if r.space_id is not None and r.account_id is not None
         ),
-        rules=tuple(
-            RuleRow(
-                r.space_id,
-                r.tool_key,
-                r.server_url,
-                r.channel_id,
-                cast("RuleValue | None", r.rule),
-                cast("RuleScope", r.scope),
-            )
-            for r in rules
-            if r.space_id is not None
-        ),
+        rules=rules,
         grants=tuple(
             GrantRow(
                 r.space_id, r.repo_id, r.baseline_access, r.ceiling_access, r.shared_across_spaces

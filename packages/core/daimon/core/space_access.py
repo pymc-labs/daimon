@@ -373,6 +373,17 @@ def strictest_anywhere(
     return _strictest(current_rules(rules), tool_key=tool_key, server_url=server_url)
 
 
+def strictest_restriction(
+    rules: Iterable[RuleRow], *, tool_key: str, server_url: str
+) -> ResolvedAgentToolRule | None:
+    """`strictest_anywhere` without its allows: the strictest ask or deny any Space or room
+    of the workspace holds for the tool, or None. What a rule read adds to the agent's own
+    while the Spaces switch has no value (`daimon.core.space_reads.rule_reader`): a Space's
+    allow there would loosen what the agent's own rules, or the normal policy, decide."""
+    restrictions = (r for r in current_rules(rules) if r.rule in ("ask", "deny"))
+    return _strictest(restrictions, tool_key=tool_key, server_url=server_url)
+
+
 def _sweeping(tool_key: str) -> bool:
     """A server's wildcard key: one rule for every tool of the server."""
     return tool_key.rpartition("/")[2] == WILDCARD_TOOL
@@ -583,15 +594,13 @@ async def workspace_rules(
     session: AsyncSession, tenant_id: uuid.UUID, *, on: bool | None = None
 ) -> tuple[RuleRow, ...]:
     """Every tool rule of every Space that counts in the workspace (`load_spaces`),
-    cleared ones included: what a session asks on before any call names its place."""
+    cleared ones included: what a session asks on before any call names its place. Rules
+    only: the Spaces, their rooms, the policy and one read of the rules."""
     spaces = await load_spaces(session, tenant_id, on=on)
     every = dict.fromkeys(
         [*_just(spaces.workspace), *spaces.pinned.values(), *spaces.named.values()]
     )
-    rows = await space_store.space_rows(
-        session, tenant_id=tenant_id, person=None, visible=(), rules_from=every
-    )
-    return rows.rules
+    return await space_store.space_rules(session, tenant_id=tenant_id, rules_from=every)
 
 
 # ---- The key home -----------------------------------------------------------------------------
@@ -887,6 +896,7 @@ __all__ = [
     "rule_for",
     "rules_in_reach",
     "strictest_anywhere",
+    "strictest_restriction",
     "visible_spaces",
     "workspace_rules",
 ]
