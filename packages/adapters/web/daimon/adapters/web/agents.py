@@ -58,6 +58,7 @@ from daimon.core.stores import agent_drafts as drafts_store
 from daimon.core.stores import agent_mcp_credentials as credentials_store
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_people as people_store
+from daimon.core.stores.key_targets import IntegrationTargetRefused
 from daimon.core.tenant_summary import load_tenant_summary
 from fastapi import APIRouter, HTTPException
 from mux.contracts.config import DEFAULT_BACKEND
@@ -560,14 +561,21 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
             owner_id, url = await server_url(caller, agent_id, key)
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-        await save_agent_mcp_credential(
-            sessionmaker=runtime.sessionmaker,
-            fernet=runtime.fernet,
-            tenant_id=caller.person.tenant_id,
-            agent_id=owner_id,
-            mcp_server_url=url,
-            plaintext_token=body.token.strip(),
-        )
+        try:
+            await save_agent_mcp_credential(
+                sessionmaker=runtime.sessionmaker,
+                fernet=runtime.fernet,
+                tenant_id=caller.person.tenant_id,
+                agent_id=owner_id,
+                mcp_server_url=url,
+                plaintext_token=body.token.strip(),
+            )
+        except IntegrationTargetRefused as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="This server's address is kept for Daimon's built-in integrations. "
+                "Change the server to its own address, then add the token.",
+            ) from exc
         return {"ok": True}
 
     @router.delete("/{agent_id}/mcp/{key}/token")

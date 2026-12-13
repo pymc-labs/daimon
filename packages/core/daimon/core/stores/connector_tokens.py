@@ -7,6 +7,10 @@ personal (`account_id`) or agent-wide (`account_id` None). Rotation follows
 first claims the row (`claim_refresh`), which also moves `updated_at`, so a
 second refresher sees the claim and waits instead of spending the same
 refresh token twice. Watches never read this table.
+
+A person's own sign-in to a built-in integration shares this table under the
+integration's target (`stores.key_targets`): every read and renewal here leaves it
+out, and a write refuses its target. Erasure and retirement still remove it.
 """
 
 from __future__ import annotations
@@ -17,9 +21,13 @@ from typing import Any, cast
 
 from daimon.core._models import ConnectorToken
 from daimon.core.stores.domain import ConnectorRefreshOwner, ConnectorTokenRow
-from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, update
+from daimon.core.stores.key_targets import refuse_integration_target, tool_servers_only
+from sqlalchemy import ColumnElement, CursorResult, delete, func, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+#: A tool server's grant: never a built-in integration's sign-in (`stores.key_targets`).
+_TOOL_SERVER: ColumnElement[bool] = tool_servers_only(ConnectorToken.server_url)
 
 
 def _owner(account_id: uuid.UUID | None) -> ColumnElement[bool]:
@@ -48,6 +56,7 @@ async def upsert_connector_token(
     now: datetime,
 ) -> ConnectorTokenRow:
     """Store a fresh grant (a sign-in or a reconnect), replacing any earlier one."""
+    refuse_integration_target(server_url)
     values: dict[str, object] = {
         "access_token_encrypted": access_token_encrypted,
         "refresh_token_encrypted": refresh_token_encrypted,
@@ -101,6 +110,7 @@ async def get_connector_token(
             _owner(account_id),
             ConnectorToken.agent_id == agent_id,
             ConnectorToken.server_url == server_url,
+            _TOOL_SERVER,
         )
     )
     return None if orm is None else ConnectorTokenRow.model_validate(orm)
@@ -111,7 +121,7 @@ async def get_connector_token_by_id(
 ) -> ConnectorTokenRow | None:
     orm = await session.scalar(
         select(ConnectorToken).where(
-            ConnectorToken.id == token_id, ConnectorToken.tenant_id == tenant_id
+            ConnectorToken.id == token_id, ConnectorToken.tenant_id == tenant_id, _TOOL_SERVER
         )
     )
     return None if orm is None else ConnectorTokenRow.model_validate(orm)
@@ -131,6 +141,7 @@ async def list_connector_token_urls(
             ConnectorToken.agent_id == agent_id,
             ConnectorToken.account_id == account_id,
             ConnectorToken.refresh_owner == "daimon",
+            _TOOL_SERVER,
         )
     )
     return frozenset(rows)
@@ -150,6 +161,7 @@ async def list_connector_tokens(
             ConnectorToken.agent_id == agent_id,
             ConnectorToken.account_id == account_id,
             ConnectorToken.refresh_owner == "daimon",
+            _TOOL_SERVER,
         )
     )
     return tuple(ConnectorTokenRow.model_validate(row) for row in rows)
@@ -176,6 +188,7 @@ async def claim_refresh(
             ConnectorToken.tenant_id == tenant_id,
             ConnectorToken.refresh_owner == "daimon",
             ConnectorToken.updated_at == read_at,
+            _TOOL_SERVER,
             or_(
                 ConnectorToken.refresh_started_at.is_(None),
                 ConnectorToken.refresh_started_at < stale_before,
@@ -211,6 +224,7 @@ async def update_refreshed_token(
             ConnectorToken.id == token_id,
             ConnectorToken.tenant_id == tenant_id,
             ConnectorToken.updated_at == read_at,
+            _TOOL_SERVER,
         )
         .values(
             access_token_encrypted=access_token_encrypted,
@@ -241,6 +255,7 @@ async def release_refresh(
             ConnectorToken.id == token_id,
             ConnectorToken.tenant_id == tenant_id,
             ConnectorToken.updated_at == read_at,
+            _TOOL_SERVER,
         )
         .values(refresh_started_at=None, updated_at=now)
     )
@@ -256,10 +271,11 @@ async def delete_connector_token(
 ) -> int:
     """Delete one grant; with `read_at`, only if unchanged since. Idempotent."""
     stmt = delete(ConnectorToken).where(
-        ConnectorToken.id == token_id, ConnectorToken.tenant_id == tenant_id
+        ConnectorToken.id == token_id,
+        ConnectorToken.tenant_id == tenant_id,
+        _TOOL_SERVER,
+        true() if read_at is None else ConnectorToken.updated_at == read_at,
     )
-    if read_at is not None:
-        stmt = stmt.where(ConnectorToken.updated_at == read_at)
     return cast(CursorResult[Any], await session.execute(stmt)).rowcount
 
 

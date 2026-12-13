@@ -204,6 +204,7 @@ def test_collision_lines_name_three_keys_then_count_the_rest() -> None:
         ("token_rejected", "token_rejected"),
         ("mcp_permission_required", "policy_refused"),
         ("target_unavailable", "write_failed"),
+        ("address_reserved", "policy_refused"),
     ],
 )
 def test_spent_outcome_records_why_nothing_was_written(reason: Any, outcome: str) -> None:
@@ -237,3 +238,64 @@ async def test_every_submit_hands_the_ports_location_check_to_the_pin_rule(
         now=_NOW,
     )
     assert seen == [verified] * 3
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+async def test_a_server_at_an_address_kept_for_integrations_is_refused_before_anything(
+    monkeypatch: pytest.MonkeyPatch, platform: ChatPlatform
+) -> None:
+    """A token for a server whose address is kept for Daimon's built-in integrations is
+    refused before the server is asked or attached and before anything is saved: the card
+    says why in one line and what to do in the next, with no retry and no reply beside."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from daimon.core.mcp_attach import McpConnectDecision
+    from daimon.core.posted_controls import cards
+
+    row = _row("mcp").model_copy(
+        update={"target": "notion", "mcp_server_url": " DAIMON:integration/notion"}
+    )
+    _stub(monkeypatch, "consume_credential_submit", row)
+    attempt = SimpleNamespace(retry_allowed=True)
+
+    @asynccontextmanager
+    async def guard(*_: object, **__: object) -> Any:
+        yield attempt
+
+    refused: list[str] = []
+
+    async def refuse(_port: object, _row: object, reason: str) -> None:
+        refused.append(reason)
+
+    def never(*_: object, **__: object) -> Any:
+        raise AssertionError("nothing is asked, attached or saved")
+
+    monkeypatch.setattr(credential_flow, "guard_credential_save", guard)
+    monkeypatch.setattr(credential_flow, "refuse_spent", refuse)
+    monkeypatch.setattr(credential_flow, "check_token", never)
+    monkeypatch.setattr(credential_flow, "write_mcp_submit", never)
+    port = _Port(platform)
+    await credential_flow.submit_mcp(
+        port,
+        row=row,
+        agent=_AGENT,
+        value="token",
+        connect=McpConnectDecision(replaces=False, replace_allowed=False),
+        config=cast(Any, None),
+        now=_NOW,
+    )
+    assert (refused, attempt.retry_allowed, port.replies) == (["address_reserved"], False, [])
+    lines = cards._refusal_content(  # pyright: ignore[reportPrivateUsage]
+        "address_reserved",
+        agent_name="helper",
+        responder_name="Daimon",
+        target="notion",
+        repo_display="notion",
+        refusal_lines=(),
+    )
+    assert lines == (
+        "🛡️ notion was not connected to helper.",
+        "Its address is one Daimon keeps for its built-in integrations. Nothing was saved.",
+        "Ask Daimon to connect notion again with the server's own address.",
+    )

@@ -171,6 +171,32 @@ async def list_rules(
     return [_view(row) for row in _current(rows)]
 
 
+async def list_space_rules(
+    session: AsyncSession, *, tenant_id: uuid.UUID, space_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, list[AgentToolRule]]:
+    """The tenant's rules kept in each of `space_ids`, by Space, as `list_rules` shows
+    them."""
+    rows = (
+        await session.scalars(
+            select(AgentToolRuleRecord)
+            .where(
+                AgentToolRuleRecord.tenant_id == tenant_id,
+                AgentToolRuleRecord.space_id.in_(list(space_ids)),
+            )
+            .order_by(
+                AgentToolRuleRecord.agent_name,
+                AgentToolRuleRecord.tool_key,
+                AgentToolRuleRecord.channel_id,
+            )
+        )
+    ).all()
+    found: dict[uuid.UUID, list[AgentToolRule]] = {}
+    for row in _current(rows):
+        if row.space_id is not None:
+            found.setdefault(row.space_id, []).append(_view(row))
+    return found
+
+
 async def get_rule(
     session: AsyncSession,
     *,

@@ -19,6 +19,7 @@ from daimon.core._models import (
     GitHubPushResync,
     TenantGitHubRepo,
 )
+from daimon.core.stores.key_targets import tool_servers_only
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -252,6 +253,7 @@ async def list_shared_credentials(
         select(AgentMcpCredential.agent_id, AgentMcpCredential.mcp_server_url).where(
             AgentMcpCredential.tenant_id == tenant_id,
             AgentMcpCredential.agent_id.in_(list(agent_ids)),
+            tool_servers_only(AgentMcpCredential.mcp_server_url),
         )
     )
     return [SharedCredentialRow(agent_id=a, server_url=u) for a, u in result.all()]

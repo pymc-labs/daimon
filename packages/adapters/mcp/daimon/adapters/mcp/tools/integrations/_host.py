@@ -106,15 +106,10 @@ ROUTINE_UNAPPROVED: Final = (
     "Nothing was changed: this routine has no admin approval for this change. An admin can "
     "approve it for the routine. Do not retry in this run."
 )
-UNPLACED: Final = (
-    "Daimon couldn't tell where this request comes from, so it used no {name} account. "
-    "Ask again in a chat with Daimon."
-)
-NOT_CONNECTED: Final = "{name} isn't connected here. Ask an admin to connect it."
-KEPT_APART: Final = (
-    "This conversation is kept apart and has no {name} account of its own. Ask an admin to "
-    "connect {name} here."
-)
+# The no-key wording is core's, one set for every path (`key_home.no_key_text`).
+UNPLACED: Final = key_home.UNPLACED
+NOT_CONNECTED: Final = key_home.NOT_CONNECTED
+KEPT_APART: Final = key_home.KEPT_APART
 OFF: Final = (
     "Built-in integrations are turned off here, so {name} can't be used. Nothing was done. "
     "Ask an admin to turn them on."
@@ -161,9 +156,7 @@ async def begin(
 
 def no_key(family: Family, place: CallPlace, found: NoKey) -> str:
     """Why there is no key, as the person can act on it."""
-    if not place.known:
-        return UNPLACED.format(name=family.name)
-    return (KEPT_APART if found.kept_apart else NOT_CONNECTED).format(name=family.name)
+    return key_home.no_key_text(family.name, place, found)
 
 
 async def _require_proof(

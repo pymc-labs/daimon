@@ -25,11 +25,14 @@ rules, its deny on a whole server (`daimon-mcp/*`) among them, hold everywhere. 
 Spaces in reach of a place with no room both hold a shared key for one server, neither is
 used: which one to use would be a guess.
 
-The ports the Spaces build fills, each None until set here and asked only where the
-workspace's `spaces` switch is On (`daimon.core.features.staged.switch_on`); while one is
-None or the switch is not On, every caller keeps today's answer:
+The ports the Spaces build fills, asked only where the workspace's `spaces` switch is On
+(`daimon.core.features.staged.switch_on`); while one is None or the switch is not On, every
+caller keeps today's answer:
 
-- `KEY_HOME`: which keys and rules are in reach (`daimon.core.key_home.KeyHome`).
+- `KEY_HOME`: which keys and rules are in reach (`daimon.core.key_home.KeyHome`), set to
+  `SpaceKeyHome`. A key is access, so a place not established, or one whose decision opened
+  no Space, reaches none; a renewal writes over the copy it read only while it still holds
+  (`daimon.core.stores.space_keys.replace_values`).
 - `SIGNED_ROOM`: the `room` claim of a signed MCP call (`daimon.core.signed_room.SpaceRooms`).
 """
 
@@ -39,11 +42,12 @@ import re
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from daimon.core.access_policy import tells_people_apart
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.spaces import OPEN_WORKSPACE, WORKSPACE, Audience
+from daimon.core.stores import key_targets
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_tool_rules import (
@@ -56,14 +60,14 @@ from daimon.core.tool_safety import (
     ResolvedAgentToolRule,
     stricter_agent_tool_rule,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.call_place import CallPlace
-    from daimon.core.key_home import KeyHome
+    from daimon.core.key_home import KeyAsk, KeyHome, NoKey, SavedKey
     from daimon.core.signed_room import SpaceRooms
+    from daimon.core.stores.agent_tool_rules import AgentToolRule
 
-KEY_HOME: KeyHome | None = None
 SIGNED_ROOM: SpaceRooms | None = None
 
 
@@ -548,7 +552,15 @@ async def resolve_place(session: AsyncSession, place: Place, *, on: bool | None 
         place=place,
         spaces=spaces,
         rows=rows,
-        credentials=resolve_credentials(place, spaces, keys=rows.keys, sign_ins=rows.sign_ins),
+        # A tool server's credentials: an integration's key is read by the key home alone.
+        credentials=resolve_credentials(
+            place,
+            spaces,
+            keys=[k for k in rows.keys if not key_targets.is_integration_target(k.server_url)],
+            sign_ins=[
+                s for s in rows.sign_ins if not key_targets.is_integration_target(s.server_url)
+            ],
+        ),
         grants=resolve_repo_grants(place, spaces, grants=rows.grants),
     )
 
@@ -582,6 +594,240 @@ async def workspace_rules(
     return rows.rules
 
 
+# ---- The key home -----------------------------------------------------------------------------
+
+
+#: How an integration's key target begins (`integration_registry.Integration.key_target`):
+#: not a tool server, so no tool server's read reaches such a row (`stores.key_targets`).
+INTEGRATION_TARGET: Final = key_targets.INTEGRATION_TARGET
+
+
+def _target(integration: str) -> str | None:
+    """The one address `integration`'s key is kept at (`space_keys.integration_target`); a
+    row is its key only at exactly this address."""
+    from daimon.core.stores import space_keys
+
+    try:
+        return space_keys.integration_target(integration)
+    except space_keys.UnknownIntegration:
+        return None
+
+
+def _person_sign_in(integration: str) -> bool:
+    from daimon.core.integration_registry import BY_KEY
+
+    row = BY_KEY.get(integration)
+    return row is not None and row.person_sign_in
+
+
+async def decided_place(session: AsyncSession, ask: KeyAsk) -> Place | None:
+    """The place a key is read for, with its Spaces decision: `ask` itself when it is a
+    `Place`, a verified call's place decided now (`place_audience.decide_place`), and None
+    for anything else or a place Daimon could not establish. Keys are access, so a place
+    that is not established reaches no key."""
+    from daimon.core.call_place import CallPlace
+    from daimon.core.place_audience import decide_place
+
+    if not ask.known:
+        return None
+    if isinstance(ask, Place):
+        return ask
+    if not isinstance(ask, CallPlace):
+        return None
+    sessions = async_sessionmaker(session.bind, expire_on_commit=False)
+    return Place.of(ask, await decide_place(sessions, ask))
+
+
+@dataclass(frozen=True)
+class _Found:
+    credential: Credential | None
+    kept_apart: bool
+
+
+async def _integration_key(session: AsyncSession, place: Place, integration: str) -> _Found:
+    """The one credential `place` uses for `integration`, read as On: the person's own
+    sign-in first, where the integration has one and nobody else reads the answer, else the
+    shared key in reach (`resolve_credentials`). A place whose Spaces decision opened no
+    Space reaches no shared key."""
+    target = _target(integration)
+    if target is None:
+        return _Found(None, False)
+    access = await resolve_place(session, place, on=True)
+    visible = visible_spaces(access.place, access.spaces)
+    if _person_sign_in(integration) and place.person is not None and not place.hide_personal:
+        # As `resolve_credentials` reaches a sign-in: in a Space in reach, or, with no
+        # room, the workspace's, which follows the person.
+        follows = isinstance(place.room, NoRoom)
+        own = [
+            s
+            for s in access.rows.sign_ins
+            if s.account_id == place.person
+            and s.server_url == target
+            and (s.space_id in visible.order or (follows and s.space_id == access.spaces.workspace))
+        ]
+        if own:
+            last = len(visible.order)
+            first = min(
+                own, key=lambda s: r if (r := _rank(s.space_id, visible)) is not None else last
+            )
+            credential = Credential(first.server_url, "person", first.space_id, first.version)
+            return _Found(credential, visible.kept_apart)
+    exact = [k for k in access.rows.keys if k.server_url == target]
+    shared = resolve_credentials(
+        replace(access.place, hide_personal=True), access.spaces, keys=exact, sign_ins=()
+    )
+    return _Found(next(iter(shared.values()), None), visible.kept_apart)
+
+
+async def _listed(session: AsyncSession, ask: KeyAsk) -> frozenset[str]:
+    """For a listing that is for nobody in particular (`key_home.KeyPlace.listing`): the
+    integrations with a shared key someone could reach at the place, so a session offers
+    their tools. In a room kept in a Space of its own, that Space's keys and the
+    workspace's shared across Spaces; anywhere else, the workspace's and every named
+    Space's. Each call is still decided at its own place (`saved_key`)."""
+    from daimon.core.integration_registry import REGISTRY
+
+    spaces = await load_spaces(session, ask.tenant_id, on=True)
+    room = ask.room_id
+    own = spaces.pinned.get(room) if room is not None else None
+    reach = [own] if own is not None else [*_just(spaces.workspace), *spaces.named.values()]
+    rows = await space_store.space_rows(
+        session,
+        tenant_id=ask.tenant_id,
+        person=None,
+        visible=reach,
+        shared_from=_just(spaces.workspace) if own is not None else (),
+    )
+    held = {k.server_url for k in rows.keys}
+    return frozenset(i.key for i in REGISTRY if _target(i.key) in held)
+
+
+class SpaceKeyHome:
+    """The key home at On (`daimon.core.key_home.KeyHome`): every key read by the Spaces a
+    place reaches (`visible_spaces`), never by agent, and only in the asking workspace."""
+
+    async def saved_integrations(self, session: AsyncSession, ask: KeyAsk) -> frozenset[str]:
+        from daimon.core.integration_registry import REGISTRY
+
+        if ask.person is None and not isinstance(ask, Place):
+            from daimon.core.call_place import CallPlace
+
+            if not isinstance(ask, CallPlace):
+                return await _listed(session, ask)
+        place = await decided_place(session, ask)
+        if place is None:
+            return frozenset()
+        found = [
+            i.key for i in REGISTRY if (await _integration_key(session, place, i.key)).credential
+        ]
+        return frozenset(found)
+
+    async def saved_key(
+        self, session: AsyncSession, ask: KeyAsk, integration: str
+    ) -> SavedKey | NoKey:
+        from daimon.core.key_home import NoKey, SavedKey
+        from daimon.core.stores import space_keys
+
+        place = await decided_place(session, ask)
+        if place is None:
+            return NoKey()
+        found = await _integration_key(session, place, integration)
+        if found.credential is None:
+            return NoKey(kept_apart=found.kept_apart)
+        values = await space_keys.read_values(
+            session,
+            tenant_id=place.tenant_id,
+            integration=integration,
+            whose=found.credential.whose,
+            version=found.credential.version,
+        )
+        if values is None:
+            return NoKey(kept_apart=found.kept_apart)
+        return SavedKey(values, found.credential.whose, found.credential.version)
+
+    async def replace_key(
+        self, session: AsyncSession, ask: KeyAsk, integration: str, old: SavedKey,
+        values: Mapping[str, Any],
+    ) -> bool:  # fmt: skip
+        """Only over the copy `old` read, and only while `ask` still reaches it: the write
+        is one statement that matches the row and its change time, so of two renewals of
+        one copy, one is saved and the other gets False."""
+        from daimon.core.stores import space_keys
+
+        place = await decided_place(session, ask)
+        if place is None:
+            return False
+        found = (await _integration_key(session, place, integration)).credential
+        if found is None or found.version != old.version or found.whose != old.whose:
+            return False
+        return await space_keys.replace_values(
+            session, tenant_id=place.tenant_id, integration=integration, whose=old.whose,
+            version=old.version, values=values,
+        )  # fmt: skip
+
+    async def credential_urls(
+        self,
+        session: AsyncSession,
+        tenant_id: uuid.UUID,
+        agents: Mapping[uuid.UUID, Iterable[str]],
+    ) -> dict[uuid.UUID, frozenset[str]]:
+        """Per agent, the tool servers with a shared key in the Space its rows moved to
+        (`space_agents`), or the workspace's for an agent with none of its own."""
+        homes = await _agent_spaces(session, tenant_id, uuids=list(agents))
+        rows = await space_store.space_rows(
+            session, tenant_id=tenant_id, person=None, visible=list(set(homes.values()))
+        )
+        held: dict[uuid.UUID, set[str]] = {}
+        for k in rows.keys:
+            if not key_targets.is_integration_target(k.server_url):
+                held.setdefault(k.space_id, set()).add(k.server_url)
+        return {
+            agent: frozenset(held.get(homes[agent], ())) if agent in homes else frozenset()
+            for agent in agents
+        }
+
+    async def tool_rules(
+        self, session: AsyncSession, tenant_id: uuid.UUID, agents: Mapping[str, str]
+    ) -> list[AgentToolRule]:
+        """Each agent's page: the rules of the Space its rows moved to, or the workspace's,
+        named for that agent."""
+        from daimon.core.stores import agent_tool_rules
+
+        homes = await _agent_spaces(session, tenant_id, ma_ids=list(agents))
+        by_space = await agent_tool_rules.list_space_rules(
+            session, tenant_id=tenant_id, space_ids=list(set(homes.values()))
+        )
+        return [
+            rule.model_copy(update={"agent_id": agent, "agent_name": name})
+            for agent, name in agents.items()
+            if agent in homes
+            for rule in by_space.get(homes[agent], ())
+        ]
+
+
+async def _agent_spaces(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    *,
+    uuids: Iterable[uuid.UUID] = (),
+    ma_ids: Iterable[str] = (),
+) -> dict[Any, uuid.UUID]:
+    """Each agent's own Space (`space_agents`), keyed as asked, or the workspace's Space for
+    an agent with none; an agent of a workspace with no Space row is left out."""
+    spaces = await load_spaces(session, tenant_id, on=True)
+    moved = await space_store.agent_space_ids(session, tenant_id=tenant_id)
+    found: dict[Any, uuid.UUID] = {}
+    for agent in [*uuids, *ma_ids]:
+        space = moved.get(agent, spaces.workspace)
+        if space is not None:
+            found[agent] = space
+    return found
+
+
+KEY_HOME: KeyHome | None = SpaceKeyHome()
+"""The key home at On (`daimon.core.key_home.key_home` asks it only there)."""
+
+
 __all__ = [
     "KEY_HOME",
     "SIGNED_ROOM",
@@ -596,6 +842,7 @@ __all__ = [
     "Room",
     "RuleRow",
     "SignInRow",
+    "SpaceKeyHome",
     "Spaces",
     "Standing",
     "Visible",
@@ -607,6 +854,7 @@ __all__ = [
     "resolve_repo_grants",
     "resolve_tool_rule",
     "current_rules",
+    "decided_place",
     "rule_for",
     "rules_in_reach",
     "strictest_anywhere",

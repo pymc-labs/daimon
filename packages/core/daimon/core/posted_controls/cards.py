@@ -107,6 +107,9 @@ RefusalReason = Literal[
     "token_rejected",
     #: The person cancelled at the OAuth provider; nothing was connected.
     "sign_in_declined",
+    #: The server's address is one Daimon keeps for its built-in integrations
+    #: (`stores.key_targets`); nothing was attached or saved.
+    "address_reserved",
 ]
 
 #: `requested` footer, with the two placeholders each renderer fills from
@@ -416,6 +419,12 @@ def _refusal_content(
             f"🛡️ Nothing was connected for {agent_name}.",
             f"Sign-in was cancelled. Ask {responder_name} to connect {target} again "
             "whenever you want to.",
+        )
+    if refusal == "address_reserved":
+        return (
+            f"🛡️ {target} was not connected to {agent_name}.",
+            "Its address is one Daimon keeps for its built-in integrations. Nothing was saved.",
+            f"Ask {responder_name} to connect {target} again with the server's own address.",
         )
     if refusal == "token_rejected":
         return (

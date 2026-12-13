@@ -120,6 +120,7 @@ from daimon.core.stores.agent_files import (
     agent_env_writes_allowed,
 )
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow, RepoAccessProof
+from daimon.core.stores.key_targets import IntegrationTargetRefused, reserved_address
 from daimon.core.teams_threads import conversation_of
 from microsoft_teams.api import (
     Attachment,
@@ -1006,6 +1007,9 @@ class TeamsCredentialRequests:
                     consumed,
                     "replacement_admin_required" if connect.replaces else "mcp_permission_required",
                 )
+            if reserved_address(url):
+                attempt.retry_allowed = False
+                return await refuse_spent(self._port(service_url), consumed, "address_reserved")
             log.info("teams.credential.mcp", mcp_server_url=url)
             # Attach first, publish the agent-wide token only after that authorized
             # attach, then the submitter's own vault copy: no other session may ever
@@ -1027,6 +1031,9 @@ class TeamsCredentialRequests:
                     public_url=str(mcp.public_url),
                     now=now,
                 )
+            except IntegrationTargetRefused:
+                attempt.retry_allowed = False
+                return await refuse_spent(self._port(service_url), consumed, "address_reserved")
             except McpServerReplaceRefusedError:
                 attempt.retry_allowed = False
                 return await refuse_spent(
