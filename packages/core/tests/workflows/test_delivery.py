@@ -48,7 +48,7 @@ from daimon.core.workflows.engine import RunFacts
 from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -108,6 +108,29 @@ async def test_a_finish_queues_its_post_and_the_shared_poller_settles_it(
     assert await poll_once(world.sm, platform="slack", post=JobPoster(routine), now=NOW) == 0, (
         "an adapter without a workflow poster leaves workflow posts alone"
     )
+
+
+@pytest.mark.fresh_schema
+async def test_workflow_delivery_claim_leaves_the_next_post_pending(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, DIGEST, "t", home="555")
+    await world.run(inputs={"n": 1})
+    await db_session.execute(text("ANALYZE workflow_deliveries, tenants"))
+    await db_session.commit()
+    await world.run(inputs={"n": 2})
+
+    claim = partial(
+        workflow_deliveries.claim_deliveries,
+        db_session,
+        platform="discord",
+        now=NOW,
+        lease=timedelta(minutes=2),
+        limit=1,
+    )
+    [first] = await claim(owner="a")
+    [second] = await claim(owner="b")
+    assert first.id != second.id
 
 
 async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSession) -> None:
