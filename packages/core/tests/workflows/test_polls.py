@@ -47,11 +47,20 @@ class Fake:
     def __init__(self, *results: JsonValue, digest: str = "d1") -> None:
         self.results, self.digest, self.calls = list(results), digest, 0
         self.error: Exception | None = None
+        self.places: list[Any] = []
 
     async def read(
-        self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        tenant_id: uuid.UUID,
+        agent: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        *,
+        place: object,
     ) -> polls.Polled:
         self.calls += 1
+        self.places.append(place)
         if self.error is not None:
             raise self.error
         return polls.Polled(
@@ -194,11 +203,18 @@ async def test_a_failing_poll_does_not_stop_the_others(db_session: AsyncSession)
             self.good = Fake(rows(("a", 2, "Todo")))
 
         async def read(
-            self, tenant_id: uuid.UUID, agent: str, tool: str, args: dict[str, JsonValue], /
+            self,
+            tenant_id: uuid.UUID,
+            agent: str,
+            tool: str,
+            args: dict[str, JsonValue],
+            /,
+            *,
+            place: object,
         ) -> polls.Polled:
             if agent == "broken":
                 raise RuntimeError("boom")
-            return await self.good.read(tenant_id, agent, tool, args)
+            return await self.good.read(tenant_id, agent, tool, args, place=place)
 
     await polls.poll_triggers(sm, make_settings(), Split(), now=NOW)
     states = {t.trigger_key: t.state for t in await workflow_triggers_all(db_session)}
@@ -289,6 +305,95 @@ async def test_a_poll_wait_keeps_checking_until_its_condition_holds(
     assert await polls.poll_waits(world.sm, world.settings, client, now=NOW + 2 * MINUTE) == 1
     steps = await world.steps(run_id)
     assert steps["f"].output == {"status": "done"}, "the last result is the wait's output"
+
+
+async def test_a_poll_wait_keeps_its_runs_place_when_a_new_home_is_published(
+    db_session: AsyncSession,
+) -> None:
+    """A wait reads its key at its own run's place: the home of the version the run is
+    pinned to, for the person it runs as. A version published with another home while it
+    waits moves the workflow's next runs, never this one."""
+    world = await make_world(db_session, WAIT, "w", home="C-first")
+    run = await world.run()
+    claimed = await world.claim(run.id, "w")
+    executors = {"wait": waits.WaitExecutor(clock=lambda: NOW)}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    async with world.sm.begin() as s:
+        live = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert live is not None and live.live_version is not None
+        first = await workflows.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=live.live_version
+        )
+        assert first is not None
+        await workflows.publish_version(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            spec={**first.spec, "home": {"channel": "C-second"}},
+            spec_hash="h2",
+            source="web",
+            published_by=world.owner,
+        )
+    client = Fake({"status": "busy"})
+    assert await polls.poll_waits(world.sm, world.settings, client, now=NOW) == 0
+    (place,) = client.places
+    where = await place()
+    assert (where.room_id, where.person) == ("C-first", world.owner), where
+
+
+async def test_a_poll_wait_pinned_to_no_home_reaches_no_key_when_a_home_is_published(
+    db_session: AsyncSession,
+) -> None:
+    """A wait whose run started in no room, pinned to a version with no home, has no place
+    of its own: unknown, so it reaches no shared key at On. Publishing a version with a home
+    while it waits, which rewrites the workflow's home, leaves it unknown."""
+    from daimon.core import space_reads
+
+    world = await make_world(db_session, WAIT, "w")
+    run = await world.run()
+    claimed = await world.claim(run.id, "w")
+    executors = {"wait": waits.WaitExecutor(clock=lambda: NOW)}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    client = Fake({"status": "busy"}, {"status": "busy"})
+    assert await polls.poll_waits(world.sm, world.settings, client, now=NOW) == 0
+    async with world.sm.begin() as s:
+        live = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert live is not None and live.live_version is not None
+        first = await workflows.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=live.live_version
+        )
+        assert first is not None and "home" not in first.spec
+        await workflows.publish_version(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            spec={**first.spec, "home": {"channel": "C-second"}},
+            spec_hash="h2",
+            source="web",
+            published_by=world.owner,
+        )
+        # What a publish does to the workflow row (`workflows.service`'s `_sync`).
+        await workflows.update_settings(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            home_channel_id="C-second",
+        )
+        published = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert published is not None and published.home_channel_id == "C-second", "a home now"
+    assert await polls.poll_waits(world.sm, world.settings, client, now=NOW + 2 * MINUTE) == 0
+    assert len(client.places) == 2, "polled before and after the publish"
+    for place in client.places:
+        where = await place()
+        assert not where.known and where.room_id is None, where
+        found = await space_reads.access_at(world.sm, place)
+        assert isinstance(found, space_reads.Unplaced), "no shared key at On"
 
 
 async def test_a_poll_wait_times_out_on_its_route(db_session: AsyncSession) -> None:

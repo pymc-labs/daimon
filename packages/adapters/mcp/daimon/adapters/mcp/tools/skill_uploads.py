@@ -38,6 +38,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import reachability
+from daimon.adapters.mcp.tools._call_place import place_for, switch_for
 from daimon.adapters.mcp.tools._channel_policy import caller_foreign_status, load_read_policy
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._gemini_resources import gemini_skill_host
@@ -66,8 +67,8 @@ from daimon.adapters.mcp.tools.skills import (
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.adapters.mcp.tools.slack._files import require_file_source, resolve_file_link
 from daimon.adapters.mcp.tools.slack._leak_policy import get_destination, is_dm_destination
+from daimon.core import space_reads
 from daimon.core.admin_actions import DelegatedAction
-from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.config import SignedIdentityServer
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
@@ -495,12 +496,17 @@ async def _load_mcp_skill(
     if url is None:
         raise ToolError(f"'{agent_name}' has no connection named '{server}'.")
     ledger_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id)
+    switch = switch_for(runtime, auth)
+    if await space_reads.key_mode(switch) == "none":
+        raise ToolError(space_reads.unknown_key_text(server))
     credentials = (
-        await resolve_agent_mcp_credentials(
-            sessionmaker=runtime.session_factory,
-            fernet=runtime.fernet,
+        await space_reads.shared_keys(
+            runtime.session_factory,
+            runtime.fernet,
             tenant_id=auth.tenant_id,
             agent_id=ledger_id,
+            switch=switch,
+            place=place_for(runtime, auth),
         )
         if runtime.fernet is not None
         else ()

@@ -97,6 +97,25 @@ async def list_credentials_many(
     return {agent_id: tuple(rows) for agent_id, rows in grouped.items()}
 
 
+async def list_credentials_by_id(
+    session: AsyncSession, *, tenant_id: uuid.UUID, ids: Collection[uuid.UUID]
+) -> tuple[AgentMcpCredentialRow, ...]:
+    """The tool servers' keys among `ids`, in `tenant_id`, oldest first: the rows a read
+    by place resolved (`daimon.core.space_reads`)."""
+    if not ids:
+        return ()
+    result = await session.execute(
+        select(AgentMcpCredential)
+        .where(
+            AgentMcpCredential.tenant_id == tenant_id,
+            AgentMcpCredential.id.in_(list(ids)),
+            tool_servers_only(AgentMcpCredential.mcp_server_url),
+        )
+        .order_by(AgentMcpCredential.created_at)
+    )
+    return tuple(AgentMcpCredentialRow.model_validate(orm) for orm in result.scalars())
+
+
 async def list_credential_revisions(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
 ) -> tuple[tuple[uuid.UUID, str, datetime], ...]:

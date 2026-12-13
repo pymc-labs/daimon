@@ -177,6 +177,49 @@ async def connector_access_token(
             )
         bearer = next((c for c in stored if same_mcp_url(c.mcp_server_url, server_url)), None)
         return None if bearer is None else decrypt_token(fernet, bearer.encrypted_token)
+    return await bearer_of_grant(
+        session_factory,
+        row,
+        fernet=fernet,
+        clock=clock,
+        http_factory=http_factory,
+        sleep=sleep,
+    )
+
+
+async def grant_access_token(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    token_id: uuid.UUID,
+    fernet: MultiFernet,
+    clock: Clock = lambda: dt.datetime.now(dt.UTC),
+    http_factory: HttpFactory | None = None,
+    sleep: Sleep = asyncio.sleep,
+) -> str | None:
+    """The bearer of one grant a read by place chose (`space_reads.server_token`), refreshed
+    first when near expiry, as `connector_access_token` does; None when it is gone, is not
+    Daimon's to renew, or needs a reconnect."""
+    async with session_factory() as session:
+        row = await store.get_connector_token_by_id(session, tenant_id=tenant_id, token_id=token_id)
+    if row is None or row.refresh_owner != "daimon":
+        return None
+    return await bearer_of_grant(
+        session_factory, row, fernet=fernet, clock=clock, http_factory=http_factory, sleep=sleep
+    )
+
+
+async def bearer_of_grant(
+    session_factory: async_sessionmaker[AsyncSession],
+    row: ConnectorTokenRow,
+    *,
+    fernet: MultiFernet,
+    clock: Clock,
+    http_factory: HttpFactory | None,
+    sleep: Sleep,
+) -> str | None:
+    """A grant's bearer, refreshed first when near expiry; None to reconnect."""
+    tenant_id = row.tenant_id
     if row.expires_at is not None and row.expires_at - clock() <= REFRESH_EARLY:
         try:
             row = await refresh_connector_token(
@@ -390,8 +433,10 @@ __all__ = [
     "ConnectorReconnectRequiredError",
     "ConnectorResourceRefusedError",
     "ConnectorScopeWidenedError",
+    "bearer_of_grant",
     "connector_access_token",
     "connector_token_for_turn",
+    "grant_access_token",
     "refresh_connector_token",
     "refresh_due_grants",
     "store_connector_grant",

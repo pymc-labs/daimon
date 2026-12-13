@@ -16,7 +16,7 @@ import pytest
 from daimon.core import space_reads
 from daimon.core.mcp_tool_call import CallFailure, McpCallError
 from daimon.core.tool_safety import ResolvedAgentToolRule, ToolCall, ToolSafetyPolicy
-from daimon.core.turn.approvals import RuleLookup
+from daimon.core.turn.approvals import SWITCH_UNREAD_STEP, SWITCH_UNREAD_WHAT, RuleLookup
 from daimon.core.workflows import tool_client
 from daimon.core.workflows.action_step import NotClaimed, ToolFailed
 from daimon.core.workflows.tool_client import McpToolClient, failure_text
@@ -31,6 +31,10 @@ SIGN_IN_CLAIMS = {
         "test_a_steps_session_signs_in_as_the_person_the_run_runs_as",
     ),
 }
+
+
+def _off_switch(*_: object, **__: object) -> space_reads.Switch:
+    return space_reads.Switch(False)
 
 
 def _client(
@@ -58,10 +62,14 @@ def _client(
     async def _agent(self: McpToolClient, work: object) -> tuple[str, Any]:
         return "agent", agent
 
-    async def _token(self: McpToolClient, work: object, agent_id: str, url: str) -> str | None:
+    async def _token(
+        self: McpToolClient, work: object, agent_id: str, url: str, **_: object
+    ) -> str | None:
         return token
 
-    async def _stored(self: McpToolClient, work: object, agent_id: str, url: str) -> bool:
+    async def _stored(
+        self: McpToolClient, work: object, agent_id: str, url: str, **_: object
+    ) -> bool:
         return stored
 
     async def step(outcome: McpCallError | float | None) -> None:
@@ -94,6 +102,8 @@ def _client(
     monkeypatch.setattr(McpToolClient, "_stored", _stored)
     monkeypatch.setattr(tool_client, "mcp_tool_session", session)
     monkeypatch.setattr(tool_client, "agent_rule_lookup", lookup)
+    # The `spaces` switch is Off: the read by agent, as before Spaces.
+    monkeypatch.setattr(space_reads.Switch, "read", _off_switch)
     policy = ToolSafetyPolicy(enabled=rules is not False, agent_rules=True)
     settings = cast(Any, SimpleNamespace(tool_safety=policy))
     return McpToolClient(cast(Any, None), cast(Any, None), settings, cast(Any, None))
@@ -195,6 +205,34 @@ async def test_a_call_signs_in_with_the_agents_own_credential(
     client = _client(monkeypatch, token="agent-token", seen=seen)
     result = await client.call(WORK, URL, "notion-get-self", {})
     assert (result, seen) == ("ok", ["agent-token", "tools/call"]), seen
+
+
+def _unknown_switch(*_: object, **__: object) -> space_reads.Switch:
+    """`Switch.read` when the feature read fails: a switch with no value."""
+    return space_reads.Switch.unknown("a test")
+
+
+async def test_a_step_with_no_value_for_the_switch_sends_nothing_and_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A real call: with no value for the `spaces` switch the step reads no key, sends
+    nothing, and fails as a step held by a Space's rule fails, word for word: Daimon
+    couldn't check the team's settings, try again, and a later attempt may get past it."""
+    seen: list[str | None] = []
+    client = _client(monkeypatch, token="agent-token", seen=seen)
+    monkeypatch.setattr(space_reads.Switch, "read", _unknown_switch)
+    err = await _failure(client)
+    held = await _failure(
+        _client(monkeypatch, rules=space_reads.SwitchUnreadRule.model_validate({"rule": "deny"}))
+    )
+    assert (str(err), err.step, err.sent, err.transient) == (
+        str(held),
+        held.step,
+        held.sent,
+        held.transient,
+    ), "a step held for its key reads as one held for a rule"
+    assert (str(err), err.step) == (SWITCH_UNREAD_WHAT, SWITCH_UNREAD_STEP)
+    assert seen == [], "no session was opened, with or without a key"
 
 
 @pytest.mark.parametrize(

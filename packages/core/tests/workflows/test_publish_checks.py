@@ -744,7 +744,7 @@ async def test_an_action_is_checked_against_its_server_listing(
             raise mcp_tool_call.McpCallError("refused", status=401)
         yield Listed()
 
-    async def no_token(*_: object) -> None:
+    async def no_token(*_: object, **__: object) -> None:
         return None
 
     on = {"enabled": True, "permission_policy": {"type": "always_allow"}}

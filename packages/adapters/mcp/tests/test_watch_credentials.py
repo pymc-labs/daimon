@@ -33,6 +33,8 @@ from daimon.adapters.mcp.watch_polling import (
     poll_credential,
     run_poll,
 )
+from daimon.core import space_reads
+from daimon.core.call_place import CallPlace
 from daimon.core.continuity.watch_notices import notice_text
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.credential_submit import apply_watch_credential_submit
@@ -193,6 +195,10 @@ async def test_a_watch_polls_with_its_owners_key_sent_through_the_private_form(o
     assert executed_by(await fx.journal()) == ["owner-a"]
 
 
+async def _never() -> CallPlace:
+    raise AssertionError("an owner's own key is never read by place")
+
+
 async def test_owner_as_watch_never_loads_owner_bs_key(owner_server):
     fx = owner_server
     await fx.save(fx.other, OWNER_B)
@@ -206,6 +212,9 @@ async def test_owner_as_watch_never_loads_owner_bs_key(owner_server):
             owner_account_id=fx.native.owner_account_id,
             server_url=BRIDGE,
             credential="owner",
+            # An owner's own key is read by owner, whatever the switch: never by place.
+            switch=space_reads.Switch(True),
+            place=_never,
         )
     # The same owner id in another tenant is a different key, never this one.
     async with fx.runtime.session_factory.begin() as db:
@@ -218,6 +227,9 @@ async def test_owner_as_watch_never_loads_owner_bs_key(owner_server):
             owner_account_id=fx.other,
             server_url=BRIDGE,
             credential="owner",
+            # An owner's own key is read by owner, whatever the switch: never by place.
+            switch=space_reads.Switch(True),
+            place=_never,
         )
     # Nothing was sent anywhere: create refused before reading the server.
     assert fx.transport.requests == []

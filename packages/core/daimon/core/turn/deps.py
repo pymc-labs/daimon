@@ -24,7 +24,7 @@ from typing import cast
 
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
-from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
+from daimon.core import space_reads
 from daimon.core.billing import BillingConfig
 from daimon.core.channel_budget_notice import BudgetNotifier
 from daimon.core.channel_skills import PlatformSkillMemory
@@ -273,9 +273,7 @@ def build_turn_deps(
         turn_context=(
             build_turn_context_fetch(
                 context,
-                credentials=functools.partial(
-                    resolve_agent_mcp_credentials, sessionmaker=sessionmaker, fernet=fernet
-                ),
+                credentials=functools.partial(space_reads.shared_keys, sessionmaker, fernet),
                 id_key=hmac.new(
                     crypto_keys[0].encode(), b"daimon mcp context thread ids", hashlib.sha256
                 ).digest(),

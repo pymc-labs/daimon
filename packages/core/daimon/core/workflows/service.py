@@ -380,7 +380,19 @@ async def publish_checks(
     if probe and spec is not None:
         default = slug(default_agent_name(env.settings))
         live, inputs, sign_in = await tool_catalogs.live_listing(
-            env.sm, env.settings, env.who.tenant_id, listed, spec, default
+            env.sm,
+            env.settings,
+            env.who.tenant_id,
+            listed,
+            spec,
+            default,
+            # At the spec's home, as the publisher, as a run there would read its keys.
+            place=space_reads.workflow_home(
+                env.sm,
+                env.who.tenant_id,
+                room=spec.home.channel if spec.home is not None else workflow.home_channel_id,
+                person=by,
+            ),
         )
         catalog = catalog.model_copy(
             update={"live_tools": live, "tool_inputs": inputs, "needs_sign_in": sign_in}

@@ -13,6 +13,7 @@ from typing import Any, cast
 import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import space_reads
 from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
 from daimon.core.config import (
     AnthropicSettings,
@@ -144,7 +145,12 @@ class Loader:
     reads: int = 0
 
     async def __call__(
-        self, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        switch: space_reads.Switch,
+        place: space_reads.PlaceFor,
     ) -> tuple[ResolvedMcpCredential, ...]:
         self.reads += 1
         return self.credentials
@@ -158,7 +164,11 @@ class Rig:
     fetch: TurnContextFetch
 
     async def ask(
-        self, *, tenant_id: uuid.UUID = TENANT, permitted: ToolPermitted = _allowed
+        self,
+        *,
+        tenant_id: uuid.UUID = TENANT,
+        permitted: ToolPermitted = _allowed,
+        switch: space_reads.Switch | None = None,
     ) -> str:
         return await self.fetch(
             tenant_id=tenant_id,
@@ -168,6 +178,8 @@ class Rig:
             thread_scope=SCOPE,
             prompt="what did we agree with acme?",
             permitted=permitted,
+            switch=space_reads.Switch(False) if switch is None else switch,
+            place=space_reads.nowhere(TENANT, "a test"),
         )
 
     async def settle(self) -> None:
@@ -385,6 +397,31 @@ async def test_a_failing_lookup_rests_longer_each_time() -> None:
     assert rests == [600, 1200, 2400, 4800, 9600, 19200, 21600, 21600], rests
 
 
+async def test_a_turn_whose_switch_has_no_value_rests_nothing_and_the_next_one_reads() -> None:
+    """A switch with no value reads no key, and its absence is not remembered: the next turn,
+    on the same clock, reads the key again and looks the server up. A read by agent that
+    finds none rests the server."""
+    now = [0.0]
+    memo = ContextMemo(
+        resting=Expiring[AgentServer, bool](clock=lambda: now[0]),
+        failures=Expiring[AgentServer, int](clock=lambda: now[0]),
+    )
+    loader = Loader(credentials=())
+    rig = _rig(loader=loader, memo=memo)
+    assert await rig.ask(switch=space_reads.Switch.unknown("a test")) == ""
+    assert memo.resting.entries == {}, "nothing is rested"
+    loader.credentials = (CREDENTIAL,)
+    await rig.warm()
+    assert loader.reads == 2, "the next turn reads the key again"
+    assert await rig.ask() == context_block("knowledge", "Acme renewed in May [e:1a2b]."), (
+        "and the server answers"
+    )
+    loader.credentials = ()
+    other = _rig(loader=loader, memo=ContextMemo())
+    assert await other.ask() == ""
+    assert other.memo.resting.entries, "a read by agent that finds no key rests the server"
+
+
 async def test_a_slow_new_server_never_slows_a_turn() -> None:
     rig = _rig(FakeServer(delay_s=0.5))
     started = time.monotonic()
@@ -483,7 +520,12 @@ async def test_fetch_adds_nothing_whatever_goes_wrong() -> None:
 
     class Unreadable(Loader):
         async def __call__(
-            self, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+            self,
+            *,
+            tenant_id: uuid.UUID,
+            agent_id: uuid.UUID,
+            switch: space_reads.Switch,
+            place: space_reads.PlaceFor,
         ) -> tuple[ResolvedMcpCredential, ...]:
             raise RuntimeError("database down")
 
@@ -611,7 +653,12 @@ async def _prefix(
         **overrides,
     }
     return await mcp_context_prefix(
-        fetch, admission, permitted=_allowed, cancel=cancel or asyncio.Event(), **kwargs
+        fetch,
+        admission,
+        permitted=_allowed,
+        cancel=cancel or asyncio.Event(),
+        place=space_reads.nowhere(TENANT, "a test"),
+        **kwargs,
     )
 
 
@@ -641,6 +688,11 @@ async def test_prefix_asks_about_a_persons_chat_message_only() -> None:
     assert await _prefix(fetch, _admission()) == "<mcp_context>ok</mcp_context>\n\n", "chat"
     call = dict(fetch.calls[0])
     assert call.pop("permitted") is _allowed, "the turn's permission check goes along"
+    switch = call.pop("switch")
+    assert isinstance(switch, space_reads.Switch) and await switch.state() == "unreadable", (
+        "the admission's own switch: a hand-built admission's has no value"
+    )
+    assert callable(call.pop("place")), "the turn's place goes along"
     assert call == {
         "tenant_id": TENANT,
         "ma_agent_id": "ag_1",

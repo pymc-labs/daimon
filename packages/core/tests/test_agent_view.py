@@ -711,6 +711,8 @@ async def test_facts_for_many_agents_cost_no_more_queries_than_for_one(
     )
     await db_session.commit()
 
+    # The first read fills the feature cache the list's `spaces` switch read uses.
+    await _fact_statements(db_session, db_session_factory, tenant.id, agents[3:4])
     one, _ = await _fact_statements(db_session, db_session_factory, tenant.id, agents[3:4])
     many, facts = await _fact_statements(db_session, db_session_factory, tenant.id, agents)
 

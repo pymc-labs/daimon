@@ -11,7 +11,7 @@ import asyncio
 import datetime as dt
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
@@ -59,10 +59,10 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connector_tokens as store
-from daimon.core.stores.domain import Role, TenantRow
+from daimon.core.stores.domain import Role, TenantRow, TurnOriginRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
-from daimon.core.stores.turn_origins import create_origin
+from daimon.core.stores.turn_origins import create_origin, get_session_origin
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     ResolvedAgentToolRule,
@@ -73,6 +73,7 @@ from daimon.core.turn.approvals import (
     RuleLookup,
     agent_rule_lookup,
     interactive_decider,
+    switch_unread_refusal,
     unattended_decider,
 )
 from daimon.testing.crypto import make_fernet
@@ -206,7 +207,9 @@ class Rig:
             self.loads.append((turn.tenant_id, turn.agent_id))
             return self.connectors
 
-        async def token_for(_turn: RelayTurn, _connector: Connector) -> str | None:
+        async def token_for(
+            _turn: RelayTurn, _origin: object, _connector: Connector, _switch: object
+        ) -> str | None:
             return self.token[0]
 
         async def post_card(_turn: RelayTurn, _origin: object, row: HostCallCardRow) -> bool:
@@ -699,6 +702,40 @@ async def test_a_missing_token_asks_the_person_to_reconnect(rig: Rig) -> None:
     assert body["error"]["message"] == RECONNECT_TEXT, f"reconnect: {body}"
 
 
+def _unknown_switch(*_: object, **__: object) -> space_reads.Switch:
+    """`Switch.read` when the feature read fails: a switch with no value."""
+    return space_reads.Switch.unknown("a test")
+
+
+async def test_a_switch_with_no_value_reaches_no_key_and_says_so_not_reconnect(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real call: with no value for the `spaces` switch, the relay reads no key, not the
+    agent's sign-in the read by agent would give, and answers as a call held by a Space's
+    rule is answered (`switch_unread_refusal`), naming the server or its tool, never
+    Reconnect. Nothing reaches upstream."""
+    fernet = make_fernet()
+    await _seed_token(rig, fernet, account_id=None, access="agent-at")
+    turn = _turn(rig, None)
+    assert await _relay_token(rig, fernet, turn, rig.connectors[_KEY]) == "agent-at", "Off"
+    unknown = space_reads.Switch.unknown("a test")
+    assert await _relay_token(rig, fernet, turn, rig.connectors[_KEY], switch=unknown) is None
+
+    async def token_for(
+        turn: RelayTurn, origin: TurnOriginRow, connector: Connector, switch: Any
+    ) -> str | None:
+        return await relay_token(rig.sessions, fernet, turn, origin, connector, switch)
+
+    monkeypatch.setattr(space_reads.Switch, "read", _unknown_switch)
+    relay = rig.relay()
+    relay._token_for = token_for  # pyright: ignore[reportPrivateUsage]
+    for method, held in (("tools/list", _KEY), ("tools/call", f"{_KEY}/read")):
+        body = (await rig.send(method, {"name": "read", "arguments": {}}, relay=relay)).json()
+        assert body["error"]["message"] == switch_unread_refusal(held), body
+        assert "Daimon couldn't check your team's settings" in body["error"]["message"], body
+    assert rig.upstream.lists == 0 and not rig.upstream.calls, "nothing reached upstream"
+
+
 async def test_github_goes_through_the_router_and_never_asks_to_reconnect(rig: Rig) -> None:
     """With the App, `github` calls the router with the turn's own bearer (`TurnRouters`);
     no repository access names GitHub, since a Reconnect cannot grant one."""
@@ -774,7 +811,6 @@ async def test_a_self_hosted_record_serves_only_its_daimon_signed_connectors(rig
     kind and the record's own identity."""
     from daimon.adapters.mcp.connector_relay import record_connectors
     from daimon.core.mux_backend import resource_scope
-    from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 
     agent = await SelfHostedAgents(rig.sessions).create(
@@ -865,6 +901,37 @@ async def _seed_token(
         )
 
 
+async def _relay_token(
+    rig: Rig,
+    fernet: MultiFernet,
+    turn: RelayTurn,
+    connector: Connector,
+    *,
+    http_factory: Callable[[], httpx.AsyncClient] | None = None,
+    switch: space_reads.Switch | None = None,
+) -> str | None:
+    """`relay_token` with the switch Off unless given, as below On: no place is asked."""
+    async with rig.sessions() as session:
+        origin = await get_session_origin(
+            session,
+            tenant_id=rig.tenant_id,
+            account_id=rig.account_id,
+            platform="discord",
+            chat_session_id=rig.grant,
+            now=dt.datetime.now(dt.UTC),
+        )
+    assert origin is not None, "the rig's thread has a turn record"
+    return await relay_token(
+        rig.sessions,
+        fernet,
+        turn,
+        origin,
+        connector,
+        switch or space_reads.Switch(False),
+        http_factory=http_factory,
+    )
+
+
 async def test_a_shared_thread_sees_only_agent_wide_credentials(rig: Rig) -> None:
     """Someone else asking in a shared thread never borrows the owner's personal sign-in."""
     fernet = make_fernet()
@@ -874,14 +941,14 @@ async def test_a_shared_thread_sees_only_agent_wide_credentials(rig: Rig) -> Non
     connector = rig.connectors[_KEY]
     shared = _turn(rig, guest.id)
     assert shared.shared, "a requester other than the owner is a shared thread"
-    assert await relay_token(rig.sessions, fernet, shared, connector) is None, (
+    assert await _relay_token(rig, fernet, shared, connector) is None, (
         "the owner's personal token is hidden from the guest"
     )
     await _seed_token(rig, fernet, account_id=None, access="agent-at")
-    assert await relay_token(rig.sessions, fernet, shared, connector) == "agent-at", (
+    assert await _relay_token(rig, fernet, shared, connector) == "agent-at", (
         "the agent-wide sign-in is what a shared thread uses"
     )
-    own = await relay_token(rig.sessions, fernet, _turn(rig, None), connector)
+    own = await _relay_token(rig, fernet, _turn(rig, None), connector)
     assert own == "owner-at", f"the owner's own turn uses their personal sign-in: {own}"
 
 
@@ -893,7 +960,7 @@ async def test_a_shared_threads_credential_hides_even_the_askers_personal_sign_i
     await _seed_token(rig, fernet, account_id=rig.account_id, access="owner-at")
     turn = relay_turn(rig.claims(requester_account_id=str(rig.account_id)))
     assert turn is not None and turn.shared, f"the signed asker marks a shared thread: {turn}"
-    token = await relay_token(rig.sessions, fernet, turn, rig.connectors[_KEY])
+    token = await _relay_token(rig, fernet, turn, rig.connectors[_KEY])
     assert token is None, f"no personal sign-in reaches a shared thread: {token}"
 
 
@@ -918,7 +985,7 @@ async def test_concurrent_relay_calls_refresh_the_token_once(rig: Rig) -> None:
     turn = _turn(rig, None)
     tokens = await asyncio.gather(
         *(
-            relay_token(rig.sessions, fernet, turn, rig.connectors[_KEY], http_factory=http)
+            _relay_token(rig, fernet, turn, rig.connectors[_KEY], http_factory=http)
             for _ in range(4)
         )
     )
@@ -1032,7 +1099,7 @@ async def test_an_agent_origin_harness_reply_acts_as_its_own_agent(
         sessionmaker=sessions,
         public_url=_PUBLIC,
         load_connectors=load,
-        token_for=lambda _turn, _connector: asyncio.sleep(0, "person-token"),
+        token_for=lambda _turn, _origin, _connector, _switch: asyncio.sleep(0, "person-token"),
         post_card=_no_card,
         open_session=rig.upstream.open,
     )

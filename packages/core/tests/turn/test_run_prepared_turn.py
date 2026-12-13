@@ -3490,7 +3490,11 @@ async def test_a_prepared_turn_reads_trusted_server_annotations_with_the_agent_t
         tokens.append(token)
         return [{"name": "memory_flag_list", "annotations": {"readOnlyHint": True}}]
 
-    monkeypatch.setattr(mcp_tool_annotations, "resolve_agent_mcp_credentials", _credentials)
+    async def _shared(_sessions: object, _fernet: object, **kwargs: Any) -> Any:
+        assert not await kwargs["switch"].on(), "the turn's own switch, Off here"
+        return await _credentials(**kwargs)
+
+    monkeypatch.setattr(mcp_tool_annotations.space_reads, "shared_keys", _shared)
     monkeypatch.setattr(mcp_tool_annotations, "read_mcp_catalogue", _catalogue)
     postures: list[object] = []
 

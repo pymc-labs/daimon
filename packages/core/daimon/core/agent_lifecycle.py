@@ -20,6 +20,7 @@ import anthropic as anthropic_errors
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import space_reads
 from daimon.core.agent_ownership import agent_name_lock, record_agent_creator
 from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.authz import Subject
@@ -37,7 +38,6 @@ from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.permissions import without_agent_rules
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.specs import AgentSpec
-from daimon.core.stores import agent_mcp_credentials as mcp_credentials_store
 from daimon.core.stores import connector_tokens, host_call_cards, neutral_catalog, thread_models
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
@@ -169,17 +169,22 @@ async def strip_credentialed_mcp_servers(
     them after the source was revoked. Whoever needs the copy to reach a repo
     or a connector attaches its own credential.
 
-    A server whose token lives in ``agent_mcp_credentials`` would fail every
+    A server with a saved key (the key home's `credential_urls`) would fail every
     turn's MCP init on a fork without that token, so it is dropped together
     with its ``mcp_toolset`` entries. Servers with no stored token (anonymous
     ones, and sign-in servers whose grants live in per-person vaults keyed by
     the source agent) carry no secret and are kept.
     """
+    urls = [str(server.get("url") or "") for server in mcp_servers or ()]
+    switch = space_reads.Switch.read(sessionmaker, None, tenant_id=tenant_id, platform=None)
+    await switch.state()  # read before the session below opens: one connection at a time
     async with sessionmaker() as session:
-        credentials = await mcp_credentials_store.list_credentials(
-            session, tenant_id=tenant_id, agent_id=source_agent_uuid
+        # Where the source's page lists its keys from: the agent's below the `spaces`
+        # switch's On, On the Space its rows moved to.
+        credentials = await space_reads.source_key_urls(
+            session, tenant_id=tenant_id, agent_id=source_agent_uuid, urls=urls, switch=switch
         )
-    credentialed_urls = {canonical_mcp_url(row.mcp_server_url) for row in credentials}
+    credentialed_urls = {canonical_mcp_url(url) for url in credentials}
     if not credentialed_urls or mcp_servers is None:
         return mcp_servers, tools
     dropped = {

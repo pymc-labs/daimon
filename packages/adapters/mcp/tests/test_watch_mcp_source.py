@@ -37,6 +37,7 @@ from daimon.adapters.mcp.watch_polling import (
     operator_denied,
     run_poll,
 )
+from daimon.core import space_reads
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.config import SignedIdentityServer
 from daimon.core.ma_identity import derive_agent_uuid
@@ -435,13 +436,51 @@ async def test_a_personal_sign_in_server_hidden_for_the_owner_is_refused(bridge,
     created = await create(fx)
     watch = await get(fx, created.watch_id)
     hidden = AsyncMock(return_value=frozenset({"fixture-bridge"}))
-    monkeypatch.setattr("daimon.adapters.mcp.watch_polling.resolve_hidden_mcp_server_names", hidden)
-    monkeypatch.setattr("daimon.adapters.mcp.tools.watches.resolve_hidden_mcp_server_names", hidden)
+    # Both the watch tool and the poll read it through the seam (`space_reads`).
+    monkeypatch.setattr("daimon.core.space_reads.hidden_server_names", hidden)
     with pytest.raises(ToolError, match="own sign-in"):
         await create(fx)
     fx.transport.requests.clear()
     assert not await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
     assert (await get(fx, watch.id)).source_state["reason"] == "access_revoked"
+    assert fx.transport.requests == []
+
+
+def _unknown_switch(*_: object, **__: object) -> space_reads.Switch:
+    """`Switch.read` when the feature read fails: a switch with no value."""
+    return space_reads.Switch.unknown("a test")
+
+
+async def test_a_switch_with_no_value_keeps_the_watch_and_refuses_a_new_one(bridge, monkeypatch):
+    """No value for the `spaces` switch is not Off: a poll reads no key, sends nothing and
+    keeps the watch (no pause, no error counted), but steps back in the claim queue, so a
+    watch that can be read is claimed before it; making a watch says the key home's no-key
+    words for a switch with no value instead of reading the agent's key."""
+    fx = bridge
+    created = await create(fx)
+    watch = await get(fx, created.watch_id)
+    other = await create(fx)
+    monkeypatch.setattr(space_reads.Switch, "read", _unknown_switch)
+    fx.transport.requests.clear()
+    assert not await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
+    current = await get(fx, watch.id)
+    assert current.status == "active" and current.consecutive_errors == 0
+    assert current.lease_owner is None and fx.transport.requests == []
+    async with fx.runtime.session_factory.begin() as db:
+        # The other watch was claimed beside this one: free it, and make it due.
+        await db.execute(
+            text(
+                "UPDATE watches SET next_check_at=now()-interval '1 second', lease_owner=NULL,"
+                " lease_expires_at=NULL WHERE id=:id"
+            ),
+            {"id": other.watch_id},
+        )
+        claimed = await watches.claim_poll_watches(db)
+    assert [c["watch_id"] for c in claimed] == [str(other.watch_id)], (
+        "the watch that can be read is claimed; the unreadable one waits its turn"
+    )
+    with pytest.raises(ToolError, match="Daimon couldn't check your team's settings"):
+        await create(fx)
     assert fx.transport.requests == []
 
 

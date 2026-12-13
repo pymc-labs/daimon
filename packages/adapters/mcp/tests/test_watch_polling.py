@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, patch
 import discord
 import pytest
 from daimon.adapters.mcp.tools.watches import manage_watch_impl, rotate_watch_impl
+from daimon.adapters.mcp.watch_polling import UNREAD_DEFER_S, run_poll
 from daimon.adapters.mcp.watch_polling import poll_read_place as real_poll_read_place
-from daimon.adapters.mcp.watch_polling import run_poll
 from daimon.core.authz import Place
 from daimon.core.bot_access import BotAccessUnavailable
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -90,7 +90,10 @@ async def runtime_watch(db_session_factory, monkeypatch):
         client=object(),
         membership_resolver=resolver,
         settings=SimpleNamespace(
-            mcp=SimpleNamespace(public_url="https://os.example/mcp"), direct_message_policies={}
+            mcp=SimpleNamespace(public_url="https://os.example/mcp"),
+            direct_message_policies={},
+            # Read by the `spaces` switch: a switch with no value reaches no key at all.
+            features={},
         ),
     )
     monkeypatch.setattr(
@@ -213,7 +216,13 @@ async def test_a_poll_whose_feature_cannot_be_read_keeps_the_watch_and_frees_the
     async with runtime.session_factory() as db:
         kept = await watches.get_watch(db, watch.id)
     assert kept is not None and kept.status == "active", "an unread feature is not a stop"
-    assert kept.lease_owner is None, "the lease is freed so the next claim retries"
+    assert kept.lease_owner is None and kept.consecutive_errors == 0, "freed, and no error"
+    assert kept.next_check_at is not None
+    assert kept.next_check_at >= datetime.now(UTC) + timedelta(seconds=UNREAD_DEFER_S - 5), (
+        "it steps back in the claim queue instead of being claimed again at once"
+    )
+    async with runtime.session_factory.begin() as db:
+        assert await watches.claim_poll_watches(db) == [], "it is not due again this cycle"
 
 
 async def test_an_off_watch_gives_up_its_place_in_the_claim_queue(runtime_watch):

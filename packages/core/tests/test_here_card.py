@@ -465,7 +465,7 @@ async def test_loader_filters_setup_thread_for_non_admin_inside_own_readers_chan
     setup_agent = AsyncMock(return_value=SimpleNamespace(name="daimon", metadata={}))
     monkeypatch.setattr(here_card_module, "get_setup_agent", setup_agent)
     monkeypatch.setattr(
-        here_card_module.agent_mcp_credentials,
+        here_card_module.space_reads.agent_mcp_credentials,
         "list_credentials",
         AsyncMock(return_value=[]),
     )
@@ -593,7 +593,9 @@ async def test_loader_names_a_teams_setter_from_the_stored_name_never_a_mention(
         AsyncMock(return_value=SimpleNamespace(name="helper", metadata={})),
     )
     monkeypatch.setattr(
-        here_card_module.agent_mcp_credentials, "list_credentials", AsyncMock(return_value=[])
+        here_card_module.space_reads.agent_mcp_credentials,
+        "list_credentials",
+        AsyncMock(return_value=[]),
     )
     monkeypatch.setattr(here_card_module, "get_binding", AsyncMock(return_value=None))
     teams_lookup = AsyncMock(return_value=entra_id)
