@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from daimon.core.stores import (
+    access_policy,
     account_records,
     accounts,
     agent_posts,
@@ -561,6 +562,12 @@ ERASABLE: tuple[Erasable, ...] = (
         "pending_identity_links",
         _tpu(external_ids.delete_pending_for_platform_user),
         count=_tpu(external_ids.count_pending_for_platform_user),
+    ),
+    # The notes the person typed on access settings changes they made; the account's own
+    # deletion then clears who made them.
+    by_account(
+        "access_policy_notes",
+        (access_policy.count_notes_by_account, access_policy.clear_notes_by_account),
     ),
     by_account(
         "direct_message_conversations",

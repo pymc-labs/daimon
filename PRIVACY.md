@@ -178,6 +178,11 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
   Discord, your role IDs. Deleting your account leaves it, because the platform
   would list you again at the next reload. It is removed when the platform
   reports that you left, or when the whole workspace is retired.
+- **Access policy history.** Daimon keeps a numbered record of each change to
+  who can use what. It can hold who made the change, a note they typed and who
+  they say approved it. Deleting your account removes your link to changes you
+  made and the notes you typed. A note another admin typed may name you; it
+  stays until the whole workspace is retired.
 
 Operators include audit records in an export with
 `daimon audit list TENANT_UUID --account ACCOUNT_UUID --json`, paging with

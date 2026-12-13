@@ -1092,6 +1092,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "host_call_cards": "host_call_cards",
         "account_external_ids": "account_external_ids",
         "pending_identity_links": "pending_identity_links",
+        "access_policy_notes": "access_policy_notes",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1366,9 +1367,11 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # install ends.
             "discord_member_facts",
             "discord_overwrite_facts",
-            # The numbers of a workspace's access policy writes: who wrote one is ON DELETE
-            # SET NULL. `why` and `approved_by` are what an admin typed and may name a
-            # person; erasing a name from them is not done yet.
+            # The numbers of a workspace's access policy writes. Erasure clears the notes
+            # (`why`, `approved_by`) the person typed on their own writes
+            # (`access_policy_notes`), then who wrote them is ON DELETE SET NULL. A note
+            # another admin typed may name the person; it is the workspace's record and
+            # stays until the workspace is retired.
             "access_policy_revisions",
         }
     )

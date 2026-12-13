@@ -226,6 +226,7 @@ class PurgeReport(BaseModel):
     host_call_cards: int = 0
     account_external_ids: int = 0
     pending_identity_links: int = 0
+    access_policy_notes: int = 0
 
     def merge(self, other: PurgeReport) -> PurgeReport:
         return PurgeReport.model_validate(

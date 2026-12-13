@@ -8,17 +8,21 @@ A missing row is the open default. A row that no longer validates raises
 
 Every write is numbered in `access_policy_revisions`, with who wrote it, why and who
 approved it. An editor that showed a person the policy reads it with
-`load_access_policy_and_revision` and passes that revision as `base`; the write is refused
-with `PolicyMovedOn` when the policy moved on since.
+`load_access_policy_and_revision` and passes the `PolicyBase` it got as `base`; the write is
+refused with `PolicyMovedOn`, before it changes anything, when the stored row changed since,
+whoever changed it: a release that numbers no revisions included.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -43,9 +47,10 @@ from daimon.core.stores.audience_facts import (
 )
 from mux.profiles import MANAGED_AGENTS
 from pydantic import ValidationError
-from sqlalchemy import CursorResult, delete, func, literal, select
+from sqlalchemy import CursorResult, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.elements import ColumnElement
 
 log = structlog.get_logger(__name__)
 
@@ -66,7 +71,7 @@ class AccessPolicyUnreadable(UserFacingError):
 
 
 class PolicyMovedOn(UserFacingError):
-    """An edit made on an older revision of the access settings: nothing was written."""
+    """An edit made on access settings that changed since: nothing was written."""
 
     reason = "policy_moved_on"
 
@@ -76,6 +81,16 @@ class PolicyMovedOn(UserFacingError):
             "your change there. Nothing was changed."
         )
         self.base, self.now = base, now
+
+
+@dataclass(frozen=True)
+class PolicyBase:
+    """What an editor showed a person: the latest revision number and a digest of the stored
+    row as it was read. The digest catches a change that numbers nothing (a release from
+    before revisions, a direct edit); no row has a digest of its own, so a clear counts."""
+
+    rev: int
+    digest: str
 
 
 class AudienceHoldNeedsInternalRoles(UserFacingError):
@@ -413,12 +428,7 @@ def _log_shadow(tenant_id: uuid.UUID, *, narrow: int, usable: bool) -> None:
 async def _load_stored_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
     # Select the row, not just its payload: a JSON `null` payload would
     # otherwise read as "no row" and fall open.
-    record = (
-        await session.execute(
-            select(TenantAccessPolicyRecord).where(TenantAccessPolicyRecord.tenant_id == tenant_id)
-        )
-    ).scalar_one_or_none()
-    return await _stored_policy_of(session, tenant_id, record)
+    return await _stored_policy_of(session, tenant_id, await _stored_row(session, tenant_id))
 
 
 async def _stored_policy_of(
@@ -455,6 +465,37 @@ async def _stored_policy_of(
         raise AccessPolicyUnreadable(tenant_id=tenant_id) from exc
 
 
+def _row_digest(record: TenantAccessPolicyRecord | None) -> str:
+    """A digest of the stored row's content; no row is its own value."""
+    if record is None:
+        return "none"
+    content = [record.policy, record.enabled_backends, record.enabled_backends_explicit]
+    raw = json.dumps(content, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+async def _stored_row(
+    session: AsyncSession, tenant_id: uuid.UUID
+) -> TenantAccessPolicyRecord | None:
+    return (
+        await session.execute(
+            select(TenantAccessPolicyRecord)
+            .where(TenantAccessPolicyRecord.tenant_id == tenant_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+
+
+async def _check_base(session: AsyncSession, tenant_id: uuid.UUID, base: PolicyBase | None) -> None:
+    """Refuse an edit whose stored row or revision changed since it was shown. Called under
+    the policy write locks, before anything is written."""
+    if base is None:
+        return
+    latest = await policy_revision(session, tenant_id=tenant_id)
+    if base.rev != latest or base.digest != _row_digest(await _stored_row(session, tenant_id)):
+        raise PolicyMovedOn(base=base.rev, now=latest)
+
+
 async def policy_revision(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
     """The tenant's latest access policy revision; 0 before its first numbered write."""
     return (
@@ -468,9 +509,9 @@ async def policy_revision(session: AsyncSession, *, tenant_id: uuid.UUID) -> int
 
 async def load_access_policy_and_revision(
     session: AsyncSession, *, tenant_id: uuid.UUID
-) -> tuple[TenantAccessPolicy, int]:
-    """The stored policy and its revision, read in one statement so they are of one moment:
-    what an editor shows a person, and the `base` its write names."""
+) -> tuple[TenantAccessPolicy, PolicyBase]:
+    """The stored policy and its `PolicyBase`, read in one statement so they are of one
+    moment: what an editor shows a person, and the `base` its write names."""
     latest = (
         select(func.coalesce(func.max(AccessPolicyRevision.rev), 0))
         .where(AccessPolicyRevision.tenant_id == tenant_id)
@@ -484,26 +525,23 @@ async def load_access_policy_and_revision(
             .outerjoin(TenantAccessPolicyRecord, TenantAccessPolicyRecord.tenant_id == tenant_id)
         )
     ).one()
-    return await _stored_policy_of(session, tenant_id, record), int(rev)
+    base = PolicyBase(rev=int(rev), digest=_row_digest(record))
+    return await _stored_policy_of(session, tenant_id, record), base
 
 
 async def record_policy_revision(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
-    base: int | None = None,
     written_by: uuid.UUID | None = None,
     why: str | None = None,
     approved_by: str | None = None,
 ) -> int:
-    """Number a write of the policy as its next revision; the new number. `base`, when
-    given, is the revision the edit was shown on, and an older one raises `PolicyMovedOn`.
+    """Number a write of the policy as its next revision; the new number.
 
     Call it after the write to `tenant_access_policies`, whose row lock then orders every
     writer, so two writes never take one number."""
     latest = await policy_revision(session, tenant_id=tenant_id)
-    if base is not None and base != latest:
-        raise PolicyMovedOn(base=base, now=latest)
     await session.execute(
         insert(AccessPolicyRevision).values(
             tenant_id=tenant_id,
@@ -522,15 +560,18 @@ async def set_access_policy(
     *,
     tenant_id: uuid.UUID,
     policy: TenantAccessPolicy,
-    base: int | None = None,
+    base: PolicyBase | None = None,
     written_by: uuid.UUID | None = None,
     why: str | None = None,
     approved_by: str | None = None,
 ) -> int:
     """Write the tenant's policy and number it as a revision (`record_policy_revision`);
-    the new revision. Refuses Spaces that do not pass `daimon.core.spaces.spaces_of`."""
+    the new revision. `base`, when given, is what the edit was shown on: a stored row that
+    changed since raises `PolicyMovedOn` before anything changes. Refuses Spaces that do not
+    pass `daimon.core.spaces.spaces_of`."""
     await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
     await lock_access_policy(session, tenant_id=tenant_id)
+    await _check_base(session, tenant_id, base)
     if not await _roles_supported(session, tenant_id, policy):
         raise ValueError(
             "Discord roles require a Discord tenant and cannot include @everyone (guild id)"
@@ -584,7 +625,6 @@ async def set_access_policy(
     rev = await record_policy_revision(
         session,
         tenant_id=tenant_id,
-        base=base,
         written_by=written_by,
         why=why,
         approved_by=approved_by,
@@ -597,22 +637,47 @@ async def clear_access_policy(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
-    base: int | None = None,
+    base: PolicyBase | None = None,
     written_by: uuid.UUID | None = None,
     why: str | None = None,
 ) -> bool:
     """Delete the tenant's row, putting it back on the open default, and number that as a
-    revision. True if one existed; clearing no row numbers nothing."""
+    revision. True if one existed; clearing no row numbers nothing. `base` as for
+    `set_access_policy`."""
     await lock_policy_writes_exclusive(session, tenant_id=tenant_id)
     await lock_access_policy(session, tenant_id=tenant_id)
+    await _check_base(session, tenant_id, base)
     await _role_lists_changed(session, tenant_id, TenantAccessPolicy())
     result = await session.execute(
         delete(TenantAccessPolicyRecord).where(TenantAccessPolicyRecord.tenant_id == tenant_id)
     )
     removed = cast(CursorResult[Any], result).rowcount > 0
     if removed:
-        await record_policy_revision(
-            session, tenant_id=tenant_id, base=base, written_by=written_by, why=why
-        )
+        await record_policy_revision(session, tenant_id=tenant_id, written_by=written_by, why=why)
     await session.flush()
     return removed
+
+
+def _notes_of(account_id: uuid.UUID) -> ColumnElement[bool]:
+    return (AccessPolicyRevision.written_by_account_id == account_id) & or_(
+        AccessPolicyRevision.why.is_not(None), AccessPolicyRevision.approved_by.is_not(None)
+    )
+
+
+async def count_notes_by_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    """Revisions this account wrote that still hold text it typed (`why`, `approved_by`)."""
+    return (
+        await session.execute(
+            select(func.count()).select_from(AccessPolicyRevision).where(_notes_of(account_id))
+        )
+    ).scalar_one()
+
+
+async def clear_notes_by_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    """Clear the text this account typed on the revisions it wrote, for its erasure; the
+    account's own deletion then clears who wrote them (ON DELETE SET NULL). A note another
+    admin typed stays until the workspace is retired."""
+    result = await session.execute(
+        update(AccessPolicyRevision).where(_notes_of(account_id)).values(why=None, approved_by=None)
+    )
+    return cast(CursorResult[Any], result).rowcount
