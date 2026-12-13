@@ -384,7 +384,9 @@ async def _purge_account_transaction(
         )
 
     report = PurgeReport()
-    github_account_link = await github_links_store.get_account_link(session, account_id=account_id)
+    github_user_id, github_imported = await github_links_store.links_before_erasure(
+        session, account_id=account_id
+    )
     await routines_store.erase_sandbox_setter(session, ids=[str(account_id)])
     for principal in (*cli_list, *pp_list):
         sub = await _purge_principal_in_session(session, principal=principal)
@@ -415,13 +417,13 @@ async def _purge_account_transaction(
     # Revoke the person's GitHub router bearers before SET NULL detaches them.
     await github_router_sessions_store.close_for_account(session, account_id=account_id)
     account_count = await accounts_store.delete_account(session, account_id=account_id)
+    # The GitHub links that went for good, as the preview counts them: tokens no other
+    # account links, and an imported link, which only this account had.
     github_user_links_count = (
-        await github_links_store.delete_unlinked_user(
-            session, github_user_id=github_account_link.github_user_id
-        )
-        if github_account_link is not None and account_count
+        await github_links_store.delete_unlinked_user(session, github_user_id=github_user_id)
+        if github_user_id is not None and account_count
         else 0
-    )
+    ) + (github_imported if account_count else 0)
     if account_count or mux_erased.total or mux_retained.total:
         await mux_erasure_store.mark_erased(
             session, account_id=account_id, principal_ids=principal_ids

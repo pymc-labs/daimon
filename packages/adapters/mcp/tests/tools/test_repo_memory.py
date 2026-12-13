@@ -8,6 +8,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import repo_memory as tools
@@ -20,12 +21,18 @@ from daimon.core.config import (
     RepoMemorySettings,
     Settings,
 )
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.domain import FeatureTarget, Role, TurnOriginRow
+from daimon.core.stores.external_ids import GITHUB, IMPORTED, ExternalId, add_if_free
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.github_access import AgentGrant, AuthorizedRepo
+from daimon.core.stores.github_links import get_user, linked_github_identity, save_verified_link
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import PostgresDsn, SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity
 
@@ -132,7 +139,7 @@ async def test_repo_memory_off_at_the_place_refuses(monkeypatch: pytest.MonkeyPa
 async def test_bound_repo_needs_no_personal_link(monkeypatch: pytest.MonkeyPatch) -> None:
     runtime, auth, _ = setup_call(monkeypatch)
     personal = AsyncMock(side_effect=AssertionError("Must not request a personal GitHub link"))
-    monkeypatch.setattr(tools, "requester_linked_github_user_id", personal)
+    monkeypatch.setattr(tools, "signed_in_github_user_id", personal)
     for write in (False, True):
         target = await tools.resolve_repo(runtime, auth, origin_context_id="origin", write=write)
         assert target.repo_id == 17
@@ -239,8 +246,8 @@ async def test_alternate_repo_requires_personal_access(monkeypatch: pytest.Monke
             )
         ),
     )
-    monkeypatch.setattr(tools, "requester_linked_github_user_id", AsyncMock(return_value=None))
-    with pytest.raises(ToolError, match="linked GitHub"):
+    monkeypatch.setattr(tools, "signed_in_github_user_id", AsyncMock(return_value=None))
+    with pytest.raises(ToolError, match="own GitHub sign-in"):
         await tools.resolve_repo(runtime, auth, origin_context_id="origin", repo="owner/repo")
 
 
@@ -259,3 +266,74 @@ async def test_unknown_or_inherited_restriction_denies_both_writes(
             await tools.repo_memory_impl(
                 runtime, auth, operation=operation, origin_context_id="origin"
             )
+
+
+async def test_an_imported_github_link_never_reaches_another_accounts_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """At On, an account whose GitHub link was imported, with no sign-in of its own, asks to
+    read another repository. Another account signed in as that same GitHub account: its
+    tokens are not read or refreshed, and the person is told to sign in."""
+    runtime, auth, _ = setup_call(monkeypatch)
+    here = await make_tenant(db_session, workspace_id="imported-here")
+    imported = await make_account(db_session, tenant=here)
+    await set_feature_value(
+        db_session,
+        tenant_id=here.id,
+        target=FeatureTarget("workspace"),
+        key="github_user_access",
+        value="on",
+        set_by=None,
+        surface="cli",
+    )
+    tie = ExternalId(GITHUB, "4242", IMPORTED, "someone", "discord", "730000000000004242")
+    assert await add_if_free(db_session, tenant_id=here.id, account_id=imported.id, tie=tie) is None
+    elsewhere = await make_tenant(db_session, workspace_id="signed-in-elsewhere")
+    signer = await make_platform_principal(
+        db_session, platform="discord", external_id="730000000000004243", tenant=elsewhere
+    )
+    await save_verified_link(
+        db_session,
+        intent_account_id=signer.account_id,
+        platform="discord",
+        platform_user_id="730000000000004243",
+        github_user_id=4242,
+        login="someone",
+        access_token="theirs",
+        refresh_token="their-refresh",
+        expires_in=-60,
+        refresh_expires_in=86400,
+        fernet=build_multifernet((Fernet.generate_key().decode(),)),
+    )
+    before = await get_user(db_session, github_user_id=4242)
+    async with db_session_factory() as session:
+        assert await linked_github_identity(session, account_id=imported.id) == 4242
+    view = cast(AsyncMock, getattr(tools, "effective_app_grant_view"))  # noqa: B009
+    grant, target, profile = cast(tuple[AgentGrant, AuthorizedRepo, str], view.return_value[0][0])
+    monkeypatch.setattr(
+        tools,
+        "effective_app_grant_view",
+        AsyncMock(
+            return_value=(
+                ((grant.model_copy(update={"is_working_repo": False}), target, profile),),
+                None,
+                None,
+                (),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        tools, "linked_permissions", AsyncMock(side_effect=AssertionError("a token was used"))
+    )
+    runtime.session_factory = db_session_factory
+    runtime.settings.github_app = GithubAppSettings(
+        client_id="client", client_secret=SecretStr("secret")
+    )
+    asker = replace(auth, account_id=imported.id, tenant_id=here.id)
+    with pytest.raises(ToolError, match="own GitHub sign-in"):
+        await tools.resolve_repo(
+            cast(McpRuntime, runtime), asker, origin_context_id="origin", repo="owner/repo"
+        )
+    assert await get_user(db_session, github_user_id=4242) == before, "nothing refreshed"

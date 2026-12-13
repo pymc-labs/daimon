@@ -16,7 +16,7 @@ import logging
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Literal, cast
 from urllib.parse import urlencode
@@ -78,10 +78,14 @@ from daimon.core.github_connect_views import (
     workspace_picker_view,
 )
 from daimon.core.github_credentials import decrypt_token, encrypt_token
-from daimon.core.github_requester_access import list_github_pages
 from daimon.core.native_admins import AdminAttestationUnavailable
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import github_access, github_app_installations, github_connect
+from daimon.core.stores import (
+    github_access,
+    github_app_installations,
+    github_connect,
+    github_links,
+)
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import AccountIdentityRow, Role
 from daimon.core.stores.github_access import list_agent_repos
@@ -157,6 +161,34 @@ class _InstallationRequestPayload(BaseModel):
 
 def _github_headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+
+
+async def list_github_pages(
+    client: httpx.AsyncClient,
+    path: str,
+    token: str,
+    key: str,
+    *,
+    params: Mapping[str, str] | None = None,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    page = 1
+    while True:
+        response = await client.get(
+            f"https://api.github.com{path}",
+            params={**(params or {}), "per_page": 100, "page": page},
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+        )
+        response.raise_for_status()
+        body: object = response.json()
+        if isinstance(body, dict):
+            parsed = TypeAdapter(dict[str, object]).validate_python(body)
+            body = parsed[key]
+        batch = TypeAdapter(list[dict[str, object]]).validate_python(body)
+        rows.extend(batch)
+        if len(batch) < 100:
+            return rows
+        page += 1
 
 
 async def list_installations(
@@ -1024,7 +1056,7 @@ class GitHubConnectFlow:
                 used = await self._successful_view(state, cookie, invitation_hash)
                 return _page(used) if used is not None else _error()
             async with self._sessionmaker() as session:
-                requester_github_id = await github_connect.requester_linked_github_user_id(
+                requester_github_id = await github_links.linked_github_identity(
                     session, account_id=invitation.requester_account_id
                 )
             await self._revoke_user_token(token)

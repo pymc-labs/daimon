@@ -12,6 +12,11 @@ Erasure calls `count_for_account` and `delete_for_account` whatever the
 `github_user_access` switch says: a cache filled while the switch was Report only is still
 the person's. A repository's visibility is not a person's.
 
+A write that touches both of a person's tables takes `github_account_access` rows before
+`github_access_queue` rows: `put_answer` and `keep_answer` write the answer, then take it off
+the queue, and every removal goes through `_forget`, so no two of them hold a row the other
+waits for.
+
 Every function runs in the caller's session and transaction.
 """
 
@@ -92,13 +97,23 @@ async def count_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> 
     return total
 
 
+async def _forget(
+    session: AsyncSession, *, answers: ColumnElement[bool], queued: ColumnElement[bool]
+) -> int:
+    """Remove the held answers that match `answers`, then the queued ones that match
+    `queued`, in the one order (the module's docstring); how many went."""
+    held = await session.execute(delete(GitHubAccountAccess).where(answers))
+    waiting = await session.execute(delete(GitHubAccessQueue).where(queued))
+    return cast(CursorResult[Any], held).rowcount + cast(CursorResult[Any], waiting).rowcount
+
+
 async def delete_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
     """Remove the account's cached rows; how many went."""
-    gone = 0
-    for model in (GitHubAccountAccess, GitHubAccessQueue):
-        done = await session.execute(delete(model).where(model.account_id == account_id))
-        gone += cast(CursorResult[Any], done).rowcount
-    return gone
+    return await _forget(
+        session,
+        answers=GitHubAccountAccess.account_id == account_id,
+        queued=GitHubAccessQueue.account_id == account_id,
+    )
 
 
 # ---- What a session reads and asks for --------------------------------------------------------
@@ -211,22 +226,20 @@ async def forget_unlinked(session: AsyncSession, *, tenant_id: uuid.UUID) -> int
     answers asked about a GitHub account their link no longer names. How many went."""
     ties = _ties(tenant_id)
     linked = select(ties.c.account_id)
-    gone = 0
-    for model in (GitHubAccessQueue, GitHubAccountAccess):
-        done = await session.execute(
-            delete(model).where(model.tenant_id == tenant_id, model.account_id.not_in(linked))
-        )
-        gone += cast(CursorResult[Any], done).rowcount
     other = select(ties.c.account_id).where(
         ties.c.account_id == GitHubAccountAccess.account_id,
         ties.c.number != func.cast(GitHubAccountAccess.github_user_id, Text),
     )
-    done = await session.execute(
-        delete(GitHubAccountAccess).where(
-            GitHubAccountAccess.tenant_id == tenant_id, other.exists()
-        )
+    return await _forget(
+        session,
+        answers=and_(
+            GitHubAccountAccess.tenant_id == tenant_id,
+            or_(GitHubAccountAccess.account_id.not_in(linked), other.exists()),
+        ),
+        queued=and_(
+            GitHubAccessQueue.tenant_id == tenant_id, GitHubAccessQueue.account_id.not_in(linked)
+        ),
     )
-    return gone + cast(CursorResult[Any], done).rowcount
 
 
 @dataclass(frozen=True)
