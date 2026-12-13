@@ -1,4 +1,4 @@
-"""Search and open the copied Discord chat for a verified place: the history tools' one path.
+"""Search and open the copied chat and meetings for a verified place: the history tools' one path.
 
 Every read starts from the call's verified place (`daimon.core.call_place.CallPlace`) and
 the one place decision (`daimon.core.place_audience.place_decision`), and runs through the
@@ -6,7 +6,8 @@ history store's read functions as the `reader` login (`history.search`, `history
 and their siblings), which check each row against the decision's rooms and thread rule
 inside the database. Nothing here reads a table, and nothing here judges a room.
 
-A search ranks windows (a room's messages in a two-hour bucket) by their words and, when
+A search ranks windows (a room's messages in a two-hour bucket, or a part of a meeting of a
+recorder collection that a Space opens here, `Audience.shares`) by their words and, when
 the asker has a way to compute meaning (`Asking.meaning`), by the nearness of their meaning
 to the query's, fused into one order inside the store (`history.search`). A reading lists a
 place's messages oldest or newest first (`read_messages`); a status says how fresh the copy
@@ -48,6 +49,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 SCHEMA: Final = "history"
+MEETINGS_UNIT: Final = "meetings:"
+"""How the store names a recorder collection's copy: this and the collection's id."""
 CHECK_PAGE: Final = 100
 """The messages one Discord read returns at most."""
 OPEN_PAGE: Final = 200
@@ -123,10 +126,28 @@ class Message:
 
 
 @dataclass(frozen=True)
+class MeetingPart:
+    """One released part of a copied meeting, as the store holds it now."""
+
+    window: uuid.UUID
+    meeting: str
+    """The recorder's id of the meeting."""
+    collection: str
+    """The recorder collection that opens it here."""
+    title: str
+    at: datetime
+    text: str
+    """Its lines, each as "speaker: text"; notes have no speaker."""
+    matched: bool
+
+
+@dataclass(frozen=True)
 class Found:
     """What may be shown, window by window in rank order, and what the answer must say."""
 
     windows: tuple[tuple[Message, ...], ...] = ()
+    meetings: tuple[MeetingPart, ...] = ()
+    """Parts of meetings, in rank order among themselves."""
     held_back: bool = False
     """The person's own place would show a match this place may not."""
     waiting: bool = False
@@ -159,7 +180,7 @@ class Reading:
     newest_first: bool = False
 
 
-CopyState = Literal["shown", "copying", "stale", "unreadable", "gone", "not_copied"]
+CopyState = Literal["shown", "copying", "stale", "unreadable", "gone", "not_copied", "sign_in"]
 
 
 @dataclass(frozen=True)
@@ -171,15 +192,23 @@ class RoomCopy:
     state: CopyState
     """`shown`: searched now; `copying`: its first copy is under way; `stale`: being
     brought up to date; `unreadable`: Daimon can't read it now; `gone`: deleted;
-    `not_copied`: nothing copied yet."""
+    `not_copied`: nothing copied yet; `sign_in` (a meeting collection): copying stopped
+    because the recorder's sign-in needs connecting again."""
     copied_at: datetime | None
     """Its copy is complete up to this time."""
     since: datetime | None
     """When its first copied message was sent."""
+    name: str | None = None
+    """A recorder collection's name, as the recorder last listed it."""
 
     @property
     def channel(self) -> str:
         return self.room.rsplit(":", 1)[1]
+
+    @property
+    def meetings(self) -> bool:
+        """A recorder collection a Space opens here, not a room."""
+        return self.room.startswith(MEETINGS_UNIT)
 
 
 @dataclass(frozen=True)
@@ -219,9 +248,9 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
         "since": filters.since,
         "until": filters.until,
     }
-    # The words leave Daimon only when the place may read some room.
+    # The words leave Daimon only when the place may read some room or meeting.
     vector = None
-    if ask.meaning is not None and audience.chat_rooms and query.strip():
+    if ask.meaning is not None and (audience.chat_rooms or _meetings(audience)) and query.strip():
         vector = await ask.meaning(query)
     async with ask.connect() as conn:
         await _scope(conn, tenant)
@@ -229,9 +258,15 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
             text(
                 f"SELECT part_id FROM {ask.schema}.search(CAST(:t AS uuid), CAST(:rooms AS text[]),"
                 " CAST(:threads AS text[]), :q, CAST(:vector AS real[]), :room, :author, :since,"
-                " :until, :n) ORDER BY rank"
+                " :until, :n, CAST(:meetings AS text[])) ORDER BY rank"
             ),
-            {**_where(tenant, audience), **words, "vector": vector, "n": limit},
+            {
+                **_where(tenant, audience),
+                **words,
+                "vector": vector,
+                "n": limit,
+                "meetings": _meetings(audience),
+            },
         )
         windows = [row[0] for row in rows]
         waiting = await _scalar(
@@ -332,7 +367,8 @@ async def read_messages(
 
 
 async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
-    """How the copy of each room the place may read stands, and of no other room. The place
+    """How the copy of each room the place may read stands, and of each recorder collection a
+    Space opens here (`RoomCopy.meetings`), and of no other. The place
     is decided again after the read, under the access policy's write fence, as a release's
     last decision is (`_released`)."""
     tenant = ask.place.tenant_id
@@ -344,10 +380,14 @@ async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
             rows = (
                 await conn.execute(
                     text(
-                        "SELECT unit, state, copied_at, first_id FROM"
-                        f" {ask.schema}.status(CAST(:t AS uuid), CAST(:rooms AS text[]))"
+                        "SELECT unit, state, copied_at, first_id, name FROM"
+                        f" {ask.schema}.status(CAST(:t AS uuid), CAST(:rooms AS text[]),"
+                        " CAST(:meetings AS text[]))"
                     ),
-                    _where(tenant, decision.audience),
+                    {
+                        **_where(tenant, decision.audience),
+                        "meetings": _meetings(decision.audience),
+                    },
                 )
             ).all()
         async with ask.sessions() as fence:
@@ -361,8 +401,8 @@ async def copy_status(ask: Asking) -> tuple[RoomCopy, ...]:
             last = await _decided(ask.sessions, ask.place)
         if _basis(last) == _basis(decision):
             return tuple(
-                RoomCopy(unit, state, copied_at, None if first is None else _sent(first))
-                for unit, state, copied_at, first in rows
+                RoomCopy(unit, state, copied_at, None if first is None else _sent(first), name)
+                for unit, state, copied_at, first, name in rows
             )
         decision, busy = last, False
     raise Busy if busy else PlaceUnknown
@@ -535,7 +575,8 @@ async def _released(
                         " CAST(:account AS uuid), :place, :tool, CAST(:parts AS uuid[]),"
                         " CAST(:rooms AS text[]), CAST(:threads AS text[]), :q, :within,"
                         " CAST(:checked AS text[]), CAST(:stamps AS bigint[]),"
-                        " CAST(:denied AS text[]), :after, :through, CAST(:ids AS text[]))"
+                        " CAST(:denied AS text[]), :after, :through, CAST(:ids AS text[]),"
+                        " CAST(:meetings AS text[]))"
                     ),
                     {
                         **_where(tenant, audience),
@@ -551,6 +592,7 @@ async def _released(
                         "after": None if ids is not None else after,
                         "through": through,
                         "ids": ids,
+                        "meetings": _meetings(audience),
                     },
                 )
             ).all()
@@ -568,10 +610,15 @@ async def _released(
                 raise _MovedOn(last)  # leaving the transaction undoes the release and receipt
             await conn.commit()  # the release's boundary: nothing awaited since the compare
     grouped: dict[uuid.UUID, list[Message]] = {}
+    meetings: list[MeetingPart] = []
     for row in rows:
-        grouped.setdefault(row.part_id, []).append(_message(row))
+        if row.origin == "meetings":
+            meetings.append(_meeting_part(row))
+        else:
+            grouped.setdefault(row.part_id, []).append(_message(row))
     return Found(
         tuple(tuple(messages) for messages in grouped.values()),
+        meetings=tuple(meetings),
         unconfirmed=len(confirmed) < len(due),
         lost=bool(checked.denied & {c.room for c in candidates if c.unit in rooms}),
     )
@@ -588,6 +635,7 @@ def _basis(decision: PlaceDecision) -> tuple[object, ...]:
         audience.place,
         tuple(audience.chat_rooms),
         tuple(audience.threads_arg()),
+        tuple(_meetings(audience)),
         decision.policy_rev,
         decision.facts_generation,
     )
@@ -685,6 +733,13 @@ def _where(tenant: uuid.UUID, audience: Audience) -> dict[str, Any]:
     return {"t": tenant, "rooms": list(audience.chat_rooms), "threads": audience.threads_arg()}
 
 
+def _meetings(audience: Audience) -> list[str]:
+    """The recorder collections a Space opens here, as the store names their copies. A
+    person's own recordings are not read: the place decision does not know who they are at
+    the recorder."""
+    return [f"{MEETINGS_UNIT}{s.id}" for s in audience.shares if s.kind == "meetings"]
+
+
 def _receipt_place(place: CallPlace) -> str:
     """The place a receipt names: how the call came, the chat app, the kind and the room."""
     return ":".join(part or "" for part in (*place.path, place.speaks_in))
@@ -734,3 +789,15 @@ __all__ = [
     "read_messages",
     "search",
 ]
+
+
+def _meeting_part(row: Any) -> MeetingPart:  # noqa: ANN401
+    return MeetingPart(
+        window=row.part_id,
+        meeting=row.id,
+        collection=row.unit.removeprefix(MEETINGS_UNIT),
+        title=row.title or "",
+        at=row.sent_at,
+        text=row.text,
+        matched=row.matched,
+    )

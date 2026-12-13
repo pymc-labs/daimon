@@ -30,7 +30,15 @@ from daimon.core import history_search, private_answer
 from daimon.core.call_place import CallPlace
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.features.tool_gate import gated_tools
-from daimon.core.history_search import Asking, Filters, Found, Message, Reading, RoomCopy
+from daimon.core.history_search import (
+    Asking,
+    Filters,
+    Found,
+    MeetingPart,
+    Message,
+    Reading,
+    RoomCopy,
+)
 from daimon.core.private_answer import Withheld
 from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
 from daimon.core.stores.domain import FeatureTarget
@@ -330,6 +338,23 @@ async def test_a_search_names_people_and_rooms_and_says_what_was_left_out(
     assert answer["note"] == chat.UNCONFIRMED
 
 
+async def test_a_meeting_part_is_shown_by_its_title_and_opened_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A search shows each matching part of a meeting, cut like a message; the item opens
+    the part whole. A search with meetings only says nothing about finding nothing."""
+    long = "Ana: " + "the budget is fine. " * 80
+    part = MeetingPart(uuid.UUID(int=9), "m-1", "col-1", "Planning", SENT, long, True)
+    answer, _ = await _call(monkeypatch, "search_history", {"query": "budget"}, Found(meetings=(part,)))  # fmt: skip
+    (shown,) = answer["meetings"]
+    assert shown["meeting"] == "Planning" and shown["when"] == "2026-12-01 09:30 UTC"
+    assert len(shown["text"]) == chat.TEXT_CHARS and shown["item"] == str(uuid.UUID(int=9))
+    assert answer["results"] == [] and answer["note"] is None
+    opened, asked = await _call(monkeypatch, "get_history_item", {"item": shown["item"]}, Found(meetings=(part,)))  # fmt: skip
+    assert asked == [("open", (uuid.UUID(int=9), None))]
+    assert opened["meetings"][0]["text"] == long and opened["note"] is None
+
+
 async def test_nothing_found_or_still_copying_is_said_in_plain_words(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -373,6 +398,8 @@ async def test_opening_an_item_shows_every_message_whole_and_a_long_one_in_parts
 STATUS = (
     RoomCopy(KEY + ROOM, "shown", SENT, SENT - dt.timedelta(days=400)),
     RoomCopy(KEY + THREAD, "unreadable", None, None),
+    RoomCopy("meetings:col-1", "copying", None, None, "Team calls"),
+    RoomCopy("meetings:col-2", "sign_in", SENT, None, "Board calls"),
 )
 
 
@@ -416,6 +443,14 @@ async def test_the_status_names_each_room_and_says_what_its_copy_means_for_searc
             "state": chat.STATES["unreadable"],
             "up_to_date_at": None,
             "since": None,
+        },
+    ]
+    assert answer["meetings"] == [
+        {"meetings": "Team calls", "state": chat.MEETING_STATES["copying"], "up_to_date_at": None},
+        {
+            "meetings": "Board calls",
+            "state": chat.MEETING_STATES["sign_in"],
+            "up_to_date_at": "2026-12-01 09:30 UTC",
         },
     ]
 

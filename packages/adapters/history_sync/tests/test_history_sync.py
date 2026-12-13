@@ -32,6 +32,7 @@ from daimon.adapters.history_sync.discord_source import (
     ReadFailed,
     snowflake_at,
 )
+from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import ChatMessage, Writer, writer_engine
 from daimon.adapters.history_sync.worker import HistorySync
 from daimon.core.access_policy import TenantAccessPolicy
@@ -63,6 +64,7 @@ CHAT = load_migration("history_chat_copy")
 UPKEEP = load_migration("history_chat_upkeep")
 SEARCH = load_migration("history_search")
 MEANING = load_migration("history_meaning_reads")
+MEETINGS = load_migration("history_meetings")
 GUILD = "800000000000000001"
 BOT = "900000000000000001"
 START = datetime(2026, 3, 2, 9, 0, tzinfo=UTC)
@@ -341,6 +343,7 @@ class World:
         embed_batch: int = 100,
         embed_cap: int = 0,
         embed_seconds: float = 30.0,
+        recorder: Recorders | None = None,
     ) -> HistorySync:
         """The worker; by default it reads nothing again for edits and deletions, and its
         clock is now (`at` sets it)."""
@@ -362,6 +365,7 @@ class World:
             embed_batch=embed_batch,
             embed_cap=embed_cap,
             embed_seconds=embed_seconds,
+            recorder=recorder,
             schema=self.schema,
             clock=clock,
         )
@@ -420,6 +424,7 @@ async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
         await conn.run_sync(_run(lambda: UPKEEP.install(schema, roles)))
         await conn.run_sync(_run(lambda: SEARCH.install(schema, roles)))
         await conn.run_sync(_run(lambda: MEANING.install(schema, roles)))
+        await conn.run_sync(_run(lambda: MEETINGS.install(schema, roles)))
     url = db_committing_engine.url.render_as_string(hide_password=False)
     writer = writer_engine(url)
     _on_connect(writer, f'SET ROLE "{roles.sync_writer}"')
@@ -466,8 +471,14 @@ async def _nothing_copied(world: World) -> None:
 
 
 async def test_with_both_switches_off_nothing_is_read_or_written(world: World) -> None:
+    """Nothing is copied. A worker's first pass opens the copy once to see that no meetings
+    copy is left to remove, and writes nothing; later passes open nothing."""
     await world.switch("spaces", "off")
-    await world.worker().pass_once()
+    worker = world.worker()
+    await worker.pass_once()
+    assert len(world.connections) == 1, "the meetings cleanup's one look"
+    world.connections.clear()
+    await worker.pass_once()
     await _nothing_copied(world)
 
 

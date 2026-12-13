@@ -16,7 +16,11 @@ do the work (`history.erase_preview`, `history.erase_person`): they record the p
 outside ids (`discord::<id>`, `email::<address>`) as erased in that workspace, as salted
 digests, so no later copy brings them back; remove the messages the person wrote; cut their
 mentions from others' messages; and unlink their account from the workspace's search
-receipts.
+receipts. In each copied meeting whose participant list ties them by an outside id (an email
+address), the lines they spoke go and their name is cut from the rest, or, where the meeting
+does not show which lines are theirs, the whole meeting goes; either is recorded for that
+meeting so no later copy brings it back. A person tied to no participant entry is not found
+in meetings.
 """
 
 from __future__ import annotations
@@ -155,3 +159,39 @@ async def erase_person(
             )
         ).scalar_one()
     return total
+
+
+async def note_meeting_delivery(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    delivery_id: str,
+    meeting_id: str,
+    collection: str | None,
+    held: frozenset[str],
+    schema: str | None = None,
+) -> bool:
+    """Record that the meeting recorder said meeting `meeting_id` changed, in its delivery
+    `delivery_id`, for the copy worker to look at the meeting again. `collection` is the one
+    the delivery names, or None to use the one the meeting is stored in; nothing is recorded
+    unless that collection is one of `held` (those the workspace's Spaces hold). False when
+    nothing was recorded: a replay, a collection not held, or a full queue of unread
+    deliveries. The caller commits."""
+    schema = schema or SCHEMA
+    return bool(
+        (
+            await session.execute(
+                text(
+                    f"SELECT {schema}.note_meeting(CAST(:t AS uuid), :d, :m, :c,"
+                    " CAST(:held AS text[]))"
+                ),
+                {
+                    "t": tenant_id,
+                    "d": delivery_id,
+                    "m": meeting_id,
+                    "c": collection,
+                    "held": sorted(held),
+                },
+            )
+        ).scalar_one()
+    )

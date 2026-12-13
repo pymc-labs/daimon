@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
-from daimon.adapters.mcp.tools.history import chat
+from daimon.adapters.mcp.tools.history import chat, meetings_webhook
 from daimon.core.features.staged import StagedSwitch
 
 if TYPE_CHECKING:
@@ -29,5 +29,4 @@ def register_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
 def routes(runtime: McpRuntime) -> Sequence[StagedRoute]:
     """The pack's web routes."""
-    del runtime
-    return ()
+    return meetings_webhook.routes(runtime)

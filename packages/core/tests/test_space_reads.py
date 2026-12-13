@@ -2920,6 +2920,19 @@ READS_INTEGRATION_KEYS: dict[tuple[str, str], str] = {
     ("daimon.core.stores.space_keys", "save_own_sign_in"): (
         "saves a person's own sign-in at the target it builds itself"
     ),
+    ("daimon.core.stores.space_keys", "_copy_row"): (
+        "the workspace's own row of a key the history copy holds (`COPY_KEYS`), beside no "
+        "Space, at the exact target `copy_key_target` builds"
+    ),
+    ("daimon.core.stores.space_keys", "read_copy_key"): (
+        "the history copy's read of its own key, only at that exact row"
+    ),
+    ("daimon.core.stores.space_keys", "replace_copy_key"): (
+        "the history copy's compare-and-swap over its own key, only at that exact row"
+    ),
+    ("daimon.core.stores.space_keys", "save_copy_key"): (
+        "saves a key the history copy holds at the target it builds itself"
+    ),
     ("daimon.core.stores.spaces", "space_rows"): (
         "reads by Space for the key home and for tool servers; `space_access.resolve_place` "
         "and `credential_urls` leave integration keys out of a tool server's answer"
@@ -3203,16 +3216,20 @@ class _RecordingVault:
 async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switch_value(
     named: _Named, monkeypatch: pytest.MonkeyPatch, switch: str
 ) -> None:
-    """With a Space's integration key and a person's integration sign-in held beside the
-    Space's agent, at Off, Report only and On: no vault mirror, grant mirror or renewal
-    sends them to the provider or touches them, no tool server's listing or read shows them,
-    and a tool server's key is refused their target. The agent's own tool server key is
-    mirrored as before, and the key home still reads its key at On."""
+    """With a Space's integration key, a person's integration sign-in held beside the
+    Space's agent, and the history copy's own key (`COPY_KEYS`), at Off, Report only and On:
+    no vault mirror, grant mirror or renewal sends them to the provider or touches them, no
+    tool server's listing or read shows them, and a tool server's key is refused their
+    target. The copy's key is never a call's: no place's read or listing reaches it. The
+    agent's own tool server key is mirrored as before, and the key home still reads its key
+    at On."""
     from daimon.core import agent_mcp_credentials as mirror
     from daimon.core._models import ConnectorToken, FeatureValue, SpaceAgent
+    from daimon.core.key_home import NoKey, SavedKey, copy_key, saved_integrations, saved_key
     from daimon.core.mux_backend import resource_scope
     from daimon.core.stores import agent_mcp_credentials as credential_store
     from daimon.core.stores import connector_tokens as tokens_store
+    from daimon.core.stores import space_keys
     from daimon.core.stores.integration_reads import list_shared_credentials
     from daimon.core.stores.key_targets import IntegrationTargetRefused
     from daimon.testing.crypto import make_fernet
@@ -3236,6 +3253,10 @@ async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switc
             .values(value=switch)
         )
     await _save_keys(named, (("core", DUB, "dub-secret", False),))
+    async with named.sessions.begin() as s:
+        await space_keys.save_copy_key(
+            s, tenant_id=named.tenant, name="meetings", values={"webhook_secret": "copy-secret"}
+        )
     due = datetime.now(UTC) - timedelta(hours=1)
     await _save_sign_in(named, named.ana, HUBSPOT, "hubspot-secret", agent=agent, expires_at=due)
     fernet = make_fernet()
@@ -3284,7 +3305,7 @@ async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switc
     )
     sent = "\n".join(vault.calls)
     assert "linear.example.test" in sent, "the tool server's own key is mirrored as before"
-    for secret in ("daimon:integration", "dub-secret", "hubspot-secret"):
+    for secret in ("daimon:integration", "dub-secret", "hubspot-secret", "copy-secret"):
         assert secret not in sent
 
     async with named.sessions() as s:
@@ -3312,8 +3333,17 @@ async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switc
             *(r.server_url for r in await tokens_store.list_connector_tokens(
                 s, tenant_id=named.tenant, agent_id=agent, account_id=named.ana
             )),
+            # The copy's key sits where an agent's would, under the workspace's own id.
+            *(r.mcp_server_url for r in await credential_store.list_credentials(
+                s, tenant_id=named.tenant, agent_id=named.tenant
+            )),
         ]  # fmt: skip
         assert set(listed) == {LINEAR}
+        for ask in (_call(named, room=CORE_ROOM), _call(named, room=None)):
+            assert "meetings" not in await saved_integrations(s, ask)
+            assert isinstance(await saved_key(s, ask, "meetings"), NoKey)
+        copy = await copy_key(s, named.tenant, "meetings")
+        assert isinstance(copy, SavedKey) and copy.values == {"webhook_secret": "copy-secret"}
         assert (
             await tokens_store.get_connector_token_by_id(
                 s, tenant_id=named.tenant, token_id=held.id
@@ -3353,6 +3383,71 @@ async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switc
             )
     expected = {"api_key": "dub-secret"} if switch == "on" else _no_key(kept_apart=False)
     assert await _key(named, _call(named, room=CORE_ROOM), DUB) == expected
+
+
+#: Who may read or write a key the history copy holds (`integration_registry.COPY_KEYS`):
+#: the key home's two entry points only from the copy worker and the meetings webhook, the
+#: store's only from the key home. No product code saves one yet.
+COPY_KEY_CALLERS: dict[str, set[str]] = {
+    "copy_key": {
+        "daimon.adapters.history_sync.recorder",
+        "daimon.adapters.mcp.tools.history.meetings_webhook",
+    },
+    "replace_copy_key": {"daimon.adapters.history_sync.recorder", "daimon.core.key_home"},
+    "read_copy_key": {"daimon.core.key_home"},
+    "save_copy_key": set(),
+}
+
+
+def test_only_the_history_copy_reads_or_writes_its_own_keys() -> None:
+    """Found from the code: every product module that names one of the copy key's entry
+    points, other than where it is defined."""
+    found: dict[str, set[str]] = {name: set() for name in COPY_KEY_CALLERS}
+    for path in sorted(ROOT.rglob("daimon/**/*.py")):
+        parts = path.relative_to(ROOT).with_suffix("").parts
+        if "tests" in parts:
+            continue
+        module = ".".join(parts[parts.index("daimon") :])
+        source = path.read_text()
+        if "copy_key" not in source:
+            continue
+        for node in ast.walk(ast.parse(source)):
+            names = (
+                [node.attr] if isinstance(node, ast.Attribute)
+                else [node.id] if isinstance(node, ast.Name)
+                else [a.name for a in node.names] if isinstance(node, ast.ImportFrom)
+                else []
+            )  # fmt: skip
+            for name in names:
+                if name in found:
+                    found[name].add(module)
+    assert found == COPY_KEY_CALLERS
+
+
+async def test_the_copy_key_path_takes_only_the_copy_s_own_keys() -> None:
+    """A copy's key is no integration, so a call's key read, the integrations host and the
+    Space key writers never take its name; its own reader and writers take nothing else."""
+    from daimon.core.integration_registry import BY_KEY, COPY_KEYS, REGISTRY
+    from daimon.core.stores import space_keys
+
+    assert {"meetings"} == COPY_KEYS
+    assert not COPY_KEYS & {i.key for i in REGISTRY} and not COPY_KEYS & BY_KEY.keys()
+    assert space_keys.copy_key_target("meetings") == "daimon:integration/meetings"
+    with pytest.raises(space_keys.UnknownIntegration):
+        space_keys.integration_target("meetings")
+    nobody = cast(AsyncSession, None)
+    tenant = uuid.uuid4()
+    for name in (*BY_KEY, "", "other", "meetings/x", " meetings"):
+        with pytest.raises(space_keys.UnknownIntegration):
+            space_keys.copy_key_target(name)
+        with pytest.raises(space_keys.UnknownIntegration):
+            await space_keys.read_copy_key(nobody, tenant_id=tenant, name=name)
+        with pytest.raises(space_keys.UnknownIntegration):
+            await space_keys.replace_copy_key(
+                nobody, tenant_id=tenant, name=name, version="x@y", values={}
+            )
+        with pytest.raises(space_keys.UnknownIntegration):
+            await space_keys.save_copy_key(nobody, tenant_id=tenant, name=name, values={})
 
 
 #: Addresses a stored row may hold from before, each with whether a tool server's read

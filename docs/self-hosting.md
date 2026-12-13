@@ -170,7 +170,8 @@ on both services, it also finds messages by meaning, with the model
 The key sends chat to OpenRouter only for a server whose history search is Report only or
 On. With history search Off nothing is sent, even while Spaces keeps the copy. The
 `history_sync` service sends each copied stretch of chat: the room's name, the messages and
-the names of attached files, cut at 8,000 characters. It sends a stretch again after an
+the names of attached files. It also sends each part of a copied meeting: its title and its
+lines of notes and transcript. Each is cut at 8,000 characters and sent again after an
 edit, a deletion or an erasure.
 
 The MCP service sends the words of each search as the person typed them. It searches only
@@ -186,6 +187,42 @@ When OpenRouter refuses a batch for its text, each stretch in it is sent again a
 stretch refused alone is skipped until its text changes, but only when another stretch of
 that batch got through. A lone refused stretch, or a batch refused entirely, is tried again
 next pass.
+
+### Meetings
+
+Search also finds meetings from the meeting recorder (Bluedot), for the collections a Space
+holds. A person's own recordings are not copied. Meetings are copied only while history
+search is Report only or On. With it Off, nothing calls the recorder, and the next pass
+removes the meetings copy.
+
+The `history_sync` service reads the recorder with the workspace's saved recorder sign-in.
+That sign-in cannot yet be connected through the app, so no meetings are copied until it
+is saved. Each pass lists the meetings again, at most
+[`DAIMON_HISTORY_SYNC__MEETING_PAGES_PER_PASS`](configuration.md#daimon_history_sync__meeting_pages_per_pass)
+pages and
+[`DAIMON_HISTORY_SYNC__MEETING_READS_PER_PASS`](configuration.md#daimon_history_sync__meeting_reads_per_pass)
+meetings. A copied meeting becomes due for a new read after a day, and is read again as the
+passes reach it.
+
+The sign-in's token goes to the address in
+[`DAIMON_HISTORY_SYNC__RECORDER_URL`](configuration.md#daimon_history_sync__recorder_url),
+whatever host it names. When the recorder refuses the sign-in, copying stops and
+`history_status` says the recorder needs to be connected again.
+
+A meeting moved to another collection, or made private, leaves its old collection's search
+as soon as the listing reads the page that shows it. This holds even when reading meetings
+on that page fails. A meeting deleted at the recorder leaves search when the next whole listing
+ends. A collection no Space holds any more leaves search at once, and its copy is removed on
+the next pass.
+
+The recorder's webhook makes the next pass look for a changed meeting. Point it at
+`https://<MCP host>/webhooks/meetings?workspace=<workspace id>`. Its signing secret is saved
+with the workspace's recorder sign-in. A meeting on the listing's first page is read on the
+next pass that has budget to spare; any other waits until the listing reaches it. The route
+answers only where history search is On.
+
+At most 1,000 webhook notifications wait per workspace, and one unread for 7 days expires.
+Notifications beyond the cap are dropped, and the listing finds those meetings.
 
 ## Run the processes by hand
 

@@ -237,3 +237,33 @@ async def replace_key(
         return False
     home = await key_home(session, ask.tenant_id)
     return await home.replace_key(session, ask, integration, old, values)
+
+
+# ---- Keys the history copy holds for a whole workspace ----------------------------------
+
+
+async def copy_key(session: AsyncSession, tenant_id: uuid.UUID, name: str) -> SavedKey | NoKey:
+    """The workspace's key `name` that the history copy holds (`integration_registry.
+    COPY_KEYS`): read at the workspace's own address, for the workspace and nothing else,
+    whatever the switches. Never a call's key: no place reaches it. Only the history copy
+    worker and the meetings webhook call this (a contract test lists them)."""
+    from daimon.core.stores import space_keys
+
+    found = await space_keys.read_copy_key(session, tenant_id=tenant_id, name=name)
+    return NoKey() if found is None else SavedKey(found[0], "shared", found[1])
+
+
+async def replace_copy_key(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    name: str,
+    old: SavedKey,
+    values: Mapping[str, Any],
+) -> bool:
+    """Write `values` over the workspace's copy key `name` only while `old` is still the
+    saved copy; False when another write won. Same callers as `copy_key`."""
+    from daimon.core.stores import space_keys
+
+    return await space_keys.replace_copy_key(
+        session, tenant_id=tenant_id, name=name, version=old.version, values=values
+    )

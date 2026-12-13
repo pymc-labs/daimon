@@ -3501,6 +3501,36 @@ class HistorySyncSettings(BaseModel):
             "embeddings provider included. The rest wait for the next pass."
         ),
     )
+    recorder_url: str = Field(
+        default="https://app.bluedothq.com/api/v1/mcp",
+        description=(
+            "The meeting recorder's MCP endpoint. The worker copies the meetings of the "
+            "recorder collections a Space holds, using the workspace's saved sign-in to the "
+            "recorder; its token is sent to this address, whatever host it names. Empty "
+            "copies no meetings."
+        ),
+    )
+    meeting_pages_per_pass: int = Field(
+        default=10,
+        ge=1,
+        description=(
+            "Most pages of 16 meetings one pass reads from the recorder's listing for one "
+            "workspace. The next pass starts at the first page not finished."
+        ),
+    )
+    meeting_reads_per_pass: int = Field(
+        default=50,
+        ge=1,
+        description=(
+            "Most meetings one pass reads in full from the recorder for one workspace, "
+            "meetings it was told changed included. The rest wait for the next pass."
+        ),
+    )
+    recorder_timeout_s: float = Field(
+        default=30.0,
+        gt=0,
+        description="Most seconds one call to the meeting recorder may take.",
+    )
     health_port: int = Field(
         default=8084, description="Port of the worker's liveness responder (`/healthz`)."
     )
@@ -3551,7 +3581,8 @@ class HistorySearchSettings(BaseModel):
             "OpenRouter key for search by meaning (model perplexity/pplx-embed-v1-0.6b). Set, "
             "for each workspace whose history search is Report only or On, the copy worker "
             "sends OpenRouter the text of each copied window: the room's name, its messages "
-            "and the names of their attached files, cut at 8,000 characters. While history "
+            "and the names of their attached files; or a copied meeting's title and its lines "
+            "of notes and transcript; cut at 8,000 characters. While history "
             "search is On, the history tools send it the words of each search. With history "
             "search Off nothing is sent, even while Spaces keeps the copy. Unset, nothing is "
             "sent and search matches words only."
