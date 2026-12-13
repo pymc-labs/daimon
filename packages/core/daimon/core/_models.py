@@ -291,9 +291,172 @@ class AccessPolicyRevision(Base):
     written_at: Mapped[TsNow]
 
 
+class Space(Base):
+    """A workspace's Space: the workspace itself (one each, made with the workspace), a named
+    Space from the access policy, or a room set made from an agent pinned to rooms.
+
+    A room set remembers the agent name it was made from (`pinned_agent_name`), so a room an
+    older release pins to that agent later joins it. Rows keyed by a Space name it in
+    `space_id`; until a workspace is prepared they name only their agent.
+    """
+
+    __tablename__ = "spaces"
+    __table_args__ = (
+        CheckConstraint("kind IN ('workspace', 'space', 'room_set')", name="ck_spaces_kind"),
+        Index("ix_spaces_tenant_id", "tenant_id"),
+        Index(
+            "uq_spaces_one_workspace",
+            "tenant_id",
+            unique=True,
+            postgresql_where=text("kind = 'workspace'"),
+        ),
+        Index(
+            "uq_spaces_label",
+            "tenant_id",
+            "label",
+            unique=True,
+            postgresql_where=text("kind = 'space'"),
+        ),
+        Index(
+            "uq_spaces_pinned_agent",
+            "tenant_id",
+            "pinned_agent_name",
+            unique=True,
+            postgresql_where=text("pinned_agent_name IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[TenantFK]
+    kind: Mapped[str]
+    label: Mapped[str]
+    pinned_agent_name: Mapped[str | None]
+    created_at: Mapped[TsNow]
+
+
+class SpaceRoom(Base):
+    """A room (a parent channel) kept in a Space of its own; at most one Space per room."""
+
+    __tablename__ = "space_rooms"
+    __table_args__ = (Index("ix_space_rooms_space_id", "space_id"),)
+
+    tenant_id: Mapped[TenantFK] = mapped_column(primary_key=True)
+    channel_id: Mapped[str] = mapped_column(primary_key=True)
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+
+
+class SpaceAgent(Base):
+    """While both keys live: the agent whose rows a Space took over. One agent per Space and
+    one Space per agent, so the release still running keeps reading and writing by agent."""
+
+    __tablename__ = "space_agents"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "ma_agent_id", name="uq_space_agents_ma_agent"),
+        UniqueConstraint("space_id", name="uq_space_agents_space"),
+    )
+
+    tenant_id: Mapped[TenantFK] = mapped_column(primary_key=True)
+    agent_uuid: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    ma_agent_id: Mapped[str]
+    agent_name: Mapped[str]
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+
+
+class SpaceMoveAgent(Base):
+    """While both keys live: a workspace's agents as the provider listed them when it was
+    prepared. Agent names live at the provider, not here."""
+
+    __tablename__ = "space_move_agents"
+
+    tenant_id: Mapped[TenantFK] = mapped_column(primary_key=True)
+    agent_uuid: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    agent_name: Mapped[str]
+    ma_agent_id: Mapped[str]
+    is_default: Mapped[FalseFlag]
+
+
+class SpaceStatus(Base):
+    """Whether a workspace's rows were given their Spaces, and what happened since that it
+    must see again before its `spaces` switch can turn on (`stale_reason`)."""
+
+    __tablename__ = "space_status"
+
+    tenant_id: Mapped[TenantPk]
+    default_agent_name: Mapped[str | None]
+    prepared_at: Mapped[datetime | None]
+    verified_at: Mapped[datetime | None]
+    stale_reason: Mapped[str | None]
+
+
+class SpaceSwitchDecision(Base):
+    """An operator's decision on one difference the check before switching Spaces on found."""
+
+    __tablename__ = "space_switch_decisions"
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('keep', 'move', 'copy', 'share_across_spaces', 'drop')",
+            name="ck_space_switch_decisions_decision",
+        ),
+    )
+
+    tenant_id: Mapped[TenantFK] = mapped_column(primary_key=True)
+    difference_key: Mapped[str] = mapped_column(primary_key=True)
+    decision: Mapped[str]
+    target_space_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("spaces.id", ondelete="CASCADE")
+    )
+    decided_by: Mapped[str]
+    decided_at: Mapped[TsNow]
+
+
+class SpaceReleaseSeen(Base):
+    """A running process and the schema level its code needs, so the change that removes the
+    agent key waits until no process that still reads it is running."""
+
+    __tablename__ = "space_release_seen"
+
+    process: Mapped[str] = mapped_column(primary_key=True)
+    release: Mapped[str]
+    level: Mapped[int]
+    booted_at: Mapped[TsNow]
+    seen_at: Mapped[TsNow]
+
+
+class SpaceSchemaFloor(Base):
+    """One row: the lowest schema level a process may run at. A process below it refuses."""
+
+    __tablename__ = "space_schema_floor"
+    __table_args__ = (CheckConstraint("one", name="ck_space_schema_floor_one"),)
+
+    one: Mapped[bool] = mapped_column(primary_key=True, server_default=text("true"))
+    min_level: Mapped[int]
+
+
 class AgentToolRuleRecord(Base):
     __tablename__ = "agent_tool_rules"
     __table_args__ = (
+        Index(
+            "ix_agent_tool_rules_space",
+            "tenant_id",
+            "space_id",
+        ),
+        Index(
+            "uq_agent_tool_rules_space",
+            "tenant_id",
+            "space_id",
+            "tool_key",
+            unique=True,
+            postgresql_where=text("channel_id IS NULL AND space_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_agent_tool_rules_space_room",
+            "tenant_id",
+            "space_id",
+            "tool_key",
+            "channel_id",
+            unique=True,
+            postgresql_where=text("channel_id IS NOT NULL AND space_id IS NOT NULL"),
+        ),
         Index(
             "uq_agent_tool_rules_global",
             "tenant_id",
@@ -321,6 +484,9 @@ class AgentToolRuleRecord(Base):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[str]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     agent_name: Mapped[str]
     tool_key: Mapped[str]
     channel_id: Mapped[str | None]
@@ -339,6 +505,9 @@ class AgentToolRuleHistoryRecord(Base):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[str]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     tool_key: Mapped[str]
     channel_id: Mapped[str | None]
     revision: Mapped[int]
@@ -535,6 +704,13 @@ class ThreadSession(Base):
     # or the channel a DM was moved from (`Admission.budget_channel_id`). NULL
     # when unknown; agent reach then counts the session as possibly anywhere.
     channel_id: Mapped[str | None]
+    # Where the session runs, recorded when it is made, so work outside a turn (a
+    # token refresh) finds its Space: the platform, the room, the thread and whether
+    # the platform called the thread public. NULL on sessions made before.
+    origin_platform: Mapped[str | None]
+    origin_channel_id: Mapped[str | None]
+    origin_thread_id: Mapped[str | None]
+    public_thread: Mapped[FalseFlag]
     # Immutable copy of the MA billing stamp. Empty means a legacy row whose
     # stamp is unknown; preparation replaces it before the next billed turn.
     budget_channel_id: Mapped[str | None]
@@ -687,6 +863,8 @@ class UserSkill(Base):
     tenant_id: Mapped[TenantFK]
     principal_id: Mapped[uuid.UUID]
     agent_name: Mapped[str]
+    # The Space a skill imported for the workspace was imported into; NULL before Spaces.
+    space_id: Mapped[uuid.UUID | None]
     name: Mapped[str]
     source_repo_url: Mapped[str]
     source_repo_branch: Mapped[str] = mapped_column(server_default="")
@@ -765,6 +943,19 @@ class AgentMcpCredential(Base):
 
     __tablename__ = "agent_mcp_credentials"
     __table_args__ = (
+        Index(
+            "ix_agent_mcp_credentials_space",
+            "tenant_id",
+            "space_id",
+        ),
+        Index(
+            "uq_agent_mcp_credentials_space_url",
+            "tenant_id",
+            "space_id",
+            "mcp_server_url",
+            unique=True,
+            postgresql_where=text("space_id IS NOT NULL"),
+        ),
         UniqueConstraint(
             "tenant_id",
             "agent_id",
@@ -777,6 +968,11 @@ class AgentMcpCredential(Base):
     tenant_id: Mapped[TenantFK]
     # No FK: agents live in MA, not the local DB (same rationale as UserSkill.agent_name).
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
+    # A workspace key an admin lets into rooms kept apart in Spaces of their own.
+    shared_across_spaces: Mapped[FalseFlag]
     mcp_server_url: Mapped[str]
     encrypted_token: Mapped[bytes]
     created_at: Mapped[TsNow]
@@ -1340,12 +1536,30 @@ class AgentFile(Base):
 
     __tablename__ = "agent_files"
     __table_args__ = (
+        Index(
+            "ix_agent_files_space",
+            "tenant_id",
+            "space_id",
+        ),
+        Index(
+            "uq_agent_files_space_key",
+            "tenant_id",
+            "space_id",
+            "key",
+            unique=True,
+            postgresql_where=text("space_id IS NOT NULL"),
+        ),
         PrimaryKeyConstraint("tenant_id", "agent_id", "key", name="pk_agent_files"),
         CheckConstraint("encoding IN ('plain', 'fernet_v1')", name="ck_agent_files_encoding"),
     )
 
     tenant_id: Mapped[TenantFK]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
+    # A workspace key an admin lets into rooms kept apart in Spaces of their own.
+    shared_across_spaces: Mapped[FalseFlag]
     key: Mapped[str]
     content: Mapped[str]
     encoding: Mapped[str] = mapped_column(server_default="plain")
@@ -1887,6 +2101,29 @@ class ConnectorToken(Base):
 
     __tablename__ = "connector_tokens"
     __table_args__ = (
+        Index(
+            "ix_connector_tokens_space",
+            "tenant_id",
+            "space_id",
+            "account_id",
+        ),
+        Index(
+            "uq_connector_tokens_space_person",
+            "tenant_id",
+            "space_id",
+            "account_id",
+            "server_url",
+            unique=True,
+            postgresql_where=text("account_id IS NOT NULL AND space_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_connector_tokens_space_shared",
+            "tenant_id",
+            "space_id",
+            "server_url",
+            unique=True,
+            postgresql_where=text("account_id IS NULL AND space_id IS NOT NULL"),
+        ),
         CheckConstraint(
             "refresh_owner IN ('ma', 'daimon')", name="ck_connector_tokens_refresh_owner"
         ),
@@ -1915,6 +2152,9 @@ class ConnectorToken(Base):
         ForeignKey("accounts.id", ondelete="CASCADE")
     )
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     server_url: Mapped[str]
     access_token_encrypted: Mapped[bytes]
     refresh_token_encrypted: Mapped[bytes | None]
@@ -2034,6 +2274,9 @@ class CredentialRequest(Base):
     kind: Mapped[str]
     tenant_id: Mapped[TenantFK]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     account_id: Mapped[uuid.UUID]
     target: Mapped[str]
     mcp_server_url: Mapped[str | None]
@@ -2128,6 +2371,9 @@ class McpOAuthFlow(Base):
     tenant_id: Mapped[TenantFK]
     account_id: Mapped[uuid.UUID]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     server_name: Mapped[str]
     mcp_server_url: Mapped[str]
     redirect_uri: Mapped[str]
@@ -3201,6 +3447,8 @@ class TenantGitHubRepo(Base):
     repo_id: Mapped[int] = mapped_column(BigInteger)
     # Null: any agent in the workspace may be granted it. Set: only that agent.
     scope_agent_id: Mapped[uuid.UUID | None]
+    # The Space of `scope_agent_id`, kept in step by the `spaces_stage_a` trigger.
+    scope_space_id: Mapped[uuid.UUID | None]
     owner_id: Mapped[int] = mapped_column(BigInteger)
     installation_id: Mapped[int] = mapped_column(BigInteger)
     repo_full_name: Mapped[str]
@@ -3225,6 +3473,9 @@ class GitHubConnectInvitation(Base):
     requester_label: Mapped[str]
     requester_platform_user_id: Mapped[str | None]
     agent_id: Mapped[uuid.UUID | None]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     agent_name: Mapped[str | None]
     # for it can be checked again when the repos are confirmed.
     agent_ma_id: Mapped[str | None]
@@ -3258,6 +3509,9 @@ class GitHubConnectClickIntent(Base):
     requester_account_id: Mapped[AccountFK]
     requester_platform_user_id: Mapped[str]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     agent_name: Mapped[str]
     agent_ma_id: Mapped[str | None]
     origin_parent_channel_id: Mapped[str]
@@ -3296,6 +3550,9 @@ class GitHubConnectRequest(Base):
     tenant_id: Mapped[TenantFK]
     requester_account_id: Mapped[AccountFK]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     agent_name: Mapped[str]
     requested_at: Mapped[TsNow]
 
@@ -3303,6 +3560,19 @@ class GitHubConnectRequest(Base):
 class AgentGitHubGrant(Base):
     __tablename__ = "agent_github_grants"
     __table_args__ = (
+        Index(
+            "ix_agent_github_grants_space",
+            "tenant_id",
+            "space_id",
+        ),
+        Index(
+            "uq_agent_github_grants_space_repo",
+            "tenant_id",
+            "space_id",
+            "repo_id",
+            unique=True,
+            postgresql_where=text("space_id IS NOT NULL"),
+        ),
         PrimaryKeyConstraint("tenant_id", "agent_id", "repo_id"),
         # Several confirmations may share (tenant_id, repo_id), so grants no
         # longer reference one; the stores remove grants with their repo.
@@ -3317,6 +3587,11 @@ class AgentGitHubGrant(Base):
     # must enforce ceiling_access <= max_access in the same transaction.
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
+    # A workspace key an admin lets into rooms kept apart in Spaces of their own.
+    shared_across_spaces: Mapped[FalseFlag]
     repo_id: Mapped[int] = mapped_column(BigInteger)
     baseline_access: Mapped[str]
     ceiling_access: Mapped[str]
@@ -3343,6 +3618,9 @@ class AgentGitHubGrantRemoval(Base):
     )
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     repo_id: Mapped[int] = mapped_column(BigInteger)
     removed_at: Mapped[TsNow]
 
@@ -3358,6 +3636,9 @@ class AgentGitHubGrantDraft(Base):
     )
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     repo_id: Mapped[int] = mapped_column(BigInteger)
     operation: Mapped[str]
     baseline_access: Mapped[str | None]
@@ -3422,6 +3703,9 @@ class GitHubAccessRequest(Base):
     parent_channel_id: Mapped[str]
     thread_id: Mapped[str]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     ma_agent_id: Mapped[str]
     agent_name: Mapped[str]
     repo_names: Mapped[list[str]] = mapped_column(JSONB)
@@ -3460,6 +3744,9 @@ class GitHubGrantProposal(Base):
     platform: Mapped[str]
     thread_id: Mapped[str]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     repo_name: Mapped[str]
     ability: Mapped[str]
     origin_id: Mapped[uuid.UUID]
@@ -3619,6 +3906,9 @@ class GitHubIssuedToken(Base):
     # Tenant deletion must revoke live installation tokens before this row cascades.
     tenant_id: Mapped[TenantFK]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     session_id: Mapped[str]
     installation_id: Mapped[int] = mapped_column(BigInteger)
     repo_ids: Mapped[list[int]] = mapped_column(ARRAY(BigInteger))
@@ -3689,6 +3979,13 @@ class GitHubAppSessionVault(Base):
     is_mcp: Mapped[FalseFlag]
     agent_id: Mapped[uuid.UUID | None]
     account_id: Mapped[AccountSetNull]
+    # Where the session runs, recorded when it is made, so work outside a turn (a
+    # token refresh) finds its Space: the platform, the room, the thread and whether
+    # the platform called the thread public. NULL on sessions made before.
+    origin_platform: Mapped[str | None]
+    origin_channel_id: Mapped[str | None]
+    origin_thread_id: Mapped[str | None]
+    public_thread: Mapped[FalseFlag]
     repo_urls: Mapped[list[str] | None] = mapped_column(JSONB)
     repo_resource_ids: Mapped[dict[str, str] | None] = mapped_column(JSONB)
     created_at: Mapped[TsNow]

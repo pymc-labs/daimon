@@ -75,6 +75,12 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("routines", "agent_id"),
         # A pending reveal rechecks Secret sharing for the share's agent.
         ("secret_shares", "agent_id"),
+        # The agent whose rows a Space took over, and the listing it was prepared from.
+        # Moved first (`_space_tables_first`), so a row the move re-keys finds its Space.
+        ("space_agents", "agent_uuid"),
+        ("space_agents", "ma_agent_id"),
+        ("space_move_agents", "agent_uuid"),
+        ("space_move_agents", "ma_agent_id"),
         ("spend_allowances", "agent_id"),
         ("task_continuations", "target_ma_agent_id"),
         ("tenant_github_repos", "scope_agent_id"),
@@ -132,6 +138,12 @@ _NOT_ID_COLUMNS: Final = frozenset(
 )
 
 
+def _space_tables_first(column: tuple[str, str]) -> tuple[bool, tuple[str, str]]:
+    """The Space tables move before the rows they key: a Space-keyed table's trigger finds a
+    re-keyed row's Space by its new agent, and finds none if the Space still names the old."""
+    return (not column[0].startswith("space_"), column)
+
+
 def agent_id_columns() -> set[tuple[str, str]]:
     """Every metadata column whose name says it holds an agent id."""
     return {
@@ -168,7 +180,7 @@ async def rekey_agent(
         spellings=(old_id, str(old_uuid)),
         renamed=lambda agent_id: new_id if agent_id == old_id else str(new_uuid),
     )
-    for table_name, column_name in sorted(REKEYED):
+    for table_name, column_name in sorted(REKEYED, key=_space_tables_first):
         table: Table = Base.metadata.tables[table_name]
         column = table.c[column_name]
         if _is_uuid(column):

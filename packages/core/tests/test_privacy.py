@@ -1373,6 +1373,11 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # another admin typed may name the person; it is the workspace's record and
             # stays until the workspace is retired.
             "access_policy_revisions",
+            # An operator's decision before switching Spaces on: `decided_by` is a name
+            # typed by whoever ran the switch, tied to no account or chat user id
+            # (`spaces.record_decision`). It is the workspace's record and goes when the
+            # workspace is retired (tenant_id ON DELETE CASCADE).
+            "space_switch_decisions",
         }
     )
     assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"

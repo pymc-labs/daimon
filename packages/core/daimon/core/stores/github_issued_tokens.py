@@ -12,7 +12,7 @@ from daimon.core.github_app_auth import group_repository_access
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_snapshot import SessionSnapshot, token_scope_parts
-from daimon.core.stores.domain import ThreadSessionRow
+from daimon.core.stores.domain import SessionPlace, ThreadSessionRow
 from daimon.core.stores.github_access import admissible_grant_rows, list_live_grant_repositories
 from daimon.core.stores.github_installation_coverage import installation_covers_repo_sql
 from daimon.core.stores.github_router_sessions import (
@@ -714,7 +714,9 @@ async def register_app_session_vault(
     account_id: uuid.UUID | None = None,
     repo_urls: tuple[str, ...] = (),
     repo_resource_ids: dict[str, str] | None = None,
+    place: SessionPlace | None = None,
 ) -> None:
+    """Record a session's GitHub App vault; `place` is where the session runs, when known."""
     if is_mcp and (not is_unmapped or agent_id is None or account_id is None):
         raise ValueError("MCP app vault requires an unmapped session, agent and requester")
     session.add(
@@ -728,6 +730,7 @@ async def register_app_session_vault(
             account_id=account_id,
             repo_urls=list(repo_urls) if is_mcp else None,
             repo_resource_ids=repo_resource_ids if is_mcp else None,
+            **(place.columns() if place is not None else {}),
         )
     )
     await session.flush()

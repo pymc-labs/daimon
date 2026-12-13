@@ -373,6 +373,26 @@ class RoutineRow(BaseModel):
     updated_at: datetime
 
 
+@dataclass(frozen=True)
+class SessionPlace:
+    """Where a live session runs, recorded when it is made: the platform, the room (a
+    thread's parent, or a DM), the thread, and whether the platform called the thread
+    public. Work outside a turn reads it to find the session's Space."""
+
+    platform: str
+    channel_id: str | None
+    thread_id: str | None = None
+    public_thread: bool = False
+
+    def columns(self) -> dict[str, object]:
+        return {
+            "origin_platform": self.platform,
+            "origin_channel_id": self.channel_id,
+            "origin_thread_id": self.thread_id,
+            "public_thread": self.public_thread,
+        }
+
+
 class ThreadSessionRow(BaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
@@ -411,6 +431,20 @@ class ThreadSessionRow(BaseModel):
     # replacement it governs. None means unanswered, which reads as the
     # default: capture the changes.
     pending_unsaved_work: UnsavedWorkChoice | None = None
+    # Where the session runs (`SessionPlace`); NULL on sessions made before it was kept.
+    origin_platform: str | None = None
+    origin_channel_id: str | None = None
+    origin_thread_id: str | None = None
+    public_thread: bool = False
+
+    @property
+    def place(self) -> SessionPlace | None:
+        """Where the session runs, or None for a session made before it was recorded."""
+        if self.origin_platform is None:
+            return None
+        return SessionPlace(
+            self.origin_platform, self.origin_channel_id, self.origin_thread_id, self.public_thread
+        )
 
 
 class TurnCardIntentRow(BaseModel):
