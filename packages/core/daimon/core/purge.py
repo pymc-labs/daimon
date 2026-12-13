@@ -229,6 +229,8 @@ class PurgeReport(BaseModel):
     access_policy_notes: int = 0
     history: int = 0
     github_user_access: int = 0
+    routine_tool_approvals: int = 0
+    prompt_rewrite_backups: int = 0
 
     def merge(self, other: PurgeReport) -> PurgeReport:
         return PurgeReport.model_validate(

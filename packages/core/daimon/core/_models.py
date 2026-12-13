@@ -676,6 +676,86 @@ class Routine(Base):
     # release still running during a deploy; a later release drops them.
 
 
+class RoutineToolApproval(Base):
+    """An admin's approval for one routine to use one built-in integration tool, while the
+    routine stays at `routine_revision` (`mcp_identity.routine_revision`).
+
+    At most one live approval per routine and tool; approving the routine again marks the
+    earlier one removed. `vendor_account` is the account at the vendor the approved writes
+    act as, pinned at the first one. `imported_from` names the source system's approval it
+    was copied from: a receipt that keeps an import from running twice. Goes with the
+    routine; erasure clears who approved or removed it."""
+
+    __tablename__ = "routine_tool_approvals"
+    __table_args__ = (
+        Index(
+            "uq_routine_tool_approvals_live",
+            "tenant_id",
+            "routine_id",
+            "tool",
+            unique=True,
+            postgresql_where=text("removed_at IS NULL"),
+        ),
+        Index(
+            "uq_routine_tool_approvals_imported",
+            "tenant_id",
+            "imported_from",
+            unique=True,
+            postgresql_where=text("imported_from IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    routine_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("routines.id", ondelete="CASCADE"))
+    tool: Mapped[str]
+    routine_revision: Mapped[str]
+    approved_by_account_id: Mapped[AccountSetNull]
+    approved_at: Mapped[TsNow]
+    vendor_account: Mapped[str | None]
+    imported_from: Mapped[str | None]
+    removed_at: Mapped[datetime | None]
+    removed_by_account_id: Mapped[AccountSetNull]
+
+
+class PromptRewriteBackup(Base):
+    """One place the rewording step changes (a routine's prompt, an agent's instructions, a
+    memory note): its text before and after, what undoing it needs and how far it got. One
+    run's rows share `run_id`, in `position` order. `owner_account_id` is the person whose
+    text it is, when it is one person's; the row goes with their account."""
+
+    __tablename__ = "prompt_rewrite_backups"
+    __table_args__ = (
+        PrimaryKeyConstraint("run_id", "position", name="pk_prompt_rewrite_backups"),
+        UniqueConstraint("run_id", "place", name="uq_prompt_rewrite_backups_place"),
+        CheckConstraint("position >= 0", name="ck_prompt_rewrite_backups_position"),
+        CheckConstraint(
+            "status IN ('planned', 'written', 'undone', 'kept')",
+            name="ck_prompt_rewrite_backups_status",
+        ),
+        Index("ix_prompt_rewrite_backups_tenant_made_at", "tenant_id", "made_at"),
+        Index(
+            "ix_prompt_rewrite_backups_owner",
+            "owner_account_id",
+            postgresql_where=text("owner_account_id IS NOT NULL"),
+        ),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    run_id: Mapped[uuid.UUID]
+    position: Mapped[int]
+    place: Mapped[str]
+    before_text: Mapped[str]
+    after_text: Mapped[str]
+    undo_facts: Mapped[dict[str, Any]] = mapped_column(server_default=text("'{}'::jsonb"))
+    status: Mapped[str] = mapped_column(server_default="planned")
+    owner_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE")
+    )
+    made_at: Mapped[TsNow]
+    updated_at: Mapped[TsNow]
+
+
 class ThreadSession(Base):
     __tablename__ = "thread_sessions"
     __table_args__ = (
