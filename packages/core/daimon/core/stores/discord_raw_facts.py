@@ -5,7 +5,8 @@ by Discord's own rule. They belong to a `DiscordAudienceState` generation: the w
 the whole set with `replace_raw_facts` in the same transaction as `publish_facts`, passing the
 generation it returned, and may then apply Discord's single changes (`put_members`,
 `drop_members`, `put_channels`, `drop_channels`, `put_roles`, `drop_roles`) until the next
-whole set. A reader trusts them only while the state is complete, fresh, and of the same
+whole set. A writer that lost a single change marks the set stale (`stale_raw_facts`).
+A reader trusts them only while the state is complete, fresh, and of the same
 generation (`StoredRawFacts.usable`); anything else reads as stale, and stale is no Space.
 
 Every writer runs in the caller's session and transaction, and each commits whole. The read
@@ -230,6 +231,21 @@ async def replace_raw_facts(
     await _insert(session, DiscordChannelFacts, _channel_rows(tenant_id, facts.channels))
     await _insert(session, DiscordOverwriteFacts, _overwrite_rows(tenant_id, facts.channels))
     await _insert(session, DiscordMemberFacts, _member_rows(tenant_id, facts.members))
+
+
+async def stale_raw_facts(session: AsyncSession, *, tenant_id: uuid.UUID, generation: int) -> bool:
+    """Make the server's raw facts read as stale until the next whole set, unless a newer
+    whole set replaced the one written for `generation` meanwhile: for a writer that lost a
+    single change, so facts it knows are behind are never trusted. They stay stale whatever
+    renews the audience state, since no state generation is 0. Whether they were marked."""
+    done = await session.execute(
+        update(DiscordGuildFacts)
+        .where(DiscordGuildFacts.tenant_id == tenant_id)
+        .where(DiscordGuildFacts.generation == generation)
+        .values(generation=0)
+        .returning(DiscordGuildFacts.tenant_id)
+    )
+    return done.first() is not None
 
 
 async def put_members(

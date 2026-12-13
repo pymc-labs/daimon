@@ -141,6 +141,29 @@ async def test_facts_are_usable_only_while_complete_fresh_and_of_the_current_gen
     assert not (await _read(sessions, tenant)).usable(soon), "marked unknown"
 
 
+async def test_a_set_marked_stale_stays_stale_until_the_next_whole_set(
+    sessions: Sessions, tenant: uuid.UUID
+) -> None:
+    """A writer that lost a single change: renewing the state does not bring trust back,
+    and a mark meant for an older set leaves a newer one alone."""
+    soon = NOW + timedelta(minutes=1)
+    old = await _publish(sessions, tenant)
+    new = await _publish(sessions, tenant)
+    async with sessions.begin() as s:
+        assert not await store.stale_raw_facts(s, tenant_id=tenant, generation=old)
+    assert (await _read(sessions, tenant)).usable(soon), "a newer set is not marked"
+    async with sessions.begin() as s:
+        assert await store.stale_raw_facts(s, tenant_id=tenant, generation=new)
+        assert await audience_facts.renew_fresh_until(
+            s, tenant_id=tenant, generation=new, fresh_until=NOW + timedelta(minutes=3), now=NOW
+        )
+    stale = await _read(sessions, tenant)
+    assert stale.facts == _sorted(FACTS), "kept, only distrusted"
+    assert not stale.usable(soon), "renewal does not restore trust"
+    await _publish(sessions, tenant)
+    assert (await _read(sessions, tenant)).usable(soon), "a whole set does"
+
+
 async def test_single_changes_apply_on_top_of_the_whole_set(
     sessions: Sessions, tenant: uuid.UUID
 ) -> None:
