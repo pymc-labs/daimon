@@ -443,5 +443,6 @@ def test_only_the_operator_cli_rewords_and_only_the_reword_keeps_the_owner() -> 
         "core/daimon/core/stores/routines.py:operator_reword_routine"
     }
     assert _calls("operator_reword_routine", rewords) == {
-        "adapters/cli/daimon/adapters/cli/commands/routines.py:run_reword"
+        "adapters/cli/daimon/adapters/cli/commands/cutover/reword.py:_reword_routine",
+        "adapters/cli/daimon/adapters/cli/commands/routines.py:run_reword",
     }
