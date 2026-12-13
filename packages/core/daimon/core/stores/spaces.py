@@ -111,7 +111,9 @@ async def record_decision(
     target_space_id: uuid.UUID | None,
     decided_by: str,
 ) -> None:
-    """An operator's decision on one difference the check found; a later one replaces it."""
+    """An operator's decision on one difference the check found; a later one replaces it.
+    `decided_by` is a name the operator typed, never an account or chat user id: erasure
+    leaves it, and it goes when the workspace is retired."""
     values = {
         "decision": decision,
         "target_space_id": target_space_id,
