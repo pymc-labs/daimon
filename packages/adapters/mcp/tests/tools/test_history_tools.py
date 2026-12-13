@@ -1,0 +1,581 @@
+"""The history tools (`tools/history`): one contract for every tool, checked against every
+tool the pack registers, and each check `begin` makes, in its order.
+
+Found from the code: the pack's tools are exactly `HISTORY_SEARCH_TOOLS`, each read-only,
+each starting with `_host.begin` with its own name, and each answering with the host's
+result, marked as other people's text. Through the real server, Off and Report only offer
+no history tool and refuse each call before any of its code runs. What is read where is
+`daimon.core.history_search`'s, tested with the store in `core/tests/test_history_search.py`.
+"""
+
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import typing
+import uuid
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import httpx
+import pytest
+from daimon.adapters.mcp.history_connections import HistoryConnections, Waits
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools import history
+from daimon.adapters.mcp.tools.history import _host, chat
+from daimon.core import history_search, private_answer
+from daimon.core.call_place import CallPlace
+from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.features.tool_gate import gated_tools
+from daimon.core.history_search import Asking, Filters, Found, Message
+from daimon.core.private_answer import Withheld
+from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.platform_names import KnownName
+from daimon.testing.factories import make_tenant
+from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AccessToken
+from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from fastmcp.tools import FunctionTool, Tool
+from pydantic import HttpUrl, PostgresDsn, SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+PACK = Path(history.__file__).parent
+SERVER, ROOM, THREAD = "700000000000000001", "720000000000000001", "720000000000000004"
+KEY = f"discord:{SERVER}:"
+SENT = dt.datetime(2026, 12, 1, 9, 30, tzinfo=dt.UTC)
+
+
+async def _pack_tools() -> dict[str, Tool]:
+    mcp = FastMCP("pack")
+    history.register_tools(mcp, cast(McpRuntime, SimpleNamespace(session_factory=None)))
+    return {t.name: t for t in await mcp.local_provider.list_tools()}
+
+
+def _tool_functions() -> list[tuple[Path, ast.AsyncFunctionDef]]:
+    found: list[tuple[Path, ast.AsyncFunctionDef]] = []
+    for path in sorted(PACK.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.AsyncFunctionDef) and any(
+                isinstance(d, ast.Call) and ast.unparse(d.func) == "mcp.tool"
+                for d in node.decorator_list
+            ):
+                found.append((path, node))
+    return found
+
+
+def _first_await(node: ast.AsyncFunctionDef) -> ast.Call | None:
+    awaits = [n for n in ast.walk(node) if isinstance(n, ast.Await)]
+    first = min(awaits, key=lambda n: (n.lineno, n.col_offset), default=None)
+    return first.value if first is not None and isinstance(first.value, ast.Call) else None
+
+
+async def test_the_pack_registers_exactly_the_switch_s_tools_each_a_read() -> None:
+    tools = await _pack_tools()
+    assert set(tools) == HISTORY_SEARCH_TOOLS
+    assert gated_tools(("history_search",)) >= HISTORY_SEARCH_TOOLS, "Off hides every one"
+    for name, tool in tools.items():
+        hints = tool.annotations
+        assert hints is not None and hints.readOnlyHint is True, name
+        assert hints.destructiveHint is False, name
+
+
+def test_every_tool_s_first_step_is_begin_with_its_own_name() -> None:
+    functions = _tool_functions()
+    assert {f.name for _, f in functions} == HISTORY_SEARCH_TOOLS
+    for path, function in functions:
+        first = _first_await(function)
+        assert first is not None and ast.unparse(first.func) == "_host.begin", (path, function.name)  # fmt: skip
+        name = first.args[2]
+        assert isinstance(name, ast.Constant) and name.value == function.name, (path, function.name)  # fmt: skip
+
+
+async def test_every_tool_answers_through_the_host_s_result_with_the_untrusted_marker() -> None:
+    tools = await _pack_tools()
+    for path, function in _tool_functions():
+        tool = cast(FunctionTool, tools[function.name])
+        answer = typing.get_type_hints(tool.fn)["return"]
+        assert isinstance(answer, type) and issubclass(answer, _host.Answer), function.name
+        props = (tool.output_schema or {}).get("properties", {})
+        assert props.get("trust", {}).get("default") == "untrusted", function.name
+        returns = [n for n in ast.walk(function) if isinstance(n, ast.Return)]
+        assert returns, (path, function.name)
+        for node in returns:
+            built = node.value
+            assert isinstance(built, ast.Call) and ast.unparse(built.func) == answer.__name__, (
+                path,
+                function.name,
+                ast.unparse(node),
+            )
+
+
+# --- begin's checks, in order -----------------------------------------------------------
+
+
+def _runtime(sessions: async_sessionmaker[AsyncSession], *, reader: bool = True) -> McpRuntime:
+    settings = Settings(
+        database=DatabaseSettings(
+            url=PostgresDsn("postgresql+asyncpg://u:p@h/d"),
+            reader_url=SecretStr("postgresql+asyncpg://reader:p@h/d") if reader else None,
+        ),
+        anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+    )
+    return cast(
+        McpRuntime,
+        SimpleNamespace(session_factory=sessions, settings=settings, history=HistoryConnections()),
+    )
+
+
+async def _switch(
+    sessions: async_sessionmaker[AsyncSession], tenant: uuid.UUID, value: str
+) -> None:
+    async with sessions() as session, session.begin():
+        await set_feature_value(
+            session, tenant_id=tenant, target=FeatureTarget("workspace"),
+            key="history_search", value=value, set_by=None, surface="cli",
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("value", ["off", "shadow"])
+async def test_below_on_begin_refuses_before_anything_else(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+) -> None:
+    tenant = (await make_tenant(db_session)).id
+    await db_session.commit()
+    await _switch(db_session_factory, tenant, value)
+
+    async def auth(_: object) -> Any:
+        return SimpleNamespace(tenant_id=tenant)
+
+    async def never(*_: object) -> Any:
+        raise AssertionError("placed a call below On")
+
+    monkeypatch.setattr(_host, "_auth", auth)
+    monkeypatch.setattr(_host, "call_place", never)
+    with pytest.raises(ToolError, match="turned off here"):
+        await _host.begin(_runtime(db_session_factory), cast(Any, None), "search_history")
+
+
+async def test_on_begin_needs_the_reader_login_then_a_known_place(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = (await make_tenant(db_session)).id
+    await db_session.commit()
+    await _switch(db_session_factory, tenant, "on")
+    places = [CallPlace.unknown(tenant, "discord"), _place(tenant)]
+
+    async def auth(_: object) -> Any:
+        return SimpleNamespace(tenant_id=tenant)
+
+    async def call_place(*_: object) -> CallPlace:
+        return places.pop(0)
+
+    monkeypatch.setattr(_host, "_auth", auth)
+    monkeypatch.setattr(_host, "call_place", call_place)
+    with pytest.raises(ToolError, match="isn't set up"):
+        await _host.begin(_runtime(db_session_factory, reader=False), cast(Any, None), "search_history")  # fmt: skip
+    with pytest.raises(ToolError, match="couldn't tell where"):
+        await _host.begin(_runtime(db_session_factory), cast(Any, None), "search_history")
+    ask = await _host.begin(_runtime(db_session_factory), cast(Any, None), "get_history_item")
+    assert (ask.place, ask.tool, ask.check) == (_place(tenant), "get_history_item", None)
+    assert (ask.within, ask.checks) == (dt.timedelta(minutes=30), 10)
+    with pytest.raises(RuntimeError, match="HISTORY_SEARCH_TOOLS"):
+        await _host.begin(_runtime(db_session_factory), cast(Any, None), "not_a_history_tool")
+
+
+async def test_content_held_back_is_said_and_nothing_offers_a_private_answer_yet(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """As shipped, the private answer offer keeps no record (`WITHHELD` is unset): held
+    back content is said in one sentence, without error, and no text offers what can't be
+    given yet."""
+    tenant = (await make_tenant(db_session)).id
+    await db_session.commit()
+    await _switch(db_session_factory, tenant, "on")
+    place = _place(tenant)
+    assert private_answer.WITHHELD is None
+    assert await _host.held_back(_runtime(db_session_factory), place) == _host.HELD_BACK
+    note = Withheld(tenant, "discord", ROOM, "730000000000000001")
+    async with db_session_factory() as session:
+        assert not await private_answer.content_withheld(session, note)
+    texts = [v for v in vars(chat).values() if isinstance(v, str)] + [_host.HELD_BACK]
+    assert not [t for t in texts if "private" in t.casefold()]
+
+
+# --- what a tool returns -----------------------------------------------------------------
+
+
+def _place(tenant: uuid.UUID) -> CallPlace:
+    return CallPlace(tenant, "turn", "discord", "channel", None, "730000000000000001", ROOM)
+
+
+def _message(msg_id: str, *, matched: bool = True, room: str = ROOM, **kw: Any) -> Message:
+    return Message(
+        window=uuid.UUID(int=int(room[-1])),
+        id=msg_id,
+        unit=KEY + ROOM,
+        room=KEY + room,
+        thread=KEY + room if room != ROOM else None,
+        sent_at=SENT + dt.timedelta(minutes=int(msg_id)),
+        author=kw.pop("author", "730000000000000002"),
+        bot=kw.pop("bot", False),
+        text=kw.pop("text", f"launch note {msg_id}"),
+        edited_at=None,
+        files=kw.pop("files", ()),
+        matched=matched,
+    )
+
+
+async def _call(
+    monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, Any], found: Found
+) -> Any:
+    """Call `tool` with `begin` and the read faked, and its result as the client reads it."""
+    tenant = uuid.uuid4()
+    asked: list[tuple[str, Any]] = []
+
+    async def begin(_runtime: object, _ctx: object, name: str) -> Asking:
+        return Asking(cast(Any, _Sessions()), cast(Any, None), _place(tenant), name, None, dt.timedelta(1), 0)  # fmt: skip
+
+    async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Found:
+        asked.append((query, (filters, limit)))
+        return found
+
+    async def open_window(ask: Asking, window: uuid.UUID, *, after: str | None = None) -> Found:
+        asked.append(("open", (window, after)))
+        return found
+
+    async def held_back(_runtime: object, _place: CallPlace) -> str:
+        return _host.HELD_BACK
+
+    async def users(*_: object, **__: object) -> dict[str, KnownName]:
+        return {"730000000000000002": KnownName("Ben", "ben")}
+
+    async def rooms(*_: object, **__: object) -> dict[str, str]:
+        return {ROOM: "general", THREAD: "launch plan"}
+
+    monkeypatch.setattr(_host, "begin", begin)
+    monkeypatch.setattr(_host, "held_back", held_back)
+    monkeypatch.setattr(history_search, "search", search)
+    monkeypatch.setattr(history_search, "open_window", open_window)
+    monkeypatch.setattr(chat, "get_user_names", users)
+    monkeypatch.setattr(chat, "get_channel_names", rooms)
+    mcp = FastMCP("pack")
+    history.register_tools(mcp, cast(McpRuntime, SimpleNamespace(session_factory=None)))
+    async with Client(mcp) as client:
+        result = await client.call_tool(tool, arguments)
+    return result.structured_content, asked
+
+
+class _Sessions:
+    def __call__(self) -> _Sessions:
+        return self
+
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
+async def test_a_search_names_people_and_rooms_and_says_what_was_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found = Found(
+        windows=(
+            (_message("1"), _message("2", matched=False), _message("3", bot=True, author="9")),
+            (_message("4", room=THREAD, files=("plan.pdf",)),),
+        ),
+        held_back=True,
+        unconfirmed=True,
+    )
+    answer, asked = await _call(
+        monkeypatch,
+        "search_history",
+        {"query": "launch", "since": "2026-12-01", "limit": 99},
+        found,
+    )
+    assert asked == [("launch", (Filters(since=SENT.replace(hour=0, minute=0)), 20))]
+    assert answer["trust"] == "untrusted"
+    first, second = answer["results"]
+    assert [m["text"] for m in first["messages"]] == ["launch note 1", "launch note 3"]
+    assert [m["who"] for m in first["messages"]] == ["Ben", "someone (an app)"]
+    assert first["where"] == "#general" and first["item"] == str(uuid.UUID(int=1))
+    assert first["messages"][0]["link"] == f"https://discord.com/channels/{SERVER}/{ROOM}/1"
+    assert first["messages"][0]["when"] == "2026-12-01 09:31 UTC"
+    assert second["where"] == "#general, thread launch plan"
+    assert second["messages"][0]["files"] == ["plan.pdf"]
+    assert answer["held_back"] == _host.HELD_BACK
+    assert answer["note"] == chat.UNCONFIRMED
+
+
+async def test_nothing_found_or_still_copying_is_said_in_plain_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer, _ = await _call(monkeypatch, "search_history", {"query": "x"}, Found(waiting=True))
+    assert answer["results"] == [] and answer["held_back"] is None
+    assert answer["note"] == f"{chat.NOTHING_FOUND} {chat.WAITING}"
+    item = str(uuid.UUID(int=7))
+    answer, asked = await _call(monkeypatch, "get_history_item", {"item": item}, Found())
+    assert asked == [("open", (uuid.UUID(int=7), None))] and answer["note"] == chat.NOT_SHOWN
+    with pytest.raises(ToolError, match="isn't one Daimon gave"):
+        await _call(monkeypatch, "get_history_item", {"item": "general"}, Found())
+    with pytest.raises(ToolError, match="must be a date"):
+        await _call(monkeypatch, "search_history", {"query": "x", "until": "friday"}, Found())
+
+
+async def test_opening_an_item_shows_every_message_whole_and_a_long_one_in_parts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A search cuts a long message short; opening its item shows it whole. A part that
+    goes on gives `more`, which opens the next part where it ended; a bad one is refused.
+    (Where a part ends is the core's: `test_history_search.py`, with the store.)"""
+    long = "word " * 400
+    found = Found(windows=((_message("1", text=long), _message("2", matched=False)),))
+    item = str(uuid.UUID(int=1))
+    answer, _ = await _call(monkeypatch, "search_history", {"query": "launch"}, found)
+    assert len(answer["results"][0]["messages"][0]["text"]) == chat.TEXT_CHARS
+    answer, asked = await _call(monkeypatch, "get_history_item", {"item": item}, found)
+    assert [m["text"] for m in answer["results"][0]["messages"]] == [long, "launch note 2"]
+    assert answer["note"] is None and answer["more"] is None
+    assert asked == [("open", (uuid.UUID(int=1), None))]
+
+    part = replace(found, more_after="2")
+    answer, _ = await _call(monkeypatch, "get_history_item", {"item": item}, part)
+    assert answer["more"] == f"{item}/2" and answer["note"] == chat.MORE
+    _, asked = await _call(monkeypatch, "get_history_item", {"item": answer["more"]}, found)
+    assert asked == [("open", (uuid.UUID(int=1), "2"))]
+    with pytest.raises(ToolError, match="isn't one Daimon gave"):
+        await _call(monkeypatch, "get_history_item", {"item": f"{item}/later"}, found)
+
+
+# --- Discord as it is now ------------------------------------------------------------------
+
+
+def _discord(*replies: httpx.Response) -> tuple[list[httpx.Request], httpx.AsyncClient]:
+    seen: list[httpx.Request] = []
+    queue = list(replies)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return queue.pop(0)
+
+    return seen, httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+
+async def test_discord_s_messages_are_read_after_an_id_and_each_refusal_is_told_apart() -> None:
+    seen, client = _discord(
+        httpx.Response(
+            200,
+            json=[
+                {"id": "11", "edited_timestamp": None},
+                {"id": "12", "edited_timestamp": "2026-12-01T09:30:00.123000+00:00"},
+            ],
+        ),
+        httpx.Response(403, json={"code": 50001}),
+        httpx.Response(404, json={"code": 10003}),
+        httpx.Response(500),
+        httpx.Response(200, json={"not": "a list"}),
+    )
+    check = _host.DiscordMessages("bot-token", client=client, waits=Waits())
+    assert await check(ROOM, "10") == [
+        ("11", None),
+        ("12", dt.datetime(2026, 12, 1, 9, 30, 0, 123000, tzinfo=dt.UTC)),
+    ]
+    assert [await check(ROOM, "10") for _ in range(4)] == ["denied", "denied", "failed", "failed"]
+    assert seen[0].url.path == f"/api/v10/channels/{ROOM}/messages"
+    assert dict(seen[0].url.params) == {"after": "10", "limit": "100"}
+    assert seen[0].headers["Authorization"] == "Bot bot-token"
+
+
+async def test_discord_s_waits_hold_for_every_check_of_the_bot_in_the_application() -> None:
+    """A 429 for a channel holds that channel for its `retry_after`; a global one holds
+    every channel; a used-up allowance holds its channel until it resets. Each held check
+    answers "limited" without asking, for every check of the same bot sharing the waits,
+    and only for that bot."""
+    now = [1000.0]
+    waits = Waits()
+    seen, client = _discord(
+        httpx.Response(429, json={"retry_after": 2.5, "global": False}),
+        httpx.Response(200, json=[], headers={"X-RateLimit-Remaining": "0",
+                                              "X-RateLimit-Reset-After": "1"}),
+        httpx.Response(429, json={"retry_after": 30, "global": True}),
+        httpx.Response(200, json=[]),
+    )  # fmt: skip
+    one = _host.DiscordMessages("bot-token", client=client, waits=waits, clock=lambda: now[0])
+    other = _host.DiscordMessages("bot-token", client=client, waits=waits, clock=lambda: now[0])
+    assert await one(ROOM, "1") == "limited"
+    assert await other(ROOM, "1") == "limited", "another call of the same bot waits too"
+    assert await other(THREAD, "1") == [], "another channel does not"
+    assert await one(THREAD, "1") == "limited", "its allowance is used up"
+    now[0] += 3
+    assert await one(ROOM, "1") == "limited"
+    assert len(seen) == 3
+    assert await other(THREAD, "1") == "limited", "a global wait holds every channel"
+    another = _host.DiscordMessages("another-bot", client=client, waits=waits)
+    assert await another(ROOM, "1") == []
+    assert len(seen) == 4
+
+
+def test_expired_waits_go_and_a_full_table_folds_without_dropping_an_active_wait() -> None:
+    waits = Waits(kept=3)
+    waits.hold("bot", "1", until=10.0, now=0.0)
+    waits.hold("bot", "2", until=50.0, now=0.0)
+    assert waits.until("bot", "1", now=20.0) <= 20.0 and len(waits) == 1, "expired, gone"
+    for channel in ("3", "4", "5"):
+        waits.hold("bot", channel, until=40.0, now=20.0)
+    assert len(waits) == 1, "past the bound, the bot's waits fold into one"
+    assert waits.until("bot", "9", now=30.0) == 50.0, "the latest wait holds every channel"
+    waits.hold("other", "1", until=25.0, now=30.0)
+    assert waits.until("other", "1", now=30.0) <= 30.0, "a wait already over is kept nowhere"
+
+
+async def test_the_application_s_lifespan_closes_the_history_connections_and_a_new_one_reopens(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[HistoryConnections] = []
+
+    def track() -> HistoryConnections:
+        built.append(HistoryConnections())
+        return built[-1]
+
+    monkeypatch.setattr("daimon.adapters.mcp.server.HistoryConnections", track)
+    mcp = _server(db_session_factory)
+    (history,) = built
+    opened: list[tuple[httpx.AsyncClient, Any]] = []
+    for _ in range(2):
+        async with mcp._lifespan_manager():  # pyright: ignore[reportPrivateUsage]
+            opened.append((history.client(), history.engine("postgresql+asyncpg://r:p@h/d")))
+            assert history.client() is opened[-1][0], "one client while it runs"
+        assert opened[-1][0].is_closed
+        assert history._client is None and history._engines == {}  # pyright: ignore[reportPrivateUsage]
+    assert opened[0][0] is not opened[1][0] and opened[0][1] is not opened[1][1]
+
+
+@pytest.mark.parametrize("scheme", ["postgresql", "postgres", "postgresql+asyncpg"])
+def test_each_reader_url_the_settings_accept_builds_an_engine(scheme: str) -> None:
+    url = SecretStr(f"{scheme}://reader:p@h/d")
+    history = HistoryConnections()
+    runtime = cast(McpRuntime, SimpleNamespace(history=history, settings=Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d"), reader_url=url),
+        anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+    )))  # fmt: skip
+    assert _host.reader(runtime) is not None
+    (engine,) = history._engines.values()  # pyright: ignore[reportPrivateUsage]
+    assert engine.dialect.driver == "asyncpg"
+    with pytest.raises(ValueError, match="must be a postgresql"):
+        DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d"), reader_url=SecretStr("mysql://r:p@h/d"))  # fmt: skip
+
+
+# --- the real server -----------------------------------------------------------------------
+
+
+def _server(sessionmaker: async_sessionmaker[AsyncSession]) -> FastMCP:
+    app = create_mcp_app(
+        settings=Settings(
+            database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+            anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+            mcp=McpSettings(
+                legacy_token_cutoff=dt.datetime.now(dt.UTC) + dt.timedelta(hours=1),
+                jwt_secret=SecretStr("a" * 32),
+                public_url=HttpUrl("https://x/mcp"),
+            ),
+        ),
+        sessionmaker=sessionmaker,
+        auth=StaticTokenVerifier(tokens={}),
+    )
+    return app.state.mcp
+
+
+async def test_off_and_report_only_offer_no_history_tool_and_run_none_of_its_code(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through the real server: Off and Report only neither list nor find a history tool,
+    and the gate refuses each call before `begin`. On offers them, and each call reaches
+    its tool, which says the search isn't set up on a Daimon with no reader login."""
+    began: list[str] = []
+    real_begin = _host.begin
+
+    async def begin(*args: Any, **kwargs: Any) -> Any:
+        began.append(args[2])
+        return await real_begin(*args, **kwargs)
+
+    monkeypatch.setattr(_host, "begin", begin)
+    tenant = (await make_tenant(db_session)).id
+    await db_session.commit()
+    token = AccessToken(
+        token="t", client_id="c", scopes=[],
+        claims={"sub": str(uuid.uuid4()), "role": "user", "tenant_id": str(tenant), "platform": "cli"},
+    )  # fmt: skip
+    monkeypatch.setattr(
+        "daimon.adapters.mcp.middleware.mcp_identity.get_access_token", lambda: token
+    )
+    arguments = {"search_history": {"query": "launch"}, "get_history_item": {"item": "x"}}
+    listed: dict[str, set[str]] = {}
+    refusals: dict[str, set[str]] = {}
+    async with Client(_server(db_session_factory)) as client:
+        for value in ("off", "shadow", "on"):
+            if value != "off":
+                await _switch(db_session_factory, tenant, value)
+            found = await client.call_tool("search_tools", {"query": "search history item"})
+            shown = {t.name for t in await client.list_tools()} | {
+                name for name in HISTORY_SEARCH_TOOLS if name in str(found.content)
+            }
+            listed[value] = shown & HISTORY_SEARCH_TOOLS
+            refusals[value] = set()
+            for name in sorted(HISTORY_SEARCH_TOOLS):
+                try:
+                    await client.call_tool(name, arguments[name])
+                except ToolError as exc:
+                    refusals[value].add(str(exc))
+            if value != "on":
+                assert began == [], f"{value}: a tool's code ran"
+    assert listed == {"off": set(), "shadow": set(), "on": set(HISTORY_SEARCH_TOOLS)}
+    for value in ("off", "shadow"):
+        assert all("is turned off here" in r for r in refusals[value]), refusals[value]
+    assert began == sorted(HISTORY_SEARCH_TOOLS), "On, each call reaches its tool"
+    assert refusals["on"] == {_host.NOT_SET_UP}
+
+
+async def test_a_room_and_a_person_are_named_as_people_say_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A room by its name or a mention, a person by their name or a mention. A room name
+    that matches none finds nothing, never saying which rooms exist; a person's name that
+    matches several asks which."""
+
+    async def channels(*_: object, **__: object) -> list[Any]:
+        return [SimpleNamespace(channel_id=ROOM, name="general")]
+
+    async def people(*_: object, query: str, **__: object) -> dict[str, KnownName]:
+        found = {"730000000000000002": KnownName("Ben"), "730000000000000005": KnownName("Bena")}
+        return {i: n for i, n in found.items() if query.casefold() in (n.label or "").casefold()}
+
+    monkeypatch.setattr(chat, "list_channel_names", channels)
+    monkeypatch.setattr(chat, "search_user_names", people)
+    for given, rooms in (("#General", (ROOM,)), (f"<#{THREAD}>", (THREAD,)), ("secret", ("",))):
+        _, asked = await _call(
+            monkeypatch, "search_history", {"query": "x", "room": given}, Found()
+        )
+        assert asked[0][1][0].room == rooms, given
+    _, asked = await _call(monkeypatch, "search_history", {"query": "x", "person": "@Ben"}, Found())
+    assert asked[0][1][0].author == "730000000000000002", "an exact name wins"
+    _, asked = await _call(
+        monkeypatch, "search_history", {"query": "x", "person": "<@42>"}, Found()
+    )
+    assert asked[0][1][0].author == "42"
+    with pytest.raises(ToolError, match="More than one person matches Be: Ben, Bena"):
+        await _call(monkeypatch, "search_history", {"query": "x", "person": "Be"}, Found())
+    with pytest.raises(ToolError, match="doesn't know anyone called Cy"):
+        await _call(monkeypatch, "search_history", {"query": "x", "person": "Cy"}, Found())

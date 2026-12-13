@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.adapters.mcp.history_connections import HistoryConnections
 from daimon.adapters.mcp.slack_http import SlackHttpSession
 from daimon.adapters.mcp.tools.microsoft._access import MicrosoftGraph
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
@@ -73,6 +74,8 @@ class McpRuntime:
     resolver_cache: ResolverCache = field(default_factory=new_resolver_cache)
     # None (tests) lets slack_sdk open a throwaway session per call.
     slack_http: SlackHttpSession | None = field(default=None)
+    # The history tools' reader engine and Discord client; the app's lifespan closes them.
+    history: HistoryConnections = field(default_factory=HistoryConnections)
 
     # The explicit operator deployment capability for OpenAI agents. None (the
     # default) keeps every tool on its existing Anthropic path.

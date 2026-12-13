@@ -60,6 +60,7 @@ from structlog.testing import capture_logs
 STORE = load_migration("history_store")
 CHAT = load_migration("history_chat_copy")
 UPKEEP = load_migration("history_chat_upkeep")
+SEARCH = load_migration("history_search")
 GUILD = "800000000000000001"
 BOT = "900000000000000001"
 START = datetime(2026, 3, 2, 9, 0, tzinfo=UTC)
@@ -407,6 +408,7 @@ async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
         await conn.run_sync(_run(lambda: STORE.install(schema, roles)))
         await conn.run_sync(_run(lambda: CHAT.install(schema, roles)))
         await conn.run_sync(_run(lambda: UPKEEP.install(schema, roles)))
+        await conn.run_sync(_run(lambda: SEARCH.install(schema, roles)))
     url = db_committing_engine.url.render_as_string(hide_password=False)
     writer = writer_engine(url)
     _on_connect(writer, f'SET ROLE "{roles.sync_writer}"')
@@ -812,6 +814,15 @@ async def test_a_recent_edit_or_deletion_is_seen_in_the_next_pass(world: World) 
     _no_board(world)
     worker = world.worker(recheck_pages=5, at=START + timedelta(hours=12))
     await worker.pass_once()
+    # Each page read whole is recorded with when it was asked for, so search shows these
+    # messages without asking Discord again for as long as its bound allows.
+    unread = (
+        "SELECT count(*) FROM {s}.messages m WHERE NOT EXISTS (SELECT 1 FROM {s}.seen r"
+        " WHERE r.room = m.room AND m.id::numeric > r.after"
+        " AND (r.through IS NULL OR m.id::numeric <= r.through))"
+    )
+    assert await world.rows(unread) == [(0,)]
+    assert await world.rows("SELECT DISTINCT at FROM {s}.seen") == [(START + timedelta(hours=12),)]
     general, launch = world.fake.ids(GENERAL), world.fake.ids(PUBLIC)[0]
     world.fake.edit(GENERAL, general[149], "the fixed plan")
     kept = world.fake.messages[GENERAL][119]

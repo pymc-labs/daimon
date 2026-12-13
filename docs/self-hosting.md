@@ -99,8 +99,8 @@ Add `--build` to either command only if you build from source. See
 ## Copy Discord chat for history search
 
 The `history_sync` service copies Discord chat into Daimon's own history store. It copies a
-server only while Spaces or the history search is Report only or On for it. Nobody can
-search the copy yet.
+server only while Spaces or the history search is Report only or On for it. People search
+the copy only while the history search is On, through the MCP service's own login.
 
 It copies text and announcement rooms the bot can read, with their public threads and
 forum posts, archived ones included. It skips private threads, voice rooms and rooms the
@@ -141,8 +141,20 @@ back.
    docker compose --profile history up -d
    ```
 
-Without that setting the service logs `history_sync.off` and copies nothing. The pass
-limits are
+5. Set [`DAIMON_DATABASE__READER_URL`](configuration.md#daimon_database__reader_url) on the
+   MCP service to the `reader` login, and restart it.
+
+Without the first setting the service logs `history_sync.off` and copies nothing. Without
+the second, a search says it isn't set up and the MCP service logs `history_search.off`.
+
+Search shows a copied message only while the copy was read again from Discord recently
+([`DAIMON_HISTORY_SEARCH__SEEN_WITHIN_MINUTES`](configuration.md#daimon_history_search__seen_within_minutes)).
+It checks an older one with Discord first, within a few reads
+([`DAIMON_HISTORY_SEARCH__DISCORD_CHECKS_PER_CALL`](configuration.md#daimon_history_search__discord_checks_per_call))
+and seconds
+([`DAIMON_HISTORY_SEARCH__DISCORD_CHECK_SECONDS`](configuration.md#daimon_history_search__discord_check_seconds))
+per search. It leaves the message out if it is gone, changed or can't be checked, and leaves
+out a whole room that Discord refuses. The pass limits are
 [`DAIMON_HISTORY_SYNC__ROOM_PAGES_PER_PASS`](configuration.md#daimon_history_sync__room_pages_per_pass)
 and
 [`DAIMON_HISTORY_SYNC__WORKSPACE_PAGES_PER_PASS`](configuration.md#daimon_history_sync__workspace_pages_per_pass).

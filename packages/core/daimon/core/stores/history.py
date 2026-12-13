@@ -10,11 +10,13 @@ A database with no store, or a store without its message table, holds nothing to
 one with the table but not these functions is behind this release, and both calls raise
 (`HistoryStoreBehind`) rather than skip what it holds.
 
-Per workspace the person has a chat account in, the store's own functions do the work
-(`history.erase_preview`, `history.erase_person`): they record the person's outside ids
-(`discord::<id>`, `email::<address>`) as erased in that workspace, as salted digests, so
-no later copy brings them back; remove the messages the person wrote; cut their mentions
-from others' messages; and unlink their account from the workspace's search receipts.
+Per workspace the person has a chat account in, and their account's own workspace (where a
+command line or an AI app searches as them with no chat account), the store's own functions
+do the work (`history.erase_preview`, `history.erase_person`): they record the person's
+outside ids (`discord::<id>`, `email::<address>`) as erased in that workspace, as salted
+digests, so no later copy brings them back; remove the messages the person wrote; cut their
+mentions from others' messages; and unlink their account from the workspace's search
+receipts.
 """
 
 from __future__ import annotations
@@ -23,8 +25,9 @@ import uuid
 from collections.abc import Sequence
 from typing import Final
 
+from daimon.core._models import Account
 from daimon.core.stores.external_ids import EMAIL
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 TABLES: Final[tuple[str, ...]] = ()
@@ -73,17 +76,31 @@ async def _store_holds_history(session: AsyncSession, schema: str, function: str
 
 
 def person_keys(
-    chat_users: Sequence[ChatUser], external: Sequence[tuple[str, str]]
+    chat_users: Sequence[ChatUser],
+    external: Sequence[tuple[str, str]],
+    homes: Sequence[uuid.UUID] = (),
 ) -> dict[uuid.UUID, tuple[str, ...]]:
-    """Per workspace the person has a chat account in, the outside ids erased there: their
-    Discord user ids there, and their email addresses (lower case) in each."""
+    """Per workspace the person has a chat account in, or an account in (`homes`), the
+    outside ids erased there: their Discord user ids there, and their email addresses
+    (lower case) in each."""
     emails = {f"email::{value.strip().lower()}" for kind, value in external if kind == EMAIL}
-    keys: dict[uuid.UUID, set[str]] = {}
+    keys: dict[uuid.UUID, set[str]] = {home: set(emails) for home in homes}
     for tenant_id, platform, user_id in chat_users:
         found = keys.setdefault(tenant_id, set(emails))
         if platform == "discord":
             found.add(f"discord::{user_id}")
     return {tenant_id: tuple(sorted(k)) for tenant_id, k in keys.items()}
+
+
+async def _workspaces(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    chat_users: Sequence[ChatUser],
+    external: Sequence[tuple[str, str]],
+) -> dict[uuid.UUID, tuple[str, ...]]:
+    """`person_keys` over the person's chat accounts and their account's own workspace."""
+    home = await session.scalar(select(Account.tenant_id).where(Account.id == account_id))
+    return person_keys(chat_users, external, () if home is None else (home,))
 
 
 async def count_person(
@@ -96,9 +113,8 @@ async def count_person(
 ) -> int:
     """How many copied items erasure would remove or change for the person: by their chat
     accounts and their accounts elsewhere (kind, value), all read before any went."""
-    del account_id
     schema = schema or SCHEMA
-    by_workspace = person_keys(chat_users, external)
+    by_workspace = await _workspaces(session, account_id, chat_users, external)
     if not by_workspace or not await _store_holds_history(session, schema, "erase_preview"):
         return 0
     total = 0
@@ -124,7 +140,7 @@ async def erase_person(
     many went or changed. Holds each workspace's erasure lock to the end of the session's
     transaction, so the copier's writes land wholly before or after it."""
     schema = schema or SCHEMA
-    by_workspace = person_keys(chat_users, external)
+    by_workspace = await _workspaces(session, account_id, chat_users, external)
     if not by_workspace or not await _store_holds_history(session, schema, "erase_person"):
         return 0
     total = 0

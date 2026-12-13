@@ -25,7 +25,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 pytestmark = pytest.mark.fresh_schema
 
 MIGRATION = load_migration("history_store")
-LATER = (load_migration("history_chat_copy"), load_migration("history_chat_upkeep"))
+LATER = (
+    load_migration("history_chat_copy"),
+    load_migration("history_chat_upkeep"),
+    load_migration("history_search"),
+)
 TABLES = {
     "origins",
     "passes",
@@ -376,6 +380,13 @@ async def test_a_migrating_login_that_is_not_a_superuser_settles_the_store(
     assert await _one(db_session, "SELECT to_regclass(:i)", i=f"{schema}.messages_room_id") is None
     assert await _one(db_session, "SELECT current_user") == migrator
     await connection.run_sync(_run(lambda: LATER[1].install(schema, roles)))
+    # The search's table is handed to the owner role, and its downgrade drops it as that role.
+    seen = "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = to_regclass(:t)"
+    assert await _one(db_session, seen, t=f"{schema}.seen") == roles.definer
+    await connection.run_sync(_run(lambda: LATER[2].uninstall(schema)))
+    assert await _one(db_session, "SELECT to_regclass(:t)", t=f"{schema}.seen") is None
+    assert await _one(db_session, "SELECT current_user") == migrator
+    await connection.run_sync(_run(lambda: LATER[2].install(schema, roles)))
     await db_session.execute(text("RESET ROLE"))
 
 

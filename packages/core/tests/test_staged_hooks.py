@@ -54,6 +54,10 @@ class Mention:
 #: Every place a staged switch's key is written outside a `switch_on(...)` call, by file and
 #: function, found by `test_every_staged_switch_is_read_through_switch_on`.
 UNGATED: dict[tuple[str, str], Mention] = {
+    ("adapters/mcp/daimon/adapters/mcp/tools/history/_host.py", "<module>"): Mention(
+        "the turned-off refusal's last sentence, who can turn the feature on (`ask_to_turn_on`): "
+        "it reads the feature's spec, not its value"
+    ),
     ("core/daimon/core/_models.py", "<module>"): Mention("the `spaces` table's name"),
     ("core/daimon/core/capability_tools.py", "<module>"): Mention(
         "the tools each switch offers; the feature gate hides and refuses them below On "
