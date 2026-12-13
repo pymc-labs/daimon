@@ -33,7 +33,7 @@ from daimon.core.stores.routines import (
 )
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
-from sqlalchemy import update
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -273,6 +273,22 @@ async def test_claim_due_fireable_picks_routine_in_window(
     assert after_claim.last_fired_at == now, "claim must stamp last_fired_at"
     assert claimed[0].last_fired_slot == now - timedelta(minutes=1)
     assert after_claim.last_fired_slot == now - timedelta(minutes=1)
+
+
+@pytest.mark.fresh_schema
+async def test_claim_limit_holds_when_postgres_expects_one_routine(
+    db_session: AsyncSession, tenant_id: uuid.UUID
+) -> None:
+    now = datetime(2026, 5, 8, 12, tzinfo=UTC)
+    first = await new_routine(db_session, tenant_id, next_fire_at=now - timedelta(minutes=1))
+    # With one row in the statistics, Postgres can rescan the locking SELECT
+    # for each row of the UPDATE. The first update must not free a place for the second.
+    await db_session.execute(text("ANALYZE routines, tenants"))
+    second = await new_routine(db_session, tenant_id, next_fire_at=now)
+
+    claimed = await claim_due_fireable(db_session, now=now, limit=1)
+    assert [row.id for row in claimed] == [first.id]
+    assert await get_routine(db_session, second.id, tenant_id=tenant_id) == second
 
 
 @pytest.mark.parametrize(

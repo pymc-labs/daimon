@@ -1,14 +1,10 @@
 """Routines store — CRUD plus concurrency-safe `claim_due_fireable` and
 `advance_stale` helpers.
 
-`claim_due_fireable` is a 2-step null-out: step 1 atomically claims a
-batch of due rows by `UPDATE ... WHERE id IN (SELECT id ... FOR UPDATE
-SKIP LOCKED LIMIT N)` and zeroes their `next_fire_at` (Postgres has no
-direct `UPDATE ... LIMIT`, hence the subquery). Step 2 walks the
-returned rows and recomputes `next_fire_at` per row from cron. A crash
-between the two phases leaves an orphan (`next_fire_at IS NULL`); the
-companion `advance_stale` call recovers those plus any rows whose
-`next_fire_at` slipped past the freshness cutoff.
+`claim_due_fireable` locks a batch of due routines and clears their
+`next_fire_at`, then recomputes each next slot from cron in the same
+transaction. `advance_stale` recovers rows left without a next slot
+if recomputing it failed, and advances slots past the freshness cutoff.
 """
 
 from __future__ import annotations
@@ -30,6 +26,7 @@ from daimon.core.errors import RoutineAlreadyRunning, StoreError
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, plain_payload
 from daimon.core.routine_move import routine_never_fired
+from daimon.core.stores import locked_batch_ids
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
@@ -1161,12 +1158,10 @@ async def claim_routine_deliveries(
         select(Routine.id)
         .where(Routine.delivery_status == "pending", Routine.tenant_id.in_(tenant_ids))
         .order_by(Routine.last_fired_at.asc().nulls_first())
-        .limit(limit)
-        .with_for_update(skip_locked=True)
     )
     result = await session.execute(
         update(Routine)
-        .where(Routine.id.in_(due))
+        .where(Routine.id.in_(locked_batch_ids(due, limit)))
         .values(
             delivery_status="claimed",
             delivery_lease_owner=owner,
@@ -1359,9 +1354,7 @@ async def claim_due_fireable(
     """
     window_start = now - max_age
 
-    # Postgres does not support `UPDATE ... LIMIT`, so we select the ids in a
-    # subquery with FOR UPDATE SKIP LOCKED + LIMIT, then UPDATE the outer set.
-    id_subq = (
+    due = (
         select(Routine.id)
         .where(
             Routine.enabled.is_(True),
@@ -1372,14 +1365,11 @@ async def claim_due_fireable(
             Routine.next_fire_at <= now,
         )
         .order_by(Routine.next_fire_at)
-        .limit(limit)
-        .with_for_update(skip_locked=True)
-        .scalar_subquery()
     )
 
     claim_stmt = (
         update(Routine)
-        .where(Routine.id.in_(id_subq))
+        .where(Routine.id.in_(locked_batch_ids(due, limit)))
         .values(
             next_fire_at=None,
             last_fired_at=now,

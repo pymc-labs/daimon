@@ -52,6 +52,7 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.web_links import panel_links
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _NOW = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)
@@ -691,6 +692,24 @@ async def test_a_pending_post_is_claimed_once_and_settled_by_its_owner(
     after = await get_routine(db_session, row.id, tenant_id=row.tenant_id)
     assert after is not None and after.delivery_status == "delivered"
     assert after.delivered_at == _NOW
+
+
+@pytest.mark.fresh_schema
+async def test_routine_delivery_claim_leaves_the_next_post_pending(
+    db_session: AsyncSession,
+) -> None:
+    async def queue() -> uuid.UUID:
+        row = await _routine(db_session)
+        await record_result(db_session, row.id, tail="t", error=None, delivery="pending")
+        return row.id
+
+    first = await queue()
+    await db_session.execute(text("ANALYZE routines, tenants"))
+    second = await queue()
+
+    [a] = await _claim_routine_deliveries(db_session, owner="a", limit=1)
+    [b] = await _claim_routine_deliveries(db_session, owner="b", limit=1)
+    assert {a.id, b.id} == {first, second}
 
 
 async def test_an_expired_claim_is_never_reposted(db_session: AsyncSession) -> None:
