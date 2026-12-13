@@ -1,0 +1,190 @@
+{
+  "description": [
+    "Find HubSpot contacts, companies, deals or tickets by words, by conditions on their",
+    "fields, or both, newest changes first unless sorted. Each row is a record's id, its",
+    "name and the fields shown, the columns named by the fields' labels; a choice shows",
+    "as its label, several as a list, and an owner as their email. At most 100 a page;",
+    "HubSpot's search reaches the first 10,000. For you, not to pass on: `fields` gives",
+    "each column's internal name, which filters, sort_by, fields and hubspot_change take;",
+    "a change takes the id, the name and each label and value exactly as shown here. A",
+    "field with cannot_change can't be changed: tell the person that sentence instead of",
+    "asking for the change. For more, call again with after set to next_after."
+  ],
+  "parameters": {
+    "$defs": {
+      "Filter": {
+        "additionalProperties": false,
+        "description": "One condition of a search, as HubSpot takes it.",
+        "properties": {
+          "field": {
+            "description": "The field's internal name.",
+            "pattern": "^[A-Za-z0-9_]{1,100}$",
+            "type": "string"
+          },
+          "high_value": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For BETWEEN: the high end."
+          },
+          "operator": {
+            "enum": [
+              "EQ",
+              "NEQ",
+              "LT",
+              "LTE",
+              "GT",
+              "GTE",
+              "BETWEEN",
+              "IN",
+              "NOT_IN",
+              "HAS_PROPERTY",
+              "NOT_HAS_PROPERTY",
+              "CONTAINS_TOKEN",
+              "NOT_CONTAINS_TOKEN"
+            ],
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The value; for BETWEEN the low end. A choice by its label, an owner by their email."
+          },
+          "values": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For IN and NOT_IN: the values."
+          }
+        },
+        "required": [
+          "field",
+          "operator"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "after": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "next_after from the page before, for the next one."
+      },
+      "descending": {
+        "default": true,
+        "description": "Largest or newest first.",
+        "type": "boolean"
+      },
+      "fields": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "More fields to show, by internal name; at most 20."
+      },
+      "filters": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/Filter"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Conditions, all of which must hold; at most 6."
+      },
+      "limit": {
+        "default": 20,
+        "description": "Records to return, 1-100.",
+        "maximum": 100,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "object_type": {
+        "description": "contacts, companies, deals or tickets.",
+        "enum": [
+          "contacts",
+          "companies",
+          "deals",
+          "tickets"
+        ],
+        "type": "string"
+      },
+      "query": {
+        "anyOf": [
+          {
+            "maxLength": 3000,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Words to look for in the records' main fields."
+      },
+      "sort_by": {
+        "anyOf": [
+          {
+            "pattern": "^[A-Za-z0-9_]{1,100}$",
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "A field's internal name."
+      }
+    },
+    "required": [
+      "object_type"
+    ],
+    "type": "object"
+  }
+}

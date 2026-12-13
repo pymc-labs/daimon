@@ -121,12 +121,27 @@ def _most(fits: Callable[[int], bool]) -> int:
     return low
 
 
+def _filled(tool: str, fields: list[str], text: str) -> dict[str, object]:
+    """Each of `fields` holding `text`; a list of items (`Fact.each`) as one item with
+    `text` in each value the card shows, under a short name, since a name must be one line."""
+    each = {f.field: f.each for f in CARDS[tool].facts if f.each is not None}
+    out: dict[str, object] = {}
+    for field in fields:
+        shape = each.get(field)
+        out[field] = (
+            text
+            if shape is None
+            else [{shape.title: "Name", **{key: text for _, key in shape.lines}}]
+        )
+    return out
+
+
 def _largest(
     tool: str, chosen: dict[str, object], fields: list[str], fill: str
 ) -> dict[str, object]:
     """`chosen`, with every one of `fields` as long a run of `fill` as the card accepts."""
-    n = _most(lambda n: _fits(tool, {**chosen, **dict.fromkeys(fields, fill * n)}))
-    return {**chosen, **dict.fromkeys(fields, fill * n)}
+    n = _most(lambda n: _fits(tool, {**chosen, **_filled(tool, fields, fill * n)}))
+    return {**chosen, **_filled(tool, fields, fill * n)}
 
 
 @cache

@@ -10,6 +10,8 @@ so no test reaches a vendor.
   which hides the key before it normalises and clips.
 - An answer is read as a stream and stopped at `LIMIT` decoded bytes: a larger one is
   refused (`too_large`) without being held in memory.
+- A vendor gets only the headers its integration sets and httpx's own: the trace headers a
+  traced process adds to every call (`TRACE_HEADERS`) are taken off before it is sent.
 - A call that got no answer, or an answer too large to read, is refused here in a person's
   words. For a write, the person hears that Daimon can't tell whether it was done, and the
   integration's `check` tells the agent how to find out.
@@ -33,6 +35,9 @@ TIMEOUT: Final = httpx.Timeout(30.0)
 HIDDEN: Final = "[hidden]"
 LIMIT: Final = 2_000_000
 """The most decoded bytes of one answer Daimon reads."""
+TRACE_HEADERS: Final = ("sentry-trace", "baggage", "traceparent", "tracestate")
+"""Headers tracing adds to every outgoing call (Sentry's httpx integration adds the first
+two, with the deployment's environment and release): never sent to a vendor."""
 
 
 class Unreadable(ValueError):
@@ -60,11 +65,21 @@ class Reply:
             raise Unreadable from None
 
 
+async def _untraced(request: httpx.Request) -> None:
+    """Takes the trace headers off a request after tracing added them, just before it goes."""
+    for name in TRACE_HEADERS:
+        request.headers.pop(name, None)
+
+
 def client(base_url: str) -> httpx.AsyncClient:
     """A client for one vendor call. Redirects are not followed: a key never goes to
-    another host."""
+    another host. No trace header goes with it (`TRACE_HEADERS`)."""
     return httpx.AsyncClient(
-        base_url=base_url, timeout=TIMEOUT, transport=TRANSPORT, follow_redirects=False
+        base_url=base_url,
+        timeout=TIMEOUT,
+        transport=TRANSPORT,
+        follow_redirects=False,
+        event_hooks={"request": [_untraced]},
     )
 
 
@@ -123,10 +138,12 @@ def refused(
     check: str,
     signed_in: str = "key",
     find: str | None = None,
+    wait: str | None = None,
 ) -> str:
     """A vendor's refusal (`status` 400 or more) in a person's words. `reason` is the
     vendor's own, already through `plain`; `signed_in` names what Daimon used ("key",
-    "sign-in"); `find` tells the agent where a right id comes from."""
+    "sign-in"); `find` tells the agent where a right id comes from; `wait` is when to try
+    again after a 429, as the vendor says it ("Try again tomorrow.")."""
     why = f": {reason.rstrip('.')}" if reason else ""
     nothing = " Nothing was changed." if write else ""
     if status == 401:
@@ -142,7 +159,8 @@ def refused(
     if status == 404:
         return refusal(f"{vendor} has nothing by that id{why}.{nothing}", agent=find)
     if status == 429:
-        return f"{vendor} is limiting calls right now.{nothing} Try again in a few minutes."
+        again = wait or "Try again in a few minutes."
+        return f"{vendor} is limiting calls right now.{nothing} {again}"
     if status >= 500:
         if write:
             return refusal(

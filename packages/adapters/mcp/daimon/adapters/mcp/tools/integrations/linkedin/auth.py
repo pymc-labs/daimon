@@ -9,30 +9,25 @@ for its shape before it is sent or used to hide text.
 Renewal follows LinkedIn's programmatic refresh tokens
 (https://learn.microsoft.com/en-us/linkedin/shared/authentication/programmatic-refresh-tokens,
 read 2026-12-13): a form POST to `/oauth/v2/accessToken`; the refresh token keeps its first
-expiry, and a gone one is a 400 "invalid, expired or revoked". A renewal is written over the
-copy it renewed (`key_home.replace_key`) before its token is used; when another call renewed
-first, its token is used instead. A renewal that fails leaves the saved copy as it was.
+expiry, and a gone one is a 400 "invalid, expired or revoked". When and how a renewal is
+saved and used is the rule every renewing integration follows (`_grant`).
 """
 
 from __future__ import annotations
 
 import re
-import time
 from collections.abc import Mapping
 from typing import Any, Final, cast
 
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools.integrations import _host, _vendor
-from daimon.core import key_home
+from daimon.adapters.mcp.tools.integrations import _grant, _host, _vendor
 from daimon.core.key_home import SavedKey
 from fastmcp.exceptions import ToolError
 
 NAME: Final = "LinkedIn"
 TOKEN_BASE: Final = "https://www.linkedin.com"
 TOKEN_PATH: Final = "/oauth/v2/accessToken"
-EARLY: Final = 300
-"""Seconds before its expiry a token is renewed."""
-GRANT: Final = ("client_id", "client_secret", "refresh_token")
+GRANT: Final = _grant.GRANT
 _TOKEN: Final = re.compile(r"[A-Za-z0-9._~+/=-]{20,2000}")
 """An access or refresh token: LinkedIn's are about 500 characters, up to 1,000."""
 _CLIENT_SECRET: Final = re.compile(r"[A-Za-z0-9._~+/=-]{12,200}")
@@ -87,85 +82,33 @@ def secrets(values: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(cast(str, values[k]) for k in keys if values.get(k) is not None)
 
 
-def _good(values: Mapping[str, Any], *, early: int = EARLY) -> bool:
-    """A token short of its expiry (by `early` seconds), or one whose expiry isn't known."""
-    if values.get("access_token") is None:
-        return False
-    expires = values.get("expires_at")
-    return expires is None or time.time() < float(expires) - early
+def _same(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Two saved copies are for the same company page."""
+    return organization(a) == organization(b)
+
+
+RENEWAL: Final = _grant.Renewal(
+    "linkedin",
+    settings=settings,
+    same=_same,
+    ask=lambda values: _ask(values),
+    ended=RENEW,
+    unsaved=UNSAVED,
+    changed=CHANGED,
+)
 
 
 async def current(runtime: McpRuntime, use: _host.Use) -> tuple[SavedKey, Mapping[str, Any]]:
-    """The saved copy and the values to call with: renewed first when its token is due. A
-    renewing grant is read again each call, since an earlier call (this request's or
-    another's) may have renewed it. A token not yet expired is still used when its renewal
-    fails."""
-    values = settings(use.key.values)
-    if values.get("refresh_token") is None:
-        return use.key, values
-    held = await _latest(runtime, use) or use.key
-    values = settings(held.values)
-    if _good(values):
-        return held, values
-    try:
-        return await renew(runtime, use, held)
-    except ToolError:
-        if _good(values, early=0):
-            return held, values
-        raise
-
-
-async def _latest(runtime: McpRuntime, use: _host.Use) -> SavedKey | None:
-    """The copy saved now for the same page; None when it can't be read or isn't one."""
-    try:
-        async with runtime.session_factory() as session:
-            now = await key_home.saved_key(session, use.place, "linkedin")
-    except Exception:  # named boundary: the copy in hand still serves
-        return None
-    if not isinstance(now, SavedKey):
-        return None
-    try:
-        same = organization(now.values) == organization(use.key.values)
-    except ToolError:
-        return None
-    return now if same else None
+    """The saved copy and the values to call with, renewed first when its token is due
+    (`_grant.current`)."""
+    return await _grant.current(RENEWAL, runtime, use)
 
 
 async def renew(
     runtime: McpRuntime, use: _host.Use, sent: SavedKey
 ) -> tuple[SavedKey, Mapping[str, Any]]:
-    """A token in place of `sent`'s (due, or just refused), saved before it is used. When
-    the saved copy already has another good token, that one is used; otherwise the new one
-    is written only over the copy it renewed, and if another call wrote first, its copy is
-    used when its token is good."""
-    old = await _latest(runtime, use) or sent
-    values = settings(old.values)
-    if values.get("access_token") != sent.values.get("access_token") and _good(values):
-        return old, values
-    if values.get("refresh_token") is None:
-        raise ToolError(RENEW)
-    body = await _ask(values)
-    renewed = {
-        **values,
-        "access_token": body["access_token"],
-        "expires_at": int(time.time()) + int(body["expires_in"]),
-        "refresh_token": body.get("refresh_token") or values["refresh_token"],
-    }
-    try:
-        async with runtime.session_factory() as session, session.begin():
-            saved = await key_home.replace_key(session, use.place, "linkedin", old, renewed)
-            if saved:
-                return SavedKey(renewed, old.whose, old.version), renewed
-            now = await key_home.saved_key(session, use.place, "linkedin")
-    except ToolError:
-        raise
-    except Exception:  # named boundary: a token never goes out unsaved
-        raise ToolError(UNSAVED) from None
-    if not isinstance(now, SavedKey) or organization(now.values) != organization(values):
-        raise ToolError(CHANGED)
-    if not _good(settings(now.values)):
-        raise ToolError(CHANGED)
-    return now, now.values
+    """A token in place of `sent`'s, just refused (`_grant.renew`)."""
+    return await _grant.renew(RENEWAL, runtime, use, sent)
 
 
 async def _ask(values: Mapping[str, Any]) -> dict[str, Any]:
