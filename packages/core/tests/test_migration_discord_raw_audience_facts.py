@@ -12,7 +12,7 @@ from daimon.core._models import Watch
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.factories import make_tenant
 from daimon.testing.migrations import load_migration
-from sqlalchemy import Connection, select, text
+from sqlalchemy import Connection, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 TABLES = {
@@ -63,7 +63,7 @@ async def test_root_wrapped_watch_ids_unwrap_and_the_downgrade_restores_them(
         db_session, tenant_id=tenant.id, platform="discord", external_id="123"
     )
 
-    def watch(parent: str) -> Watch:
+    def watch(parent: str, **state: str) -> Watch:
         return Watch(
             id=uuid.uuid4(),
             tenant_id=tenant.id,
@@ -80,11 +80,19 @@ async def test_root_wrapped_watch_ids_unwrap_and_the_downgrade_restores_them(
             producer=f"watch:{uuid.uuid4()}",
             page_id=uuid.uuid4(),
             source="poll",
-            source_state={"etag": "e1"},
+            source_state={"etag": "e1", **state},
             expires_at=datetime.now(UTC) + timedelta(days=1),
         )
 
-    watches = [watch("root='4241'"), watch("4241"), watch("root='not-an-id'")]
+    watches = [
+        watch("root='4241'"),
+        watch("root='4243'"),
+        watch("4241"),
+        watch("root='not-an-id'"),
+        # Not ours: the key is there already, so the upgrade leaves it and the downgrade too.
+        watch("root='4244'", root_channel_id="kept"),
+        watch("4245", root_channel_id="root='4245'x"),
+    ]
     db_session.add_all(watches)
     await db_session.flush()
     ids = [w.id for w in watches]
@@ -97,9 +105,15 @@ async def test_root_wrapped_watch_ids_unwrap_and_the_downgrade_restores_them(
 
     before = await rows()
     await connection.run_sync(_run("watch_root_channel_ids", "upgrade"))
-    assert await rows() == [
+    upgraded = await rows()
+    assert upgraded == [
         ("4241", {"etag": "e1", "root_channel_id": "root='4241'"}),
-        *before[1:],
-    ], "only a wrapped numeric id changes"
+        ("4243", {"etag": "e1", "root_channel_id": "root='4243'"}),
+        *before[2:],
+    ], "only a wrapped numeric id with no kept value changes"
+    # Moved to another channel after the upgrade: the downgrade must not undo that.
+    await db_session.execute(
+        update(Watch).where(Watch.id == ids[1]).values(parent_channel_id="4250")
+    )
     await connection.run_sync(_run("watch_root_channel_ids", "downgrade"))
-    assert await rows() == before
+    assert await rows() == [before[0], ("4250", upgraded[1][1]), *before[2:]]

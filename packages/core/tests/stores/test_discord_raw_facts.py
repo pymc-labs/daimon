@@ -1,12 +1,16 @@
 """Discord's raw facts per server: a whole set per generation, Discord's single changes on
-top, and a snapshot the Spaces resolver decides from as it would from the facts themselves."""
+top, one consistent read, and a snapshot the Spaces resolver decides from as it would from
+the facts themselves. The read opens its own transaction, so these tests commit."""
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+import pytest_asyncio
 from daimon.core import spaces
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.spaces import Call
@@ -21,8 +25,9 @@ from daimon.core.stores.discord_raw_facts import (
     RawFacts,
     StoredRawFacts,
 )
+from daimon.core.stores.tenants import delete_tenant
 from daimon.testing.factories import make_tenant
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 12, 18, 0, tzinfo=UTC)
 GUILD = "700000000000000001"
@@ -58,18 +63,36 @@ FACTS = RawFacts(
 )
 
 
-async def _publish(session: AsyncSession, tenant_id: uuid.UUID, facts: RawFacts = FACTS) -> int:
-    generation = await audience_facts.publish_facts(
-        session, tenant_id=tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
-    )
-    await store.replace_raw_facts(
-        session, tenant_id=tenant_id, facts=facts, generation=generation, now=NOW
-    )
+Sessions = async_sessionmaker[AsyncSession]
+
+
+@pytest_asyncio.fixture
+async def sessions(db_committing_engine: AsyncEngine) -> Sessions:
+    return async_sessionmaker(db_committing_engine, expire_on_commit=False)
+
+
+@pytest_asyncio.fixture
+async def tenant(sessions: Sessions) -> AsyncIterator[uuid.UUID]:
+    async with sessions.begin() as s:
+        tenant_id = (await make_tenant(s)).id
+    yield tenant_id
+    async with sessions.begin() as s:
+        await delete_tenant(s, tenant_id=tenant_id)
+
+
+async def _publish(sessions: Sessions, tenant_id: uuid.UUID, facts: RawFacts = FACTS) -> int:
+    async with sessions.begin() as s:
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+        )
+        await store.replace_raw_facts(
+            s, tenant_id=tenant_id, facts=facts, generation=generation, now=NOW
+        )
     return generation
 
 
-async def _read(session: AsyncSession, tenant_id: uuid.UUID) -> StoredRawFacts:
-    found = await store.read_raw_facts(session, tenant_id=tenant_id)
+async def _read(sessions: Sessions, tenant_id: uuid.UUID) -> StoredRawFacts:
+    found = await store.read_raw_facts(sessions, tenant_id=tenant_id)
     assert found is not None
     return found
 
@@ -88,61 +111,57 @@ def _sorted(facts: RawFacts) -> RawFacts:
 
 
 async def test_a_whole_set_reads_back_as_written_and_replaces_the_last(
-    db_session: AsyncSession,
+    sessions: Sessions, tenant: uuid.UUID
 ) -> None:
-    tenant = await make_tenant(db_session)
-    assert await store.read_raw_facts(db_session, tenant_id=tenant.id) is None, "none written"
-    await _publish(db_session, tenant.id, RawFacts(GUILD, "x", {"9": 1}, (Channel("9", 0),)))
-    generation = await _publish(db_session, tenant.id)
-    found = await _read(db_session, tenant.id)
+    assert await store.read_raw_facts(sessions, tenant_id=tenant) is None, "none written"
+    await _publish(sessions, tenant, RawFacts(GUILD, "x", {"9": 1}, (Channel("9", 0),)))
+    generation = await _publish(sessions, tenant)
+    found = await _read(sessions, tenant)
     assert found.facts == _sorted(FACTS)
     assert found.generation == found.state_generation == generation
     assert found.usable(NOW + timedelta(minutes=1))
-    other = await make_tenant(db_session)
-    assert await store.read_raw_facts(db_session, tenant_id=other.id) is None, "per server"
+    assert await store.read_raw_facts(sessions, tenant_id=uuid.uuid4()) is None, "per server"
 
 
 async def test_facts_are_usable_only_while_complete_fresh_and_of_the_current_generation(
-    db_session: AsyncSession,
+    sessions: Sessions, tenant: uuid.UUID
 ) -> None:
-    tenant = await make_tenant(db_session)
-    await _publish(db_session, tenant.id)
+    await _publish(sessions, tenant)
     soon, late = NOW + timedelta(minutes=1), NOW + timedelta(minutes=4)
-    assert (await _read(db_session, tenant.id)).usable(soon)
-    assert not (await _read(db_session, tenant.id)).usable(late), "past fresh_until"
-    assert (await _read(db_session, tenant.id)).snapshot(late)["state"]["complete"] is False
-    await audience_facts.publish_facts(
-        db_session, tenant_id=tenant.id, rooms={}, now=NOW, fresh_until=late
-    )
-    assert not (await _read(db_session, tenant.id)).usable(soon), "a newer set, not written here"
-    await _publish(db_session, tenant.id)
-    await audience_facts.mark_unknown(db_session, tenant_id=tenant.id, now=NOW)
-    assert not (await _read(db_session, tenant.id)).usable(soon), "marked unknown"
+    found = await _read(sessions, tenant)
+    assert found.usable(soon)
+    assert not found.usable(late), "past fresh_until"
+    assert found.snapshot(late)["state"]["complete"] is False
+    async with sessions.begin() as s:
+        await audience_facts.publish_facts(s, tenant_id=tenant, rooms={}, now=NOW, fresh_until=late)
+    assert not (await _read(sessions, tenant)).usable(soon), "a newer set, not written here"
+    await _publish(sessions, tenant)
+    async with sessions.begin() as s:
+        await audience_facts.mark_unknown(s, tenant_id=tenant, now=NOW)
+    assert not (await _read(sessions, tenant)).usable(soon), "marked unknown"
 
 
-async def test_single_changes_apply_on_top_of_the_whole_set(db_session: AsyncSession) -> None:
-    tenant = await make_tenant(db_session)
-    generation = await _publish(db_session, tenant.id)
-    joined = Member("730000000000000004", (TEAM,))
-    await store.put_members(
-        db_session,
-        tenant_id=tenant.id,
-        members=[joined, Member("730000000000000002", (GUILD,))],
-    )
-    assert (
-        await store.drop_members(db_session, tenant_id=tenant.id, user_ids=["730000000000000003"])
-        == 1
-    )
-    await store.put_channels(
-        db_session,
-        tenant_id=tenant.id,
-        channels=[Channel(SMALL, 0, None, "renamed", (Overwrite(ROLE, GUILD, 0, VR),))],
-    )
-    assert await store.drop_channels(db_session, tenant_id=tenant.id, channel_ids=[THREAD]) == 1
-    await store.put_roles(db_session, tenant_id=tenant.id, roles={TEAM: 1, "711": 2})
-    assert await store.drop_roles(db_session, tenant_id=tenant.id, role_ids=["711"]) == 1
-    assert await store.drop_members(db_session, tenant_id=tenant.id, user_ids=[]) == 0
-    found = await _read(db_session, tenant.id)
+async def test_single_changes_apply_on_top_of_the_whole_set(
+    sessions: Sessions, tenant: uuid.UUID
+) -> None:
+    generation = await _publish(sessions, tenant)
+    async with sessions.begin() as s:
+        await store.put_members(
+            s,
+            tenant_id=tenant,
+            members=[Member("730000000000000004", (TEAM,)), Member("730000000000000002", (GUILD,))],
+        )
+        assert await store.drop_members(s, tenant_id=tenant, user_ids=["730000000000000003"]) == 1
+        await store.put_channels(
+            s,
+            tenant_id=tenant,
+            channels=[Channel(SMALL, 0, None, "renamed", (Overwrite(ROLE, GUILD, 0, VR),))],
+        )
+        assert await store.drop_channels(s, tenant_id=tenant, channel_ids=[THREAD]) == 1
+        await store.put_roles(s, tenant_id=tenant, roles={TEAM: 1, "711": 2})
+        assert await store.drop_roles(s, tenant_id=tenant, role_ids=["711"]) == 1
+        assert await store.drop_members(s, tenant_id=tenant, user_ids=[]) == 0
+    found = await _read(sessions, tenant)
     assert found.generation == generation, "single changes keep the set's generation"
     assert found.facts.roles == {GUILD: 0, TEAM: 1}
     assert found.facts.channels == (
@@ -155,16 +174,47 @@ async def test_single_changes_apply_on_top_of_the_whole_set(db_session: AsyncSes
         ("730000000000000002", (GUILD,)),
         ("730000000000000004", (TEAM,)),
     ]
-    await store.put_channels(
-        db_session,
-        tenant_id=tenant.id,
-        channels=[Channel(GENERAL, 0, CATEGORY, "general", (Overwrite(ROLE, TEAM, VR, 0),))],
-    )
-    assert await store.drop_roles(db_session, tenant_id=tenant.id, role_ids=[TEAM]) == 1
-    found = await _read(db_session, tenant.id)
+    async with sessions.begin() as s:
+        await store.put_channels(
+            s,
+            tenant_id=tenant,
+            channels=[Channel(GENERAL, 0, CATEGORY, "general", (Overwrite(ROLE, TEAM, VR, 0),))],
+        )
+        assert await store.drop_roles(s, tenant_id=tenant, role_ids=[TEAM]) == 1
+    found = await _read(sessions, tenant)
     assert all(not c.overwrites or c.id == SMALL for c in found.facts.channels), (
         "a deleted role's overwrites go with it"
     )
+    assert [(m.id, m.role_ids) for m in found.facts.members] == [
+        ("730000000000000001", (GUILD,)),
+        ("730000000000000002", (GUILD,)),
+        ("730000000000000004", ()),
+    ], "and its members hold it no more"
+    snapshot = found.snapshot(NOW + timedelta(minutes=1))
+    only_team = next(m for m in snapshot["members"] if m["id"] == "730000000000000004")
+    assert only_team["roles"] == [], "a member who held only the deleted role holds none"
+
+
+async def test_a_read_sees_one_moment_while_a_change_commits_between_its_queries(
+    sessions: Sessions, tenant: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _publish(sessions, tenant)
+    members = store._members  # pyright: ignore[reportPrivateUsage]
+
+    async def a_change_lands_first(session: AsyncSession, tenant_id: uuid.UUID) -> Any:
+        # Another connection drops a role and its holders' grip on it, and commits, after
+        # this read has already read the roles.
+        async with sessions.begin() as other:
+            await store.drop_roles(other, tenant_id=tenant_id, role_ids=[TEAM])
+        return await members(session, tenant_id)
+
+    monkeypatch.setattr(store, "_members", a_change_lands_first)
+    found = await _read(sessions, tenant)
+    assert found.facts == _sorted(FACTS), "the roles and the members are of one moment"
+    monkeypatch.undo()
+    after = await _read(sessions, tenant)
+    assert TEAM not in after.facts.roles
+    assert all(TEAM not in m.role_ids for m in after.facts.members)
 
 
 def _decided(facts: dict[str, Any], who: str, room: str) -> spaces.Audience:
@@ -180,12 +230,12 @@ def _decided(facts: dict[str, Any], who: str, room: str) -> spaces.Audience:
 
 
 async def test_the_stored_snapshot_decides_as_the_facts_it_was_written_from(
-    db_session: AsyncSession,
+    sessions: Sessions, tenant: uuid.UUID
 ) -> None:
-    tenant = await make_tenant(db_session)
-    await _publish(db_session, tenant.id)
+    await _publish(sessions, tenant)
     at = NOW + timedelta(minutes=1)
-    stored = (await _read(db_session, tenant.id)).snapshot(at)
+    found = await _read(sessions, tenant)
+    stored = found.snapshot(at)
     direct = StoredRawFacts(
         _sorted(FACTS), 1, complete=True, fresh_until=NOW + timedelta(minutes=3), state_generation=1
     ).snapshot(at)
@@ -198,5 +248,5 @@ async def test_the_stored_snapshot_decides_as_the_facts_it_was_written_from(
         assert _decided(stored, who, room) == _decided(direct, who, room)
     small = _decided(stored, "730000000000000001", SMALL)
     assert small.readers == ("730000000000000001",), "the overwrite, not the role, lets them in"
-    stale = (await _read(db_session, tenant.id)).snapshot(NOW + timedelta(minutes=4))
+    stale = found.snapshot(NOW + timedelta(minutes=4))
     assert _decided(stale, "730000000000000001", SMALL).spaces == (), "stale is no Space"

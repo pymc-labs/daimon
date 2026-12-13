@@ -8,7 +8,9 @@ generation it returned, and may then apply Discord's single changes (`put_member
 whole set. A reader trusts them only while the state is complete, fresh, and of the same
 generation (`StoredRawFacts.usable`); anything else reads as stale, and stale is no Space.
 
-Every function runs in the caller's session and transaction.
+Every writer runs in the caller's session and transaction, and each commits whole. The read
+opens its own read-only REPEATABLE READ transaction, so it sees one moment of every table and
+of the audience state, whatever writes commit while it reads.
 """
 
 from __future__ import annotations
@@ -27,9 +29,10 @@ from daimon.core._models import (
     DiscordOverwriteFacts,
     DiscordRoleFacts,
 )
-from sqlalchemy import delete, select
-from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import cast, delete, func, select, update
+from sqlalchemy.dialects.postgresql import ARRAY, insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.types import Text
 
 _BATCH: Final = 1000
 
@@ -324,10 +327,20 @@ async def put_roles(session: AsyncSession, *, tenant_id: uuid.UUID, roles: dict[
 async def drop_roles(
     session: AsyncSession, *, tenant_id: uuid.UUID, role_ids: Collection[str]
 ) -> int:
-    """Remove deleted roles, and the role overwrites that named them. How many roles went."""
+    """Remove deleted roles, the role overwrites that named them, and the roles from every
+    member who held them. How many roles went."""
     if not role_ids:
         return 0
     ids = list(role_ids)
+    kept: Any = DiscordMemberFacts.role_ids
+    for role in ids:
+        kept = func.array_remove(kept, role, type_=ARRAY(Text))
+    await session.execute(
+        update(DiscordMemberFacts)
+        .where(DiscordMemberFacts.tenant_id == tenant_id)
+        .where(DiscordMemberFacts.role_ids.overlap(cast(ids, ARRAY(Text))))
+        .values(role_ids=kept)
+    )
     await session.execute(
         delete(DiscordOverwriteFacts)
         .where(DiscordOverwriteFacts.tenant_id == tenant_id)
@@ -343,8 +356,35 @@ async def drop_roles(
     return len(done.all())
 
 
-async def read_raw_facts(session: AsyncSession, *, tenant_id: uuid.UUID) -> StoredRawFacts | None:
-    """The server's raw facts with its audience state, or None when none were written."""
+async def read_raw_facts(
+    sessions: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID
+) -> StoredRawFacts | None:
+    """The server's raw facts with its audience state, or None when none were written.
+
+    Read in one read-only REPEATABLE READ transaction of its own: every table and the
+    state as of one moment, so a write committed between two of its reads is never mixed in.
+    """
+    async with sessions() as session:
+        await session.connection(
+            execution_options={"isolation_level": "REPEATABLE READ", "postgresql_readonly": True}
+        )
+        return await _read(session, tenant_id)
+
+
+async def _members(session: AsyncSession, tenant_id: uuid.UUID) -> tuple[Member, ...]:
+    return tuple(
+        Member(m.user_id, tuple(m.role_ids), m.is_bot, m.timed_out_until)
+        for m in (
+            await session.execute(
+                select(DiscordMemberFacts)
+                .where(DiscordMemberFacts.tenant_id == tenant_id)
+                .order_by(DiscordMemberFacts.user_id)
+            )
+        ).scalars()
+    )
+
+
+async def _read(session: AsyncSession, tenant_id: uuid.UUID) -> StoredRawFacts | None:
     guild = await session.get(DiscordGuildFacts, tenant_id, populate_existing=True)
     if guild is None:
         return None
@@ -380,16 +420,7 @@ async def read_raw_facts(session: AsyncSession, *, tenant_id: uuid.UUID) -> Stor
             )
         ).scalars()
     )
-    members = tuple(
-        Member(m.user_id, tuple(m.role_ids), m.is_bot, m.timed_out_until)
-        for m in (
-            await session.execute(
-                select(DiscordMemberFacts)
-                .where(DiscordMemberFacts.tenant_id == tenant_id)
-                .order_by(DiscordMemberFacts.user_id)
-            )
-        ).scalars()
-    )
+    members = await _members(session, tenant_id)
     return StoredRawFacts(
         RawFacts(guild.guild_id, guild.owner_id, dict(roles.tuples().all()), channels, members),
         generation=guild.generation,
