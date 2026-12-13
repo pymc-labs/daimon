@@ -3906,6 +3906,10 @@ READS_INTEGRATION_KEYS: dict[tuple[str, str], str] = {
         "the key home's read of one copy, only at its integration's exact target"
     ),
     ("daimon.core.stores.space_keys", "_sign_in_values"): "opens that copy's sign-in",
+    ("daimon.core.stores.space_keys", "read_shared_keys"): (
+        "the posts copy's read of the workspace's one company page key, by Space, only at "
+        "LinkedIn's exact target and only from `key_home.workspace_page_key`"
+    ),
     ("daimon.core.stores.space_keys", "replace_values"): (
         "the key home's write over one copy, only at its integration's exact target"
     ),

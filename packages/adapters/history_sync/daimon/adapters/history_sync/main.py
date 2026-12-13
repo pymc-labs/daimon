@@ -114,13 +114,8 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
             url=sync.recorder_url.strip(),
             timeout_s=sync.recorder_timeout_s,
         )
-    posts_http = None
-    company_page = None
-    if sync.posts_url.strip():
-        posts_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.posts_timeout_s))
-        company_page = CompanyPage(
-            posts_http, url=sync.posts_url.strip(), version=sync.posts_api_version.strip()
-        )
+    posts_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.posts_timeout_s))
+    company_page = CompanyPage(posts_http, version=sync.posts_api_version.strip())
     worker = HistorySync(
         sessions,
         writer,
@@ -152,8 +147,7 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
             await meaning.aclose()
         if recorder_http is not None:
             await recorder_http.aclose()
-        if posts_http is not None:
-            await posts_http.aclose()
+        await posts_http.aclose()
         await writer.dispose()
         await engine.dispose()
     return 0

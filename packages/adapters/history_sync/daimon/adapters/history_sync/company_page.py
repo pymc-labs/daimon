@@ -10,8 +10,9 @@ A post is kept only when it is published, public, shown on the page's feed, by t
 and has words; its text is made plain (a mention becomes the name it shows, a hashtag its
 `#word`). Comments, reactions and the people behind them are never asked for.
 
-The bearer token goes to the address the operator sets (`DAIMON_HISTORY_SYNC__POSTS_URL`).
-Neither a token nor an answer's body is ever logged or put in an error.
+The bearer token goes to LinkedIn's API alone: its address is `POSTS_URL`, fixed in code, and
+each request is checked to be HTTPS to `POSTS_HOST` before the token is put on it. Redirects
+are never followed. Neither a token nor an answer's body is ever logged or put in an error.
 """
 
 from __future__ import annotations
@@ -22,12 +23,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import httpx
 from daimon.adapters.history_sync.store import Post
 from daimon.core.history_copy import PageKey
 
+POSTS_URL: Final = "https://api.linkedin.com/rest"
+"""LinkedIn's REST API, the only address the page's token is sent to."""
+POSTS_HOST: Final = "api.linkedin.com"
 PAGE_SIZE = 100
 """The most posts one page lists."""
 RETRY_DEFAULT_S = 60 * 60.0
@@ -79,20 +83,21 @@ class CompanyPage:
         self,
         http: httpx.AsyncClient,
         *,
-        url: str,
         version: str,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        if http.follow_redirects:
+            raise ValueError("the company page's client must not follow redirects")
         self._http = http
-        self._url = url.rstrip("/")
         self._version = version
         self._clock = clock
 
     async def posts(self, key: PageKey, start: int, count: int = PAGE_SIZE) -> Listing:
         """The page's posts from the `start`th (from 0), at most `count`."""
+        url = _linkedin(f"{POSTS_URL}/posts")
         try:
             resp = await self._http.get(
-                f"{self._url}/posts",
+                url,
                 params={
                     "q": "author",
                     "author": key.organization,
@@ -120,6 +125,15 @@ class CompanyPage:
         except ValueError:
             raise PageError("LinkedIn's answer is not JSON") from None
         return listing(body, key.organization, start, count)
+
+
+def _linkedin(address: str) -> httpx.URL:
+    """`address`, only when it is HTTPS to LinkedIn's API host; `PageError` before any token
+    is put on a request to anywhere else."""
+    url = httpx.URL(address)
+    if url.scheme != "https" or url.host != POSTS_HOST or url.port not in (None, 443):
+        raise PageError("the posts address is not LinkedIn's API")
+    return url
 
 
 def listing(body: object, organization: str, start: int, count: int) -> Listing:
@@ -264,6 +278,8 @@ def _retry_after(resp: httpx.Response, clock: Callable[[], datetime]) -> float:
 
 __all__ = [
     "PAGE_SIZE",
+    "POSTS_HOST",
+    "POSTS_URL",
     "RETRY_DEFAULT_S",
     "RETRY_MOST_S",
     "CompanyPage",

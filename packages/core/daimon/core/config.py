@@ -3531,14 +3531,6 @@ class HistorySyncSettings(BaseModel):
         gt=0,
         description="Most seconds one call to the meeting recorder may take.",
     )
-    posts_url: str = Field(
-        default="https://api.linkedin.com/rest",
-        description=(
-            "LinkedIn's API address, for copying the public posts of the workspace's company "
-            "page with its LinkedIn key; the key's token is sent to this address, whatever "
-            "host it names. Empty copies no posts."
-        ),
-    )
     posts_api_version: str = Field(
         default="202611",
         description=(
