@@ -39,8 +39,9 @@ Each pass:
    delivery came. A delivery that came after they were taken stays for the next pass.
 
 The pass stops between calls when told to. The recorder's rate limit (on a renewal of the
-sign-in as on any call) ends it at once; the time to wait is kept in the store, never
-shortened, and no call is made for the workspace before then, by this worker or another. A
+sign-in as on any call) ends it at once; the time to wait is kept in the store whole, up to
+a year (`recorder.RETRY_MOST_S`), and no call is made for the workspace before then, by this
+worker or another. A
 sign-in the recorder refused stops copying quietly and shows in `history_status` as needing
 to be connected again, until it is.
 """

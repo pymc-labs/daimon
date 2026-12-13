@@ -27,15 +27,16 @@ user of the sign-in goes through one mark saved with it, never a lock in one pro
    saves "connect again". A replacement token the recorder sent but that was never saved is
    lost this way; the sign-in then needs connecting again.
 
-The recorder's rate limit (429, on a renewal as on any call) is kept exactly as asked, never
-shortened. Neither a token nor the saved values nor an answer's body is ever logged or put
-in an error.
+The recorder's rate limit (429, on a renewal as on any call) is kept whole as asked, up to
+a year (`RETRY_MOST_S`). Neither a token nor the saved values nor an answer's body is ever
+logged or put in an error.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import math
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -61,6 +62,8 @@ PROTOCOL = "2025-03-26"
 RENEW_BEFORE = timedelta(seconds=60)
 RETRY_DEFAULT_S = 30 * 60.0
 """How long to wait after a 429 that says no time."""
+RETRY_MOST_S = 365 * 24 * 60 * 60.0
+"""The longest wait a 429 is taken at: a year. A wait above it is capped at it."""
 RENEWING = "renewing"
 """The saved mark of a renewal under way: when it began."""
 RECONNECT = "reconnect"
@@ -493,20 +496,22 @@ class Connection:
 
 
 def _retry_after(resp: httpx.Response, clock: Callable[[], datetime]) -> float:
-    """The seconds a 429 asks for, as seconds or as a date, never shortened; half an hour
-    when it says none."""
+    """The seconds a 429 asks for, as seconds or as a date, whole up to `RETRY_MOST_S`; half
+    an hour when it says none that can be read."""
     said = resp.headers.get("retry-after", "").strip()
     try:
-        return max(float(said), 0.0)
+        wait = float(said)
     except ValueError:
-        pass
-    try:
-        when = cast("datetime", parsedate_to_datetime(said))
-    except (TypeError, ValueError, IndexError):
+        try:
+            when = cast("datetime", parsedate_to_datetime(said))
+        except (TypeError, ValueError, IndexError):
+            return RETRY_DEFAULT_S
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        wait = (when - clock()).total_seconds()
+    if math.isnan(wait):
         return RETRY_DEFAULT_S
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=UTC)
-    return max((when - clock()).total_seconds(), 0.0)
+    return min(max(wait, 0.0), RETRY_MOST_S)
 
 
 def _message(resp: httpx.Response) -> dict[str, Any]:
