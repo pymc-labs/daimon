@@ -14,6 +14,7 @@ import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
+from daimon.adapters.mcp.tools._call_place import place_for, switch_for
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._owner import caller_owns_agent, may_own
 from daimon.adapters.mcp.tools.discord._card import card_rows, card_view
@@ -25,9 +26,9 @@ from daimon.adapters.mcp.tools.discord._client import (
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.core import secret_share_flow as flow
 from daimon.core import secret_shares as words
+from daimon.core import space_reads
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import secret_shares as store
-from daimon.core.stores.agent_files import get_agent_file
 from daimon.core.stores.secret_shares import ShareView
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -86,6 +87,7 @@ async def share_secret_with_impl(
         raise ToolError(words.BAD_LABEL)
     ma_agent_id = origin.responder_ma_agent_id
     agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ma_agent_id)
+    switch = switch_for(runtime, auth)
     async with runtime.session_factory() as session:
         # A held card goes to the asker's DMs first, so the asker's policy applies too.
         for dm_person in dict.fromkeys((recipient, asker)):
@@ -99,10 +101,21 @@ async def share_secret_with_impl(
             if refusal is not None:
                 raise ToolError(refusal)
         admin = await current_admin(session, auth)
-        row = await get_agent_file(
-            session, tenant_id=auth.tenant_id, agent_id=agent_id, key=key_name
+        # The key this agent's `.env` holds here: by place when the workspace reads by place.
+        row = await space_reads.env_file(
+            runtime.session_factory,
+            session,
+            tenant_id=auth.tenant_id,
+            agent_id=agent_id,
+            key=key_name,
+            switch=switch,
+            place=place_for(runtime, auth),
         )
     if row is None:
+        if await space_reads.key_mode(switch) == "none":
+            from daimon.core.turn.approvals import switch_unread_refusal
+
+            raise ToolError(switch_unread_refusal(key_name))
         raise ToolError(f"This agent has no key named {key_name}.")
     if recipient != asker and not admin:
         raise ToolError("Only an admin can send a key to someone else. It can go to you.")

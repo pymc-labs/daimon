@@ -59,7 +59,7 @@ from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.discord_raw_facts import ROLE, Channel, Member, Overwrite, RawFacts
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
-from daimon.core.stores.tenants import delete_tenant
+from daimon.core.stores.tenants import delete_tenant, get_tenant
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     RENAMED_DAIMON_TOOLS,
@@ -130,7 +130,9 @@ OLD_READS: dict[str, frozenset[str]] = {
             "count_connector_tokens_for_account",
         }
     ),
-    "daimon.core.stores.agent_files": frozenset({"list_agent_files"}),
+    "daimon.core.stores.agent_files": frozenset(
+        {"list_agent_files", "get_agent_file", "list_agent_file_revisions"}
+    ),
 }
 
 #: Routed: the reads that decide a tool call, found only in the seam.
@@ -175,6 +177,11 @@ KEEPS: dict[Site, str] = {
     ("core/daimon/core/erasure.py", "<module>", "count_connector_tokens_for_account"): (
         "a person's erasure counts their own sign-ins to delete them, wherever they are kept"
     ),
+    (
+        "adapters/mcp/daimon/adapters/mcp/tools/self_edit.py",
+        "_self_read_file_impl",
+        "get_agent_file",
+    ): ("an agent's own private notes belong to the agent, not to a place"),
 }
 
 #: Areas not yet routed through the seam, each site counted (the plan's 71 + 11 sites less
@@ -372,11 +379,19 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
             "list_agent_files",
         ): 1,
         (
+            "adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py",
+            "_request_agent_key_impl",
+            "get_agent_file",
+        ): 1,
+        (
             "adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py",
             "_remove_agent_key_impl",
             "list_agent_files",
         ): 1,
         ("core/daimon/core/agent_details.py", "load_agent_details", "list_agent_files"): 1,
+        ("core/daimon/core/agent_keys.py", "list_key_names", "list_agent_file_revisions"): 1,
+        ("core/daimon/core/agent_keys.py", "remove_key", "list_agent_file_revisions"): 1,
+        ("core/daimon/core/agent_keys.py", "set_key", "list_agent_file_revisions"): 1,
         ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): 1,
         ("core/daimon/core/credential_submit.py", "apply_env_file_submit", "list_agent_files"): 1,
         (
@@ -385,6 +400,11 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
             "list_agent_files",
         ): 1,
         ("core/daimon/core/session_update_ops.py", "_replace_env_file", "list_agent_files"): 1,
+        (
+            "core/daimon/core/sessions.py",
+            "project_session_resources",
+            "list_agent_file_revisions",
+        ): 1,
         ("core/daimon/core/turn/provider_env.py", "agent_env_file", "list_agent_files"): 1,
         ("core/daimon/core/turn_keys.py", "list_mounted_key_names", "list_agent_files"): 1,
         ("core/daimon/core/turn_keys.py", "list_turn_key_names", "list_agent_files"): 1,
@@ -427,8 +447,46 @@ AREA_COUNTS: dict[str, int] = {
     "tool rule settings": 12,
     "repository grants": 34,
     "keys and sign-ins": 12,
-    "the .env keys": 10,
+    "the .env keys": 15,
 }
+
+#: Why each `.env` key site above is not routed yet, and what it waits on. A session's
+#: `.env` is prepared before its turn's record exists, so it reads by the session's own
+#: place, which comes with the session vault's move and the replacing of a session whose
+#: place changed (not built here). A key write's own check reads what the write by agent
+#: will meet, and a view of an agent's keys pairs with those writes: both move with the
+#: `.env` writes by Space.
+_COMPOSES = "composes a session's `.env`: waits on the session's own place"
+_WRITES = "a key write's own check: moves with the `.env` writes by Space"
+_VIEWS = "shows an agent's keys beside the writes that change them: moves with those writes"
+ENV_WAITS: dict[Site, str] = {
+    ("adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py", "_list_agent_keys_impl", "list_agent_files"): _VIEWS,
+    ("adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py", "_remove_agent_key_impl", "list_agent_files"): _WRITES,
+    ("adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py", "_request_agent_key_impl", "get_agent_file"): _WRITES,
+    ("core/daimon/core/agent_details.py", "load_agent_details", "list_agent_files"): _VIEWS,
+    ("core/daimon/core/agent_keys.py", "list_key_names", "list_agent_file_revisions"): _VIEWS,
+    ("core/daimon/core/agent_keys.py", "remove_key", "list_agent_file_revisions"): _WRITES,
+    ("core/daimon/core/agent_keys.py", "set_key", "list_agent_file_revisions"): _WRITES,
+    ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): _COMPOSES,
+    ("core/daimon/core/credential_submit.py", "apply_env_file_submit", "list_agent_files"): _WRITES,
+    ("core/daimon/core/session_preparation_stages.py", "desired_snapshot_for", "list_agent_files"): _COMPOSES,
+    ("core/daimon/core/session_update_ops.py", "_replace_env_file", "list_agent_files"): _COMPOSES,
+    ("core/daimon/core/sessions.py", "project_session_resources", "list_agent_file_revisions"): _COMPOSES,
+    ("core/daimon/core/turn/provider_env.py", "agent_env_file", "list_agent_files"): _COMPOSES,
+    ("core/daimon/core/turn_keys.py", "list_mounted_key_names", "list_agent_files"): _COMPOSES,
+    ("core/daimon/core/turn_keys.py", "list_turn_key_names", "list_agent_files"): _WRITES,
+}  # fmt: skip
+
+#: The `.env` reads routed through the seam (`space_reads.env_rows`, `env_file`), found from
+#: the code by caller, and why each reads by place.
+ENV_ROUTED: dict[tuple[str, str], str] = {
+    ("adapters/mcp/daimon/adapters/mcp/tools/secret_shares.py", "share_secret_with_impl"): (
+        "sends a key's value to a person: only a key the place reaches"
+    ),
+}
+ENV_SEAM_READS = 2
+"""The reads by agent the seam's `.env` reads make below On: `list_agent_files` and
+`get_agent_file`."""
 
 
 #: Uses of an old read inside the module that defines it, in a helper that is part of a
@@ -1018,7 +1076,8 @@ def test_every_old_read_is_routed_or_listed() -> None:
 #: The reads by agent the seam itself keeps, each below On only: the tool call rules
 #: (`get_for_call`, `daimon_rule_tools` and the two backstop reads), and the tool servers'
 #: keys (`shared_key_urls`, `shared_key_rows`, `shared_keys`, `agent_page_keys`,
-#: `server_token`, `hidden_server_names`, `source_key_urls`).
+#: `server_token`, `hidden_server_names`, `source_key_urls`), and the saved keys (`env_rows`,
+#: `env_file`).
 SEAM_READS = Counter(
     {
         "get_for_call": 1,
@@ -1029,6 +1088,8 @@ SEAM_READS = Counter(
         "resolve_agent_mcp_credentials": 2,
         "connector_access_token": 1,
         "resolve_hidden_mcp_server_names": 1,
+        "list_agent_files": 1,
+        "get_agent_file": 1,
     }
 )
 
@@ -1042,6 +1103,26 @@ def test_the_areas_left_are_counted() -> None:
         read for (path, _, read), n in _sites().items() if path == SEAM for _ in range(n)
     )
     assert seam == SEAM_READS, "each read by agent the seam keeps below On"
+
+
+def test_every_env_key_site_is_routed_kept_or_waits_with_a_reason() -> None:
+    """Found from the code: each `.env` key read not routed says what it waits on, and each
+    call of the seam's `.env` reads is listed with why it reads by place."""
+    waiting = NOT_YET_AREAS["the .env keys"]
+    assert set(ENV_WAITS) == set(waiting)
+    found: set[tuple[str, str]] = set()
+    for path in _product_files():
+        rel = str(path.relative_to(ROOT))
+        if rel == SEAM or "space_reads" not in path.read_text():
+            continue
+        uses = _uses(path)
+        for where, call in uses.calls:
+            if uses.dotted(call.func) in (
+                "daimon.core.space_reads.env_rows",
+                "daimon.core.space_reads.env_file",
+            ):
+                found.add((rel, where))
+    assert found == set(ENV_ROUTED)
 
 
 def test_every_read_with_no_place_says_why() -> None:
@@ -3605,6 +3686,183 @@ async def test_each_write_leaves_a_new_version_when_the_clock_reads_no_later(
     assert _changed_at(third.version) == ahead + timedelta(microseconds=2)
 
 
+# ---- The .env keys (`space_reads.env_rows`, `env_file`) ----------------------------------------
+
+
+async def _save_env(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant: uuid.UUID,
+    rows: tuple[tuple[uuid.UUID, uuid.UUID | None, str, str, bool], ...],
+) -> None:
+    """(agent, Space or None, name, value, shared across Spaces): stored `.env` keys."""
+    from daimon.core._models import AgentFile
+    from daimon.core.stores.agent_files import put_agent_file
+    from sqlalchemy import update
+
+    async with sessions.begin() as s:
+        for agent, space, key, value, shared in rows:
+            await put_agent_file(
+                s, tenant_id=tenant, agent_id=agent, key=key, content=value, set_by_account_id=None
+            )
+            await s.execute(
+                update(AgentFile)
+                .where(AgentFile.tenant_id == tenant, AgentFile.agent_id == agent)
+                .where(AgentFile.key == key)
+                .values(space_id=space, shared_across_spaces=shared)
+            )
+
+
+def _env(rows: list[Any]) -> list[tuple[str, str]]:
+    return [(row.key, row.content) for row in rows]
+
+
+async def test_below_on_the_env_is_the_agents_own_and_none_with_no_switch_value(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Off and Report only read today's rows by agent: the same rows in the same order with
+    the same statements, and the place never asked. With no value for the switch the `.env`
+    is empty and nothing is read: a key opens access, so it is never the read by agent."""
+    from daimon.core.stores.agent_files import get_agent_file, list_agent_files
+
+    tenant = (await make_tenant(db_session)).id
+    agent, other = uuid.uuid4(), uuid.uuid4()
+    await _save_env(
+        db_session_factory,
+        tenant,
+        (
+            (agent, None, "mid", "m", False),
+            (agent, None, "ZED", "z", False),
+            (agent, None, "API_KEY", "a", False),
+            (other, None, "OTHER", "o", False),
+        ),
+    )
+    statements: list[str] = []
+    connection = cast("Any", db_session.bind).sync_connection
+    event.listen(connection, "before_cursor_execute", lambda *a: statements.append(str(a[2])))  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    ids = {"tenant_id": tenant, "agent_id": agent}
+    async with db_session_factory() as session:
+        statements.clear()
+        today = await list_agent_files(session, **ids)
+        today_file = await get_agent_file(session, **ids, key="ZED")
+        today_count = len(statements)
+        for value in (OFF, "shadow"):
+            switch = _switch_of(value)
+            assert await space_reads.key_mode(switch) == "by agent"
+            statements.clear()
+            rows = await space_reads.env_rows(
+                db_session_factory, session, **ids, switch=switch, place=_never
+            )
+            found = await space_reads.env_file(
+                db_session_factory, session, **ids, key="ZED", switch=switch, place=_never
+            )
+            assert len(statements) == today_count, statements
+            assert _env(rows) == _env(today) == [("API_KEY", "a"), ("ZED", "z"), ("mid", "m")]
+            assert found == today_file
+        unread = space_reads.Switch.unknown("a test")
+        assert await space_reads.key_mode(unread) == "none"
+        statements.clear()
+        assert await space_reads.env_rows(
+            db_session_factory, session, **ids, switch=unread, place=_never
+        ) == []  # fmt: skip
+        assert await space_reads.env_file(
+            db_session_factory, session, **ids, key="ZED", switch=unread, place=_never
+        ) is None  # fmt: skip
+        assert statements == []
+    assert await space_reads.key_mode(_switch_of(ON)) == "by place"
+
+
+CAL_D = "750000000000000003"
+
+
+async def test_on_the_env_is_what_the_place_reaches_whatever_agent_runs(named: _Named) -> None:
+    """On, a named Space's room gets that Space's keys and the workspace's shared across
+    Spaces; a private place gets the Spaces of its person, and a name two of them hold is
+    left out, that name only; a room outside every Space, a place not established and a run
+    for nobody on a workspace that tells people apart get none. One key reads the same."""
+    tenant = named.tenant
+    core, ops = named_space_id(tenant, "core"), named_space_id(tenant, "ops")
+    workspace = workspace_space_id(tenant)
+    async with named.sessions.begin() as s:
+        row = await get_tenant(s, tenant)
+        assert row is not None
+        cal = await make_account(s, tenant=row)
+        await make_platform_principal(
+            s, platform="discord", external_id=CAL_D, tenant=row, account=cal
+        )
+        now = datetime.now(UTC)
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=tenant, rooms={}, now=now, fresh_until=now + timedelta(hours=1)
+        )
+        both = Member(CAL_D, (GUILD, STAFF, CORE_ROLE, OPS_ROLE))
+        facts = RawFacts(GUILD, OWNER, FACTS.roles, FACTS.channels, (*FACTS.members, both))
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=tenant, facts=facts, generation=generation, now=now
+        )
+    runs, elsewhere = uuid.uuid4(), uuid.uuid4()
+    await _save_env(
+        named.sessions,
+        tenant,
+        (
+            (core, core, "CORE_KEY", "core", False),
+            (core, core, "SAME", "core-same", False),
+            (ops, ops, "OPS_KEY", "ops", False),
+            (ops, ops, "SAME", "ops-same", False),
+            (workspace, workspace, "SHARED", "shared", True),
+            (workspace, workspace, "TEAM_ONLY", "team", False),
+            (runs, None, "AGENT_OWN", "not in any Space", False),
+        ),
+    )
+
+    def dm(person: uuid.UUID, external: str) -> CallPlace:
+        return CallPlace(tenant, "turn", "discord", "dm", person, external, None)
+
+    places: dict[str, tuple[space_reads.PlaceFor, list[tuple[str, str]]]] = {
+        "core's room": (
+            space_reads.at(_call(named, room=CORE_ROOM)),
+            [("CORE_KEY", "core"), ("SAME", "core-same"), ("SHARED", "shared")],
+        ),
+        "ops's room": (
+            space_reads.at(_call(named, room=OPS_ROOM, ben=True)),
+            [("OPS_KEY", "ops"), ("SAME", "ops-same"), ("SHARED", "shared")],
+        ),
+        "a member of core, privately": (
+            space_reads.at(dm(named.ana, ANA_D)),
+            [("CORE_KEY", "core"), ("SAME", "core-same")],
+        ),
+        "a member of both, privately": (
+            space_reads.at(dm(cal.id, CAL_D)),
+            [("CORE_KEY", "core"), ("OPS_KEY", "ops")],
+        ),
+        "a room outside every Space": (space_reads.at(_call(named, room=GENERAL)), []),
+        "a place not established": (space_reads.nowhere(tenant, "a test"), []),
+        "a run for nobody": (
+            space_reads.run_in(named.sessions, tenant, room=CORE_ROOM, person=None),
+            [],
+        ),
+    }
+    found: dict[str, list[tuple[str, str]]] = {}
+    for name, (place, _) in places.items():
+        async with named.sessions() as s:
+            for agent in (runs, elsewhere):
+                rows = await space_reads.env_rows(
+                    named.sessions, s, tenant_id=tenant, agent_id=agent,
+                    switch=_switch_of(ON), place=place,
+                )  # fmt: skip
+                found.setdefault(name, _env(rows))
+                assert _env(rows) == found[name], f"{name}: the agent that runs is no input"
+            for key, value in found[name]:
+                one = await space_reads.env_file(
+                    named.sessions, s, tenant_id=tenant, agent_id=runs, key=key,
+                    switch=_switch_of(ON), place=place,
+                )  # fmt: skip
+                assert one is not None and one.content == value, (name, key)
+            assert await space_reads.env_file(
+                named.sessions, s, tenant_id=tenant, agent_id=runs, key="AGENT_OWN",
+                switch=_switch_of(ON), place=place,
+            ) is None  # fmt: skip
+    assert found == {name: want for name, (_, want) in places.items()}
+
+
 #: Each unit (a function, a method, or a module's own body) that reads or writes a key table
 #: in a statement that does not leave an integration's key out (`stores.key_targets`), or
 #: names a key table outside any statement, and why. Found from the code by
@@ -3686,19 +3944,41 @@ MIGRATIONS_NAMING_KEY_TABLES: dict[str, str] = {
 #: Scripts that name a key table, and why. None does.
 SCRIPTS_NAMING_KEY_TABLES: dict[str, str] = {}
 
-_KEY_MODELS = frozenset({"AgentMcpCredential", "ConnectorToken"})
-_KEY_TABLE_IN_TEXT = re.compile(r"\b(agent_mcp_credentials|connector_tokens)\b")
+
+@dataclass(frozen=True)
+class _Tables:
+    """Tables a query scan looks for: their models, their names in raw SQL, and what
+    leaves the rows the scan is about out within one statement (none: every statement
+    counts)."""
+
+    models: frozenset[str]
+    names: tuple[str, ...]
+    leaves_out: frozenset[str] = frozenset()
+
+    @property
+    def in_text(self) -> re.Pattern[str]:
+        return re.compile(rf"\b({'|'.join(self.names)})\b")
+
+
+#: The two key tables an integration's key shares with tool servers' keys; what leaves an
+#: integration's key out inside one statement.
+INTEGRATION_KEYS = _Tables(
+    frozenset({"AgentMcpCredential", "ConnectorToken"}),
+    ("agent_mcp_credentials", "connector_tokens"),
+    frozenset({"tool_servers_only", "_TOOL_SERVER"}),
+)
+#: An agent's saved keys (the `.env`): nothing leaves a row out, every statement counts.
+SAVED_KEYS = _Tables(frozenset({"AgentFile"}), ("agent_files",))
 _MODULE_PATH = re.compile(r"\bdaimon(\.\w+)+")
 _STATEMENTS = frozenset({"select", "update", "delete", "insert", "text", "exists"})
-#: What leaves an integration's key out inside one statement.
-_LEAVES_OUT = frozenset({"tool_servers_only", "_TOOL_SERVER"})
 
 
-def _key_query_problems(source: str) -> dict[str, list[int]]:
-    """Per unit of `source`, the lines of each statement that reads or writes a key table
-    without leaving integration keys out in that statement, and of each mention of a key
-    table outside any statement (a raw table name, a model handed on). Follows import
-    aliases, the models module under any name, and names rebound to a model."""
+def _key_query_problems(source: str, tables: _Tables = INTEGRATION_KEYS) -> dict[str, list[int]]:
+    """Per unit of `source`, the lines of each statement that reads or writes one of
+    `tables` without leaving its rows out in that statement (`tables.leaves_out`), and of
+    each mention of a table outside any statement (a raw table name, a model handed on).
+    Follows import aliases, the models module under any name, and names rebound to a
+    model."""
     tree = ast.parse(source)
     parents: dict[ast.AST, ast.AST] = {}
     docstrings: set[int] = set()
@@ -3715,7 +3995,7 @@ def _key_query_problems(source: str) -> dict[str, list[int]]:
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 local = alias.asname or alias.name
-                if alias.name in _KEY_MODELS:
+                if alias.name in tables.models:
                     models.add(local)
                 elif (node.module or "").startswith("sqlalchemy") and alias.name in _STATEMENTS:
                     builders.add(local)
@@ -3724,13 +4004,13 @@ def _key_query_problems(source: str) -> dict[str, list[int]]:
         if isinstance(node, ast.Name):
             return node.id in models
         if isinstance(node, ast.Attribute):
-            return node.attr in _KEY_MODELS
+            return node.attr in tables.models
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             if id(node) in docstrings:
                 return False
             # A module's dotted path (`daimon.core.agent_mcp_credentials`) names no table.
             plain = _MODULE_PATH.sub("", node.value)
-            return node.value in _KEY_MODELS or bool(_KEY_TABLE_IN_TEXT.search(plain))
+            return node.value in tables.models or bool(tables.in_text.search(plain))
         return False
 
     changed = True
@@ -3769,8 +4049,8 @@ def _key_query_problems(source: str) -> dict[str, list[int]]:
 
     def leaves_out(node: ast.AST) -> bool:
         return any(
-            (isinstance(n, ast.Name) and n.id in _LEAVES_OUT)
-            or (isinstance(n, ast.Attribute) and n.attr in _LEAVES_OUT)
+            (isinstance(n, ast.Name) and n.id in tables.leaves_out)
+            or (isinstance(n, ast.Attribute) and n.attr in tables.leaves_out)
             for n in ast.walk(node)
         )
 
@@ -3818,21 +4098,20 @@ def _key_query_files() -> Iterator[tuple[str, Path]]:
     yield from (("migration", p) for p in (ROOT / "core/alembic").glob("**/*.py"))
 
 
-def test_every_query_of_the_key_tables_leaves_integration_keys_out_or_says_why() -> None:
-    """An integration's key shares the two key tables with tool servers' keys. In product
-    code, every statement (`select`, `update`, `delete`, `insert`, `text`, `exists`, a read
-    by primary key) that touches either table leaves those rows out within that statement,
-    and no table is named outside a statement; otherwise its unit is listed with its reason
-    (the key home itself, the guarded writers, erasure and retirement, which must still
-    remove them, an agent's re-key, which moves them). Every script and migration that names
-    a table is listed by file. A listing that no longer applies fails."""
+@cache
+def _table_queries(
+    tables: _Tables, *skip: str
+) -> tuple[dict[tuple[str, str], list[int]], dict[str, set[str]]]:
+    """Each product unit (module, unit) that `_key_query_problems` flags for `tables`, with
+    its lines, and each script and migration that names one, by kind. The models module and
+    `skip` define the tables and are not read."""
     found: dict[tuple[str, str], list[int]] = {}
     files: dict[str, set[str]] = {"script": set(), "migration": set()}
     for kind, path in _key_query_files():
         text = path.read_text()
-        if not any(n in text for n in (*_KEY_MODELS, "agent_mcp_credentials", "connector_tokens")):
+        if not any(n in text for n in (*tables.models, *tables.names)):
             continue
-        problems = _key_query_problems(text)
+        problems = _key_query_problems(text, tables)
         if kind != "product":
             if problems:
                 files[kind].add(path.name)
@@ -3842,9 +4121,21 @@ def test_every_query_of_the_key_tables_leaves_integration_keys_out_or_says_why()
             if "daimon" in path.parts
             else ".".join(path.relative_to(ROOT.parent).parts)[:-3]
         )
-        if name in ("daimon.core._models", "daimon.core.stores.key_targets"):
+        if name in ("daimon.core._models", *skip):
             continue
         found.update(((name, unit), lines) for unit, lines in problems.items())
+    return found, files
+
+
+def test_every_query_of_the_key_tables_leaves_integration_keys_out_or_says_why() -> None:
+    """An integration's key shares the two key tables with tool servers' keys. In product
+    code, every statement (`select`, `update`, `delete`, `insert`, `text`, `exists`, a read
+    by primary key) that touches either table leaves those rows out within that statement,
+    and no table is named outside a statement; otherwise its unit is listed with its reason
+    (the key home itself, the guarded writers, erasure and retirement, which must still
+    remove them, an agent's re-key, which moves them). Every script and migration that names
+    a table is listed by file. A listing that no longer applies fails."""
+    found, files = _table_queries(INTEGRATION_KEYS, "daimon.core.stores.key_targets")
     assert {
         site: lines for site, lines in found.items() if site not in READS_INTEGRATION_KEYS
     } == {}
@@ -3906,6 +4197,162 @@ def test_the_key_query_scanner_flags_each_unfiltered_form(
     unfiltered query beside a filtered one) and a read by primary key, and passes a
     filtered query and a docstring."""
     assert _key_query_problems(_FIXTURE_HEAD + body) == flagged
+
+
+_STORE = "daimon.core.stores.agent_files"
+_BY_AGENT_WRITER = "a writer by agent; it moves with saving keys by Space"
+_NO_VALUE = "releases no value"
+
+#: The store's reads by place, by the units that alone call them: the seam's `.env` reads
+#: and the Space rule they apply (`space_access.env_files`).
+SEAM_STORE_READS: dict[str, frozenset[tuple[str, str]]] = {
+    "list_space_files": frozenset({("core/daimon/core/space_access.py", "env_files")}),
+    "files_of": frozenset({(SEAM, "env_rows"), (SEAM, "env_file")}),
+}
+
+#: Each unit that reads or writes an agent's saved keys (`agent_files`) in a statement, or
+#: names the table outside one, other than the store's reads tracked above (`OLD_READS`,
+#: `SEAM_STORE_READS`), and why. Found from the code by
+#: `test_every_query_of_the_saved_keys_is_a_tracked_read_or_says_why`.
+SAVED_KEY_QUERIES: dict[tuple[str, str], str] = {
+    (_STORE, "_row"): "decodes a row one of the store's listed reads or writers returned",
+    (_STORE, "put_agent_file"): _BY_AGENT_WRITER,
+    (_STORE, "put_agent_file_if_unchanged"): _BY_AGENT_WRITER,
+    (_STORE, "delete_agent_file"): _BY_AGENT_WRITER,
+    (_STORE, "count_plaintext_agent_files"): (
+        f"an operator's encryption check counts plain rows per workspace; {_NO_VALUE}"
+    ),
+    (_STORE, "count_undecryptable_agent_files"): (
+        f"an operator's encryption check counts values the keys cannot open; {_NO_VALUE}"
+    ),
+    (_STORE, "encrypt_plaintext_agent_files"): (
+        f"an operator's encryption pass rewrites each plain value in place; {_NO_VALUE}"
+    ),
+    ("daimon.core.stores.agent_rekey", "<module>"): (
+        f"an agent's new key moves its rows (an update); {_NO_VALUE}"
+    ),
+    ("daimon.core.stores.tenants", "get_tenant_dependent_counts"): (
+        f"counts a workspace's rows before it is deleted; {_NO_VALUE}"
+    ),
+    ("daimon.core.github_retirement", "<module>"): (
+        "reads which agents hold a legacy GitHub key (agent identities), not secret values"
+    ),
+    ("daimon.adapters.cli.commands.github", "preview_legacy_retirement"): (
+        "an operator's preview of the retirement above: whether an agent holds a legacy "
+        "GitHub key, not its value"
+    ),
+    ("daimon.adapters.cli.commands.tenants", "tenants_delete"): (
+        "labels the count above in an operator's output; no statement"
+    ),
+}
+
+#: Migrations that name the saved keys' table, and why: each runs once, before any release
+#: reads.
+MIGRATIONS_NAMING_SAVED_KEYS: dict[str, str] = {
+    "0001_initial_schema.py": "creates the table",
+    "0018_posted_controls_requests.py": "adds who created and last set a key",
+    "0028_sys051_agent_env_encryption.py": "adds the encoding column and its guard",
+    "0105_github_app_only.py": "removes the legacy GitHub keys",
+    "0258_spaces_stage_a.py": "adds the Space column, its backfill and triggers",
+}
+
+
+def _unlisted_saved_key_queries(
+    found: dict[tuple[str, str], list[int]],
+) -> dict[tuple[str, str], list[int]]:
+    """The flagged units that are neither a store read the inventory tracks nor listed."""
+    tracked = {(_STORE, read) for read in (*OLD_READS[_STORE], *SEAM_STORE_READS)}
+    return {
+        site: lines
+        for site, lines in found.items()
+        if site not in tracked and site not in SAVED_KEY_QUERIES
+    }
+
+
+def test_every_query_of_the_saved_keys_is_a_tracked_read_or_says_why() -> None:
+    """Every statement in product code that touches an agent's saved keys (the model or the
+    table in raw SQL, a read by primary key) is in a store read the inventory tracks (a read
+    by agent in `OLD_READS`, a read by place only the seam calls), or its unit is listed with
+    why it releases no value a place should decide. Every script and migration that names
+    the table is listed. A listing that no longer applies fails."""
+    found, files = _table_queries(SAVED_KEYS)
+    assert _unlisted_saved_key_queries(found) == {}, (
+        "read saved keys through daimon.core.space_reads, or list the unit with why"
+    )
+    tracked = {(_STORE, read) for read in (*OLD_READS[_STORE], *SEAM_STORE_READS)}
+    assert [site for site in (*SAVED_KEY_QUERIES, *tracked) if site not in found] == [], "stale"
+    assert files["migration"] == set(MIGRATIONS_NAMING_SAVED_KEYS)
+    assert files["script"] == set()
+
+
+def test_the_store_reads_by_place_are_called_only_by_the_seam() -> None:
+    """A read by place hands back whichever rows it is asked for: only the seam and the Space
+    rule it applies call one."""
+    found: dict[str, set[tuple[str, str]]] = {read: set() for read in SEAM_STORE_READS}
+    for path in _product_files():
+        if not any(read in path.read_text() for read in SEAM_STORE_READS):
+            continue
+        uses, rel = _uses(path), str(path.relative_to(ROOT))
+        for where, node in [*((w, c.func) for w, c in uses.calls), *uses.uses]:
+            module, _, name = (uses.dotted(node) or "").rpartition(".")
+            if module == _STORE and name in SEAM_STORE_READS and uses.module != _STORE:
+                found[name].add((rel, where))
+    assert found == SEAM_STORE_READS
+
+
+_SAVED_FIXTURE_HEAD = """
+from daimon.core import _models as models
+from daimon.core._models import AgentFile as AF
+from daimon.core.stores.key_targets import tool_servers_only
+from sqlalchemy import select, text
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "flagged"),
+    [
+        pytest.param(
+            "async def f(s):\n    return await s.scalars(select(AF.content))",
+            {"f": [7]},
+            id="aliased model",
+        ),
+        pytest.param(
+            "def f():\n    return select(models.AgentFile.key)", {"f": [7]}, id="module alias"
+        ),
+        pytest.param(
+            'def f(s):\n    return s.execute(text("SELECT content FROM agent_files"))',
+            {"f": [7]},
+            id="raw sql text",
+        ),
+        pytest.param(
+            "async def f(s, k):\n    return await s.get(AF, k)", {"f": [7]}, id="by primary key"
+        ),
+        pytest.param(
+            "def f():\n    return select(AF).where(tool_servers_only(AF.key))",
+            {"f": [7]},
+            id="no filter leaves a saved key out",
+        ),
+        pytest.param(
+            'SQL = "SELECT agent_id FROM agent_files"\n\ndef f(s):\n'
+            "    return s.execute(text(SQL))",
+            {"<module>": [6], "f": [9]},
+            id="raw sql in a constant",
+        ),
+        pytest.param('def f():\n    """Reads agent_files."""\n    return 1', {}, id="docstring"),
+    ],
+)
+def test_the_saved_key_scanner_flags_each_form_and_an_unlisted_one_fails(
+    body: str, flagged: dict[str, list[int]]
+) -> None:
+    """The scanner finds the saved keys' table through an aliased import, the models module,
+    raw SQL (inline or in a constant), a read by primary key, and past an integration-key
+    filter; it passes a docstring. Each flagged unit fails the inventory, in a new module
+    and as a new read in the store itself that the inventory does not track."""
+    problems = _key_query_problems(_SAVED_FIXTURE_HEAD + body, SAVED_KEYS)
+    assert problems == flagged
+    for module in ("daimon.core.peek", _STORE):
+        found = {(module, unit): lines for unit, lines in problems.items()}
+        assert _unlisted_saved_key_queries(found) == found
 
 
 class _RecordingVault:
