@@ -19,6 +19,7 @@ import json
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import quote, unquote
@@ -51,6 +52,10 @@ from .test_hubspot import KEY as HUBSPOT_KEY
 from .test_hubspot import OWNERS as HUBSPOT_OWNERS
 from .test_hubspot import HubSpot
 from .test_linkedin import COMPANY, ORG, SAID, TOKEN, LinkedIn
+from .test_notion import CHANGE as NOTION_CHANGE
+from .test_notion import SCHEMA as NOTION_SCHEMA
+from .test_notion import TOKEN as NOTION_TOKEN
+from .test_notion import Notion
 
 #: Text a person may write, with what a card could change: runs of spaces, a tab, a blank
 #: line and an edge line break, Markdown and mention syntax, emoji joined by joiners, a
@@ -115,6 +120,39 @@ def _hubspot_values(shown: str) -> Flat:
         stored = [owners[v] if field.get("referencedObjectType") == "OWNER"
                   else choices.get(v, v) for v in values]  # fmt: skip
         out[f"body.properties.{field['name']}"] = ";".join(stored)
+    return out
+
+
+def _notion_values(shown: str) -> Flat:
+    """Each column's new value from the lines the card shows (`Fact.each`): the column by
+    its name, the value as Notion documents it for the column's kind, a choice by its name,
+    a checkbox's Yes as true, a number as a number."""
+    news: dict[str, list[str]] = {}
+    for line in shown.split("\n"):
+        if not line.startswith(" "):
+            news[line] = []
+        elif line.startswith("  New: ") and line != "  New: blank":
+            news[list(news)[-1]].append(line.removeprefix('  New: "').removesuffix('"'))
+    out: Flat = {}
+    for column, values in news.items():
+        kind = NOTION_SCHEMA[column]["type"]
+        at = f"body.properties.{column}.{kind}"
+        [first, *_] = [*values, ""]
+        if kind == "multi_select":
+            out[at] = [{"name": v} for v in values]
+        elif kind in ("select", "status"):
+            out[f"{at}.name"] = first
+        elif kind in ("title", "rich_text"):
+            out[at] = [{"type": "text", "text": {"content": first}}]
+        elif kind == "checkbox":
+            out[at] = first == "Yes"
+        elif kind == "date":
+            out[f"{at}.start"] = first
+        elif kind == "number":
+            # As decimal text, both sides (`flat`): never the conversion the tool makes.
+            out[at] = Decimal(first)
+        else:
+            out[at] = first
     return out
 
 
@@ -200,6 +238,15 @@ WRITES: dict[str, Write] = {
          "header.authorization": (f"Bearer {HUBSPOT_KEY['token']}",
                                   "the saved key, never shown")},
     ),
+    "notion_change": Write(
+        NOTION_CHANGE,
+        # The row's link opens the row the change is sent to.
+        {"row_id": lambda v: {"path": f"/v1/pages/{v.rsplit('/', 1)[-1]}"},
+         "changes": _notion_values},
+        {"method": ("PATCH", "Notion's update-a-page call"),
+         "header.authorization": (f"Bearer {NOTION_TOKEN}", "the saved key, never shown"),
+         "header.notion-version": ("2026-03-11", "the API version Daimon reads Notion at")},
+    ),
 }  # fmt: skip
 #: Facts a write checks against the vendor before it sends, and never sends.
 CHECKED: dict[str, frozenset[str]] = {
@@ -207,6 +254,7 @@ CHECKED: dict[str, frozenset[str]] = {
     "linkedin_create": frozenset({"page_name"}),
     "linkedin_update": frozenset({"page_name", "current_text"}),
     "linkedin_delete": frozenset({"page_name", "current_text"}),
+    "notion_change": frozenset({"workspace_name", "table_name", "row_name"}),
 }
 #: Inputs of a write that are not on its card, each with why.
 NOT_A_FACT: dict[str, dict[str, str]] = {
@@ -273,7 +321,8 @@ def flat(request: httpx.Request) -> Flat:
     out: Flat = {"method": request.method, "path": request.url.raw_path.decode().split("?")[0]}
     out |= {f"query.{k}": v for k, v in request.url.params.multi_items()}
     if request.content:
-        _leaves("body", json.loads(request.content), out)
+        # Numbers as the decimal text sent, so a float that rounds shows as a difference.
+        _leaves("body", json.loads(request.content, parse_float=Decimal), out)
     out |= {f"header.{k}": v for k, v in request.headers.items() if k not in TRANSPORT_HEADERS}
     return out
 
@@ -328,6 +377,10 @@ async def _vendor(tool: str, rig: Rig, monkeypatch: pytest.MonkeyPatch) -> Calla
             await save_key(rig, "hubspot", HUBSPOT_KEY)
         hubspot = HubSpot(monkeypatch)
         return lambda: hubspot.calls
+    if tool.startswith("notion_"):
+        rig.home.keys["notion"] = SavedKey({"token": NOTION_TOKEN}, "shared", "v1")
+        notion = Notion(monkeypatch)
+        return lambda: notion.calls
     if tool.startswith("dub_"):
         rig.home.keys["dub"] = SavedKey({"api_key": DUB_SECRET}, "shared", "v1")
         dub = fake_vendor(monkeypatch, "api.dub.co", _dub)

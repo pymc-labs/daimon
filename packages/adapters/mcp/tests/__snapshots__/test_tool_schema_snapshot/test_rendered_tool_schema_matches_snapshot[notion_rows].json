@@ -1,0 +1,97 @@
+{
+  "description": [
+    "Read the rows of a Notion table shared with Daimon's integration, filtered and",
+    "sorted by its columns. Each row is its id, then its values under the columns' names:",
+    "a choice by its name, several as a list, a checkbox as Yes or No, a date as",
+    "YYYY-MM-DD. For you, not to pass on: `fields` gives each column's kind and choices;",
+    "notion_change takes the Notion workspace, the table's title, a row's id, its first value",
+    "(its title) and each column's name and value exactly as shown here. A column with",
+    "cannot_change can't be changed: tell the person that sentence instead of asking for",
+    "the change. For more, call again with cursor set to next_cursor."
+  ],
+  "parameters": {
+    "$defs": {
+      "JsonValue": {}
+    },
+    "additionalProperties": false,
+    "properties": {
+      "columns": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only these columns, by name; at most 25. None shows them all."
+      },
+      "cursor": {
+        "anyOf": [
+          {
+            "maxLength": 200,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "next_cursor from the answer before."
+      },
+      "filter": {
+        "anyOf": [
+          {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "A Notion filter, with column names, as {\"property\": \"Status\", \"status\": {\"equals\": \"Done\"}}."
+      },
+      "limit": {
+        "default": 25,
+        "description": "Rows to return, 1-100.",
+        "maximum": 100,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "sorts": {
+        "anyOf": [
+          {
+            "items": {
+              "additionalProperties": {
+                "$ref": "#/$defs/JsonValue"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Notion sorts, as [{\"property\": \"Due\", \"direction\": \"ascending\"}]."
+      },
+      "table_name": {
+        "description": "The table: its title, its link or its id.",
+        "maxLength": 500,
+        "type": "string"
+      }
+    },
+    "required": [
+      "table_name"
+    ],
+    "type": "object"
+  }
+}

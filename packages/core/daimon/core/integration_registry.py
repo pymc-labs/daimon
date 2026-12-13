@@ -168,7 +168,41 @@ REGISTRY: Final[tuple[Integration, ...]] = (
     ),
     Integration("google"),
     Integration("toggl"),
-    Integration("notion"),
+    Integration(
+        "notion",
+        tools=frozenset({"notion_find", "notion_page", "notion_rows", "notion_change"}),
+        writes=frozenset({"notion_change"}),
+        confirmed=MappingProxyType({"notion_change": "changes"}),
+        cards=MappingProxyType(
+            {
+                "notion_change": WriteCard(
+                    "Change a row in a Notion table",
+                    "Nothing was changed in Notion",
+                    "Notion saves the new values at once, as Daimon's Notion integration.",
+                    (
+                        Fact("Notion workspace", "workspace_name"),
+                        Fact("Table", "table_name"),
+                        Fact("Row", "row_name"),
+                        # The row's own page: a row's title need not be unique in its table.
+                        Fact("The row in Notion", "row_id", link="https://www.notion.so/{}"),
+                        # Each column by its name, its value now and the new one.
+                        Fact(
+                            "Values",
+                            "changes",
+                            "none",
+                            limit=400,
+                            each=Each("column", (("Now", "now"), ("New", "new"))),
+                        ),
+                    ),
+                    # A changed value can start an automation set on the table in Notion (a
+                    # message, an edit, a new page), which changing it back doesn't recall.
+                    cannot_undo="This can start Notion automations set on this table. "
+                    "Changing it back will not undo them.",
+                )
+            }
+        ),
+        destructive=frozenset({"notion_change"}),
+    ),
     Integration(
         "mailchimp",
         tools=frozenset(

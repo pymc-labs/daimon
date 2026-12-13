@@ -79,6 +79,8 @@ from .test_hubspot import _grant as hubspot_grant  # pyright: ignore[reportPriva
 from .test_linkedin import GRANT as LINKEDIN_GRANT
 from .test_linkedin import TOKEN as LINKEDIN_TOKEN
 from .test_linkedin import LinkedIn
+from .test_notion import TOKEN as NOTION_TOKEN
+from .test_notion import Notion
 
 PACK = Path(integrations.__file__).parent
 KEY = SavedKey({"api_key": "k_test_0123456789"}, "shared", "v1")
@@ -723,7 +725,7 @@ _EXPIRED = {"expires_at": int(time.time()) - 10}
 @pytest.mark.parametrize(
     ("tool", "renews"),
     [("dub_links", False), ("linkedin_posts", False), ("linkedin_posts", True),
-     ("hubspot_find", False), ("hubspot_find", True)],
+     ("hubspot_find", False), ("hubspot_find", True), ("notion_find", False)],
 )  # fmt: skip
 async def test_one_call_decides_its_place_once_with_or_without_a_renewal(
     home_rig: Rig, monkeypatch: pytest.MonkeyPatch, tool: str, renews: bool
@@ -753,6 +755,11 @@ async def test_one_call_decides_its_place_once_with_or_without_a_renewal(
         linkedin = LinkedIn(monkeypatch)
         renewals = lambda: len(linkedin.token_calls)  # noqa: E731
         args = {}
+    elif tool == "notion_find":
+        await save_key(home_rig, "notion", {"token": NOTION_TOKEN})
+        Notion(monkeypatch)
+        renewals = lambda: 0  # noqa: E731
+        args = {"query": "tasks"}
     else:
         await save_key(home_rig, "hubspot", hubspot_grant(**_EXPIRED) if renews else HUBSPOT_KEY)
         hubspot = HubSpot(monkeypatch)

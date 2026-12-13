@@ -1,0 +1,87 @@
+{
+  "description": [
+    "Change values of one row of a Notion table, as Daimon's Notion integration. Each change waits for a person's approval first, and its card shows the Notion workspace, the table, the row with a link to it and, under each column's name, its value now and the new one, exactly as sent. Just before sending, it reads the row again and sends nothing if any of them isn't exactly what Notion has; an edit made in Notion in that same instant can still be overwritten. It can start automations set on the table in Notion. A value with a line break can't be shown on the card, so it can't be set here, and text with formatting, a link or a mention can be changed only in Notion. For you, not to pass on: in a conversation it waits for a person's press on its card; a routine a person approved with this write in it may run it unattended. Take the Notion workspace, the table's title, the row's id, its title and each column's name and value now from notion_rows, exactly as shown there, a value now of several choices as the list shown. Never ask for a column whose cannot_change is set: tell the person that sentence. After an error that says Daimon can't tell whether it was done, look with notion_rows before anything else and never send the change again before you have looked."
+  ],
+  "parameters": {
+    "$defs": {
+      "Change": {
+        "additionalProperties": false,
+        "description": "One value to change: what the card shows and what is sent.",
+        "properties": {
+          "column": {
+            "description": "The column's name, exactly as notion_rows names it.",
+            "type": "string"
+          },
+          "new": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "The new value, exactly as it should read: a choice by its name, several choices as a list of names, a checkbox as Yes or No, a date as YYYY-MM-DD. Empty text, or an empty list, clears it."
+          },
+          "now": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "default": "",
+            "description": "The value now, exactly as notion_rows shows it: for a column of several choices, the list it shows; empty when blank."
+          }
+        },
+        "required": [
+          "column",
+          "new"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "changes": {
+        "description": "The values to change, 1-10.",
+        "items": {
+          "$ref": "#/$defs/Change"
+        },
+        "type": "array"
+      },
+      "row_id": {
+        "description": "The row's id, from notion_rows.",
+        "type": "string"
+      },
+      "row_name": {
+        "description": "The row's title, its first value in notion_rows, exactly.",
+        "type": "string"
+      },
+      "table_name": {
+        "description": "The table's title, exactly as notion_rows shows it.",
+        "type": "string"
+      },
+      "workspace_name": {
+        "description": "The Notion workspace, exactly as notion_rows names it.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspace_name",
+      "table_name",
+      "row_id",
+      "row_name",
+      "changes"
+    ],
+    "type": "object"
+  }
+}
