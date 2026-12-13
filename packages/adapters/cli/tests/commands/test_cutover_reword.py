@@ -191,7 +191,7 @@ def test_a_names_file_holds_the_whole_table(tmp_path: Path) -> None:
     path = tmp_path / "names.json"
     path.write_text(json.dumps(NAMES))
     assert load_table(path).document() == TABLE.document() == NAMES
-    runner = CliRunner(env={"COLUMNS": "300"})
+    runner = CliRunner(env={"COLUMNS": "300", "NO_COLOR": "1", "TERM": "dumb"})
     tenant = str(uuid.uuid4())
     scan = runner.invoke(cutover_app, ["reword", "scan", "--tenant", tenant])
     assert scan.exit_code == 2 and "--names" in scan.output, "scan needs the names file"
