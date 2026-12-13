@@ -14,6 +14,7 @@ Every function runs in the caller's session and transaction.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -27,6 +28,32 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 EMAIL: Final = "email"
 GITHUB: Final = "github"
+IMPORTED: Final = "imported"
+"""How a tie the cutover's import made says it was made: it stands until the person's own
+sign-in replaces it, and `copy_github_links` keeps it."""
+GITHUB_MAX: Final = 2**63 - 1
+"""The largest GitHub account number a tie may hold (a `BIGINT`, as the access cache reads it)."""
+_EMAIL: Final = re.compile(r"[^@\s]{1,64}@[^@\s]{1,255}")
+_DIGITS: Final = re.compile(r"\+?[0-9]{1,25}")
+
+
+def normal_value(kind: str, value: str) -> str:
+    """The one spelling of a tie's value that every writer stores and every reader compares:
+    an email trimmed and lowercased, a GitHub account's number in plain decimal (`0505` and
+    `+505` are `505`), anything else trimmed. Raises ValueError for a value that is not one
+    of its kind."""
+    found = value.strip()
+    if kind == EMAIL:
+        if not _EMAIL.fullmatch(found):
+            raise ValueError("not an email address")
+        return found.lower()
+    if kind == GITHUB:
+        if not _DIGITS.fullmatch(found) or not 0 < int(found) <= GITHUB_MAX:
+            raise ValueError("not a GitHub account's number")
+        return str(int(found))
+    if not found:
+        raise ValueError("empty")
+    return found
 
 
 @dataclass(frozen=True)
@@ -82,6 +109,72 @@ async def link(
         new.on_conflict_do_update(
             index_elements=[AccountExternalId.account_id, AccountExternalId.kind], set_=values
         )
+    )
+
+
+async def add_if_free(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+    tie: ExternalId,
+) -> ExternalId | None:
+    """Add `tie` to the account, or with no account hold it for its chat user (`tie.platform`,
+    `tie.platform_user_id`), only when that place has no tie of its kind yet. None when it
+    was added; otherwise the tie already there, unchanged. The check and the write are one
+    statement, so a tie someone makes at the same moment is never replaced. The value must
+    already be in its one spelling (`normal_value`)."""
+    if normal_value(tie.kind, tie.value) != tie.value:
+        raise ValueError("Give the tie's value as normal_value spells it.")
+    if account_id is not None:
+        added = await session.scalar(
+            insert(AccountExternalId)
+            .values(
+                tenant_id=tenant_id,
+                account_id=account_id,
+                kind=tie.kind,
+                value=tie.value,
+                how=tie.how,
+                label=tie.label,
+                platform=tie.platform,
+                platform_user_id=tie.platform_user_id,
+                status=tie.status,
+            )
+            .on_conflict_do_nothing(
+                index_elements=[AccountExternalId.account_id, AccountExternalId.kind]
+            )
+            .returning(AccountExternalId.kind)
+        )
+        return (
+            None if added is not None else await get(session, account_id=account_id, kind=tie.kind)
+        )
+    if tie.platform is None or tie.platform_user_id is None:
+        raise ValueError("A held tie names its chat user.")
+    added = await session.scalar(
+        insert(PendingIdentityLink)
+        .values(
+            tenant_id=tenant_id,
+            platform=tie.platform,
+            platform_user_id=tie.platform_user_id,
+            kind=tie.kind,
+            value=tie.value,
+            how=tie.how,
+            label=tie.label,
+        )
+        .on_conflict_do_nothing()
+        .returning(PendingIdentityLink.kind)
+    )
+    if added is not None:
+        return None
+    return next(
+        h
+        for h in await held(
+            session,
+            tenant_id=tenant_id,
+            platform=tie.platform,
+            platform_user_id=tie.platform_user_id,
+        )
+        if h.kind == tie.kind
     )
 
 
@@ -294,7 +387,9 @@ async def remove_github_ties(
 async def copy_github_links(session: AsyncSession) -> int:
     """Make every account's `github` tie match `account_github_links` and `github_user_links`,
     in every tenant: add or update each linked account's tie (id, login, how, status,
-    generations) and remove a `github` tie whose old link is gone.
+    generations), which replaces an imported tie with the person's own sign-in, and remove a
+    `github` tie whose old link is gone, except one the import made (`IMPORTED`): that one
+    never had an old link.
 
     It also brings the sealed tokens and their expiry, which the migration's copy left out:
     run it in the change that makes this table the GitHub links' home, at the moment the
@@ -347,12 +442,13 @@ async def copy_github_links(session: AsyncSession) -> int:
         text(
             """
             DELETE FROM account_external_ids e
-            WHERE e.kind = 'github' AND NOT EXISTS (
+            WHERE e.kind = 'github' AND e.how <> :imported AND NOT EXISTS (
                 SELECT 1 FROM account_github_links l
                 JOIN github_user_links u ON u.github_user_id = l.github_user_id
                 WHERE l.account_id = e.account_id
             )
             """
-        )
+        ),
+        {"imported": IMPORTED},
     )
     return cast(CursorResult[Any], changed).rowcount + cast(CursorResult[Any], gone).rowcount

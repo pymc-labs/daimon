@@ -6,6 +6,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from daimon.core._models import Account, AccountExternalId, AccountGitHubLink, GitHubUserLink
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
@@ -91,6 +92,33 @@ async def test_a_held_tie_moves_to_the_account_once_it_exists_unless_it_has_its_
     assert not await store.held(
         db_session, tenant_id=tenant.id, platform="discord", platform_user_id="730000000000000001"
     ), "nothing stays held"
+
+
+async def test_add_if_free_never_replaces_a_tie_or_a_held_tie(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    own = ExternalId(EMAIL, "own@example.com", "google_sign_in")
+    await store.link(db_session, tenant_id=tenant.id, account_id=account.id, tie=own)
+    imported = ExternalId(EMAIL, "old@example.com", "imported", None, "discord", "1")
+    there = await store.add_if_free(
+        db_session, tenant_id=tenant.id, account_id=account.id, tie=imported
+    )
+    assert there is not None and there.value == "own@example.com", "the person's own stays"
+    gh = ExternalId(GITHUB, "42", "imported", None, "discord", "1")
+    assert (
+        await store.add_if_free(db_session, tenant_id=tenant.id, account_id=account.id, tie=gh)
+        is None
+    )
+    again = await store.add_if_free(db_session, tenant_id=tenant.id, account_id=account.id, tie=gh)
+    assert again is not None and again.value == "42"
+
+    first = ExternalId(EMAIL, "a@example.com", "imported", None, "discord", "2")
+    assert (
+        await store.add_if_free(db_session, tenant_id=tenant.id, account_id=None, tie=first) is None
+    )
+    other = ExternalId(EMAIL, "b@example.com", "imported", None, "discord", "2")
+    held = await store.add_if_free(db_session, tenant_id=tenant.id, account_id=None, tie=other)
+    assert held is not None and held.value == "a@example.com", "a held tie stays"
 
 
 async def test_erasure_counts_and_removes_a_persons_ties_and_held_ties(
@@ -199,6 +227,51 @@ async def test_the_github_links_carry_over_and_a_second_copy_follows_their_chang
     tenant_accounts = select(Account.id).where(Account.tenant_id == first.id)
     assert await store.remove_github_ties(db_session, account_ids=tenant_accounts) == 1
     assert ana.id not in await _github_ties(db_session), "as a retiring workspace removes them"
+
+
+async def test_the_carry_over_keeps_an_imported_github_tie_until_the_person_signs_in(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    carl = await make_account(db_session, tenant=tenant)
+    dana = await make_account(db_session, tenant=tenant)
+    for account, number in ((carl, "77"), (dana, "88")):
+        tie = ExternalId(GITHUB, number, store.IMPORTED, None, "discord", "730000000000000007")
+        assert await store.add_if_free(
+            db_session, tenant_id=tenant.id, account_id=account.id, tie=tie
+        ) is None  # fmt: skip
+    await _github_link(db_session, dana.id, 8801)
+    await store.copy_github_links(db_session)
+    ties = await _github_ties(db_session)
+    assert ties[carl.id][:3] == ("77", None, store.IMPORTED), "no old link, and it stays"
+    assert ties[dana.id][:3] == ("8801", "user8801", "discord_oauth"), "the sign-in wins"
+    assert await store.copy_github_links(db_session) == 0, "a second run changes nothing"
+    assert (await _github_ties(db_session))[carl.id][:3] == ("77", None, store.IMPORTED)
+
+    # The person unlinks with only the imported link: it goes, and the copy keeps it gone.
+    assert await github_links.unlink_account(db_session, account_id=carl.id) == 77
+    assert carl.id not in await _github_ties(db_session)
+    await store.copy_github_links(db_session)
+    assert carl.id not in await _github_ties(db_session), "the copy does not bring it back"
+    assert await github_links.unlink_account(db_session, account_id=carl.id) is None
+
+
+def test_a_value_has_one_spelling_per_kind() -> None:
+    assert store.normal_value(EMAIL, " Ana@Example.COM ") == "ana@example.com"
+    assert store.normal_value(GITHUB, "0505") == store.normal_value(GITHUB, "+505") == "505"
+    for bad in ("", "-5", "0", "5 5", "1e3", str(store.GITHUB_MAX + 1)):
+        with pytest.raises(ValueError):
+            store.normal_value(GITHUB, bad)
+    with pytest.raises(ValueError):
+        store.normal_value(EMAIL, "not an email")
+
+
+async def test_add_if_free_takes_a_value_in_its_one_spelling_only(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    tie = ExternalId(GITHUB, "0505", store.IMPORTED, None, "discord", "1")
+    with pytest.raises(ValueError):
+        await store.add_if_free(db_session, tenant_id=tenant.id, account_id=account.id, tie=tie)
 
 
 async def test_erasing_an_account_removes_its_ties_and_those_held_for_its_chat_ids(

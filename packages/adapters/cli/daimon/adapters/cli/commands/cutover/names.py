@@ -33,6 +33,7 @@ on or undoing it never reads the file again.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -40,7 +41,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, cast
 
-_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*")
+_PART: Final = re.compile(r"[a-z0-9]{1,12}")
+_SPLIT: Final = re.compile(r"[_-]")
+
+
+def tool_name(value: object) -> bool:
+    """Whether a value has the shape of a tool's or a server's name, and so may be printed:
+    lowercase words of at most 12 characters, each with at most 3 digits, joined by `_` or
+    `-`, at most 8 of them. An email, a web address or a key (`sk-live-4eC39H...`,
+    `ghp_0a1b2c...`) does not have it. Anything else is named by its position."""
+    if not isinstance(value, str) or not value or len(value) > 64 or value[0].isdigit():
+        return False
+    parts = _SPLIT.split(value)
+    return len(parts) <= 8 and all(
+        _PART.fullmatch(p) and sum(c.isdigit() for c in p) <= 3 for p in parts
+    )
+
+
 KEYS: Final = ("servers", "renames", "gone", "after_server")
 
 _BEFORE: Final = r"(?<![\w./:@#?=&%~+\-])"
@@ -120,6 +137,19 @@ class Table:
             "after_server": sorted(self.after_server),
         }
 
+    def digest(self) -> str:
+        """The table's fingerprint: equal for two files that say the same thing."""
+        text = json.dumps(self.document(), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def renamed(self, tool: str) -> Name:
+        """What one tool becomes under this table: itself when the table does not name it."""
+        if tool in self.renames:
+            return Name(self.renames[tool])
+        if tool in self.gone or tool in self.servers:
+            return Name(None, self.gone.get(tool) or self.servers[tool])
+        return Name(tool)
+
     def _references(self, text: str) -> list[tuple[re.Match[str], Hit]]:
         urls = [m.span() for m in _URL.finditer(text)]
         found: list[tuple[re.Match[str], Hit]] = []
@@ -159,15 +189,20 @@ def _texts(key: str, value: object, *, values_are_names: bool = False) -> dict[s
     if not isinstance(value, dict):
         raise NamesFileError(f"{key}: give a JSON object of old name to text.")
     out: dict[str, str] = {}
-    for name, text in cast(dict[object, object], value).items():
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise NamesFileError(f"{key}: {name!r} is not a tool or server name.")
+    for i, (name, text) in enumerate(cast(dict[object, object], value).items()):
+        if not tool_name(name):
+            raise NamesFileError(f"{key}: entry {i + 1}: not a tool or server name.")
         if not isinstance(text, str) or not text.strip():
-            raise NamesFileError(f"{key}: {name}: give a non-empty text.")
-        if values_are_names and not _NAME.fullmatch(text):
-            raise NamesFileError(f"{key}: {name}: {text!r} is not a tool name.")
-        out[name] = text.strip()
+            raise NamesFileError(f"{key}: entry {i + 1}: give a non-empty text.")
+        if values_are_names and not tool_name(text):
+            raise NamesFileError(f"{key}: entry {i + 1}: the new name is not a tool name.")
+        out[cast(str, name)] = text.strip()
     return out
+
+
+def _at(key: str, names: Mapping[str, str], name: str) -> str:
+    """An entry by its position: a names file's content is never printed back."""
+    return f"{key}: entry {list(names).index(name) + 1}"
 
 
 def parse_table(doc: object) -> Table:
@@ -176,9 +211,9 @@ def parse_table(doc: object) -> Table:
     if not isinstance(doc, dict):
         raise NamesFileError(f"give a JSON object with the keys {', '.join(KEYS)}.")
     fields = cast(dict[object, object], doc)
-    for key in fields:
+    for i, key in enumerate(fields):
         if key not in KEYS:
-            raise NamesFileError(f"{key}: not a key of the names file ({', '.join(KEYS)}).")
+            raise NamesFileError(f"key {i + 1}: not a key of the names file ({', '.join(KEYS)}).")
     for key in KEYS:
         if key not in fields:
             raise NamesFileError(f"{key}: missing.")
@@ -186,39 +221,40 @@ def parse_table(doc: object) -> Table:
     renames = _texts("renames", fields["renames"], values_are_names=True)
     gone = _texts("gone", fields["gone"])
     seen: dict[str, str] = {}
-    for key, names in (("servers", servers), ("renames", renames), ("gone", gone)):
+    lists = {"servers": servers, "renames": renames, "gone": gone}
+    for key, names in lists.items():
         for name in names:
             if name in seen:
-                raise NamesFileError(f"{key}: {name}: also in {seen[name]}; list it once.")
+                raise NamesFileError(
+                    f"{_at(key, names, name)}: also in {seen[name]}; list it once."
+                )
             seen[name] = key
     after = fields["after_server"]
     if not isinstance(after, list):
         raise NamesFileError("after_server: give a JSON list of names from renames or gone.")
-    for name in cast(list[object], after):
+    for i, name in enumerate(cast(list[object], after)):
         if not isinstance(name, str) or (name not in renames and name not in gone):
-            raise NamesFileError(f"after_server: {name!r} is not a name in renames or gone.")
+            raise NamesFileError(f"after_server: entry {i + 1}: not a name in renames or gone.")
     after_server = frozenset(cast(list[str], after))
     for key, names in (("renames", renames), ("gone", gone)):
         for name in names:
             if ordinary(name) and name not in after_server:
                 raise NamesFileError(
-                    f"{key}: {name}: an ordinary word; list it in after_server, so it counts "
-                    "only after a server's name."
+                    f"{_at(key, names, name)}: an ordinary word; list it in after_server, so "
+                    "it counts only after a server's name."
                 )
     if after_server and not servers:
-        name = sorted(after_server)[0]
-        raise NamesFileError(f"after_server: {name}: name the server it follows in servers.")
+        raise NamesFileError("after_server: name the server its names follow in servers.")
     # A replacement must not be read as an old name again, or a second run changes it again.
     held = [*servers, *(n for n in seen if n not in after_server and n not in servers)]
     for old, new in renames.items():
         if new in seen:
-            raise NamesFileError(f"renames: {old}: {new} is itself an old name.")
-        for name in sorted(held, key=len, reverse=True):
-            if name in new:
-                raise NamesFileError(
-                    f"renames: {old}: {new} holds the old name {name}, so a second run would "
-                    "change it again."
-                )
+            raise NamesFileError(f"{_at('renames', renames, old)}: the new name is an old name.")
+        if any(name in new for name in held):
+            raise NamesFileError(
+                f"{_at('renames', renames, old)}: the new name holds an old name or a server's "
+                "name, so a second run would change it again."
+            )
     return Table(servers=servers, renames=renames, gone=gone, after_server=after_server)
 
 
@@ -227,7 +263,7 @@ def load_table(path: Path) -> Table:
     try:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise NamesFileError(f"{path}: cannot read the names file: {exc}") from exc
+        raise NamesFileError(f"{path}: cannot read the names file: {type(exc).__name__}") from exc
     try:
         return parse_table(raw)
     except NamesFileError as exc:
