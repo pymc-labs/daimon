@@ -72,6 +72,9 @@ class GuildSnapshot:
     """The server's channels, then its active threads."""
     members: tuple[AudienceMember, ...]
     member_pages: int
+    timeouts: Mapping[str, datetime] = field(default_factory=dict[str, datetime])
+    """When each timed-out member's time-out ends, as Discord states it (only members with
+    one). The room rule reads only whether it has ended; the raw facts keep the moment."""
 
 
 @dataclass
@@ -320,6 +323,7 @@ def snapshot_from_payloads(
     rooms += [_thread(raw) for raw in _list(thread_body.get("threads"), "threads")]
 
     members: list[AudienceMember] = []
+    timeouts: dict[str, datetime] = {}
     seen: set[str] = set()
     after = 0
     for number, page in enumerate(member_pages):
@@ -335,6 +339,9 @@ def snapshot_from_payloads(
             after = int(member.user_id)
             seen.add(member.user_id)
             members.append(member)
+            until = timeout_from_payload(raw)
+            if until is not None:
+                timeouts[member.user_id] = until
     if not member_pages or len(_list(member_pages[-1], "members")) >= MEMBER_PAGE:
         raise ReadFailed("member_pages_incomplete")
     if owner_id not in seen:
@@ -346,6 +353,7 @@ def snapshot_from_payloads(
         channels=tuple(rooms),
         members=tuple(members),
         member_pages=len(member_pages),
+        timeouts=timeouts,
     )
 
 
@@ -451,13 +459,24 @@ def id_from_payload(value: object, what: str) -> str:
     return _snowflake(value, what)
 
 
-def _timed_out(value: object, now: datetime) -> bool:
+def timeout_from_payload(raw: object) -> datetime | None:
+    """When a member's time-out ends, from Discord's member JSON (None when it has none), or
+    `ReadFailed`."""
+    return _until(_dict(raw, "member").get("communication_disabled_until"))
+
+
+def _until(value: object) -> datetime | None:
     if value is None:
-        return False
+        return None
     try:
-        return datetime.fromisoformat(_str(value, "timeout")) > now
+        return datetime.fromisoformat(_str(value, "timeout"))
     except ValueError:
         raise ReadFailed("timeout") from None
+
+
+def _timed_out(value: object, now: datetime) -> bool:
+    until = _until(value)
+    return until is not None and until > now
 
 
 def _dict(value: object, what: str) -> dict[str, Any]:

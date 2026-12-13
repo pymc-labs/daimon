@@ -1279,6 +1279,7 @@ async def test_events_during_a_read_cross_it_and_one_more_read_follows(
         (audience_sync, "lock_policy_writes_shared"),
         (audience_sync, "_policy_roles"),
         (store, "publish_facts"),
+        (audience_sync, "raw_facts_wanted"),
     ],
 )
 async def test_a_change_during_any_await_of_the_publish_rolls_it_back(
