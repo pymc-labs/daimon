@@ -570,6 +570,14 @@ async def feature_in(
 ) -> ResolvedFeature:
     """One feature at `place` inside the caller's open session, for a reader already in a
     transaction (a gate that also reads other rows). Not cached; a failed read raises."""
+    return (await features_in(session, settings, place, (key,)))[key]
+
+
+async def features_in(
+    session: AsyncSession, settings: Settings | None, place: FeaturePlace, keys: Sequence[str]
+) -> Mapping[str, ResolvedFeature]:
+    """`feature_in` for several features with no dependencies between them, in one read of
+    their rows. Not cached; a failed read raises."""
     rows = await place_values(
         session,
         tenant_id=place.tenant_id,
@@ -577,11 +585,11 @@ async def feature_in(
         channel_id=place.channel_id,
         thread_key=place.thread_key,
         routine_id=place.routine_id,
-        keys=(key,),
+        keys=keys,
     )
-    spec = FEATURES[key]
-    support = await support_setup(session, settings, place, (spec,))
-    return resolve_one(spec, settings, place, rows, support=support)
+    specs = [FEATURES[key] for key in keys]
+    support = await support_setup(session, settings, place, specs)
+    return {spec.key: resolve_one(spec, settings, place, rows, support=support) for spec in specs}
 
 
 async def feature_in_or_none(

@@ -331,9 +331,8 @@ def _seconds(*given: object) -> float:
 
 async def held_back(runtime: McpRuntime, place: CallPlace) -> str:
     """The tool left content out at `place` for its asker: the sentence for
-    `Answer.held_back`. It is also handed to the private answer offer
-    (`private_answer.record_withheld`), which keeps nothing until that offer sets its log
-    (`private_answer.WITHHELD`); no text offers a private answer before then."""
+    `Answer.held_back`. It is also noted for the offer the room shows its asker after the
+    turn (`private_answer.record_withheld`); the agent's sentence offers nothing itself."""
     async with runtime.session_factory() as session, session.begin():
         await record_withheld(session, place)
     return HELD_BACK

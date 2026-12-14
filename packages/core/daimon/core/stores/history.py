@@ -197,3 +197,44 @@ async def note_meeting_delivery(
             )
         ).scalar_one()
     )
+
+
+async def note_withheld(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    room: str,
+    asker: str,
+    schema: str | None = None,
+) -> None:
+    """Note that a read in `room` (`<chat app>:<room or thread id>`) left something out for
+    `asker` (a person key erasure knows, `discord::<user id>`). Says nothing of what. It
+    also deletes the workspace's notes older than an hour: the hour bounds the offer, not
+    storage, so an abandoned note stays until the next note of its workspace, or until it
+    is taken, also after `history_search` is turned off. The caller commits."""
+    schema = schema or SCHEMA
+    await session.execute(
+        text(f"SELECT {schema}.note_withheld(CAST(:t AS uuid), :r, :a)"),
+        {"t": tenant_id, "r": room, "a": asker},
+    )
+
+
+async def take_withheld(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    room: str,
+    asker: str,
+    schema: str | None = None,
+) -> bool:
+    """Whether a read in `room` left something out for `asker` within the hour; that note
+    is deleted either way, and no other. The caller commits."""
+    schema = schema or SCHEMA
+    return bool(
+        (
+            await session.execute(
+                text(f"SELECT {schema}.take_withheld(CAST(:t AS uuid), :r, :a)"),
+                {"t": tenant_id, "r": room, "a": asker},
+            )
+        ).scalar_one()
+    )

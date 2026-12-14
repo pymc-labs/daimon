@@ -92,6 +92,12 @@ UNGATED: dict[tuple[str, str], Mention] = {
         "tests it in `Switch.of`",
         read_by=("core/daimon/core/space_reads.py", "of"),
     ),
+    ("core/daimon/core/private_answer.py", "offer_settings"): Mention(
+        "the offer after every Discord room turn reads `history_search` in the one read it "
+        "takes for `audience_hold`, at the workspace's own platform, so a workspace with both "
+        "Off pays one statement (`adapters/discord/tests/test_private_answer.py`)",
+        read_by=("core/daimon/core/private_answer.py", "offer_settings"),
+    ),
     ("core/daimon/core/history_copy.py", "<module>"): Mention(
         "the copy of a workspace's history is kept from Report only, so Report only measures "
         "on what On reads, and its windows get their meaning vectors from Report only of "
