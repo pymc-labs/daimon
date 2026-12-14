@@ -392,6 +392,12 @@ async def test_complete_source_obligation_capture_refuses_before_target_io(
             )
             is None
         )
+    if obligation == "files":
+        from daimon.testing.builders import spaces_off
+
+        # The agent's saved keys file is the source's only below On
+        # (`space_reads.session_env_revisions`).
+        request = replace(request, admission=replace(request.admission, features=spaces_off()))
     if obligation == "credentials":
         from cryptography.fernet import Fernet, MultiFernet
         from daimon.core.config import McpSettings

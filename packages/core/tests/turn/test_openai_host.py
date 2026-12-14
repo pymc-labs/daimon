@@ -633,17 +633,30 @@ async def test_changed_plan_replaces_and_foreign_plan_refuses(composed):
 
 async def test_keys_file_mounts_and_lives_until_its_session_is_replaced(composed, monkeypatch):
     """The real preparation mounts the keys file, keeps it past the turn, deletes it on replace."""
-    from daimon.core.turn.provider_env import PATH, EnvFile
+    from daimon.core.space_reads import BY_AGENT, KeyReach
+    from daimon.core.turn.provider_env import PATH, EnvFile, TurnEnv
 
     request, wire, store, _, runtime = composed
     env = [EnvFile(body=b"API_KEY=one\n", sha256="h1")]
     wire.upload_size = len(env[0].body)
+    unread = False
 
     async def keys(_request):
-        return env[-1]
+        if unread:
+            return TurnEnv(None, KeyReach("none", None), kept=True)
+        return TurnEnv(env[-1], BY_AGENT)
 
     monkeypatch.setattr(openai_host, "turn_env_file", keys)
+    from daimon.core import session_preparation_stages
+
+    told: list[bool] = []
+
+    async def tell(*_args, keys_file, **_kwargs):
+        told.append(keys_file)
+
+    monkeypatch.setattr(session_preparation_stages, "tell_keys_out_of_reach", tell)
     prepared = await prepare_openai(request)
+    assert told == [True], "a new conversation is told what its keys go without, once"
     (create,) = [r for r in wire.requests if r.url.path.endswith("/agents/sessions")]
     mount = {"type": "file_id", "file_id": "file-1", "path": PATH}
     assert mount in json.loads(create.content)["environment"]["files"]
@@ -654,8 +667,16 @@ async def test_keys_file_mounts_and_lives_until_its_session_is_replaced(composed
     assert "file-1" in wire.files, "the turn's end leaves the session's file in place"
 
     env.append(EnvFile(body=b"API_KEY=two\n", sha256="h2"))
+    # No value for the Spaces switch: the session keeps the file it holds, never replaced.
+    unread = True
+    kept = await prepare_openai(request)
+    assert kept.reused and kept.ma_session_id == prepared.ma_session_id
+    assert kept.env_sha256 == "h1" and list(wire.files) == ["file-1"]
+    assert told == [True], "a continued conversation is not told again"
+    unread = False
     replaced = await prepare_openai(request)
     assert replaced.continuity.state == "replaced" and replaced.env_sha256 == "h2"
+    assert told == [True, True], "its replacement is a new conversation, told again"
     assert list(wire.files) == ["file-2"], "the replaced session's file went with it"
 
 

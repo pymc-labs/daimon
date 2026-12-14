@@ -82,10 +82,9 @@ from daimon.core.session_snapshot import (
     session_tools,
     snapshot_has_skills,
 )
-from daimon.core.space_reads import BY_AGENT, KeyReach, vault_hidden_names
+from daimon.core.space_reads import BY_AGENT, KeyReach, session_env_rows, vault_hidden_names
 from daimon.core.stores import github_router_sessions
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
-from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.domain import AgentFileRow
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
@@ -179,18 +178,25 @@ async def _replace_env_file(
     tenant_id: uuid.UUID,
     agent_uuid: uuid.UUID,
     scope: Scope,
+    reach: KeyReach,
 ) -> SessionSnapshot:
-    """Swap the session's `.env` for the agent's current secrets, in place.
+    """Swap the session's `.env` for the keys `reach` names now, in place
+    (`space_reads.session_env_rows`: the agent's below On, the place's at On).
 
     Delete-then-add, in that order: MA rejects a second resource at an occupied
     mount path (P0.f/P3.a), and the vacated path is visible to the same turn
     (P3.c). An agent whose last secret was removed keeps no `.env` at all,
     which is what a fresh session for it would mount, as does `agent_env_file` Off.
     """
+    if reach.mode == "none":
+        # No value for the switch: the session keeps the file it mounts, as its vault does.
+        return snapshot
     rows: list[AgentFileRow] = []
     if op.keep:
         async with sessionmaker() as session:
-            rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
+            rows = await session_env_rows(
+                session, reach=reach, tenant_id=tenant_id, agent_id=agent_uuid
+            )
     if snapshot.github_mode == "app":
         rows = [row for row in rows if row.key not in ("GH_TOKEN", "GITHUB_TOKEN")]
 
@@ -331,6 +337,7 @@ async def apply_update_ops(
                     tenant_id=tenant_id,
                     agent_uuid=agent_uuid,
                     scope=scope,
+                    reach=reach,
                 )
                 applied.append("env_file")
             case ReplaceToolsAndMcpServers():

@@ -149,7 +149,7 @@ personal, redacted. Nothing is moved automatically.
 
 | Credential | Keyed by | Shared with |
 | --- | --- | --- |
-| Agent keys, mounted as `.env` | tenant, agent | every session of the agent |
+| Agent keys, mounted as `.env` | tenant, agent; with Spaces On, its Space | every session of the agent; with Spaces On, each conversation whose place reaches its Space |
 | Token MCP server credentials | tenant, agent | mirrored into every caller's vault |
 | OAuth MCP server grants | account, agent | the person who signed in only; hidden from others unless the agent also holds a shared token for that URL |
 | Daimon MCP vault (call-back JWT) | account, agent | the caller only |

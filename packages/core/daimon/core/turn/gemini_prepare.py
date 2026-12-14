@@ -437,9 +437,11 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         or current.backend_revision != config
     ):
         raise UnsupportedCapability(("gemini_changed_admission",), PROFILE)
-    # The keys file each reply reads, placed (or emptied) by hash before the send.
-    env = await turn_env_file(request)
-    placed = await backend.sessions.place_file(
+    # The keys file each reply reads, placed (or emptied) by hash before the send; with no
+    # value for the switch the one placed before stays as it is.
+    turn_env = await turn_env_file(request)
+    env = None if turn_env is None else turn_env.file
+    placed = (turn_env is None or not turn_env.kept) and await backend.sessions.place_file(
         scope, session_ref, PATH.removeprefix("/workspace/"), env.body if env else None
     )
 
@@ -472,12 +474,29 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         await _settle_hold(usage.accounting, observation, price)
         return settled
 
+    admitted = replace(
+        current,
+        backend_revision=config,
+        key_reach=current.key_reach if turn_env is None else turn_env.reach,
+    )
+    reused = prior is not None and binding is prior
+    if not reused:
+        from daimon.core.session_preparation_stages import tell_keys_out_of_reach
+
+        await tell_keys_out_of_reach(
+            request.deps,
+            admitted,
+            keys_file=turn_env is not None,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+        )
     return PreparedTurn(
-        admission=replace(current, backend_revision=config),
+        admission=admitted,
         ma_session_id=session_ref.id,
         mapping_id=None,
         watermark=None,
-        reused=prior is not None and binding is prior,
+        reused=reused,
         session_account_id=request.session_account_id,
         _scope=scope if shared is not None else None,
         _record=record,

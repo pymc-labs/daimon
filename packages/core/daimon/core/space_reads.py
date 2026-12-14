@@ -1237,6 +1237,35 @@ async def env_file(
     return found[0] if found else None
 
 
+async def session_env_rows(
+    session: AsyncSession, *, reach: KeyReach, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> list[AgentFileRow]:
+    """The `.env` a session whose vault holds `reach` mounts, with values, ordered by key in
+    byte order: the running agent's rows below On (`stores.agent_files.list_agent_files`,
+    the same statement), the keys the session's place reaches On (`KeyReach.env`), and none
+    with no value for the switch. One rule with the session's vault: the same place, read
+    once (`key_reach`)."""
+    if reach.mode == "by agent":
+        return await agent_files.list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+    if reach.mode == "none":
+        return []
+    return await agent_files.files_of(session, tenant_id=tenant_id, picked=reach.env)
+
+
+async def session_env_revisions(
+    session: AsyncSession, *, reach: KeyReach, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> tuple[tuple[str, datetime], ...]:
+    """The keys `session_env_rows` reads, as names and generations, never a value: what a
+    move to another provider must carry (`sessions.project_session_resources`)."""
+    if reach.mode == "by agent":
+        return await agent_files.list_agent_file_revisions(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        )
+    if reach.mode == "none":
+        return ()
+    return await agent_files.file_revisions_of(session, tenant_id=tenant_id, picked=reach.env)
+
+
 # ---- A session's vault ------------------------------------------------------------------------
 
 
@@ -1273,6 +1302,11 @@ class KeyReach:
     """On: the servers with a shared key here (`hidden_server_names`)."""
     lost: tuple[str, ...] = ()
     """On: the agent's servers whose key its Space keeps out of this place's reach."""
+    env: tuple[agent_files.SpaceFile, ...] = ()
+    """On: the `.env` keys the place reaches (`space_access.env_files`), without values."""
+    env_lost: tuple[str, ...] = ()
+    """On: the names of the `.env` keys the agent's own Space holds that this place can't
+    reach (`space_access.agent_space_files`)."""
 
 
 #: Below On: today's vault, read by agent.
@@ -1326,6 +1360,7 @@ async def key_reach(
     found = await access_at(sessions, place)
     reached: dict[str, space_access.Credential] = {}
     key, shared = NOTHING, ()
+    env: list[agent_files.SpaceFile] = []
     if isinstance(found, Unplaced):
         log.info("space_reads.keys_unplaced", why=found.why)
     else:
@@ -1347,6 +1382,9 @@ async def key_reach(
             canonical_mcp_url(k.server_url)
             for k in await space_access.agent_space_keys(session, tenant_id, agent_id)
         }
+        if not isinstance(found, Unplaced):
+            env = await space_access.env_files(session, found)
+        own_env = await space_access.agent_space_files(session, tenant_id, agent_id)
     lost = tuple(
         name
         for name, url in servers.items()
@@ -1359,6 +1397,8 @@ async def key_reach(
         tuple(sign_ins),
         frozenset(k.server_url for k in shared),
         lost,
+        tuple(env),
+        tuple(sorted(own_env - {f.key for f in env})),
     )
 
 

@@ -41,6 +41,7 @@ from daimon.core.turn.prepare import PreparedTurn, bind_session
 from daimon.core.turn.run import RunOutcome, run_prepared_turn
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing import pytest_plugin as database_plugin
+from daimon.testing.builders import spaces_off
 from daimon.testing.db import (
     DatabasePreflight,
     build_test_engine,
@@ -300,6 +301,8 @@ async def native_host(
                 tool_safety=OPEN_TOOL_SAFETY,
             )
             admission = Admission(
+                # Spaces Off, as a real admission's features say: no keys-file notice is due.
+                features=spaces_off(),
                 account_id=ACCOUNT,
                 agent=ma_agent(),
                 environment=ma_environment(),

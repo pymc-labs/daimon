@@ -53,6 +53,7 @@ from daimon.core.session_update_ops import (
     SessionBusy,
     apply_update_ops,
 )
+from daimon.core.space_reads import BY_AGENT, NOTHING, KeyReach
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.agent_files import list_agent_files
@@ -147,6 +148,7 @@ async def _apply(
     agent_uuid: uuid.UUID,
     agent: BetaManagedAgentsAgent | None = None,
     account_id: uuid.UUID | None = None,
+    reach: KeyReach = BY_AGENT,
 ) -> AppliedOps | SessionBusy:
     return await apply_update_ops(
         client,
@@ -165,6 +167,7 @@ async def _apply(
         github_app_id=None,
         github_app_private_key=None,
         now=_NOW,
+        reach=reach,
     )
 
 
@@ -228,6 +231,119 @@ async def test_tools_update_sends_both_full_arrays_and_never_vault_ids(
         "the returned snapshot must hash the mcp_servers the session now runs"
     )
     assert result.applied == ("tools", "mcp_servers"), "the op reports both axes it replaced"
+
+
+@pytest.mark.parametrize(
+    ("case", "made_with", "replaced"),
+    [
+        ("off", ("KEY_A", "KEY_B"), False),
+        ("on, the same keys", ("KEY_A",), False),
+        ("on, the place reaches one more", ("KEY_A",), True),
+        ("no value for the switch", ("KEY_A",), False),
+    ],
+)
+async def test_a_sessions_keys_file_follows_its_reach_and_is_replaced_in_place_once(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    case: str,
+    made_with: tuple[str, ...],
+    replaced: bool,
+) -> None:
+    """The `.env` a session should mount is made from the keys its vault holds
+    (`space_reads.session_env_rows`). Off it is the agent's rows, so its stamp is the one
+    recorded and nothing is uploaded again. On, the same keys keep the stamp; a place that
+    now reaches another key replaces the file in the same session, once: the next turn's
+    stamp is the one recorded. With no value for the switch the session keeps its file and
+    a new one would mount none."""
+    from daimon.core.session_preparation_stages import desired_snapshot_for
+    from daimon.core.stores.agent_files import SpaceFile
+
+    tenant = await make_tenant(db_session)
+    agent_uuid = uuid.uuid4()
+    for key in ("KEY_A", "KEY_B"):
+        await new_agent_file(db_session, tenant, agent_id=agent_uuid, key=key, content=key.lower())
+    await db_session.commit()
+    async with db_session_factory() as session:
+        by_key = {
+            row.key: row
+            for row in await list_agent_files(session, tenant_id=tenant.id, agent_id=agent_uuid)
+        }
+
+    def picked(*keys: str) -> tuple[SpaceFile, ...]:
+        return tuple(SpaceFile(uuid.uuid4(), False, agent_uuid, key, _NOW) for key in keys)
+
+    reach = {
+        "off": BY_AGENT,
+        "on, the same keys": KeyReach("by place", "core", env=picked("KEY_A")),
+        "on, the place reaches one more": KeyReach(
+            "by place", "core", env=picked("KEY_A", "KEY_B")
+        ),
+        "no value for the switch": KeyReach("none", NOTHING),
+    }[case]
+
+    state = FakeSessionsState(ma=FakeMAState())
+    _register_agent(state.ma)
+    calls: list[tuple[str, str]] = []
+
+    def _record(request: httpx.Request) -> httpx.Response:
+        if "/resources" in request.url.path or request.url.path.endswith("/v1/files"):
+            calls.append((request.method, request.url.path))
+        raise NotHandled
+
+    client = _build_client(state, before=[_record])
+    made = assemble_env_bytes([by_key[key] for key in made_with])
+    session_id, recorded = await _session_with_env(client, content=made)
+    calls.clear()
+
+    async def desired(snapshot: SessionSnapshot | None) -> str | None:
+        found = await desired_snapshot_for(
+            db_session_factory,
+            agent=_agent(),
+            environment_id=_ENV_ID,
+            tenant_id=tenant.id,
+            agent_uuid=agent_uuid,
+            account_id=uuid.uuid4(),
+            recorded=snapshot,
+            tool_safety=OPEN_TOOL_SAFETY,
+            public_url=None,
+            reach=reach,
+        )
+        return found.env_sha256
+
+    if not replaced:
+        assert await desired(recorded) == recorded.env_sha256, "no change: nothing to upload"
+        if reach.mode == "none":
+            assert await desired(None) is None, "a new session mounts none"
+            kept = await _apply(
+                client,
+                db_session_factory,
+                ops=(ReplaceEnvFile(old_resource_id=recorded.env_resource_id, old_file_id=None),),
+                session_id=session_id,
+                recorded=recorded,
+                tenant_id=tenant.id,
+                agent_uuid=agent_uuid,
+                reach=reach,
+            )
+            assert isinstance(kept, AppliedOps) and kept.snapshot == recorded
+        assert calls == [], "the file stays as it is"
+        return
+    assert await desired(recorded) != recorded.env_sha256
+    result = await _apply(
+        client,
+        db_session_factory,
+        ops=(ReplaceEnvFile(old_resource_id=recorded.env_resource_id, old_file_id=None),),
+        session_id=session_id,
+        recorded=recorded,
+        tenant_id=tenant.id,
+        agent_uuid=agent_uuid,
+        reach=reach,
+    )
+    assert isinstance(result, AppliedOps)
+    assert [method for method, _ in calls] == ["POST", "DELETE", "POST"], (
+        "one upload, then the old file out and the new one in, in the same session"
+    )
+    assert state.sandbox[session_id]["/mnt/session/uploads/.env"] == b"KEY_A=key_a\nKEY_B=key_b\n"
+    assert await desired(result.snapshot) == result.snapshot.env_sha256, "once: nothing more"
 
 
 async def test_env_replacement_deletes_the_old_resource_before_adding_the_new_one(

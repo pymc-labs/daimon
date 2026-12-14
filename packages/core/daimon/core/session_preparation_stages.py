@@ -52,8 +52,7 @@ from daimon.core.session_snapshot import (
     hash_env_bytes,
     snapshot_from_retrieved_session,
 )
-from daimon.core.space_reads import BY_AGENT, KeyReach, vault_hidden_names
-from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.space_reads import BY_AGENT, KeyReach, session_env_rows, vault_hidden_names
 from daimon.core.stores.agent_memory_stores import (
     get_channel_memory_store_id,
     get_memory_store_id,
@@ -206,6 +205,56 @@ async def turn_key_reach(
         ),
         shared_only=admission.shared_owner is not None,
     )
+
+
+async def tell_keys_out_of_reach(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    keys_file: bool,
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_id: str,
+) -> None:
+    """Tell the agent of a new conversation, in one notice its next message carries, what
+    it goes without here: its servers, and saved keys of its own Space its keys file leaves
+    out, kept in a Space out of this place's reach; or, with no value for the Spaces switch,
+    the keys file it was made without. The one rule for every model backend: a Claude
+    session (`session_preparation`) and an OpenAI or Gemini one (`openai_host`,
+    `gemini_prepare`), each saying whether its reply carries a keys file (`keys_file`).
+    Advisory: never blocks."""
+    from daimon.core.channel_backend import backend_refusal_causes
+    from daimon.core.stores.agent_notices import record_agent_notices
+    from daimon.core.turn.agent_notices import keys_out_of_reach_notice
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        reach = admission.key_reach or await turn_key_reach(
+            deps.sessionmaker,
+            admission,
+            tenant_id=tenant_id,
+            platform=platform,
+            thread_id=thread_id,
+        )
+        withheld = reach.mode == "none" and keys_file
+        env_out = bool(reach.env_lost) and keys_file
+        if not (reach.lost or env_out or withheld):
+            return
+        async with deps.sessionmaker.begin() as db:
+            await record_agent_notices(
+                db,
+                tenant_id=tenant_id,
+                platform=platform,
+                thread_id=thread_id,
+                agent_id=admission.agent.id,
+                texts=[
+                    keys_out_of_reach_notice(
+                        reach.lost, saved_keys_out=env_out, keys_withheld=withheld
+                    )
+                ],
+            )
+    except SQLAlchemyError as error:
+        log.warning("session_preparation.notice_failed", causes=backend_refusal_causes(error))
 
 
 def _kept_reach(reach: KeyReach, recorded: SessionSnapshot | None) -> str | None:
@@ -446,7 +495,9 @@ async def desired_snapshot_for(
     here — `create_session` raises instead of mounting nothing.
     """
     async with sessionmaker() as session:
-        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_uuid)
+        rows = await session_env_rows(
+            session, reach=reach, tenant_id=tenant_id, agent_id=agent_uuid
+        )
         rows = [row for row in rows if row.key not in ("GH_TOKEN", "GITHUB_TOKEN")]
         memory_store_id, personal_memory_store_id = await _desired_memory_stores(
             session,
@@ -496,9 +547,11 @@ async def desired_snapshot_for(
         github_repo_script_sha256=(
             github_repo_script_sha256() if has_multi_installation_tokens else None
         ),
-        env_sha256=(
-            hash_env_bytes(assemble_env_bytes(rows)) if rows and toolset.env_file else None
-        ),
+        # With no value for the switch a session keeps the `.env` it mounts, never read
+        # again by agent and never replaced (`_kept_reach`'s rule); a new one mounts none.
+        env_sha256=recorded.env_sha256
+        if reach.mode == "none" and recorded is not None
+        else (hash_env_bytes(assemble_env_bytes(rows)) if rows and toolset.env_file else None),
         repo_url=None,
         repo_branch=None,
         memory_store_id=memory_store_id,

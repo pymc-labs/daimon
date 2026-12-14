@@ -1329,7 +1329,7 @@ async def test_a_new_key_is_swapped_into_the_live_session_without_replacing_it(
     await db_session.commit()
     transport = _Transport()
     deps = _deps(db_session_factory, transport)
-    admission = _admission(account=account)
+    admission = _admission(account=account, features=spaces_off(tenant))
 
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
@@ -1407,7 +1407,7 @@ async def test_an_in_place_change_is_deferred_while_a_turn_is_running(
     await db_session.commit()
     transport = _Transport()
     deps = _deps(db_session_factory, transport)
-    admission = _admission(account=account)
+    admission = _admission(account=account, features=spaces_off(tenant))
 
     first = await _prepare(deps, admission, tenant=tenant, account=account)
     assert isinstance(first, PreparedTurn)
@@ -1621,15 +1621,20 @@ async def test_turning_spaces_on_replaces_a_session_only_where_its_keys_differ(
 ) -> None:
     """A session's vault is named by the keys its place reaches (`space_reads.key_reach`).
     In a workspace that names no Space a room reaches the workspace's own Space, whose
-    vault is today's: turning Spaces On keeps the session and costs no provider call. Where
-    a Space keeps the room, its first turn after On replaces the session once. The Spaces
-    decision reads in a transaction of its own, so this workspace commits, and is deleted."""
-    from daimon.core._models import Space
+    vault is today's: turning Spaces On keeps the session, and only its keys file, now the
+    Space's, is replaced in place. Where a Space keeps the room, its first turn after On
+    replaces the session once, with the place's keys file. The Spaces decision reads in a
+    transaction of its own, so this workspace commits, and is deleted."""
+    from daimon.core._models import AgentFile, Space
     from daimon.core.spaces import from_yaml_spaces
-    from daimon.core.stores.spaces import put_named_spaces, workspace_space_id
+    from daimon.core.stores.agent_files import put_agent_file
+    from daimon.core.stores.agent_notices import take_agent_notices
+    from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
     from daimon.core.stores.tenants import delete_tenant
+    from daimon.core.turn.agent_notices import keys_out_of_reach_notice
     from daimon.testing.factories import make_ledger_entry, make_tenant_config
     from daimon.testing.ma import resolved_agent_env_router
+    from sqlalchemy import update
 
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     room = "760000000000000001"
@@ -1651,6 +1656,45 @@ async def test_turning_spaces_on_replaces_a_session_only_where_its_keys_differ(
             )
             await put_named_spaces(db, tenant_id=tenant.id, rooms={"core": (room,)})
     agent = ma_agent(id=_AGENT_ID, name="daimon", tenant_id=tenant.id)
+    # Saved keys of a workspace prepared for Spaces: the agent's own in the workspace's Space
+    # (and in the room's named Space), and one another agent saved in the workspace's Space.
+    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID)
+    other = uuid.uuid4()
+    owners = {"TEAM": agent_uuid, "OTHER": other, "CORE": agent_uuid}
+    spaces_of = {"TEAM": workspace_space_id(tenant.id), "OTHER": workspace_space_id(tenant.id)}
+    spaces_of |= {"CORE": named_space_id(tenant.id, "core")} if named else {}
+    async with sessions.begin() as db:
+        for key, space in spaces_of.items():
+            await put_agent_file(
+                db, tenant_id=tenant.id, agent_id=owners[key], key=key, content=key.lower(),
+                set_by_account_id=None,
+            )  # fmt: skip
+            await db.execute(
+                update(AgentFile)
+                .where(AgentFile.tenant_id == tenant.id, AgentFile.key == key)
+                .values(space_id=space)
+            )
+
+    async def stamp(*keys: str) -> str:
+        """The stamp of a keys file holding exactly `keys`."""
+        async with sessions() as db:
+            rows = [
+                row
+                for owner in (agent_uuid, other)
+                for row in await list_agent_files(db, tenant_id=tenant.id, agent_id=owner)
+            ]
+        picked = sorted((row for row in rows if row.key in keys), key=lambda r: r.key.encode())
+        assert [row.key for row in picked] == sorted(keys, key=str.encode)
+        return hash_env_bytes(assemble_env_bytes(picked))
+
+    async def recorded(prepared: PreparedTurn) -> str | None:
+        """The stamp of the keys file the conversation's session holds."""
+        account = await _account_of(sessions, prepared.session_account_id)
+        row = await _live_row(sessions, tenant=tenant, account=account)
+        assert row is not None and row.ma_session_id == prepared.ma_session_id
+        assert row.effective_config is not None
+        return row.effective_config.env_sha256
+
     transport = _Transport()
     _register(transport.state, agent)
     deps = _deps(sessions, transport)
@@ -1695,24 +1739,58 @@ async def test_turning_spaces_on_replaces_a_session_only_where_its_keys_differ(
 
     try:
         first = await turn("off")
+        files = [await recorded(first)]
         before = len(transport.calls)
         after_on = await turn("on")
+        files.append(await recorded(after_on))
         again = await turn("on")
+        files.append(await recorded(again))
         steady = len(transport.calls)
         unreadable = await turn("on", unread=True)
+        files.append(await recorded(unreadable))
+        below_on = await stamp("CORE", "TEAM") if named else await stamp("TEAM")
+        at_workspace = await stamp("OTHER", "TEAM")
+        async with sessions.begin() as db:
+            told = await take_agent_notices(
+                db,
+                tenant_id=tenant.id,
+                platform="discord",
+                thread_id="thread-1",
+                agent_id=_AGENT_ID,
+                since=_NOW - timedelta(days=3650),
+            )
     finally:
         async with sessions.begin() as db:
             await delete_tenant(db, tenant_id=tenant.id)
 
+    # A conversation whose keys file was written below On holds the agent's own keys, read
+    # by agent. Its first message after On rewrites it to the keys its place reaches: in a
+    # new session where the vault moves, else in place in the same one (`ReplaceEnvFile`).
+    # Later messages, and one with no value for the switch, leave it as it is. Nobody is
+    # known to be in the named Space's room here, so that place reaches no saved key: its
+    # new session mounts none, and the agent's own Space's keys count as out of reach.
+    on = None if named else at_workspace
+    assert files == [below_on, on, on, on]
+    reach = after_on.admission.key_reach
+    assert reach is not None
+    assert reach.env_lost == (("OTHER", "TEAM") if named else ())
+    # The new conversation is told once, without naming another Space's keys.
+    assert told == ([keys_out_of_reach_notice((), saved_keys_out=True)] if named else [])
+    assert after_on.continuity.state == ("replaced" if named else "updated")
+    assert ("env_file" in after_on.continuity.applied) is not named
+    assert again.continuity.state == "continued" and again.continuity.applied == ()
+
     assert transport.creates == (2 if named else 1)
     assert (after_on.ma_session_id == first.ma_session_id) is not named
-    # The old session holds no key here, so none is out of reach: its checkpoint runs and
-    # its working files carry (`held_keys_still_reached`).
-    assert checkpoints == ([True] if named else [])
+    # The old session's keys file holds keys this place no longer reaches, so no turn runs
+    # on it: only the conversation carries (`held_keys_still_reached`).
+    assert checkpoints == ([False] if named else [])
     assert again.ma_session_id == after_on.ma_session_id, "once: the next turn reuses it"
     assert again.reused is True
     if not named:
-        assert transport.calls[before:] == [], "no provider call beyond today's"
+        assert [m for m, _ in transport.calls[before:]] == ["POST", "DELETE", "POST"], (
+            "one upload, then the old file out and the new one in, in the same session"
+        )
     # One read with no value for the switch never replaces a session: it keeps its vault,
     # and the turn's calls reach no shared key (`space_reads.key_mode`).
     assert unreadable.ma_session_id == again.ma_session_id
@@ -2424,10 +2502,16 @@ async def test_two_callers_in_one_thread_each_refresh_only_their_own_session(
     deps = _deps(db_session_factory, transport)
 
     mine = await _prepare(
-        deps, _admission(account=first_account), tenant=tenant, account=first_account
+        deps,
+        _admission(account=first_account, features=spaces_off(tenant)),
+        tenant=tenant,
+        account=first_account,
     )
     theirs = await _prepare(
-        deps, _admission(account=second_account), tenant=tenant, account=second_account
+        deps,
+        _admission(account=second_account, features=spaces_off(tenant)),
+        tenant=tenant,
+        account=second_account,
     )
     assert isinstance(mine, PreparedTurn) and isinstance(theirs, PreparedTurn)
     assert mine.ma_session_id != theirs.ma_session_id, "a thread session is per caller"
@@ -2443,7 +2527,10 @@ async def test_two_callers_in_one_thread_each_refresh_only_their_own_session(
         )
 
     refreshed = await _prepare(
-        deps, _admission(account=first_account), tenant=tenant, account=first_account
+        deps,
+        _admission(account=first_account, features=spaces_off(tenant)),
+        tenant=tenant,
+        account=first_account,
     )
 
     assert isinstance(refreshed, PreparedTurn)

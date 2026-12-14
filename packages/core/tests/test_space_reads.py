@@ -345,48 +345,35 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
             "repo_for_agent",
         ): 1,
     },
-    "the .env keys": {
-        ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): 1,
-        (
-            "core/daimon/core/session_preparation_stages.py",
-            "desired_snapshot_for",
-            "list_agent_files",
-        ): 1,
-        ("core/daimon/core/session_update_ops.py", "_replace_env_file", "list_agent_files"): 1,
-        (
-            "core/daimon/core/sessions.py",
-            "project_session_resources",
-            "list_agent_file_revisions",
-        ): 1,
-        ("core/daimon/core/turn/provider_env.py", "agent_env_file", "list_agent_files"): 1,
-        ("core/daimon/core/turn_keys.py", "list_mounted_key_names", "list_agent_files"): 1,
-    },
+    "the .env keys": {},
 }
 AREA_COUNTS: dict[str, int] = {
     "repository grants": 34,
-    "the .env keys": 6,
+    "the .env keys": 0,
 }
 
-#: Why each `.env` key site above is not routed yet, and what it waits on. A session's
-#: `.env` is prepared before its turn's record exists, so it reads by the session's own
-#: place, which comes with the session vault's move and the replacing of a session whose
-#: place changed (not built here).
-_COMPOSES = "composes a session's `.env`: waits on the session's own place"
+#: Every `.env` key site is routed: a key form's check and the setup panels' key names with
+#: the key forms' writes by Space (`daimon.core.key_saves`), a session's `.env` by `ENV_ROUTED`.
 ENV_WAITS: dict[Site, str] = {
-    ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): _COMPOSES,
-    ("core/daimon/core/session_preparation_stages.py", "desired_snapshot_for", "list_agent_files"): _COMPOSES,
-    ("core/daimon/core/session_update_ops.py", "_replace_env_file", "list_agent_files"): _COMPOSES,
-    ("core/daimon/core/sessions.py", "project_session_resources", "list_agent_file_revisions"): _COMPOSES,
-    ("core/daimon/core/turn/provider_env.py", "agent_env_file", "list_agent_files"): _COMPOSES,
-    ("core/daimon/core/turn_keys.py", "list_mounted_key_names", "list_agent_files"): _COMPOSES,
 }  # fmt: skip
 
-#: The `.env` reads routed through the seam (`space_reads.env_rows`, `env_file`), found from
-#: the code by caller, and why each reads by place.
+#: A session's `.env`: made from the keys its vault holds (`KeyReach.env`), read once at
+#: the session's own place with the vault's keys, so the two never disagree.
+_SESSION_ENV = "a session's `.env`, or its key names: the keys the session's vault holds"
+
+#: The `.env` reads routed through the seam (`space_reads.env_rows`, `env_file`,
+#: `session_env_rows`, `session_env_revisions`), found from the code by caller, and why each
+#: reads by place.
 ENV_ROUTED: dict[tuple[str, str], str] = {
     ("adapters/mcp/daimon/adapters/mcp/tools/secret_shares.py", "share_secret_with_impl"): (
         "sends a key's value to a person: only a key the place reaches"
     ),
+    ("core/daimon/core/credential_env.py", "upload_env_and_mount"): _SESSION_ENV,
+    ("core/daimon/core/session_preparation_stages.py", "desired_snapshot_for"): _SESSION_ENV,
+    ("core/daimon/core/session_update_ops.py", "_replace_env_file"): _SESSION_ENV,
+    ("core/daimon/core/sessions.py", "project_session_resources"): _SESSION_ENV,
+    ("core/daimon/core/turn/provider_env.py", "agent_env_file"): _SESSION_ENV,
+    ("core/daimon/core/turn_keys.py", "list_mounted_key_names"): _SESSION_ENV,
 }
 
 
@@ -1229,7 +1216,9 @@ SEAM_READS = Counter(
         "resolve_agent_mcp_credentials": 2,
         "connector_access_token": 1,
         "resolve_hidden_mcp_server_names": 2,
-        "list_agent_files": 1,
+        # Below On: `env_rows`, and a session's `.env` (`session_env_rows`).
+        "list_agent_files": 2,
+        "list_agent_file_revisions": 1,
         "get_agent_file": 1,
         # A session's vault (`vault_contents`, `vault_key_revisions`).
         "list_credential_revisions": 1,
@@ -1265,6 +1254,8 @@ def test_every_env_key_site_is_routed_kept_or_waits_with_a_reason() -> None:
             if uses.dotted(call.func) in (
                 "daimon.core.space_reads.env_rows",
                 "daimon.core.space_reads.env_file",
+                "daimon.core.space_reads.session_env_rows",
+                "daimon.core.space_reads.session_env_revisions",
             ):
                 found.add((rel, where))
     assert found == set(ENV_ROUTED)
@@ -4392,21 +4383,30 @@ async def test_a_reused_vault_loses_a_key_its_place_no_longer_reaches(named: _Na
         ("a copy stamped before its row was", False),
         ("the provider won't list the vault", False),
         ("no value for the switch", False),
+        # Its keys file, by the stamp its record holds against the place's file now.
+        ("a keys file the same as the place's", True),
+        ("a keys file holding a key out of reach", False),
+        ("a keys file the record does not stamp", False),
+        ("no record of its keys file", False),
     ],
 )
 async def test_a_checkpoint_runs_only_where_every_key_the_old_vault_holds_is_still_reached(
     named: _Named, case: str, still_reached: bool
 ) -> None:
-    """A replaced session's checkpoint turn sends with the keys its vault holds. Read from
-    what the mirror reads (the provider's vault against the resolver's answer here,
-    `held_keys_still_reached`), per server and key: at Spaces' flip a private chat in a
-    workspace that names no Space, and a room whose keys moved with its agent into its
-    Space, still reach every key (the working files carry); a room outside every Space, a
-    removed key, or old contents Daimon can't know do not (the conversation alone)."""
+    """A replaced session's checkpoint turn sends with the keys its vault and its keys file
+    hold. Read from what the mirror reads (the provider's vault against the resolver's
+    answer here, `held_keys_still_reached`), per server and key: at Spaces' flip a private
+    chat in a workspace that names no Space, and a room whose keys moved with its agent into
+    its Space, still reach every key (the working files carry); a room outside every Space,
+    a removed key, or old contents Daimon can't know do not (the conversation alone). The
+    keys file counts by its stamp: the place's file now, or none mounted; a file that
+    differs, or one its record does not stamp, does not."""
     import httpx
     from daimon.core._models import AgentMcpCredential, ConnectorToken
     from daimon.core.agent_mcp_credentials import (
         METADATA_ROW_KEY,
+        NO_KEYS_FILE,
+        KeysFileHeld,
         held_keys_still_reached,
         mirror_stored_credentials,
     )
@@ -4511,10 +4511,18 @@ async def test_a_checkpoint_runs_only_where_every_key_the_old_vault_holds_is_sti
         vault_ids=["vlt_1"],
     )
 
+    keys_file, reached = {
+        "a keys file the same as the place's": (KeysFileHeld(True, "stamp-a"), "stamp-a"),
+        "a keys file holding a key out of reach": (KeysFileHeld(True, "stamp-a"), "stamp-b"),
+        "a keys file the record does not stamp": (KeysFileHeld(True), "stamp-a"),
+        "no record of its keys file": (None, None),
+    }.get(case, (NO_KEYS_FILE, None))
     decided = await held_keys_still_reached(
         client,
         session=old,
         reach=reach,
+        keys_file=keys_file,
+        reached_keys_file=reached,
         sessionmaker=named.sessions,
         tenant_id=named.tenant,
         agent_id=agent,
@@ -4543,6 +4551,7 @@ async def test_a_checkpoint_tells_saved_keys_by_their_row_and_github_s_by_its_ma
     Daimon made for the session is left out, by its mark (`mcp_vault.GITHUB_SOURCE`)."""
     from daimon.core._models import AgentMcpCredential
     from daimon.core.agent_mcp_credentials import (
+        NO_KEYS_FILE,
         held_keys_still_reached,
         mirror_stored_credentials,
     )
@@ -4615,6 +4624,8 @@ async def test_a_checkpoint_tells_saved_keys_by_their_row_and_github_s_by_its_ma
         vault.client(),
         session=old,
         reach=await reach_in(OPS_ROOM if case.startswith("the same key") else CORE_ROOM),
+        keys_file=NO_KEYS_FILE,
+        reached_keys_file=None,
         sessionmaker=named.sessions,
         tenant_id=named.tenant,
         agent_id=agent,
@@ -5123,7 +5134,12 @@ async def test_on_the_env_is_what_the_place_reaches_whatever_agent_runs(named: _
     """On, a named Space's room gets that Space's keys and the workspace's shared across
     Spaces; a private place gets the Spaces of its person, and a name two of them hold is
     left out, that name only; a room outside every Space, a place not established and a run
-    for nobody on a workspace that tells people apart get none. One key reads the same."""
+    for nobody on a workspace that tells people apart get none. One key reads the same.
+    A session's `.env` there holds those rows, and its agent is told their names."""
+    from daimon.core.credential_env import assemble_env_bytes
+    from daimon.core.session_snapshot import hash_env_bytes
+    from daimon.core.turn_keys import list_mounted_key_names
+
     tenant = named.tenant
     core, ops = named_space_id(tenant, "core"), named_space_id(tenant, "ops")
     workspace = workspace_space_id(tenant)
@@ -5205,6 +5221,25 @@ async def test_on_the_env_is_what_the_place_reaches_whatever_agent_runs(named: _
                 named.sessions, s, tenant_id=tenant, agent_id=runs, key="AGENT_OWN",
                 switch=_switch_of(ON), place=place,
             ) is None  # fmt: skip
+            # A session's `.env` at this place is the same rows (one rule with the calls),
+            # its stamp names them, and the agent is told exactly their names. Its own
+            # Space's keys the place can't reach are counted for the notice, never named.
+            reach = await space_reads.key_reach(
+                named.sessions, tenant_id=tenant, agent_id=runs, servers={},
+                switch=_switch_of(ON), place=place, shared_only=False,
+            )  # fmt: skip
+            ids = {"reach": reach, "tenant_id": tenant, "agent_id": runs}
+            mounted = await space_reads.session_env_rows(s, **ids)
+            assert _env(mounted) == found[name], name
+            revisions = await space_reads.session_env_revisions(s, **ids)
+            assert [key for key, _ in revisions] == [key for key, _ in found[name]], name
+            told = await list_mounted_key_names(
+                s, tenant_id=tenant, agent_id=runs, reach=reach,
+                env_sha256=hash_env_bytes(assemble_env_bytes(mounted)) if mounted else None,
+            )  # fmt: skip
+            assert told == tuple(key for key, _ in found[name]), name
+            own = {"SHARED", "TEAM_ONLY"}  # an agent with no Space of its own: the workspace's
+            assert reach.env_lost == tuple(sorted(own - {k for k, _ in found[name]})), name
     assert found == {name: want for name, (_, want) in places.items()}
 
 
@@ -5588,12 +5623,15 @@ SEAM_STORE_READS: dict[str, frozenset[tuple[str, str]]] = {
     "list_space_files": frozenset(
         {
             ("core/daimon/core/space_access.py", "env_files"),
+            # The agent's own Space's key names, for the notice of those left out.
+            ("core/daimon/core/space_access.py", "agent_space_files"),
             ("core/daimon/core/key_saves.py", "_reached"),
             ("core/daimon/core/key_saves.py", "held_in"),
             ("core/daimon/core/key_saves.py", "asked_version"),
         }
     ),
-    "files_of": frozenset({(SEAM, "env_rows"), (SEAM, "env_file")}),
+    "files_of": frozenset({(SEAM, "env_rows"), (SEAM, "env_file"), (SEAM, "session_env_rows")}),
+    "file_revisions_of": frozenset({(SEAM, "session_env_revisions")}),
 }
 
 #: Each unit that reads or writes an agent's saved keys (`agent_files`) in a statement, or

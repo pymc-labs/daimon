@@ -1537,6 +1537,7 @@ async def test_terminal_render_followed_by_raise_still_retires_card_intent(
     # Hand-built admission: no grant to decide a channel read on.
     admission.grant = None
     prepared = SimpleNamespace(
+        admission=admission,
         ma_session_id="session-terminal-then-raise",
         mapping_id=None,
         watermark=None,

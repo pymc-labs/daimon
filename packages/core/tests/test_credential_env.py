@@ -20,6 +20,7 @@ from daimon.core.credential_env import (
     upload_github_repo_helpers_and_mount,
 )
 from daimon.core.github_app_auth import BotIdentity
+from daimon.core.space_reads import BY_AGENT
 from daimon.core.stores.domain import AgentFileRow
 from daimon.core.stores.pending_file_deletes import list_due_pending_file_deletes
 from daimon.testing.builders import new_agent_file
@@ -211,7 +212,7 @@ async def test_upload_env_and_mount_uploads_env_and_returns_mount_dict(
     client = _client_for(capture)
 
     result = await upload_env_and_mount(
-        client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id
+        client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id, reach=BY_AGENT
     )
 
     assert result == {
@@ -237,7 +238,7 @@ async def test_upload_env_and_mount_returns_none_and_skips_upload_when_no_secret
     client = _client_for(capture)
 
     result = await upload_env_and_mount(
-        client, db_session_factory, tenant_id=tenant.id, agent_id=uuid.uuid4()
+        client, db_session_factory, tenant_id=tenant.id, agent_id=uuid.uuid4(), reach=BY_AGENT
     )
 
     assert result is None, "no secrets should return None"
@@ -258,7 +259,9 @@ async def test_upload_env_and_mount_enqueues_ttl_delete(
     client = _client_for(capture)
 
     before = dt.datetime.now(dt.UTC)
-    await upload_env_and_mount(client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id)
+    await upload_env_and_mount(
+        client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id, reach=BY_AGENT
+    )
     after = dt.datetime.now(dt.UTC)
 
     due = await list_due_pending_file_deletes(db_session, now=after + dt.timedelta(hours=2))
@@ -288,7 +291,9 @@ async def test_upload_env_and_mount_is_tenant_isolated(
     capture = _UploadCapture(file_id="file_tenantA")
     client = _client_for(capture)
 
-    await upload_env_and_mount(client, db_session_factory, tenant_id=tenant_a.id, agent_id=agent_id)
+    await upload_env_and_mount(
+        client, db_session_factory, tenant_id=tenant_a.id, agent_id=agent_id, reach=BY_AGENT
+    )
 
     body = capture.uploaded_bodies[0]
     assert b"A_KEY=aval" in body, "tenant A's secret must be present"
@@ -312,7 +317,7 @@ async def test_upload_env_and_mount_never_logs_secret_values(
 
     with structlog.testing.capture_logs() as logs:
         await upload_env_and_mount(
-            client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id
+            client, db_session_factory, tenant_id=tenant.id, agent_id=agent_id, reach=BY_AGENT
         )
 
     serialized = repr(logs)

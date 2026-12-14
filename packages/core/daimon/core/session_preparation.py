@@ -86,6 +86,7 @@ from daimon.core.session_preparation_stages import (
     lock_preparation,
     recorded_snapshot,
     retry_after,
+    tell_keys_out_of_reach,
     turn_is_active,
     turn_key_reach,
 )
@@ -99,7 +100,6 @@ from daimon.core.session_update_ops import (
 )
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores.access_policy import load_access_policy, lock_access_policy
-from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import ThreadSessionRow, TransferKind
 from daimon.core.stores.github_issued_tokens import (
     session_installations_needing_rotation,
@@ -130,7 +130,6 @@ from daimon.core.turn.admission import (
     reauthorize,
     restrict_inherited_memory,
 )
-from daimon.core.turn.agent_notices import keys_out_of_reach_notice
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import (
     AdmissionDenied,
@@ -142,7 +141,6 @@ from daimon.core.turn.posture import UsageRecorder
 from daimon.core.turn.prepare import ContinuityOutcome, FreshSession, PreparedTurn
 from daimon.core.turn.session_identity import check_session_agent
 from mux.drivers.anthropic import SessionReads
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -382,28 +380,6 @@ async def _destination_may_carry(
     return allowed
 
 
-async def _tell_keys_out_of_reach(
-    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, platform: str, thread_id: str
-) -> None:
-    """Tell the agent of a new session which of its servers it goes without here, because
-    the Space keeping their key is out of this place's reach. Advisory: never blocks."""
-    lost = () if admission.key_reach is None else admission.key_reach.lost
-    if not lost:
-        return
-    try:
-        async with deps.sessionmaker.begin() as db:
-            await record_agent_notices(
-                db,
-                tenant_id=tenant_id,
-                platform=platform,
-                thread_id=thread_id,
-                agent_id=admission.agent.id,
-                texts=[keys_out_of_reach_notice(lost)],
-            )
-    except SQLAlchemyError as error:
-        log.warning("session_preparation.notice_failed", causes=backend_refusal_causes(error))
-
-
 async def _persist_refresh(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -486,15 +462,18 @@ async def _may_checkpoint(
     *,
     reasons: tuple[ChangeReason, ...],
     row: ThreadSessionRow,
+    recorded: SessionSnapshot | None,
+    desired: SessionSnapshot,
     tenant_id: uuid.UUID,
     session_account_id: uuid.UUID,
 ) -> bool:
-    """Whether a replaced session may run its checkpoint turn, which sends with the keys it
-    was made with. Below On, with the same keys as before, as it always did. Otherwise only
-    when every key it holds is one this turn's place still reaches
-    (`held_keys_still_reached`): a same-or-wider reach carries the working files; a
-    narrower one, or one that can't be read, carries the conversation alone."""
-    from daimon.core.agent_mcp_credentials import held_keys_still_reached
+    """Whether a replaced session may run its checkpoint turn, which sends with the keys and
+    the keys file it was made with. Below On, with the same keys as before, as it always
+    did. Otherwise only when every key it holds, in its vault and in its keys file, is one
+    this turn's place still reaches (`held_keys_still_reached`, the file against the stamp
+    `desired` gives the place's file): then the working files carry; else, or where that
+    can't be read, the conversation alone."""
+    from daimon.core.agent_mcp_credentials import KeysFileHeld, held_keys_still_reached
 
     reach = admission.key_reach
     if reach is not None and reach.mode == "by agent" and "key_reach" not in reasons:
@@ -505,6 +484,8 @@ async def _may_checkpoint(
         deps.anthropic,
         session=observed,
         reach=reach,
+        keys_file=KeysFileHeld.of(recorded),
+        reached_keys_file=desired.env_sha256,
         sessionmaker=deps.sessionmaker,
         tenant_id=tenant_id,
         agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id)),
@@ -902,8 +883,13 @@ async def _prepare_session_for_turn_locked(
             dict.fromkeys((*prior_pending, *(url for url in refused if url not in prior_sent)))
         )
         continuity = _with_unavailable_notice(continuity, pending)
-        await _tell_keys_out_of_reach(
-            deps, admission, tenant_id=tenant_id, platform=platform, thread_id=thread_id
+        await tell_keys_out_of_reach(
+            deps,
+            admission,
+            keys_file=admission.toolset.env_file,
+            tenant_id=tenant_id,
+            platform=platform,
+            thread_id=thread_id,
         )
         snapshot = fresh.snapshot.model_copy(
             update={
@@ -1335,6 +1321,8 @@ async def _prepare_session_for_turn_locked(
                     observed,
                     reasons=decision.reasons,
                     row=row,
+                    recorded=recorded,
+                    desired=desired,
                     tenant_id=tenant_id,
                     session_account_id=session_account_id,
                 ),

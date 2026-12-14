@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from daimon.core import session_preparation_stages
 from daimon.core.channel_backend import BackendUnsupported, check_backend
 from daimon.core.config import McpSettings
 from daimon.core.ma_resolver import new_resolver_cache
@@ -17,6 +18,7 @@ from daimon.core.mux_backend import TurnRuntime
 from daimon.core.pricing import ProviderPrice
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.shared_threads import shared_owner
+from daimon.core.space_reads import BY_AGENT, KeyReach
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn import gemini_prepare
@@ -32,7 +34,7 @@ from daimon.core.turn.gemini import (
     GeminiUsageRuntime,
 )
 from daimon.core.turn.prepare import PreparedTurn, bind_session_impl
-from daimon.core.turn.provider_env import EnvFile
+from daimon.core.turn.provider_env import EnvFile, TurnEnv
 from daimon.core.turn.run import run_prepared_turn_impl
 from daimon.core.usage_billing import ObservationRecorder
 from daimon.testing.factories import make_tenant
@@ -188,18 +190,33 @@ async def test_the_keys_file_is_placed_in_the_sandbox_before_each_reply(
     host: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = EnvFile(body=b"API_KEY=s3cret\n", sha256="hash")
+    turns = [TurnEnv(env, BY_AGENT)]
 
-    async def keys(_request: object) -> EnvFile:
-        return env
+    async def keys(_request: object) -> TurnEnv:
+        return turns[-1]
 
     monkeypatch.setattr(gemini_prepare, "turn_env_file", keys)
+    told: list[bool] = []
+
+    async def tell(*_args: object, keys_file: bool, **_kwargs: object) -> None:
+        told.append(keys_file)
+
+    monkeypatch.setattr(session_preparation_stages, "tell_keys_out_of_reach", tell)
     first = await prepare(host)
+    assert told == [True], "a new conversation is told what its keys go without, once"
     ((environment, config),) = host.transport.environments.items()
     assert "s3cret" not in str(config), "never in the config interactions echo"
     assert host.transport.environment_files[environment] == {".daimon/.env": len(env.body)}
     second = await prepare(host)
     assert (first.env_sha256, second.env_sha256) == ("hash", "hash")
     assert len(host.transport.uploads) == 1, "an unchanged file is not sent again"
+    # No value for the Spaces switch: the sandbox keeps the file it holds, untouched.
+    turns.append(TurnEnv(None, KeyReach("none", None), kept=True))
+    third = await prepare(host)
+    assert third.admission.key_reach == turns[-1].reach
+    assert told == [True], "a continued conversation is not told again"
+    assert len(host.transport.uploads) == 1
+    assert host.transport.environment_files[environment] == {".daimon/.env": len(env.body)}
 
 
 async def test_fresh_preparation_creates_empty_slot_then_replaces_binding(host: Host) -> None:

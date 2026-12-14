@@ -442,6 +442,7 @@ async def _first_turn(
     admission.config.configuration_target_name = None
     admission.grant = _grant()
     prepared = SimpleNamespace(
+        admission=admission,
         ma_session_id="session-g02",
         mapping_id=None,
         watermark=None,

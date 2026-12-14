@@ -40,6 +40,7 @@ from xml.sax.saxutils import quoteattr
 from daimon.core.credential_env import assemble_env_bytes
 from daimon.core.env_file import env_row_skip_reason
 from daimon.core.session_snapshot import hash_env_bytes
+from daimon.core.space_reads import KeyReach, session_env_rows
 from daimon.core.stores.agent_files import list_agent_files
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -76,8 +77,14 @@ async def list_mounted_key_names(
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     env_sha256: str | None,
+    reach: KeyReach | None,
 ) -> tuple[str, ...]:
     """Stored key names, but only when the mounted `.env` is these exact rows.
+
+    The rows are the ones the answering session's keys reach (`reach`, its admission's:
+    `space_reads.session_env_rows`), the same a new file is made from: the agent's below
+    On, the place's at On. A turn whose keys were not decided (no `reach`), or with no
+    value for the switch, names none: which rows its file holds is not known.
 
     `env_sha256` is what the answering session froze
     (`thread_sessions.effective_config.env_sha256`). When it differs from
@@ -88,9 +95,9 @@ async def list_mounted_key_names(
     A session that froze no hash mounted no `.env` at all, so it has nothing
     to name either. Rows `assemble_env_bytes` leaves out are never named.
     """
-    if env_sha256 is None:
+    if env_sha256 is None or reach is None:
         return ()
-    rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+    rows = await session_env_rows(session, reach=reach, tenant_id=tenant_id, agent_id=agent_id)
     if not rows or hash_env_bytes(assemble_env_bytes(rows)) != env_sha256:
         return ()
     # A row the assembler leaves out (hard-denied name, NUL value) is not in the

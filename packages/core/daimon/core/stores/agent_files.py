@@ -410,6 +410,24 @@ async def files_of(
     return [_row(cipher, o) for o in rows]
 
 
+async def file_revisions_of(
+    session: AsyncSession, *, tenant_id: uuid.UUID, picked: Sequence[SpaceFile]
+) -> tuple[tuple[str, datetime], ...]:
+    """The rows `picked` names, as `list_agent_file_revisions` reads them: names and
+    generations, never a value, ordered by key in byte order."""
+    if not picked:
+        return ()
+    result = await session.execute(
+        select(AgentFile.key, AgentFile.updated_at)
+        .where(
+            AgentFile.tenant_id == tenant_id,
+            tuple_(AgentFile.agent_id, AgentFile.key).in_([(f.agent_id, f.key) for f in picked]),
+        )
+        .order_by(AgentFile.key.collate("C"))
+    )
+    return tuple((key, updated_at) for key, updated_at in result)
+
+
 # ---- Keys kept by Space ---------------------------------------------------------------------
 #
 # With Spaces On a person's key is saved into a Space (`daimon.core.key_saves`), at exactly

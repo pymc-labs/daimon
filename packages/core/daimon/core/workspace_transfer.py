@@ -499,9 +499,9 @@ async def transfer_workspace(
     reads it once, when a rule asks.
 
     `checkpoint` False carries the conversation alone and sends nothing to the old
-    session: a replaced session that holds a key its place no longer reaches
-    (`agent_mcp_credentials.held_keys_still_reached`) would otherwise run one more turn
-    with it. Turning its tools off is not enough, because each tool server is still
+    session: a replaced session that holds a key its place no longer reaches, in its vault
+    or its keys file (`agent_mcp_credentials.held_keys_still_reached`), would otherwise run
+    one more turn with it. Turning its tools off is not enough, because each tool server is still
     reached with the old key when the turn starts.
 
     `legacy_anthropic` reads a session the current key cannot find from the
