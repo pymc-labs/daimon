@@ -11,8 +11,10 @@ person's press on its card in a conversation; a routine a person approved with t
 in it may run it unattended (`_host.begin`). The card shows the Notion workspace, the table
 and the row by their names, a link that opens the row, and under each column's name its
 value now and the new one, each whole and in quotes. Before anything is sent the tool reads
-which workspace the saved key is for, the row's table, and then the row itself last, and
-checks each name and each value now against Notion's own, exactly: any difference, or a
+which workspace the saved key is for, the row's table and its database (either in the
+trash, or the row, changes nothing: `_live_table`, which adding a row uses too), and then
+the row itself last, and checks each name and each value now against Notion's own,
+exactly: any difference, or a
 value a card can't show exactly as Notion has it (text with formatting, a link or a
 mention, a date with a time), changes nothing. That is a check just before sending, not a
 lock: Notion has no write that applies only while a value is still the one read, so an
@@ -341,6 +343,29 @@ def _table_of(row: Mapping[str, Any]) -> str:
     return source_id
 
 
+async def _live_table(
+    use: api.Call,
+    source_id: str,
+    nothing: str,
+    *,
+    check: str = api.CHECK,
+    database: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The table `source_id`, read now, for a write to its rows: refused, with `nothing`
+    ("nothing was done"), when the table's own trash flag or its database's is set. Notion
+    keeps the two flags apart. `database` is the table's database when already read."""
+    source = await api.read(use, "GET", api.path("data_sources", source_id), check=check)
+    if database is None:
+        database_id = api.compact(one(source.get("parent")).get("database_id"))
+        if not database_id:
+            raise ToolError(_vendor.unreadable(api.NAME, False, check))
+        database = await api.read(use, "GET", api.path("databases", database_id), check=check)
+    for found in (database, source):
+        if found.get("in_trash") or found.get("archived"):
+            raise ToolError(f"That table is in Notion's trash, so {nothing}.")
+    return source
+
+
 async def _same_workspace(use: api.Call, given: str, again: str) -> None:
     """The account check: the saved key is for the Notion workspace the card shows."""
     if await api.workspace(use) != given:
@@ -639,7 +664,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             raise ToolError("Each column can change only once in one request. Nothing was done.")
         await _same_workspace(use, workspace_name, AGAIN_ROWS)
         source_id = _table_of(await api.read(use, "GET", address))
-        source = await api.read(use, "GET", api.path("data_sources", source_id))
+        source = await _live_table(use, source_id, "nothing was done")
         schema = one(source.get("properties"))
         names = list(schema)
         # The row is read last, and nothing but the key's recheck (`api.call`) comes between
@@ -809,8 +834,6 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             )
         await _same_workspace(use, workspace_name, AGAIN_ROWS)
         database = await api.read(use, "GET", address, check=api.ROWS_CHECK)
-        if database.get("in_trash") or database.get("archived"):
-            raise ToolError("That table is in Notion's trash, so nothing was added.")
         sources = objects(database.get("data_sources"))
         if len(sources) != 1:
             raise ToolError(
@@ -822,11 +845,9 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
                 )
             )
         source_id = api.compact(sources[0].get("id"))
-        source = await api.read(
-            use, "GET", api.path("data_sources", source_id), check=api.ROWS_CHECK
+        source = await _live_table(
+            use, source_id, "nothing was added", check=api.ROWS_CHECK, database=database
         )
-        if source.get("in_trash") or source.get("archived"):  # the table's own flag
-            raise ToolError("That table is in Notion's trash, so nothing was added.")
         _same_title(table_name, title_of(source), "table's title", AGAIN_ROWS)
         schema = one(source.get("properties"))
         names = list(schema)
