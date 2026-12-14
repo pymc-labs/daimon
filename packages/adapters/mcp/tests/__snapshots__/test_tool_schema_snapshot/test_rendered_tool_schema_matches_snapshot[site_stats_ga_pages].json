@@ -1,0 +1,53 @@
+{
+  "description": [
+    "A website's most viewed pages, from Google Analytics: path, title, views, active",
+    "users and engagement time, most views first. For you, not to pass on: for any other",
+    "breakdown, use site_stats_ga_report."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "end_date": {
+        "description": "A day: YYYY-MM-DD, today, yesterday or NdaysAgo (e.g. 28daysAgo).",
+        "maxLength": 100,
+        "type": "string"
+      },
+      "limit": {
+        "default": 25,
+        "description": "Rows per call, 1-50.",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "site": {
+        "anyOf": [
+          {
+            "maxLength": 300,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The website, e.g. example.com; leave out for the usual one. Any GA4 property id or Search Console site the service account can read also works."
+      },
+      "start_date": {
+        "description": "A day: YYYY-MM-DD, today, yesterday or NdaysAgo (e.g. 28daysAgo).",
+        "maxLength": 100,
+        "type": "string"
+      }
+    },
+    "required": [
+      "start_date",
+      "end_date"
+    ],
+    "type": "object"
+  }
+}

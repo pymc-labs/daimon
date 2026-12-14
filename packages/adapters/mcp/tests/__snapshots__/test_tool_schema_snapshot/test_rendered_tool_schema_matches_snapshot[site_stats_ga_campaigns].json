@@ -1,0 +1,54 @@
+{
+  "description": [
+    "How a website's campaigns did, from Google Analytics: sessions, active users,",
+    "key events and revenue by campaign name and source / medium, most sessions first.",
+    "For you, not to pass on: for the mix of visits without campaigns, use",
+    "site_stats_ga_traffic."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "end_date": {
+        "description": "A day: YYYY-MM-DD, today, yesterday or NdaysAgo (e.g. 28daysAgo).",
+        "maxLength": 100,
+        "type": "string"
+      },
+      "limit": {
+        "default": 25,
+        "description": "Rows per call, 1-50.",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "site": {
+        "anyOf": [
+          {
+            "maxLength": 300,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The website, e.g. example.com; leave out for the usual one. Any GA4 property id or Search Console site the service account can read also works."
+      },
+      "start_date": {
+        "description": "A day: YYYY-MM-DD, today, yesterday or NdaysAgo (e.g. 28daysAgo).",
+        "maxLength": 100,
+        "type": "string"
+      }
+    },
+    "required": [
+      "start_date",
+      "end_date"
+    ],
+    "type": "object"
+  }
+}

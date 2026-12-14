@@ -6,7 +6,9 @@ holds no copy of any.
 
 `TRANSPORT` is httpx's own in production; a test sets a fake there, and the integrations'
 tests refuse any request they did not fake, so no test reaches a vendor. `boundary` is the
-same call for core code an integration hands it to (a token's renewal, `token_renewal`).
+same call for core code an integration hands it to (a token's renewal, `token_renewal`);
+`transport` is the transport for core code that calls a vendor itself (the site statistics
+account's token from Google, `site_stats_token`), so a test's fake covers it too.
 """
 
 from __future__ import annotations
@@ -47,6 +49,12 @@ def told() -> Iterator[None]:
         yield
     except Refused as refusal:
         raise ToolError(str(refusal)) from None
+
+
+def transport() -> httpx.AsyncBaseTransport | None:
+    """This module's `TRANSPORT`, read when called, for core code that makes its own calls
+    on an integration's behalf (`site_stats_token`)."""
+    return TRANSPORT
 
 
 async def boundary(
@@ -112,6 +120,7 @@ __all__ = [
     "send",
     "told",
     "too_large",
+    "transport",
     "unanswered",
     "unreadable",
 ]

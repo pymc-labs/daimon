@@ -18,6 +18,7 @@ from daimon.adapters.mcp.tools.integrations import (
     linkedin,
     mailchimp,
     notion,
+    site_stats,
     spend,
 )
 from daimon.core.features.staged import StagedSwitch
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
 
 SWITCH: Final[StagedSwitch] = "builtin_integrations"
 
-FAMILIES: Final = (dub, mailchimp, spend, linkedin, hubspot, notion)
+FAMILIES: Final = (dub, mailchimp, spend, linkedin, hubspot, notion, site_stats)
 """Each integration's package, with `register(mcp, runtime)`."""
 
 

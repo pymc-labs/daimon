@@ -360,7 +360,19 @@ REGISTRY: Final[tuple[Integration, ...]] = (
         ),
         destructive=frozenset({"linkedin_update", "linkedin_delete"}),
     ),
-    Integration("site_stats"),
+    Integration(
+        "site_stats",
+        tools=frozenset(
+            {
+                "site_stats_ga_report",
+                "site_stats_ga_traffic",
+                "site_stats_ga_pages",
+                "site_stats_ga_campaigns",
+                "site_stats_gsc_search",
+                "site_stats_gsc_sites",
+            }
+        ),
+    ),
     Integration("spend", tools=frozenset({"spend_report", "spend_keys"})),
 )
 BY_KEY: Final[Mapping[str, Integration]] = MappingProxyType({i.key: i for i in REGISTRY})

@@ -32,11 +32,13 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
     PostgresDsn,
     SecretStr,
+    StringConstraints,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -2334,6 +2336,17 @@ class ArtifactsSettings(BaseModel):
         return self
 
 
+GOOGLE_SERVICE_ACCOUNT: Final = (
+    r"^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$"
+)
+"""A Google service account's address (`name@project.iam.gserviceaccount.com`)."""
+GoogleServiceAccount = Annotated[
+    str,
+    BeforeValidator(lambda v: v.strip().lower() if isinstance(v, str) else v),
+    StringConstraints(pattern=GOOGLE_SERVICE_ACCOUNT),
+]
+
+
 class DirectMessagePolicy(BaseModel):
     """Tenant recipient restrictions; platform membership is always required."""
 
@@ -3704,6 +3717,17 @@ class Settings(BaseSettings):
             "Per-tenant table rendering, keyed by tenant UUID. Discord renders final "
             "Markdown tables as PNG unless the tenant is set to false. Slack renders "
             "native tables only when set to true. Set DAIMON_TABLE_RENDERING to a JSON object."
+        ),
+    )
+    site_stats_accounts: dict[uuid.UUID, list[GoogleServiceAccount]] = Field(
+        default_factory=dict[uuid.UUID, list[str]],
+        description=(
+            "The Google service accounts each workspace's Google site statistics may read "
+            "as, keyed by tenant UUID. A workspace's saved connection names its account; "
+            "Daimon uses it only when it is listed here for that workspace, so one workspace "
+            "can't read as another's. Daimon's own Google identity needs the Service Account "
+            "Token Creator role on each account. Set DAIMON_SITE_STATS_ACCOUNTS to a JSON "
+            'object, such as {"<tenant UUID>": ["reader@project.iam.gserviceaccount.com"]}.'
         ),
     )
     database: DatabaseSettings

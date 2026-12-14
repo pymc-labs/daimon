@@ -276,6 +276,7 @@ Each of these is off until you set it up:
 | Long jobs | a tenant policy set by an admin | [Long jobs](long-jobs.md) |
 | Repository memory | an import of existing memory, then a switch on every process | [Repository memory](repo-memory.md) |
 | Context providers | a binding per tenant and an HTTPS provider | [Context providers](context-providers.md) |
+| Google site statistics | each workspace's statistics service account listed for it in `DAIMON_SITE_STATS_ACCOUNTS`, and the Service Account Token Creator role on that account for Daimon's Google identity | [Configuration](configuration.md#daimon_site_stats_accounts) |
 | Lead intake | `daimon leads configure` and the encryption keys above | [Lead intake](lead-intake.md) |
 | Cold Discord DMs | a DM agent named per server | [Direct messages](direct-messages.md) |
 | Discord history copy | the `history_sync` service and its own database login | [Copy Discord chat](#copy-discord-chat-for-history-search) |
