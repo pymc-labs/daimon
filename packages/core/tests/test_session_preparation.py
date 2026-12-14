@@ -47,6 +47,7 @@ from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import ChannelScopeRef, ResolvedConfig
 from daimon.core.session_preparation import (
     PreparationBusy,
@@ -95,7 +96,13 @@ from daimon.core.turn.prepare import (
 )
 from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_sweep import settle_stamped_session
-from daimon.testing.builders import admit_chat, new_agent_file, new_thread_session, plain_turn_deps
+from daimon.testing.builders import (
+    admit_chat,
+    new_agent_file,
+    new_thread_session,
+    plain_turn_deps,
+    spaces_off,
+)
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
@@ -168,8 +175,10 @@ def _admission(
     account: AccountRow,
     agent: BetaManagedAgentsAgent | None = None,
     thread_binding_id: uuid.UUID | None = None,
+    features: FeatureSnapshot | None = None,
 ) -> Admission:
     return Admission(
+        features=features,
         account_id=account.id,
         agent=agent if agent is not None else _agent(),
         environment=ma_environment(id=_ENV_ID, name="default", created_at=_NOW.isoformat()),
@@ -1606,6 +1615,110 @@ async def test_identity_features_keep_a_live_session_and_apply_on_new(
     assert again.ma_session_id == fresh.ma_session_id, "the frozen values read as current"
 
 
+@pytest.mark.parametrize("named", [False, True], ids=["no named Spaces", "named Spaces"])
+async def test_turning_spaces_on_replaces_a_session_only_where_its_keys_differ(
+    named: bool, db_committing_engine: AsyncEngine
+) -> None:
+    """A session's vault is named by the keys its place reaches (`space_reads.key_reach`).
+    In a workspace that names no Space a room reaches the workspace's own Space, whose
+    vault is today's: turning Spaces On keeps the session and costs no provider call. Where
+    a Space keeps the room, its first turn after On replaces the session once. The Spaces
+    decision reads in a transaction of its own, so this workspace commits, and is deleted."""
+    from daimon.core._models import Space
+    from daimon.core.spaces import from_yaml_spaces
+    from daimon.core.stores.spaces import put_named_spaces, workspace_space_id
+    from daimon.core.stores.tenants import delete_tenant
+    from daimon.testing.factories import make_ledger_entry, make_tenant_config
+    from daimon.testing.ma import resolved_agent_env_router
+
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    room = "760000000000000001"
+    async with sessions.begin() as db:
+        tenant = await make_tenant(db)
+        await make_tenant_config(db, tenant=tenant, agent_name="daimon", environment_name="default")
+        await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal("10"))
+        db.add(
+            Space(
+                id=workspace_space_id(tenant.id), tenant_id=tenant.id, kind="workspace", label="all"
+            )
+        )
+        if named:
+            spaces = {"core": {"member_roles": ["760000000000000099"], "rooms": [room]}}
+            await set_access_policy(
+                db,
+                tenant_id=tenant.id,
+                policy=TenantAccessPolicy.model_validate(from_yaml_spaces(spaces)),
+            )
+            await put_named_spaces(db, tenant_id=tenant.id, rooms={"core": (room,)})
+    agent = ma_agent(id=_AGENT_ID, name="daimon", tenant_id=tenant.id)
+    transport = _Transport()
+    _register(transport.state, agent)
+    deps = _deps(sessions, transport)
+    environment = ma_environment(id=_ENV_ID, name="default", tenant_id=tenant.id)
+    checkpoints: list[bool] = []
+
+    async def transfer(**kwargs: Any) -> PreparedReplacement:
+        checkpoints.append(kwargs["checkpoint"])
+        return PreparedReplacement(
+            extra_resources=(), transfer_file_id=None, transfer_kind="transcript", user_prefix=""
+        )
+
+    admission_deps = replace(
+        deps, anthropic=build_fake_anthropic(resolved_agent_env_router(agent, environment).dispatch)
+    )
+
+    async def turn(spaces: str, *, unread: bool = False) -> PreparedTurn:
+        async with sessions.begin() as db:
+            await set_workspace_feature(
+                db,
+                None,
+                tenant_id=tenant.id,
+                platform="discord",
+                key="spaces",
+                value=spaces,
+                account_id=None,
+                surface="cli",
+            )
+        admission = await admit_chat(
+            admission_deps, tenant, channel_id=room, thread_id="thread-1", now=_NOW
+        )
+        account = await _account_of(sessions, admission.account_id)
+        if unread and admission.features is not None:
+            # The switch's value missing from the turn's features: Daimon can't read it.
+            kept = {k: v for k, v in admission.features.features.items() if k != "spaces"}
+            admission = replace(admission, features=replace(admission.features, features=kept))
+        prepared = await _prepare(
+            deps, admission, tenant=tenant, account=account, transfer=transfer
+        )
+        assert isinstance(prepared, PreparedTurn), prepared
+        return prepared
+
+    try:
+        first = await turn("off")
+        before = len(transport.calls)
+        after_on = await turn("on")
+        again = await turn("on")
+        steady = len(transport.calls)
+        unreadable = await turn("on", unread=True)
+    finally:
+        async with sessions.begin() as db:
+            await delete_tenant(db, tenant_id=tenant.id)
+
+    assert transport.creates == (2 if named else 1)
+    assert (after_on.ma_session_id == first.ma_session_id) is not named
+    # The old session holds no key here, so none is out of reach: its checkpoint runs and
+    # its working files carry (`held_keys_still_reached`).
+    assert checkpoints == ([True] if named else [])
+    assert again.ma_session_id == after_on.ma_session_id, "once: the next turn reuses it"
+    assert again.reused is True
+    if not named:
+        assert transport.calls[before:] == [], "no provider call beyond today's"
+    # One read with no value for the switch never replaces a session: it keeps its vault,
+    # and the turn's calls reach no shared key (`space_reads.key_mode`).
+    assert unreadable.ma_session_id == again.ma_session_id
+    assert transport.calls[steady:] == []
+
+
 async def test_a_fresh_start_retires_the_old_row_and_carries_nothing(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -1823,7 +1936,11 @@ async def test_the_transfer_hook_is_given_the_old_session_and_its_result_is_moun
     transport = _Transport()
     deps = _deps(db_session_factory, transport)
 
-    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    # Off: a replacement checkpoints as it always did (`_may_checkpoint`).
+    off = spaces_off(tenant)
+    first = await _prepare(
+        deps, _admission(account=account, features=off), tenant=tenant, account=account
+    )
     assert isinstance(first, PreparedTurn)
 
     client = transport.client()
@@ -1850,7 +1967,7 @@ async def test_the_transfer_hook_is_given_the_old_session_and_its_result_is_moun
     _register(transport.state, moved)
     second = await _prepare(
         deps,
-        _admission(account=account, agent=moved),
+        _admission(account=account, agent=moved, features=off),
         tenant=tenant,
         account=account,
         transfer=_transfer,
@@ -1865,6 +1982,7 @@ async def test_the_transfer_hook_is_given_the_old_session_and_its_result_is_moun
     assert seen[0]["old_snapshot"].model_id == _MODEL, (
         "and told what the old session was actually running"
     )
+    assert seen[0]["checkpoint"] is True, "a model change carries the working files"
     assert (
         transport.state.sandbox[second.ma_session_id]["/mnt/session/uploads/daimon-handoff.tar.gz"]
         == b"tarball"
@@ -3443,6 +3561,7 @@ async def test_concurrent_sends_and_replacement_preserve_pool_headroom(
     runtime = SimpleNamespace(
         client=client,
         fernet=None,
+        resolver_cache=new_resolver_cache(),
         session_factory=factory,
         membership_resolver=deps.membership_resolver,
         settings=SimpleNamespace(
@@ -3656,6 +3775,7 @@ async def test_sends_complete_while_two_replacements_block_on_ma_io(
     runtime = SimpleNamespace(
         client=deps.anthropic,
         fernet=None,
+        resolver_cache=new_resolver_cache(),
         session_factory=factory,
         membership_resolver=deps.membership_resolver,
         settings=SimpleNamespace(
@@ -3842,6 +3962,7 @@ async def test_independent_sends_during_replacements_with_old_session_waiters(
     runtime = SimpleNamespace(
         client=deps.anthropic,
         fernet=None,
+        resolver_cache=new_resolver_cache(),
         session_factory=factory,
         membership_resolver=deps.membership_resolver,
         settings=SimpleNamespace(
@@ -4388,6 +4509,7 @@ async def test_old_session_cannot_be_written_after_successor_exists(db_session, 
     runtime = SimpleNamespace(
         client=client,
         fernet=None,
+        resolver_cache=new_resolver_cache(),
         session_factory=db_session_factory,
         settings=SimpleNamespace(
             mcp=deps.mcp,

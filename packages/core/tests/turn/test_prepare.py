@@ -56,7 +56,7 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn, bind_session
-from daimon.testing.builders import new_thread_session, plain_turn_deps
+from daimon.testing.builders import new_thread_session, plain_turn_deps, spaces_off
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
@@ -89,6 +89,7 @@ def _admission(
         agent=agent,
         environment=env,
         config=ResolvedConfig(agent_name="daimon", environment_name="default"),
+        features=spaces_off(),
     )
 
 

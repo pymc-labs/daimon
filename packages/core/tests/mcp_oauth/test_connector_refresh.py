@@ -254,11 +254,14 @@ async def test_a_vault_mirror_refreshes_only_a_grant_that_would_lapse_mid_turn(
         return decrypt_token(fernet, current.access_token_encrypted)
 
     for handler in (down, up, up):
+        async with db_session_factory() as session:
+            rows = await store.list_connector_tokens(
+                session, tenant_id=tenant.id, agent_id=_AGENT, account_id=account.id
+            )
         await refresh_due_grants(
             db_session_factory,
             tenant_id=tenant.id,
-            agent_id=_AGENT,
-            account_id=account.id,
+            rows=rows,
             fernet=fernet,
             http_factory=_pinned(handler),
         )

@@ -84,8 +84,29 @@ LOCK_NAMESPACE = "mcp_vault"
 SHARED_VAULT_PREFIX = "daimon-shared:"
 
 
-def shared_vault_name(owner: uuid.UUID, agent_id: uuid.UUID) -> str:
-    return f"{SHARED_VAULT_PREFIX}{owner}:{agent_id}"
+def shared_vault_name(owner: uuid.UUID, agent_id: uuid.UUID, reach: str | None = None) -> str:
+    return f"{SHARED_VAULT_PREFIX}{owner}:{agent_id}{reach_suffix(reach)}"
+
+
+#: Session metadata naming the keys its vault holds (`space_reads.KeyReach.key`), absent for
+#: today's vault: a session continued without being composed again is checked against it
+#: (`agent_mcp_credentials.mirror_continued_session`).
+KEY_REACH_METADATA_KEY = "daimon_key_reach"
+
+
+#: Credential metadata naming what wrote a copy that is no saved key: `GITHUB_SOURCE` on the
+#: GitHub credentials Daimon makes for a session (the App's working token, a PAT, the router
+#: bearer). A copy is told from a saved key's by this mark, never by its server's address,
+#: which a saved key can share (`agent_mcp_credentials.held_keys_still_reached`).
+SOURCE_METADATA_KEY = "daimon_source"
+GITHUB_SOURCE = "github"
+_GITHUB_MADE = {SOURCE_METADATA_KEY: GITHUB_SOURCE}
+
+
+def reach_suffix(reach: str | None) -> str:
+    """The part of a vault's name for the keys it holds (`space_reads.KeyReach.key`): none
+    for today's vault, so a workspace with no named Space keeps the vaults it had."""
+    return "" if reach is None else f":reach:{reach}"
 
 
 #: Credential metadata key that records the hold a held credential was minted with.
@@ -546,8 +567,9 @@ async def _ensure_agent_mcp_vault_locked(
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     scope: Scope,
+    reach: str | None = None,
 ) -> str:
-    display_name = f"daimon-mcp:{account_id}:{agent_id}"
+    display_name = f"daimon-mcp:{account_id}:{agent_id}{reach_suffix(reach)}"
     if chat_session_id is not None:
         display_name += f":session:{chat_session_id}"
     if slack_turn_context_id is not None:
@@ -939,8 +961,12 @@ async def ensure_agent_mcp_vault(
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     scope: Scope | None = None,
+    reach: str | None = None,
 ) -> str:
     """Return the ``ma_vault_id`` for this agent's daimon-mcp vault.
+
+    ``reach`` names the tool servers' keys the vault holds (`space_reads.KeyReach.key`):
+    places that reach different keys get vaults of their own, never one shared copy.
 
     ``seal_ids`` signs the seals of an unattended run that reads inside its room
     (`SEAL_CLAIM`), as a provider turn's credential does: the run then reads that
@@ -1016,6 +1042,7 @@ async def ensure_agent_mcp_vault(
             hold=hold,
             seal_ids=seal_ids,
             scope=scope,
+            reach=reach,
         )
 
         await session.commit()
@@ -1029,8 +1056,10 @@ async def ensure_shared_mcp_vault(
     agent_id: uuid.UUID,
     session_factory: async_sessionmaker[AsyncSession],
     scope: Scope,
+    reach: str | None = None,
 ) -> str:
-    """Return the ``ma_vault_id`` of a shared thread's vault for this agent.
+    """Return the ``ma_vault_id`` of a shared thread's vault for this agent, for the keys
+    ``reach`` names (`shared_vault_name`).
 
     ``owner`` is the thread's synthetic owner (``shared_threads.shared_owner``).
     The vault holds the agent's shared MCP tokens and nothing else: no
@@ -1047,7 +1076,7 @@ async def ensure_shared_mcp_vault(
         await _lock_vault_namespace(session, account_id=owner, agent_id=agent_id)
         if await account_exists(session, account_id=owner):
             raise ValueError("a shared thread's owner is never an account")
-        display_name = shared_vault_name(owner, agent_id)
+        display_name = shared_vault_name(owner, agent_id, reach)
         oldest = await _find_vault_by_name(client, display_name=display_name)
         vault_id = (
             oldest.id
@@ -1108,7 +1137,7 @@ async def add_github_copilot_credential(
             client,
             vault_id,
             existing[0],
-            {"auth": {"type": "static_bearer", "token": token}},
+            {"auth": {"type": "static_bearer", "token": token}, "metadata": _GITHUB_MADE},
             scope=scope,
         )
         for duplicate_id in existing[1:]:
@@ -1122,7 +1151,8 @@ async def add_github_copilot_credential(
                     "type": "static_bearer",
                     "mcp_server_url": GITHUB_COPILOT_MCP_URL,
                     "token": token,
-                }
+                },
+                "metadata": _GITHUB_MADE,
             },
             scope=scope,
         )
@@ -1155,7 +1185,10 @@ async def add_github_router_credential(
     await store_credential(
         client,
         vault_id,
-        {"auth": {"type": "static_bearer", "mcp_server_url": router_url, "token": bearer}},
+        {
+            "auth": {"type": "static_bearer", "mcp_server_url": router_url, "token": bearer},
+            "metadata": _GITHUB_MADE,
+        },
         scope=scope,
     )
 

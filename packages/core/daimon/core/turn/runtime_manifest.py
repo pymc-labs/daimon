@@ -363,6 +363,7 @@ async def capture_preparation_source(
     """
     from daimon.core.channel_backend import load_backend_agent
     from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+    from daimon.core.session_preparation_stages import turn_key_reach
     from daimon.core.sessions import project_session_resources
 
     mark = stage_timer(stage_ms)
@@ -431,6 +432,15 @@ async def capture_preparation_source(
         private_dm_id=request.admission.private_dm_id,
         origin_seal_ids=request.admission.origin_seal_ids,
         caller_resources_on_credential=carries_caller_resources(request, capability_preview),
+        # The keys the session's vault holds at this turn's place, as it mounts them.
+        key_reach=request.admission.key_reach
+        or await turn_key_reach(
+            request.deps.sessionmaker,
+            request.admission,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+        ),
     )
     mark("project_session_resources")
     captured = await _capture_source_capabilities(

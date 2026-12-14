@@ -613,6 +613,7 @@ class TranscriptWorkspaceTransfer(NativeConfig):
         "archive_missing",
         "invoker_not_allowed",
         "checkpoint_off",
+        "keys_moved",
     ]
 
 

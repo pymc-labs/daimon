@@ -18,7 +18,7 @@ and the Spaces build's `space_access.Place` is built from a `CallPlace` and that
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal
 
 from daimon.core.rule_views import routine_destination_channel
@@ -116,23 +116,54 @@ def of_turn(
     held: str | None,
 ) -> CallPlace:
     """The place of a chat turn, from the turn record Daimon wrote for it."""
-    web = origin.platform == "web"
-    kind = "web" if web else origin_place(origin)
-    own = kind in _OWN
-    thread = origin.thread_id if origin.thread_id != origin.parent_channel_id else None
-    return CallPlace(
-        origin.tenant_id,
-        "turn",
-        origin.platform,
-        kind,
-        person,
-        asker_user_id,
-        None if own else origin.parent_channel_id,
-        None if own else thread,
-        public_thread=origin.public_thread,
-        held=held,
+    return replace(
+        _chat_turn(origin, person=person, public_thread=origin.public_thread, held=held),
+        asker_user_id=asker_user_id,
         reach=origin.own_dm_reach,
         attended=origin.attended,
+    )
+
+
+@dataclass(frozen=True)
+class TurnIds:
+    """Where a chat turn was sent, as it was admitted: what its turn record will hold."""
+
+    tenant_id: uuid.UUID
+    platform: str
+    parent_channel_id: str
+    thread_id: str
+
+
+def of_admitted(
+    ids: TurnIds, *, person: uuid.UUID | None, public_thread: bool, held: str | None
+) -> CallPlace:
+    """The place of a chat turn before its turn record is written (its session is bound
+    first): what `of_turn` reads of that record, by the same rule. Whether the turn holds
+    own-DM reach and is attended are left out: neither changes which Spaces it reaches."""
+    return _chat_turn(ids, person=person, public_thread=public_thread, held=held)
+
+
+def _chat_turn(
+    ids: TurnIds | TurnOriginRow,
+    *,
+    person: uuid.UUID | None,
+    public_thread: bool,
+    held: str | None,
+) -> CallPlace:
+    kind = "web" if ids.platform == "web" else origin_place(ids)
+    own = kind in _OWN
+    thread = ids.thread_id if ids.thread_id != ids.parent_channel_id else None
+    return CallPlace(
+        ids.tenant_id,
+        "turn",
+        ids.platform,
+        kind,
+        person,
+        None,
+        None if own else ids.parent_channel_id,
+        None if own else thread,
+        public_thread=public_thread,
+        held=held,
     )
 
 

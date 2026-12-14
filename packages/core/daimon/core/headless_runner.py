@@ -55,7 +55,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import anthropic
 import structlog
@@ -66,6 +66,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
 )
 from cryptography.fernet import MultiFernet
 from daimon.core import space_reads
+from daimon.core.agent_mcp_credentials import mirror_continued_session
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import skill_room
 from daimon.core.config import (
@@ -875,14 +876,57 @@ async def run_turn_impl(
             workflow_run_id=step.workflow_run_id if step is not None else None,
             workflow_step_id=step.workflow_step_id if step is not None else None,
             channel_skills=_step_skills(agent, step.skills) if step is not None else (),
+            key_reach=await run_reach(agent.mcp_servers),
         )
+
+    async def run_reach(servers: Sequence[Any]) -> space_reads.KeyReach:
+        """The keys this run's session holds: at the place its rules are read
+        (`unattended_posture` below), for a new session and a continued one alike."""
+        if session_factory is None or agent_uuid is None:
+            return space_reads.BY_AGENT
+        return await space_reads.key_reach(
+            session_factory,
+            tenant_id=tenant_id,
+            agent_id=agent_uuid,
+            servers={server.name: server.url for server in servers},
+            switch=rules_switch,
+            place=_run_place(
+                session_factory,
+                tenant_id,
+                routine_id=routine_id,
+                fire=fire,
+                platform=platform,
+                held=hold.channel_id if hold is not None else None,
+                step_origin=origin_place if step is not None else None,
+                person=account_id,
+            ),
+        )
+
+    async def continued(session_id: str) -> BetaManagedAgentsSession:
+        """A workflow step's lane session, continued without being composed again: its
+        vault is held to this run's place before anything is sent
+        (`mirror_continued_session`)."""
+        session = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
+        if session_factory is not None and agent_uuid is not None:
+            await mirror_continued_session(
+                anthropic,
+                session=session,
+                reach=await run_reach(session.agent.mcp_servers),
+                sessionmaker=session_factory,
+                fernet=fernet,
+                mcp=mcp_settings,
+                tenant_id=tenant_id,
+                agent_id=agent_uuid,
+                account_id=account_id,
+                now=lambda: datetime.now(UTC),
+                hold=hold,
+            )
+        return session
 
     entry_point: UnattendedEntryPoint = "routine" if step is None else "workflow_step"
     try:
         session = await asyncio.wait_for(
-            _assemble_session()
-            if session_id is None
-            else retrieve_session_record(anthropic, session_id, scope=turn_scope),
+            _assemble_session() if session_id is None else continued(session_id),
             timeout=remaining_s(effective_deadline, now=datetime.now(UTC)),
         )
     except TimeoutError as err:

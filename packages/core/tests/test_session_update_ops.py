@@ -631,7 +631,7 @@ async def test_suppressed_update_matches_desired_snapshot(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(
         session_update_ops,
-        "resolve_hidden_mcp_server_names",
+        "vault_hidden_names",
         AsyncMock(return_value=frozenset()),
     )
     state = FakeSessionsState(ma=FakeMAState())
@@ -719,7 +719,7 @@ async def test_read_off_keeps_read_in_a_session_that_has_skills(
 
     monkeypatch.setattr(
         session_update_ops,
-        "resolve_hidden_mcp_server_names",
+        "vault_hidden_names",
         AsyncMock(return_value=frozenset()),
     )
     toolset_tools: list[dict[str, Any]] = [

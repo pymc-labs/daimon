@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import urlsplit
 
 import httpx
@@ -244,22 +244,18 @@ async def refresh_due_grants(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    account_id: uuid.UUID,
+    rows: Sequence[ConnectorTokenRow],
     fernet: MultiFernet,
     clock: Clock = lambda: dt.datetime.now(dt.UTC),
     http_factory: HttpFactory | None = None,
 ) -> None:
-    """Refresh this person's grants on the agent that expire within `VAULT_REFRESH_EARLY`.
+    """Refresh the grants of `rows` that expire within `VAULT_REFRESH_EARLY`: the person's
+    own sign-ins their vault holds (`space_reads.vault_sign_ins`).
 
     Run before a vault mirror. A refused grant is deleted (the next turn shows
     Reconnect); a transient failure leaves the current token, logged, so one
     slow token endpoint never fails the whole turn.
     """
-    async with session_factory() as session:
-        rows = await store.list_connector_tokens(
-            session, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
-        )
     for row in rows:
         if row.expires_at is None or row.expires_at - clock() > VAULT_REFRESH_EARLY:
             continue

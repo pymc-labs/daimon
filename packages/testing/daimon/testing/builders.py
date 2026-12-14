@@ -17,6 +17,7 @@ from anthropic.types.beta.file_metadata import FileMetadata
 from anthropic.types.beta.skill_list_response import SkillListResponse
 from daimon.core.config import McpSettings
 from daimon.core.defaults.provisioning import ProvisionResult, provision_tenant
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, ResolvedFeature
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.agent_files import put_agent_file
@@ -195,3 +196,11 @@ def file_meta(**fields: Any) -> FileMetadata:  # noqa: ANN401 - FileMetadata's f
         "created_at": _FILE_STAMP,
     }
     return FileMetadata(**(defaults | fields))
+
+
+def spaces_off(tenant: TenantRow | uuid.UUID | None = None) -> FeatureSnapshot:
+    """The features of a workspace where Spaces is Off, for a hand-built `Admission`: its
+    session's vault is filled by agent, as before Spaces. With no features a turn has no
+    value for the switch and reaches no shared key (`space_reads.Switch.of`)."""
+    place = FeaturePlace(uuid.uuid4() if tenant is None else _tenant_id(tenant), "discord")
+    return FeatureSnapshot(place, 0, {"spaces": ResolvedFeature("spaces", "off", "workspace")})

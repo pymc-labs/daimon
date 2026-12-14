@@ -56,7 +56,7 @@ import asyncio
 import contextlib
 import datetime as dt
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
@@ -122,9 +122,9 @@ from daimon.adapters.mcp.tools._session_access import (
 )
 from daimon.adapters.mcp.tools._turn_observation import observed_agent_turn
 from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
-from daimon.core import bundle_handle
+from daimon.core import bundle_handle, space_reads
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
-from daimon.core.agent_mcp_credentials import sync_agent_mcp_credentials
+from daimon.core.agent_mcp_credentials import mirror_continued_session
 from daimon.core.agent_pins import agent_pin_names as core_agent_pin_names
 from daimon.core.billing import BillingConfig
 from daimon.core.config import get_repo_memory_settings
@@ -459,6 +459,11 @@ _RESUME_FAILED_MSG = (
 _AGENT_CHANGED_MSG = (
     "This agent changed since this conversation started. Start a new one with "
     "start_turn to use the new setup. Nothing was sent. Tell the caller."
+)
+
+_KEYS_CHANGED_MSG = (
+    "The tool servers this conversation can reach changed since it started. Start a new "
+    "one with start_turn to use them as they are now. Nothing was sent. Tell the caller."
 )
 
 _MESSAGE_REQUIRED_MSG = (
@@ -796,27 +801,45 @@ async def _mirror_shared_mcp_tokens(
     token someone replaced or revoked reaches an open conversation. GitHub's
     own MCP token is left out, as `create_session` does in App mode.
     """
-    mcp = runtime.settings.mcp
-    if (
-        runtime.fernet is None
-        or mcp.public_url is None
-        or mcp.jwt_secret is None
-        or not session.vault_ids
-    ):
-        return
     assert auth.agent_id is not None  # _verify_agent_owns_session requires it
-    await sync_agent_mcp_credentials(
-        runtime.client,
-        sessionmaker=runtime.session_factory,
-        fernet=runtime.fernet,
+    # A conversation can't change the vault it mounts: one whose place now reaches other
+    # keys is ended here, before anything is sent. With no value for the switch it goes on.
+    try:
+        await mirror_continued_session(
+            runtime.client,
+            session=session,
+            reach=await _key_reach(runtime, auth, session.agent.mcp_servers),
+            sessionmaker=runtime.session_factory,
+            fernet=runtime.fernet,
+            mcp=runtime.settings.mcp,
+            tenant_id=auth.tenant_id,
+            agent_id=auth.agent_id,
+            account_id=auth.account_id,
+            now=now,
+            vault_ids=runtime.resolver_cache.mcp_vault_ids,
+            exclude_github_copilot=True,
+            below_on=True,
+        )
+    except space_reads.KeysMoved as moved:
+        raise ToolError(_KEYS_CHANGED_MSG) from moved
+
+
+async def _key_reach(
+    runtime: McpRuntime, auth: AuthIdentity, servers: Sequence[Any]
+) -> space_reads.KeyReach:
+    """The keys an agent chat's vault holds: at this call's place, by this request's
+    switch (`space_reads.key_reach`)."""
+    # Imported here: the call place module imports the channel policy, which imports this.
+    from daimon.adapters.mcp.tools._call_place import place_for, switch_for
+
+    assert auth.agent_id is not None
+    return await space_reads.key_reach(
+        runtime.session_factory,
         tenant_id=auth.tenant_id,
         agent_id=auth.agent_id,
-        account_id=auth.account_id,
-        jwt_secret=mcp.jwt_secret.get_secret_value().encode(),
-        public_url=str(mcp.public_url),
-        now=now(),
-        exclude_github_copilot=True,
-        vault_ids=runtime.resolver_cache.mcp_vault_ids,
+        servers={server.name: server.url for server in servers},
+        switch=switch_for(runtime, auth),
+        place=place_for(runtime, auth),
     )
 
 
@@ -1089,6 +1112,7 @@ async def _start_turn_impl(
             # before the session exists, so a pin or seal landing meanwhile
             # leaves none.
             before_create=before_create,
+            key_reach=await _key_reach(runtime, auth, ma_agent.mcp_servers),
         )
 
     if (observation := current_outcome.get()) is not None:

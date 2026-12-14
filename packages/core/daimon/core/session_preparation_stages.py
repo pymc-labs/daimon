@@ -29,7 +29,6 @@ from anthropic.types.beta.beta_managed_agents_system_content_block_param import 
 )
 from anthropic.types.beta.session_create_params import Resource
 from cryptography.fernet import MultiFernet
-from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 from daimon.core.config import GithubAppSettings
 from daimon.core.credential_env import (
     assemble_env_bytes,
@@ -53,6 +52,7 @@ from daimon.core.session_snapshot import (
     hash_env_bytes,
     snapshot_from_retrieved_session,
 )
+from daimon.core.space_reads import BY_AGENT, KeyReach, vault_hidden_names
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.stores.agent_memory_stores import (
     get_channel_memory_store_id,
@@ -117,6 +117,9 @@ class WorkspaceTransfer(Protocol):
 
     `before_send` is the caller's last access decision, run right before a
     checkpoint message is sent into the old session.
+
+    `checkpoint` False carries the conversation alone: no turn runs on the old
+    session, so it never runs again with keys its place no longer reaches.
     """
 
     async def __call__(
@@ -131,6 +134,7 @@ class WorkspaceTransfer(Protocol):
         requested_work: str | None,
         unsaved_work: UnsavedWorkChoice | None = None,
         before_send: Callable[[], Awaitable[None]] | None = None,
+        checkpoint: bool = True,
     ) -> PreparedReplacement: ...
 
 
@@ -175,6 +179,41 @@ async def lock_preparation(
     """
     key = f"{LOCK_NAMESPACE}:{tenant_id}:{platform}:{thread_id}:{account_id}"
     await try_fence(session, key)
+
+
+async def turn_key_reach(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_id: str | None,
+) -> KeyReach:
+    """The keys a chat turn's session mounts: at the turn's place as it was admitted, the
+    one its turn record will hold (`space_reads.admitted_turn`; a session is bound before
+    that record is written), by the switch the turn was admitted with, as its calls read
+    keys (no value for the switch with no features). A shared thread's: shared keys only."""
+    from daimon.core import space_reads
+
+    return await space_reads.key_reach(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id)),
+        servers={server.name: server.url for server in admission.agent.mcp_servers},
+        switch=space_reads.Switch.of(admission.features),
+        place=space_reads.admitted_turn(
+            admission, tenant_id=tenant_id, platform=platform, thread_id=thread_id
+        ),
+        shared_only=admission.shared_owner is not None,
+    )
+
+
+def _kept_reach(reach: KeyReach, recorded: SessionSnapshot | None) -> str | None:
+    """The vault a session should mount: the one `reach` names, or with no value for the
+    switch the recorded one, so one unreadable read never replaces a session."""
+    if reach.mode == "none" and recorded is not None:
+        return recorded.mcp_reach
+    return reach.key
 
 
 async def turn_is_active(
@@ -358,8 +397,12 @@ async def desired_snapshot_for(
     memory_hold: TurnHold | None = None,
     identity: SessionIdentity = DEFAULT_IDENTITY,
     model_effort: str | None = None,
+    reach: KeyReach = BY_AGENT,
 ) -> SessionSnapshot:
     """What a session created right now, for this caller, would freeze.
+
+    `reach` is the keys this place's vault holds (`space_reads.key_reach`): its servers left
+    off and the vault it names. A switch with no value keeps the recorded vault.
 
     Four indexed DB reads and no MA call, so an unchanged configuration costs
     nothing at bind time. The fourth is `account_id`'s: which of the agent's
@@ -434,8 +477,9 @@ async def desired_snapshot_for(
     has_multi_installation_tokens = bool(app_urls[2]) or bool(app_urls[3])
     desired = desired_snapshot(
         agent,
-        hidden_mcp_server_names=await resolve_hidden_mcp_server_names(
+        hidden_mcp_server_names=await vault_hidden_names(
             sessionmaker,
+            reach=reach,
             tenant_id=tenant_id,
             agent_id=agent_uuid,
             account_id=account_id,
@@ -480,6 +524,7 @@ async def desired_snapshot_for(
         agent_skills=identity.agent_skills,
         identity_features=identity.stored(),
         mcp_hold=mcp_hold,
+        mcp_reach=_kept_reach(reach, recorded),
         memory_scope=memory_scope(memory_hold),
         model_effort=model_effort,
         tool_safety=tool_safety,

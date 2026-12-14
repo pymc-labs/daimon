@@ -43,7 +43,6 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
 from cryptography.fernet import MultiFernet
 from daimon.core.agent_mcp_credentials import (
     McpVaultIds,
-    resolve_hidden_mcp_server_names,
     resync_mounted_shared_vault,
     sync_agent_mcp_credentials,
 )
@@ -83,6 +82,7 @@ from daimon.core.session_snapshot import (
     session_tools,
     snapshot_has_skills,
 )
+from daimon.core.space_reads import BY_AGENT, KeyReach, vault_hidden_names
 from daimon.core.stores import github_router_sessions
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.agent_files import list_agent_files
@@ -265,8 +265,12 @@ async def apply_update_ops(
     legacy_memory_servers: tuple[str, ...] = (),
     hold: TurnHold | None = None,
     slack_turn_context_id: uuid.UUID | None = None,
+    reach: KeyReach = BY_AGENT,
 ) -> AppliedOps | SessionBusy:
     """Run `ops` against the live session and return what it runs afterwards.
+
+    `reach` is the keys the session's vault holds at this turn's place
+    (`space_reads.key_reach`): the servers it leaves off, and what the mirror copies.
 
     Ops are applied in the order `decide_session_compatibility` produced them
     and each one folds its result into the snapshot, so a `SessionBusy` return
@@ -330,8 +334,9 @@ async def apply_update_ops(
                 )
                 applied.append("env_file")
             case ReplaceToolsAndMcpServers():
-                hidden = await resolve_hidden_mcp_server_names(
+                hidden = await vault_hidden_names(
                     sessionmaker,
+                    reach=reach,
                     tenant_id=tenant_id,
                     agent_id=agent_uuid,
                     account_id=account_id,
@@ -458,6 +463,7 @@ async def apply_update_ops(
                             mounted_vault_ids=mounted,
                             exclude_github_copilot=snapshot.github_mode == "app",
                             vault_ids=mcp_vault_ids,
+                            reach=reach,
                         )
                 # The organisation's tokens never reach an external caller's vault.
                 elif (
@@ -489,6 +495,7 @@ async def apply_update_ops(
                         # Into the vault this session mounts, as `create_session` chose it.
                         hold=hold,
                         slack_turn_context_id=slack_turn_context_id,
+                        reach=reach,
                     )
 
     return AppliedOps(snapshot=snapshot, applied=tuple(applied))

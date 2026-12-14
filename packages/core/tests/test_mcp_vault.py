@@ -20,6 +20,8 @@ import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.mcp_vault import (
+    GITHUB_SOURCE,
+    SOURCE_METADATA_KEY,
     add_external_mcp_credential,
     chat_mcp_credential,
     ensure_agent_mcp_vault,
@@ -1493,7 +1495,8 @@ async def test_legacy_copilot_credential_is_deleted_then_created() -> None:
                     "type": "static_bearer",
                     "mcp_server_url": GITHUB_COPILOT_MCP_URL,
                     "token": "pat-token",
-                }
+                },
+                "metadata": {SOURCE_METADATA_KEY: GITHUB_SOURCE},
             },
         ),
     ]
@@ -1544,7 +1547,10 @@ async def test_add_github_copilot_credential_updates_static_token_in_place() -> 
         (
             "POST",
             "/v1/vaults/vlt_1/credentials/vcrd_static",
-            {"auth": {"type": "static_bearer", "token": "new-token"}},
+            {
+                "auth": {"type": "static_bearer", "token": "new-token"},
+                "metadata": {SOURCE_METADATA_KEY: GITHUB_SOURCE},
+            },
         )
     ]
 
@@ -2045,7 +2051,8 @@ async def test_router_bearer_replaces_any_earlier_credential_at_the_router_url()
                     "type": "static_bearer",
                     "mcp_server_url": "https://daimon.example.com/github/mcp",
                     "token": "router-bearer",
-                }
+                },
+                "metadata": {SOURCE_METADATA_KEY: GITHUB_SOURCE},
             },
         ),
     ]

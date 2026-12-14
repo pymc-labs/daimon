@@ -39,6 +39,7 @@ from daimon.adapters.mcp.tools.sessions import (
 from daimon.core import bundle_handle, session_ports_compat
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.mux_backend import managed_agents, resource_ref
 from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.stores.domain import Role, ThreadSessionRow, TurnOriginRow
@@ -377,6 +378,7 @@ def runtime(client: AsyncAnthropic) -> McpRuntime:
                 anthropic=AnthropicSettings(api_key=SecretStr("n6-offline-test-key")),
             ),
             fernet=None,
+            resolver_cache=new_resolver_cache(),
         ),
     )
 

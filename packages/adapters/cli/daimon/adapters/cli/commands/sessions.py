@@ -21,6 +21,7 @@ from daimon.adapters.cli.sessions_bootstrap import (
     resolve_agent_and_environment,
 )
 from daimon.adapters.cli.tenant import discover_tenant
+from daimon.core import space_reads
 from daimon.core.config import get_repo_memory_settings, load_settings
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_session
@@ -117,6 +118,17 @@ async def sessions_create(
         tool_safety=rt.settings.tool_safety,
         legacy_memory_servers=toolset.legacy_memory_servers(
             get_repo_memory_settings(rt.settings).legacy_servers
+        ),
+        # An operator's session is in no room: On, its vault reaches no shared key.
+        key_reach=await space_reads.key_reach(
+            rt.sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=agent_uuid,
+            servers={server.name: server.url for server in agent_row.mcp_servers},
+            switch=space_reads.Switch.read(
+                rt.sessionmaker, rt.settings, tenant_id=tenant_id, platform=None
+            ),
+            place=space_reads.nowhere(tenant_id, "an operator's session in no room"),
         ),
     )
 

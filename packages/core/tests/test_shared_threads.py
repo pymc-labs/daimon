@@ -54,7 +54,7 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.prepare import PreparedTurn, bind_session
-from daimon.testing.builders import admit_chat, new_thread_session, plain_turn_deps
+from daimon.testing.builders import admit_chat, new_thread_session, plain_turn_deps, spaces_off
 from daimon.testing.factories import (
     make_account,
     make_ledger_entry,
@@ -266,6 +266,7 @@ def _admission(
         agent=agent,
         environment=env,
         config=ResolvedConfig(agent_name="daimon", environment_name="default"),
+        features=spaces_off(),
         origin_channel_id="chan-1",
         backend_revision=revision,
         backend_revision_origin="channel" if revision is not None else None,

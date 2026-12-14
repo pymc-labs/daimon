@@ -21,6 +21,8 @@ from daimon.core.mcp_oauth.models import ClientRegistration, TokenResponse
 from daimon.core.mcp_oauth.vault import put_mcp_oauth_credential
 from daimon.core.mcp_vault import (
     GITHUB_COPILOT_MCP_URL,
+    GITHUB_SOURCE,
+    SOURCE_METADATA_KEY,
     _ensure_agent_mcp_vault_locked,
     add_github_copilot_credential,
 )
@@ -227,7 +229,10 @@ async def test_copilot_replacement_keeps_duplicate_order_and_token_only_update(i
         _ = [row async for row in before.beta.vaults.credentials.list(vault_id="vault")]
         if in_place:
             await before.beta.vaults.credentials.update(
-                "first", vault_id="vault", auth={"type": "static_bearer", "token": "dummy-pat"}
+                "first",
+                vault_id="vault",
+                auth={"type": "static_bearer", "token": "dummy-pat"},
+                metadata={SOURCE_METADATA_KEY: GITHUB_SOURCE},
             )
             await before.beta.vaults.credentials.delete("duplicate", vault_id="vault")
         else:
@@ -240,6 +245,7 @@ async def test_copilot_replacement_keeps_duplicate_order_and_token_only_update(i
                     "mcp_server_url": GITHUB_COPILOT_MCP_URL,
                     "token": "dummy-pat",
                 },
+                metadata={SOURCE_METADATA_KEY: GITHUB_SOURCE},
             )
         await add_github_copilot_credential(
             after, vault_id="vault", token="dummy-pat", in_place=in_place, scope=SCOPE
@@ -396,6 +402,7 @@ async def test_app_credentials_keep_environment_nulls_cleanup_and_delivery_callb
                 "mcp_server_url": GITHUB_COPILOT_MCP_URL,
                 "token": "dummy-app",
             },
+            metadata={SOURCE_METADATA_KEY: GITHUB_SOURCE},
         )
         await add_app_credentials(
             after,

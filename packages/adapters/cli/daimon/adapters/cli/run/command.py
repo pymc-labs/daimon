@@ -21,11 +21,13 @@ from daimon.adapters.cli.run.lifecycle import NdjsonLifecycle
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.adapters.cli.tenant import discover_tenant
 from daimon.core import space_reads
+from daimon.core.agent_mcp_credentials import mirror_continued_session
 from daimon.core.config import Settings, load_settings
-from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import unattended_ceiling_s
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import relay_catalogues
 from daimon.core.mux_backend import platform_scope, resource_scope
 from daimon.core.session_ports_compat import retrieve_session_record
@@ -91,7 +93,7 @@ def run_command(
     settings = load_settings()
     try:
         exit_code = asyncio.run(_run_with_defaults(settings, session, user_message))
-    except SessionTenantMismatch as err:
+    except (SessionTenantMismatch, space_reads.KeysMoved) as err:
         print(f"✗ {err}", file=sys.stderr)
         raise typer.Exit(code=1) from err
     raise typer.Exit(code=exit_code)
@@ -119,6 +121,39 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
         switch = space_reads.Switch.read(
             rt.sessionmaker, settings, tenant_id=tenant_id, platform=platform
         )
+        keys = tuple(key.get_secret_value() for key in rt.settings.crypto.keys)
+        fernet = build_multifernet(keys) if keys else None
+        rules_channel = session_rules_channel(snapshot, platform=platform)
+        run_place = (
+            space_reads.run_in(
+                rt.sessionmaker, tenant_id, room=rules_channel, person=None, platform=platform
+            )
+            if rules_channel is not None
+            else space_reads.nowhere(tenant_id, "an operator's run in no room")
+        )
+        # The session is continued, never composed again: its vault is held to this run's
+        # place first, and a session made for other keys is refused before anything is sent.
+        agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=snapshot.agent.id)
+        owner = (snapshot.metadata or {}).get(MA_METADATA_KEY_ACCOUNT)
+        await mirror_continued_session(
+            rt.anthropic,
+            session=snapshot,
+            reach=await space_reads.key_reach(
+                rt.sessionmaker,
+                tenant_id=tenant_id,
+                agent_id=agent_uuid,
+                servers={server.name: server.url for server in snapshot.agent.mcp_servers},
+                switch=switch,
+                place=run_place,
+            ),
+            sessionmaker=rt.sessionmaker,
+            fernet=fernet,
+            mcp=settings.mcp,
+            tenant_id=tenant_id,
+            agent_id=agent_uuid,
+            account_id=uuid.UUID(owner) if owner else None,
+            now=lambda: datetime.now(UTC),
+        )
         gate = session_gate(
             rt.anthropic,
             session,
@@ -141,8 +176,6 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
             )
             + user_message
         )
-        keys = tuple(key.get_secret_value() for key in rt.settings.crypto.keys)
-        rules_channel = session_rules_channel(snapshot, platform=platform)
         ceiling_s = await unattended_ceiling_s(
             rt.sessionmaker,
             settings,
@@ -165,17 +198,9 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
                     session_factory=rt.sessionmaker,
                     tenant_id=tenant_id,
                     switch=switch,
-                    place=space_reads.run_in(
-                        rt.sessionmaker,
-                        tenant_id,
-                        room=rules_channel,
-                        person=None,
-                        platform=platform,
-                    )
-                    if rules_channel is not None
-                    else space_reads.nowhere(tenant_id, "an operator's run in no room"),
+                    place=run_place,
                     channel_id=rules_channel,
-                    fernet=build_multifernet(keys) if keys else None,
+                    fernet=fernet,
                     entry_point="cli_run",
                     # No workspace or session credential here, so no relay entry is read;
                     # the catalogue still keeps an entry's name from trusting a server
