@@ -191,29 +191,29 @@ next pass.
 ### Meetings
 
 Search also finds meetings from the meeting recorder (Bluedot), for the collections a Space
-holds, never a person's own recordings. Meetings are copied only while history search is
-Report only or On; with it Off, nothing calls the recorder and the next pass removes the
-copy.
+holds. A recording in no collection shows only to its uploader and those it is shared with,
+once the recorder opens it to them. Meetings are copied while history search
+is Report only or On; with it Off, nothing calls the recorder and the next pass removes the
+copy. From Report only, private recordings' text is stored and sent to the embedding
+provider, though nothing shows until On.
 
 The `history_sync` service reads the recorder with the workspace's saved sign-in, which
 cannot yet be connected through the app. Each pass lists the meetings again, at most
 [`DAIMON_HISTORY_SYNC__MEETING_PAGES_PER_PASS`](configuration.md#daimon_history_sync__meeting_pages_per_pass)
 pages and
 [`DAIMON_HISTORY_SYNC__MEETING_READS_PER_PASS`](configuration.md#daimon_history_sync__meeting_reads_per_pass)
-meetings. A copied meeting is read again a day after its last read, as the passes reach it.
+meetings. A copied meeting is read again a day after its last read.
 
 The sign-in's tokens go only to the recorder's own HTTPS hosts. When the recorder refuses
 it, copying stops and `history_status` says the recorder needs connecting again.
 
 A meeting moved or made private leaves its old collection's search once the listing reads
-its page, even when reading that page's meetings fails. A deleted meeting leaves when the
+its page. A deleted meeting leaves when the
 next whole listing ends. A collection no Space holds leaves at once.
 
 The recorder's webhook makes the next pass look for a changed meeting. Point it at
 `https://<MCP host>/webhooks/meetings?workspace=<workspace id>`. Its signing secret is saved
-with the workspace's recorder sign-in. A meeting on the listing's first page is read on the
-next pass with budget to spare; any other waits for the listing. The route answers only
-where history search is On.
+with the workspace's recorder sign-in. The route answers only where history search is On.
 
 At most 1,000 webhook notifications wait per workspace, each for at most 7 days; the listing
 finds the meetings of any dropped.

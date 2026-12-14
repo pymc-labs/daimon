@@ -963,9 +963,10 @@ def _where(tenant: uuid.UUID, audience: Audience) -> dict[str, Any]:
 
 def _meetings(audience: Audience) -> list[str]:
     """The recorder collections a Space opens here, as the store names their copies. A
-    person's own recordings are not read: the place decision does not know who they are at
-    the recorder."""
-    return [f"{MEETINGS_UNIT}{s.id}" for s in audience.shares if s.kind == "meetings"]
+    person's own recordings are not read here: the place decision does not know who they are
+    at the recorder. A collection with no id is never one: the store keeps the recordings in
+    no collection under that unit, for the people they are for alone."""
+    return [f"{MEETINGS_UNIT}{s.id}" for s in audience.shares if s.kind == "meetings" and s.id]
 
 
 def _folders(audience: Audience) -> list[str]:

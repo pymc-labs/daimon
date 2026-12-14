@@ -80,7 +80,17 @@ class Meeting:
     """Who the recorder lists for it: (person key `email::<address>`, name)."""
     lines: tuple[tuple[str, str], ...]
     """Its notes and transcript, in order: (speaker, text); notes have no speaker."""
+    uploader: str = ""
+    """For a recording in no collection (`collection` is `PERSONAL`), and only for one: who
+    uploaded it (a person key). With `shared`, the only people it is ever shown to; when
+    they are erased, the recording is removed whole and never copied again."""
+    shared: tuple[str, ...] = ()
+    """For a recording in no collection only: the people it is shared with (person keys)."""
 
+
+PERSONAL = ""
+"""The collection a recording in no collection is kept under: its unit is the listing's,
+`meetings_unit("")`, which no Space holds, so no room reaches it."""
 
 POSTS = "posts"
 """The company page's origin in the store."""
@@ -486,10 +496,11 @@ class Writer:
     # ---- meetings -----------------------------------------------------------------------
 
     async def put_meeting(self, meeting: Meeting) -> bool:
-        """Store one meeting of a collection whole, replacing what was stored of it (in this
-        or another collection); whether the store changed. Its parts are rebuilt by
-        `rebuild`. An erasure recorded for the meeting is applied first: the erased person's
-        lines and name never land, or the meeting is not stored at all."""
+        """Store one meeting of a collection, or a recording in no collection with the people
+        it is for, whole, replacing what was stored of it (in this or another collection);
+        whether the store changed. Its parts are rebuilt by `rebuild`. An erasure recorded
+        for the meeting is applied first: the erased person's lines and name never land, or
+        the meeting is not stored at all; an erased person is never among those it is for."""
         stamp = await self.stamp()
         lines = cut_lines(meeting.lines)
         async with self._conn.begin():
@@ -500,7 +511,8 @@ class Writer:
                             f"SELECT {self._s}.put_meeting(CAST(:t AS uuid), :id, :collection,"
                             " :title, :at, CAST(:keys AS text[]), CAST(:names AS text[]),"
                             " CAST(:speakers AS text[]), CAST(:lines AS text[]),"
-                            " CAST(:parts AS integer[]), :stamp)"
+                            " CAST(:parts AS integer[]), :stamp, :uploader,"
+                            " CAST(:shared AS text[]))"
                         ),
                         {
                             "t": self.tenant_id,
@@ -514,6 +526,8 @@ class Writer:
                             "lines": [line for _, line in lines],
                             "parts": meeting_parts(lines),
                             "stamp": stamp,
+                            "uploader": meeting.uploader or None,
+                            "shared": list(meeting.shared),
                         },
                     )
                 ).scalar_one()
@@ -566,6 +580,11 @@ class Writer:
             f"SELECT {self._s}.sweep_listed(CAST(:t AS uuid), :unit)",
             unit=meetings_unit(collection),
         )
+
+    async def drop_personal(self) -> int:
+        """Every recording in no collection is removed, with what the listing under way saw
+        of them: their copy stops. How many were."""
+        return int(await self._call(f"SELECT {self._s}.drop_personal(CAST(:t AS uuid))"))
 
     async def put_collections(self, names: Mapping[str, str]) -> None:
         """The recorder's collections as its last listing showed them, by id with names."""

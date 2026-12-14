@@ -101,10 +101,30 @@ class Detail:
     """(person key `email::<lowercased address>`, name)."""
     lines: tuple[tuple[str, str], ...]
     """Notes first (no speaker), then the transcript: (speaker, text)."""
+    uploader: str | None = None
+    """Who uploaded the recording, as the recorder says (`uploadedBy.email`), as a person key
+    (`email::<lowercased address>`); None when it names no one."""
+    shared: tuple[str, ...] = ()
+    """The people the recorder says the recording is shared with, as sorted person keys,
+    never its participants. Only a recording in no collection is kept for its uploader and
+    these alone."""
 
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def _person_key(raw: object) -> str | None:
+    """An address, or an object with `email`, as a person key; None for anything else."""
+    email = _text(raw if isinstance(raw, str) else _obj(raw).get("email")).strip().lower()
+    return f"email::{email}" if email else None
+
+
+def _shared(answer: dict[str, Any]) -> tuple[str, ...]:
+    """The people the recording is shared with (`sharedWithUsers`, each an address or an
+    object with `email`), as sorted person keys. Anything else counts for no one."""
+    keys = (_person_key(raw) for raw in _items(answer.get("sharedWithUsers")))
+    return tuple(sorted({k for k in keys if k is not None}))
 
 
 def _obj(value: object) -> dict[str, Any]:
@@ -262,6 +282,8 @@ class Connection:
             _when(answer.get("dateCreated")),
             tuple(people.items()),
             tuple(lines),
+            _person_key(_obj(answer.get("uploadedBy"))),
+            _shared(answer),
         )
 
     async def current_email(self) -> str | None:

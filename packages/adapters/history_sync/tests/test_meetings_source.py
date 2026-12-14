@@ -36,7 +36,14 @@ from daimon.adapters.history_sync.recorder import (
     SignIn,
     SignInMissing,
 )
-from daimon.adapters.history_sync.store import DropWhy, Meeting, Stored, Writer, meetings_unit
+from daimon.adapters.history_sync.store import (
+    PERSONAL,
+    DropWhy,
+    Meeting,
+    Stored,
+    Writer,
+    meetings_unit,
+)
 from daimon.core import key_home
 from daimon.core.history_copy import RECORDER_KEY
 from daimon.core.key_home import NoKey, SavedKey
@@ -109,6 +116,9 @@ class FakeStore:
         return 0
 
     async def put_meeting(self, meeting: Meeting) -> bool:
+        # The store's rule: a recording in no collection, and only one, names its people.
+        assert (meeting.collection == PERSONAL) == bool(meeting.uploader), meeting
+        assert meeting.collection == PERSONAL or not meeting.shared, meeting
         if meeting.id in self.erased:
             self.meetings.pop(meeting.id, None)
             return False
@@ -139,6 +149,13 @@ class FakeStore:
         gone = [
             m for m, v in self.meetings.items() if v.collection == collection and m not in shown
         ]
+        for mid in gone:
+            del self.meetings[mid]
+        return len(gone)
+
+    async def drop_personal(self) -> int:
+        self.shown.pop(PERSONAL, None)
+        gone = [m for m, v in self.meetings.items() if v.collection == PERSONAL]
         for mid in gone:
             del self.meetings[mid]
         return len(gone)
@@ -174,6 +191,9 @@ class Meet:
     deleted: bool = False
     said: tuple[tuple[str, str], ...] = (("Ada", "Hello all"),)
     """The transcript: (speaker label, words)."""
+    uploader: str | None = "Uma@Example.test"
+    shared: tuple[Any, ...] = ()
+    """`sharedWithUsers` as the recorder sends it."""
 
 
 @dataclass
@@ -190,6 +210,8 @@ class FakeRecorder:
     """When set, every meeting's read answers this status."""
     listing: Any = None
     """When set, the listing's answer as sent, whatever is held."""
+    personal: bool = False
+    """Whether the pass may read a recording in no collection."""
 
     def reads(self) -> list[str]:
         return [what for tool, what in self.calls if tool == "get_meeting"]
@@ -237,21 +259,26 @@ class FakeRecorder:
             ]
             return self._tool(body, {"items": rows, "pagination": {"pageNumber": page}})
         found = self.meetings.get(args["videoId"])
-        assert found is None or found.collection is not None, "a personal recording was read"
+        assert found is None or found.collection is not None or self.personal, (
+            "a personal recording was read"
+        )
         if found is None or found.deleted:
             return self._reply(
                 body, {"isError": True, "content": [{"type": "text", "text": "Video not found"}]}
             )
-        detail = {
+        detail: dict[str, Any] = {
             "title": found.title,
             "dateCreated": "2026-03-30T10:00:00Z",
             "meetingParticipants": [{"email": e, "name": n} for e, n in found.people],
+            "sharedWithUsers": list(found.shared),
             "summary": {"entries": [{"name": "Decisions", "blocks": ["Ship it", ["Plan B"]]}]},
             "transcription": [
                 {"start": i, "end": i + 1, "text": words, "speakerTag": speaker}
                 for i, (speaker, words) in enumerate(found.said)
             ],
         }
+        if found.uploader is not None:
+            detail["uploadedBy"] = {"userId": "u-1", "email": found.uploader}
         if self.sse:
             return self._reply(body, {"content": [{"type": "text", "text": json.dumps(detail)}]})
         return self._tool(body, detail)
@@ -301,8 +328,10 @@ async def run(
     stop: asyncio.Event | None = None,
     api: Connection | None = None,
     at: datetime = NOW,
+    personal: bool = False,
 ) -> Result:
     store.now = at
+    fake.personal = personal
     return await copy_meetings(
         store,
         api or connect(fake),
@@ -310,6 +339,7 @@ async def run(
         budget=Budget(pages, reads, rechecks),
         stop=stop or asyncio.Event(),
         clock=lambda: at,
+        personal=personal,
     )
 
 
@@ -346,6 +376,67 @@ async def test_a_personal_recording_is_never_read() -> None:
     await run(store, fake)
     assert fake.reads() == ["m1"]
     assert set(store.meetings) == {"m1"}
+
+
+async def test_a_personal_recording_is_copied_for_its_uploader_and_shares_alone() -> None:
+    """With personal copying on, a recording in no collection is read and kept under the
+    unit no Space holds, for its uploader and the people it is shared with (each as the
+    recorder sends them), never its participants; a collection's meeting names no one so.
+    The listing's unit gets no collection's pass. With no collection held it still runs."""
+    store = FakeStore()
+    fake = FakeRecorder(
+        meetings={
+            "mine": Meet(
+                None,
+                people=(("Pat@Example.test", "Pat"),),
+                shared=({"email": "Sam@Example.test", "role": "viewer"}, "kim@example.test", 7),
+            ),
+            "m1": Meet(HELD),
+            "x": Meet(OTHER),
+        }
+    )
+    result = await run(store, fake, personal=True)
+    assert result.complete and sorted(fake.reads()) == ["m1", "mine"]
+    mine = store.meetings["mine"]
+    assert mine.collection == PERSONAL
+    assert mine.uploader == "email::uma@example.test"
+    assert mine.shared == ("email::kim@example.test", "email::sam@example.test")
+    assert mine.people == (("email::pat@example.test", "Pat"),), "participants stay apart"
+    assert (store.meetings["m1"].uploader, store.meetings["m1"].shared) == ("", ())
+    assert store.ended == {meetings_unit(HELD): True}
+
+    alone = FakeStore()
+    result = await run(alone, fake, frozenset(), personal=True)
+    assert result.complete and set(alone.meetings) == {"mine"} and alone.ended == {}
+
+
+async def test_a_personal_recording_follows_the_recorder_and_stops_with_its_copying() -> None:
+    """A share removed is kept off once the recording is read again; one deleted is swept
+    when the listing ends; one put in a held collection loses its people; one that names no
+    uploader is not kept. Personal copying turned off removes every recording copied so."""
+    store = FakeStore()
+    fake = FakeRecorder(
+        meetings={
+            "shared": Meet(None, shared=({"email": "sam@example.test"},)),
+            "deleted": Meet(None),
+            "filed": Meet(None),
+            "nobody": Meet(None, uploader=None, shared=("sam@example.test",)),
+        }
+    )
+    await run(store, fake, personal=True)
+    assert set(store.meetings) == {"shared", "deleted", "filed"} and "nobody" in fake.reads()
+    fake.meetings["shared"].shared = ()
+    fake.meetings["deleted"].deleted = True
+    fake.meetings["filed"].collection = HELD
+    fake.calls.clear()
+    result = await run(store, fake, personal=True, at=NOW + RECHECK_AFTER)
+    assert result.swept == 1 and "deleted" not in store.meetings
+    assert store.meetings["shared"].shared == ()
+    filed = store.meetings["filed"]
+    assert (filed.collection, filed.uploader, filed.shared) == (HELD, "", ())
+
+    result = await run(store, fake, personal=False)
+    assert set(store.meetings) == {"filed"} and result.dropped == 1
 
 
 async def test_moved_out_withdrawn_and_deleted_meetings_are_removed() -> None:

@@ -1,9 +1,17 @@
 """Copying a workspace's recorder meetings into the history store.
 
-Only the recorder collections a Space holds are copied. A meeting in no collection is a
-personal recording: it is never read, and one that was copied and was then withdrawn to
-private, or moved to a collection no Space holds, is removed. A collection no Space holds any
-more is dropped from the store at once, without asking the recorder.
+The recorder collections a Space holds are copied. A meeting copied in one that was then
+withdrawn, or moved to a collection no Space holds, is removed. A collection no Space holds
+any more is dropped from the store at once, without asking the recorder.
+
+A meeting in no collection is a personal recording. It is copied only while `personal` is
+set, under `PERSONAL` (a unit no Space holds, so it never shows in a room), with the people
+the recorder says it is for: its uploader and those it is shared with, never its
+participants (`Detail.uploader`, `Detail.shared`). A recording that names no uploader is
+not kept; one whose uploader was erased is removed whole and never read again. The history
+search shows it only in one of those people's own place, and only after the recorder opens
+it to them live. With `personal` unset every copied recording is removed (`drop_personal`).
+The worker's own sign-in lists what it lists: a recording it cannot list is never copied.
 
 A meeting's notes and transcript are fetched only right after the recorder's listing showed
 it in a collection a Space holds, in the same pass, and are stored under that collection.
@@ -68,7 +76,7 @@ from daimon.adapters.history_sync.recorder import (
     SignInMissing,
     SignInRefused,
 )
-from daimon.adapters.history_sync.store import DropWhy, Meeting, Stored, meetings_unit
+from daimon.adapters.history_sync.store import PERSONAL, DropWhy, Meeting, Stored, meetings_unit
 
 log = structlog.get_logger(__name__)
 
@@ -120,6 +128,8 @@ class Store(Protocol):
     async def listed(self, collection: str, meeting_ids: Sequence[str]) -> None: ...
 
     async def sweep(self, collection: str) -> int: ...
+
+    async def drop_personal(self) -> int: ...
 
     async def put_collections(self, names: Mapping[str, str]) -> None: ...
 
@@ -281,19 +291,27 @@ async def copy_meetings(
     budget: Budget,
     stop: asyncio.Event,
     clock: Callable[[], datetime],
+    personal: bool = False,
 ) -> Result:
-    """One bounded pass for one workspace; never raises for the recorder's failures."""
+    """One bounded pass for one workspace; never raises for the recorder's failures.
+    `personal`: the recordings in no collection are copied too."""
     result = Result()
     state = await _State.load(writer)
     pending = _Pending()
+    held = held - {PERSONAL}
+    copied = held | {PERSONAL} if personal else held
     try:
         await _drop_left_out(writer, held, result)
+        if not personal:
+            result.dropped += await writer.drop_personal()
         for delivery, meeting_id, at in await writer.meeting_changes(DELIVERIES_PER_PASS):
             pending.by_meeting.setdefault(meeting_id, []).append((delivery, at))
-        if not held:
+        if not copied:
             # Nothing is copied: a waiting delivery can never be used, so it is read now
             # and forgotten a day later.
-            result.idle = not (result.units_dropped or pending.by_meeting or state.position)
+            result.idle = not (
+                result.units_dropped or result.dropped or pending.by_meeting or state.position
+            )
             for meeting_id in list(pending.by_meeting):
                 pending.handled(meeting_id)
             if state.position:
@@ -306,7 +324,7 @@ async def copy_meetings(
             return result
         if recorder is None:
             return result
-        await _listing(writer, recorder, held, budget, stop, clock, result, state, pending)
+        await _listing(writer, recorder, copied, budget, stop, clock, result, state, pending)
     except _Halt:
         pass
     except RateLimited as err:
@@ -384,12 +402,18 @@ async def _read(
     result: Result,
 ) -> None:
     """Read one meeting the listing just showed in `collection`, and store it there; remove
-    it when the recorder no longer has it."""
+    it when the recorder no longer has it, or when it is a personal recording that names no
+    uploader."""
     budget.used_reads += 1
     result.read += 1
     try:
         found: Detail = await recorder.get_meeting(meeting_id)
     except NotFound:
+        if await writer.drop_meeting(meeting_id):
+            result.dropped += 1
+        return
+    personal = collection == PERSONAL
+    if personal and not found.uploader:
         if await writer.drop_meeting(meeting_id):
             result.dropped += 1
         return
@@ -401,6 +425,8 @@ async def _read(
             found.at or row_at or clock(),
             found.people,
             found.lines,
+            (found.uploader or "") if personal else "",
+            found.shared if personal else (),
         )
     ):
         result.put += 1
@@ -450,6 +476,8 @@ async def _listing(
         await _keep(state, page, started, held)
     for collection in sorted(held):
         result.swept += await writer.sweep(collection)
+        if collection == PERSONAL:
+            continue  # its unit is the listing's: its state is not a collection's pass
         await writer.end_pass(
             meetings_unit(collection),
             pass_stamp=await writer.stamp(),
@@ -490,6 +518,15 @@ async def _keep(state: _State, page: int, started: datetime, held: frozenset[str
     await state.save()
 
 
+def _where(row: Row) -> str | None:
+    """What a listed meeting is kept under: its collection, or `PERSONAL` for a recording
+    in none (copied only when `PERSONAL` is among those held for the pass); None for a row
+    that names an empty collection."""
+    if row.collection is None:
+        return PERSONAL
+    return row.collection or None
+
+
 def _due(known: Stored, now: datetime) -> bool:
     return known.read_at is None or now - known.read_at >= RECHECK_AFTER
 
@@ -519,8 +556,9 @@ async def _page(
     if not head:
         shown: dict[str, list[str]] = {}
         for row in rows:
-            if row.collection is not None and row.collection in held:
-                shown.setdefault(row.collection, []).append(row.id)
+            where = _where(row)
+            if where is not None and where in held:
+                shown.setdefault(where, []).append(row.id)
         for collection, ids in shown.items():
             await writer.listed(collection, ids)
     reads: list[tuple[Row, Stored | None]] = []
@@ -529,13 +567,15 @@ async def _page(
         if known is not None and known.erased:
             pending.handled(row.id)  # kept out by an erasure: never read again
             continue
-        if row.collection is None or row.collection not in held:
-            # Another collection, or a personal recording: never read.
+        where = _where(row)
+        if where is None or where not in held:
+            # A collection not copied, or a personal recording while those are not: never
+            # read.
             if known is not None and await writer.drop_meeting(row.id):
                 result.dropped += 1
             pending.handled(row.id)
             continue
-        if known is not None and known.collection != row.collection:
+        if known is not None and known.collection != where:
             # Moved to another held collection: the old audience loses it now; the read
             # below stores it under the new one, or a later pass does.
             if await writer.drop_meeting(row.id):
@@ -544,7 +584,7 @@ async def _page(
         if not head or row.id in pending:
             reads.append((row, known))
     for row, known in reads:
-        collection = cast("str", row.collection)
+        collection = cast("str", _where(row))
         recheck = known is not None and row.id not in pending
         if known is not None and recheck and not (_due(known, clock()) and budget.rechecks_left()):
             continue
