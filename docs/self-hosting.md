@@ -220,21 +220,21 @@ finds the meetings of any dropped.
 
 ### Company posts
 
-Search also finds, from every place, the public posts of the workspace's LinkedIn company
-page: their text, article title and publish time, never comments or reactions. History
-search Off removes the copy and calls nothing.
+Search also finds, everywhere, the public posts of the workspace's LinkedIn company page:
+text, article title and publish time, never comments or reactions. History search
+Off removes them and calls nothing.
 
-Posts are copied once an admin saves a LinkedIn key for the page in the workspace's own
-Space, or in one Space. Keys in several Spaces for one page count as one. With keys for two
-pages, or a refused or expired key, `history_status` says why.
+Posts are copied once an admin saves the page's LinkedIn key in the workspace's Space or
+one Space; keys for one page in several count as one. A key with its app's client ID,
+client secret and refresh token renews on expiry or a 401. With keys for two pages, or one
+needing a new sign-in, `history_status` says why.
 
 Each pass reads at most
 [`DAIMON_HISTORY_SYNC__POST_PAGES_PER_PASS`](configuration.md#daimon_history_sync__post_pages_per_pass)
-pages of 100 posts, and a new listing starts an hour after the last. It asks LinkedIn for
-API version
+pages of 100 posts; a new listing starts an hour after the last. It uses LinkedIn API
+version
 [`DAIMON_HISTORY_SYNC__POSTS_API_VERSION`](configuration.md#daimon_history_sync__posts_api_version).
-An edit shows when the listing reads it, a private post leaves at once, and a deleted one
-when the listing ends.
+Edits show when read; a private post leaves at once, a deleted one when the listing ends.
 
 ## Run the processes by hand
 

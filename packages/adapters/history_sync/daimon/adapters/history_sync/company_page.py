@@ -63,6 +63,11 @@ class ReconnectNeeded(PageError):
     """LinkedIn refused the page's key (401 or 403): it needs connecting again."""
 
 
+class TokenRefused(ReconnectNeeded):
+    """LinkedIn refused the key's token itself (401), which a renewal may mend; a 403 (the
+    key may not read the page) is `ReconnectNeeded` alone."""
+
+
 @dataclass(frozen=True, slots=True)
 class Listing:
     """One page of the company page's posts."""
@@ -116,7 +121,9 @@ class CompanyPage:
             raise PageError("LinkedIn did not answer") from err
         if resp.status_code == 429:
             raise RateLimited(retry_after(resp, self._clock))
-        if resp.status_code in (401, 403):
+        if resp.status_code == 401:
+            raise TokenRefused("LinkedIn refused the company page's key")
+        if resp.status_code == 403:
             raise ReconnectNeeded("LinkedIn refused the company page's key")
         if resp.status_code != 200:
             raise PageError(f"LinkedIn answered {resp.status_code}")
@@ -289,6 +296,7 @@ __all__ = [
     "PageError",
     "RateLimited",
     "ReconnectNeeded",
+    "TokenRefused",
     "listing",
     "plain",
     "retry_after",

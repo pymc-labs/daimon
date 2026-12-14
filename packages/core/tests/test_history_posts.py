@@ -243,6 +243,7 @@ async def test_the_posts_migration_undoes_and_redoes_cleanly(db_session: AsyncSe
 PAGE_KEY_CALLERS: dict[str, set[str]] = {
     "company_page_key": {"daimon.adapters.history_sync.worker"},
     "workspace_page_key": {"daimon.core.history_copy"},
+    "renew_page_key": {"daimon.adapters.history_sync.posts_source"},
     "read_shared_keys": {"daimon.core.key_home"},
 }
 

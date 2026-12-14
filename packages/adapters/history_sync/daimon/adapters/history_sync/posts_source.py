@@ -14,9 +14,16 @@ Each pass, by what the key read answered:
   why nothing is copied; nothing is read and no page is picked.
 - Connect again: the unit notes `sign_in`; the copy is kept, and is hidden once older than
   its bound; nothing is read.
-- A key: a copy of another page is removed first. A token past its expiry is renewed
-  (`renew`) after LinkedIn's wait is checked and before any listing; a renewal that fails
-  notes `sign_in`, as LinkedIn refusing the key does. Then the page's posts are listed, newest
+- A key: a copy of another page is removed once this page's first read succeeds, so a
+  renewal or a read that fails before then leaves it as it was. A token past its expiry is
+  renewed
+  (`renew`, `history_copy.renew_page_key`) after LinkedIn's wait and the relist time are
+  checked and before any listing; a token LinkedIn refuses (401) is renewed once and the
+  page read again with the new one. At most one renewal is tried a pass. A key that can't be
+  renewed notes `sign_in`, as LinkedIn refusing the key does. A key saved meanwhile for
+  another page (`ConnectionChanged`) ends the pass with nothing removed or noted, and the
+  next pass reads the key saved now; a renewal that fails otherwise ends the pass the same
+  way, and the next pass tries again. Then the page's posts are listed, newest
   first by when they were made, at most `Budget.pages` pages a pass; the next pass goes on
   where this one stopped. Each page after the first starts `OVERLAP` posts before the
   previous one ended, so a post deleted between two reads moves no other post past both.
@@ -40,20 +47,26 @@ is read again.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Literal, Protocol
 
+import httpx
 from daimon.adapters.history_sync.company_page import (
     PAGE_SIZE,
     Listing,
     PageError,
     RateLimited,
     ReconnectNeeded,
+    TokenRefused,
 )
 from daimon.adapters.history_sync.store import DropWhy, Post
-from daimon.core.history_copy import POSTS_UNIT, PageKey, PageKeyMissing
+from daimon.core.history_copy import POSTS_UNIT, PageKey, PageKeyMissing, renew_page_key
+from daimon.core.token_renewal import ConnectionChanged
+from daimon.core.vendor_calls import Refused
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 LISTING = POSTS_UNIT
 """The unit of the copy, which also keeps its state."""
@@ -72,16 +85,59 @@ _KEPT = ("page", "done_at")
 _MARKS = ("sign_in", "two_pages")
 
 
-Renew = Callable[[PageKey], Awaitable[PageKey | Literal["sign_in"]]]
-"""A renewal of the page key's token: the key with a new token, or `"sign_in"` when it
-can't be renewed and the page needs connecting again."""
+TOKEN_TRANSPORT: httpx.AsyncBaseTransport | None = None
+"""What a renewal of the page key's token is sent on: None is httpx's own. A test puts its
+fake LinkedIn here."""
 
 
-async def no_renewal(key: PageKey) -> Literal["sign_in"]:
-    """The renewal the copy has until LinkedIn's renewal is shared in core: none, so a token
-    past its expiry needs connecting again."""
-    del key
+class Renew(Protocol):
+    """A renewal of the page key's token (`history_copy.renew_page_key`): the key with a
+    token to use, or `"sign_in"` when it can't be renewed and the page needs connecting
+    again. `refused`: LinkedIn just refused the token. Raises `ConnectionChanged` when the
+    key saved now is for another page, and `Refused` when it can't be renewed now."""
+
+    async def __call__(self, key: PageKey, *, refused: bool) -> PageKey | Literal["sign_in"]: ...
+
+
+async def no_renewal(key: PageKey, *, refused: bool) -> Literal["sign_in"]:
+    """No renewal: a token past its expiry, or refused, needs connecting again."""
+    del key, refused
     return "sign_in"
+
+
+def page_renewal(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> Renew:
+    """The workspace's renewal of its page key, through the key home and LinkedIn."""
+
+    async def renew(key: PageKey, *, refused: bool) -> PageKey | Literal["sign_in"]:
+        return await renew_page_key(
+            sessions, tenant_id, key, refused=refused, transport=TOKEN_TRANSPORT
+        )
+
+    return renew
+
+
+class _Skip(Exception):
+    """The pass ends here with nothing removed or noted, for `failed`."""
+
+    def __init__(self, failed: str) -> None:
+        super().__init__(failed)
+        self.failed = failed
+
+
+async def _renewed(renew: Renew, key: PageKey, *, refused: bool) -> PageKey:
+    """The key with a renewed token, or the pass ends: `ReconnectNeeded` when the page needs
+    connecting again, `_Skip` when the key changed or can't be renewed now."""
+    try:
+        found = await renew(key, refused=refused)
+    except ConnectionChanged:
+        raise _Skip("key_changed") from None
+    except Refused:
+        raise _Skip("renewal_failed") from None
+    if not isinstance(found, PageKey):
+        raise ReconnectNeeded("the company page's key can't be renewed")
+    if found.organization != key.organization:
+        raise _Skip("key_changed")
+    return found
 
 
 class Api(Protocol):
@@ -217,8 +273,11 @@ async def copy_posts(
         if not isinstance(key, PageKey):
             await _no_key(writer, key, state, clock, result)
             return result
-        if state.kept.get("page") not in (None, key.organization):
-            result.removed += await writer.drop_unit(LISTING, why="left_out")
+        replacing = state.kept.get("page") not in (None, key.organization)
+        if replacing:
+            # The copy is another page's. It goes only once this page's first read succeeds
+            # (`_listing`): a renewal that finds the key changed again, or a read that fails,
+            # leaves it as it was, and each store call commits alone.
             state = _State(writer, wait=state.wait)
         if state.marks.pop("two_pages", None):
             await _note(writer, clock, None)
@@ -232,14 +291,14 @@ async def copy_posts(
         done = _when("done_at", state.kept)
         if not state.position and done is not None and clock() - done < RELIST_AFTER:
             return result
+        once: Renew | None = renew
         if key.expires_at is not None and clock() >= key.expires_at:
-            renewed = await renew(key)
-            if not isinstance(renewed, PageKey) or renewed.organization != key.organization:
-                raise ReconnectNeeded("the company page's key expired and was not renewed")
-            key = renewed
-        await _listing(writer, page, key, budget, stop, clock, result, state)
+            key, once = await _renewed(renew, key, refused=False), None
+        await _listing(writer, page, key, budget, stop, clock, result, state, once, replacing)
     except _Halt:
         pass
+    except _Skip as skip:
+        result.failed = skip.failed
     except RateLimited as err:
         result.failed, result.retry_after = "rate_limited", err.retry_after
         await state.wait_until(clock() + timedelta(seconds=err.retry_after))
@@ -315,11 +374,13 @@ async def _listing(
     clock: Callable[[], datetime],
     result: Result,
     state: _State,
+    renew: Renew | None,
+    replacing: bool = False,
 ) -> None:
+    """Lists the page from where it stopped. `renew`: the one renewal this pass may still
+    try, for a token LinkedIn refuses; None once tried. `replacing`: the store holds another
+    page's copy, removed only once this page's first read succeeds."""
     start, started, seen = _resume(state.position, clock)
-    if state.kept.get("page") != key.organization:
-        state.kept["page"] = key.organization
-        await state.save()
     while True:
         _check(stop, result)
         if not budget.pages_left():
@@ -330,7 +391,19 @@ async def _listing(
             state.position = {}
             await state.save()
             return
-        listed = await page.posts(key, start, PAGE_SIZE)
+        try:
+            listed = await page.posts(key, start, PAGE_SIZE)
+        except TokenRefused:
+            if renew is None:
+                raise
+            key, renew = await _renewed(renew, key, refused=True), None
+            listed = await page.posts(key, start, PAGE_SIZE)
+        if replacing:
+            result.removed += await writer.drop_unit(LISTING, why="left_out")
+            replacing = False
+        if state.kept.get("page") != key.organization:
+            state.kept["page"] = key.organization
+            await state.save()
         budget.used += 1
         result.pages += 1
         await writer.posts_listed(LISTING, [p.id for p in listed.posts], fresh=start == 0)
