@@ -9,6 +9,7 @@ import asyncio
 import json
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -54,7 +55,10 @@ class Google:
             assert request.url.path.endswith(f"/serviceAccounts/{ACCOUNT}:generateAccessToken")
             assert json.loads(request.content)["scope"] == list(SCOPES["site_stats"])
             self.tokens += 1
-            return httpx.Response(200, json={"accessToken": TOKEN})
+            expires = datetime.now(UTC) + timedelta(hours=1)
+            return httpx.Response(
+                200, json={"accessToken": TOKEN, "expireTime": expires.isoformat()}
+            )
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
         path = request.url.raw_path.decode().partition("?")[0]
         found = self.answers.get((request.url.host, path))

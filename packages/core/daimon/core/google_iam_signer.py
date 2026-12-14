@@ -8,7 +8,11 @@ Credentials `generateAccessToken` gives the account's own token. No private key 
 held. A reading account asks read-only scopes only; the account that changes files asks
 only `WRITES` and never acts as itself.
 
-Tokens are kept per (account, person, use) until five minutes before they expire.
+Tokens are kept per (account, person, use) with Google's own expiry, and handed out again
+until five minutes before it (`_EARLY_S`). An answer without an expiry, or with one not
+ahead or further than `MOST_S`, is refused (a `ValueError`) before anything is kept: no
+lifetime is assumed. The kept tokens are not per workspace; a caller
+checks its own binding before asking (`google_access`).
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Final
 
 import httpx
@@ -51,8 +56,13 @@ SCOPES: Final[dict[str, tuple[str, ...]]] = {
 WRITES: Final[dict[str, tuple[str, ...]]] = {
     "files": tuple(_API + s for s in ("drive", "documents", "spreadsheets", "presentations")),
 }
-LIFETIME_S: Final = 3000
+OWN_LIFETIME_S: Final = 3600
+"""The lifetime asked for an account's own token; Google's answer says the real one."""
 _EARLY_S: Final = 300
+"""A kept token is not handed out in its last five minutes."""
+MOST_S: Final = 2 * 3600
+"""The furthest expiry believed: Google gives an hour. An expiry not ahead, or past this, is
+an answer that can't be read (a `ValueError`), and nothing is kept."""
 
 
 class AuthError(Exception):
@@ -84,6 +94,7 @@ class GoogleIamSigner:
         self._transport = transport
         self._clock = clock
         self._tokens: dict[tuple[str, str, str], tuple[float, str]] = {}
+        """Kept tokens by (account, person, use): Google's expiry on `clock`, and the token."""
 
     def forget(self, *, subject: str | None = None, account: str | None = None) -> None:
         """Drop kept tokens for a person, an account, or all."""
@@ -104,16 +115,16 @@ class GoogleIamSigner:
         if not account.writes and any(not s.endswith(".readonly") for s in scopes):
             raise ValueError("not a read-only scope")
         key = (account.email, subject.lower(), use)
-        if (kept := self._tokens.get(key)) is not None and kept[0] > self._clock():
+        if (kept := self._tokens.get(key)) is not None and kept[0] - _EARLY_S > self._clock():
             return kept[1]
         async with httpx.AsyncClient(timeout=20, transport=self._transport) as http:
             if subject.lower() == account.email.lower():
                 if account.writes:
                     raise AuthError("the delegate acts only as a person")
-                found, lifetime = await self._own(http, account, scopes), LIFETIME_S
+                found, left = await self._own(http, account, scopes)
             else:
-                found, lifetime = await self._delegated(http, account, subject, scopes)
-        self._tokens[key] = (self._clock() + lifetime, found)
+                found, left = await self._delegated(http, account, subject, scopes)
+        self._tokens[key] = (self._clock() + left, found)
         return found
 
     async def _runtime_token(self, http: httpx.AsyncClient) -> str:
@@ -123,19 +134,28 @@ class GoogleIamSigner:
             raise AuthError("no runtime identity")
         return answer.json()["access_token"]
 
-    async def _own(self, http: httpx.AsyncClient, account: Account, scopes: tuple[str, ...]) -> str:
+    async def _own(
+        self, http: httpx.AsyncClient, account: Account, scopes: tuple[str, ...]
+    ) -> tuple[str, float]:
+        """The account's own token and the seconds left to Google's `expireTime`."""
         answer = await http.post(
             OWN_URL.format(account=account.email),
-            json={"scope": list(scopes), "lifetime": f"{LIFETIME_S + _EARLY_S}s"},
+            json={"scope": list(scopes), "lifetime": f"{OWN_LIFETIME_S}s"},
             headers={"Authorization": f"Bearer {await self._runtime_token(http)}"},
         )
         if answer.status_code != 200:
             raise AuthError("own token refused")
-        return answer.json()["accessToken"]
+        body = answer.json()
+        expires = body.get("expireTime")
+        if not isinstance(expires, str):
+            raise ValueError("no expiry in Google's answer")
+        left = datetime.fromisoformat(expires) - datetime.now(UTC)
+        return body["accessToken"], _plausible(left.total_seconds())
 
     async def _delegated(
         self, http: httpx.AsyncClient, account: Account, subject: str, scopes: tuple[str, ...]
-    ) -> tuple[str, int]:
+    ) -> tuple[str, float]:
+        """The token acting as `subject` and the seconds left to Google's `expires_in`."""
         now = int(time.time())
         claims = {
             "iss": account.email,
@@ -161,8 +181,17 @@ class GoogleIamSigner:
                 raise AuthError("invalid_grant")
             raise AuthError(f"delegation refused: {answer.status_code}")
         body = answer.json()
-        expires = int(body.get("expires_in", LIFETIME_S + _EARLY_S))
-        return body["access_token"], min(LIFETIME_S, expires - _EARLY_S)
+        expires = body.get("expires_in")
+        if not isinstance(expires, int) or isinstance(expires, bool):
+            raise ValueError("no expiry in Google's answer")
+        return body["access_token"], float(_plausible(expires))
+
+
+def _plausible[T: (int, float)](seconds: T) -> T:
+    """`seconds` to an expiry, when it is ahead and no further than `MOST_S`."""
+    if not 0 < seconds <= MOST_S:
+        raise ValueError("an expiry Google would not give")
+    return seconds
 
 
 def _error(answer: httpx.Response) -> str:

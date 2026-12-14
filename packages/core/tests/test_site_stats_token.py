@@ -9,6 +9,7 @@ import ast
 import json
 import uuid
 from collections.abc import Collection, Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
@@ -43,7 +44,7 @@ def _unreadable() -> Mapping[uuid.UUID, Collection[str]]:
 class _Google:
     def __init__(self) -> None:
         self.calls: list[httpx.Request] = []
-        self.answer = httpx.Response(200, json={"accessToken": TOKEN})
+        self.answer = _answer(3600)
         self.transport = httpx.MockTransport(self)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -54,6 +55,14 @@ class _Google:
         assert request.url.path.endswith(f"/serviceAccounts/{ACCOUNT}:generateAccessToken")
         assert json.loads(request.content)["scope"] == list(SCOPES["site_stats"])
         return self.answer
+
+
+def _answer(seconds: float | None) -> httpx.Response:
+    """Google's own-token answer, with an `expireTime` that many seconds away, or none."""
+    body: dict[str, str] = {"accessToken": TOKEN}
+    if seconds is not None:
+        body["expireTime"] = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
+    return httpx.Response(200, json=body)
 
 
 @pytest.mark.parametrize(
@@ -115,6 +124,25 @@ async def test_the_account_s_own_token_and_each_failure_s_step() -> None:
     google.answer = httpx.Response(200, json={"other": TOKEN})
     with pytest.raises(NoToken, match="^unreadable answer$"):
         await ask(google.transport)
+    google.answer = _answer(None)
+    with pytest.raises(NoToken, match="^unreadable answer$"):
+        await ask(google.transport)
+    google.answer = _answer(200)
+    with pytest.raises(NoToken, match="^too little life left$"):
+        await ask(google.transport)
+    for far in (
+        _answer(3 * 3600),
+        httpx.Response(200, json={"accessToken": TOKEN, "expireTime": "9999-12-31T23:59:59Z"}),
+    ):
+        google.answer = far
+        calls = len(google.calls)
+        with pytest.raises(NoToken, match="^unreadable answer$"):
+            await ask(google.transport)
+        with pytest.raises(NoToken, match="^unreadable answer$"):
+            await ask(google.transport)
+        assert len(google.calls) > calls + 1, "an expiry too far ahead is never kept"
+    google.answer = _answer(400)
+    assert await ask(google.transport) == TOKEN, "Google's expireTime, at least five minutes"
 
     def down(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("no route")
@@ -127,42 +155,22 @@ def _calls(tree: ast.AST) -> list[ast.Call]:
     return [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
 
 
-def test_every_path_to_a_statistics_token_passes_the_workspace_check() -> None:
-    """Found from the code: the signer is asked for a `site_stats` token in one place,
-    `site_stats_token.token`, after its binding check; every caller of that names the
-    workspace and the operator's binding."""
-    source = Path(site_stats_token.__file__)
-    asking: list[tuple[Path, int]] = []
+def test_every_caller_of_the_statistics_token_names_the_workspace_and_its_binding() -> None:
+    """Found from the code, outside tests: every call to `site_stats_token.token` passes the
+    workspace and the operator's binding by name. (Only `google_access` reaches the signer;
+    `test_google_access` holds that boundary.)"""
     callers: list[ast.Call] = []
     for path in sorted(REPO.glob("packages/**/*.py")) + sorted(REPO.glob("apps/**/*.py")):
-        if "/tests/" in str(path) or path.name == "google_iam_signer.py":
+        if "/tests/" in str(path):
             continue
         text = path.read_text()
-        if "site_stats" not in text and "USE" not in text:
-            continue  # no way to name the use: nothing to parse
-        tree = ast.parse(text)
-        for call in _calls(tree):
-            said = ast.unparse(call)
-            if (
-                isinstance(call.func, ast.Attribute)
-                and call.func.attr == "token"
-                and ("'site_stats'" in said or ", USE)" in said)
-            ):
-                asking.append((path, call.lineno))
-            if ast.unparse(call.func).endswith("site_stats_token.token"):
-                callers.append(call)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Subscript) and ast.unparse(node) == "SCOPES['site_stats']":
-                asking.append((path, node.lineno))
-    [(where, line)] = asking
-    assert where == source, "only the access module asks for a statistics token"
-    function = next(
-        f for f in ast.walk(ast.parse(source.read_text()))
-        if isinstance(f, ast.AsyncFunctionDef) and f.lineno <= line <= (f.end_lineno or 0)
-    )  # fmt: skip
-    assert function.name == "token"
-    check = [c.lineno for c in _calls(function) if ast.unparse(c.func) == "allowed"]
-    assert check and min(check) < line, "the binding is checked before the token is asked"
+        if "site_stats_token" not in text:
+            continue
+        callers += [
+            c
+            for c in _calls(ast.parse(text))
+            if ast.unparse(c.func).endswith("site_stats_token.token")
+        ]
     assert callers, "the integration asks through site_stats_token.token"
     for call in callers:
         assert {k.arg for k in call.keywords} >= {"tenant_id", "binding"}, ast.unparse(call)

@@ -2345,6 +2345,33 @@ GoogleServiceAccount = Annotated[
     BeforeValidator(lambda v: v.strip().lower() if isinstance(v, str) else v),
     StringConstraints(pattern=GOOGLE_SERVICE_ACCOUNT),
 ]
+GoogleDomain = Annotated[
+    str,
+    BeforeValidator(lambda v: v.strip().lower() if isinstance(v, str) else v),
+    StringConstraints(
+        max_length=253, pattern=r"^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+    ),
+]
+
+
+class GoogleDelegation(BaseModel):
+    """How Daimon acts in Google as one workspace's people (`Settings.google_delegation`)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    reader: GoogleServiceAccount
+    """The delegation account for reads, asked only for read-only scopes."""
+    delegate: GoogleServiceAccount | None = None
+    """The delegation account for changes; None: the workspace's people are never changed
+    for in Google."""
+    domains: tuple[GoogleDomain, ...] = Field(min_length=1)
+    """The company email domains whose people Daimon may act as."""
+
+    @model_validator(mode="after")
+    def _apart(self) -> GoogleDelegation:
+        if self.delegate == self.reader:
+            raise ValueError("the reader and the delegate must be different accounts")
+        return self
 
 
 class DirectMessagePolicy(BaseModel):
@@ -3730,6 +3757,22 @@ class Settings(BaseSettings):
             'object, such as {"<tenant UUID>": ["reader@project.iam.gserviceaccount.com"]}.'
         ),
     )
+    google_delegation: dict[uuid.UUID, GoogleDelegation] = Field(
+        default_factory=dict[uuid.UUID, GoogleDelegation],
+        description=(
+            "How Daimon acts in Google as each workspace's people, keyed by tenant UUID: "
+            "`reader`, the delegation service account for reads; `delegate`, the one for "
+            "changes (optional); and `domains`, the company email domains whose people it "
+            "may act as. Daimon acts for a person only through their workspace's accounts, "
+            "and only when the company email it holds for them is in one of its domains. A "
+            "domain belongs to one workspace only. Daimon's own Google identity needs the "
+            "Service Account Token Creator role on both accounts, and each account needs "
+            "domain-wide delegation for its scopes. Set DAIMON_GOOGLE_DELEGATION to a JSON "
+            'object, such as {"<tenant UUID>": {"reader": "reader@project.iam.gserviceaccount'
+            '.com", "delegate": "delegate@project.iam.gserviceaccount.com", "domains": '
+            '["example.com"]}}.'
+        ),
+    )
     database: DatabaseSettings
     anthropic: AnthropicSettings = Field(default_factory=AnthropicSettings)
     privacy_policy_url: HttpUrl = Field(
@@ -3891,6 +3934,20 @@ class Settings(BaseSettings):
     @classmethod
     def _features_are_registered(cls, value: dict[str, str]) -> dict[str, str]:
         return _registered_features(value)
+
+    @field_validator("google_delegation")
+    @classmethod
+    def _one_workspace_per_domain(
+        cls, value: dict[uuid.UUID, GoogleDelegation]
+    ) -> dict[uuid.UUID, GoogleDelegation]:
+        # Delegation reaches every person of a Google domain: two workspaces naming one
+        # domain could each act as the other's people.
+        seen: dict[str, uuid.UUID] = {}
+        for tenant, entry in value.items():
+            for domain in entry.domains:
+                if seen.setdefault(domain, tenant) != tenant:
+                    raise ValueError(f"the domain {domain} is listed for two workspaces")
+        return value
 
     @field_validator("channel_openai_project", mode="before")
     @classmethod
