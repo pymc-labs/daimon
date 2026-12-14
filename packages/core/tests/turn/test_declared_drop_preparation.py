@@ -28,6 +28,7 @@ from daimon.core.turn.runtime_manifest import (
     read_preparation_counterpart,
 )
 from daimon.core.turn.runtimes import scope_channel_runtimes
+from daimon.testing.builders import spaces_off
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for_pinned_mux
 from mux.contracts.config import ConfigRevision
@@ -136,6 +137,8 @@ async def switched_request(owned, request):
             selection,
         )
         admitted = Admission(
+            # Spaces Off, as a real admission's features say: the agent's keys are read.
+            features=spaces_off(),
             account_id=actor.account_id,
             agent=native,
             environment=environment,

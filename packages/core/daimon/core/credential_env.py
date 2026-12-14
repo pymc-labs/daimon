@@ -29,7 +29,7 @@ from daimon.core.env_file import env_row_skip_reason, serialize_env_file
 from daimon.core.github_app_auth import BotIdentity
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import upload_credential_file
-from daimon.core.stores.agent_files import list_agent_files
+from daimon.core.space_reads import KeyReach, session_env_rows
 from daimon.core.stores.domain import AgentFileRow
 from daimon.core.stores.pending_file_deletes import enqueue_pending_file_delete
 from mux.contracts.ids import Scope
@@ -254,12 +254,15 @@ async def upload_env_and_mount(
     *,
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
+    reach: KeyReach,
     ttl_hours: int = 1,
     exclude_github: bool = False,
 ) -> BetaManagedAgentsFileResourceParams | None:
     """Fetch the agent's tenant-scoped secrets, upload them as a `.env`, mount it.
 
-    Reads ONLY the (tenant_id, agent_id) rows (tenant isolation), assembles the
+    Reads the rows the session's keys reach (`space_reads.session_env_rows`: the
+    (tenant_id, agent_id) rows below On, the place's at On, none with no value for the
+    switch; tenant isolation either way), assembles the
     `.env`, uploads via the Files API, and enqueues the uploaded object for TTL
     deletion (default 1h) — the DB row is the durable copy, the Files object is
     disposable per session. Returns the session-resource dict to pass as
@@ -270,7 +273,7 @@ async def upload_env_and_mount(
     `/mnt/session/uploads/.env` (skills read from there).
     """
     async with session_factory() as session:
-        rows = await list_agent_files(session, tenant_id=tenant_id, agent_id=agent_id)
+        rows = await session_env_rows(session, reach=reach, tenant_id=tenant_id, agent_id=agent_id)
     rows = [row for row in rows if session_env_key(row.key, exclude_github=exclude_github)]
     if not rows:
         return None

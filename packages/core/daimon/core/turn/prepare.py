@@ -109,6 +109,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
     from daimon.core.session_preparation_stages import WorkspaceTransfer
+    from daimon.core.space_reads import KeyReach
     from daimon.core.stores.neutral_catalog import AgentRevision
     from daimon.core.turn.provider_gate import GateHold
 
@@ -305,7 +306,7 @@ __all__ = [
 
 
 async def _env_bytes_sha256(
-    deps: TurnDeps, *, tenant_id: uuid.UUID, agent_uuid: uuid.UUID
+    deps: TurnDeps, *, tenant_id: uuid.UUID, agent_uuid: uuid.UUID, reach: KeyReach
 ) -> str | None:
     """Hash of the `.env` bytes `create_session` is about to mount, or None.
 
@@ -318,7 +319,9 @@ async def _env_bytes_sha256(
     """
     from daimon.core.turn.provider_env import agent_env_file
 
-    found = await agent_env_file(deps.sessionmaker, tenant_id=tenant_id, agent_id=agent_uuid)
+    found = await agent_env_file(
+        deps.sessionmaker, tenant_id=tenant_id, agent_id=agent_uuid, reach=reach
+    )
     return None if found is None else found.sha256
 
 
@@ -433,7 +436,7 @@ async def create_ma_session(
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(admission.agent.id))
     github_mode = "app"
     env_sha256 = (
-        await _env_bytes_sha256(deps, tenant_id=tenant_id, agent_uuid=agent_uuid)
+        await _env_bytes_sha256(deps, tenant_id=tenant_id, agent_uuid=agent_uuid, reach=reach)
         if admission.toolset.env_file
         else None
     )

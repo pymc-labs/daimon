@@ -552,8 +552,15 @@ async def _prepare_with_runtime(
     binding = await store.get_binding(slot)
     reused = binding is not None
     continuity = CONTINUED
-    # Mounted when the session is created; a changed file replaces the session.
-    env = await turn_env_file(request) if revision.profile in _MOUNTING_PROFILES else None
+    # Mounted when the session is created; a changed file replaces the session. With no
+    # value for the switch a session keeps the file it holds, and a new one gets none.
+    turn_env = await turn_env_file(request) if revision.profile in _MOUNTING_PROFILES else None
+    env = None if turn_env is None else turn_env.file
+    kept_env = (
+        binding.native_refs.get(ENV_REF, "")
+        if turn_env is not None and turn_env.kept and binding is not None
+        else None
+    )
 
     async def publishable(
         native: Session, binding_id: str, era: str
@@ -616,7 +623,7 @@ async def _prepare_with_runtime(
         account_scope=runtime.account_scope_id,
         model=revision.model or "",
         plan_digest=plan_digest,
-        env_sha256=env.sha256 if env is not None else "",
+        env_sha256=kept_env if kept_env is not None else (env.sha256 if env is not None else ""),
     )
     decision = (
         None
@@ -796,8 +803,24 @@ async def _prepare_with_runtime(
             )
         return settled
 
+    admitted = (
+        request.admission
+        if turn_env is None
+        else replace(request.admission, key_reach=turn_env.reach)
+    )
+    if not reused or continuity.state == "replaced":
+        from daimon.core.session_preparation_stages import tell_keys_out_of_reach
+
+        await tell_keys_out_of_reach(
+            request.deps,
+            admitted,
+            keys_file=turn_env is not None,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            thread_id=request.thread_id,
+        )
     return PreparedTurn(
-        admission=request.admission,
+        admission=admitted,
         ma_session_id=ref.id,
         mapping_id=None,
         watermark=None,

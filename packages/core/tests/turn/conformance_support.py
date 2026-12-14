@@ -14,6 +14,7 @@ import pytest
 from daimon.core.scope import ResolvedConfig
 from daimon.core.turn import runtimes
 from daimon.core.turn.admission import Admission
+from daimon.testing.builders import spaces_off
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ChannelRef
@@ -33,6 +34,8 @@ REVISION = ConfigRevision.create(
 
 def admission() -> Admission:
     return Admission(
+        # Spaces Off, as a real admission's features say: no keys-file notice is due.
+        features=spaces_off(),
         account_id=ACCOUNT,
         agent=ma_agent(id="host-metadata-not-a-provider-agent"),
         environment=ma_environment(),

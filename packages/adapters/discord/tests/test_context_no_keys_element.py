@@ -32,6 +32,7 @@ from daimon.adapters.discord.context import (
     build_context_xml,
     build_delta_xml,
 )
+from daimon.core.space_reads import BY_AGENT
 from daimon.core.turn_keys import list_mounted_key_names
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_tenant
@@ -176,6 +177,7 @@ async def test_build_context_xml_omits_keys_when_the_mounted_env_is_stale(
         tenant_id=tenant.id,
         agent_id=tenant.id,
         env_sha256="0" * 64,  # deliberately mismatched — never a real hash
+        reach=BY_AGENT,
     )
     assert key_names == (), "a mismatched hash must yield no names to pass to the builder"
 

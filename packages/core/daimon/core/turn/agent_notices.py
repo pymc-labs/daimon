@@ -62,13 +62,32 @@ def mcp_failure_notices(failures: Sequence[McpServerFailure]) -> tuple[str, ...]
     )
 
 
-def keys_out_of_reach_notice(names: Sequence[str]) -> str:
-    """One notice naming the agent's servers this conversation goes without because the
-    Space that keeps their key is out of this place's reach (`space_reads.KeyReach.lost`)."""
+def keys_out_of_reach_notice(
+    names: Sequence[str], *, saved_keys_out: bool = False, keys_withheld: bool = False
+) -> str:
+    """One notice for what this conversation goes without because of where it is: the
+    agent's servers whose key its Space keeps out of this place's reach
+    (`space_reads.KeyReach.lost`), the saved keys of the agent's own Space its keys file
+    leaves out for the same reason (`KeyReach.env_lost`; never named, as they belong to
+    another Space), or, with no value for the Spaces switch, a keys file held back."""
+    if keys_withheld:
+        return (
+            "This conversation started without any saved keys: Daimon couldn't read whether "
+            "Spaces is on here. A conversation started later gets them once it can."
+        )
     listed = ", ".join(f"`{_server(name)}`" for name in names)
+    missing = f"The {listed} tools are missing in this conversation" if names else ""
+    if saved_keys_out:
+        missing = (
+            f"{missing}, and some of the agent's saved keys are not in its keys file"
+            if missing
+            else "Some of the agent's saved keys are not in this conversation's keys file"
+        )
+        why = "they are kept in a Space this place can't reach"
+    else:
+        why = "their key is kept in a Space this place can't reach"
     return (
-        f"The {listed} tools are missing in this conversation: their key is kept in a Space "
-        "this place can't reach. The person can ask in a room of that Space, or in a private "
+        f"{missing}: {why}. The person can ask in a room of that Space, or in a private "
         "chat with Daimon if they are a member of it."
     )
 

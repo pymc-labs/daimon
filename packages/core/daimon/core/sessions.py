@@ -129,8 +129,14 @@ from daimon.core.skills.unresolved import (
     skill_unavailable,
     unresolved_skill_id,
 )
-from daimon.core.space_reads import BY_AGENT, KeyReach, vault_hidden_names, vault_key_revisions
-from daimon.core.stores import agent_files, agent_memory_stores, github_router_sessions
+from daimon.core.space_reads import (
+    BY_AGENT,
+    KeyReach,
+    session_env_revisions,
+    vault_hidden_names,
+    vault_key_revisions,
+)
+from daimon.core.stores import agent_memory_stores, github_router_sessions
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.channel_skills import list_skill_channel_rules
 from daimon.core.stores.domain import BackendAgent
@@ -433,8 +439,8 @@ async def project_session_resources(
     if caller_vault and account_id is None:
         raise ScopeViolation("source-preparation", "caller vault has no authorized account")
     async with session_factory() as session:
-        keys = await agent_files.list_agent_file_revisions(
-            session, tenant_id=tenant_id, agent_id=agent_uuid
+        keys = await session_env_revisions(
+            session, reach=key_reach, tenant_id=tenant_id, agent_id=agent_uuid
         )
         credentials = (
             await vault_key_revisions(
@@ -1203,6 +1209,7 @@ async def create_session(
                     session_factory,
                     tenant_id=tenant_id,
                     agent_id=agent_uuid,
+                    reach=key_reach,
                     exclude_github=app_mode,
                 )
                 if toolset.env_file

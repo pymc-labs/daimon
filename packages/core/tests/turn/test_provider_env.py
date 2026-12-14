@@ -14,6 +14,7 @@ from daimon.core.features import snapshot
 from daimon.core.self_helpers import self_helper_thread_key
 from daimon.core.session_compat import ReplaceSession
 from daimon.core.session_snapshot import hash_env_bytes
+from daimon.core.space_reads import BY_AGENT, KeyMode, KeyReach
 from daimon.core.stores.domain import AgentFileRow
 from daimon.core.turn import provider_env
 from daimon.core.turn.replace_binding import BindingFacts, binding_decision
@@ -41,20 +42,54 @@ class Sessions:
 async def test_the_file_is_claudes_bytes_and_hash_without_github_tokens(monkeypatch) -> None:
     rows = [row("API_KEY", "s3cret"), row("GH_TOKEN", "gh"), row("GITHUB_TOKEN", "gh")]
 
-    async def listed(_session, *, tenant_id, agent_id):
-        assert (tenant_id, agent_id) == (TENANT, AGENT)
+    async def listed(_session, *, reach, tenant_id, agent_id):
+        assert (reach, tenant_id, agent_id) == (BY_AGENT, TENANT, AGENT)
         return rows
 
-    monkeypatch.setattr(provider_env, "list_agent_files", listed)
-    env = await provider_env.agent_env_file(cast(Any, Sessions), tenant_id=TENANT, agent_id=AGENT)
+    monkeypatch.setattr(provider_env, "session_env_rows", listed)
+    env = await provider_env.agent_env_file(
+        cast(Any, Sessions), tenant_id=TENANT, agent_id=AGENT, reach=BY_AGENT
+    )
     assert env is not None and env.body == assemble_env_bytes(rows[:1])
     assert env.sha256 == hash_env_bytes(env.body)
     assert "s3cret" not in repr(env), "the value never reaches a log line"
     rows[:] = rows[1:]
     assert (
-        await provider_env.agent_env_file(cast(Any, Sessions), tenant_id=TENANT, agent_id=AGENT)
+        await provider_env.agent_env_file(
+            cast(Any, Sessions), tenant_id=TENANT, agent_id=AGENT, reach=BY_AGENT
+        )
         is None
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["by agent", "by place", "none"])
+async def test_a_reply_s_keys_file_holds_what_its_admitted_reach_names(
+    monkeypatch, mode: KeyMode
+) -> None:
+    """The reply's file is read at the reach its admission decided; with no value for the
+    switch nothing is read and the sandbox keeps the file it holds."""
+    reach = BY_AGENT if mode == "by agent" else KeyReach(mode, None)
+    reads: list[KeyReach] = []
+
+    async def listed(_session, *, reach, tenant_id, agent_id):
+        reads.append(reach)
+        return [row("API_KEY", "s3cret")]
+
+    monkeypatch.setattr(provider_env, "session_env_rows", listed)
+    monkeypatch.setattr(provider_env, "carries_keys", lambda _request: True)
+    built = request()
+    built.tenant_id = TENANT
+    built.admission = SimpleNamespace(
+        agent=SimpleNamespace(id="agent"), key_reach=reach, toolset=built.admission.toolset
+    )
+    built.deps = SimpleNamespace(sessionmaker=Sessions)
+    found = await provider_env.turn_env_file(built)
+    assert found is not None and found.reach is reach
+    if mode == "none":
+        assert (found.file, found.kept, reads) == (None, True, []), "nothing read by agent"
+    else:
+        assert found.file is not None and not found.kept and reads == [reach]
 
 
 def request(*, env_file: bool = True, thread: str = "th") -> Any:

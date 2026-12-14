@@ -46,7 +46,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import anthropic
 import structlog
@@ -95,6 +95,7 @@ if TYPE_CHECKING:
         BetaManagedAgentsCredential,
     )
     from daimon.core.config import McpSettings
+    from daimon.core.session_snapshot import SessionSnapshot
 
 log = structlog.get_logger(__name__)
 
@@ -443,29 +444,75 @@ def _url_key(url: str) -> str:
     return canonical_mcp_url(url)
 
 
+@dataclass(frozen=True)
+class KeysFileHeld:
+    """The keys file (`.env`) a session mounts, by what its record says: `mounted` False
+    for none, else the stamp of its bytes (`SessionSnapshot.env_sha256`), None where the
+    record does not say."""
+
+    mounted: bool
+    sha256: str | None = None
+
+    @classmethod
+    def of(cls, recorded: SessionSnapshot | None) -> KeysFileHeld | None:
+        """From a session's record; None where there is no record to read it from."""
+        if recorded is None:
+            return None
+        if recorded.env_sha256 is not None:
+            return cls(True, recorded.env_sha256)
+        mounted = recorded.env_file_id is not None or recorded.env_resource_id is not None
+        return cls(mounted)
+
+
+#: A session that mounts no keys file.
+NO_KEYS_FILE: Final = KeysFileHeld(False)
+
+
+def _keys_file_still_reached(held: KeysFileHeld | None, reached_sha256: str | None) -> bool:
+    """Whether the keys file a session mounts is still within reach: none is mounted, or
+    its stamp is the stamp of the file its place reaches now. A file whose stamp is not
+    known, or differs (a key out of reach now, or one changed since), is not."""
+    if held is None:
+        return False
+    if not held.mounted:
+        return True
+    return held.sha256 is not None and held.sha256 == reached_sha256
+
+
 async def held_keys_still_reached(
     client: AsyncAnthropic,
     *,
     session: BetaManagedAgentsSession,
     reach: KeyReach | None,
+    keys_file: KeysFileHeld | None,
+    reached_keys_file: str | None,
     sessionmaker: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     agent_id: uuid.UUID,
     account_id: uuid.UUID,
     scope: Scope,
 ) -> bool:
-    """Whether every tool server's key `session`'s vaults hold is one `reach` still holds:
-    the test for running a move's checkpoint turn on a replaced session, which sends with
-    the keys that session was made with (`workspace_transfer.transfer_workspace`).
+    """Whether every key `session` holds is one `reach` still holds, in its vaults and in
+    its keys file: the test for running a move's checkpoint turn on a replaced session,
+    which sends with the keys and the file that session was made with
+    (`workspace_transfer.transfer_workspace`).
 
-    Read from the data the mirror uses: the vaults' own copies, against what the resolver
-    names for `reach` (`space_reads.vault_key_revisions`, `space_reads.vault_sign_ins`).
-    Per server the session can reach, a copy of a saved key is still held when `reach`
-    holds that same saved row at the same version (`METADATA_ROW_KEY`,
-    `METADATA_VERSION_KEY`); a copy of a sign-in, when `reach` holds the person's sign-in
-    there. Left out by what they are, never by a server's address a saved key can share:
-    a GitHub App's repository tokens (environment variables), Daimon's own credentials,
-    and the GitHub credentials Daimon makes for a session (`mcp_vault.GITHUB_SOURCE`).
+    The keys file (`keys_file`, from the session's record) counts as still held when none
+    is mounted, or when its stamp is `reached_keys_file`, the stamp of the file the place
+    reaches now (`space_reads.session_env_rows`, as `desired_snapshot_for` stamps it). A
+    stamp proves the same bytes and nothing less, so a file that differs (a key out of
+    reach now, or one changed since it was mounted), or one whose stamp the record lacks,
+    is not.
+
+    The vaults are read from the data the mirror uses: their own copies, against what the
+    resolver names for `reach` (`space_reads.vault_key_revisions`,
+    `space_reads.vault_sign_ins`). Per server the session can reach, a copy of a saved key
+    is still held when `reach` holds that same saved row at the same version
+    (`METADATA_ROW_KEY`, `METADATA_VERSION_KEY`); a copy of a sign-in, when `reach` holds
+    the person's sign-in there. Left out by what they are, never by a server's address a
+    saved key can share: a GitHub App's repository tokens (environment variables), Daimon's
+    own credentials, and the GitHub credentials Daimon makes for a session
+    (`mcp_vault.GITHUB_SOURCE`).
     False wherever the old contents can't be known: no value for the switch, a vault the
     provider won't list, or a copy whose key can't be told (no stamp, or no row)."""
     from anthropic.types.beta.vaults.beta_managed_agents_environment_variable_auth_response import (
@@ -474,6 +521,8 @@ async def held_keys_still_reached(
     from daimon.core import space_reads
 
     if reach is None or reach.mode == "none":
+        return False
+    if not _keys_file_still_reached(keys_file, reached_keys_file):
         return False
     servers = {_url_key(server.url) for server in session.agent.mcp_servers}
     async with sessionmaker() as db:

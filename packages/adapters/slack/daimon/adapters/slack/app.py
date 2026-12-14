@@ -2991,6 +2991,8 @@ class SlackApp:
                     tenant_id=tenant_id,
                     agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
                     env_sha256=answering_env_sha256(prepared, _live_row_for_keys),
+                    # The keys the answering session's file was made from, as preparation decided.
+                    reach=prepared.admission.key_reach,
                 )
 
             # --- Build user message ---

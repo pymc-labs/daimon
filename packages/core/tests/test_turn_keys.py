@@ -6,6 +6,7 @@ import uuid
 
 from daimon.core.credential_env import assemble_env_bytes
 from daimon.core.session_snapshot import hash_env_bytes
+from daimon.core.space_reads import BY_AGENT
 from daimon.core.stores.agent_files import list_agent_files
 from daimon.core.turn_keys import (
     list_mounted_key_names,
@@ -120,7 +121,7 @@ async def test_list_mounted_key_names_returns_names_when_hash_matches(
     env_sha256 = await _mounted_hash(db_session, tenant_id=tenant.id)
 
     names = await list_mounted_key_names(
-        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=env_sha256
+        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=env_sha256, reach=BY_AGENT
     )
 
     assert names == ("ALPHA", "ZED"), (
@@ -142,7 +143,7 @@ async def test_list_mounted_key_names_returns_empty_when_hash_is_stale(
     )
 
     names = await list_mounted_key_names(
-        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=frozen
+        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=frozen, reach=BY_AGENT
     )
 
     assert names == (), (
@@ -159,7 +160,7 @@ async def test_list_mounted_key_names_returns_empty_without_a_hash(
     )
 
     names = await list_mounted_key_names(
-        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=None
+        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=None, reach=BY_AGENT
     )
 
     assert names == (), "a session that froze no hash mounted no .env, so it has nothing to name"
@@ -176,7 +177,7 @@ async def test_list_mounted_key_names_never_leaks_a_stored_value(
     env_sha256 = await _mounted_hash(db_session, tenant_id=tenant.id)
 
     names = await list_mounted_key_names(
-        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=env_sha256
+        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=env_sha256, reach=BY_AGENT
     )
 
     assert names == ("OPENAI_API_KEY",), "the matching session is told the key name"
@@ -209,7 +210,7 @@ async def test_list_mounted_key_names_leaves_out_rows_the_mount_skipped(
     env_sha256 = await _mounted_hash(db_session, tenant_id=tenant.id)
 
     names = await list_mounted_key_names(
-        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=env_sha256
+        db_session, tenant_id=tenant.id, agent_id=tenant.id, env_sha256=env_sha256, reach=BY_AGENT
     )
 
     assert names == ("ALPHA_TOKEN",), "a key the mount left out must not be promised"

@@ -2248,6 +2248,8 @@ class TeamsApp:
                     tenant_id=tenant_id, ma_agent_id=str(admission.agent.id)
                 ),
                 env_sha256=answering_env_sha256(prepared, live),
+                # The keys the answering session's file was made from, as preparation decided.
+                reach=prepared.admission.key_reach,
             )
 
     def _release(self, key: str) -> None:

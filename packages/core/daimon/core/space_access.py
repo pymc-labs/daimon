@@ -884,6 +884,22 @@ async def agent_space_keys(
     )
 
 
+async def agent_space_files(
+    session: AsyncSession, tenant_id: uuid.UUID, agent: uuid.UUID
+) -> frozenset[str]:
+    """The names of the `.env` keys saved in the Space an agent's rows moved to
+    (`space_agents`), or the workspace's for an agent with none, as `agent_space_keys` reads
+    the tool servers' keys: what a session of that agent misses where its place can't
+    reach them. Never a value."""
+    homes = await _agent_spaces(session, tenant_id, uuids=[agent])
+    if agent not in homes:
+        return frozenset()
+    found = await agent_files.list_space_files(
+        session, tenant_id=tenant_id, space_ids=[homes[agent]], shared_from=()
+    )
+    return frozenset(f.key for f in found)
+
+
 async def _agent_spaces(
     session: AsyncSession,
     tenant_id: uuid.UUID,
