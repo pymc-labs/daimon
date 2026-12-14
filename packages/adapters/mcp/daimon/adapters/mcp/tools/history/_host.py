@@ -15,8 +15,11 @@ sent and search ranks by words alone.
 What is read, and what may show at the place, is `daimon.core.history_search`'s: the one
 place decision, checked again before release, inside the store's read functions. The live
 check of a copied Drive file (`DriveFiles`) opens it in Drive as the person asking, with
-their own token, which goes to Drive's API alone. No person has a way into Drive yet
-(`history_copy.drive_person`), so the check never runs and no Drive file is shown.
+their own token, which goes to Drive's API alone; the check of one of the person's own
+meetings (`RecorderMeetings`) opens it at the meeting recorder the same way. No person has a
+way into Drive or their own recorder sign-in yet (`history_copy.drive_person`,
+`history_copy.recorder_person`), so neither check runs, and no Drive file and none of a
+person's own meetings is shown.
 
 Results are other people's messages, marked as such (`Answer`). A tool that left something
 out because others read the place says so in `held_back` (`held_back`). Errors are a `ToolError`
@@ -45,9 +48,10 @@ from daimon.core.call_place import CallPlace
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.staged import switch_on
 from daimon.core.features.surface import ask_to_turn_on
-from daimon.core.history_copy import FOLDER_ID, PersonDrive
+from daimon.core.history_copy import FOLDER_ID, PersonDrive, PersonRecorder
 from daimon.core.history_search import CHECK_PAGE, Asking, CheckFailed, Connect
 from daimon.core.private_answer import record_withheld
+from daimon.core.recorder_api import RECORDER_URL, Connection, RecorderError, SignInRefused
 from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
@@ -145,8 +149,9 @@ async def begin(runtime: McpRuntime, ctx: Context, tool: str) -> Asking:
         if settings.embeddings_key is None
         else runtime.history.embedder(settings.embeddings_key.get_secret_value()).query,
         drive=DriveFiles(runtime.history.client()),
-        drive_budget=timedelta(seconds=settings.drive_check_seconds),
-        drive_checks=settings.drive_checks_per_call,
+        recorder=RecorderMeetings(runtime.history.client()),
+        live_budget=timedelta(seconds=settings.live_check_seconds),
+        live_checks=settings.live_checks_per_call,
     )
 
 
@@ -292,6 +297,64 @@ class DriveFiles:
         return body.get("id") == file_id and body.get("trashed") is False
 
 
+_MEETING_ID: Final = re.compile(r"[A-Za-z0-9._:-]{1,200}")
+
+RECORDER_CHECK_SECONDS: Final = 5.0
+"""Most seconds one call to the recorder takes in the live check; the call's own deadline
+(`Asking.live_budget`) usually ends it first."""
+
+
+class RecorderMeetings:
+    """The meeting recorder as it is now, for the live check
+    (`history_search.RecorderCheck`): the meeting read as the person, with their own token,
+    in a session of its own (`recorder_api.Connection`).
+
+    The token goes to the recorder alone: `RECORDER_URL` is fixed in code, and the
+    connection checks each request is HTTPS to the recorder's domain before the token is
+    put on it (`recorder_api.recorder_address`). Redirects are never followed. The token's
+    expiry is checked before every request, the session's opening requests included, and a
+    token the recorder refuses is not tried again. Only the recorder's documented answer for
+    that meeting opens it (`recorder_api.proves_meeting`); anything else is False."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        if client.follow_redirects:
+            raise ValueError("the recorder's client must not follow redirects")
+        self._client = client
+        self._clock = clock
+
+    async def __call__(self, person: PersonRecorder, meeting_id: str) -> bool:
+        if not _MEETING_ID.fullmatch(meeting_id) or not _TOKEN.fullmatch(person.token):
+            return False
+        token = _OneToken(person.token, person.expires_at, self._clock)
+        session = Connection(self._client, RECORDER_URL, token, RECORDER_CHECK_SECONDS)
+        try:
+            return await session.meeting_opens(meeting_id)
+        except RecorderError:
+            return False
+
+
+class _OneToken:
+    """A person's one token, as `recorder_api.Access`: checked against its expiry on every
+    request, refused once, never renewed."""
+
+    def __init__(self, token: str, expires_at: datetime, clock: Callable[[], datetime]) -> None:
+        self._token = token
+        self._expires_at = expires_at
+        self._clock = clock
+
+    async def access(self, *, stale: str | None = None) -> str:
+        if stale is not None:
+            raise SignInRefused("the recorder refused the person's token")
+        if self._clock() >= self._expires_at:
+            raise SignInRefused("the person's token has expired")
+        return self._token
+
+
 def _drive_file(file_id: str) -> httpx.URL | None:
     """The file's address at Drive's API, only when it is HTTPS to `DRIVE_HOST` on the
     default port with no user name, and the id is a Drive id; None otherwise."""
@@ -344,6 +407,7 @@ __all__ = [
     "Answer",
     "DiscordMessages",
     "DriveFiles",
+    "RecorderMeetings",
     "begin",
     "held_back",
     "reader",

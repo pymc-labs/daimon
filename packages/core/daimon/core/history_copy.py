@@ -28,6 +28,11 @@ Drive files are copied, under the same switch, from the Drive folders some Space
 has one yet, so nothing of Drive is read or kept. A stored Drive file is shown only after it
 is opened in Drive as the person it is shown for (`drive_person`); no person has a way in
 yet, so no Drive file is shown.
+
+A copied meeting the recorder lists a person among, from any copied collection, shows in
+that person's own place only after it is opened at the recorder as them
+(`recorder_person`); no person has their own recorder sign-in yet, so none is shown that
+way. A personal recording is never copied.
 """
 
 from __future__ import annotations
@@ -253,6 +258,40 @@ async def drive_person(
 
     Every person answers `"no_access"` until Google sign-in as a person exists, so no Drive
     file is shown anywhere yet."""
+    del session, tenant_id, account_id
+    return "no_access"
+
+
+@dataclass(frozen=True, slots=True)
+class PersonRecorder:
+    """One person's own sign-in to the meeting recorder, for the live check at answer time:
+    a stored meeting is opened at the recorder as them just before it is shown for them as
+    one of their own."""
+
+    token: str = field(repr=False)
+    """A bearer token for the recorder's endpoint as the person."""
+    expires_at: datetime
+    """When the token stops working; no check is made with it after."""
+    email: str
+    """The person's address at the recorder, in lower case: the copy names a meeting's
+    people by it (`email::<address>`)."""
+
+
+async def recorder_person(
+    session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUID
+) -> PersonRecorder | Literal["no_access"]:
+    """A person's own sign-in to the meeting recorder, for the history search's live check
+    and nothing else: `history_search` is the only caller, once per search or open that may
+    show one of the person's own meetings.
+
+    - `PersonRecorder`: a token to open meetings as the person, and their address.
+    - `"no_access"`: Daimon cannot open the recorder as this person. None of their own
+      meetings is shown for them; the meetings their Spaces hold are, as before.
+
+    Raises when it cannot answer now: the search then shows none of their own meetings in
+    that answer.
+
+    Every person answers `"no_access"` until a person's own recorder sign-in exists."""
     del session, tenant_id, account_id
     return "no_access"
 

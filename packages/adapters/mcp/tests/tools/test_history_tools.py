@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import json
 import typing
 import uuid
 from dataclasses import replace
@@ -30,7 +31,7 @@ from daimon.core import history_search, private_answer
 from daimon.core.call_place import CallPlace
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.features.tool_gate import gated_tools
-from daimon.core.history_copy import PersonDrive
+from daimon.core.history_copy import PersonDrive, PersonRecorder
 from daimon.core.history_search import (
     Asking,
     Filters,
@@ -42,6 +43,7 @@ from daimon.core.history_search import (
     RoomCopy,
 )
 from daimon.core.private_answer import Withheld
+from daimon.core.recorder_api import RECORDER_URL
 from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
@@ -569,6 +571,123 @@ async def test_a_person_s_drive_token_goes_to_drive_s_https_api_alone(
     seen, client = _discord(httpx.Response(200, json={"id": "docfile00001", "trashed": False}))
     monkeypatch.setattr(_host, "DRIVE_FILES", address)
     assert not await _host.DriveFiles(client, clock=lambda: SENT)(WAY, "docfile00001")
+    assert seen == []
+
+
+SIGNED = PersonRecorder("person-token-0123456789", SENT + dt.timedelta(hours=1), "ana@example.test")
+
+
+def _session(*answer: httpx.Response) -> tuple[httpx.Response, ...]:
+    """The recorder's session opening (its id, then the notice that it is open), then
+    `answer` to the call."""
+    opened = httpx.Response(
+        200, json={"jsonrpc": "2.0", "id": 1, "result": {}}, headers={"mcp-session-id": "s1"}
+    )
+    return (opened, httpx.Response(202), *answer)
+
+
+def _called(result: dict[str, object]) -> httpx.Response:
+    return httpx.Response(200, json={"jsonrpc": "2.0", "id": 2, "result": result})
+
+
+MEETING: dict[str, object] = {
+    "id": "meeting-0001",
+    "title": "Planning",
+    "dateCreated": "2026-03-30T10:00:00Z",
+    "status": {"value": "active"},
+}
+"""The recorder's answer for the meeting, in the fields that prove it came back."""
+
+
+async def test_a_meeting_is_opened_at_the_recorder_as_the_person_and_anything_else_is_no() -> None:
+    """The meeting read in a session of its own, with the person's token: open only when the
+    recorder answers with it. Not found, a refused token (not tried again), a failure and a
+    redirect (not followed) are no; an id that is not one, a token that is not a token and
+    one past its expiry are no without a call."""
+    seen, client = _discord(
+        *_session(_called({"structuredContent": MEETING})),
+        *_session(_called({"isError": True, "content": [{"type": "text", "text": "Not found"}]})),
+        httpx.Response(401),
+        *_session(httpx.Response(500)),
+        *_session(httpx.Response(302, headers={"location": "https://meet.example.test/x"})),
+    )
+    opens = _host.RecorderMeetings(client, clock=lambda: SENT)
+    assert [await opens(SIGNED, "meeting-0001") for _ in range(5)] == [True] + [False] * 4
+    assert {str(r.url) for r in seen} == {RECORDER_URL}
+    assert all(r.headers["Authorization"] == f"Bearer {SIGNED.token}" for r in seen)
+    called = json.loads(seen[2].content)
+    assert called["params"] == {"name": "get_meeting", "arguments": {"id": "meeting-0001"}}
+    assert seen[2].headers["Mcp-Session-Id"] == "s1"
+    assert len(seen) == 3 + 3 + 1 + 3 + 3, "a refused token is not tried again"
+    assert not await opens(SIGNED, "a meeting/../x")
+    assert not await opens(replace(SIGNED, token="x"), "meeting-0001")
+    late = _host.RecorderMeetings(client, clock=lambda: SIGNED.expires_at)
+    assert not await late(SIGNED, "meeting-0001") and len(seen) == 13
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"content": [{"type": "text", "text": "Video not found"}]},
+        {"content": [{"type": "text", "text": "[1, 2]"}]},
+        {"structuredContent": {}},
+        {"structuredContent": MEETING | {"id": "meeting-0002"}},
+        {"structuredContent": {"error": "role doesn't allow access to the requested video"}},
+        {"structuredContent": MEETING | {"error": "role doesn't allow access"}},
+        {"structuredContent": {k: v for k, v in MEETING.items() if k != "dateCreated"}},
+        {"structuredContent": MEETING | {"status": {"value": "deleted"}}},
+    ],
+    ids=[
+        "not-json",
+        "not-an-object",
+        "empty",
+        "another-meeting",
+        "error-as-success",
+        "error-beside-the-meeting",
+        "no-time",
+        "not-active",
+    ],
+)
+async def test_only_the_recorder_s_answer_for_that_meeting_opens_it(
+    result: dict[str, object],
+) -> None:
+    """An answer that is not the documented meeting read of that id opens nothing, however
+    it is shaped; the same answer for the meeting asked for does."""
+    _seen, client = _discord(*_session(_called(result)))
+    assert not await _host.RecorderMeetings(client, clock=lambda: SENT)(SIGNED, "meeting-0001")
+    _seen, client = _discord(
+        *_session(_called({"content": [{"type": "text", "text": json.dumps(MEETING)}]}))
+    )
+    assert await _host.RecorderMeetings(client, clock=lambda: SENT)(SIGNED, "meeting-0001")
+
+
+async def test_a_token_that_expires_while_the_session_opens_is_not_sent_again() -> None:
+    """The expiry is checked before every request: a token that runs out after the session's
+    first request is not put on the next, and the meeting is not opened."""
+    times = iter([SENT, SIGNED.expires_at])
+    seen, client = _discord(*_session(_called({"structuredContent": MEETING})))
+    opens = _host.RecorderMeetings(client, clock=lambda: next(times, SIGNED.expires_at))
+    assert not await opens(SIGNED, "meeting-0001")
+    assert [json.loads(r.content)["method"] for r in seen] == ["initialize"]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "http://app.bluedothq.com/api/v1/mcp",
+        "https://meet.example.test/api/v1/mcp",
+        "https://app.bluedothq.com.example.test/api/v1/mcp",
+        "https://app.bluedothq.com:8443/api/v1/mcp",
+        "https://user@app.bluedothq.com/api/v1/mcp",
+    ],
+    ids=["plain-http", "another-host", "suffixed-host", "another-port", "userinfo"],
+)
+async def test_a_person_s_recorder_token_goes_to_the_recorder_s_https_endpoint_alone(
+    monkeypatch: pytest.MonkeyPatch, address: str
+) -> None:
+    seen, client = _discord(*_session(_called({"structuredContent": MEETING})))
+    monkeypatch.setattr(_host, "RECORDER_URL", address)
+    assert not await _host.RecorderMeetings(client, clock=lambda: SENT)(SIGNED, "meeting-0001")
     assert seen == []
 
 

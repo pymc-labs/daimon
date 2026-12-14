@@ -232,10 +232,10 @@ async def test_a_file_drive_does_not_open_in_time_is_left_out(copy: Copy, person
     fails, or no check at all: no file and no call."""
     await _copied(copy)
     drive = Drive(opens={MINE}, slow={SHARED})
-    found = await _found(copy, _dm(copy), drive, drive_budget=timedelta(milliseconds=50))
+    found = await _found(copy, _dm(copy), drive, live_budget=timedelta(milliseconds=50))
     assert _files(found) == [MINE]
     drive = Drive()
-    capped = await _found(copy, _dm(copy), drive, drive_checks=1)
+    capped = await _found(copy, _dm(copy), drive, live_checks=1)
     assert len(capped.drive) == 1 and len(drive.calls) == 1
 
     for answer in ("no_access", RuntimeError("Google is down")):
@@ -324,11 +324,11 @@ async def test_a_room_says_when_the_person_s_own_files_were_left_out(
     ]
     for drive, answer, budget in cases:
         person.answer = answer
-        found = await _found(copy, room, drive, query="keeps", drive_budget=budget)
+        found = await _found(copy, room, drive, query="keeps", live_budget=budget)
         assert (_files(found), found.held_back) == ([], False), drive
         assert drive.calls == [(ANA_MAIL, MINE)]
     person.answer = WAY
-    capped = await _found(copy, room, Drive(), query="offsite keeps", drive_checks=1)
+    capped = await _found(copy, room, Drive(), query="offsite keeps", live_checks=1)
     assert (_files(capped), capped.held_back) == ([SHARED], False), "the shown file came first"
     found = await _found(copy, _dm(copy), Drive(), query="keeps")
     assert (_files(found), found.held_back) == ([MINE], False)
