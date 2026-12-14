@@ -112,7 +112,7 @@ async def _ask(values: Mapping[str, Any], send: Send) -> Mapping[str, Any]:
 
 GRANT: Final = Grant(
     "notion", settings=_settings, same=_same, ask=_ask, ended=NOT_SET, unsaved=CHANGED,
-    changed=CHANGED,
+    changed=CHANGED, name=NAME,
 )  # fmt: skip
 """Notion's part of core's one rule for a saved key in use (`token_renewal.Grant`)."""
 

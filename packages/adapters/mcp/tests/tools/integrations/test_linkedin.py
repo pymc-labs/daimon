@@ -15,12 +15,13 @@ import pytest
 from daimon.adapters.mcp.tools.integrations import _host, _vendor
 from daimon.adapters.mcp.tools.integrations.linkedin import UNCONFIRMED, auth, little, shown
 from daimon.adapters.mcp.tools.integrations.linkedin.api import CHECK
+from daimon.core import token_renewal
 from daimon.core.confirmation import TOO_LONG_FOR_CARD, CardRefusal, integration_card
 from daimon.core.key_home import SavedKey
 from daimon.testing.integration_cards import MULTI_LINE, MULTI_LINE_SHOWN
 from fastmcp.exceptions import ToolError
 
-from .conftest import Rig
+from .conftest import Rig, after_reads
 
 TOKEN, NEW = "AQV-access-0123456789", "AQV-renewed-9876543210"
 GRANT = {"client_id": "cid0123", "client_secret": "csecret-0123", "refresh_token": "AQX-refresh-0123456789"}  # fmt: skip
@@ -628,15 +629,18 @@ async def test_no_secret_comes_back_in_an_error(rig: Rig, linkedin: LinkedIn) ->
 
 
 def _replaced_after(
-    rig: Rig, linkedin: LinkedIn, monkeypatch: pytest.MonkeyPatch, host: str, calls: int
-) -> None:
+    rig: Rig, linkedin: LinkedIn, monkeypatch: pytest.MonkeyPatch, host: str, calls: int,
+    *, removed: bool = False,
+) -> None:  # fmt: skip
     """After `calls` requests to `host`, the saved key is another page's (organization 43),
-    as an admin reconnecting LinkedIn would leave it."""
+    as an admin reconnecting LinkedIn would leave it, or, `removed`, gone."""
     seen: list[httpx.Request] = []
 
     async def route(request: httpx.Request) -> httpx.Response:
         if request.url.host == host:
-            if len(seen) == calls:
+            if len(seen) == calls and removed:
+                rig.home.keys.pop("linkedin")
+            elif len(seen) == calls:
                 rig.home.keys["linkedin"] = SavedKey(
                     {**cast(SavedKey, rig.home.keys["linkedin"]).values, "organization": "43"},
                     "shared", "v2",
@@ -657,6 +661,38 @@ async def test_a_key_replaced_for_another_page_during_a_call_stops_it(
         await rig.call("linkedin_update", UPDATE)
     assert str(caught.value) == auth.CHANGED
     assert [c for c in linkedin.calls if c.method == "POST"] == []
+
+
+async def test_a_key_removed_during_a_call_stops_it_before_its_next_call(
+    rig: Rig, linkedin: LinkedIn, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Removed after LinkedIn's first answer (the post read), the update is never sent: the
+    key in hand isn't used once its saved copy is gone (`token_renewal.REMOVED`)."""
+    _replaced_after(rig, linkedin, monkeypatch, "api.linkedin.com", 1, removed=True)
+    with pytest.raises(ToolError) as caught:
+        await rig.call("linkedin_update", UPDATE)
+    assert str(caught.value) == token_renewal.REMOVED.format(name="LinkedIn")
+    assert [c for c in linkedin.calls if c.method == "POST"] == []
+
+
+@pytest.mark.parametrize(
+    ("failing", "said"),
+    [(False, token_renewal.REMOVED), (True, token_renewal.UNCHECKED)],
+    ids=["removed", "unreadable"],
+)
+async def test_a_failed_renewal_never_falls_back_to_a_key_removed_or_unchecked(
+    rig: Rig, linkedin: LinkedIn, monkeypatch: pytest.MonkeyPatch, failing: bool, said: str
+) -> None:
+    """The token is due but not yet expired, and LinkedIn refuses to renew it. The key is
+    read again before the token in hand is used: removed while the renewal ran, or
+    unreadable then, the update is never sent."""
+    _granted(rig, access_token=TOKEN, expires_at=int(time.time()) + 60)
+    linkedin.token = httpx.Response(503, text="down")
+    after_reads(monkeypatch, rig.home, "linkedin", 3, failing=failing)
+    with pytest.raises(ToolError) as caught:
+        await rig.call("linkedin_update", UPDATE)
+    assert str(caught.value) == said.format(name="LinkedIn")
+    assert len(linkedin.token_calls) == 1 and linkedin.calls == [], "nothing sent"
 
 
 async def test_a_renewal_that_finds_another_page_stops_and_never_falls_back(

@@ -33,6 +33,7 @@ from daimon.core.stores.tenants import delete_tenant, get_tenant
 from daimon.testing.factories import make_account, make_tenant, make_workspace_space
 from fastmcp import Client, FastMCP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 PERSON = uuid.uuid4()
@@ -120,6 +121,25 @@ class Home:
         return []
 
 
+def after_reads(
+    monkeypatch: pytest.MonkeyPatch, home: Home, integration: str, reads: int, *,
+    failing: bool = False,
+) -> None:  # fmt: skip
+    """After the home has given `integration`'s key `reads` times, an admin removes it (the
+    next read finds none), or, `failing`, the next read fails as a database failing for a
+    moment does."""
+    real = home.saved_key
+
+    async def saved_key(session: AsyncSession, ask: KeyAsk, name: str) -> SavedKey | NoKey:
+        if name == integration and sum(1 for _, n in home.asks if n == name) >= reads:
+            if failing:
+                raise OSError("the database is restarting")
+            home.keys.pop(name, None)
+        return await real(session, ask, name)
+
+    monkeypatch.setattr(home, "saved_key", saved_key)
+
+
 class _As(Middleware):
     """Stands in for the identity middleware: one identity on every request."""
 
@@ -190,6 +210,19 @@ async def save_key(rig: Rig, integration: str, values: Mapping[str, Any]) -> Non
             space_id=workspace_space_id(rig.tenant_id),
             integration=integration,
             values=values,
+        )
+
+
+async def remove_key(rig: Rig, integration: str) -> None:
+    """Every saved copy of `integration`'s key removed, as an admin disconnecting it leaves
+    the store (`home_rig`)."""
+    async with rig.sessions() as session, session.begin():
+        await session.execute(
+            text(
+                "DELETE FROM agent_mcp_credentials WHERE tenant_id = :tenant "
+                "AND mcp_server_url = :target"
+            ),
+            {"tenant": rig.tenant_id, "target": space_keys.integration_target(integration)},
         )
 
 

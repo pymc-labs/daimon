@@ -179,6 +179,7 @@ RENEWAL: Final = Grant(
     ended=ENDED,
     unsaved=UNSAVED,
     changed=CHANGED,
+    name=NAME,
 )
 
 

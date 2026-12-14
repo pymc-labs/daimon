@@ -22,11 +22,12 @@ from daimon.core.stores import routine_approvals
 from daimon.core.stores.domain import Role
 from daimon.core.stores.lead_intake import routine_execution
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.token_renewal import REMOVED, UNCHECKED
 from daimon.testing.factories import make_account, make_routine
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .conftest import Rig, Vendor, fake_vendor
+from .conftest import Rig, Vendor, after_reads, fake_vendor
 
 SECRET = "dub_testkey_0123456789abcdef"
 RULE: dict[str, Any] = {
@@ -84,6 +85,21 @@ async def _refused(rig: Rig, dub: Vendor, tool: str, args: dict[str, Any]) -> st
         await rig.call(tool, args)
     assert len(dub.calls) == before, f"{tool} {args} reached Dub"
     return str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("failing", "said"), [(False, REMOVED), (True, UNCHECKED)], ids=["removed", "unreadable"]
+)
+async def test_a_key_removed_or_unreadable_before_dub_is_called_sends_nothing(
+    rig: Rig, dub: Vendor, monkeypatch: pytest.MonkeyPatch, failing: bool, said: str
+) -> None:
+    """Dub makes one call a tool, and the saved key is read again just before it, by core's
+    rule (`token_renewal.current`). Removed after `begin` read it, the link is never made.
+    The key store failing at that read is no removal, but the key in hand isn't used
+    either: the person is asked to try again."""
+    after_reads(monkeypatch, rig.home, "dub", 1, failing=failing)
+    args = {"url": "https://www.example.com/blog/post"}
+    assert await _refused(rig, dub, "dub_create", args) == said.format(name="Dub")
 
 
 async def test_links_send_their_filters_and_read_each_link(rig: Rig, dub: Vendor) -> None:

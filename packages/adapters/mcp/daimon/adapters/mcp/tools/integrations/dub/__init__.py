@@ -141,7 +141,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         }  # fmt: skip
         use = await _host.begin(runtime, ctx, DUB, "dub_links", given)
         params = {k: v for k, v in given.items() if v is not None}
-        body = await api.call(use.key, "GET", "/links", params=params)
+        body = await api.call(runtime, use, "GET", "/links", params=params)
         if not isinstance(body, list):
             raise ToolError(api.unreadable("GET"))
         links = [_link(x) for x in cast(list[object], body)]
@@ -196,7 +196,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         }  # fmt: skip
         use = await _host.begin(runtime, ctx, DUB, "dub_analytics", given)
         params = {_ANALYTICS_NAMES.get(k, k): str(v) for k, v in given.items() if v is not None}
-        body = await api.call(use.key, "GET", "/analytics", params=params)
+        body = await api.call(runtime, use, "GET", "/analytics", params=params)
         grouped = group_by or "count"
         if isinstance(body, dict):
             totals = cast(dict[str, JsonValue], body)
@@ -271,7 +271,8 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             "random one."
         )
         made = await api.call(
-            use.key,
+            runtime,
+            use,
             "POST",
             "/links",
             # What the card shows: a value left empty is left out of both.
