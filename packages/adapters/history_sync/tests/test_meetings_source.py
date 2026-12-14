@@ -43,6 +43,7 @@ from daimon.core.key_home import NoKey, SavedKey
 from daimon.core.stores import space_keys
 from daimon.core.stores.tenants import delete_tenant
 from daimon.testing.factories import make_tenant
+from daimon.testing.recorder_tools import refused_arguments
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -207,7 +208,13 @@ class FakeRecorder:
             self.unauthorized_once = False
             return httpx.Response(401)
         tool, args = body["params"]["name"], body["params"]["arguments"]
-        what = str(args.get("id", args.get("pageNumber", "")))
+        refused = refused_arguments(tool, args)
+        if refused is not None:
+            # The recorder's input validation, as its declared schema has it.
+            return self._reply(
+                body, {"isError": True, "content": [{"type": "text", "text": refused}]}
+            )
+        what = str(args.get("videoId", args.get("pageNumber", "")))
         self.calls.append((tool, what))
         if self.limit_after is not None and len(self.calls) > self.limit_after:
             headers = {} if self.retry_after is None else {"retry-after": self.retry_after}
@@ -221,7 +228,6 @@ class FakeRecorder:
         if tool == "list_meetings":
             live = [(i, m) for i, m in self.meetings.items() if not m.deleted]
             size, page = args["pageSize"], args["pageNumber"]
-            assert size <= 16
             chunk = live[(page - 1) * size : page * size]
             rows = [
                 {"id": i, "title": m.title, "createdAt": "2026-03-30T10:00:00Z"}
@@ -229,7 +235,7 @@ class FakeRecorder:
                 for i, m in chunk
             ]
             return self._tool(body, {"items": rows, "pagination": {"pageNumber": page}})
-        found = self.meetings.get(args["id"])
+        found = self.meetings.get(args["videoId"])
         assert found is None or found.collection is not None, "a personal recording was read"
         if found is None or found.deleted:
             return self._reply(

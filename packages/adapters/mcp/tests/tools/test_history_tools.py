@@ -49,6 +49,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.platform_names import KnownName
 from daimon.testing.factories import make_tenant
+from daimon.testing.recorder_tools import refused_arguments
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
@@ -590,6 +591,28 @@ def _called(result: dict[str, object]) -> httpx.Response:
     return httpx.Response(200, json={"jsonrpc": "2.0", "id": 2, "result": result})
 
 
+def _recorder(*replies: httpx.Response) -> tuple[list[httpx.Request], httpx.AsyncClient]:
+    """`_discord` for the recorder: a tool call whose arguments do not fit the tool's declared
+    schema is refused as the recorder's input validation does, and takes no reply."""
+    seen: list[httpx.Request] = []
+    queue = list(replies)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = json.loads(request.content)
+        if body.get("method") == "tools/call":
+            params = body["params"]
+            refused = refused_arguments(params["name"], params["arguments"])
+            if refused is not None:
+                result = {"isError": True, "content": [{"type": "text", "text": refused}]}
+                return httpx.Response(
+                    200, json={"jsonrpc": "2.0", "id": body["id"], "result": result}
+                )
+        return queue.pop(0)
+
+    return seen, httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+
 MEETING: dict[str, object] = {
     "id": "meeting-0001",
     "title": "Planning",
@@ -604,7 +627,7 @@ async def test_a_meeting_is_opened_at_the_recorder_as_the_person_and_anything_el
     recorder answers with it. Not found, a refused token (not tried again), a failure and a
     redirect (not followed) are no; an id that is not one, a token that is not a token and
     one past its expiry are no without a call."""
-    seen, client = _discord(
+    seen, client = _recorder(
         *_session(_called({"structuredContent": MEETING})),
         *_session(_called({"isError": True, "content": [{"type": "text", "text": "Not found"}]})),
         httpx.Response(401),
@@ -616,7 +639,7 @@ async def test_a_meeting_is_opened_at_the_recorder_as_the_person_and_anything_el
     assert {str(r.url) for r in seen} == {RECORDER_URL}
     assert all(r.headers["Authorization"] == f"Bearer {SIGNED.token}" for r in seen)
     called = json.loads(seen[2].content)
-    assert called["params"] == {"name": "get_meeting", "arguments": {"id": "meeting-0001"}}
+    assert called["params"] == {"name": "get_meeting", "arguments": {"videoId": "meeting-0001"}}
     assert seen[2].headers["Mcp-Session-Id"] == "s1"
     assert len(seen) == 3 + 3 + 1 + 3 + 3, "a refused token is not tried again"
     assert not await opens(SIGNED, "a meeting/../x")
@@ -653,9 +676,9 @@ async def test_only_the_recorder_s_answer_for_that_meeting_opens_it(
 ) -> None:
     """An answer that is not the documented meeting read of that id opens nothing, however
     it is shaped; the same answer for the meeting asked for does."""
-    _seen, client = _discord(*_session(_called(result)))
+    _seen, client = _recorder(*_session(_called(result)))
     assert not await _host.RecorderMeetings(client, clock=lambda: SENT)(SIGNED, "meeting-0001")
-    _seen, client = _discord(
+    _seen, client = _recorder(
         *_session(_called({"content": [{"type": "text", "text": json.dumps(MEETING)}]}))
     )
     assert await _host.RecorderMeetings(client, clock=lambda: SENT)(SIGNED, "meeting-0001")
@@ -665,7 +688,7 @@ async def test_a_token_that_expires_while_the_session_opens_is_not_sent_again() 
     """The expiry is checked before every request: a token that runs out after the session's
     first request is not put on the next, and the meeting is not opened."""
     times = iter([SENT, SIGNED.expires_at])
-    seen, client = _discord(*_session(_called({"structuredContent": MEETING})))
+    seen, client = _recorder(*_session(_called({"structuredContent": MEETING})))
     opens = _host.RecorderMeetings(client, clock=lambda: next(times, SIGNED.expires_at))
     assert not await opens(SIGNED, "meeting-0001")
     assert [json.loads(r.content)["method"] for r in seen] == ["initialize"]
@@ -685,7 +708,7 @@ async def test_a_token_that_expires_while_the_session_opens_is_not_sent_again() 
 async def test_a_person_s_recorder_token_goes_to_the_recorder_s_https_endpoint_alone(
     monkeypatch: pytest.MonkeyPatch, address: str
 ) -> None:
-    seen, client = _discord(*_session(_called({"structuredContent": MEETING})))
+    seen, client = _recorder(*_session(_called({"structuredContent": MEETING})))
     monkeypatch.setattr(_host, "RECORDER_URL", address)
     assert not await _host.RecorderMeetings(client, clock=lambda: SENT)(SIGNED, "meeting-0001")
     assert seen == []

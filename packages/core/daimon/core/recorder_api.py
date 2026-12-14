@@ -232,7 +232,7 @@ class Connection:
 
     async def get_meeting(self, meeting_id: str) -> Detail:
         """One meeting with its notes, transcript and people. `NotFound` when it is gone."""
-        answer = await self._tool(GET_MEETING, {"id": meeting_id}, missing_ok=True)
+        answer = await self._read_meeting(meeting_id)
         people: dict[str, str] = {}
         for raw in _items(answer.get("meetingParticipants")):
             person = _obj(raw)
@@ -267,8 +267,13 @@ class Connection:
         """Whether the recorder opens `meeting_id` to this session's caller now: only its
         documented answer for that meeting counts (`proves_meeting`). `NotFound` when it is
         gone; any other failure raises `RecorderError`."""
-        answer = await self._tool(GET_MEETING, {"id": meeting_id}, missing_ok=True)
+        answer = await self._read_meeting(meeting_id)
         return proves_meeting(answer, meeting_id)
+
+    async def _read_meeting(self, meeting_id: str) -> dict[str, Any]:
+        """The recorder's answer for one meeting: the one read of a meeting, which names it by
+        `videoId`, as the recorder's tool declares. `NotFound` when it is gone."""
+        return await self._tool(GET_MEETING, {"videoId": meeting_id}, missing_ok=True)
 
     async def _tool(
         self, name: str, arguments: Mapping[str, Any], *, missing_ok: bool = False
