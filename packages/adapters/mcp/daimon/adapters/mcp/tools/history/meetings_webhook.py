@@ -20,7 +20,10 @@ Answers:
 
 - 404: the workspace is unknown, the history search switch is not On for it, or it has no
   signing secret saved. The route is not there. The switch is read first, before the secret
-  and before the body.
+  and before the body. A secret saved that can't be opened (`space_keys.CopyKeyUnreadable`,
+  a wrong encryption key setting) answers the same, so no caller can tell it from none; it
+  is logged as an error for the operator. A delivery lost so is found again by the copy's
+  own listing once the sign-in can be opened (`meetings_source`).
 - 413: the body is over the size cap.
 - 401: the signature is missing or wrong, or the time is outside the window.
 - 204: every verified delivery, whether it was recorded, ignored, a replay, or not for a
@@ -43,6 +46,7 @@ from daimon.core.features.staged import switch_on
 from daimon.core.history_copy import RECORDER_KEY, held_collections
 from daimon.core.key_home import SavedKey, copy_key
 from daimon.core.stores.history import note_meeting_delivery
+from daimon.core.stores.space_keys import CopyKeyUnreadable
 from daimon.core.stores.tenants import get_tenant
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -115,12 +119,17 @@ async def _verified_workspace(runtime: McpRuntime, request: Request) -> uuid.UUI
 
 async def _signing_secret(runtime: McpRuntime, workspace: uuid.UUID) -> str | None:
     """The workspace's saved signing secret; None for an unknown workspace, one whose
-    history search switch is not On (read first), or one with no secret saved."""
+    history search switch is not On (read first), one with no secret saved, or one whose
+    saved secret can't be opened (logged as an error, answered as none)."""
     async with runtime.session_factory() as session:
         tenant = await get_tenant(session, workspace)
         if tenant is None or not await switch_on(session, tenant.id, "history_search"):
             return None
-        found = await copy_key(session, tenant.id, RECORDER_KEY)
+        try:
+            found = await copy_key(session, tenant.id, RECORDER_KEY)
+        except CopyKeyUnreadable:
+            log.error("history.meetings_webhook_secret_unreadable", tenant_id=str(tenant.id))
+            return None
     if not isinstance(found, SavedKey):
         return None
     secret = found.values.get("webhook_secret")

@@ -268,8 +268,10 @@ async def replace_key(
 async def copy_key(session: AsyncSession, tenant_id: uuid.UUID, name: str) -> SavedKey | NoKey:
     """The workspace's key `name` that the history copy holds (`integration_registry.
     COPY_KEYS`): read at the workspace's own address, for the workspace and nothing else,
-    whatever the switches. Never a call's key: no place reaches it. Only the history copy
-    worker and the meetings webhook call this (a contract test lists them)."""
+    whatever the switches. Never a call's key: no place reaches it. A key saved that can't
+    be opened raises `space_keys.CopyKeyUnreadable`, never `NoKey`, so a caller that removes
+    what the copy keeps on `NoKey` keeps it. Only the history copy worker, the meetings
+    webhook and the Drive copy's reader call this (a contract test lists them)."""
     from daimon.core.stores import space_keys
 
     found = await space_keys.read_copy_key(session, tenant_id=tenant_id, name=name)

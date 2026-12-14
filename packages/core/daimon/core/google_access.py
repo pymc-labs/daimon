@@ -125,6 +125,16 @@ def bound[T](
         return None
 
 
+def domains(tenant_id: uuid.UUID, *, delegation: Delegation) -> frozenset[str] | None:
+    """Workspace `tenant_id`'s company domains in the operator's binding, in lower case;
+    None when it has no binding. Raises when the binding can't be read, so a caller that
+    would remove something on None does nothing instead."""
+    entry = delegation().get(tenant_id)
+    if not isinstance(entry, GoogleDelegation) or not entry.domains:
+        return None
+    return frozenset(d.strip().lower() for d in entry.domains)
+
+
 def use_operator(source: Delegation) -> None:
     """Name where this process reads the operator's delegation, `Settings.google_delegation`:
     called at start by each process that acts in Google as a person for a seam whose
@@ -292,6 +302,7 @@ __all__ = [
     "PersonToken",
     "Use",
     "bound",
+    "domains",
     "forget",
     "operator",
     "own_token",

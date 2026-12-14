@@ -24,10 +24,11 @@ LinkedIn key for the company page: in the workspace's own Space, or in exactly o
 the key exists only because an admin connected LinkedIn.
 
 Drive files are copied, under the same switch, from the Drive folders some Space holds
-(`held_folders`), read as the workspace's one Drive reader (`drive_access`). No workspace
-has one yet, so nothing of Drive is read or kept. A stored Drive file is shown only after it
-is opened in Drive as the person it is shown for (`drive_person`, the person's own token
-through the workspace's Google binding).
+(`held_folders`), read as the workspace's one Drive reader (`drive_access`): the company user
+its Drive connection names (`DRIVE_KEY`), through the workspace's Google binding. Without
+the binding or the connection nothing of Drive is read or kept. A stored Drive file is
+shown only after it is opened in Drive as the person it is shown for (`drive_person`, the
+person's own token through the workspace's Google binding).
 
 A copied meeting the recorder lists a person among, from any copied collection, shows in
 that person's own place only after it is opened at the recorder as them
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Literal
@@ -71,6 +73,11 @@ recorder. Its values: `access_token`, `refresh_token`, `expires_at`, `token_url`
 `client_id`, and `webhook_secret` (the recorder's signing secret for this workspace's
 webhook). A person's own sign-in to the recorder is kept at the same target, in a row of
 theirs (`stores.space_keys.read_person_copy_key`)."""
+DRIVE_KEY = "drive"
+"""The copy key (`integration_registry.COPY_KEYS`) of the workspace's Drive connection, for
+the Drive copy. Its values: `account`, the id of the Daimon account of the workspace whose
+company email the copy reads Drive as (never an address), and `group`, the address of the
+workspace's all-staff group, or empty."""
 
 
 POSTS_UNIT: Final = "posts:company"
@@ -217,23 +224,76 @@ async def drive_access(
     worker (`history_sync.worker`) is the only caller, and calls it only while
     `history_search` is Report only or On and some Space holds a Drive folder.
 
+    The reader is the company user the workspace's Drive connection names (`DRIVE_KEY`, a
+    Daimon account of the workspace, never a typed address), read as through the workspace's
+    reader account with the read-only Drive scope (`google_access.person_token`). The
+    connection also names the all-staff group, which must be in one of the workspace's own
+    domains; the domains are the operator's (`Settings.google_delegation`).
+
     What each answer means, to the worker:
 
     - `DriveAccess`: a token to read the folders and their files as the reader, with the
       workspace's all-members group and its own domains, which decide the copy's grants.
-    - `"no_access"`: the workspace has no Drive reader. Nothing is read; the Drive copy
-      and its state are removed.
-    - `"sign_in"`: the workspace has a reader but no token can be had for it now (its
-      delegation was withdrawn, or the reader is suspended). Nothing is read; the copy is
-      kept, and each folder notes `sign_in` until a pass reads it again.
+    - `"no_access"`: the workspace has no Google binding or no Drive connection. Nothing
+      is read; the Drive copy and its state are removed.
+    - `"sign_in"`: the connection can't be used now: Google refused the grant (the reader's
+      delegation was withdrawn, or the named user is suspended), the named user has no
+      company email tie in a workspace domain, or the group is outside the workspace's
+      domains. Nothing is read; the copy is kept, and each folder notes `sign_in` until a
+      pass reads it again.
 
-    Raises when it cannot answer now (Google's token service is down): the worker then does
-    nothing of Drive for the workspace in that pass, and removes nothing.
+    Raises when it cannot answer now (the operator's binding can't be read, the saved
+    connection can't be opened, `space_keys.CopyKeyUnreadable`, or Google did not answer):
+    the worker then does nothing of Drive for the workspace in that pass, and removes
+    nothing. A connection that can't be opened is never read as none."""
+    domains = google_access.domains(tenant_id, delegation=google_access.operator)
+    if domains is None:
+        return "no_access"
+    found = await key_home.copy_key(session, tenant_id, DRIVE_KEY)
+    if not isinstance(found, key_home.SavedKey):
+        return "no_access"
+    reader, group = _drive_connection(found.values, domains)
+    if reader is None or group is None:
+        return "sign_in"
+    try:
+        token = await google_access.person_token(
+            session,
+            tenant_id=tenant_id,
+            account_id=reader,
+            use="read",
+            delegation=google_access.operator,
+        )
+    except google_access.NoToken as failed:
+        if not failed.refused:
+            raise
+        logger.info("history.drive_access_refused", code=failed.code)
+        return "sign_in"
+    if token == google_access.NOT_BOUND:
+        return "no_access"
+    if isinstance(token, str):
+        return "sign_in"
+    return DriveAccess(token.token, token.expires_at, group, tuple(sorted(domains)))
 
-    Every workspace answers `"no_access"` until Google sign-in for a workspace's reader
-    exists."""
-    del session, tenant_id
-    return "no_access"
+
+def _drive_connection(
+    values: Mapping[str, object], domains: frozenset[str]
+) -> tuple[uuid.UUID | None, str | None]:
+    """The Drive connection's company user (a Daimon account id) and all-staff group (in
+    lower case; empty when it names none). None for either when it can't be used: no
+    account id, or a group that isn't an address in one of the workspace's domains."""
+    account = values.get("account")
+    try:
+        reader = uuid.UUID(account) if isinstance(account, str) else None
+    except ValueError:
+        reader = None
+    group = values.get("group", "")
+    if not isinstance(group, str):
+        return reader, None
+    group = group.strip().lower()
+    if not group:
+        return reader, ""
+    name, at, domain = group.partition("@")
+    return reader, group if name and at and domain in domains else None
 
 
 @dataclass(frozen=True, slots=True)

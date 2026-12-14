@@ -121,6 +121,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
         assert name == "meetings"
         w.secret_reads += 1
         found = w.secrets[tenant_id]
+        if isinstance(found, Exception):
+            raise found
         if found is None:
             return NoKey()
         values = {} if found == "" else {"webhook_secret": found}
@@ -321,6 +323,41 @@ def test_the_route_is_not_there_without_a_saved_secret_or_a_workspace_or_the_swi
     world.switch = False
     assert _post(_app(world)) == 404
     assert world.calls == 0
+
+
+def test_a_saved_secret_that_cannot_be_opened_answers_as_none_and_is_logged(
+    world: _World,
+) -> None:
+    """A signing secret saved that can't be opened (a wrong encryption key setting) answers
+    unsigned and signed deliveries exactly as no secret does, so no caller can tell the two
+    apart; nothing is read or recorded, and the operator sees an error."""
+    client = _app(world)
+    unsigned = {"svix-signature": None}
+
+    def answers() -> list[tuple[int, str, str | None]]:
+        out: list[tuple[int, str, str | None]] = []
+        for headers in (unsigned, {}):
+            body = json.dumps(EVENT).encode()
+            sent = {"svix-id": "msg_1", "svix-timestamp": str(NOW),
+                    "svix-signature": _sign("msg_1", NOW, body), **headers}  # fmt: skip
+            response = client.post(
+                f"/webhooks/meetings?workspace={WORKSPACE}",
+                content=body,
+                headers={k: v for k, v in sent.items() if v is not None},
+            )
+            out.append((response.status_code, response.text, response.headers.get("content-type")))
+        return out
+
+    world.secrets[WORKSPACE] = None
+    absent = answers()
+    world.secrets[WORKSPACE] = space_keys.CopyKeyUnreadable("meetings")
+    with structlog.testing.capture_logs() as logs:
+        unreadable = answers()
+    assert unreadable == absent and [a[0] for a in absent] == [404, 404]
+    assert world.calls == 0 and world.noted == []
+    assert [(e["event"], e["log_level"]) for e in logs] == [
+        ("history.meetings_webhook_secret_unreadable", "error")
+    ] * 2
 
 
 def test_with_the_switch_off_every_delivery_is_404_before_the_secret_or_the_body(

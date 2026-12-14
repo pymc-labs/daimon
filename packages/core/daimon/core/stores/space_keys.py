@@ -88,6 +88,15 @@ class UnknownIntegration(ValueError):
         super().__init__("no built-in integration has that name")
 
 
+class CopyKeyUnreadable(Exception):
+    """A key the history copy holds is saved but can't be opened: no encryption key is set,
+    none of them opens it, or it is not one JSON object. Never read as no key, so nothing
+    the copy keeps is removed for a wrong encryption key setting."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"the history copy's saved key {name!r} can't be opened")
+
+
 def integration_target(integration: str) -> str:
     """The one address a registered integration's key is kept at, exactly
     `daimon:integration/<key>`; raises `UnknownIntegration` for any other name."""
@@ -404,11 +413,8 @@ async def read_copy_key(
     session: AsyncSession, *, tenant_id: uuid.UUID, name: str
 ) -> tuple[Mapping[str, Any], str] | None:
     """The workspace's key `name` that the history copy holds, opened, with its version;
-    None when none is saved or it can't be opened."""
+    None when none is saved. `CopyKeyUnreadable` when one is saved and can't be opened."""
     target = copy_key_target(name)
-    cipher = _cipher(session)
-    if cipher is None:
-        return None
     row = (
         await session.execute(
             select(
@@ -421,11 +427,15 @@ async def read_copy_key(
     if row is None:
         return None
     version = f"{row.id}@{row.updated_at.isoformat()}"
+    cipher = _cipher(session)
+    if cipher is None:
+        log.warning("space_keys.unreadable", version=version, reason="no_encryption_key")
+        raise CopyKeyUnreadable(name)
     try:
         return _key_values(cipher, row.encrypted_token), version
     except (InvalidToken, ValueError):
         log.warning("space_keys.unreadable", version=version)
-        return None
+        raise CopyKeyUnreadable(name) from None
 
 
 async def replace_copy_key(
@@ -767,6 +777,7 @@ def _agent_beside(space_id: uuid.UUID) -> ColumnElement[uuid.UUID]:
 
 
 __all__ = [
+    "CopyKeyUnreadable",
     "PersonCopyKey",
     "UnknownIntegration",
     "claim_person_copy_key",

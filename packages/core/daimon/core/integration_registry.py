@@ -376,9 +376,11 @@ REGISTRY: Final[tuple[Integration, ...]] = (
     Integration("spend", tools=frozenset({"spend_report", "spend_keys"})),
 )
 BY_KEY: Final[Mapping[str, Integration]] = MappingProxyType({i.key: i for i in REGISTRY})
-COPY_KEYS: Final[frozenset[str]] = frozenset({"meetings"})
+COPY_KEYS: Final[frozenset[str]] = frozenset({"meetings", "drive"})
 """Keys the history copy holds for a whole workspace, never for a call: `meetings`, the
-workspace's sign-in to the meeting recorder with its webhook signing secret. Each is kept at
+workspace's sign-in to the meeting recorder with its webhook signing secret, and `drive`,
+the workspace's Drive connection (the company user the Drive copy reads as, and the
+all-staff group). Each is kept at
 an integration's address (`daimon:integration/<key>`), so every tool server's read, mirror
 and renewal leaves it out, but none is an integration: no Space attaches it, no tool lists
 or calls with it, and a call's key read never reaches it (`stores.space_keys` refuses the

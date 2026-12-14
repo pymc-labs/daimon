@@ -1,14 +1,14 @@
 """The Drive pass and Drive's client, against the real history store as the worker's own
 login, and a fake Drive at the HTTP boundary (`httpx.MockTransport`). The pass is given its
-reader; the worker reads it through `history_copy.drive_access`, which answers "no access"
-for every workspace until Google sign-in for a reader exists. Nothing waits; the clock is
-injected."""
+reader; the worker reads it through `history_copy.drive_access` (its answers are tested in
+`packages/core/tests/test_google_access.py`). Nothing waits; the clock is injected."""
 
 from __future__ import annotations
 
 # pyright: reportPrivateUsage=false
 import ast
 import asyncio
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from daimon.adapters.history_sync import drive_api as drive_api_module
 from daimon.adapters.history_sync import drive_source as drive_source_module
 from daimon.adapters.history_sync import worker as worker_module
@@ -30,12 +31,22 @@ from daimon.adapters.history_sync.drive_source import (
     copy_drive,
 )
 from daimon.adapters.history_sync.store import DRIVE, Writer, doc_parts
-from daimon.core import spaces
+from daimon.core import google_access, spaces
+from daimon.core._models import AgentMcpCredential
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.history_copy import DriveAccess, DriveAccessMissing, held_folders
+from daimon.core.config import GoogleDelegation
+from daimon.core.history_copy import (
+    DRIVE_KEY,
+    DriveAccess,
+    DriveAccessMissing,
+    drive_access,
+    held_folders,
+)
+from daimon.core.stores import space_keys
 from daimon.core.stores.access_policy import set_access_policy
-from sqlalchemy import text
+from sqlalchemy import text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 from . import test_history_sync as chat
 from .test_history_sync import DRIVE as MIGRATION
@@ -48,6 +59,7 @@ ROOT, ROOT2, SUB, AWAY = "rootfolder01", "rootfolder02", "subfolder001", "awayfo
 DOC, SHEET, NOTE, PDF, DOC2 = "docfile00001", "sheetfile001", "notefile0001", "pdffile00001", "docfile00002"  # fmt: skip
 GDOC = "application/vnd.google-apps.document"
 ANA = "email::ana@example.test"
+READER = "drive-reader@example-project.iam.gserviceaccount.com"
 
 
 def entry(
@@ -787,6 +799,61 @@ async def test_drive_is_read_only_while_history_search_is_report_only_or_on(
     await world.switch("history_search", "on")
     await world.worker(at=NOW + 2 * RELIST_AFTER, drive=_api(fake)).pass_once()
     assert len(fake.calls) == calls and await _files(world) == {}
+
+
+@pytest.mark.parametrize("stored", ["another-encryption-key", "not-one-object", "none"])
+async def test_a_saved_connection_that_cannot_be_opened_keeps_the_copy(
+    world: World, monkeypatch: pytest.MonkeyPatch, stored: str
+) -> None:
+    """The worker's own reader (`history_copy.drive_access`), with the workspace bound: a
+    Drive connection saved that can't be opened, by another encryption key or as something
+    other than one JSON object, raises, so the pass keeps every file and the folders' sync
+    state as they were. With none saved, the copy is removed, as for no access."""
+    monkeypatch.setattr(worker_module, "held_folders", _held(ROOT))
+    await world.switch("spaces", "on")
+    await world.switch("history_search", "on")
+    fake = FakeDrive()
+    await world.worker(at=NOW, drive=_api(fake), reader=_Reader()).pass_once()
+    assert len(await _files(world)) == 5
+    synced = "SELECT unit, complete_at, note FROM {s}.passes WHERE origin = 'drive' ORDER BY unit"
+    before = await world.rows(synced)
+
+    key = Fernet.generate_key().decode()
+    if stored != "none":
+        async with world.sessions.begin() as s:
+            s.info["crypto_keys"] = (key,)
+            await space_keys.save_copy_key(
+                s, tenant_id=world.tenant_id, name=DRIVE_KEY, values={"account": str(uuid.uuid4())}
+            )
+            if stored == "not-one-object":
+                await s.execute(
+                    update(AgentMcpCredential)
+                    .where(AgentMcpCredential.tenant_id == world.tenant_id)
+                    .values(encrypted_token=Fernet(key).encrypt(b'["a list"]'))
+                )
+    opens_with = Fernet.generate_key().decode() if stored == "another-encryption-key" else key
+    bound = {world.tenant_id: GoogleDelegation(reader=READER, domains=("example.test",))}
+    monkeypatch.setattr(google_access, "_operator", [lambda: bound])
+
+    async def reader(session: AsyncSession, tenant_id: uuid.UUID) -> object:
+        session.info["crypto_keys"] = (opens_with,)
+        return await drive_access(session, tenant_id)
+
+    with capture_logs() as logs:
+        await world.worker(at=NOW + RELIST_AFTER, drive=_api(fake), reader=reader).pass_once()  # type: ignore[arg-type]
+    if stored == "none":
+        assert await _files(world) == {} and await world.rows(synced) == []
+        return
+    assert len(await _files(world)) == 5 and await world.rows(synced) == before
+    failed = [e for e in logs if e["event"] == "history_sync.pass_failed"]
+    assert [e["err_type"] for e in failed] == ["CopyKeyUnreadable"]
+
+
+def _held(*folders: str) -> Callable[..., Any]:
+    async def held(*_args: Any) -> frozenset[str]:
+        return frozenset(folders)
+
+    return held
 
 
 async def test_the_folders_are_those_the_spaces_hold_with_well_formed_ids(world: World) -> None:
