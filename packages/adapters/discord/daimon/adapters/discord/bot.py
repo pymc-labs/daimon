@@ -694,14 +694,13 @@ def _private_offer_for(
     question: str,
     unprompted: bool,
 ) -> PrivateOffer | None:
-    """The Private answer this turn may offer its asker (`audience_hold` `on` or `shadow`).
+    """The Private answer this turn may offer its asker, in any `audience_hold` mode: a
+    tool may hold content back from the asker in any room (`show_private_offer` decides).
 
     A person's message earns one: a mention, or a follow-up in a thread the bot follows
     (`unprompted`; participation takes people's messages only). An unprompted message
     by a bot never does. Timers, watches and routines do not start turns here.
     """
-    if admission.audience_mode not in ("on", "shadow"):
-        return None
     if unprompted and message.author.bot:
         return None
     from daimon.adapters.discord.private_answer import PrivateOffer

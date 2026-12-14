@@ -1,17 +1,19 @@
-"""The Private answer button in a room that people outside the team can see.
+"""The private conversation button under an answer that left something out for its asker.
 
 `audience_hold` mode `on` gives a contained room answers with internal sources left
 out. An internal asker there gets this offer under the answer, or after the refusal
-of an answer the room's new audience stopped (gate A). A press asks the same question
-again as a new DM turn of the asker (BUILD-PLAN C4): no source, no room history,
-memory read-only, nothing posted in the room. The room tells only the asker
-"Sent to your DMs".
+of an answer the room's new audience stopped (gate A). An asker a tool held content back
+from (`private_answer.content_withheld`) gets it under the answer too, with its own line,
+whatever the mode and the room's facts. The button is the one rule's
+(`private_answer.held_back_offer`). A press asks the same question again as a new DM turn
+of the asker: no source, no room history, memory read-only, nothing posted in the room.
+The room tells only the asker "Sent to your DMs".
 
 The offer lives in this process for an hour (`PrivateOffers`). The custom_id names a
 token only; a press is decided for the presser's live standing, the room's live facts
 and the server's DM setting. An offer the press would certainly refuse as things stand
-(DMs off, or an agent that never DMs) is not shown. Mode `shadow` logs `private_offer`
-and shows nothing; mode `off` never reaches this module.
+(DMs off, or an agent that never DMs) is not shown. For a contained room, mode `shadow`
+logs `private_offer` and shows nothing, and mode `off` shows nothing.
 
 Template-disjointness: `pva:` must not overlap `tho:`, `mfb:`, `ztc:`, `sup:` or the
 wizard's `wz:`; discord.py fires every registered template that fullmatches.
@@ -24,7 +26,7 @@ import re
 import secrets
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Self, cast
 
 import structlog
@@ -34,10 +36,16 @@ from daimon.adapters.discord.card import card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import member_role_ids
 from daimon.core.authz import AgentRef
 from daimon.core.private_answer import (
+    IN_DM,
+    WITHHELD_LINE,
+    OfferReason,
     PrivateAnswerRefusal,
+    held_back_offer,
     offer_private_answer,
+    offer_settings,
     private_answer_refusal,
     read_mode,
+    withheld_answer_refusal,
 )
 
 import discord
@@ -46,7 +54,8 @@ from discord.ext import commands
 _log = structlog.get_logger(__name__)
 
 CUSTOM_ID_TEMPLATE: Final[str] = r"pva:(?P<token>[0-9a-f]{16})"
-BUTTON_LABEL: Final[str] = "Private answer (only me)"
+#: The one rule's button for Discord: its press starts a DM conversation.
+BUTTON_LABEL: Final[str] = (held_back_offer("discord") or IN_DM).label
 #: Under an answer given with internal sources left out.
 OFFER_AFTER_ANSWER: Final[str] = (
     "Internal sources left out: people outside the team can see this room."
@@ -103,6 +112,8 @@ class PrivateOffer:
     question: str
     role_ids: tuple[str, ...] | None = None
     thread_id: str | None = None
+    reason: OfferReason = "contained"
+    """Why the room offered it; set when the offer is shown."""
 
 
 class PrivateOffers:
@@ -141,37 +152,40 @@ async def show_private_offer(
     """Post the offer card when the room, the mode and the asker call for it.
 
     `send` posts into the turn's thread (or its channel); `refused` picks the line
-    for an answer gate A stopped. The mode is read again here: a server switched to
-    `off` during the turn shows nothing, and one switched to `shadow` logs
-    `private_offer` and posts nothing. Never raises: the offer is extra to the turn.
+    for an answer gate A stopped. The mode and the `history_search` switch are read again
+    here, in one read (`offer_settings`): a server switched to `off` during the turn shows
+    no contained-room offer, and one switched to `shadow` logs `private_offer` and posts
+    nothing for it. Never raises: the offer is extra to the turn.
     """
     try:
         offers = _offers(bot)
         if offers is None:
             return False
         async with bot.runtime.sessionmaker() as session:
-            # The mode now, not the one the turn was admitted in: it may have changed.
-            mode = await read_mode(session, tenant_id=offer.tenant_id, channel_id=offer.channel_id)
-            show = await offer_private_answer(
+            # The settings now, not the ones the turn was admitted in: they may have changed.
+            settings = await offer_settings(
+                session, tenant_id=offer.tenant_id, channel_id=offer.channel_id
+            )
+            reason = await offer_private_answer(
                 session,
                 tenant_id=offer.tenant_id,
                 user_id=str(offer.asker_id),
                 channel_id=offer.channel_id,
                 thread_id=offer.thread_id,
-                mode=mode,
+                settings=settings,
                 agent=offer.agent,
                 agent_ref=offer.agent_ref,
                 event_role_ids=offer.role_ids,
                 resolver=bot.runtime.turn_deps.membership_resolver,
             )
-        if not show:
+        if reason is None:
             return False
-        line = OFFER_AFTER_REFUSAL if refused else OFFER_AFTER_ANSWER
-        card = card_view(
-            line,
-            controls=card_rows([PrivateAnswerButton(token=offers.add(offer))]),
-            timeout=None,
-        )
+        if refused:
+            line = OFFER_AFTER_REFUSAL
+        else:
+            line = WITHHELD_LINE if reason == "withheld" else OFFER_AFTER_ANSWER
+        token = offers.add(replace(offer, reason=reason))
+        card = card_view(line, controls=card_rows([PrivateAnswerButton(token=token)]), timeout=None)
         await send(card)
         return True
     except Exception as err:  # the offer is best effort; the turn already ended
@@ -240,17 +254,20 @@ async def press_private_answer(interaction: discord.Interaction[commands.Bot], t
     await interaction.response.defer(ephemeral=True, thinking=True)
     runtime = bot.runtime
     async with runtime.sessionmaker() as session:
-        mode = await read_mode(session, tenant_id=offer.tenant_id, channel_id=offer.channel_id)
-        refusal = await private_answer_refusal(
-            session,
-            tenant_id=offer.tenant_id,
-            user_id=str(user.id),
-            channel_id=offer.channel_id,
-            thread_id=offer.thread_id,
-            mode=mode,
-            event_role_ids=member_role_ids(user) if isinstance(user, discord.Member) else None,
-            resolver=runtime.turn_deps.membership_resolver,
-        )
+        if offer.reason == "withheld":
+            refusal = await withheld_answer_refusal(session, tenant_id=offer.tenant_id)
+        else:
+            mode = await read_mode(session, tenant_id=offer.tenant_id, channel_id=offer.channel_id)
+            refusal = await private_answer_refusal(
+                session,
+                tenant_id=offer.tenant_id,
+                user_id=str(user.id),
+                channel_id=offer.channel_id,
+                thread_id=offer.thread_id,
+                mode=mode,
+                event_role_ids=member_role_ids(user) if isinstance(user, discord.Member) else None,
+                resolver=runtime.turn_deps.membership_resolver,
+            )
     if refusal is not None:
         _log.info("private_answer.refused", reason=refusal, tenant_id=str(offer.tenant_id))
         await _tell(interaction, REFUSALS[refusal])

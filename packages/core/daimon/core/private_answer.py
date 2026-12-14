@@ -18,17 +18,27 @@ Both read the room once a republish of the server's facts is over (`settled_audi
 The wait commits the caller's session, which must hold only reads.
 
 A tool that held content back from a place for its asker says so (`record_withheld`), and
-the offer then shows in that room too, contained or not (`content_withheld`). Nothing is
-kept until the history build sets the log (`WITHHELD`), and only while the workspace's
-`history_search` switch is On.
+the offer then shows in that room too, with its own line, whatever the `audience_hold` mode
+and whatever the room's stored facts say: what was held back is the asker's own, and the
+press only asks their own question again in their own DM. The history store keeps the note
+(`WITHHELD`), only while the workspace's `history_search` switch is On, and only on a chat
+app with an offer (`held_back_offer`). The offer reads both settings in one read
+(`offer_settings`); with both Off it reads nothing else.
+
+One rule says what the offer is on each chat app (`held_back_offer`): "Private answer (only
+me)" where the chat app can answer the asker alone where they asked, else "Start private
+conversation (in DM)", which asks the same question again as a new DM turn. No chat app
+answers a turn to the asker alone in place yet (`ANSWERS_IN_PLACE`); Discord starts the DM
+conversation. Slack and Teams have no offer (`NO_OFFER`; the reasons are in the parity test).
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 import structlog
 from daimon.core.authz import Action, AgentRef, authorize, build_subject
@@ -36,12 +46,14 @@ from daimon.core.channel_audience import (
     AudienceMode,
     audience_mode,
     log_shadow,
+    mode_of,
     requester_standing,
     settled_audience,
 )
-from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.features.snapshot import FeaturePlace, features_in
 from daimon.core.features.staged import switch_on
 from daimon.core.membership import MembershipResolver
+from daimon.core.stores import history
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.turn_hold import RequesterOrg
@@ -75,16 +87,98 @@ class WithheldLog(Protocol):
         ...
 
 
-WITHHELD: WithheldLog | None = None
-"""The history build's log; None keeps nothing and offers as before."""
+@dataclass(frozen=True)
+class HeldBackOffer:
+    """What a room shows its asker when an answer left something out for them."""
+
+    label: str
+    """The button."""
+    in_place: bool
+    """The press answers the asker alone where they asked; else it starts a DM conversation."""
+
+
+ONLY_ME: Final = HeldBackOffer("Private answer (only me)", in_place=True)
+IN_DM: Final = HeldBackOffer("Start private conversation (in DM)", in_place=False)
+WITHHELD_LINE: Final = "Some of the answer was left out because other people can read this room."
+"""The offer's line for content held back from a room anyone may be in."""
+
+ANSWERS_IN_PLACE: Final[frozenset[str]] = frozenset()
+"""Chat apps that can answer a turn to its asker alone where they asked: none yet. A
+Discord ephemeral follow-up or a Slack ephemeral message would need a turn output that
+posts privately, which no adapter has."""
+STARTS_IN_DM: Final[frozenset[str]] = frozenset({"discord"})
+"""Chat apps whose press asks the same question again as a new DM turn of the asker."""
+NO_OFFER: Final[frozenset[str]] = frozenset({"slack", "teams"})
+"""Chat apps with no offer: a deliberate gap, each with its reason in
+`tests/parity/test_held_back_offer_gaps.py`. Slack's tools are not placed, so nothing is held
+back there; Teams has no offer card or DM start."""
+
+
+def held_back_offer(platform: str) -> HeldBackOffer | None:
+    """The one rule for what a room offers on `platform` when an answer left something out
+    for its asker; None where no offer can be made (`NO_OFFER`)."""
+    if platform in ANSWERS_IN_PLACE:
+        return ONLY_ME
+    if platform in STARTS_IN_DM:
+        return IN_DM
+    return None
+
+
+_PERSON_KEYS: Final[Mapping[str, str]] = MappingProxyType({"discord": "discord::"})
+"""How the history store names a chat app's user, as erasure finds them there."""
+
+
+class HistoryNotes:
+    """`WithheldLog` in the history store (`history.note_withheld`): a note says where and
+    for whom, never what. A note gives an offer only within the hour, and only once. The
+    hour bounds the offer, not storage: older notes are deleted the next time a note is
+    written for the workspace or that note is taken, so an abandoned note stays until then,
+    also after `history_search` is turned off. Erasure removes a person's notes."""
+
+    def __init__(self, schema: str | None = None) -> None:
+        self.schema = schema
+        """The store's schema; None is the history store's own."""
+
+    async def record(self, session: AsyncSession, note: Withheld) -> None:
+        prefix = _PERSON_KEYS.get(note.platform)
+        if prefix is None:
+            return
+        await history.note_withheld(
+            session,
+            tenant_id=note.tenant_id,
+            room=f"{note.platform}:{note.room_id}",
+            asker=prefix + note.asker_user_id,
+            schema=self.schema,
+        )
+
+    async def withheld(self, session: AsyncSession, note: Withheld) -> bool:
+        """Takes the note and commits: the offer's session holds only reads."""
+        prefix = _PERSON_KEYS.get(note.platform)
+        if prefix is None:
+            return False
+        taken = await history.take_withheld(
+            session,
+            tenant_id=note.tenant_id,
+            room=f"{note.platform}:{note.room_id}",
+            asker=prefix + note.asker_user_id,
+            schema=self.schema,
+        )
+        await session.commit()
+        return taken
+
+
+WITHHELD: WithheldLog | None = HistoryNotes()
+"""Where tools' withholdings are kept; None keeps nothing."""
 
 
 async def record_withheld(session: AsyncSession, place: CallPlace) -> bool:
     """A tool held content back from `place` for its asker. True when it was kept: a log
-    is set, the workspace's `history_search` switch is On and the place is a known room
-    with a known asker."""
+    is set, the place is a known room with a known asker on a chat app with an offer
+    (`held_back_offer`), and the workspace's `history_search` switch is On."""
     room = place.speaks_in
     if WITHHELD is None or not place.known or room is None or place.asker_user_id is None:
+        return False
+    if held_back_offer(place.platform) is None:
         return False
     if not await switch_on(session, place.tenant_id, "history_search"):
         return False
@@ -93,13 +187,49 @@ async def record_withheld(session: AsyncSession, place: CallPlace) -> bool:
     return True
 
 
-async def content_withheld(session: AsyncSession, note: Withheld) -> bool:
-    """Whether a tool held content back there for that asker. False with no log set or
-    with the `history_search` switch not On."""
-    if WITHHELD is None or not await switch_on(session, note.tenant_id, "history_search"):
+async def content_withheld(
+    session: AsyncSession, note: Withheld, *, history_search: bool | None = None
+) -> bool:
+    """Whether a tool held content back there for that asker; the note is taken, and the
+    session committed. False with no log set or with the `history_search` switch not On;
+    `history_search` is the switch when the caller already read it."""
+    if WITHHELD is None:
+        return False
+    if history_search is None:
+        history_search = await switch_on(session, note.tenant_id, "history_search")
+    if not history_search:
         return False
     return await WITHHELD.withheld(session, note)
 
+
+@dataclass(frozen=True)
+class OfferSettings:
+    """The two settings the offer after a room turn depends on."""
+
+    mode: AudienceMode
+    """The server's `audience_hold` mode."""
+    history_search: bool
+    """Whether the workspace's `history_search` switch is On."""
+
+
+async def offer_settings(
+    session: AsyncSession, *, tenant_id: uuid.UUID, channel_id: str
+) -> OfferSettings:
+    """The `audience_hold` mode and the `history_search` switch at a Discord room, in one
+    read. Both have only deployment and workspace tiers, so the room changes neither."""
+    found = await features_in(
+        session,
+        None,
+        FeaturePlace(tenant_id, "discord", channel_id),
+        ("audience_hold", "history_search"),
+    )
+    return OfferSettings(
+        mode_of(found["audience_hold"].value), found["history_search"].value == "on"
+    )
+
+
+OfferReason = Literal["contained", "withheld"]
+"""Why a room offers: people outside the team can see it, or a tool held content back."""
 
 OfferSkip = Literal["dms_off", "agent_no_dms"]
 """Why an offer the press would refuse is not shown: DMs are off on the server, or the
@@ -117,22 +247,33 @@ async def offer_private_answer(
     user_id: str,
     channel_id: str,
     thread_id: str | None,
-    mode: AudienceMode,
+    settings: OfferSettings,
     agent: str | None,
     agent_ref: AgentRef,
     event_role_ids: Collection[str] | None = None,
     resolver: MembershipResolver | None = None,
-) -> bool:
-    """Whether the room shows the Private answer offer to `user_id` (Discord only).
+) -> OfferReason | None:
+    """Why the room shows the Private answer offer to `user_id` (Discord only); None when it
+    does not. `settings` come from `offer_settings`.
 
-    True in mode `on` for a room that is not narrow and is contained or had content held
-    back from this asker (`content_withheld`), when the asker holds an internal role and
-    the press would not certainly be refused (`offer_skip`, with the agent as its rules
-    name it, `agent_ref`). Mode `shadow` logs `private_offer` where `on` would show it,
-    and returns False. Mode `off` reads nothing.
+    "withheld" when a tool held content back from this asker there (`content_withheld`,
+    whose note this takes): in every mode and whatever the room's facts, so Report only
+    changes nothing a person sees. "contained" in mode `on` for a contained room that is
+    not narrow, when the asker holds an internal role. Either only when the press would not
+    certainly be refused (`offer_skip`, with the agent as its rules name it, `agent_ref`).
+    Mode `shadow` logs `private_offer` where `on` would offer for a contained room, and
+    offers nothing for it. With both settings Off this reads nothing.
     """
+    mode = settings.mode
+    note = Withheld(tenant_id, "discord", thread_id or channel_id, user_id)
+    if await content_withheld(session, note, history_search=settings.history_search):
+        return (
+            "withheld"
+            if await _may_offer(session, tenant_id, user_id, channel_id, agent, agent_ref)
+            else None
+        )
     if mode == "off":
-        return False
+        return None
     audience = await settled_audience(
         session,
         tenant_id=tenant_id,
@@ -143,12 +284,8 @@ async def offer_private_answer(
         wait=True,
     )
     facts = audience if mode == "on" else audience.shadow
-    if facts is None or facts.narrow:
-        return False
-    if not facts.contained and not await content_withheld(
-        session, Withheld(tenant_id, "discord", thread_id or channel_id, user_id)
-    ):
-        return False
+    if facts is None or facts.narrow or not facts.contained:
+        return None
     standing = await requester_standing(
         session,
         tenant_id=tenant_id,
@@ -160,7 +297,30 @@ async def offer_private_answer(
         mode="on",
     )
     if standing is not RequesterOrg.HOST:
-        return False
+        return None
+    if not await _may_offer(session, tenant_id, user_id, channel_id, agent, agent_ref):
+        return None
+    if mode == "shadow":
+        log_shadow(
+            "private_offer",
+            tenant_id=tenant_id,
+            channel_id=channel_id,
+            agent=agent,
+            reason="room_contained",
+        )
+        return None
+    return "contained"
+
+
+async def _may_offer(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    user_id: str,
+    channel_id: str,
+    agent: str | None,
+    agent_ref: AgentRef,
+) -> bool:
+    """Whether the press may pass as things stand; a skip is logged with its reason."""
     skip = await offer_skip(session, tenant_id=tenant_id, user_id=user_id, agent=agent_ref)
     if skip is not None:
         _log.info(
@@ -170,17 +330,7 @@ async def offer_private_answer(
             agent=agent,
             reason=skip,
         )
-        return False
-    if mode == "shadow":
-        log_shadow(
-            "private_offer",
-            tenant_id=tenant_id,
-            channel_id=channel_id,
-            agent=agent,
-            reason="room_contained",
-        )
-        return False
-    return True
+    return skip is None
 
 
 async def offer_skip(
@@ -249,6 +399,19 @@ async def private_answer_refusal(
     return None
 
 
+async def withheld_answer_refusal(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> PrivateAnswerRefusal | None:
+    """Why a press of an offer made for content held back cannot start the DM conversation now;
+    None when it can. The workspace's `history_search` switch must still be On and the
+    server must allow DMs; the DM start then checks the person as any DM does."""
+    if not await switch_on(session, tenant_id, "history_search"):
+        return "unavailable"
+    if not await dm_enabled(session, tenant_id=tenant_id):
+        return "dms_off"
+    return None
+
+
 async def read_mode(
     session: AsyncSession, *, tenant_id: uuid.UUID, channel_id: str
 ) -> AudienceMode:
@@ -257,15 +420,28 @@ async def read_mode(
 
 
 __all__ = [
+    "ANSWERS_IN_PLACE",
+    "IN_DM",
+    "NO_OFFER",
+    "ONLY_ME",
+    "STARTS_IN_DM",
     "WITHHELD",
+    "WITHHELD_LINE",
+    "HeldBackOffer",
+    "HistoryNotes",
+    "OfferSettings",
+    "OfferReason",
     "OfferSkip",
     "PrivateAnswerRefusal",
     "Withheld",
     "WithheldLog",
     "content_withheld",
+    "held_back_offer",
     "record_withheld",
     "offer_skip",
     "offer_private_answer",
+    "offer_settings",
     "private_answer_refusal",
     "read_mode",
+    "withheld_answer_refusal",
 ]

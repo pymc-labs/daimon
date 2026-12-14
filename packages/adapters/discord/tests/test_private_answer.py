@@ -1,6 +1,8 @@
-"""The Private answer button in a contained room (`audience_hold` mode `on`, E3).
+"""The private conversation button under an answer that left something out for its asker.
 
-The offer card shows to an internal asker only. A press is checked again and answered
+In a contained room (`audience_hold` mode `on`, E3) the offer card shows to an internal
+asker only. Where a tool held content back from the asker, it shows in any room and mode,
+with its own line, and its press is checked by the `history_search` switch and the DMs. A press is checked again and answered
 privately: someone else, an outsider, DMs off, a closed DM. A press that passes starts
 a new DM turn with the question and tells only the asker "Sent to your DMs". Nothing
 private is ever posted in the room. Ids are fictional. Mode `on` is faked because the
@@ -44,19 +46,24 @@ from daimon.adapters.discord.private_answer import (
 )
 from daimon.adapters.discord.thread_handoff import HandOverButton
 from daimon.adapters.discord.thread_handoff import build_custom_id as handover_id
+from daimon.core import private_answer as core_offer
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.authz import AgentRef, Subject
+from daimon.core.call_place import CallPlace
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.discord_card import component_text
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_tenant
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from .harness import make_bot
@@ -83,6 +90,12 @@ def _mode_table(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("daimon.core.channel_audience.audience_mode", mode)
     monkeypatch.setattr("daimon.core.private_answer.audience_mode", mode)
+
+    def mode_of(_value: str) -> str:
+        return _MODE["value"]
+
+    # The offer reads the mode with the `history_search` switch, in one read.
+    monkeypatch.setattr("daimon.core.private_answer.mode_of", mode_of)
 
 
 async def _tenant(
@@ -198,7 +211,7 @@ async def test_the_offer_card_shows_for_an_internal_asker_only_and_never_in_shad
     (row,) = (item for item in container.children if isinstance(item, discord.ui.ActionRow))
     (button,) = row.children
     assert isinstance(button, PrivateAnswerButton)
-    assert button.item.label == "Private answer (only me)"
+    assert button.item.label == "Start private conversation (in DM)"
     assert PrivateAnswerButton.__discord_ui_compiled_template__.fullmatch(button.custom_id)
 
     send.reset_mock()
@@ -291,6 +304,113 @@ async def test_no_offer_card_where_dms_are_off(
     assert [e["reason"] for e in logs if e["event"] == "audience.private_offer_skipped"] == [
         "dms_off"
     ]
+
+
+async def test_content_held_back_offers_a_private_session_in_any_room_and_its_press_starts_it(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A history read held something back from the asker in an open room, with rooms with
+    outside people off: the card says so in one line, with the one rule's button, once.
+    The press, by an asker with no internal role, starts the DM conversation with the question;
+    with the switch turned off since, it is refused privately."""
+    tenant_id = await _tenant(db_session_factory, "720000958")
+    async with db_session_factory.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="history_search",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+        await publish_facts(
+            session,
+            tenant_id=tenant_id,
+            rooms={r: StoredRoom(RoomFacts(contained=False, narrow=False)) for r in (ROOM, THREAD)},
+            now=datetime.now(UTC),
+            fresh_until=datetime.now(UTC) + timedelta(hours=1),
+        )
+    notes = _Notes()
+    monkeypatch.setattr(core_offer, "WITHHELD", notes)
+    _MODE["value"] = "off"
+    there = CallPlace(tenant_id, "turn", "discord", "channel", None, str(ASKER), ROOM, THREAD)
+    async with db_session_factory() as session:
+        assert await core_offer.record_withheld(session, there)
+    bot, cog = _world(db_session_factory)
+    fakes = _admitted(monkeypatch, cog)
+    send = AsyncMock()
+    offer = _offer(tenant_id, roles=(OTHER_ROLE,))
+
+    assert await show_private_offer(bot, offer, send=send, refused=False)
+    assert not await show_private_offer(bot, offer, send=send, refused=False), "one offer"
+    (card,) = send.await_args.args
+    assert component_text(card.to_components()) == [core_offer.WITHHELD_LINE]
+    (container,) = card.children
+    (row,) = (item for item in container.children if isinstance(item, discord.ui.ActionRow))
+    (button,) = row.children
+    assert button.item.label == "Start private conversation (in DM)"
+
+    interaction = _interaction(bot, _member(ASKER, OTHER_ROLE))
+    await press_private_answer(interaction, button.token)
+    assert _told(interaction) == [(SENT, True)]
+    request, _conversation, _batch = fakes["turn"].await_args.args
+    assert request.content == QUESTION, "the same question, not retyped"
+    interaction.channel.send.assert_not_awaited()
+
+    async with db_session_factory.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=tenant_id,
+            target=FeatureTarget("workspace"),
+            key="history_search",
+            value="off",
+            set_by=None,
+            surface="cli",
+        )
+    again = _interaction(bot, _member(ASKER, OTHER_ROLE))
+    await press_private_answer(again, button.token)
+    assert _told(again) == [(REFUSALS["unavailable"], True)]
+
+
+async def test_with_both_settings_off_the_offer_after_a_room_turn_costs_one_read(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Every room turn ends here. With `audience_hold` and `history_search` both Off, the
+    offer reads the two settings in one statement and nothing else, and shows nothing."""
+    tenant_id = await _tenant(db_session_factory, "720000959")
+    bot, _cog = _world(db_session_factory)
+    _MODE["value"] = "off"
+    engine = cast("AsyncConnection", db_session_factory.kw["bind"]).sync_engine
+    statements: list[str] = []
+
+    def seen(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+        statements.append(statement)
+
+    send = AsyncMock()
+    event.listen(engine, "before_cursor_execute", seen)
+    try:
+        assert not await show_private_offer(bot, _offer(tenant_id), send=send, refused=False)
+    finally:
+        event.remove(engine, "before_cursor_execute", seen)
+    send.assert_not_awaited()
+    assert len(statements) == 1, statements
+    assert "feature_values" in statements[0]
+
+
+class _Notes:
+    """The history store's notes, faked: a note is taken by the offer that reads it."""
+
+    def __init__(self) -> None:
+        self.notes: set[core_offer.Withheld] = set()
+
+    async def record(self, session: AsyncSession, note: core_offer.Withheld) -> None:
+        self.notes.add(note)
+
+    async def withheld(self, session: AsyncSession, note: core_offer.Withheld) -> bool:
+        taken = note in self.notes
+        self.notes.discard(note)
+        return taken
 
 
 # A press that is refused, privately --------------------------------------------------

@@ -203,21 +203,32 @@ async def test_on_begin_needs_the_reader_login_then_a_known_place(
         await _host.begin(_runtime(db_session_factory), cast(Any, None), "not_a_history_tool")
 
 
-async def test_content_held_back_is_said_and_nothing_offers_a_private_answer_yet(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+async def test_content_held_back_is_said_and_noted_for_the_room_s_offer(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """As shipped, the private answer offer keeps no record (`WITHHELD` is unset): held
-    back content is said in one sentence, without error, and no text offers what can't be
-    given yet."""
+    """Held back content is said to the agent in one sentence, and noted for the offer the
+    room shows its asker after the turn (`private_answer.record_withheld`; the history store
+    keeps the note, `test_history_withheld`). The agent's sentences offer nothing: the
+    room's card does."""
     tenant = (await make_tenant(db_session)).id
     await db_session.commit()
     await _switch(db_session_factory, tenant, "on")
     place = _place(tenant)
-    assert private_answer.WITHHELD is None
+    assert isinstance(private_answer.WITHHELD, private_answer.HistoryNotes)
+    noted: list[Withheld] = []
+
+    class Notes:
+        async def record(self, session: AsyncSession, note: Withheld) -> None:
+            noted.append(note)
+
+        async def withheld(self, session: AsyncSession, note: Withheld) -> bool:
+            return note in noted
+
+    monkeypatch.setattr(private_answer, "WITHHELD", Notes())
     assert await _host.held_back(_runtime(db_session_factory), place) == _host.HELD_BACK
-    note = Withheld(tenant, "discord", ROOM, "730000000000000001")
-    async with db_session_factory() as session:
-        assert not await private_answer.content_withheld(session, note)
+    assert noted == [Withheld(tenant, "discord", ROOM, "730000000000000001")]
     texts = [v for v in vars(chat).values() if isinstance(v, str)] + [_host.HELD_BACK]
     assert not [t for t in texts if "private" in t.casefold()]
 

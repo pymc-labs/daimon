@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,9 +27,12 @@ from daimon.core.authz import Action, AgentRef, Place, authorize
 from daimon.core.call_place import CallPlace
 from daimon.core.channel_audience import channel_has_outsiders
 from daimon.core.direct_messages import admit_cold_dm, reply_to_dm_result, start_cold_dm
+from daimon.core.features.staged import switch_on
 from daimon.core.private_answer import (
+    OfferSettings,
     Withheld,
     offer_private_answer,
+    offer_settings,
     private_answer_refusal,
     record_withheld,
 )
@@ -106,14 +110,21 @@ async def _offer_room(
 async def _offer(
     factory: async_sessionmaker[AsyncSession], tenant: TenantRow, mode: str, roles: tuple[str, ...]
 ) -> bool:
+    return await _reason(factory, tenant, mode, roles) is not None
+
+
+async def _reason(
+    factory: async_sessionmaker[AsyncSession], tenant: TenantRow, mode: str, roles: tuple[str, ...]
+) -> str | None:
     async with factory() as session:
+        history = await switch_on(session, tenant.id, "history_search")
         return await offer_private_answer(
             session,
             tenant_id=tenant.id,
             user_id=USER,
             channel_id=ROOM,
             thread_id=THREAD,
-            mode=mode,  # type: ignore[arg-type]
+            settings=OfferSettings(mode, history),  # type: ignore[arg-type]
             agent="daimon",
             agent_ref=AgentRef.of("daimon"),
             event_role_ids=roles,
@@ -156,10 +167,29 @@ class _WithheldLog:
         return note in self.notes
 
 
+async def _history_switch(db_session: AsyncSession, tenant: TenantRow, value: str) -> None:
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="history_search",
+        value=value,
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+
+
 @pytest.mark.parametrize(
-    ("log", "switch", "shown"),
-    [(False, "on", False), (True, "off", False), (True, "shadow", False), (True, "on", True)],
-    ids=["no-log", "switch-off", "switch-shadow", "on"],
+    ("log", "switch", "mode", "shown"),
+    [
+        (False, "on", "on", False),
+        (True, "off", "on", False),
+        (True, "shadow", "on", False),
+        (True, "on", "on", True),
+        (True, "on", "off", True),
+    ],
+    ids=["no-log", "switch-off", "switch-shadow", "on", "rooms-with-outside-people-off"],
 )
 async def test_content_a_tool_held_back_offers_a_private_answer_in_an_open_room(
     db_session: AsyncSession,
@@ -167,20 +197,14 @@ async def test_content_a_tool_held_back_offers_a_private_answer_in_an_open_room(
     monkeypatch: pytest.MonkeyPatch,
     log: bool,
     switch: str,
+    mode: str,
     shown: bool,
 ) -> None:
-    """With no log set or `history_search` not On, an open room offers nothing, as before."""
+    """With no log set or `history_search` not On, an open room offers nothing, as before.
+    With both, it offers for the held-back content whatever the `audience_hold` mode, and
+    to an asker with no internal role too: what was held back is their own."""
     tenant = await _offer_room(db_session, OPEN)
-    await set_feature_value(
-        db_session,
-        tenant_id=tenant.id,
-        target=FeatureTarget("workspace"),
-        key="history_search",
-        value=switch,
-        set_by=None,
-        surface="cli",
-    )
-    await db_session.commit()
+    await _history_switch(db_session, tenant, switch)
     monkeypatch.setattr(private_answer, "WITHHELD", _WithheldLog() if log else None)
     there = CallPlace(tenant.id, "turn", "discord", "channel", None, USER, ROOM, THREAD)
 
@@ -188,7 +212,107 @@ async def test_content_a_tool_held_back_offers_a_private_answer_in_an_open_room(
         assert await record_withheld(session, there) is shown
         assert await record_withheld(session, CallPlace.unknown(tenant.id, "discord")) is False
 
-    assert await _offer(db_session_factory, tenant, "on", (INTERNAL,)) is shown
+    expected = "withheld" if shown else None
+    assert await _reason(db_session_factory, tenant, mode, (OTHER,)) == expected
+
+
+async def test_a_held_back_offer_is_taken_once_and_its_press_checked_again(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One held-back read gives one offer. A Slack or Teams room keeps no note
+    (`NO_OFFER`). The press is checked again by the switch and the server's DMs; the DM
+    start checks the person. As shipped, the history store keeps the notes
+    (`test_history_withheld`)."""
+    assert isinstance(private_answer.WITHHELD, private_answer.HistoryNotes)
+    monkeypatch.setattr(private_answer, "WITHHELD", _TakenLog())
+    tenant = await _offer_room(db_session, OPEN)
+    await _history_switch(db_session, tenant, "on")
+    there = CallPlace(tenant.id, "turn", "discord", "channel", None, USER, ROOM, THREAD)
+    async with db_session_factory() as session:
+        assert await record_withheld(session, there)
+        for platform in ("slack", "teams"):
+            assert not await record_withheld(session, replace(there, platform=platform))
+
+    assert await _reason(db_session_factory, tenant, "off", (OTHER,)) == "withheld"
+    assert await _reason(db_session_factory, tenant, "off", (OTHER,)) is None, "taken once"
+    async with db_session_factory() as session:
+        assert await private_answer.withheld_answer_refusal(session, tenant_id=tenant.id) is None
+    await _history_switch(db_session, tenant, "off")
+    async with db_session_factory() as session:
+        refusal = await private_answer.withheld_answer_refusal(session, tenant_id=tenant.id)
+    assert refusal == "unavailable"
+    await _history_switch(db_session, tenant, "on")
+    await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=False)
+    await db_session.commit()
+    async with db_session_factory() as session:
+        refusal = await private_answer.withheld_answer_refusal(session, tenant_id=tenant.id)
+    assert refusal == "dms_off"
+
+
+async def test_a_held_back_offer_is_the_same_in_every_mode_whatever_the_room_s_facts(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, Report only and On offer the same for held-back content, in an open, contained
+    or narrow room and in one with no facts: the room's facts are never read for it, so
+    turning `audience_hold` to Report only changes nothing a person sees."""
+    monkeypatch.setattr(private_answer, "WITHHELD", _TakenLog())
+    read = AsyncMock(side_effect=AssertionError("a held-back offer reads no room fact"))
+    monkeypatch.setattr("daimon.core.private_answer.settled_audience", read)
+    for facts in (OPEN, CONTAINED, NARROW, None):
+        if facts is None:
+            tenant = await _seed_admittable_tenant(db_session, policy=_policy())
+            await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=True)
+            await db_session.commit()
+        else:
+            tenant = await _offer_room(db_session, facts)
+        await _history_switch(db_session, tenant, "on")
+        there = CallPlace(tenant.id, "turn", "discord", "channel", None, USER, ROOM, THREAD)
+        for mode in ("off", "shadow", "on"):
+            async with db_session_factory() as session:
+                assert await record_withheld(session, there)
+            assert await _reason(db_session_factory, tenant, mode, (OTHER,)) == "withheld", (
+                facts,
+                mode,
+            )
+
+
+async def test_the_offer_reads_both_its_settings_at_once(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """`audience_hold` and `history_search` come from one read, as they are set."""
+    tenant = await _offer_room(db_session, OPEN)
+    async with db_session_factory() as session:
+        assert await offer_settings(session, tenant_id=tenant.id, channel_id=ROOM) == (
+            OfferSettings("off", False)
+        )
+    await _history_switch(db_session, tenant, "on")
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("workspace"),
+        key="audience_hold",
+        value="shadow",
+        set_by=None,
+        surface="cli",
+    )
+    await db_session.commit()
+    async with db_session_factory() as session:
+        assert await offer_settings(session, tenant_id=tenant.id, channel_id=ROOM) == (
+            OfferSettings("shadow", True)
+        )
+
+
+class _TakenLog(_WithheldLog):
+    """As the history store keeps them: a note is taken by the offer that reads it."""
+
+    async def withheld(self, session: AsyncSession, note: Withheld) -> bool:
+        taken = note in self.notes
+        self.notes.discard(note)
+        return taken
 
 
 @pytest.mark.parametrize("mode", ["on", "shadow"])

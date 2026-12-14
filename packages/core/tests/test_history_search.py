@@ -55,6 +55,7 @@ MIGRATIONS = [
         "history_company_posts",
         "history_drive_copy",
         "history_drive_read",
+        "history_withheld",
     )
 ]
 ANA, BEN = "730000000000000001", "730000000000000002"
