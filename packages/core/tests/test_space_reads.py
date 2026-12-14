@@ -5997,20 +5997,25 @@ async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switc
 
 
 #: Who may read or write a key the history copy holds (`integration_registry.COPY_KEYS`):
-#: the key home's two entry points only from the copy worker, the meetings webhook and the
-#: Drive copy's reader (`history_copy.drive_access`, which the worker alone calls), the
-#: store's only from the key home; no product code saves the workspace's yet. A person's own
-#: is read, renewed and saved only by the recorder sign-in rule, and read for the history
-#: search only by its person seam.
+#: the key home's two entry points only from the copy worker, the meetings webhook, the
+#: Drive copy's reader (`history_copy.drive_access`, which the worker alone calls) and the
+#: switch's hand-over of the recorder sign-ins, the store's only from the key home; only that
+#: hand-over saves the workspace's. A person's own is read, renewed and saved only by the
+#: recorder sign-in rule, and read for the history search only by its person seam.
 COPY_KEY_CALLERS: dict[str, set[str]] = {
     "copy_key": {
         "daimon.adapters.history_sync.recorder",
         "daimon.adapters.mcp.tools.history.meetings_webhook",
         "daimon.core.history_copy",
+        "daimon.core.recorder_handover",
     },
-    "replace_copy_key": {"daimon.adapters.history_sync.recorder", "daimon.core.key_home"},
+    "replace_copy_key": {
+        "daimon.adapters.history_sync.recorder",
+        "daimon.core.key_home",
+        "daimon.core.recorder_handover",
+    },
     "read_copy_key": {"daimon.core.key_home"},
-    "save_copy_key": set(),
+    "save_copy_key": {"daimon.core.recorder_handover"},
     "read_person_copy_key": {"daimon.core.recorder_sign_in", "daimon.core.history_copy"},
     "person_copy_keys": {"daimon.core.recorder_sign_in"},
     "claim_person_copy_key": {"daimon.core.recorder_sign_in"},

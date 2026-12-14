@@ -14,12 +14,14 @@ from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
+import httpx
 import pytest
 import structlog.testing
 from daimon.adapters.mcp import staged
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import history
 from daimon.adapters.mcp.tools.history import meetings_webhook
+from daimon.core import recorder_handover
 from daimon.core.key_home import NoKey, SavedKey
 from daimon.core.stores import space_keys
 from daimon.core.stores.domain import FeatureTarget
@@ -449,14 +451,23 @@ def test_the_pack_serves_the_route_at_its_path() -> None:
 async def test_the_secret_is_read_from_the_workspace_s_copy_key_only_while_on(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Through the real store: the signing secret is the one saved with the workspace's
-    recorder sign-in, and none is read while the switch is not On."""
+    """Through the real store: the signing secret is the one the switch's hand-over saved
+    with the workspace's recorder sign-in, and none is read while the switch is not On."""
     async with sessionmaker() as s:
         tenant = await make_tenant(s, workspace_id="w-meetings", id=uuid.uuid4())
-        await space_keys.save_copy_key(
-            s, tenant_id=tenant.id, name="meetings", values={"webhook_secret": SECRET}
-        )
         await s.commit()
+    sign_in = {
+        "access_token": "a",
+        "refresh_token": "r",
+        "client_id": "c",
+        "token_url": "https://auth.bluedothq.com/token",
+        "expires_at": "2026-12-01T09:00:00Z",
+        "webhook_secret": SECRET,
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(500))) as h:
+        file = recorder_handover.parse({"workspace": sign_in})
+        said = await recorder_handover.hand_over(sessionmaker, tenant.id, file, h, dry_run=False)
+    assert [r.outcome for r in said] == ["saved"]
     runtime = cast(McpRuntime, SimpleNamespace(session_factory=sessionmaker))
     assert await meetings_webhook._signing_secret(runtime, tenant.id) is None
     async with sessionmaker() as s:

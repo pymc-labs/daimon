@@ -16,6 +16,7 @@ from typing import Annotated, Protocol
 import typer
 from daimon.adapters.cli.commands.cutover import approvals, links, reword
 from daimon.adapters.cli.commands.cutover.names import NamesFileError, Table, load_table
+from daimon.adapters.cli.commands.recorder_handover import recorder_app
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.core.config import load_settings
@@ -50,6 +51,7 @@ links_app = typer.Typer(
     no_args_is_help=True,
 )
 cutover_app.add_typer(links_app, name="links")
+cutover_app.add_typer(recorder_app, name="recorder")
 
 
 class Out(Protocol):

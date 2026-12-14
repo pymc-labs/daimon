@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, NoReturn, Protocol, cast
@@ -542,90 +542,232 @@ async def person_email(session: AsyncSession, account_id: uuid.UUID) -> str | No
     return linked.value.strip().lower()
 
 
+READ_LEFT: Final = timedelta(seconds=30)
+"""A sign-in being saved whose access token has less than this left is not read: the read
+could outlast it. Its refresh token is never sent then either (see `Given`)."""
+
+Saving = Literal["saved", "replaced", "already", "kept", "busy", "unreadable"]
+"""What saving a person's sign-in did: saved (they had none), replaced an older one, found the
+very same tokens already saved, kept the one saved, which ends later, left the one saved
+alone because a renewal of it is under way (`busy`), or left a saved one that the encryption
+keys set cannot open (`unreadable`). Only the first two write."""
+
+SAVE_TRIES: Final = 3
+"""How many times a save reads again after another write won the race to the same row."""
+
+
+class TokenEnded(RecorderError):
+    """The access token of the sign-in being saved has ended, or nearly (`READ_LEFT`): it
+    cannot be read to learn whose it is, and nothing was sent."""
+
+
+class NoOneHere(RecorderError):
+    """The address the recorder gives for the sign-in being saved is no one's linked company
+    address in the workspace, or more than one person's."""
+
+
+@dataclass(frozen=True, slots=True)
+class Given:
+    """A sign-in made elsewhere, checked for its shape and its sign-in address before anything
+    is read or sent: `access_token`, `refresh_token`, `client_id`, `token_url` (the recorder's
+    sign-in address, `sign_in_address`) and `expires_at` (an aware datetime). Never renewed
+    here: once saved, its first user renews it claim first when it is due."""
+
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    client_id: str = field(repr=False)
+    address: httpx.URL = field(repr=False)
+    expires_at: datetime
+
+    @classmethod
+    def of(
+        cls,
+        values: Mapping[str, Any],
+        address: Callable[[str], httpx.URL] = sign_in_address,
+    ) -> Given:
+        """`ValueError` or `RecorderError` naming what is wrong, never a value. `address`
+        checks the sign-in address: a person's is exactly the recorder's sign-in host; the
+        workspace's store checks its own (`recorder_api.recorder_address`)."""
+        access, refresh = values.get("access_token"), values.get("refresh_token")
+        client, url, expires = (
+            values.get("client_id"),
+            values.get("token_url"),
+            values.get("expires_at"),
+        )
+        if not (
+            isinstance(access, str)
+            and access
+            and isinstance(refresh, str)
+            and refresh
+            and isinstance(client, str)
+            and client
+            and isinstance(url, str)
+            and isinstance(expires, datetime)
+            and expires.tzinfo is not None
+        ):
+            raise ValueError("a recorder sign-in needs its tokens, client, address and expiry")
+        return cls(access, refresh, client, address(url), expires)
+
+    def ended(self, at: datetime) -> bool:
+        """Whether its access token has too little left at `at` to be read (`READ_LEFT`)."""
+        return self.expires_at - at <= READ_LEFT
+
+
+async def _whose(
+    session: AsyncSession,
+    given: Given,
+    http: httpx.AsyncClient,
+    *,
+    timeout_s: float,
+    clock: Callable[[], datetime],
+    now: Callable[[], datetime] | None,
+) -> str | None:
+    """The address the recorder gives for `given` (`get_current_user`), in one read with its
+    access token; `TokenEnded` before anything is sent when that token has (nearly) ended."""
+    if http.follow_redirects:
+        raise ValueError("the recorder's client must not follow redirects")
+    at = now() if now is not None else await database_now(session)
+    if given.ended(at):
+        raise TokenEnded("the sign-in's access token has ended; nothing was sent")
+    token = _Given(given.access_token)
+    return await Connection(http, RECORDER_URL, token, timeout_s, clock).current_email()
+
+
+async def _save(
+    session: AsyncSession, tenant_id: uuid.UUID, account_id: uuid.UUID, given: Given
+) -> Saving:
+    """Save `given` as the person's, unless the one saved holds the very same tokens, ends
+    later, or is being renewed. Nothing is written over a row another write saved after the
+    read: a first save inserts only where none is saved, a replace removes exactly the copy
+    read, and either, losing that race, reads again and judges again."""
+    from daimon.core.stores import space_keys
+
+    lost = False
+    for _ in range(SAVE_TRIES):
+        saved = await space_keys.read_person_copy_key(
+            session, tenant_id=tenant_id, account_id=account_id, name=RECORDER_KEY
+        )
+        if saved is None and lost:
+            return "unreadable"  # a row is there that the keys set cannot open: left as is
+        if saved is not None:
+            same = (saved.access_token, saved.refresh_token) == (
+                given.access_token,
+                given.refresh_token,
+            )
+            if same:
+                return "already"
+            if saved.claimed_at is not None:
+                return "busy"
+            if saved.expires_at is not None and saved.expires_at > given.expires_at:
+                return "kept"
+            if not await space_keys.delete_person_copy_key(
+                session, tenant_id=tenant_id, name=RECORDER_KEY, version=saved.version
+            ):
+                continue  # it changed since the read: judge the newer one
+        lost = not await space_keys.save_person_copy_key(
+            session,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            name=RECORDER_KEY,
+            access_token=given.access_token,
+            refresh_token=given.refresh_token,
+            client_id=given.client_id,
+            token_endpoint=str(given.address),
+            expires_at=given.expires_at,
+            if_absent=True,
+        )
+        if not lost:
+            return "saved" if saved is None else "replaced"
+    return "busy"
+
+
 async def save_person_recorder_sign_in(
     session: AsyncSession,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
-    values: dict[str, Any],
+    values: Mapping[str, Any],
     http: httpx.AsyncClient,
     *,
     timeout_s: float = PERSON_RENEW_SECONDS,
     clock: Callable[[], datetime] = _now,
     now: Callable[[], datetime] | None = None,
-) -> None:
-    """Save a person's own sign-in to the recorder, made elsewhere, replacing theirs saved
-    before. `values` holds `access_token`, `refresh_token`, `client_id`, `token_url` and
-    `expires_at` (an aware datetime).
+) -> Saving:
+    """Save a person's own sign-in to the recorder, made elsewhere (`Given`), in place of theirs
+    saved before unless that one is the same, ends later or is being renewed (`Saving`).
 
-    Before anything is saved: `token_url` must be the recorder's sign-in address
-    (`sign_in_address`), and the recorder's own read of who the token belongs to
-    (`get_current_user`) must give the person's linked company address (`person_email`). A
-    token near its end is renewed first, once, at that address, and the renewed pair is what
-    is checked and saved. Otherwise it raises `NotTheirs`, `RecorderError` or `ValueError`
-    and saves nothing. The caller commits. Does not authorize: whoever calls it moves
-    sign-ins the person made themselves.
+    Before anything is saved, the recorder's own read of who the access token belongs to
+    (`get_current_user`, one read) must give the person's linked company address
+    (`person_email`). Nothing renews it here: a token too near its end to be read
+    (`TokenEnded`) sends nothing, and one saved near its end is renewed claim first by its
+    first user. Otherwise it raises `NotTheirs`, `RecorderError` or `ValueError` and saves
+    nothing. The caller commits. Does not authorize: whoever calls it moves sign-ins the
+    person made themselves.
 
     Call it only once the sign-in's previous holder has stopped renewing it: the recorder
     refuses a refresh token sent twice, so two holders renewing one sign-in destroy it.
 
     A token's end is judged by the database's clock (`database_now`; `now` stands in for it
     in tests), as every renewal judges it."""
-    from daimon.core.stores import space_keys
-
-    if http.follow_redirects:
-        raise ValueError("the recorder's client must not follow redirects")
-    access, refresh = values.get("access_token"), values.get("refresh_token")
-    client, url, expires = (
-        values.get("client_id"),
-        values.get("token_url"),
-        values.get("expires_at"),
-    )
-    if not (
-        isinstance(access, str)
-        and access
-        and isinstance(refresh, str)
-        and refresh
-        and isinstance(client, str)
-        and client
-        and isinstance(url, str)
-        and isinstance(expires, datetime)
-        and expires.tzinfo is not None
-    ):
-        raise ValueError("a recorder sign-in needs its tokens, client, address and expiry")
-    address = sign_in_address(url)
+    given = Given.of(values)
     email = await person_email(session, account_id)
     if email is None:
         raise NotTheirs("the person has no company address linked")
-    at = now() if now is not None else await database_now(session)
-    if token_until(access, expires, at) is None:
-        try:
-            resp = await http.post(
-                address,
-                data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client},
-                headers={"Accept": "application/json"},
-                timeout=timeout_s,
-                follow_redirects=False,
-            )
-        except httpx.HTTPError as err:
-            raise RecorderError("the recorder's sign-in did not answer") from err
-        if resp.status_code != 200:
-            raise RecorderError(f"the recorder's sign-in answered {resp.status_code}")
-        renewed = renewal_answer(resp, refresh, at)
-        access, refresh, expires = renewed.access_token, renewed.refresh_token, renewed.expires_at
-    who = await Connection(http, RECORDER_URL, _Given(access), timeout_s, clock).current_email()
+    who = await _whose(session, given, http, timeout_s=timeout_s, clock=clock, now=now)
     if who != email:
         raise NotTheirs("the recorder says the sign-in is not the person's")
-    await space_keys.save_person_copy_key(
-        session,
-        tenant_id=tenant_id,
-        account_id=account_id,
-        name=RECORDER_KEY,
-        access_token=access,
-        refresh_token=refresh,
-        client_id=client,
-        token_endpoint=str(address),
-        expires_at=expires,
+    return await _save(session, tenant_id, account_id, given)
+
+
+async def already_saved(
+    session: AsyncSession, tenant_id: uuid.UUID, given: Given
+) -> uuid.UUID | None:
+    """The person of the workspace whose saved sign-in holds exactly `given`'s tokens; None
+    when no one's does. Nothing is sent."""
+    from daimon.core.stores import space_keys
+
+    for account in await people_signed_in(session, tenant_id):
+        saved = await space_keys.read_person_copy_key(
+            session, tenant_id=tenant_id, account_id=account, name=RECORDER_KEY
+        )
+        if saved is not None and (saved.access_token, saved.refresh_token) == (
+            given.access_token,
+            given.refresh_token,
+        ):
+            return account
+    return None
+
+
+async def import_person_recorder_sign_in(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    given: Given,
+    http: httpx.AsyncClient,
+    *,
+    timeout_s: float = PERSON_RENEW_SECONDS,
+    clock: Callable[[], datetime] = _now,
+    now: Callable[[], datetime] | None = None,
+) -> tuple[uuid.UUID, Saving]:
+    """Save a sign-in made elsewhere as the person's whose linked company address the
+    recorder gives for it (`get_current_user`, one read with its access token): the same rule
+    as `save_person_recorder_sign_in`, with the person found by that address alone.
+    `NoOneHere` when the address is no one's here, or more than one person's; `TokenEnded`
+    when the token cannot be read, nothing sent. The caller commits."""
+    from daimon.core.stores import external_ids
+
+    who = await _whose(session, given, http, timeout_s=timeout_s, clock=clock, now=now)
+    if not who:
+        raise NoOneHere("the recorder gives no address for the sign-in")
+    holders = await external_ids.accounts_with(
+        session, tenant_id=tenant_id, kind=external_ids.EMAIL, value=who
     )
+    people = [a for a in dict.fromkeys(holders) if await person_email(session, a) == who]
+    if len(people) != 1:
+        raise NoOneHere(
+            "the recorder's address for the sign-in is no one's here"
+            if not people
+            else "the recorder's address for the sign-in is more than one person's here"
+        )
+    return people[0], await _save(session, tenant_id, people[0], given)
 
 
 __all__ = [
@@ -634,7 +776,10 @@ __all__ = [
     "POLL_SECONDS",
     "RENEW_BEFORE",
     "SIGN_IN_HOST",
+    "READ_LEFT",
+    "Given",
     "Mark",
+    "NoOneHere",
     "NotTheirs",
     "PersonStore",
     "Renewal",
@@ -648,6 +793,10 @@ __all__ = [
     "person_sign_in",
     "database_now",
     "renewal_answer",
+    "Saving",
+    "TokenEnded",
+    "already_saved",
+    "import_person_recorder_sign_in",
     "save_person_recorder_sign_in",
     "sign_in_address",
     "token_until",

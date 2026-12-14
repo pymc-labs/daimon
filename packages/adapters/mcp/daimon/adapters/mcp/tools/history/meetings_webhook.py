@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 import structlog
 from daimon.core.features.staged import switch_on
-from daimon.core.history_copy import RECORDER_KEY, held_collections
+from daimon.core.history_copy import RECORDER_KEY, RECORDER_SECRET_PREFIX, held_collections
 from daimon.core.key_home import SavedKey, copy_key
 from daimon.core.stores.history import note_meeting_delivery
 from daimon.core.stores.space_keys import CopyKeyUnreadable
@@ -61,7 +61,7 @@ log = structlog.get_logger(__name__)
 PATH: Final = "/webhooks/meetings"
 MAX_BODY: Final = 1 << 20
 WINDOW_SECONDS: Final = 5 * 60
-SECRET_PREFIX: Final = "whsec_"
+SECRET_PREFIX: Final = RECORDER_SECRET_PREFIX
 EVENT_TYPES: Final = frozenset(
     {
         "meeting.transcript.created",

@@ -45,7 +45,7 @@ from typing import Any, NoReturn, cast
 import httpx
 import structlog
 from daimon.core import key_home
-from daimon.core.history_copy import RECORDER_KEY
+from daimon.core.history_copy import RECORDER_KEY, RECORDER_RECONNECT, RECORDER_RENEWING
 from daimon.core.key_home import NoKey, SavedKey
 from daimon.core.recorder_api import (
     GET_MEETING,
@@ -84,9 +84,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-RENEWING = "renewing"
+RENEWING = RECORDER_RENEWING
 """The saved mark of a renewal under way: when it began."""
-RECONNECT = "reconnect"
+RECONNECT = RECORDER_RECONNECT
 """The saved mark of a sign-in the recorder refused: an admin connects it again."""
 
 

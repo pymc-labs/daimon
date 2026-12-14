@@ -24,7 +24,7 @@ import httpx
 import pytest
 from daimon.core import recorder_sign_in
 from daimon.core._models import ConnectorToken
-from daimon.core.history_copy import PersonRecorder, recorder_person
+from daimon.core.history_copy import RECORDER_KEY, PersonRecorder, recorder_person
 from daimon.core.recorder_api import (
     ReconnectNeeded,
     RecorderError,
@@ -38,6 +38,7 @@ from daimon.core.recorder_sign_in import (
     Renewal,
     Renewed,
     Saved,
+    TokenEnded,
     keep_alive,
     person_sign_in,
     save_person_recorder_sign_in,
@@ -441,19 +442,10 @@ async def test_a_sign_in_is_saved_only_when_the_recorder_says_it_is_the_persons(
     person: Person,
 ) -> None:
     """The recorder's own read of who the token is gives the person's linked company
-    address: it is saved, replacing theirs, any renewal of the old one cleared. A token the
-    recorder says is someone else's, or a person with no linked address, saves nothing."""
+    address: it is saved, replacing their older one. A token the recorder says is someone
+    else's, or a person with no linked address, saves nothing."""
     recorder = Recorder()
-    await person.put("old-a", "old-r", 10)
-    async with person.sessions.begin() as s:
-        found = await space_keys.read_person_copy_key(
-            s, tenant_id=person.tenant_id, account_id=person.account_id, name="meetings"
-        )
-        assert found is not None
-        await space_keys.claim_person_copy_key(
-            s, tenant_id=person.tenant_id, name="meetings", version=found.version, at=NOW,
-            retry=False,
-        )  # fmt: skip
+    await person.put("old-a", "old-r", 5)
     await _save(person, recorder, values())
     saved = await person.read()
     assert saved is not None and saved.access_token == "imp-a" and saved.refresh_token == "imp-r"
@@ -475,17 +467,47 @@ async def test_a_sign_in_is_saved_only_when_the_recorder_says_it_is_the_persons(
             )
 
 
-async def test_a_token_near_its_end_is_renewed_once_before_the_check_and_saved_renewed(
+async def test_a_sign_in_is_saved_as_given_and_never_renewed_while_it_is_saved(
     person: Person,
 ) -> None:
+    """Saving sends no refresh token: a token near its end is read once and saved as it is
+    (its first user renews it claim first); one too near its end to be read is refused with
+    nothing sent. Saving again keeps the same tokens, a saved sign-in that ends later, and
+    one whose renewal is under way; it writes over an older one only."""
     recorder = Recorder()
-    await _save(person, recorder, values(minutes=0.5))
-    renewals = [r for r in recorder.seen if r.url.host == "signin.bluedothq.com"]
-    assert len(renewals) == 1 and b"refresh_token=imp-r" in renewals[0].content
+    with pytest.raises(TokenEnded):
+        await _save(person, recorder, values(minutes=0.25))
+    assert recorder.seen == [] and await person.read() is None
+
+    await _save(person, recorder, values(minutes=0.75))
+    assert [r.url.host for r in recorder.seen].count("signin.bluedothq.com") == 0
     saved = await person.read()
-    assert saved is not None and (saved.access_token, saved.refresh_token) == ("new-a", "new-r")
-    calls = [r for r in recorder.seen if r.url.host == "app.bluedothq.com"]
-    assert all(r.headers["authorization"] == "Bearer new-a" for r in calls)
+    assert saved is not None and (saved.access_token, saved.refresh_token) == ("imp-a", "imp-r")
+
+    async def outcome(given: dict[str, Any]) -> str:
+        async with person.sessions.begin() as s:
+            return await save_person_recorder_sign_in(
+                s, person.tenant_id, person.account_id, given, recorder.client(), now=lambda: NOW
+            )
+
+    assert await outcome(values(minutes=0.75)) == "already"
+    assert await outcome(values("old-a", "old-r", minutes=0.6)) == "kept", "ends earlier"
+    async with person.sessions.begin() as s:
+        claimed = await space_keys.claim_person_copy_key(
+            s, tenant_id=person.tenant_id, name=RECORDER_KEY, version=saved.version, at=NOW,
+            retry=False,
+        )  # fmt: skip
+    assert claimed
+    assert await outcome(values("new-a", "new-r", minutes=10)) == "busy", "a renewal is under way"
+    assert (await person.read()).access_token == "imp-a"  # type: ignore[union-attr]
+    async with person.sessions.begin() as s:
+        now_saved = await person.read()
+        assert now_saved is not None
+        await space_keys.release_person_copy_key(
+            s, tenant_id=person.tenant_id, name=RECORDER_KEY, version=now_saved.version
+        )
+    assert await outcome(values("new-a", "new-r", minutes=10)) == "replaced"
+    assert (await person.read()).access_token == "new-a"  # type: ignore[union-attr]
 
 
 @pytest.mark.parametrize(

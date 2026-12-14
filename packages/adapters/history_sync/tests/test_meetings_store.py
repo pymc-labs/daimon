@@ -25,6 +25,7 @@ from daimon.adapters.history_sync.meetings_source import (
 )
 from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import MEETINGS, Writer, meetings_unit
+from daimon.core import recorder_handover
 from daimon.core._models import Tenant
 from daimon.core.history_copy import RECORDER_KEY
 from daimon.core.stores import history as history_store
@@ -340,7 +341,12 @@ async def _recording(
         return fake.handler(request)
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    await _near_its_end(world)
+    # Saved as the switch saves it: the operator's hand-over, which sends nothing itself.
+    file = recorder_handover.parse({"workspace": saved("a", "r", 0.5)})
+    said = await recorder_handover.hand_over(
+        world.sessions, world.tenant_id, file, http, dry_run=False
+    )
+    assert [r.outcome for r in said] == ["saved"] and fake.calls == [] and tokens == []
     return _Recording(fake, tokens, Recorders(world.sessions, http, timeout_s=5.0, clock=clock))
 
 

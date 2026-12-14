@@ -72,7 +72,16 @@ RECORDER_KEY = "meetings"
 recorder. Its values: `access_token`, `refresh_token`, `expires_at`, `token_url`,
 `client_id`, and `webhook_secret` (the recorder's signing secret for this workspace's
 webhook). A person's own sign-in to the recorder is kept at the same target, in a row of
-theirs (`stores.space_keys.read_person_copy_key`)."""
+theirs (`stores.space_keys.read_person_copy_key`). The copy's renewal also saves its marks
+there: `RECORDER_RENEWING` and `RECORDER_RECONNECT`."""
+RECORDER_SECRET_PREFIX: Final = "whsec_"
+"""How the recorder's webhook signing secret, `RECORDER_KEY`'s `webhook_secret`, begins; the
+key itself is the base64 after it."""
+RECORDER_RENEWING: Final = "renewing"
+"""The mark, among `RECORDER_KEY`'s values, of a renewal under way: when it began."""
+RECORDER_RECONNECT: Final = "reconnect"
+"""The mark, among `RECORDER_KEY`'s values, of a sign-in the recorder refused: an admin
+connects it again."""
 DRIVE_KEY = "drive"
 """The copy key (`integration_registry.COPY_KEYS`) of the workspace's Drive connection, for
 the Drive copy. Its values: `account`, the id of the Daimon account of the workspace whose

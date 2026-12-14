@@ -471,33 +471,42 @@ async def replace_copy_key(
 
 
 async def save_copy_key(
-    session: AsyncSession, *, tenant_id: uuid.UUID, name: str, values: Mapping[str, Any]
-) -> None:
-    """Save the workspace's key `name` that the history copy holds, replacing the one saved.
-    Raises for a name that is not a copy's key, or with no encryption key set. Does not
-    authorize: its writer checks that an admin may save it."""
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    values: Mapping[str, Any],
+    if_absent: bool = False,
+) -> bool:
+    """Save the workspace's key `name` that the history copy holds, replacing the one saved,
+    or with `if_absent` only where none is saved (one statement; False when one is). Raises
+    for a name that is not a copy's key, or with no encryption key set. Does not authorize:
+    its writer checks that an admin may save it."""
     target = copy_key_target(name)
     cipher = _cipher(session)
     if cipher is None:
         raise ValueError("no encryption key is set, so no key can be saved")
     encrypted = encrypt_token(cipher, json.dumps(dict(values)))
-    await session.execute(
-        pg_insert(AgentMcpCredential)
-        .values(
-            tenant_id=tenant_id,
-            agent_id=tenant_id,
-            space_id=None,
-            mcp_server_url=target,
-            encrypted_token=encrypted,
-        )
-        .on_conflict_do_update(
-            constraint="uq_agent_mcp_credentials_tenant_agent_url",
+    insert = pg_insert(AgentMcpCredential).values(
+        tenant_id=tenant_id,
+        agent_id=tenant_id,
+        space_id=None,
+        mcp_server_url=target,
+        encrypted_token=encrypted,
+    )
+    constraint = "uq_agent_mcp_credentials_tenant_agent_url"
+    stmt = (
+        insert.on_conflict_do_nothing(constraint=constraint)
+        if if_absent
+        else insert.on_conflict_do_update(
+            constraint=constraint,
             set_={
                 "encrypted_token": encrypted,
                 "updated_at": _next_stamp(AgentMcpCredential.updated_at),
             },
         )
     )
+    return (await session.execute(stmt.returning(AgentMcpCredential.id))).first() is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -718,11 +727,13 @@ async def save_person_copy_key(
     client_id: str,
     token_endpoint: str,
     expires_at: datetime,
-) -> None:
+    if_absent: bool = False,
+) -> bool:
     """Save the person's own sign-in `name` that the history copy holds, in the workspace's
-    own Space, replacing theirs saved there and any renewal of it under way. Raises for a
-    name that is not a copy's key, or with no encryption key set. Does not authorize: its
-    writer checks the sign-in is the person's."""
+    own Space, replacing theirs saved there and any renewal of it under way, or with
+    `if_absent` only where they have none saved (one statement; False when they have).
+    Raises for a name that is not a copy's key, or with no encryption key set. Does not
+    authorize: its writer checks the sign-in is the person's."""
     from daimon.core.stores.spaces import workspace_space_id
 
     target = copy_key_target(name)
@@ -743,30 +754,33 @@ async def save_person_copy_key(
         "refresh_owner": "daimon",
         "refresh_started_at": None,
     }
-    await session.execute(
-        pg_insert(ConnectorToken)
-        .values(
-            tenant_id=tenant_id,
-            account_id=account_id,
-            agent_id=_agent_beside(space_id),
-            space_id=space_id,
-            server_url=target,
-            created_at=func.clock_timestamp(),
-            updated_at=func.clock_timestamp(),
-            **columns,
-        )
-        .on_conflict_do_update(
-            index_elements=[
-                ConnectorToken.tenant_id,
-                ConnectorToken.space_id,
-                ConnectorToken.account_id,
-                ConnectorToken.server_url,
-            ],
-            index_where=ConnectorToken.account_id.is_not(None)
-            & ConnectorToken.space_id.is_not(None),
+    insert = pg_insert(ConnectorToken).values(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        agent_id=_agent_beside(space_id),
+        space_id=space_id,
+        server_url=target,
+        created_at=func.clock_timestamp(),
+        updated_at=func.clock_timestamp(),
+        **columns,
+    )
+    index = [
+        ConnectorToken.tenant_id,
+        ConnectorToken.space_id,
+        ConnectorToken.account_id,
+        ConnectorToken.server_url,
+    ]
+    where = ConnectorToken.account_id.is_not(None) & ConnectorToken.space_id.is_not(None)
+    stmt = (
+        insert.on_conflict_do_nothing(index_elements=index, index_where=where)
+        if if_absent
+        else insert.on_conflict_do_update(
+            index_elements=index,
+            index_where=where,
             set_={**columns, "updated_at": _next_stamp(ConnectorToken.updated_at)},
         )
     )
+    return (await session.execute(stmt.returning(ConnectorToken.id))).first() is not None
 
 
 def _agent_beside(space_id: uuid.UUID) -> ColumnElement[uuid.UUID]:

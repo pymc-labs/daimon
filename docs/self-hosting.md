@@ -190,33 +190,41 @@ next pass.
 
 ### Meetings
 
-Search also finds meetings from the meeting recorder (Bluedot), for the collections a Space
+Search also finds meetings from the meeting recorder (Bluedot) in the collections a Space
 holds. A recording in no collection shows only to its uploader and those it is shared with,
 once the recorder opens it to them. Meetings are copied while history search
 is Report only or On; with it Off, nothing calls the recorder and the next pass removes the
 copy. From Report only, private recordings' text is stored and sent to the embedding
 provider, though nothing shows until On.
 
-The `history_sync` service reads the recorder with the workspace's saved sign-in, which
-cannot yet be connected through the app. Each pass lists the meetings again, at most
+The `history_sync` service reads the recorder with the workspace's sign-in, which an
+operator saves. To move it and people's own from another system, stop it renewing them,
+then run:
+
+```bash
+daimon cutover recorder import --tenant <id> --file <file> --dry-run  # sends nothing
+daimon cutover recorder import --tenant <id> --file <file>
+```
+
+Each pass lists the meetings again, at most
 [`DAIMON_HISTORY_SYNC__MEETING_PAGES_PER_PASS`](configuration.md#daimon_history_sync__meeting_pages_per_pass)
 pages and
 [`DAIMON_HISTORY_SYNC__MEETING_READS_PER_PASS`](configuration.md#daimon_history_sync__meeting_reads_per_pass)
-meetings. A copied meeting is read again a day after its last read.
+meetings, rereading a copied meeting a day after its last read.
 
-The sign-in's tokens go only to the recorder's own HTTPS hosts. When the recorder refuses
-it, copying stops and `history_status` says the recorder needs connecting again.
+The sign-in's tokens go only to the recorder's own HTTPS hosts. When the recorder refuses it, copying
+stops and `history_status` says so.
 
 A meeting moved or made private leaves its old collection's search once the listing reads
-its page. A deleted meeting leaves when the
+its page; a deleted one, when the
 next whole listing ends. A collection no Space holds leaves at once.
 
 The recorder's webhook makes the next pass look for a changed meeting. Point it at
-`https://<MCP host>/webhooks/meetings?workspace=<workspace id>`. Its signing secret is saved
-with the workspace's recorder sign-in. The route answers only where history search is On.
+`https://<MCP host>/webhooks/meetings?workspace=<workspace id>`. Its signing secret comes
+with the workspace's sign-in. The route answers only where history search is On.
 
 At most 1,000 webhook notifications wait per workspace, each for at most 7 days; the listing
-finds the meetings of any dropped.
+finds any dropped meetings.
 
 ### Company posts
 
