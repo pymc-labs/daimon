@@ -27,7 +27,7 @@ from anthropic.types.beta.beta_managed_agents_system_content_block_param import 
     BetaManagedAgentsSystemContentBlockParam,
 )
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
-from daimon.core import space_reads
+from daimon.core import rule_settings, space_reads
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import (
@@ -2411,8 +2411,12 @@ async def run_prepared_turn_impl(
                     if deps.tool_safety.enabled and deps.tool_safety.agent_rules
                     else None
                 ),
-                rule_card_for=(
-                    lambda call: (
+                # Where "Always allow" saves, if anywhere (`rule_settings.card_for`).
+                rule_card_for=lambda call: rule_settings.card_for(
+                    deps.sessionmaker,
+                    switch=rules_switch,
+                    place=rules_place,
+                    reference=(
                         (
                             ToolRuleCardReference(
                                 tenant_id=tenant_id,
@@ -2437,7 +2441,7 @@ async def run_prepared_turn_impl(
                         )
                         if deps.tool_safety.enabled and deps.tool_safety.agent_rules
                         else None
-                    )
+                    ),
                 ),
                 annotations_for=annotations_for,
             )

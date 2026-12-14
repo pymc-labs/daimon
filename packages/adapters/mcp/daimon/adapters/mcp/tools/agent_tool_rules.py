@@ -1,4 +1,7 @@
-"""Admin tools for one agent's MCP tool rules, third-party and Daimon's own."""
+"""Admin tools for one agent's MCP tool rules, third-party and Daimon's own.
+
+With Spaces On a rule is a Space's (`daimon.core.rule_settings`): with no channel, the
+Space of the agent's page; with a channel, the room's own Space, in that room."""
 
 from __future__ import annotations
 
@@ -6,10 +9,12 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._authz_facts import mcp_subject
+from daimon.adapters.mcp.tools._call_place import switch_for
 from daimon.adapters.mcp.tools._channel_target import resolve_channel
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._scopes import require_scope, scope_tags
 from daimon.adapters.mcp.tools._words import admin_noun
+from daimon.core import rule_settings
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Place, authorize
@@ -81,6 +86,40 @@ def _active(runtime: McpRuntime) -> bool:
     return runtime.settings.tool_safety.enabled and runtime.settings.tool_safety.agent_rules
 
 
+async def _home(
+    runtime: McpRuntime, auth: AuthIdentity, agent_id: str, channel: str | None
+) -> rule_settings.RuleHome:
+    """Where the rules named are: the agent's below Spaces On; On, its page's Space, or the
+    room's own Space for a channel. Refused, with why, with no switch value."""
+    try:
+        if channel is None:
+            return await rule_settings.agent_home(
+                runtime.session_factory,
+                tenant_id=auth.tenant_id,
+                ma_agent_id=agent_id,
+                switch=switch_for(runtime, auth),
+            )
+        return await rule_settings.room_home(
+            runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            platform=auth.platform or None,
+            channel_id=channel,
+            switch=switch_for(runtime, auth),
+        )
+    except rule_settings.RuleChangeRefused as exc:
+        raise ToolError(f"{exc} Nothing was changed.") from exc
+
+
+def _changeable(home: rule_settings.RuleHome) -> None:
+    if home.held is not None:
+        raise ToolError(f"{home.held} Nothing was changed. Do not retry.")
+
+
+def _where(home: rule_settings.RuleHome) -> dict[str, object]:
+    """Who the rules are for, with Spaces On (the Space's name, as a page shows it)."""
+    return {"applies_to": home.applies_to} if home.applies_to else {}
+
+
 async def _list(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -91,11 +130,11 @@ async def _list(
     channel = await _channel(runtime, auth, channel_id)
     _require_rule_access(auth, channel)
     agent = await _agent(runtime, auth, agent_name)
+    home = await _home(runtime, auth, agent.id, channel)
     async with runtime.session_factory() as session:
-        rows = await store.list_rules(
-            session, tenant_id=auth.tenant_id, agent_id=agent.id, channel_id=channel
-        )
-    return {"rules": rows, "active": _active(runtime)}
+        rows = await rule_settings.listed(session, home, agent_id=agent.id, channel_id=channel)
+    held = {"read_only": str(home.held)} if home.held is not None else {}
+    return {"rules": rows, "active": _active(runtime), **_where(home), **held}
 
 
 async def _set(
@@ -113,11 +152,13 @@ async def _set(
     _require_rule_access(auth, channel)
     agent = await _agent(runtime, auth, agent_name)
     url = _server_url(agent, tool_key)
+    home = await _home(runtime, auth, agent.id, channel)
+    _changeable(home)
     try:
         async with runtime.session_factory.begin() as session:
-            row = await store.set_rule(
+            row = await rule_settings.save(
                 session,
-                tenant_id=auth.tenant_id,
+                home,
                 agent_id=agent.id,
                 agent_name=agent.name,
                 tool_key=tool_key,
@@ -130,7 +171,7 @@ async def _set(
             )
     except PermissionError as exc:  # the store's own answer, e.g. a private channel
         raise ToolError(f"{exc} Nothing was changed. Do not retry.") from exc
-    return {"rule": row, "active": _active(runtime)}
+    return {"rule": row, "active": _active(runtime), **_where(home)}
 
 
 async def _clear(
@@ -145,19 +186,18 @@ async def _clear(
     channel = await _channel(runtime, auth, channel_id, lenient=True)
     _require_rule_access(auth, channel)
     agent = await _agent(runtime, auth, agent_name)
+    home = await _home(runtime, auth, agent.id, channel)
+    _changeable(home)
     try:
         async with runtime.session_factory.begin() as session:
-            existing = await store.get_rule(
-                session,
-                tenant_id=auth.tenant_id,
-                agent_id=agent.id,
-                tool_key=tool_key,
-                channel_id=channel,
+            existing = await rule_settings.current(
+                session, home, agent_id=agent.id, tool_key=tool_key, channel_id=channel
             )
             url = existing.server_url if existing is not None else _server_url(agent, tool_key)
-            row = await store.clear_rule(
+            row = await rule_settings.save(
                 session,
-                tenant_id=auth.tenant_id,
+                home,
+                rule=None,
                 agent_id=agent.id,
                 agent_name=agent.name,
                 tool_key=tool_key,
@@ -168,7 +208,7 @@ async def _clear(
             )
     except PermissionError as exc:  # the store's own answer, e.g. a private channel
         raise ToolError(f"{exc} Nothing was changed. Do not retry.") from exc
-    return {"rule": row, "active": _active(runtime)}
+    return {"rule": row, "active": _active(runtime), **_where(home)}
 
 
 def register_agent_tool_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -176,7 +216,9 @@ def register_agent_tool_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def list_agent_tool_rules(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, agent_name: str, channel_id: str | None = None
     ) -> dict[str, object]:
-        """List an agent's tool rules, optionally for one channel."""
+        """List an agent's tool rules, optionally for one channel. Where the team uses
+        Spaces, these are the rules of the agent's Space, or of the channel's Space for a
+        channel, and `applies_to` says who they are for."""
         return await _list(runtime, await _auth(ctx), agent_name, channel_id)
 
     @mcp.tool(tags={"admin", *scope_tags("channels:write")})
@@ -188,7 +230,8 @@ def register_agent_tool_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         scope: store.Scope = "chat",
         channel_id: str | None = None,
     ) -> dict[str, object]:
-        """Set one agent's tool rule."""
+        """Set one agent's tool rule. Where the team uses Spaces, it is set for the agent's
+        Space, or for the channel's Space in that channel (`applies_to`)."""
         return await _set(runtime, await _auth(ctx), agent_name, tool_key, rule, scope, channel_id)
 
     @mcp.tool(tags={"admin", *scope_tags("channels:write")})
@@ -198,5 +241,6 @@ def register_agent_tool_rule_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         tool_key: str,
         channel_id: str | None = None,
     ) -> dict[str, object]:
-        """Clear one agent's tool rule."""
+        """Clear one agent's tool rule. Where the team uses Spaces, the rule of the agent's
+        Space, or of the channel's Space in that channel."""
         return await _clear(runtime, await _auth(ctx), agent_name, tool_key, channel_id)

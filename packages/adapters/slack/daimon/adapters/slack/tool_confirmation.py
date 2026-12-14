@@ -59,9 +59,8 @@ from daimon.core.posted_controls.lifecycle import (
 from daimon.core.posted_controls.tool_rule_confirmation import (
     ASK_ADMIN_MESSAGE,
     ONLY_ADMIN_MESSAGE,
-    SAVE_FAILED_MESSAGE,
-    STALE_RULE_MESSAGE,
     allowed_rule_scope,
+    not_saved_message,
     save_always_allow,
     snapshot_tool_rule,
 )
@@ -420,7 +419,7 @@ class SlackConfirmationCards:
             await _ephemeral(
                 posted,
                 clicker,
-                STALE_RULE_MESSAGE if result == "stale" else SAVE_FAILED_MESSAGE,
+                not_saved_message(result),
             )
 
 

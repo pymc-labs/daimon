@@ -33,12 +33,13 @@ export function ToolRules({ c, s }: { c: ChannelDetail; s: ChannelSettings }) {
   const { data: roster = [] } = useAgents()
   const [out, setOut] = useState<Outcome | null>(null)
   const [draft, setDraft] = useState(BLANK)
-  const { editable, rules } = s.tool_rules
-  const choices = agentChoices(roster, [...new Set(rules.map((r) => r.agent))], s.agents)
+  const { editable, rules, applies_to, held } = s.tool_rules
+  const choices = agentChoices(roster, [...new Set(rules.flatMap((r) => (r.agent ? [r.agent] : [])))], s.agents)
   const picked = useAgent(agentOf(s.agents, draft.agent)?.id ?? roster.find((a) => a.name === draft.agent)?.id ?? "")
   const toolOptions = (picked.data?.mcp_servers ?? []).flatMap((m) => m.tools.map((t) => ({ value: `${m.key}/${t.name}`, label: `${m.name}: ${t.name}` })))
   const edit = c.can_manage && editable
   if (!c.can_manage && !rules.length) return null
+  // Where the team uses Spaces a rule is the room's Space's: the agent only names the tool.
 
   const apply = async (next: Pick<ToolRule, "agent" | "tool"> & { rule: ToolRule["rule"]; scope?: Scope }) => {
     const r = await save.run("put", "tool-rules", toolRuleChange(next, rules))
@@ -50,15 +51,16 @@ export function ToolRules({ c, s }: { c: ChannelDetail; s: ChannelSettings }) {
   return (
     <PanelSection title="Tool rules">
       <div className="space-y-3 text-sm">
+        {applies_to && <div className="text-xs text-muted-foreground">{applies_to}</div>}
         {rules.length > 0 && (
           <Rows>
             {rules.map((r) => {
-              const who = agentOf(s.agents, r.agent)!
+              const who = agentOf(s.agents, r.agent)
               return (
-                <li key={`${r.agent}/${r.tool}`} className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 px-3 py-2 max-sm:grid-cols-1">
+                <li key={`${r.agent ?? ""}/${r.tool}`} className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 px-3 py-2 max-sm:grid-cols-1">
                   <div className="min-w-0">
                     <div className="truncate font-medium">{toolName(r)}</div>
-                    <div className="text-xs text-muted-foreground"><AgentLink id={who.id} name={who.name} avatar={who.avatar} /></div>
+                    {who && <div className="text-xs text-muted-foreground"><AgentLink id={who.id} name={who.name} avatar={who.avatar} /></div>}
                   </div>
                   {edit ? (
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -73,7 +75,8 @@ export function ToolRules({ c, s }: { c: ChannelDetail; s: ChannelSettings }) {
           </Rows>
         )}
         {!rules.length && !edit && <span className="text-faint">None</span>}
-        {c.can_manage && !editable && <div className="text-xs text-muted-foreground">Read only</div>}
+        {c.can_manage && held && <div className="text-xs text-muted-foreground">{held}</div>}
+        {c.can_manage && !editable && !held && <div className="text-xs text-muted-foreground">Read only</div>}
         {edit && (
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-[1fr_1fr_auto_auto]">
             <Pick value={draft.agent} options={choices.map((a) => ({ value: a.key, label: a.name }))} label="Agent" onChange={(agent) => setDraft({ ...draft, agent, tool: "" })} />

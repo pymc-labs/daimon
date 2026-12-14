@@ -9,7 +9,12 @@ from datetime import UTC, datetime
 from typing import Literal
 
 import structlog
-from daimon.core._models import AgentToolRuleHistoryRecord, AgentToolRuleRecord, Tenant
+from daimon.core._models import (
+    AgentToolRuleHistoryRecord,
+    AgentToolRuleRecord,
+    SpaceAgent,
+    Tenant,
+)
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, AgentRef, Place, Subject, authorize
 from daimon.core.own_tools import REPLACED_BY
@@ -23,7 +28,7 @@ from daimon.core.tool_safety import (
     stricter_agent_tool_rule,
 )
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import Select, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -386,6 +391,116 @@ async def set_rule(
     `expected_revision=None` is an unconditional admin edit. For CAS, zero
     means no row yet. A clear of a missing row still writes revision one.
     """
+    await _may_write(session, tenant_id, actor, AgentRef.of(agent_name), channel_id)
+    _check(tool_key, server_url, rule, scope)
+    await _lock(session, tenant_id)
+    row = await session.scalar(
+        select(AgentToolRuleRecord).where(
+            AgentToolRuleRecord.tenant_id == tenant_id,
+            AgentToolRuleRecord.agent_id == agent_id,
+            AgentToolRuleRecord.tool_key == tool_key,
+            AgentToolRuleRecord.channel_id.is_not_distinct_from(channel_id),
+        )
+    )
+    return await _write(
+        session,
+        row,
+        AgentToolRuleRecord(
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            tool_key=tool_key,
+            channel_id=channel_id,
+            server_url=server_url,
+        ),
+        rule=rule,
+        scope=scope,
+        set_by=set_by,
+        expected_revision=expected_revision,
+    )
+
+
+async def get_space_rule(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    space_id: uuid.UUID,
+    tool_key: str,
+    channel_id: str | None = None,
+) -> AgentToolRule | None:
+    """`get_rule` for the rule a Space holds (`set_space_rule`)."""
+    row = await session.scalar(_space_row(tenant_id, space_id, tool_key, channel_id))
+    return _view(row) if row is not None else None
+
+
+async def set_space_rule(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    space_id: uuid.UUID,
+    tool_key: str,
+    channel_id: str | None = None,
+    server_url: str,
+    rule: Rule | None,
+    scope: Scope = "chat",
+    set_by: str,
+    actor: Subject,
+    expected_revision: int | None = None,
+) -> AgentToolRule:
+    """`set_rule` for the rule a Space holds, with Spaces On: one row a Space, room and
+    tool, whatever agent runs there. A new row names the Space's agent (`space_agents`),
+    or its stand-in `space:<id>`, as the `spaces_stage_a` trigger would, so the release
+    still reading by agent sees the same row."""
+    mapped = await session.execute(
+        select(SpaceAgent.ma_agent_id, SpaceAgent.agent_name).where(
+            SpaceAgent.tenant_id == tenant_id, SpaceAgent.space_id == space_id
+        )
+    )
+    agent = mapped.first()
+    agent_id, agent_name = (agent[0], agent[1]) if agent else (f"space:{space_id}", "space")
+    await _may_write(
+        session, tenant_id, actor, AgentRef.of(agent_name) if agent else None, channel_id
+    )
+    _check(tool_key, server_url, rule, scope)
+    await _lock(session, tenant_id)
+    row = await session.scalar(_space_row(tenant_id, space_id, tool_key, channel_id))
+    return await _write(
+        session,
+        row,
+        AgentToolRuleRecord(
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            space_id=space_id,
+            tool_key=tool_key,
+            channel_id=channel_id,
+            server_url=server_url,
+        ),
+        rule=rule,
+        scope=scope,
+        set_by=set_by,
+        expected_revision=expected_revision,
+    )
+
+
+def _space_row(
+    tenant_id: uuid.UUID, space_id: uuid.UUID, tool_key: str, channel_id: str | None
+) -> Select[tuple[AgentToolRuleRecord]]:
+    return select(AgentToolRuleRecord).where(
+        AgentToolRuleRecord.tenant_id == tenant_id,
+        AgentToolRuleRecord.space_id == space_id,
+        AgentToolRuleRecord.tool_key == tool_key,
+        AgentToolRuleRecord.channel_id.is_not_distinct_from(channel_id),
+    )
+
+
+async def _may_write(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    actor: Subject,
+    agent: AgentRef | None,
+    channel_id: str | None,
+) -> None:
     action = (
         Action.SET_AGENT_TOOL_RULE if channel_id is None else Action.SET_CHANNEL_AGENT_TOOL_RULE
     )
@@ -395,7 +510,7 @@ async def set_rule(
         await load_access_policy(session, tenant_id=tenant_id),
         subject=actor,
         action=action,
-        agent=AgentRef.of(agent_name),
+        agent=agent,
         place=Place(channel_id=channel_id),
     )
     if not decision:
@@ -406,6 +521,9 @@ async def set_rule(
         )
     if channel_id is not None and not channel_id:
         raise ValueError("channel_id must name a parent channel")
+
+
+def _check(tool_key: str, server_url: str, rule: Rule | None, scope: Scope) -> None:
     server, separator, tool = tool_key.partition("/")
     if (
         not separator
@@ -420,17 +538,26 @@ async def set_rule(
         raise ValueError("tool_key must be exactly server/tool with a server URL")
     if rule not in (None, "allow", "ask", "deny") or scope not in ("chat", "chat_and_routines"):
         raise ValueError("invalid agent tool rule or scope")
+
+
+async def _lock(session: AsyncSession, tenant_id: uuid.UUID) -> None:
     await session.scalar(
         select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(key_share=True)
     )
-    row = await session.scalar(
-        select(AgentToolRuleRecord).where(
-            AgentToolRuleRecord.tenant_id == tenant_id,
-            AgentToolRuleRecord.agent_id == agent_id,
-            AgentToolRuleRecord.tool_key == tool_key,
-            AgentToolRuleRecord.channel_id.is_not_distinct_from(channel_id),
-        )
-    )
+
+
+async def _write(
+    session: AsyncSession,
+    row: AgentToolRuleRecord | None,
+    new: AgentToolRuleRecord,
+    *,
+    rule: Rule | None,
+    scope: Scope,
+    set_by: str,
+    expected_revision: int | None,
+) -> AgentToolRule:
+    """Write `row` (None: `new`, not yet added) as `rule` and `scope`, after the revision
+    check, and append its history."""
     revision = row.revision if row is not None else 0
     if expected_revision is not None and revision != expected_revision:
         raise StaleAgentToolRule(f"expected revision {expected_revision}, found {revision}")
@@ -440,23 +567,12 @@ async def set_rule(
     before_server_url = row.server_url if row is not None else None
     now = datetime.now(UTC)
     if row is None:
-        row = AgentToolRuleRecord(
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            agent_name=agent_name,
-            tool_key=tool_key,
-            channel_id=channel_id,
-            server_url=server_url,
-            rule=rule,
-            scope=scope,
-            revision=1,
-            set_by=set_by,
-            set_at=now,
-        )
+        row = new
+        row.rule, row.scope, row.revision, row.set_by, row.set_at = rule, scope, 1, set_by, now
         session.add(row)
     else:
-        row.agent_name = agent_name
-        row.server_url = server_url
+        row.agent_name = new.agent_name if new.space_id is None else row.agent_name
+        row.server_url = new.server_url
         row.rule = rule
         row.scope = scope
         row.revision += 1
@@ -464,10 +580,11 @@ async def set_rule(
         row.set_at = now
     session.add(
         AgentToolRuleHistoryRecord(
-            tenant_id=tenant_id,
-            agent_id=agent_id,
-            tool_key=tool_key,
-            channel_id=channel_id,
+            tenant_id=row.tenant_id,
+            agent_id=row.agent_id,
+            space_id=row.space_id,
+            tool_key=row.tool_key,
+            channel_id=row.channel_id,
             revision=row.revision,
             set_by=set_by,
             set_at=now,
@@ -477,8 +594,8 @@ async def set_rule(
             before_server_url=before_server_url,
             after_rule=rule,
             after_scope=scope,
-            after_agent_name=agent_name,
-            after_server_url=server_url,
+            after_agent_name=row.agent_name,
+            after_server_url=row.server_url,
         )
     )
     await session.flush()

@@ -182,8 +182,7 @@ class Here:
     """The same decision made again on the stored facts as they are now (`here_at`)."""
 
     def label(self, space: uuid.UUID) -> str:
-        name = self.names.get(space)
-        return f"People in {name}" if name else "Everyone on the team"
+        return space_label(self.names, space)
 
     @property
     def choices(self) -> tuple[Choice, ...]:
@@ -227,6 +226,14 @@ class Here:
         raise KeySaveRefused(
             "Choose who can use this key.", "Pick one of your Spaces, then save.", kind="choose"
         )
+
+
+def space_label(names: Mapping[uuid.UUID, str], space: uuid.UUID) -> str:
+    """Who a Space's keys and tool rules are for, in the one wording every page uses:
+    "People in <its name>", or "Everyone on the team" for the workspace's own Space.
+    `names` are the named Spaces by id (`Here.names`)."""
+    name = names.get(space)
+    return f"People in {name}" if name else "Everyone on the team"
 
 
 def _place(call: CallPlace, names: tuple[str, ...], why: str) -> space_access.Place:

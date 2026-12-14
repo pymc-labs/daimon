@@ -21,7 +21,7 @@ from anthropic.types.beta.beta_managed_agents_skill_params import BetaManagedAge
 from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
-from daimon.core import agent_editing
+from daimon.core import agent_editing, rule_settings
 from daimon.core.agent_catalog import provider_efforts
 from daimon.core.agent_editing import (
     AgentActor,
@@ -64,7 +64,7 @@ from daimon.core.model_presets import ModelConfig
 from daimon.core.models_catalog import is_priced_claude_model, list_model_choices
 from daimon.core.permissions import SEALED_REFUSAL, WEB_PLACE_ID
 from daimon.core.stores import agent_drafts as drafts_store
-from daimon.core.stores import agent_helpers, agent_tool_rules
+from daimon.core.stores import agent_helpers
 from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.stores.domain import (
     AgentBackendRevision,
@@ -1056,6 +1056,22 @@ async def _check_added_helpers(
         agent_editing.check_helper(agent.id, helper.id, live=found is not None)
 
 
+async def _rule_home(
+    deps: AgentChangeDeps, *, actor: AgentActor, agent: BetaManagedAgentsAgent
+) -> rule_settings.RuleHome:
+    """Where a draft's rule changes are written, refused before any write when they can't
+    be (no switch value, or no Space for the agent's page)."""
+    try:
+        home = await rule_settings.agent_home(
+            deps.edit.session_factory, tenant_id=actor.tenant_id, ma_agent_id=agent.id
+        )
+    except rule_settings.RuleChangeRefused as exc:
+        raise AgentEditError(str(exc), kind="unavailable") from exc
+    if home.held is not None:
+        raise AgentEditError(str(home.held), kind="unavailable")
+    return home
+
+
 async def _write(
     deps: AgentChangeDeps,
     *,
@@ -1076,6 +1092,8 @@ async def _write(
     rules = rule_changes(changes)
     if rules and not actor.subject.is_admin:
         raise AgentEditError("Only an admin can change tool rules.", kind="forbidden")
+    # Where the rules go: the agent's below On, its page's Space On (`rule_settings`).
+    rule_home = await _rule_home(deps, actor=actor, agent=agent) if rules else None
     await _check_added_skills(deps, actor=actor, base=base, target=target)
     await _check_added_helpers(deps, actor=actor, agent=agent, base=base, target=target)
     patch = patch_for(agent, changes, target)
@@ -1117,12 +1135,14 @@ async def _write(
         for server_key, tool in rules:
             server = servers[server_key]
             rule: Rule = next(t for t in server.tools if t.name == tool).rule
-            await agent_tool_rules.set_rule(
+            assert rule_home is not None
+            await rule_settings.save(
                 session,
-                tenant_id=actor.tenant_id,
+                rule_home,
                 agent_id=agent.id,
                 agent_name=agent.name,
                 tool_key=f"{server_key}/{tool}",
+                channel_id=None,
                 server_url=server.url,
                 rule=rule,
                 set_by=str(actor.account_id),

@@ -1,6 +1,8 @@
 {
   "description": [
-    "List an agent's tool rules, optionally for one channel."
+    "List an agent's tool rules, optionally for one channel. Where the team uses",
+    "Spaces, these are the rules of the agent's Space, or of the channel's Space for a",
+    "channel, and `applies_to` says who they are for."
   ],
   "parameters": {
     "additionalProperties": false,

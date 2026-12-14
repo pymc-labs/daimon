@@ -149,7 +149,8 @@ export type ChannelApprovals = {
 }
 export type CostFooter = { shown: boolean; editable: boolean }
 export type ThreadOverrideKind = "participation" | "progress_plans" | "thread_rule" | "handoff"
-export type ToolRule = { agent: string; tool: string; tool_label: string; server_name: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number }
+/** `agent` is null where the team uses Spaces: the rule is the room's Space's. */
+export type ToolRule = { agent: string | null; tool: string; tool_label: string; server_name: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number }
 /** `key` is a day (YYYY-MM-DD), an agent id or a person id; null when unknown. */
 export type SpendAmount = { key: string | null; name: string | null; usd: number }
 
@@ -160,7 +161,8 @@ export type ChannelSettings = {
   approvals: ChannelApprovals
   skills: { skill_id: string; name: string }[]
   /** `editable` is false while tool safety is off, or for members. */
-  tool_rules: { editable: boolean; rules: ToolRule[] }
+  /** `applies_to`: who the room's rules are for (Spaces); `held`: why they are read only, and what to do. */
+  tool_rules: { editable: boolean; rules: ToolRule[]; applies_to?: string | null; held?: string | null }
   provider_pin: { backend: string; model: string | null; model_label: string | null; local: number } | null
   /** The models an admin may pin, `value` as `provider:id`; empty for a member. */
   pin_choices: { value: string; label: string; provider: string; price: string | null }[]
@@ -180,7 +182,7 @@ export type EnvironmentChange = { environment: string | null; expected: string |
 /** POST /:id/skills. `skill` is a name or id to add, the skill id to remove; `expected` the skill ids as read. */
 export type SkillChange = { action: "add" | "remove"; skill: string; expected: string[] }
 /** PUT /:id/tool-rules. null rule clears; `expected_revision` is the rule's revision as read (0 when none). */
-export type ToolRuleChange = { agent: string; tool: string; rule: ToolRule["rule"]; scope?: ToolRule["scope"]; expected_revision: number }
+export type ToolRuleChange = { agent: string | null; tool: string; rule: ToolRule["rule"]; scope?: ToolRule["scope"]; expected_revision: number }
 /** POST /:id/provider-pin. `expected_local` is the pin as read, null for none. */
 export type PinSet = { value: string; expected_local: number | null }
 /** POST /:id/provider-pin/clear. */

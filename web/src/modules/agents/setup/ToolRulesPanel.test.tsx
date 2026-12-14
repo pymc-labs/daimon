@@ -32,6 +32,12 @@ describe("ToolRulesPanel", () => {
     await waitFor(() => expect(api.put).toHaveBeenCalledWith("/api/agents/ag_w/tool-rules", { tool: "notes/write", rule: "ask", scope: "chat_and_routines", expected_revision: 2 }))
   })
 
+  it("says who the rules are for where the team uses Spaces", async () => {
+    vi.mocked(api.get).mockResolvedValue({ active: true, rules: [], applies_to: "Everyone on the team" } as never)
+    render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} /></QueryClientProvider>)
+    expect(await screen.findByText("Everyone on the team")).toBeInTheDocument()
+  })
+
   it("only reads while tool safety is off", async () => {
     vi.mocked(api.get).mockResolvedValue({ active: false, rules: [{ tool: "notes/write", rule: "deny", scope: "chat", revision: 1 }] } as never)
     render(<QueryClientProvider client={new QueryClient()}><ToolRulesPanel {...props} /></QueryClientProvider>)

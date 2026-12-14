@@ -1,6 +1,7 @@
 {
   "description": [
-    "Set one agent's tool rule."
+    "Set one agent's tool rule. Where the team uses Spaces, it is set for the agent's",
+    "Space, or for the channel's Space in that channel (`applies_to`)."
   ],
   "parameters": {
     "additionalProperties": false,
