@@ -170,9 +170,24 @@ REGISTRY: Final[tuple[Integration, ...]] = (
     Integration("toggl"),
     Integration(
         "notion",
-        tools=frozenset({"notion_find", "notion_page", "notion_rows", "notion_change"}),
-        writes=frozenset({"notion_change"}),
-        confirmed=MappingProxyType({"notion_change": "changes"}),
+        tools=frozenset(
+            {
+                "notion_find",
+                "notion_page",
+                "notion_rows",
+                "notion_change",
+                "notion_add",
+                "notion_add_row",
+            }
+        ),  # fmt: skip
+        writes=frozenset({"notion_change", "notion_add", "notion_add_row"}),
+        confirmed=MappingProxyType(
+            {
+                "notion_change": "changes",
+                "notion_add": "lines_to_add",
+                "notion_add_row": "new_values",
+            }
+        ),
         cards=MappingProxyType(
             {
                 "notion_change": WriteCard(
@@ -198,10 +213,53 @@ REGISTRY: Final[tuple[Integration, ...]] = (
                     # message, an edit, a new page), which changing it back doesn't recall.
                     cannot_undo="This can start Notion automations set on this table. "
                     "Changing it back will not undo them.",
-                )
+                ),
+                "notion_add": WriteCard(
+                    "Add to the end of a Notion page",
+                    "Nothing was added in Notion",
+                    # The bound: the end of this one page, nothing on it changed. Not
+                    # destructive (it only adds; Notion's automations run on a table's rows,
+                    # not a page's text), so what Daimon can't undo is said here.
+                    "Notion adds these lines at the end of this page at once, and changes "
+                    "nothing already on it. Daimon can't remove them; they can be deleted in "
+                    "Notion.",
+                    (
+                        Fact("Notion workspace", "workspace_name"),
+                        Fact("Page", "page_name"),
+                        Fact("The page in Notion", "page_id", link="https://www.notion.so/{}"),
+                        # Each line as it is added, one a line: one starting [ ] or [x] is a
+                        # to-do, as the page is read back.
+                        Fact("Added at the end", "lines_to_add", limit=800, listed="\n"),
+                    ),
+                ),
+                "notion_add_row": WriteCard(
+                    "Add a row to a Notion table",
+                    "No row was added in Notion",
+                    # The bound: one row, in this one table, with only these values.
+                    "Notion adds one row to this table at once, with only these values.",
+                    (
+                        Fact("Notion workspace", "workspace_name"),
+                        Fact("Table", "table_name"),
+                        # The database's own page: Daimon adds rows only to a database that
+                        # holds one table, so this opens the table the row goes to.
+                        Fact("The table in Notion", "database_id", link="https://www.notion.so/{}"),
+                        Fact(
+                            "Values",
+                            "new_values",
+                            "none",
+                            limit=400,
+                            each=Each("column", (("Value", "new"),)),
+                        ),
+                    ),
+                    # A new row can start a "page added" automation, which deleting the row
+                    # doesn't recall; and Daimon has no way to delete it.
+                    cannot_undo="This can start Notion automations set on this table, which "
+                    "deleting the row will not undo. Daimon can't remove the row; it can be "
+                    "deleted in Notion.",
+                ),
             }
         ),
-        destructive=frozenset({"notion_change"}),
+        destructive=frozenset({"notion_change", "notion_add_row"}),
     ),
     Integration(
         "mailchimp",

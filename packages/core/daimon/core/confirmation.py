@@ -982,7 +982,10 @@ def integration_card(tool_name: str, data: Mapping[str, object]) -> IntegrationC
     for fact in card.facts:
         value = data.get(fact.field)
         if fact.listed is not None and isinstance(value, str):
-            # Each item as the write sends it (`listed_items`), one a line.
+            # A hidden character anywhere in what was typed is refused, even one at an
+            # item's end that the listing trims; then each item as the write sends it
+            # (`listed_items`), one a line.
+            _card_value(fact, value)
             value = "\n".join(listed_items(value, fact.listed))
         if fact.each is not None and isinstance(value, list):
             # Each item in the lines its `Each` sets out, every value whole and as sent.

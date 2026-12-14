@@ -126,6 +126,14 @@ _ALLOWED_TEXT: dict[tuple[str, str], str] = {
         "packages/adapters/mcp/daimon/adapters/mcp/tools/integrations/notion/__init__.py",
         "Daimon's Notion key is for another Notion workspace",
     ): "Notion's own name for the space its pages are in, always as Notion workspace",
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/integrations/notion/__init__.py",
+        "Add lines to the end of a Notion page",
+    ): "Notion's own name for the space its pages are in, always as Notion workspace",
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/integrations/notion/__init__.py",
+        "Add a row to a Notion table",
+    ): "Notion's own name for the space its pages are in, always as Notion workspace",
     ("packages/core/daimon/core/integration_registry.py", "Notion workspace"): (
         "Notion's own name for the space its pages are in, a label on Notion's change card"
     ),

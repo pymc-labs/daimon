@@ -5,7 +5,9 @@
     "a choice by its name, several as a list, a checkbox as Yes or No, a date as",
     "YYYY-MM-DD. For you, not to pass on: `fields` gives each column's kind and choices;",
     "notion_change takes the Notion workspace, the table's title, a row's id, its first value",
-    "(its title) and each column's name and value exactly as shown here. A column with",
+    "(its title) and each column's name and value exactly as shown here; notion_add_row",
+    "takes the Notion workspace, the table's title, database_id and each column's name the",
+    "same way. A column with",
     "cannot_change can't be changed: tell the person that sentence instead of asking for",
     "the change. For more, call again with cursor set to next_cursor."
   ],

@@ -1,4 +1,5 @@
-"""Notion: find pages and tables, read a page or a table's rows, and change a row's values.
+"""Notion: find pages and tables, read a page or a table's rows, change a row's values,
+add lines to the end of a page, and add a row to a table.
 
 Everything is read and changed as the workspace's Notion integration, which sees only the
 pages and tables an admin shared with it, whoever asks. Pages and tables are given by
@@ -20,8 +21,22 @@ itself, or that name people, pages or files, can't be changed here
 (`values.cannot_change`). A change can start automations set on the table in Notion, which
 changing the value back doesn't undo, so it is marked destructive and its card says so.
 
-Daimon never sends a change again on its own: after an answer that doesn't say whether it
-was saved, the person hears that, and the agent is told to look first (`api.CHECK`).
+Two writes only add, on the same card and the same checks: the Notion workspace the saved
+key is for, then the page or the table by its title and a link that opens it, then each line
+or value exactly as it is sent. `notion_add` adds at most `MOST_LINES` lines to the end of
+one page, a line shown `[ ] ` or `[x] ` as a to-do (as `notion_page` reads one) and any
+other as a paragraph; nothing already on the page changes. It isn't marked destructive: it
+only adds, and Notion's automations run on a table's rows, not a page's text. Daimon has
+no way to remove the lines, which can be deleted in Notion, and its card says so.
+`notion_add_row` adds one row, with at most `MAX_CHANGES` values including its title, only to a
+database that holds one table, so the link the card shows opens the table it goes to. It is
+marked destructive, as a change is: a new row can start automations set on the table,
+which deleting the row doesn't undo; its card says that, and that the row can be deleted
+only in Notion.
+
+Daimon never sends a write again on its own: after an answer that doesn't say whether it was
+done, the person hears that, and the agent is told to look first (`api.CHECK`,
+`api.PAGE_CHECK`, `api.ROWS_CHECK`).
 """
 
 from __future__ import annotations
@@ -34,6 +49,7 @@ from daimon.adapters.mcp.tools.integrations import _host, _vendor
 from daimon.adapters.mcp.tools.integrations._host import Table
 from daimon.adapters.mcp.tools.integrations.notion import api, values
 from daimon.adapters.mcp.tools.integrations.notion.api import faithful, objects, one
+from daimon.core.integration_registry import listed_items
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -48,6 +64,10 @@ SEARCH_PAGES: Final = 3
 NEAR: Final = 5
 MOST_BLOCKS: Final = 300
 MAX_CHANGES: Final = 10
+MOST_LINES: Final = 20
+"""The most lines one addition adds to a page."""
+TO_DO: Final[Mapping[str, bool]] = {"[ ] ": False, "[x] ": True}
+"""How a line starts to be a to-do, and whether it is done: as `notion_page` shows one."""
 MAX_COLUMNS: Final = 25
 QUERY: Final = 500
 UNTITLED: Final = "Untitled"
@@ -56,6 +76,12 @@ NOTHING_FOUND: Final = (
     "integration, and matches words in titles, so this doesn't show that none exists."
 )
 CANNOT_CHANGE_AGENT: Final = "tell the person this, and don't ask for this change again."
+AGAIN_ROWS: Final = (
+    "read the table again with notion_rows, pass the names exactly as shown, and ask again."
+)
+AGAIN_PAGE: Final = (
+    "read the page again with notion_page, pass the names exactly as shown, and ask again."
+)
 
 
 class Change(BaseModel):
@@ -73,6 +99,18 @@ class Change(BaseModel):
         description="The new value, exactly as it should read: a choice by its name, several "
         "choices as a list of names, a checkbox as Yes or No, a date as YYYY-MM-DD. Empty "
         "text, or an empty list, clears it."
+    )
+
+
+class NewValue(BaseModel):
+    """One value of a new row: what the card shows and what is sent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    column: str = Field(description="The column's name, exactly as notion_rows names it.")
+    new: str | list[str] = Field(
+        description="The value, exactly as it should read: a choice by its name, several "
+        "choices as a list of names, a checkbox as Yes or No, a date as YYYY-MM-DD."
     )
 
 
@@ -98,6 +136,8 @@ class NotionPage(Table):
 
     page_id: str
     link: str
+    workspace: str
+    """The Notion workspace, as an addition takes it."""
 
 
 class NotionRows(Table):
@@ -106,15 +146,24 @@ class NotionRows(Table):
     workspace: str
     """The Notion workspace, as a change takes it."""
     table_id: str
+    database_id: str
+    """The table's database, as adding a row takes it."""
     fields: list[ColumnInfo]
     next_cursor: str | None = None
 
 
 class NotionDone(_host.Answer):
-    """What a change did, for the person, and the row it was done to."""
+    """What a change or a new row did, for the person, and the row it was done to."""
 
     done: str
     row_id: str
+
+
+class NotionAdded(_host.Answer):
+    """What an addition to a page did, for the person, and the page."""
+
+    done: str
+    page_id: str
 
 
 def _fold(text: str) -> str:
@@ -292,6 +341,85 @@ def _table_of(row: Mapping[str, Any]) -> str:
     return source_id
 
 
+async def _same_workspace(use: api.Call, given: str, again: str) -> None:
+    """The account check: the saved key is for the Notion workspace the card shows."""
+    if await api.workspace(use) != given:
+        raise ToolError(
+            _host.refusal(
+                "Daimon's Notion key is for another Notion workspace than the one the "
+                "request showed, so nothing was done.",
+                agent=again,
+            )
+        )
+
+
+def _same_title(wanted: str, now: str, what: str, again: str) -> None:
+    """`now`, a title in Notion, is the one the card shows, and shows exactly."""
+    if not faithful(now):
+        raise ToolError(
+            _host.refusal(
+                f"The {what} in Notion has spacing or characters a card can't show exactly, "
+                "so nothing was done. Correcting it in Notion fixes this.",
+                agent=CANNOT_CHANGE_AGENT,
+            )
+        )
+    if now != wanted:
+        raise ToolError(
+            _host.refusal(
+                f"The {what} in Notion isn't the one the request showed, so nothing was done. "
+                "It may have changed since.",
+                agent=again,
+            )
+        )
+
+
+def _column(schema: Mapping[str, Any], name: str, names: Sequence[str]) -> dict[str, Any]:
+    """The column `name` of a table, one a write may set."""
+    column = schema.get(name)
+    if not isinstance(column, dict):
+        raise ToolError(
+            _host.refusal(
+                f'The table has no column called "{_vendor.plain(name, (), 120)}", so nothing '
+                "was done.",
+                agent="take each column's name from notion_rows, and ask again.",
+            )
+        )
+    found = cast(dict[str, Any], column)
+    if (why := values.cannot_change(name, found, names)) is not None:
+        raise ToolError(_host.refusal(f"{why} Nothing was done.", agent=CANNOT_CHANGE_AGENT))
+    return found
+
+
+def _rich(text: str) -> list[JsonValue]:
+    return [{"type": "text", "text": {"content": text}}]
+
+
+def blocks(lines: str) -> list[dict[str, JsonValue]]:
+    """The blocks an addition sends for `lines`, each line as its card shows it
+    (`listed_items`): a to-do for a line that starts as one (`TO_DO`), else a paragraph."""
+    items = listed_items(lines, "\n")
+    if not 1 <= len(items) <= MOST_LINES:
+        raise ToolError(f"Add 1 to {MOST_LINES} lines at once. Nothing was added.")
+    out: list[dict[str, JsonValue]] = []
+    for item in items:
+        if item in (m.strip() for m in TO_DO):  # a box alone, its space trimmed as listed
+            raise ToolError("A to-do needs words after its box. Nothing was added.")
+        mark = next((m for m in TO_DO if item.startswith(m)), None)
+        text = item.removeprefix(mark) if mark else item
+        if not text.strip():
+            raise ToolError("A to-do needs words after its box. Nothing was added.")
+        if len(text) > values.TEXT_MOST:
+            raise ToolError(
+                f"Notion keeps at most {values.TEXT_MOST} characters in a line. Nothing was added."
+            )
+        if mark is None:
+            out.append({"type": "paragraph", "paragraph": {"rich_text": _rich(text)}})
+        else:
+            done: dict[str, JsonValue] = {"rich_text": _rich(text), "checked": TO_DO[mark]}
+            out.append({"type": "to_do", "to_do": done})
+    return out
+
+
 def register(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool(annotations=_host.tool_annotations("notion_find"))
     async def notion_find(  # pyright: ignore[reportUnusedFunction]
@@ -350,10 +478,11 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Read a Notion page shared with Daimon's integration: its title, its link and its
         top-level blocks, each with its id, its kind and its words; a to-do shows whether it
         is done, and a child page or table its title. At most 300 blocks. Give the page by
-        its title, link or id: a title several pages share is answered with their links."""
-        use = api.Call(
-            runtime, await _host.begin(runtime, ctx, NOTION, "notion_page", {"page": page})
-        )
+        its title, link or id: a title several pages share is answered with their links.
+        For you, not to pass on: notion_add takes the Notion workspace, the page's title
+        and page_id exactly as shown here."""
+        given = {"page": page}
+        use = api.Call(runtime, await _host.begin(runtime, ctx, NOTION, "notion_page", given))
         page_id, _ = await named(use, page, "page")
         found = await api.read(use, "GET", api.path("pages", page_id))
         blocks, cut = await api.listed(
@@ -374,6 +503,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             rows=rows,
             page_id=page_id,
             link=str(found.get("url") or ""),
+            workspace=await api.workspace(use),
             note=" ".join(notes) or None,
         )
 
@@ -408,7 +538,9 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         a choice by its name, several as a list, a checkbox as Yes or No, a date as
         YYYY-MM-DD. For you, not to pass on: `fields` gives each column's kind and choices;
         notion_change takes the Notion workspace, the table's title, a row's id, its first value
-        (its title) and each column's name and value exactly as shown here. A column with
+        (its title) and each column's name and value exactly as shown here; notion_add_row
+        takes the Notion workspace, the table's title, database_id and each column's name the
+        same way. A column with
         cannot_change can't be changed: tell the person that sentence instead of asking for
         the change. For more, call again with cursor set to next_cursor."""
         given = {"table_name": table_name, "filter": filter, "sorts": sorts, "columns": columns,
@@ -455,6 +587,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             rows=rows,
             workspace=await api.workspace(use),
             table_id=source_id,
+            database_id=api.compact(one(source.get("parent")).get("database_id")),
             fields=[_info(n, one(schema[n]), names) for n in shown],
             next_cursor=more if isinstance(more, str) and more else None,
             note="Notion has more rows than these." if more else None,
@@ -504,14 +637,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             raise ToolError(f"Change 1 to {MAX_CHANGES} values at once. Nothing was done.")
         if len({c.column for c in changes}) != len(changes):
             raise ToolError("Each column can change only once in one request. Nothing was done.")
-        if await api.workspace(use) != workspace_name:
-            raise ToolError(
-                _host.refusal(
-                    "Daimon's Notion key is for another Notion workspace than the one the "
-                    "request showed, so nothing was done.",
-                    agent="read the table again with notion_rows and ask again.",
-                )
-            )
+        await _same_workspace(use, workspace_name, AGAIN_ROWS)
         source_id = _table_of(await api.read(use, "GET", address))
         source = await api.read(use, "GET", api.path("data_sources", source_id))
         schema = one(source.get("properties"))
@@ -527,44 +653,12 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
                     agent="read the table again with notion_rows and ask again.",
                 )
             )
-        for wanted, now, what in (
-            (table_name, title_of(source), "table's title"),
-            (row_name, title_of(row), "row's title"),
-        ):
-            if not faithful(now):
-                raise ToolError(
-                    _host.refusal(
-                        f"The {what} in Notion has spacing or characters a card can't show "
-                        "exactly, so nothing was done. Correcting it in Notion fixes this.",
-                        agent=CANNOT_CHANGE_AGENT,
-                    )
-                )
-            if now != wanted:
-                raise ToolError(
-                    _host.refusal(
-                        f"The {what} in Notion isn't the one the request showed, so nothing "
-                        "was done. It may have changed since.",
-                        agent="read the table again with notion_rows, pass the names exactly "
-                        "as shown, and ask again.",
-                    )
-                )
+        _same_title(table_name, title_of(source), "table's title", AGAIN_ROWS)
+        _same_title(row_name, title_of(row), "row's title", AGAIN_ROWS)
         props = one(row.get("properties"))
         sent: dict[str, JsonValue] = {}
         for c in changes:
-            column = schema.get(c.column)
-            if not isinstance(column, dict):
-                raise ToolError(
-                    _host.refusal(
-                        f'The table has no column called "{_vendor.plain(c.column, (), 120)}", '
-                        "so nothing was done.",
-                        agent="take each column's name from notion_rows, and ask again.",
-                    )
-                )
-            col = cast(dict[str, Any], column)
-            if (why := values.cannot_change(c.column, col, names)) is not None:
-                raise ToolError(
-                    _host.refusal(f"{why} Nothing was done.", agent=CANNOT_CHANGE_AGENT)
-                )
+            col = _column(schema, c.column, names)
             now, exactly = values.read_as(col, one(props.get(c.column)))
             if not exactly:
                 raise ToolError(
@@ -596,5 +690,183 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             )
         return NotionDone(done="The change was saved in Notion.", row_id=row_id)
 
+    @mcp.tool(
+        annotations=_host.tool_annotations("notion_add"),
+        description=_host.write_description(
+            "Add lines to the end of a Notion page, as Daimon's Notion integration: each a "
+            "paragraph, or a to-do when it starts with [ ] (or [x] for one already done), as "
+            "the page reads back. Nothing already on the page changes. It waits for a "
+            "person's approval first, and its card shows the Notion workspace, the page with "
+            "a link to it and each line exactly as it is added. Daimon can't remove lines it "
+            f"added; they can be deleted in Notion. At most {MOST_LINES} lines at once.",
+            "Take the Notion workspace, the page's title and page_id from notion_page, exactly "
+            "as shown there, and put each line on its own line of lines_to_add. The card "
+            "shows every line whole and can't show a long addition, so add a long text in "
+            "parts. After an "
+            "error that "
+            "says Daimon can't tell whether it was done, look with notion_page before "
+            "anything else and never add the lines again before you have looked.",
+        ),
+    )
+    async def notion_add(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        workspace_name: Annotated[
+            str, Field(description="The Notion workspace, exactly as notion_page names it.")
+        ],
+        page_name: Annotated[
+            str, Field(description="The page's title, exactly as notion_page shows it.")
+        ],
+        page_id: Annotated[str, Field(description="The page's id, from notion_page.")],
+        lines_to_add: Annotated[
+            str,
+            Field(
+                max_length=MOST_LINES * (values.TEXT_MOST + 8),
+                description=f"The lines to add, 1-{MOST_LINES}, one a line: a line that "
+                "starts with [ ] is a to-do, [x] a done one, any other a paragraph.",
+            ),
+        ],
+    ) -> NotionAdded:
+        given = {"workspace_name": workspace_name, "page_name": page_name, "page_id": page_id,
+                 "lines_to_add": lines_to_add}  # fmt: skip
+        use = api.Call(runtime, await _host.begin(runtime, ctx, NOTION, "notion_add", given))
+        address = api.path("blocks", page_id, "/children")
+        children = blocks(lines_to_add)
+        await _same_workspace(use, workspace_name, AGAIN_PAGE)
+        page = await api.read(use, "GET", api.path("pages", page_id), check=api.PAGE_CHECK)
+        if page.get("in_trash") or page.get("archived"):
+            raise ToolError("That page is in Notion's trash, so nothing was added.")
+        _same_title(page_name, title_of(page), "page's title", AGAIN_PAGE)
+        done = await api.read(
+            use, "PATCH", address, body={"children": children}, check=api.PAGE_CHECK
+        )
+        added = [b.get("type") for b in objects(done.get("results"))]
+        if added != [c["type"] for c in children]:
+            raise ToolError(
+                _host.refusal(
+                    "Notion's answer doesn't show the lines that were sent, so Daimon can't "
+                    "tell whether they were added.",
+                    agent=api.PAGE_CHECK,
+                )
+            )
+        n = len(children)
+        return NotionAdded(
+            done=f"{n} line{'s were' if n != 1 else ' was'} added at the end of the page in "
+            "Notion.",
+            page_id=page_id,
+        )
 
-__all__ = ["NOTION", "NotionDone", "NotionFound", "NotionPage", "NotionRows", "named", "register"]
+    @mcp.tool(
+        annotations=_host.tool_annotations("notion_add_row"),
+        description=_host.write_description(
+            "Add a row to a Notion table, as Daimon's Notion integration, with its title. It "
+            "waits for a person's approval first, and its card shows the Notion workspace, the "
+            "table with a link to it and, under each column's name, the value exactly as "
+            "sent. Only a table whose database holds one table, and only columns a change can "
+            "set. A new row can start automations set on the table in Notion. Daimon can't "
+            "remove a row it added; it can be deleted in Notion. At most "
+            f"{MAX_CHANGES} values, including its title.",
+            "Take the Notion workspace, the table's title, database_id and each column's name "
+            "from notion_rows, exactly as shown there; leave out a column to leave it blank. "
+            "Never ask for a column whose cannot_change is set: tell the person that "
+            "sentence. After an error that says Daimon can't tell whether it was done, look "
+            "with notion_rows before anything else and never add the row again before you "
+            "have looked.",
+        ),
+    )
+    async def notion_add_row(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        workspace_name: Annotated[
+            str, Field(description="The Notion workspace, exactly as notion_rows names it.")
+        ],
+        table_name: Annotated[
+            str, Field(description="The table's title, exactly as notion_rows shows it.")
+        ],
+        database_id: Annotated[
+            str, Field(description="The table's database_id, from notion_rows.")
+        ],
+        new_values: Annotated[
+            list[NewValue],
+            Field(description=f"The new row's values, 1-{MAX_CHANGES}, including its title."),
+        ],
+    ) -> NotionDone:
+        given = {"workspace_name": workspace_name, "table_name": table_name,
+                 "database_id": database_id,
+                 "new_values": [v.model_dump() for v in new_values]}  # fmt: skip
+        use = api.Call(runtime, await _host.begin(runtime, ctx, NOTION, "notion_add_row", given))
+        address = api.path("databases", database_id)
+        if not 1 <= len(new_values) <= MAX_CHANGES:
+            raise ToolError(
+                f"Give 1 to {MAX_CHANGES} values, including the title. Nothing was added."
+            )
+        if len({v.column for v in new_values}) != len(new_values):
+            raise ToolError("Give each column once. Nothing was added.")
+        if any(v.new in ("", []) for v in new_values):
+            raise ToolError(
+                _host.refusal(
+                    "A value of the new row is blank. Nothing was added.",
+                    agent="leave out a column to leave it blank.",
+                )
+            )
+        await _same_workspace(use, workspace_name, AGAIN_ROWS)
+        database = await api.read(use, "GET", address, check=api.ROWS_CHECK)
+        if database.get("in_trash") or database.get("archived"):
+            raise ToolError("That table is in Notion's trash, so nothing was added.")
+        sources = objects(database.get("data_sources"))
+        if len(sources) != 1:
+            raise ToolError(
+                _host.refusal(
+                    f"That Notion database holds {len(sources)} tables, and Daimon adds rows "
+                    "only to a database that holds one, so nothing was added. The row can be "
+                    "added in Notion.",
+                    agent=CANNOT_CHANGE_AGENT,
+                )
+            )
+        source_id = api.compact(sources[0].get("id"))
+        source = await api.read(
+            use, "GET", api.path("data_sources", source_id), check=api.ROWS_CHECK
+        )
+        if source.get("in_trash") or source.get("archived"):  # the table's own flag
+            raise ToolError("That table is in Notion's trash, so nothing was added.")
+        _same_title(table_name, title_of(source), "table's title", AGAIN_ROWS)
+        schema = one(source.get("properties"))
+        names = list(schema)
+        title = next((n for n in names if one(schema[n]).get("type") == "title"), None)
+        if title not in {v.column for v in new_values}:
+            raise ToolError(
+                _host.refusal(
+                    "A new row needs its title, so a person can find it. Nothing was added.",
+                    agent=f"give a value for {title or 'the title column'}.",
+                )
+            )
+        sent: dict[str, JsonValue] = {}
+        for v in new_values:
+            col = _column(schema, v.column, names)
+            sent[v.column] = values.property_value(col, values.stored(v.column, col, v.new))
+        parent: dict[str, JsonValue] = {"type": "data_source_id", "data_source_id": source_id}
+        made = await api.read(
+            use, "POST", "/v1/pages", body={"parent": parent, "properties": sent},
+            check=api.ROWS_CHECK,
+        )  # fmt: skip
+        row_id = api.compact(made.get("id"))
+        if not row_id or api.compact(one(made.get("parent")).get("data_source_id")) != source_id:
+            raise ToolError(
+                _host.refusal(
+                    "Notion's answer doesn't show the new row in that table, so Daimon can't "
+                    "tell whether it was added.",
+                    agent=api.ROWS_CHECK,
+                )
+            )
+        return NotionDone(done="The row was added in Notion.", row_id=row_id)
+
+
+__all__ = [
+    "NOTION",
+    "NotionAdded",
+    "NotionDone",
+    "NotionFound",
+    "NotionPage",
+    "NotionRows",
+    "blocks",
+    "named",
+    "register",
+]

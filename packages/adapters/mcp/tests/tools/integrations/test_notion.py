@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import httpx
 import pytest
+from daimon.adapters.mcp.tools.integrations import _host
 from daimon.adapters.mcp.tools.integrations.notion import NOTHING_FOUND, api
 from daimon.core.confirmation import CardRefusal, integration_card
 from daimon.core.key_home import SavedKey
@@ -24,6 +25,7 @@ TOKEN = "made_up_notion_key_0123456789"
 WORKSPACE = "Example Workspace"
 TABLE, DATABASE = "1" * 32, "2" * 32
 ROW, OTHER_ROW, PAGE_ID = "3" * 32, "4" * 32, "5" * 32
+NEW_ROW = "7" * 32
 CHILD = "6" * 32
 
 
@@ -129,6 +131,9 @@ class Notion:
         self.searched: list[dict[str, Any]] = [HANDBOOK, _source()]
         self.workspace = WORKSPACE
         self.patch: httpx.Response | None = None
+        """Notion's answer to any write, in place of its own."""
+        self.databases: dict[str, list[str]] = {DATABASE: [TABLE]}
+        self.trashed_databases: set[str] = set()
         self.before: Callable[[httpx.Request], None] | None = None
         """Run as each request arrives, before Notion answers: what happens meanwhile."""
 
@@ -165,12 +170,24 @@ class Notion:
                 return httpx.Response(200, json={"results": list(self.rows.values()),
                                                  "has_more": False, "next_cursor": None})  # fmt: skip
             return httpx.Response(200, json=self.sources[parts[1]])
-        if parts == ["databases", DATABASE]:
-            return httpx.Response(200, json={"object": "database", "id": dashed(DATABASE),
-                                             "data_sources": [{"id": dashed(TABLE), "name": "Tasks"}]})  # fmt: skip
+        if parts[0] == "databases" and parts[1] in self.databases:
+            sources = [{"id": dashed(t), "name": "Tasks"} for t in self.databases[parts[1]]]
+            trashed = parts[1] in self.trashed_databases
+            return httpx.Response(200, json={"object": "database", "id": dashed(parts[1]),
+                                             "in_trash": trashed, "data_sources": sources})  # fmt: skip
+        writes = request.method == "PATCH" or parts == ["pages"]
+        if writes and self.patch is not None:
+            return self.patch
+        if parts == ["pages"] and request.method == "POST":
+            return httpx.Response(200, json={
+                "object": "page", "id": dashed(NEW_ROW), "url": f"https://www.notion.so/{NEW_ROW}",
+                "parent": body["parent"], "properties": body["properties"],
+            })  # fmt: skip
+        if parts == ["blocks", PAGE_ID, "children"] and request.method == "PATCH":
+            made = [{"object": "block", "id": dashed(f"{n:032x}"), "type": c["type"]}
+                    for n, c in enumerate(body["children"])]  # fmt: skip
+            return httpx.Response(200, json={"object": "list", "results": made})
         if parts[0] == "pages" and request.method == "PATCH":
-            if self.patch is not None:
-                return self.patch
             return httpx.Response(
                 200, json={**self.rows[parts[1]], "properties": body["properties"]}
             )
@@ -235,7 +252,9 @@ async def test_a_page_is_read_by_its_title_link_or_id(rig: Rig, notion: Notion) 
     assert [p for _, p in notion.sent()[before:]] == [
         f"/v1/pages/{PAGE_ID}",
         f"/v1/blocks/{PAGE_ID}/children",
-    ]
+        "/v1/users/me",
+    ], "no search for a link; the Notion workspace is read for an addition"
+    assert page["workspace"] == WORKSPACE
 
 
 async def test_a_title_several_share_or_none_has_is_refused_with_the_choices(
@@ -515,3 +534,194 @@ def test_the_card_shows_the_row_by_name_with_its_link_and_each_value_whole() -> 
     )
     with pytest.raises(CardRefusal):
         integration_card("notion_change", _one({"column": "Notes", "now": "", "new": "a‮b"}))
+
+
+ADD: dict[str, Any] = {
+    "workspace_name": WORKSPACE,
+    "page_name": "Team Handbook",
+    "page_id": PAGE_ID,
+    "lines_to_add": "Agenda for Monday\n[ ] Book the room\n[x] Send the invite",
+}
+ADD_ROW: dict[str, Any] = {
+    "workspace_name": WORKSPACE,
+    "table_name": "Tasks",
+    "database_id": DATABASE,
+    "new_values": [
+        {"column": "Name", "new": "Plan the offsite"},
+        {"column": "Status", "new": "Not started"},
+        {"column": "Tags", "new": ["Ops"]},
+        {"column": "Points", "new": "2"},
+    ],
+}
+
+
+def _writes(notion: Notion) -> list[httpx.Request]:
+    return [r for r in notion.calls if r.method in ("PATCH", "POST") and r.url.path != "/v1/search"]
+
+
+async def test_an_addition_checks_the_page_then_adds_each_line_as_its_card_shows_it(
+    rig: Rig, notion: Notion
+) -> None:
+    done = await rig.call("notion_add", ADD)
+    assert done == {**done, "page_id": PAGE_ID, "done": "3 lines were added at the end of the page in Notion."}  # fmt: skip
+    assert notion.sent() == [
+        ("GET", "/v1/users/me"), ("GET", f"/v1/pages/{PAGE_ID}"),
+        ("PATCH", f"/v1/blocks/{PAGE_ID}/children"),
+    ]  # fmt: skip
+    assert json.loads(notion.calls[-1].content) == {"children": [
+        {"type": "paragraph", "paragraph": {"rich_text": [{"type": "text", "text": {"content": "Agenda for Monday"}}]}},
+        {"type": "to_do", "to_do": {"rich_text": [{"type": "text", "text": {"content": "Book the room"}}], "checked": False}},
+        {"type": "to_do", "to_do": {"rich_text": [{"type": "text", "text": {"content": "Send the invite"}}], "checked": True}},
+    ]}  # fmt: skip
+    assert rig.gaps == ["notion_add"], "it waited for the card"
+
+
+@pytest.mark.parametrize(
+    ("args", "said"),
+    [
+        ({**ADD, "workspace_name": "Other Workspace"}, "another Notion workspace"),
+        ({**ADD, "page_name": "Team handbook"}, "page's title in Notion isn't the one"),
+        ({**ADD, "lines_to_add": "\n".join(f"Line {n}" for n in range(21))}, "Add 1 to 20 lines"),
+        ({**ADD, "lines_to_add": " \n "}, "Add 1 to 20 lines"),
+        ({**ADD, "lines_to_add": "[ ]   "}, "needs words after its box"),
+        ({**ADD, "lines_to_add": "Fine\n[ ]  "}, "needs words after its box"),
+        ({**ADD, "lines_to_add": "x" * 2001}, "at most 2000 characters"),
+        ({**ADD, "page_id": "../users/me"}, "isn't a Notion id"),
+    ],
+    ids=["workspace", "title", "too-many", "none", "empty-to-do-alone", "empty-to-do", "too-long", "id"],
+)  # fmt: skip
+async def test_an_addition_that_isn_t_exactly_what_its_card_showed_adds_nothing(
+    rig: Rig, notion: Notion, args: dict[str, Any], said: str
+) -> None:
+    assert said in await _refused(rig, "notion_add", args)
+    assert _writes(notion) == []
+
+
+async def test_an_addition_to_a_page_in_the_trash_adds_nothing(rig: Rig, notion: Notion) -> None:
+    trashed = {**HANDBOOK, "in_trash": True}
+    notion.before = _on("GET", f"/v1/pages/{PAGE_ID}", lambda: HANDBOOK.update(trashed))
+    try:
+        assert "trash" in await _refused(rig, "notion_add", ADD)
+    finally:
+        HANDBOOK["in_trash"] = False
+    assert _writes(notion) == []
+
+
+@pytest.mark.parametrize("tool", ["notion_add", "notion_add_row"])
+async def test_an_add_s_unknown_outcome_is_said_and_never_sent_again(
+    rig: Rig, notion: Notion, tool: str
+) -> None:
+    """A 5xx, or an answer that doesn't show what was sent (another table's row, fewer
+    blocks), says Daimon can't tell whether it was added, and how to look first."""
+    args, look = (ADD, api.PAGE_CHECK) if tool == "notion_add" else (ADD_ROW, api.ROWS_CHECK)
+    notion.patch = httpx.Response(500, json={"message": "Internal error"})
+    said = await _refused(rig, tool, args)
+    assert "can't tell whether" in said and look in said
+    other = {"object": "page", "id": dashed(NEW_ROW), "parent": {"type": "data_source_id", "data_source_id": dashed("a" * 32)}}  # fmt: skip
+    fewer = {"object": "list", "results": [{"object": "block", "type": "paragraph"}]}
+    notion.patch = httpx.Response(200, json=fewer if tool == "notion_add" else other)
+    said = await _refused(rig, tool, args)
+    assert "can't tell whether" in said and look in said
+    assert len(_writes(notion)) == 2, "each sent once"
+
+
+async def test_a_row_is_added_to_the_one_table_its_card_links_with_only_its_values(
+    rig: Rig, notion: Notion
+) -> None:
+    done = await rig.call("notion_add_row", ADD_ROW)
+    assert done == {**done, "row_id": NEW_ROW, "done": "The row was added in Notion."}
+    assert notion.sent() == [
+        ("GET", "/v1/users/me"), ("GET", f"/v1/databases/{DATABASE}"),
+        ("GET", f"/v1/data_sources/{TABLE}"), ("POST", "/v1/pages"),
+    ]  # fmt: skip
+    assert json.loads(notion.calls[-1].content) == {
+        "parent": {"type": "data_source_id", "data_source_id": TABLE},
+        "properties": {
+            "Name": {"title": [{"type": "text", "text": {"content": "Plan the offsite"}}]},
+            "Status": {"status": {"name": "Not started"}},
+            "Tags": {"multi_select": [{"name": "Ops"}]},
+            "Points": {"number": 2},
+        },
+    }  # fmt: skip
+    assert rig.gaps == ["notion_add_row"], "it waited for the card"
+
+
+def _values(*pairs: tuple[str, Any]) -> dict[str, Any]:
+    return {**ADD_ROW, "new_values": [{"column": c, "new": v} for c, v in pairs]}
+
+
+@pytest.mark.parametrize(
+    ("args", "said"),
+    [
+        ({**ADD_ROW, "workspace_name": "Other Workspace"}, "another Notion workspace"),
+        ({**ADD_ROW, "table_name": "Task list"}, "table's title in Notion isn't the one"),
+        (_values(("Status", "Done")), "needs its title"),
+        (_values(("Name", "A"), ("Notes", "")), "is blank"),
+        (_values(("Name", "A"), ("Owner", "Ana")), "people column"),
+        (_values(("Name", "A"), ("Stage", "x")), 'no column called "Stage"'),
+        (_values(("Name", "A"), ("Priority", "Urgent")), "isn't one of the choices"),
+        (_values(("Name", "A"), ("Points", "999999999999999.99")), "a different number"),
+        (_values(("Name", "A"), ("Name", "B")), "each column once"),
+        ({**ADD_ROW, "database_id": TABLE}, "nobody shared it"),
+    ],
+    ids=["workspace", "table", "no-title", "blank", "people", "column", "choice", "number",
+         "twice", "not-a-database"],
+)  # fmt: skip
+async def test_a_row_that_isn_t_exactly_what_its_card_showed_is_not_added(
+    rig: Rig, notion: Notion, args: dict[str, Any], said: str
+) -> None:
+    assert said in await _refused(rig, "notion_add_row", args)
+    assert _writes(notion) == []
+
+
+@pytest.mark.parametrize("where", ["database", "table"])
+async def test_a_row_for_a_database_or_table_in_the_trash_is_not_added(
+    rig: Rig, notion: Notion, where: str
+) -> None:
+    """Notion keeps a trash flag on the database and a separate one on its table: either
+    refuses the row before anything is sent."""
+    if where == "table":
+        notion.sources[TABLE] = {**notion.sources[TABLE], "in_trash": True}
+    else:
+        notion.trashed_databases = {DATABASE}
+    assert "in Notion's trash" in await _refused(rig, "notion_add_row", ADD_ROW)
+    assert _writes(notion) == []
+
+
+async def test_eleven_values_with_the_title_are_too_many(rig: Rig, notion: Notion) -> None:
+    """At most 10 values, the title among them."""
+    many = [{"column": "Name", "new": "A"}, *({"column": f"C{n}", "new": "x"} for n in range(10))]
+    said = await _refused(rig, "notion_add_row", {**ADD_ROW, "new_values": many})
+    assert said.startswith("Give 1 to 10 values, including the title.")
+    assert _writes(notion) == []
+
+
+async def test_a_database_with_several_tables_gets_no_row(rig: Rig, notion: Notion) -> None:
+    """The card's link opens the database, so Daimon adds only where it holds one table."""
+    notion.databases[DATABASE] = [TABLE, "a" * 32]
+    said = await _refused(rig, "notion_add_row", ADD_ROW)
+    assert "holds 2 tables" in said and "can be added in Notion" in said
+    assert _writes(notion) == []
+
+
+def test_the_add_cards_show_where_each_line_or_value_goes_and_what_can_t_be_undone() -> None:
+    add = integration_card("notion_add", ADD)
+    assert add is not None and add.title == "Add to the end of a Notion page?"
+    assert add.details == (
+        f"Notion workspace: {WORKSPACE}", "Page: Team Handbook",
+        f"The page in Notion: https://www.notion.so/{PAGE_ID}",
+        "Added at the end:\n  │ Agenda for Monday\n  │ [ ] Book the room\n  │ [x] Send the invite",
+    )  # fmt: skip
+    assert add.consequence.endswith("Daimon can't remove them; they can be deleted in Notion.")
+    row = integration_card("notion_add_row", ADD_ROW)
+    assert row is not None and row.title == "Add a row to a Notion table?"
+    assert row.details[:3] == (
+        f"Notion workspace: {WORKSPACE}", "Table: Tasks",
+        f"The table in Notion: https://www.notion.so/{DATABASE}",
+    )  # fmt: skip
+    assert '  Value: "Plan the offsite"' in row.details[3]
+    assert row.consequence.endswith(
+        "This can start Notion automations set on this table, which deleting the row will not "
+        "undo. Daimon can't remove the row; it can be deleted in Notion."
+    )
+    assert (_host.tool_annotations("notion_add").destructiveHint, _host.tool_annotations("notion_add_row").destructiveHint) == (False, True)  # fmt: skip

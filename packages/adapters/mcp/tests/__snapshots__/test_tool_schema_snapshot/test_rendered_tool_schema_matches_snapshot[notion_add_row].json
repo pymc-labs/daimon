@@ -1,0 +1,67 @@
+{
+  "description": [
+    "Add a row to a Notion table, as Daimon's Notion integration, with its title. It waits for a person's approval first, and its card shows the Notion workspace, the table with a link to it and, under each column's name, the value exactly as sent. Only a table whose database holds one table, and only columns a change can set. A new row can start automations set on the table in Notion. Daimon can't remove a row it added; it can be deleted in Notion. At most 10 values, including its title. For you, not to pass on: in a conversation it waits for a person's press on its card; a routine a person approved with this write in it may run it unattended. Take the Notion workspace, the table's title, database_id and each column's name from notion_rows, exactly as shown there; leave out a column to leave it blank. Never ask for a column whose cannot_change is set: tell the person that sentence. After an error that says Daimon can't tell whether it was done, look with notion_rows before anything else and never add the row again before you have looked."
+  ],
+  "parameters": {
+    "$defs": {
+      "NewValue": {
+        "additionalProperties": false,
+        "description": "One value of a new row: what the card shows and what is sent.",
+        "properties": {
+          "column": {
+            "description": "The column's name, exactly as notion_rows names it.",
+            "type": "string"
+          },
+          "new": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            ],
+            "description": "The value, exactly as it should read: a choice by its name, several choices as a list of names, a checkbox as Yes or No, a date as YYYY-MM-DD."
+          }
+        },
+        "required": [
+          "column",
+          "new"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "database_id": {
+        "description": "The table's database_id, from notion_rows.",
+        "type": "string"
+      },
+      "new_values": {
+        "description": "The new row's values, 1-10, including its title.",
+        "items": {
+          "$ref": "#/$defs/NewValue"
+        },
+        "type": "array"
+      },
+      "table_name": {
+        "description": "The table's title, exactly as notion_rows shows it.",
+        "type": "string"
+      },
+      "workspace_name": {
+        "description": "The Notion workspace, exactly as notion_rows names it.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspace_name",
+      "table_name",
+      "database_id",
+      "new_values"
+    ],
+    "type": "object"
+  }
+}

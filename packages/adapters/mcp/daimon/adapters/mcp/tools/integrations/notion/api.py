@@ -27,6 +27,10 @@ Endpoints are Notion's, version 2026-03-11 (https://developers.notion.com/refere
 - the integration: `GET /v1/users/me`, a bot with `bot.workspace_name`;
 - a change: `PATCH /v1/pages/{id}` with `properties`, each by its column's name; omitted
   columns keep their values; text is at most 2,000 characters;
+- an addition to a page: `PATCH /v1/blocks/{id}/children` with `children`, at most 100,
+  added after the page's last block; 200 with `results`, the blocks added;
+- a new row: `POST /v1/pages` with `parent` (`type` `data_source_id`) and `properties`;
+  200 with the new page, its `parent` naming the table;
 - limits: a 429 with `Retry-After` in seconds; nothing was done.
 """
 
@@ -71,9 +75,17 @@ CHECK: Final = (
     "look at the row with notion_rows before anything else, and never send the change again "
     "before you have looked."
 )
+PAGE_CHECK: Final = (
+    "look at the page with notion_page before anything else, and never add the lines again "
+    "before you have looked."
+)
+ROWS_CHECK: Final = (
+    "look at the table with notion_rows before anything else, and never add the row again "
+    "before you have looked."
+)
 NOT_AN_ID: Final = _host.refusal(
     "That isn't a Notion id, so nothing was done.",
-    agent="pass the row_id exactly as notion_rows gave it.",
+    agent="pass the id exactly as notion_find, notion_page or notion_rows gave it.",
 )
 
 
@@ -171,10 +183,12 @@ async def call(
     body: Mapping[str, object] | None = None,
     write: bool | None = None,
     missing: bool = False,
+    check: str = CHECK,
 ) -> dict[str, Any] | None:
     """One Notion call: its JSON object, or a `ToolError` in plain words. `missing`: a 404,
     or the 400 Notion gives an id of another kind, answers None. `write=False` says a POST
-    only reads (a search, a query)."""
+    only reads (a search, a query). `check` tells the agent how to look before a write is
+    asked for again, after an answer that doesn't say whether it was done."""
     secret = await token(use)
     write = method.upper() != "GET" if write is None else write
     reply = await _vendor.send(
@@ -183,7 +197,7 @@ async def call(
         method,
         address,
         secret=secret,
-        check=CHECK,
+        check=check,
         headers={"Authorization": f"Bearer {secret}", "Notion-Version": VERSION},
         params=params,
         body=body,
@@ -200,7 +214,7 @@ async def call(
                 reply.status,
                 _reason(reply),
                 write=write,
-                check=CHECK,
+                check=check,
                 wait=_wait(reply) if reply.status == 429 else None,
             )
         )
@@ -209,7 +223,7 @@ async def call(
     except _vendor.Unreadable:
         data = None
     if reply.status != 200 or not isinstance(data, dict):
-        raise ToolError(_vendor.unreadable(NAME, write, CHECK))
+        raise ToolError(_vendor.unreadable(NAME, write, check))
     return cast(dict[str, Any], data)
 
 
@@ -221,9 +235,10 @@ async def read(
     params: Mapping[str, str | int] | None = None,
     body: Mapping[str, object] | None = None,
     write: bool | None = None,
+    check: str = CHECK,
 ) -> dict[str, Any]:
     """`call` that never answers None."""
-    found = await call(use, method, address, params=params, body=body, write=write)
+    found = await call(use, method, address, params=params, body=body, write=write, check=check)
     assert found is not None
     return found
 
@@ -272,6 +287,8 @@ __all__ = [
     "NAME",
     "NOT_SET",
     "NOT_SHARED",
+    "PAGE_CHECK",
+    "ROWS_CHECK",
     "VERSION",
     "Call",
     "call",
