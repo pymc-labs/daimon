@@ -1,0 +1,75 @@
+{
+  "description": [
+    "A Google Analytics 4 report on a website with any GA4 dimensions and metrics:",
+    "one row per combination of the dimensions, each value as Google gives it, ordered",
+    "by the first metric, most first, then by the dimensions. The note gives the period,",
+    "its time zone and Google's notices on the numbers. For you, not to pass on: for the",
+    "usual questions, site_stats_ga_traffic or site_stats_ga_pages are simpler."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "dimensions": {
+        "description": "GA4 dimension names, e.g. date, sessionSourceMedium.",
+        "items": {
+          "maxLength": 100,
+          "type": "string"
+        },
+        "maxItems": 10,
+        "type": "array"
+      },
+      "end_date": {
+        "description": "A day: YYYY-MM-DD, today, yesterday or NdaysAgo (e.g. 28daysAgo).",
+        "maxLength": 100,
+        "type": "string"
+      },
+      "limit": {
+        "default": 50,
+        "description": "Rows per call, 1-50.",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "metrics": {
+        "description": "GA4 metric names, e.g. sessions, activeUsers.",
+        "items": {
+          "maxLength": 100,
+          "type": "string"
+        },
+        "maxItems": 10,
+        "type": "array"
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "site": {
+        "anyOf": [
+          {
+            "maxLength": 300,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The website, e.g. example.com; leave out for the usual one. Any GA4 property id or Search Console site the service account can read also works."
+      },
+      "start_date": {
+        "description": "A day: YYYY-MM-DD, today, yesterday or NdaysAgo (e.g. 28daysAgo).",
+        "maxLength": 100,
+        "type": "string"
+      }
+    },
+    "required": [
+      "dimensions",
+      "metrics",
+      "start_date",
+      "end_date"
+    ],
+    "type": "object"
+  }
+}

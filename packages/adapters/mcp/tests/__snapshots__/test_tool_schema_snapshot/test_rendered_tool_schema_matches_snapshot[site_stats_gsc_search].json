@@ -1,0 +1,143 @@
+{
+  "description": [
+    "A website's Google search results from Search Console: clicks, impressions,",
+    "click-through rate and average position by the dimensions asked, final data only",
+    "(it runs 2-3 days behind). Days are Pacific time, and Search Console returns only",
+    "its top rows: oldest date first when grouped by date, else most clicks first, with",
+    "ties in no fixed order. For you, not to pass on: it reads any Search",
+    "Console site the service account can see; for visits on the website itself, use",
+    "the site_stats_ga tools."
+  ],
+  "parameters": {
+    "$defs": {
+      "SearchFilter": {
+        "additionalProperties": false,
+        "description": "One Search Console filter; every filter given must match.",
+        "properties": {
+          "dimension": {
+            "enum": [
+              "query",
+              "page",
+              "country",
+              "device",
+              "searchAppearance"
+            ],
+            "type": "string"
+          },
+          "expression": {
+            "description": "The value to match.",
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "operator": {
+            "enum": [
+              "equals",
+              "notEquals",
+              "contains",
+              "notContains",
+              "includingRegex",
+              "excludingRegex"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "dimension",
+          "operator",
+          "expression"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "dimensions": {
+        "description": "What to break the figures down by, 1-5.",
+        "items": {
+          "enum": [
+            "query",
+            "page",
+            "country",
+            "device",
+            "date",
+            "searchAppearance"
+          ],
+          "type": "string"
+        },
+        "maxItems": 5,
+        "type": "array"
+      },
+      "end_date": {
+        "description": "A day: YYYY-MM-DD.",
+        "maxLength": 100,
+        "type": "string"
+      },
+      "filters": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/SearchFilter"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Filters; every one must match."
+      },
+      "offset": {
+        "default": 0,
+        "description": "Row offset for the next page: the next_offset of a result.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "row_limit": {
+        "default": 50,
+        "description": "Rows per call, 1-50.",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "search_type": {
+        "default": "web",
+        "enum": [
+          "web",
+          "image",
+          "video",
+          "news",
+          "discover",
+          "googleNews"
+        ],
+        "type": "string"
+      },
+      "site": {
+        "anyOf": [
+          {
+            "maxLength": 300,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The website, e.g. example.com; leave out for the usual one. Any GA4 property id or Search Console site the service account can read also works."
+      },
+      "start_date": {
+        "description": "A day: YYYY-MM-DD.",
+        "maxLength": 100,
+        "type": "string"
+      }
+    },
+    "required": [
+      "start_date",
+      "end_date",
+      "dimensions"
+    ],
+    "type": "object"
+  }
+}

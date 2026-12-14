@@ -1,0 +1,15 @@
+{
+  "description": [
+    "The websites the site statistics account can read: each one's GA4 property ids",
+    "and Search Console sites with the account's permission on each, all of them in one",
+    "answer (no 50-row limit; at most 50 GA4 properties and 10 pages of each Google",
+    "list are read). Works before a usual website is set. For you, not to pass on: name",
+    "a website, a GA4 property id or a Search Console site from here in the other",
+    "site_stats tools' site."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  }
+}
