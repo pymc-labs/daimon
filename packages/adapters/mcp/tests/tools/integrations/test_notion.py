@@ -304,7 +304,8 @@ async def test_a_change_checks_what_its_card_showed_then_sends_it_once(
     assert done["done"] == "The change was saved in Notion." and done["row_id"] == ROW
     assert notion.sent() == [
         ("GET", "/v1/users/me"), ("GET", f"/v1/pages/{ROW}"), ("GET", f"/v1/data_sources/{TABLE}"),
-        ("GET", f"/v1/pages/{ROW}"), ("PATCH", f"/v1/pages/{ROW}"),
+        ("GET", f"/v1/databases/{DATABASE}"), ("GET", f"/v1/pages/{ROW}"),
+        ("PATCH", f"/v1/pages/{ROW}"),
     ], "the row is read again last, just before the change"  # fmt: skip
     assert json.loads(notion.calls[-1].content) == {"properties": {
         "Status": {"status": {"name": "Done"}},
@@ -675,16 +676,22 @@ async def test_a_row_that_isn_t_exactly_what_its_card_showed_is_not_added(
 
 
 @pytest.mark.parametrize("where", ["database", "table"])
-async def test_a_row_for_a_database_or_table_in_the_trash_is_not_added(
-    rig: Rig, notion: Notion, where: str
+@pytest.mark.parametrize(
+    ("tool", "args", "nothing"),
+    [("notion_add_row", ADD_ROW, "nothing was added"), ("notion_change", CHANGE, "nothing was done")],
+    ids=["add-row", "change"],
+)  # fmt: skip
+async def test_a_write_to_a_table_in_the_trash_or_its_database_s_sends_nothing(
+    rig: Rig, notion: Notion, where: str, tool: str, args: dict[str, Any], nothing: str
 ) -> None:
     """Notion keeps a trash flag on the database and a separate one on its table: either
-    refuses the row before anything is sent."""
+    refuses a new row or a change before anything is sent (`_live_table`, one check for
+    both)."""
     if where == "table":
         notion.sources[TABLE] = {**notion.sources[TABLE], "in_trash": True}
     else:
         notion.trashed_databases = {DATABASE}
-    assert "in Notion's trash" in await _refused(rig, "notion_add_row", ADD_ROW)
+    assert await _refused(rig, tool, args) == f"That table is in Notion's trash, so {nothing}."
     assert _writes(notion) == []
 
 

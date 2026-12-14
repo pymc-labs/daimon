@@ -1,0 +1,1 @@
+- **A Notion change never goes to a table in the trash.** Before it changes a row, Daimon checks that neither the row's table nor its database is in Notion's trash, as it already does before adding a row, and changes nothing if either is.
