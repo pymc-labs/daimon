@@ -10,9 +10,10 @@ import httpx
 import pytest
 from daimon.adapters.mcp.tools.integrations.mailchimp import api
 from daimon.core.key_home import SavedKey
+from daimon.core.token_renewal import REMOVED, UNCHECKED
 from fastmcp.exceptions import ToolError
 
-from .conftest import Rig, Vendor, fake_vendor
+from .conftest import Rig, Vendor, after_reads, fake_vendor
 
 CORE = "0123456789abcdef0123456789abcdef"
 SECRET = f"{CORE}-us7"
@@ -168,6 +169,21 @@ async def test_a_campaign_s_report_and_its_variants(rig: Rig, mailchimp: Vendor)
     assert out["content"] == (
         "Variant A\nPlain text:\nHello A\n\nHTML:\n<p>A</p>\n\nVariant B\nHTML:\n<p>B</p>"
     )
+
+
+@pytest.mark.parametrize(("failing", "said"), [(False, REMOVED), (True, UNCHECKED)])
+async def test_a_key_removed_or_unreadable_between_two_reads_stops_the_second(
+    rig: Rig, mailchimp: Vendor, monkeypatch: pytest.MonkeyPatch, failing: bool, said: str
+) -> None:
+    """The saved key is read again before each call (`token_renewal.current`): removed
+    after the report was read, the body is never asked for with it. A key store failing at
+    that read is no removal, but the key in hand isn't used either."""
+    after_reads(monkeypatch, rig.home, "mailchimp", 2, failing=failing)
+    args = {"campaign_id": "c1", "include_content": True}
+    with pytest.raises(ToolError) as caught:
+        await rig.call("mailchimp_campaign", args)
+    assert str(caught.value) == said.format(name="Mailchimp")
+    assert [c.url.path for c in mailchimp.calls] == ["/3.0/reports/c1"]
 
 
 async def test_automation_emails_come_in_their_order(rig: Rig, mailchimp: Vendor) -> None:
