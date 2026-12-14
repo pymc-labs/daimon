@@ -189,6 +189,20 @@ async def get(session: AsyncSession, *, account_id: uuid.UUID, kind: str) -> Ext
     return None if row is None else _of(row)
 
 
+async def get_in(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, kind: str
+) -> ExternalId | None:
+    """The account's tie of one kind, only when the account is in workspace `tenant_id`."""
+    row = await session.scalar(
+        select(AccountExternalId).where(
+            AccountExternalId.tenant_id == tenant_id,
+            AccountExternalId.account_id == account_id,
+            AccountExternalId.kind == kind,
+        )
+    )
+    return None if row is None else _of(row)
+
+
 async def list_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> list[ExternalId]:
     """Every tie of the account, by kind."""
     rows = await session.scalars(

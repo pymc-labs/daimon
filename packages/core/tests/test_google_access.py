@@ -1,0 +1,414 @@
+"""Daimon in Google as a workspace's person: only through the accounts and domains the
+operator binds to that workspace, only for the company email the operator's import tied to
+the person, with each use's constant scopes, and checked before a kept token is used; each
+token handed out with Google's expiry, at least five minutes away. The behaviour tests show
+that a denial sends nothing to Google. From the code: only `google_access` reaches the
+signer, through two ways in of a fixed signature. Every value here is made up."""
+
+# pyright: reportPrivateUsage=false
+from __future__ import annotations
+
+import ast
+import inspect
+import json
+import uuid
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final, cast
+from urllib.parse import parse_qs
+
+import httpx
+import pytest
+from daimon.core import google_access, google_iam_signer
+from daimon.core.config import GoogleDelegation, load_settings
+from daimon.core.google_access import NO_EMAIL, NOT_BOUND, OUTSIDE, NoToken, PersonToken
+from daimon.core.google_iam_signer import METADATA_URL, SCOPES, TOKEN_URL, WRITES, Account
+from daimon.core.stores import external_ids
+from daimon.core.stores.external_ids import EMAIL, IMPORTED, ExternalId
+from daimon.testing.factories import make_account, make_tenant
+from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+READER = "people-reader@example-project.iam.gserviceaccount.com"
+DELEGATE = "people-writer@example-project.iam.gserviceaccount.com"
+OTHER_READER = "other-reader@example-project.iam.gserviceaccount.com"
+TOKEN = "-".join(("made", "up", "person", "token"))
+REPO = Path(__file__).resolve().parents[3]
+
+
+class _Google:
+    """The metadata server, IAM `signJwt` and the token exchange; records every request."""
+
+    def __init__(self) -> None:
+        self.calls: list[httpx.Request] = []
+        self.exchange = httpx.Response(200, json={"access_token": TOKEN, "expires_in": 3599})
+        self.transport = httpx.MockTransport(self)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(request)
+        if str(request.url) == METADATA_URL:
+            return httpx.Response(200, json={"access_token": "runtime"})
+        if str(request.url).endswith(":signJwt"):
+            return httpx.Response(200, json={"signedJwt": "signed"})
+        assert str(request.url) == TOKEN_URL, f"unexpected {request.url}"
+        assert parse_qs(request.content.decode())["assertion"] == ["signed"]
+        return self.exchange
+
+    def signed(self) -> list[tuple[str, dict[str, object]]]:
+        """Each signing: the account in its address, and the claims it signed."""
+        return [
+            (str(c.url), json.loads(json.loads(c.content)["payload"]))
+            for c in self.calls
+            if str(c.url).endswith(":signJwt")
+        ]
+
+
+def _bind(**by: GoogleDelegation) -> google_access.Delegation:
+    found = {uuid.UUID(k.removeprefix("t_")): v for k, v in by.items()}
+    return lambda: found
+
+
+async def _person(
+    session: AsyncSession, email: str | None, *, how: str = IMPORTED, status: str = "active"
+) -> tuple[uuid.UUID, uuid.UUID]:
+    tenant = await make_tenant(session)
+    account = (await make_account(session, tenant=tenant)).id
+    if email is not None:
+        tie = ExternalId(EMAIL, email, how, status=status)
+        await external_ids.link(session, tenant_id=tenant.id, account_id=account, tie=tie)
+    await session.flush()
+    return tenant.id, account
+
+
+def _ours(domains: tuple[str, ...] = ("example.com",)) -> GoogleDelegation:
+    return GoogleDelegation(reader=READER, delegate=DELEGATE, domains=domains)
+
+
+async def test_a_person_s_read_and_write_tokens_use_their_workspace_s_accounts_and_scopes(
+    db_session: AsyncSession,
+) -> None:
+    google = _Google()
+    tenant, ana = await _person(db_session, "Ana@Example.com")
+    delegation = _bind(**{f"t_{tenant}": _ours()})
+
+    async def ask(use: google_access.Use) -> object:
+        return await google_access.person_token(
+            db_session, tenant_id=tenant, account_id=ana, use=use, delegation=delegation,
+            transport=google.transport,
+        )  # fmt: skip
+
+    read = await ask("read")
+    assert isinstance(read, PersonToken)
+    assert (read.token, read.email) == (TOKEN, "ana@example.com")
+    write = await ask("write")
+    assert isinstance(write, PersonToken)
+    [(reader_url, reading), (delegate_url, writing)] = google.signed()
+    assert READER in reader_url and DELEGATE in delegate_url
+    assert (reading["iss"], reading["sub"]) == (READER, "ana@example.com")
+    assert str(reading["scope"]).split() == list(SCOPES["drive"]), "read-only, constant"
+    assert (writing["iss"], writing["sub"]) == (DELEGATE, "ana@example.com")
+    assert str(writing["scope"]).split() == list(WRITES["files"])
+    asked = len(google.calls)
+    assert isinstance(await ask("read"), PersonToken)
+    assert len(google.calls) == asked, "kept per account, person and use"
+
+
+@pytest.mark.parametrize(
+    ("email", "how", "status", "said"),
+    [
+        (None, IMPORTED, "active", NO_EMAIL),
+        ("ana@example.com", "admin_typed", "active", NO_EMAIL),
+        ("ana@example.com", IMPORTED, "broken", NO_EMAIL),
+        ("ana@elsewhere.example.org", IMPORTED, "active", OUTSIDE),
+        (READER, IMPORTED, "active", OUTSIDE),
+        ("@example.com", IMPORTED, "active", OUTSIDE),
+    ],
+    ids=["no-tie", "not-imported", "broken", "other-domain", "the-reader", "no-name"],
+)  # fmt: skip
+async def test_only_a_company_email_the_import_tied_in_the_workspace_s_domains(
+    db_session: AsyncSession, email: str | None, how: str, status: str, said: str
+) -> None:
+    google = _Google()
+    tenant, person = await _person(db_session, email, how=how, status=status)
+    domains = ("example.com", "example-project.iam.gserviceaccount.com")
+    found = await google_access.person_token(
+        db_session, tenant_id=tenant, account_id=person, use="read",
+        delegation=_bind(**{f"t_{tenant}": _ours(domains)}), transport=google.transport,
+    )  # fmt: skip
+    assert found == said
+    assert google.calls == [], "Google was never asked"
+
+
+async def test_a_workspace_without_its_binding_gets_no_token_even_when_one_is_kept(
+    db_session: AsyncSession,
+) -> None:
+    """Another workspace's binding, an unreadable one, a reader asked to write and a binding
+    removed after a token was kept: each is refused before the kept token is used."""
+    google = _Google()
+    tenant, ana = await _person(db_session, "ana@example.com")
+    other, ben = await _person(db_session, "ben@example.com")
+
+    async def ask(
+        delegation: google_access.Delegation,
+        use: google_access.Use = "read",
+        who: tuple[uuid.UUID, uuid.UUID] = (tenant, ana),
+    ) -> object:
+        return await google_access.person_token(
+            db_session, tenant_id=who[0], account_id=who[1], use=use, delegation=delegation,
+            transport=google.transport,
+        )  # fmt: skip
+
+    assert isinstance(await ask(_bind(**{f"t_{tenant}": _ours()})), PersonToken)
+    asked = len(google.calls)
+    assert await ask(_bind()) == NOT_BOUND, "the binding removed: the kept token isn't used"
+    assert await ask(_bind(**{f"t_{tenant}": _ours()}), who=(other, ben)) == NOT_BOUND
+
+    def unreadable() -> Mapping[uuid.UUID, GoogleDelegation]:
+        raise RuntimeError("the binding can't be read")
+
+    assert await ask(unreadable) == NOT_BOUND
+    not_one = cast(google_access.Delegation, lambda: {tenant: {"reader": READER}})
+    assert await ask(not_one) == NOT_BOUND, "not a delegation"
+    read_only = GoogleDelegation(reader=READER, domains=("example.com",))
+    assert await ask(_bind(**{f"t_{tenant}": read_only}), "write") == NOT_BOUND, "no delegate"
+    with pytest.raises(NoToken):  # below the check, the reader never asks change scopes
+        await google_access._ask(
+            Account(READER), "ana@example.com", "files", transport=google.transport
+        )
+    assert len(google.calls) == asked
+
+
+async def test_a_token_kept_for_one_workspace_is_never_handed_to_another(
+    db_session: AsyncSession,
+) -> None:
+    """The kept tokens are shared by account, person and use, not by workspace: another
+    workspace with the same person's address gets nothing from the kept token, whether it
+    has no binding, lists the same reader for other domains, or lists another reader."""
+    google = _Google()
+    tenant, ana = await _person(db_session, "ana@example.com")
+    other, ana_there = await _person(db_session, "ana@example.com")
+
+    async def ask(delegation: google_access.Delegation, who: tuple[uuid.UUID, uuid.UUID]) -> object:
+        return await google_access.person_token(
+            db_session, tenant_id=who[0], account_id=who[1], use="read", delegation=delegation,
+            transport=google.transport,
+        )  # fmt: skip
+
+    assert isinstance(await ask(_bind(**{f"t_{tenant}": _ours()}), (tenant, ana)), PersonToken)
+    asked = len(google.calls)
+    there = (other, ana_there)
+    assert await ask(_bind(**{f"t_{tenant}": _ours()}), there) == NOT_BOUND
+    same_reader = GoogleDelegation(reader=READER, domains=("example.org",))
+    assert await ask(_bind(**{f"t_{other}": same_reader}), there) == OUTSIDE
+    assert len(google.calls) == asked, "nothing asked and nothing handed out"
+    # Settings refuse one domain in two workspaces; even so, another reader's binding
+    # asks Google as that reader and never reuses the token kept for this one.
+    another = GoogleDelegation(reader=OTHER_READER, domains=("example.com",))
+    assert isinstance(await ask(_bind(**{f"t_{other}": another}), there), PersonToken)
+    assert [url for url, _ in google.signed()][-1].endswith(f"{OTHER_READER}:signJwt")
+
+
+async def test_google_s_refusal_and_silence_name_their_step_without_the_token(
+    db_session: AsyncSession,
+) -> None:
+    google = _Google()
+    tenant, ana = await _person(db_session, "ana@example.com")
+    google.exchange = httpx.Response(400, json={"error": "invalid_grant", "token": TOKEN})
+    with pytest.raises(NoToken) as caught:
+        await google_access.person_token(
+            db_session, tenant_id=tenant, account_id=ana, use="read",
+            delegation=_bind(**{f"t_{tenant}": _ours()}), transport=google.transport,
+        )  # fmt: skip
+    assert (caught.value.code, caught.value.refused) == ("invalid_grant", True)
+    assert TOKEN not in str(caught.value)
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route")
+
+    with pytest.raises(NoToken) as caught:
+        await google_access.person_token(
+            db_session, tenant_id=tenant, account_id=ana, use="read",
+            delegation=_bind(**{f"t_{tenant}": _ours()}), transport=httpx.MockTransport(down),
+        )  # fmt: skip
+    assert (caught.value.code, caught.value.refused) == ("no answer: ConnectError", False)
+    google.exchange = httpx.Response(503, text="down")
+    with pytest.raises(NoToken) as caught:
+        await google_access.person_token(
+            db_session, tenant_id=tenant, account_id=ana, use="read",
+            delegation=_bind(**{f"t_{tenant}": _ours()}), transport=google.transport,
+        )  # fmt: skip
+    assert (caught.value.code, caught.value.refused) == ("delegation refused: 503", False)
+
+
+async def test_a_token_carries_google_s_expiry_and_too_little_life_is_refused(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The result's expiry is Google's own, fresh or kept: a 3599 s answer gives about 3599
+    s, and a kept token says how much it has left, still at least five minutes; in its last
+    five minutes Google is asked again. A fresh token Google gives under five minutes of life
+    is refused and not kept, and so is an answer with no expiry, or one not ahead or past
+    the signer's ceiling (two hours; one far past any datetime included): no lifetime is
+    assumed, and nothing stays kept."""
+    google, now = _Google(), [1000.0]
+    keeper = google_access._Keeper(transport=google.transport, clock=lambda: now[0])
+    monkeypatch.setattr(google_access, "_made", [(google.transport, keeper)])
+    tenant, ana = await _person(db_session, "ana@example.com")
+
+    async def life() -> float:
+        found = await google_access.person_token(
+            db_session, tenant_id=tenant, account_id=ana, use="read",
+            delegation=_bind(**{f"t_{tenant}": _ours()}), transport=google.transport,
+        )  # fmt: skip
+        assert isinstance(found, PersonToken)
+        return (found.expires_at - datetime.now(UTC)).total_seconds()
+
+    assert 3590 < await life() <= 3599, "a fresh token: Google's expires_in"
+    asked = len(google.calls)
+    now[0] += 3290
+    assert 300 <= await life() <= 309, "the kept token near its end says how little is left"
+    assert len(google.calls) == asked
+    now[0] += 10
+    assert await life() > 3590 and len(google.calls) > asked, "its last five minutes: asked again"
+
+    keeper.forget()
+    google.exchange = httpx.Response(200, json={"access_token": TOKEN, "expires_in": 400})
+    assert 390 < await life() <= 400
+    keeper.forget()
+    google.exchange = httpx.Response(200, json={"access_token": TOKEN, "expires_in": 200})
+    for _ in range(2):
+        asked = len(google.calls)
+        with pytest.raises(NoToken) as caught:
+            await life()
+        assert (caught.value.code, caught.value.refused) == ("too little life left", False)
+        assert len(google.calls) > asked, "not kept: Google is asked again"
+    for expires in (None, 0, -60, google_iam_signer.MOST_S + 1, 10**400):
+        body = {"access_token": TOKEN} | ({} if expires is None else {"expires_in": expires})
+        google.exchange = httpx.Response(200, json=body)
+        for _ in range(2):
+            asked = len(google.calls)
+            with pytest.raises(NoToken) as caught:
+                await life()
+            assert (caught.value.code, caught.value.refused) == ("unreadable answer", False)
+            assert len(google.calls) > asked and keeper._tokens == {}, f"{expires}: not kept"
+    assert google_access.VALID_FOR.total_seconds() <= google_iam_signer._EARLY_S, (
+        "a kept token is handed out only with at least VALID_FOR left"
+    )
+
+
+async def test_the_delegate_never_acts_as_itself() -> None:
+    """Below the workspace check, the signer refuses the delegate as its own subject before
+    asking Google."""
+    google = _Google()
+    with pytest.raises(NoToken) as caught:
+        await google_access._ask(
+            Account(DELEGATE, writes=True), DELEGATE, "files", transport=google.transport
+        )
+    assert caught.value.refused and "only as a person" in caught.value.code
+    assert google.calls == []
+
+
+def test_the_operator_binding_loads_and_a_domain_belongs_to_one_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    here, there = uuid.uuid4(), uuid.uuid4()
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
+    entry = {"reader": READER.upper(), "delegate": DELEGATE, "domains": ["Example.com"]}
+    monkeypatch.setenv("DAIMON_GOOGLE_DELEGATION", json.dumps({str(here): entry}))
+    assert load_settings(_env_file=None).google_delegation == {
+        here: GoogleDelegation(reader=READER, delegate=DELEGATE, domains=("example.com",))
+    }
+    for bad in (
+        {str(here): entry, str(there): {**entry, "domains": ["example.com"]}},
+        {str(here): {**entry, "delegate": READER}},
+        {str(here): {**entry, "domains": []}},
+        {str(here): {**entry, "domains": ["not a domain"]}},
+        {str(here): {**entry, "reader": "ana@example.com"}},
+    ):
+        monkeypatch.setenv("DAIMON_GOOGLE_DELEGATION", json.dumps(bad))
+        with pytest.raises(ValidationError):
+            load_settings(_env_file=None)
+
+
+SIGNER: Final = "daimon.core.google_iam_signer"
+WAYS_IN: dict[str, str] = {
+    "person_token": "(session: 'AsyncSession', *, tenant_id: 'uuid.UUID', account_id:"
+    " 'uuid.UUID', use: 'Use', delegation: 'Delegation', transport:"
+    " 'httpx.AsyncBaseTransport | None' = None) -> 'PersonToken | NoAccess'",
+    "own_token": "(account: 'str', *, tenant_id: 'uuid.UUID', binding:"
+    " 'Callable[[], Mapping[uuid.UUID, Collection[str]]]', transport:"
+    " 'httpx.AsyncBaseTransport | None' = None) -> 'str | None'",
+}
+"""`google_access`'s functions that reach the signer, by their exact signature: none takes
+a person's address, an account to act as for a person, or a scope."""
+OTHER_PUBLIC: set[str] = {"bound", "forget"}
+"""`google_access`'s other public functions, which reach no token."""
+
+
+def _imports_signer(tree: ast.AST) -> list[int]:
+    """The lines that import the signer, under any name: `import ... as`, `from ... import`,
+    a relative import, its module path as an attribute, or its name in a call's text (an
+    import by string)."""
+    lines: list[int] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Import)
+            and any(a.name == SIGNER or a.name.startswith(SIGNER + ".") for a in node.names)
+            or isinstance(node, ast.ImportFrom)
+            and (
+                (node.module or "").split(".")[-1] == "google_iam_signer"
+                or any(a.name == "google_iam_signer" for a in node.names)
+            )
+            or isinstance(node, ast.Attribute)
+            and node.attr == "google_iam_signer"
+            or isinstance(node, ast.Call)
+            and any(
+                isinstance(a, ast.Constant)
+                and isinstance(a.value, str)
+                and "google_iam_signer" in a.value
+                for a in node.args
+            )
+        ):
+            lines.append(node.lineno)
+    return lines
+
+
+def test_only_google_access_reaches_the_signer_through_two_fixed_ways_in() -> None:
+    """Found from the code, outside tests: no module but `google_access` imports the signer,
+    under any name, and none reaches `google_access`'s private parts (its keeper and its
+    raw ask). `google_access`'s public functions are exactly its two ways in, with the
+    signatures in `WAYS_IN`, and two that reach no token. This holds the boundary only; the
+    behaviour tests above show that each way in sends nothing to Google when it denies."""
+    leaks: list[str] = []
+    for path in sorted(REPO.glob("packages/**/*.py")) + sorted(REPO.glob("apps/**/*.py")):
+        if "/tests/" in str(path) or path.name in {"google_access.py", "google_iam_signer.py"}:
+            continue
+        text = path.read_text()
+        if "google_iam_signer" not in text and "google_access" not in text:
+            continue
+        tree = ast.parse(text)
+        leaks += [f"{path}:{line} imports the signer" for line in _imports_signer(tree)]
+        for node in ast.walk(tree):
+            private = (
+                [node.attr] if isinstance(node, ast.Attribute)
+                else [a.name for a in node.names]
+                if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("google_access")
+                else []
+            )  # fmt: skip
+            leaks += [
+                f"{path}:{getattr(node, 'lineno', 0)} names google_access.{name}"
+                for name in private
+                if name in {"_ask", "_keeper", "_Keeper", "_made"}
+            ]
+    assert leaks == []
+    public = {
+        name
+        for name, value in vars(google_access).items()
+        if inspect.isfunction(value)
+        and value.__module__ == google_access.__name__
+        and not name.startswith("_")
+    }
+    assert public == set(WAYS_IN) | OTHER_PUBLIC
+    for name, signature in WAYS_IN.items():
+        assert str(inspect.signature(getattr(google_access, name))) == signature, name
