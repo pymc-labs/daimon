@@ -25,7 +25,11 @@ Each pass, by what the key read answered:
   next pass reads the key saved now; a renewal that fails otherwise ends the pass the same
   way, and the next pass tries again. Then the page's posts are listed, newest
   first by when they were made, at most `Budget.pages` pages a pass; the next pass goes on
-  where this one stopped. Each page after the first starts `OVERLAP` posts before the
+  where this one stopped. Before each page is asked for, the key is read again by core's
+  one rule (`page_recheck`, `token_renewal.current`: renewed first when due): a key removed or
+  saved for another page meanwhile ends the pass as above, and so does one that can't be
+  read; neither sweeps the posts missing from the unfinished listing, and what the pages
+  already read changed stays. Each page after the first starts `OVERLAP` posts before the
   previous one ended, so a post deleted between two reads moves no other post past both.
   Each post on a page is stored when it is copied (`company_page`), replacing an edited
   copy, or removed when it is no longer copied (not public, not published, or without
@@ -105,6 +109,12 @@ async def no_renewal(key: PageKey, *, refused: bool) -> Literal["sign_in"]:
     return "sign_in"
 
 
+async def as_given(key: PageKey, *, refused: bool) -> PageKey:
+    """No recheck: the key as given. The worker rechecks with `page_recheck`."""
+    del refused
+    return key
+
+
 def page_renewal(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> Renew:
     """The workspace's renewal of its page key, through the key home and LinkedIn."""
 
@@ -114,6 +124,20 @@ def page_renewal(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUI
         )
 
     return renew
+
+
+def page_recheck(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> Renew:
+    """The workspace's page key read again before a page, by core's one rule
+    (`page_renewal` with `refused` False: `token_renewal.current`, renewed first when due).
+    A key made by hand (`PageKey.saved` None) has no saved copy to read again and is used
+    as given."""
+    renew = page_renewal(sessions, tenant_id)
+
+    async def recheck(key: PageKey, *, refused: bool) -> PageKey | Literal["sign_in"]:
+        del refused
+        return key if key.saved is None else await renew(key, refused=False)
+
+    return recheck
 
 
 class _Skip(Exception):
@@ -265,8 +289,10 @@ async def copy_posts(
     stop: asyncio.Event,
     clock: Callable[[], datetime],
     renew: Renew = no_renewal,
+    recheck: Renew = as_given,
 ) -> Result:
-    """One bounded pass for one workspace; never raises for LinkedIn's failures."""
+    """One bounded pass for one workspace; never raises for LinkedIn's failures. `recheck`
+    reads the key again before each page (`refused` False: `page_renewal`)."""
     result = Result()
     state = await _State.load(writer)
     try:
@@ -294,7 +320,9 @@ async def copy_posts(
         once: Renew | None = renew
         if key.expires_at is not None and clock() >= key.expires_at:
             key, once = await _renewed(renew, key, refused=False), None
-        await _listing(writer, page, key, budget, stop, clock, result, state, once, replacing)
+        await _listing(
+            writer, page, key, budget, stop, clock, result, state, once, recheck, replacing
+        )
     except _Halt:
         pass
     except _Skip as skip:
@@ -375,11 +403,13 @@ async def _listing(
     result: Result,
     state: _State,
     renew: Renew | None,
+    recheck: Renew,
     replacing: bool = False,
 ) -> None:
     """Lists the page from where it stopped. `renew`: the one renewal this pass may still
-    try, for a token LinkedIn refuses; None once tried. `replacing`: the store holds another
-    page's copy, removed only once this page's first read succeeds."""
+    try, for a token LinkedIn refuses; None once tried. `recheck`: the key read again before
+    each page. `replacing`: the store holds another page's copy, removed only once this
+    page's first read succeeds."""
     start, started, seen = _resume(state.position, clock)
     while True:
         _check(stop, result)
@@ -391,6 +421,7 @@ async def _listing(
             state.position = {}
             await state.save()
             return
+        key = await _renewed(recheck, key, refused=False)
         try:
             listed = await page.posts(key, start, PAGE_SIZE)
         except TokenRefused:

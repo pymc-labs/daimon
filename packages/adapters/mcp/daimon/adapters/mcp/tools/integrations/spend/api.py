@@ -3,17 +3,22 @@ usage reports and the workspace and key lists, each paged by the provider's curs
 end. Reads only, through the shared boundary (`_vendor.send`).
 
 The saved key holds `admin_key` (`sk-ant-admin...`) and `organization`, the organization's
-name.
+name. Before each request, every page included, the saved key is read again by core's one
+rule (`token_renewal.current`, through `_grant`, as Dub's and Mailchimp's calls are): a key
+replaced by another admin key, removed, or that can't be read again ends the tool with
+nothing more read. An admin key holds no grant, so it is never renewed; the admin key is
+what makes two saved copies one connection (`GRANT.same`).
 """
 
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final, Literal, NamedTuple
 
-from daimon.adapters.mcp.tools.integrations import _vendor
-from daimon.core.key_home import SavedKey
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.integrations import _grant, _host, _vendor
+from daimon.core.token_renewal import Ended, Grant, NotWhole, Send
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ValidationError
 
@@ -30,6 +35,13 @@ NO_KEY_VALUE: Final = (
     "Anthropic's saved key isn't an admin key. Ask an admin to connect Anthropic again with "
     "an admin key."
 )
+CHANGED: Final = (
+    "Anthropic's connection changed while this ran, so nothing more was read from Anthropic. "
+    "Try again."
+)
+
+type Key = Callable[[], Awaitable[str]]
+"""The admin key saved now, read again for each request (`key`)."""
 
 
 class Cost(BaseModel):
@@ -85,16 +97,56 @@ def unreadable() -> str:
     return _vendor.unreadable(NAME, False, "")
 
 
-def admin_key(key: SavedKey) -> str:
-    value = key.values.get("admin_key")
+def admin_key(values: Mapping[str, object]) -> str:
+    """The saved admin key; `NotWhole` unless it is one."""
+    value = values.get("admin_key")
     if not isinstance(value, str) or not value.startswith("sk-ant-admin"):
-        raise ToolError(NO_KEY_VALUE)
+        raise NotWhole(NO_KEY_VALUE)
     if not value.isascii() or not value.isprintable() or " " in value:
-        raise ToolError(NO_KEY_VALUE)
+        raise NotWhole(NO_KEY_VALUE)
     return value
 
 
-async def _get(secret: str, path: str, params: Mapping[str, str | int | Sequence[str]]) -> object:
+def _settings(values: Mapping[str, object]) -> Mapping[str, object]:
+    """The saved values, when they hold an admin key (`Grant.settings`)."""
+    admin_key(values)
+    return values
+
+
+def _same(a: Mapping[str, object], b: Mapping[str, object]) -> bool:
+    """Two saved copies are one connection: the same admin key (`Grant.same`)."""
+    return admin_key(a) == admin_key(b)
+
+
+async def _ask(values: Mapping[str, object], send: Send) -> Mapping[str, object]:
+    """Never asked: an admin key holds no grant to renew with (`token_renewal.renewable`)."""
+    raise Ended(NO_KEY_VALUE)
+
+
+GRANT: Final = Grant(
+    "spend", settings=_settings, same=_same, ask=_ask, ended=NO_KEY_VALUE, unsaved=CHANGED,
+    changed=CHANGED, name=NAME,
+)  # fmt: skip
+"""Model spend's part of core's one rule for a saved key in use (`token_renewal.Grant`)."""
+
+
+def key(runtime: McpRuntime, use: _host.Use) -> Key:
+    """The call's admin key, read again by core's rule each time it is asked for
+    (`_grant.current`); a removed, replaced or unreadable key raises a `ToolError`."""
+
+    async def now() -> str:
+        _, values = await _grant.current(GRANT, runtime, use)
+        return admin_key(values)
+
+    return now
+
+
+async def _get(key: Key, path: str, params: Mapping[str, str | int | Sequence[str]]) -> object:
+    """One GET with the admin key saved now (`key`)."""
+    return await _send(await key(), path, params)
+
+
+async def _send(secret: str, path: str, params: Mapping[str, str | int | Sequence[str]]) -> object:
     """One GET's decoded answer, or a `ToolError` in plain words."""
     reply = await _vendor.send(
         NAME,
@@ -127,16 +179,16 @@ def _onward(cursor: str | None, more: bool) -> str | None:
 
 
 async def pages(
-    secret: str, path: str, params: Mapping[str, str | int | Sequence[str]]
+    key: Key, path: str, params: Mapping[str, str | int | Sequence[str]]
 ) -> list[dict[str, object]]:
-    """Every row of one report, following `next_page` until there is no more."""
+    """Every row of one report, following `next_page` until there is no more, the key read
+    again for each page."""
     out: list[dict[str, object]] = []
     cursor: str | None = None
     for _ in range(MAX_PAGES):
+        answer = await _get(key, path, {**params, **({"page": cursor} if cursor else {})})
         try:
-            page = _Page.model_validate(
-                await _get(secret, path, {**params, **({"page": cursor} if cursor else {})})
-            )
+            page = _Page.model_validate(answer)
         except ValidationError:
             raise ToolError(unreadable()) from None
         out += page.data
@@ -146,7 +198,7 @@ async def pages(
 
 
 async def _report[R: BaseModel](
-    secret: str,
+    key: Key,
     path: str,
     row: type[R],
     start: dt.date,
@@ -155,7 +207,7 @@ async def _report[R: BaseModel](
 ) -> list[tuple[dt.date, R]]:
     """One daily report for `start` to `end`, both included, as (UTC day, row)."""
     data = await pages(
-        secret,
+        key,
         path,
         {
             "starting_at": f"{start.isoformat()}T00:00:00Z",
@@ -172,15 +224,15 @@ async def _report[R: BaseModel](
         raise ToolError(unreadable()) from None
 
 
-async def costs(secret: str, start: dt.date, end: dt.date) -> list[tuple[dt.date, Cost]]:
+async def costs(key: Key, start: dt.date, end: dt.date) -> list[tuple[dt.date, Cost]]:
     return await _report(
-        secret, "/v1/organizations/cost_report", Cost, start, end, ["workspace_id", "description"]
+        key, "/v1/organizations/cost_report", Cost, start, end, ["workspace_id", "description"]
     )
 
 
-async def usage(secret: str, start: dt.date, end: dt.date, by: str) -> list[tuple[dt.date, Usage]]:
+async def usage(key: Key, start: dt.date, end: dt.date, by: str) -> list[tuple[dt.date, Usage]]:
     path = "/v1/organizations/usage_report/messages"
-    return await _report(secret, path, Usage, start, end, [by, "model"])
+    return await _report(key, path, Usage, start, end, [by, "model"])
 
 
 class Names(NamedTuple):
@@ -189,22 +241,40 @@ class Names(NamedTuple):
     """False when the list failed or ran past `MAX_NAME_PAGES`: some ids have no name."""
 
 
-async def names(secret: str, what: Literal["workspaces", "api_keys"]) -> Names:
+async def names(key: Key, what: Literal["workspaces", "api_keys"]) -> Names:
     """Id to name for every workspace (archived too) or key, paged after each page's
-    `last_id`, as far as they can be read."""
+    `last_id`, as far as they can be read. The key is read again before each page, outside
+    what a failed page forgives: a key removed, replaced or unreadable ends the call."""
     found: dict[str, str] = {}
     after: str | None = None
     extra = {"include_archived": "true"} if what == "workspaces" else {}
-    try:
-        for _ in range(MAX_NAME_PAGES):
-            params = {"limit": LIST_PAGE, **extra, **({"after_id": after} if after else {})}
-            page = _ListPage.model_validate(await _get(secret, f"/v1/organizations/{what}", params))
-            found |= {n.id: n.name for n in page.data if n.name.strip()}
-            if (after := _onward(page.last_id, page.has_more)) is None:
-                return Names(found, complete=True)
-    except (ToolError, ValidationError):
-        pass
+    for _ in range(MAX_NAME_PAGES):
+        secret = await key()
+        params = {"limit": LIST_PAGE, **extra, **({"after_id": after} if after else {})}
+        try:
+            answer = await _send(secret, f"/v1/organizations/{what}", params)
+            page = _ListPage.model_validate(answer)
+            after = _onward(page.last_id, page.has_more)
+        except (ToolError, ValidationError):
+            break
+        found |= {n.id: n.name for n in page.data if n.name.strip()}
+        if after is None:
+            return Names(found, complete=True)
     return Names(found, complete=False)
 
 
-__all__ = ["NAME", "Cost", "Names", "Usage", "admin_key", "costs", "names", "unreadable", "usage"]
+__all__ = [
+    "CHANGED",
+    "GRANT",
+    "NAME",
+    "Cost",
+    "Key",
+    "Names",
+    "Usage",
+    "admin_key",
+    "costs",
+    "key",
+    "names",
+    "unreadable",
+    "usage",
+]

@@ -9,7 +9,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -34,6 +34,7 @@ from daimon.adapters.history_sync.posts_source import (
     copy_posts,
 )
 from daimon.adapters.history_sync.store import DRIVE, POSTS, Writer
+from daimon.core import key_home
 from daimon.core._models import Space
 from daimon.core.history_copy import PageKey, PageKeyMissing, company_page_key
 from daimon.core.stores import space_keys
@@ -633,6 +634,66 @@ async def test_a_key_removed_while_its_renewal_runs_is_never_used(
     assert set(await _stored(world)) == {_share(1)} and await _saved_token(world) == "no_key"
     await _worker_pass(world, fake, NOW + RELIST_AFTER)
     assert await _stored(world) == {}
+
+
+@dataclass
+class _AfterFirstPage:
+    """The company page client, running `then` once its first page is listed."""
+
+    real: Any
+    then: Callable[[], Any]
+    pages: int = 0
+
+    async def posts(self, key: PageKey, start: int, count: int = PAGE_SIZE) -> Any:
+        listed = await self.real.posts(key, start, count)
+        self.pages += 1
+        if self.pages == 1:
+            await self.then()
+        return listed
+
+
+@pytest.mark.parametrize(
+    ("unreadable", "failed"),
+    [(False, "key_changed"), (True, "renewal_failed")],
+    ids=["removed", "unreadable"],
+)
+async def test_a_key_removed_or_unreadable_between_two_pages_stops_the_next(
+    world: World, renewing: _Tokens, monkeypatch: pytest.MonkeyPatch, unreadable: bool,
+    failed: str,
+) -> None:  # fmt: skip
+    """The key is read again before each page (core's rule, `recheck`). Removed after the
+    first page, the second is never asked for and the pass ends without sweeping the posts
+    missing from the unfinished listing; the next pass, with no key, removes the copy, as
+    for any key removed. A key store that can't be read then is no removal: the pass ends
+    to be tried again, again without the sweep."""
+    fake = FakeLinkedIn([element(n) for n in range(1, PAGE_SIZE + 11)])
+    await _save_page_key(world, **_GRANT, access_token=_OLD)
+
+    async def broken(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("the database is restarting")
+
+    async def meanwhile() -> None:
+        if unreadable:
+            monkeypatch.setattr(key_home, "workspace_page_key", broken)
+            return
+        async with world.sessions.begin() as s:
+            await s.execute(
+                text(
+                    "DELETE FROM agent_mcp_credentials WHERE tenant_id = :tenant "
+                    "AND mcp_server_url = :target"
+                ),
+                {"tenant": world.tenant_id, "target": space_keys.integration_target("linkedin")},
+            )
+
+    page = cast(CompanyPage, _AfterFirstPage(_page(fake), meanwhile))
+    with capture_logs() as logs:
+        await world.worker(at=NOW, company_page=page).pass_once()
+    [done] = [e for e in logs if e["event"] == "history_sync.posts_done"]
+    assert done["failed"] == failed and len(fake.calls) == 1, "the second page never asked"
+    assert len(await _stored(world)) == PAGE_SIZE and renewing.calls == []
+    if not unreadable:
+        await _worker_pass(world, fake, NOW + RELIST_AFTER)
+        assert await _stored(world) == {}
 
 
 async def test_another_page_s_key_replaces_the_copy_only_once_its_first_read_succeeds(

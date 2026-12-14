@@ -13,9 +13,10 @@ from daimon.adapters.mcp.tools.integrations.spend import api, calc
 from daimon.adapters.mcp.tools.integrations.spend.api import CacheCreation, Cost, Usage
 from daimon.core.key_home import SavedKey
 from daimon.core.pricing import AGENT_PRICING_CHECKED_ON, MODEL_PRICING
+from daimon.core.token_renewal import REMOVED, UNCHECKED
 from fastmcp.exceptions import ToolError
 
-from .conftest import Rig, Vendor, fake_vendor
+from .conftest import Rig, Vendor, after_reads, fake_vendor
 
 SECRET = "sk-ant-admin01-0123456789abcdef"
 DAY1, DAY2 = "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z"
@@ -137,6 +138,25 @@ async def test_the_billed_report_follows_each_cursor_and_names_every_workspace(
     assert out["breakdowns"]["model"][1] == {"label": "Not tied to a model", "usd": 0.5, "id": None}
     assert (out["data_from"], out["data_to"]) == (None, None), "every day had data"
     assert out["notes"] == [spend.LAG_BILLED]
+
+
+@pytest.mark.parametrize(
+    ("failing", "said"), [(False, REMOVED), (True, UNCHECKED)], ids=["removed", "unreadable"]
+)
+@pytest.mark.parametrize(("reads", "sent"), [(2, 1), (5, 4)], ids=["report-page", "name-page"])
+async def test_a_key_removed_or_unreadable_between_two_pages_stops_the_next(
+    rig: Rig, admin: Vendor, monkeypatch: pytest.MonkeyPatch, failing: bool, said: str,
+    reads: int, sent: int,
+) -> None:  # fmt: skip
+    """The admin key is read again before each page (`token_renewal.current`): removed, or
+    unreadable, after the cost report's first page or the workspace list's first page, the
+    next page is never asked for, and a name list ends the call rather than show names as
+    missing."""
+    after_reads(monkeypatch, rig.home, "spend", reads, failing=failing)
+    with pytest.raises(ToolError) as caught:
+        await rig.call("spend_report", {})
+    assert str(caught.value) == said.format(name="Anthropic")
+    assert len(admin.calls) == sent
 
 
 @pytest.mark.parametrize("page", [{"data": [], "has_more": True}, "bound"])
