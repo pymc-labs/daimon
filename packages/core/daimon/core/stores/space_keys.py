@@ -11,7 +11,12 @@ here takes a registered integration's key and builds that target itself
 - a person's own sign-in, where the integration allows one: a `connector_tokens` row of
   theirs, renewed by Daimon.
 
-Both are encrypted at rest with the deployment's keys (`DAIMON_CRYPTO__KEYS`, the
+A key the history copy holds (`integration_registry.COPY_KEYS`) is kept at
+`copy_key_target`: the workspace's own one in an `agent_mcp_credentials` row beside no Space
+(`read_copy_key`), and a person's own one in a `connector_tokens` row of theirs in the
+workspace's own Space (`read_person_copy_key`), renewed by `daimon.core.recorder_sign_in`.
+
+All are encrypted at rest with the deployment's keys (`DAIMON_CRYPTO__KEYS`, the
 `MultiFernet` envelope `agent_files` and the tool servers' keys use). Which row a call
 reaches is `daimon.core.space_access`'s answer; this module reads and writes one row it
 names, by its version (`stores.spaces.KeyRow.version`: the row and when it last changed).
@@ -29,6 +34,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast
 
@@ -38,7 +44,7 @@ from daimon.core._models import AgentMcpCredential, ConnectorToken, SpaceAgent
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.stores.agent_files import _cipher  # pyright: ignore[reportPrivateUsage]
 from daimon.core.stores.key_targets import INTEGRATION_TARGET
-from sqlalchemy import ColumnElement, func, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
@@ -484,6 +490,275 @@ async def save_copy_key(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class PersonCopyKey:
+    """A person's own sign-in that the history copy holds (`COPY_KEYS`), opened: one
+    `connector_tokens` row of theirs in the workspace's own Space, at the copy key's target."""
+
+    access_token: str = field(repr=False)
+    refresh_token: str | None = field(repr=False)
+    client_id: str
+    token_endpoint: str
+    expires_at: datetime | None
+    claimed_at: datetime | None
+    """When a renewal of it began (`refresh_started_at`); None when none is under way."""
+    version: str
+    """The row and when it last changed, for the compare-and-swap writes below."""
+
+
+def _person_copy_row(
+    tenant_id: uuid.UUID, target: str, account_id: uuid.UUID | None = None
+) -> tuple[ColumnElement[bool], ...]:
+    """A person's own row of a copy's key: in the workspace's own Space, at the exact target
+    `copy_key_target` builds, and the person's when `account_id` is given."""
+    from daimon.core.stores.spaces import workspace_space_id
+
+    return (
+        ConnectorToken.tenant_id == tenant_id,
+        ConnectorToken.space_id == workspace_space_id(tenant_id),
+        ConnectorToken.server_url == target,
+        ConnectorToken.account_id.is_not(None)
+        if account_id is None
+        else ConnectorToken.account_id == account_id,
+    )
+
+
+async def read_person_copy_key(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, name: str
+) -> PersonCopyKey | None:
+    """The person's own sign-in `name` that the history copy holds, opened, with its version;
+    None when none is saved or it can't be opened (logged by its version alone). Columns are
+    read, never the mapped row, so a read in an open session sees the last commit."""
+    target = copy_key_target(name)
+    cipher = _cipher(session)
+    if cipher is None:
+        return None
+    row = (
+        await session.execute(
+            select(
+                ConnectorToken.id,
+                ConnectorToken.updated_at,
+                ConnectorToken.access_token_encrypted,
+                ConnectorToken.refresh_token_encrypted,
+                ConnectorToken.client_id,
+                ConnectorToken.token_endpoint,
+                ConnectorToken.expires_at,
+                ConnectorToken.refresh_started_at,
+            ).where(*_person_copy_row(tenant_id, target, account_id))
+        )
+    ).first()
+    if row is None:
+        return None
+    version = f"{_OAUTH}{row.id}@{row.updated_at.isoformat()}"
+    try:
+        access = decrypt_token(cipher, row.access_token_encrypted)
+        refresh = (
+            None
+            if row.refresh_token_encrypted is None
+            else decrypt_token(cipher, row.refresh_token_encrypted)
+        )
+    except (InvalidToken, ValueError):
+        log.warning("space_keys.unreadable", version=version)
+        return None
+    return PersonCopyKey(
+        access,
+        refresh,
+        row.client_id,
+        row.token_endpoint,
+        row.expires_at,
+        row.refresh_started_at,
+        version,
+    )
+
+
+async def person_copy_keys(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    limit: int | None = None,
+    skip: Collection[uuid.UUID] = (),
+) -> list[uuid.UUID]:
+    """The people of the workspace with their own sign-in `name` that the history copy
+    holds, by account, the one ending soonest first (one with no end first), at most
+    `limit`, none of `skip`. Nothing is opened."""
+    target = copy_key_target(name)
+    query = select(ConnectorToken.account_id).where(*_person_copy_row(tenant_id, target))
+    if skip:
+        query = query.where(ConnectorToken.account_id.not_in(list(skip)))
+    rows = await session.scalars(
+        query.order_by(
+            ConnectorToken.expires_at.asc().nulls_first(), ConnectorToken.account_id
+        ).limit(limit)
+    )
+    return [a for a in rows if a is not None]
+
+
+def _person_copy_version(
+    tenant_id: uuid.UUID, name: str, version: str
+) -> tuple[ColumnElement[bool], ...] | None:
+    """The conditions that reach exactly the copy `version` names of a person's own row of a
+    copy's key; None for a version that is not such a row's."""
+    target = copy_key_target(name)
+    found = _where(version)
+    if found is None or not found[0]:
+        return None
+    _, row_id, when = found
+    return (
+        ConnectorToken.id == row_id,
+        ConnectorToken.updated_at == when,
+        *_person_copy_row(tenant_id, target),
+    )
+
+
+async def claim_person_copy_key(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    version: str,
+    at: datetime,
+    retry: bool,
+) -> bool:
+    """Mark the copy `version` names as being renewed from `at`, only while it is still that
+    copy (compare and swap, one statement); False when another write won. The one try after
+    a renewal was cut off (`retry`) also clears the old token's expiry: that token is past
+    use by then, and a claim with no expiry is how a later reader knows the try is spent."""
+    where = _person_copy_version(tenant_id, name, version)
+    if where is None:
+        return False
+    sets: dict[str, Any] = {
+        "refresh_started_at": at,
+        "updated_at": _next_stamp(ConnectorToken.updated_at),
+    }
+    if retry:
+        sets["expires_at"] = None
+    stmt = update(ConnectorToken).where(*where).values(**sets).returning(ConnectorToken.id)
+    return (await session.execute(stmt)).first() is not None
+
+
+async def renew_person_copy_key(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    version: str,
+    access_token: str,
+    refresh_token: str,
+    expires_at: datetime,
+) -> bool:
+    """Save a renewal's tokens over the copy `version` names and end its claim, only while it
+    is still that copy; False when another write won (the newer copy stands)."""
+    where = _person_copy_version(tenant_id, name, version)
+    cipher = _cipher(session)
+    if where is None or cipher is None:
+        return False
+    stmt = (
+        update(ConnectorToken)
+        .where(*where)
+        .values(
+            access_token_encrypted=encrypt_token(cipher, access_token),
+            refresh_token_encrypted=encrypt_token(cipher, refresh_token),
+            expires_at=expires_at,
+            refresh_started_at=None,
+            updated_at=_next_stamp(ConnectorToken.updated_at),
+        )
+        .returning(ConnectorToken.id)
+    )
+    return (await session.execute(stmt)).first() is not None
+
+
+async def release_person_copy_key(
+    session: AsyncSession, *, tenant_id: uuid.UUID, name: str, version: str
+) -> bool:
+    """End the claim on the copy `version` names, its tokens as they were, only while it is
+    still that copy."""
+    where = _person_copy_version(tenant_id, name, version)
+    if where is None:
+        return False
+    stmt = (
+        update(ConnectorToken)
+        .where(*where)
+        .values(refresh_started_at=None, updated_at=_next_stamp(ConnectorToken.updated_at))
+        .returning(ConnectorToken.id)
+    )
+    return (await session.execute(stmt)).first() is not None
+
+
+async def delete_person_copy_key(
+    session: AsyncSession, *, tenant_id: uuid.UUID, name: str, version: str
+) -> bool:
+    """Remove the copy `version` names, only while it is still that copy: a sign-in saved
+    again since stays."""
+    where = _person_copy_version(tenant_id, name, version)
+    if where is None:
+        return False
+    stmt = delete(ConnectorToken).where(*where).returning(ConnectorToken.id)
+    return (await session.execute(stmt)).first() is not None
+
+
+async def save_person_copy_key(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    name: str,
+    access_token: str,
+    refresh_token: str,
+    client_id: str,
+    token_endpoint: str,
+    expires_at: datetime,
+) -> None:
+    """Save the person's own sign-in `name` that the history copy holds, in the workspace's
+    own Space, replacing theirs saved there and any renewal of it under way. Raises for a
+    name that is not a copy's key, or with no encryption key set. Does not authorize: its
+    writer checks the sign-in is the person's."""
+    from daimon.core.stores.spaces import workspace_space_id
+
+    target = copy_key_target(name)
+    cipher = _cipher(session)
+    if cipher is None:
+        raise ValueError("no encryption key is set, so no sign-in can be saved")
+    space_id = workspace_space_id(tenant_id)
+    columns: dict[str, Any] = {
+        "access_token_encrypted": encrypt_token(cipher, access_token),
+        "refresh_token_encrypted": encrypt_token(cipher, refresh_token),
+        "client_secret_encrypted": None,
+        "token_endpoint": token_endpoint,
+        "client_id": client_id,
+        # Read by the tool servers' renewal only, which never reaches these rows.
+        "token_endpoint_auth_method": "none",
+        "scope": None,
+        "expires_at": expires_at,
+        "refresh_owner": "daimon",
+        "refresh_started_at": None,
+    }
+    await session.execute(
+        pg_insert(ConnectorToken)
+        .values(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            agent_id=_agent_beside(space_id),
+            space_id=space_id,
+            server_url=target,
+            created_at=func.clock_timestamp(),
+            updated_at=func.clock_timestamp(),
+            **columns,
+        )
+        .on_conflict_do_update(
+            index_elements=[
+                ConnectorToken.tenant_id,
+                ConnectorToken.space_id,
+                ConnectorToken.account_id,
+                ConnectorToken.server_url,
+            ],
+            index_where=ConnectorToken.account_id.is_not(None)
+            & ConnectorToken.space_id.is_not(None),
+            set_={**columns, "updated_at": _next_stamp(ConnectorToken.updated_at)},
+        )
+    )
+
+
 def _agent_beside(space_id: uuid.UUID) -> ColumnElement[uuid.UUID]:
     """The agent key beside the Space while both live, as `agent_of_space` fills it for a
     writer that names only the Space: the Space's agent, or the Space's own id."""
@@ -492,15 +767,23 @@ def _agent_beside(space_id: uuid.UUID) -> ColumnElement[uuid.UUID]:
 
 
 __all__ = [
+    "PersonCopyKey",
     "UnknownIntegration",
+    "claim_person_copy_key",
     "copy_key_target",
+    "delete_person_copy_key",
     "integration_target",
+    "person_copy_keys",
     "read_copy_key",
+    "read_person_copy_key",
     "read_shared_keys",
     "read_values",
+    "release_person_copy_key",
+    "renew_person_copy_key",
     "replace_copy_key",
     "replace_values",
     "save_copy_key",
     "save_own_sign_in",
+    "save_person_copy_key",
     "save_shared_key",
 ]

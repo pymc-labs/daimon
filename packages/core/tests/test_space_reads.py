@@ -4879,6 +4879,34 @@ READS_INTEGRATION_KEYS: dict[tuple[str, str], str] = {
     ("daimon.core.stores.space_keys", "save_copy_key"): (
         "saves a key the history copy holds at the target it builds itself"
     ),
+    ("daimon.core.stores.space_keys", "_person_copy_row"): (
+        "a person's own row of a key the history copy holds, in the workspace's own Space, at "
+        "the exact target `copy_key_target` builds"
+    ),
+    ("daimon.core.stores.space_keys", "_person_copy_version"): (
+        "that row, by the exact copy a write read"
+    ),
+    ("daimon.core.stores.space_keys", "read_person_copy_key"): (
+        "the recorder sign-in rule's read of a person's own copy key, only at that exact row"
+    ),
+    ("daimon.core.stores.space_keys", "person_copy_keys"): (
+        "the copy worker's list of who has their own copy key, at that exact target"
+    ),
+    ("daimon.core.stores.space_keys", "claim_person_copy_key"): (
+        "the renewal's claim over a person's own copy key, only at that exact copy"
+    ),
+    ("daimon.core.stores.space_keys", "renew_person_copy_key"): (
+        "the renewal's save over a person's own copy key, only at that exact copy"
+    ),
+    ("daimon.core.stores.space_keys", "release_person_copy_key"): (
+        "the renewal's release of a person's own copy key, only at that exact copy"
+    ),
+    ("daimon.core.stores.space_keys", "delete_person_copy_key"): (
+        "removes a person's own copy key the recorder refused, only at that exact copy"
+    ),
+    ("daimon.core.stores.space_keys", "save_person_copy_key"): (
+        "saves a person's own copy key at the target it builds itself"
+    ),
     ("daimon.core.stores.spaces", "space_rows"): (
         "reads by Space for the key home and for tool servers; `space_access.resolve_place` "
         "and `credential_urls` leave integration keys out of a tool server's answer"
@@ -5534,7 +5562,9 @@ async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switc
 
 #: Who may read or write a key the history copy holds (`integration_registry.COPY_KEYS`):
 #: the key home's two entry points only from the copy worker and the meetings webhook, the
-#: store's only from the key home. No product code saves one yet.
+#: store's only from the key home; no product code saves the workspace's yet. A person's own
+#: is read, renewed and saved only by the recorder sign-in rule, and read for the history
+#: search only by its person seam.
 COPY_KEY_CALLERS: dict[str, set[str]] = {
     "copy_key": {
         "daimon.adapters.history_sync.recorder",
@@ -5543,6 +5573,13 @@ COPY_KEY_CALLERS: dict[str, set[str]] = {
     "replace_copy_key": {"daimon.adapters.history_sync.recorder", "daimon.core.key_home"},
     "read_copy_key": {"daimon.core.key_home"},
     "save_copy_key": set(),
+    "read_person_copy_key": {"daimon.core.recorder_sign_in", "daimon.core.history_copy"},
+    "person_copy_keys": {"daimon.core.recorder_sign_in"},
+    "claim_person_copy_key": {"daimon.core.recorder_sign_in"},
+    "renew_person_copy_key": {"daimon.core.recorder_sign_in"},
+    "release_person_copy_key": {"daimon.core.recorder_sign_in"},
+    "delete_person_copy_key": {"daimon.core.recorder_sign_in"},
+    "save_person_copy_key": {"daimon.core.recorder_sign_in"},
 }
 
 

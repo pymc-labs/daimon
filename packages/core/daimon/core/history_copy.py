@@ -31,8 +31,9 @@ yet, so no Drive file is shown.
 
 A copied meeting the recorder lists a person among, from any copied collection, shows in
 that person's own place only after it is opened at the recorder as them
-(`recorder_person`); no person has their own recorder sign-in yet, so none is shown that
-way. A personal recording is never copied.
+(`recorder_person`), with their own saved sign-in to the recorder
+(`recorder_sign_in.save_person_recorder_sign_in`); a person without one sees none that way.
+A personal recording is never copied.
 """
 
 from __future__ import annotations
@@ -63,7 +64,8 @@ RECORDER_KEY = "meetings"
 """The copy key (`integration_registry.COPY_KEYS`) of the workspace's sign-in to the meeting
 recorder. Its values: `access_token`, `refresh_token`, `expires_at`, `token_url`,
 `client_id`, and `webhook_secret` (the recorder's signing secret for this workspace's
-webhook)."""
+webhook). A person's own sign-in to the recorder is kept at the same target, in a row of
+theirs (`stores.space_keys.read_person_copy_key`)."""
 
 
 POSTS_UNIT: Final = "posts:company"
@@ -275,6 +277,10 @@ class PersonRecorder:
     email: str
     """The person's address at the recorder, in lower case: the copy names a meeting's
     people by it (`email::<address>`)."""
+    tenant_id: uuid.UUID | None = None
+    account_id: uuid.UUID | None = None
+    """Whose saved sign-in it is, so the check can renew it when it is due
+    (`recorder_sign_in.person_sign_in`); None for a token that is never renewed."""
 
 
 async def recorder_person(
@@ -284,16 +290,31 @@ async def recorder_person(
     and nothing else: `history_search` is the only caller, once per search or open that may
     show one of the person's own meetings.
 
-    - `PersonRecorder`: a token to open meetings as the person, and their address.
-    - `"no_access"`: Daimon cannot open the recorder as this person. None of their own
-      meetings is shown for them; the meetings their Spaces hold are, as before.
+    - `PersonRecorder`: the saved token to open meetings as the person, and their linked
+      company address (`recorder_sign_in.person_email`). The check renews a token that is
+      due, within its own time.
+    - `"no_access"`: Daimon cannot open the recorder as this person: they have no saved
+      sign-in of their own (`recorder_sign_in.save_person_recorder_sign_in`), or no company
+      address linked. None of their own meetings is shown for them; the meetings their
+      Spaces hold are, as before.
 
     Raises when it cannot answer now: the search then shows none of their own meetings in
-    that answer.
+    that answer. Nothing is sent anywhere here."""
+    from daimon.core.recorder_sign_in import person_email
+    from daimon.core.stores import space_keys
 
-    Every person answers `"no_access"` until a person's own recorder sign-in exists."""
-    del session, tenant_id, account_id
-    return "no_access"
+    email = await person_email(session, account_id)
+    if email is None:
+        return "no_access"
+    saved = await space_keys.read_person_copy_key(
+        session, tenant_id=tenant_id, account_id=account_id, name=RECORDER_KEY
+    )
+    if saved is None:
+        return "no_access"
+    # A token under renewal, or whose renewal is spent, still goes to the check: the check
+    # waits for that renewal, within its time, or opens nothing.
+    expires = saved.expires_at or datetime.min.replace(tzinfo=UTC)
+    return PersonRecorder(saved.access_token, expires, email, tenant_id, account_id)
 
 
 async def held_folders(session: AsyncSession, tenant_id: uuid.UUID) -> frozenset[str] | None:

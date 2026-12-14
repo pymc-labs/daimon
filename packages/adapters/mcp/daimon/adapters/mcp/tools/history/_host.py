@@ -16,10 +16,11 @@ What is read, and what may show at the place, is `daimon.core.history_search`'s:
 place decision, checked again before release, inside the store's read functions. The live
 check of a copied Drive file (`DriveFiles`) opens it in Drive as the person asking, with
 their own token, which goes to Drive's API alone; the check of one of the person's own
-meetings (`RecorderMeetings`) opens it at the meeting recorder the same way. No person has a
-way into Drive or their own recorder sign-in yet (`history_copy.drive_person`,
-`history_copy.recorder_person`), so neither check runs, and no Drive file and none of a
-person's own meetings is shown.
+meetings (`RecorderMeetings`) opens it at the meeting recorder the same way, with the
+person's own saved sign-in (`history_copy.recorder_person`), renewed within the check's time
+when the database's clock says it is due. No person has a way into Drive yet
+(`history_copy.drive_person`), so no Drive file is shown; a person without their own
+recorder sign-in sees none of their own meetings.
 
 Results are other people's messages, marked as such (`Answer`). A tool that left something
 out because others read the place says so in `held_back` (`held_back`). Errors are a `ToolError`
@@ -29,9 +30,11 @@ anything only the agent needs is a separate sentence for it alone (`refusal`).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -52,10 +55,11 @@ from daimon.core.history_copy import FOLDER_ID, PersonDrive, PersonRecorder
 from daimon.core.history_search import CHECK_PAGE, Asking, CheckFailed, Connect
 from daimon.core.private_answer import record_withheld
 from daimon.core.recorder_api import RECORDER_URL, Connection, RecorderError, SignInRefused
+from daimon.core.recorder_sign_in import RENEW_BEFORE, Renewal, person_sign_in
 from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
-from sqlalchemy.ext.asyncio import AsyncConnection
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from mcp.types import ToolAnnotations
 
@@ -149,7 +153,11 @@ async def begin(runtime: McpRuntime, ctx: Context, tool: str) -> Asking:
         if settings.embeddings_key is None
         else runtime.history.embedder(settings.embeddings_key.get_secret_value()).query,
         drive=DriveFiles(runtime.history.client()),
-        recorder=RecorderMeetings(runtime.history.client()),
+        recorder=RecorderMeetings(
+            runtime.history.client(),
+            sessions=runtime.session_factory,
+            budget=timedelta(seconds=settings.live_check_seconds),
+        ),
         live_budget=timedelta(seconds=settings.live_check_seconds),
         live_checks=settings.live_checks_per_call,
     )
@@ -311,46 +319,121 @@ class RecorderMeetings:
 
     The token goes to the recorder alone: `RECORDER_URL` is fixed in code, and the
     connection checks each request is HTTPS to the recorder's domain before the token is
-    put on it (`recorder_api.recorder_address`). Redirects are never followed. The token's
-    expiry is checked before every request, the session's opening requests included, and a
-    token the recorder refuses is not tried again. Only the recorder's documented answer for
-    that meeting opens it (`recorder_api.proves_meeting`); anything else is False."""
+    put on it (`recorder_api.recorder_address`). Redirects are never followed. The token is
+    checked before every request, the session's opening requests included, and a token the
+    recorder refuses is not tried again. Only the recorder's documented answer for that
+    meeting opens it (`recorder_api.proves_meeting`); anything else is False.
+
+    The person's token is had from their saved sign-in, once per call for all its checks
+    (`recorder_sign_in.person_sign_in`): the database's clock decides whether it is due,
+    never this host's, and a due one is renewed claim first. A renewal under way elsewhere
+    is waited for within the call's `budget`, then its token is used. A renewal this call
+    started runs to its end even when the call's checks are cut off, so its answer is saved,
+    never left half done. The token had has more than `RENEW_BEFORE` left by the database's
+    clock, and is used for at most that long by this host's elapsed time (`elapsed`), so
+    the host's own date and time judge nothing.
+
+    A wait the recorder asks for (`RateLimited`) fails the check: nothing opens. The check
+    neither keeps that wait nor reads the one the copy worker keeps; it runs with the
+    history store's reader login alone. A token with no saved sign-in behind it (no
+    `sessions`, or no person ids) is used as given, until its expiry by `clock`."""
 
     def __init__(
         self,
         client: httpx.AsyncClient,
         *,
+        sessions: async_sessionmaker[AsyncSession] | None = None,
+        budget: timedelta = timedelta(seconds=3),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        elapsed: Callable[[], float] = time.monotonic,
     ) -> None:
+        """`clock` is this host's date and time, for the call's own deadline (`budget`)
+        alone; `elapsed` is its steady clock, for how long a token had stays in use."""
         if client.follow_redirects:
             raise ValueError("the recorder's client must not follow redirects")
         self._client = client
+        self._sessions = sessions
+        self._budget = budget
         self._clock = clock
+        self._elapsed = elapsed
+        self._had: dict[tuple[uuid.UUID, uuid.UUID], asyncio.Task[tuple[str, float]]] = {}
 
     async def __call__(self, person: PersonRecorder, meeting_id: str) -> bool:
-        if not _MEETING_ID.fullmatch(meeting_id) or not _TOKEN.fullmatch(person.token):
+        if not _MEETING_ID.fullmatch(meeting_id):
             return False
-        token = _OneToken(person.token, person.expires_at, self._clock)
+        token = await self._token(person)
+        if token is None:
+            return False
         session = Connection(self._client, RECORDER_URL, token, RECORDER_CHECK_SECONDS)
         try:
             return await session.meeting_opens(meeting_id)
         except RecorderError:
             return False
 
+    async def _token(self, person: PersonRecorder) -> _OneToken | None:
+        """The person's one token for this call; None when it cannot be had."""
+        tenant_id, account_id = person.tenant_id, person.account_id
+        if self._sessions is None or tenant_id is None or account_id is None:
+            if not _TOKEN.fullmatch(person.token):
+                return None
+            ends, clock = person.expires_at, self._clock
+            return _OneToken(person.token, lambda: clock() < ends)
+        key = (tenant_id, account_id)
+        had = self._had.get(key)
+        if had is None:
+            until = self._clock() + self._budget
+            sign_in = person_sign_in(
+                self._sessions,
+                key[0],
+                key[1],
+                self._client,
+                clock=self._clock,
+                wait_until=lambda: until,
+            )
+            had = asyncio.ensure_future(self._have(sign_in))
+            self._had[key] = had
+            _UNDER_WAY.add(had)
+            had.add_done_callback(_settled)
+        try:
+            token, began = await asyncio.shield(had)
+        except RecorderError:
+            return None
+        if not _TOKEN.fullmatch(token):
+            return None
+        last, elapsed = began + RENEW_BEFORE.total_seconds(), self._elapsed
+        return _OneToken(token, lambda: elapsed() < last)
+
+    async def _have(self, sign_in: Renewal) -> tuple[str, float]:
+        """The saved token, renewed first when the database's clock says it is due, and when
+        it was asked for by this host's steady clock: it has more than `RENEW_BEFORE` left
+        from then."""
+        began = self._elapsed()
+        return await sign_in.access(), began
+
+
+_UNDER_WAY: set[asyncio.Task[tuple[str, float]]] = set()
+"""Renewals that outlive the call that started them, held until they end."""
+
+
+def _settled(task: asyncio.Task[tuple[str, float]]) -> None:
+    """A renewal ended: let it go, its failure taken (the checks waiting on it saw it)."""
+    _UNDER_WAY.discard(task)
+    if not task.cancelled():
+        task.exception()
+
 
 class _OneToken:
-    """A person's one token, as `recorder_api.Access`: checked against its expiry on every
+    """A person's one token, as `recorder_api.Access`: checked with `usable` on every
     request, refused once, never renewed."""
 
-    def __init__(self, token: str, expires_at: datetime, clock: Callable[[], datetime]) -> None:
+    def __init__(self, token: str, usable: Callable[[], bool]) -> None:
         self._token = token
-        self._expires_at = expires_at
-        self._clock = clock
+        self._usable = usable
 
     async def access(self, *, stale: str | None = None) -> str:
         if stale is not None:
             raise SignInRefused("the recorder refused the person's token")
-        if self._clock() >= self._expires_at:
+        if not self._usable():
             raise SignInRefused("the person's token has expired")
         return self._token
 

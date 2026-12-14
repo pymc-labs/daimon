@@ -353,6 +353,9 @@ class World:
         page_key: PageKeyRead | None = None,
         drive: DriveApi | None = None,
         reader: DriveAccessRead | None = None,
+        sign_ins: int = 20,
+        sign_in_seconds: float = 30.0,
+        elapsed: Callable[[], float] | None = None,
     ) -> HistorySync:
         """The worker; by default it reads nothing again for edits and deletions, and its
         clock is now (`at` sets it)."""
@@ -379,8 +382,11 @@ class World:
             page_key=page_key or company_page_key,
             drive=drive,
             reader=reader or drive_access,
+            sign_ins=sign_ins,
+            sign_in_seconds=sign_in_seconds,
             schema=self.schema,
             clock=clock,
+            elapsed=elapsed,
         )
 
     async def rows(self, sql: str) -> list[tuple[Any, ...]]:

@@ -12,7 +12,9 @@ host of `RECORDER_DOMAIN` before a secret is put on it, and redirects are never 
 saved `token_url` anywhere else is a sign-in Daimon can't use.
 
 Its refresh token rotates on every renewal and the recorder refuses one used twice, so every
-user of the sign-in goes through one mark saved with it, never a lock in one process:
+user of the sign-in goes through one mark saved with it, never a lock in one process. The
+rule is core's (`daimon.core.recorder_sign_in.Renewal`), shared with a person's own sign-in;
+this module is its store for the workspace's copy key (`CopyKeyStore`):
 
 1. A renewal first saves "renewal under way" over the key (`replace_copy_key`, compare and
    swap) and commits, then calls the recorder. Anyone who finds a fresh mark leaves the pass
@@ -36,7 +38,7 @@ logged or put in an error.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn, cast
 
@@ -67,13 +69,21 @@ from daimon.core.recorder_api import (
     SignInMissing,
     SignInRefused,
     recorder_address,
-    retry_after,
+)
+from daimon.core.recorder_sign_in import (
+    RENEW_BEFORE,
+    KeptAlive,
+    Mark,
+    Renewal,
+    Renewed,
+    Saved,
+    keep_alive,
+    people_signed_in,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-RENEW_BEFORE = timedelta(seconds=60)
 RENEWING = "renewing"
 """The saved mark of a renewal under way: when it began."""
 RECONNECT = "reconnect"
@@ -98,7 +108,82 @@ def _when(value: object) -> datetime | None:
     return when if when.tzinfo is not None else when.replace(tzinfo=UTC)
 
 
-class SignIn:
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+class CopyKeyStore:
+    """The workspace's copy key as a store of the renewal rule (`recorder_sign_in.Store`):
+    the mark is `RENEWING` among its values, and giving up saves `RECONNECT` there."""
+
+    def __init__(self, tenant_id: uuid.UUID) -> None:
+        self.tenant_id = tenant_id
+
+    async def read(self, session: AsyncSession) -> Saved:
+        found = await key_home.copy_key(session, self.tenant_id, RECORDER_KEY)
+        if isinstance(found, NoKey):
+            raise SignInMissing("no saved sign-in to the recorder")
+        values = found.values
+        if values.get(RECONNECT):
+            raise ReconnectNeeded("the recorder's sign-in needs connecting again")
+        mark = _obj(values.get(RENEWING))
+        began = _when(mark.get("at"))
+        return Saved(
+            _text(values.get("access_token")),
+            _text(values.get("refresh_token")),
+            _when(values.get("expires_at")),
+            _text(values.get("token_url")),
+            _text(values.get("client_id")),
+            None if began is None else Mark(began, bool(mark.get("retry"))),
+            found,
+        )
+
+    async def claim(self, session: AsyncSession, saved: Saved, mark: Mark) -> bool:
+        marked = {
+            **self._unmarked(saved),
+            RENEWING: {"at": mark.began.isoformat(), "retry": mark.retry},
+        }
+        return await self._swap(session, saved, marked)
+
+    async def save(self, session: AsyncSession, claimed: Saved, renewed: Renewed) -> bool:
+        values = {
+            **self._unmarked(claimed),
+            "access_token": renewed.access_token,
+            "refresh_token": renewed.refresh_token,
+            "expires_at": renewed.expires_at.isoformat(),
+        }
+        return await self._swap(session, claimed, values)
+
+    async def release(self, session: AsyncSession, claimed: Saved) -> None:
+        await self._swap(session, claimed, self._unmarked(claimed))
+
+    async def give_up(self, session: AsyncSession, saved: Saved, why: str) -> NoReturn:
+        await self._swap(session, saved, {**self._unmarked(saved), RECONNECT: True})
+        log.warning(
+            "history_sync.recorder_reconnect_needed", tenant_id=str(self.tenant_id), why=why
+        )
+        raise ReconnectNeeded(f"the recorder's sign-in needs connecting again: {why}")
+
+    def address(self, token_url: str) -> httpx.URL:
+        return recorder_address(token_url)
+
+    def unsaved(self) -> None:
+        log.warning("history_sync.recorder_renewal_unsaved", tenant_id=str(self.tenant_id))
+
+    @staticmethod
+    def _unmarked(saved: Saved) -> dict[str, Any]:
+        held = cast(SavedKey, saved.held)
+        return {k: v for k, v in held.values.items() if k != RENEWING}
+
+    async def _swap(self, session: AsyncSession, old: Saved, values: Mapping[str, Any]) -> bool:
+        """Save `values` over `old` and commit; False when another writer saved first."""
+        held = cast(SavedKey, old.held)
+        won = await key_home.replace_copy_key(session, self.tenant_id, RECORDER_KEY, held, values)
+        await session.commit()
+        return won
+
+
+class SignIn(Renewal):
     """One workspace's access token, renewed through its copy key (see the module)."""
 
     def __init__(
@@ -109,136 +194,19 @@ class SignIn:
         *,
         timeout_s: float,
         clock: Callable[[], datetime] = _now,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
-        self._sessions = sessions
         self.tenant_id = tenant_id
-        self._http = http
-        self._timeout = timeout_s
-        self.clock = clock
-        self.lease = timedelta(seconds=max(2 * timeout_s, 60.0))
-        """How long a renewal's mark holds others off: past it, the renewal was cut off."""
-
-    async def _saved(self, session: AsyncSession) -> SavedKey:
-        found = await key_home.copy_key(session, self.tenant_id, RECORDER_KEY)
-        if isinstance(found, NoKey):
-            raise SignInMissing("no saved sign-in to the recorder")
-        if found.values.get(RECONNECT):
-            raise ReconnectNeeded("the recorder's sign-in needs connecting again")
-        return found
-
-    async def access(self, *, stale: str | None = None) -> str:
-        """A bearer token that is not near its end. `stale` is one the recorder just
-        refused: it is never returned, the key is renewed instead."""
-        async with self._sessions() as session:
-            for _ in range(3):
-                found = await self._saved(session)
-                values = found.values
-                usable = self._usable(values)
-                if usable is not None and usable != stale:
-                    return usable
-                mark = _obj(values.get(RENEWING))
-                began = _when(mark.get("at"))
-                if began is not None and self.clock() - began < self.lease:
-                    raise RenewalBusy("the recorder's sign-in is being renewed")
-                if began is not None and mark.get("retry"):
-                    # The one try after a renewal cut off was cut off too.
-                    await self._reconnect(session, found)
-                marked = {
-                    **values,
-                    RENEWING: {"at": self.clock().isoformat(), "retry": began is not None},
-                }
-                if not await self._swap(session, found, marked):
-                    continue
-                claimed = await self._saved(session)
-                if claimed.values.get(RENEWING) != marked[RENEWING]:
-                    continue
-                return await self._renew(session, claimed)
-            raise RecorderError("the saved sign-in kept changing under the renewal")
-
-    def _usable(self, values: Mapping[str, Any]) -> str | None:
-        token = values.get("access_token")
-        expires = _when(values.get("expires_at"))
-        if not isinstance(token, str) or not token or expires is None:
-            return None
-        return token if expires - self.clock() > RENEW_BEFORE else None
-
-    async def _swap(self, session: AsyncSession, old: SavedKey, values: Mapping[str, Any]) -> bool:
-        """Save `values` over `old` and commit; False when another writer saved first."""
-        won = await key_home.replace_copy_key(session, self.tenant_id, RECORDER_KEY, old, values)
-        await session.commit()
-        return won
-
-    async def _reconnect(
-        self, session: AsyncSession, found: SavedKey, why: str = "the recorder refused to renew it"
-    ) -> NoReturn:
-        values = {k: v for k, v in found.values.items() if k != RENEWING}
-        await self._swap(session, found, {**values, RECONNECT: True})
-        log.warning(
-            "history_sync.recorder_reconnect_needed", tenant_id=str(self.tenant_id), why=why
+        super().__init__(
+            sessions,
+            CopyKeyStore(tenant_id),
+            http,
+            timeout_s=timeout_s,
+            # How long a renewal's mark holds others off: past it, it was cut off.
+            lease=timedelta(seconds=max(2 * timeout_s, 60.0)),
+            clock=clock,
+            now=now,
         )
-        raise ReconnectNeeded(f"the recorder's sign-in needs connecting again: {why}")
-
-    async def _renew(self, session: AsyncSession, claimed: SavedKey) -> str:
-        """Renew the key `claimed` (marked as being renewed by this call), save the answer,
-        and use only the token that was saved."""
-        values = {k: v for k, v in claimed.values.items() if k != RENEWING}
-        refresh, url, client = (
-            values.get("refresh_token"),
-            values.get("token_url"),
-            values.get("client_id"),
-        )
-        if not (isinstance(refresh, str) and isinstance(url, str) and isinstance(client, str)):
-            await self._swap(session, claimed, values)
-            raise SignInMissing("the saved sign-in to the recorder is incomplete")
-        try:
-            address = recorder_address(url)
-        except RecorderError:
-            # Not the recorder's: nothing is sent, and the sign-in is marked as needing
-            # connecting again, so the status says so and no later pass claims it.
-            await self._reconnect(session, claimed, "its saved address is not the recorder's")
-        try:
-            resp = await self._http.post(
-                address,
-                data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client},
-                headers={"Accept": "application/json"},
-                timeout=self._timeout,
-            )
-        except httpx.HTTPError as err:
-            # The answer never came: the refresh token may be spent. The mark stays: the
-            # next try waits out the lease, then renews once more, or, if this was that
-            # once, saves "connect again".
-            raise RecorderError("the recorder's sign-in did not answer") from err
-        if resp.status_code == 429:
-            await self._swap(session, claimed, values)
-            raise RateLimited(retry_after(resp, self.clock))
-        if resp.status_code in (400, 401):
-            await self._reconnect(session, claimed)
-        if resp.status_code != 200:
-            raise RecorderError(f"the recorder's sign-in answered {resp.status_code}")
-        try:
-            body = _obj(resp.json())
-        except ValueError as err:
-            raise RecorderError("the recorder's sign-in answer was not readable") from err
-        access, rotated = body.get("access_token"), body.get("refresh_token")
-        expires_in = body.get("expires_in")
-        if not isinstance(access, str) or not access:
-            raise RecorderError("the recorder's sign-in answer had no access token")
-        seconds = float(expires_in) if isinstance(expires_in, (int, float)) else 900.0
-        renewed = {
-            **values,
-            "access_token": access,
-            "refresh_token": rotated if isinstance(rotated, str) and rotated else refresh,
-            "expires_at": (self.clock() + timedelta(seconds=seconds)).isoformat(),
-        }
-        if await self._swap(session, claimed, renewed):
-            return access
-        # Another writer judged this renewal cut off and wrote over its mark: its copy is
-        # the saved one, so use that or stop; this answer is never used unsaved.
-        log.warning("history_sync.recorder_renewal_unsaved", tenant_id=str(self.tenant_id))
-        winner = self._usable((await self._saved(session)).values)
-        if winner is None:
-            raise RecorderError("another renewal of the recorder's sign-in won")
-        return winner
 
 
 class Recorders:
@@ -251,7 +219,10 @@ class Recorders:
         *,
         timeout_s: float,
         clock: Callable[[], datetime] = _now,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
+        """`clock` is this process's, for the recorder's answers; `now` stands in for the
+        database's clock, which every renewal of a sign-in stamps and judges by, in tests."""
         if http.follow_redirects:
             raise ValueError("the recorder's client must not follow redirects")
         self._sessions = sessions
@@ -259,10 +230,33 @@ class Recorders:
         self._url = RECORDER_URL
         self._timeout = timeout_s
         self._clock = clock
+        self._now = now
+
+    async def people(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        limit: int | None = None,
+        skip: Collection[uuid.UUID] = (),
+    ) -> list[uuid.UUID]:
+        """The people of the workspace with their own saved sign-in to the recorder, the one
+        whose token ends soonest first, at most `limit`, none of `skip`."""
+        async with self._sessions() as session:
+            return await people_signed_in(session, tenant_id, limit=limit, skip=skip)
+
+    async def keep_alive(self, tenant_id: uuid.UUID, account_id: uuid.UUID) -> KeptAlive:
+        """Renew one person's own sign-in when it is due (`recorder_sign_in.keep_alive`);
+        `RateLimited` when the recorder asks for a wait."""
+        return await keep_alive(self._sessions, tenant_id, account_id, self._http, now=self._now)
 
     def connect(self, tenant_id: uuid.UUID) -> Connection:
         signin = SignIn(
-            self._sessions, tenant_id, self._http, timeout_s=self._timeout, clock=self._clock
+            self._sessions,
+            tenant_id,
+            self._http,
+            timeout_s=self._timeout,
+            clock=self._clock,
+            now=self._now,
         )
         return Connection(self._http, self._url, signin, self._timeout, self._clock)
 
@@ -281,6 +275,7 @@ __all__ = [
     "RETRY_DEFAULT_S",
     "RETRY_MOST_S",
     "Connection",
+    "CopyKeyStore",
     "Detail",
     "NotFound",
     "Page",
