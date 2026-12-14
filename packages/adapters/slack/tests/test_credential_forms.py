@@ -23,6 +23,7 @@ from daimon.adapters.slack.credential_requests import (
     build_credential_modal,
     evaluate_credential_submission,
 )
+from daimon.core.continuity.messages import YOU_CHOOSE
 from daimon.core.credential_requests import (
     ENV_FILE_TARGET,
     build_skill_repo_target,
@@ -220,6 +221,35 @@ def test_valid_value_proceeds_and_carries_routing_fields() -> None:
     assert decision.token == "tok_test"
     assert decision.channel_id == _CHANNEL_ID
     assert decision.message_ts == _MESSAGE_TS
+
+
+@pytest.mark.parametrize("kind", ["env", "env_file"])
+def test_a_key_form_asks_who_can_use_it_only_with_spaces_to_choose(kind: str) -> None:
+    """Spaces On, a person in two Spaces chooses in the form (required, no default), and the
+    form says the choice decides who can use the key; the chosen Space reaches the
+    submission."""
+    view = build_credential_modal(
+        kind=kind,  # type: ignore[arg-type]
+        token="tok_test",
+        channel_id=_CHANNEL_ID,
+        message_ts=_MESSAGE_TS,
+        target=_FORM_TARGETS[kind],
+        agent_name="tester",
+        choices=[("People in core", "space-core"), ("People in ops", "space-ops")],
+        audience=YOU_CHOOSE,
+    )
+    said = json.dumps(_blocks_of(view, "context"))
+    assert "You choose who can use" in said and "anyone who talks" not in said
+    [_, pick] = _blocks_of(view, "input")
+    assert pick["label"]["text"] == "Who can use this key" and not pick.get("optional")
+    assert pick["element"]["type"] == "static_select" and "initial_option" not in pick["element"]
+    assert [o["value"] for o in pick["element"]["options"]] == ["space-core", "space-ops"]
+    chosen = {
+        "credential__space": {"credential__space": {"selected_option": {"value": "space-ops"}}}
+    }
+    decision = evaluate_credential_submission(_submission("env", _value_input("s") | chosen))
+    assert decision.proceed and decision.space == "space-ops"
+    assert evaluate_credential_submission(_submission("env", _value_input("s"))).space is None
 
 
 def _file_input(files: list[dict[str, Any]]) -> dict[str, Any]:

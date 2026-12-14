@@ -6,8 +6,10 @@ order of card edits, replies and resumes every platform gets.
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, Unpack, cast
 
 import pytest
@@ -22,15 +24,19 @@ from daimon.core.credential_flow import (
     submit_env,
     submit_env_file,
 )
-from daimon.core.credential_submit import EnvSubmitPlan, EnvSubmitResult
+from daimon.core.credential_submit import EnvSubmitPlan, EnvSubmitResult, FormKeys
 from daimon.core.env_file import EnvEntry
+from daimon.core.key_saves import KeySaveRefused
 from daimon.core.posted_controls import NO_LONGER_VALID_MESSAGE, CardState
 from daimon.core.stores.agent_files import AgentEnvEncryptionRequiredError
 from daimon.core.stores.domain import ChatPlatform, CredentialRequestRow
 
 _NOW = datetime(2024, 1, 1, tzinfo=UTC)
 _AGENT = cast(BetaManagedAgentsAgent, object())
-_PLAN = EnvSubmitPlan(related_before=frozenset(), shadowed="OLD_KEY", refuse_replacement=False)
+_KEYS = FormKeys(cast(Any, None), admin=False)
+_PLAN = EnvSubmitPlan(
+    related_before=frozenset(), shadowed="OLD_KEY", refuse_replacement=False, keys=_KEYS
+)
 PLATFORMS: tuple[ChatPlatform, ...] = ("discord", "slack", "teams")
 
 
@@ -122,7 +128,10 @@ async def test_an_unapplied_key_ends_the_card_and_tells_the_submitter(
     _stub(monkeypatch, "apply_env_submit", result)
     port = _Port(platform)
     await submit_env(port, row=_row(), agent=_AGENT, value="secret", plan=_PLAN)
-    assert port.edits == [("received", {}), (state, {"refusal": refusal, "replaces": replaces})]
+    assert port.edits == [
+        ("received", {"audience": None}),
+        (state, {"refusal": refusal, "replaces": replaces}),
+    ]
     assert len(port.replies) == 1 and port.resumed == 0
 
 
@@ -134,6 +143,7 @@ async def test_an_unapplied_key_ends_the_card_and_tells_the_submitter(
         (AgentEnvEncryptionRequiredError(), str(AgentEnvEncryptionRequiredError()), []),
         (RuntimeError("secret in the text"), WRITE_FAILED_MESSAGE, ["env"]),
         (None, NO_LONGER_VALID_MESSAGE, []),
+        (KeySaveRefused("Nowhere.", "Ask an admin."), "Nowhere. Ask an admin.", []),
     ],
 )
 async def test_a_key_that_wrote_nothing_only_replies(
@@ -166,7 +176,7 @@ async def test_a_file_holding_a_stored_key_saves_nothing(
     held = frozenset({"A_KEY"})
     _stub(monkeypatch, "apply_env_file_submit", (_row("env_file"), [_ENTRIES[0]], False, held))
     port = _Port(platform)
-    await submit_env_file(port, row=_row("env_file"), agent=_AGENT, entries=_ENTRIES)
+    await submit_env_file(port, row=_row("env_file"), agent=_AGENT, entries=_ENTRIES, keys=_KEYS)
     [(state, card)] = port.edits
     assert state == "refused" and card["refusal"] == "env_file_invalid"
     assert card["refusal_lines"][0] == "line 1: A_KEY is already set."
@@ -186,10 +196,61 @@ async def test_a_clean_file_goes_straight_to_applied_and_resumes(
         (_row("env_file"), list[EnvEntry](), True, frozenset[str]()),
     )
     port = _Port(platform)
-    await submit_env_file(port, row=_row("env_file"), agent=_AGENT, entries=_ENTRIES)
+    await submit_env_file(port, row=_row("env_file"), agent=_AGENT, entries=_ENTRIES, keys=_KEYS)
     [(state, card)] = port.edits
     assert state == "applied" and card["outcome"].count == 2
     assert port.replies == [] and port.resumed == 1
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+async def test_a_key_its_space_refuses_is_told_and_spends_no_form(
+    monkeypatch: pytest.MonkeyPatch, platform: ChatPlatform
+) -> None:
+    """Spaces On: a key that cannot go where the form is is the platform's reply, decided
+    before anything is spent, for one key and for a .env file."""
+    refused = KeySaveRefused("You aren't in a Space.", "Ask an admin to add you to a Space.")
+    _stub(monkeypatch, "apply_env_submit", AssertionError("never applied"))
+    _stub(monkeypatch, "apply_env_file_submit", refused)
+    port = _Port(platform)
+    plan = EnvSubmitPlan(frozenset(), None, False, _KEYS, refused)
+    await submit_env(port, row=_row(), agent=_AGENT, value="v", plan=plan)
+    await submit_env_file(port, row=_row("env_file"), agent=_AGENT, entries=_ENTRIES, keys=_KEYS)
+    assert port.replies == [str(refused)] * 2 and port.edits == [] and port.resumed == 0
+    choose = KeySaveRefused("Choose who can use this key.", "Pick one.", kind="choose")
+    port = _Port(platform)
+    await submit_env(
+        port, row=_row(), agent=_AGENT, value="v", plan=dataclasses.replace(plan, refused=choose)
+    )
+    assert port.replies == [
+        "Choose who can use this key. Press the button on the card again to choose one."
+    ], "a form that offered no choice points at the card's button, which offers one"
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+async def test_spaces_on_the_card_and_receipt_say_who_can_use_the_key(
+    monkeypatch: pytest.MonkeyPatch, platform: ChatPlatform
+) -> None:
+    """Spaces On, the saving card and the receipt name the Space the key went into, in the
+    words of "Who can use this key"; for one key and for a .env file."""
+    space = uuid.uuid4()
+
+    def label(at: uuid.UUID) -> str:
+        return "People in core" if at == space else "?"
+
+    here = SimpleNamespace(label=label)
+    keys = FormKeys(cast(Any, None), admin=False, found=(cast(Any, here), space))
+    _stub(monkeypatch, "apply_env_submit", EnvSubmitResult(consumed=_row()))
+    port = _Port(platform)
+    await submit_env(
+        port, row=_row(), agent=_AGENT, value="v", plan=dataclasses.replace(_PLAN, keys=keys)
+    )
+    assert port.edits[0] == ("received", {"audience": "People in core"})
+    assert port.edits[1][1]["outcome"].audience == "People in core"
+    filed = (_row("env_file"), list[EnvEntry](), False, frozenset[str]())
+    _stub(monkeypatch, "apply_env_file_submit", filed)
+    port = _Port(platform)
+    await submit_env_file(port, row=_row("env_file"), agent=_AGENT, entries=_ENTRIES, keys=keys)
+    assert port.edits[0][1]["outcome"].audience == "People in core"
 
 
 def test_collision_lines_name_three_keys_then_count_the_rest() -> None:
@@ -227,7 +288,7 @@ async def test_every_submit_hands_the_ports_location_check_to_the_pin_rule(
     port.verified = verified
     row = _row()
     await submit_env(port, row=row, agent=_AGENT, value="v", plan=_PLAN)
-    await submit_env_file(port, row=row, agent=_AGENT, entries=())
+    await submit_env_file(port, row=row, agent=_AGENT, entries=(), keys=_KEYS)
     await credential_flow.submit_mcp(
         port,
         row=row,

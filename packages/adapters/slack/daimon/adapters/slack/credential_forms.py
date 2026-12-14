@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Sequence
 from typing import Any, Final, cast
 
 from daimon.adapters.slack.modal_limits import MAX_TITLE_CHARS
 from daimon.core.constants import MAX_SECRET_VALUE_BYTES
+from daimon.core.continuity.messages import who_can_use
 from daimon.core.credential_requests import (
     CredentialRequestKind,
     split_skill_repo_target,
@@ -42,6 +44,7 @@ from daimon.core.stores.domain import CredentialRequestRow
 
 __all__ = [
     "CRED_CALLBACK_PREFIX",
+    "WHO_CAN_USE",
     "CredentialSubmissionDecision",
     "build_credential_modal",
     "evaluate_credential_submission",
@@ -53,6 +56,9 @@ CRED_CALLBACK_PREFIX: Final[str] = "credential_request__"
 
 _VALUE_BLOCK = "credential__value"
 _FILE_BLOCK = "credential__file"
+_SPACE_BLOCK = "credential__space"
+#: The one question a key form asks besides the value, for a person in two or more Spaces.
+WHO_CAN_USE: Final[str] = "Who can use this key"
 
 #: The two kinds whose `target` packs `repo_url@branch#path`.
 _REPO_KINDS: Final[frozenset[str]] = frozenset({"repo", "skill_repo"})
@@ -120,26 +126,43 @@ def _modal_title(kind: CredentialRequestKind, target: str) -> str:
 
 
 def _form_facts(
-    kind: CredentialRequestKind, *, agent_name: str, target: str, mcp_server_url: str | None
+    kind: CredentialRequestKind,
+    *,
+    agent_name: str,
+    target: str,
+    mcp_server_url: str | None,
+    audience: str | None = None,
 ) -> tuple[str, ...]:
     """The fixed facts shown above the input — one fact per context line.
 
     Everything the request already decided (which agent, which key, which
     repo and branch, which server) is stated here as text, never as an
     editable field: the form collects the one thing the request does not
-    already know.
+    already know. `audience` is who can use a key, Spaces On, in the words "Who can use
+    this key" shows; below On the facts read as before.
     """
     if kind == "env":
-        return (
-            f"for *{agent_name}*",
-            f"anyone who talks to {agent_name} can use it",
-            "the value is not shown in chat",
+        who = who_can_use(audience, f"anyone who talks to {agent_name} can use it.")
+        return tuple(
+            fact
+            for fact in (
+                f"for *{agent_name}*",
+                who.removesuffix("."),
+                "the value is not shown in chat",
+            )
+            if fact
         )
     if kind == "env_file":
-        return (
-            f"for *{agent_name}*",
-            "one KEY=VALUE per line",
-            "Daimon stores the keys, not a retained copy of your uploaded file",
+        who = who_can_use(audience, "", many=True)
+        return tuple(
+            fact
+            for fact in (
+                f"for *{agent_name}*",
+                "one KEY=VALUE per line",
+                who.removesuffix("."),
+                "Daimon stores the keys, not a retained copy of your uploaded file",
+            )
+            if fact
         )
     if kind == "mcp":
         return (
@@ -217,6 +240,8 @@ def build_credential_modal(
     target: str,
     agent_name: str,
     mcp_server_url: str | None = None,
+    choices: Sequence[tuple[str, str]] = (),
+    audience: str | None = None,
 ) -> dict[str, Any]:
     """The per-kind private form opened from a live request's button click.
 
@@ -229,9 +254,17 @@ def build_credential_modal(
     ``private_metadata`` carries only routing handles (token, channel, the
     button message's ts) — never a secret, and never the target.
     """
-    facts = _form_facts(kind, agent_name=agent_name, target=target, mcp_server_url=mcp_server_url)
+    facts = _form_facts(
+        kind,
+        agent_name=agent_name,
+        target=target,
+        mcp_server_url=mcp_server_url,
+        audience=audience,
+    )
     blocks: list[dict[str, Any]] = [_context_block(fact) for fact in facts]
     blocks.append(_form_input(kind))
+    if choices:
+        blocks.append(_who_can_use(choices))
     return {
         "type": "modal",
         "callback_id": f"{CRED_CALLBACK_PREFIX}{kind}",
@@ -243,6 +276,25 @@ def build_credential_modal(
         "submit": {"type": "plain_text", "text": "Save"},
         "close": {"type": "plain_text", "text": "Cancel"},
         "blocks": blocks,
+    }
+
+
+def _who_can_use(choices: Sequence[tuple[str, str]]) -> dict[str, Any]:
+    """The required "Who can use this key" choice: one option per Space (label, Space id),
+    no default (`credential_submit.form_ask`)."""
+    return {
+        "type": "input",
+        "block_id": _SPACE_BLOCK,
+        "label": {"type": "plain_text", "text": WHO_CAN_USE},
+        "element": {
+            "type": "static_select",
+            "action_id": _SPACE_BLOCK,
+            "placeholder": {"type": "plain_text", "text": "Choose"},
+            "options": [
+                {"text": {"type": "plain_text", "text": label[:75]}, "value": value}
+                for label, value in choices
+            ],
+        },
     }
 
 
@@ -270,12 +322,21 @@ class CredentialSubmissionDecision:
     channel_id: str
     message_ts: str
     file_id: str | None = None
+    #: The Space chosen under "Who can use this key", when the form asked.
+    space: str | None = None
 
 
 def _input_value(values: dict[str, Any], block_id: str) -> str:
     block: dict[str, Any] = values.get(block_id) or {}
     element: dict[str, Any] = block.get(block_id) or {}
     return str(element.get("value") or "")
+
+
+def _selected(values: dict[str, Any], block_id: str) -> str | None:
+    block: dict[str, Any] = values.get(block_id) or {}
+    element: dict[str, Any] = block.get(block_id) or {}
+    option: dict[str, Any] = element.get("selected_option") or {}
+    return str(option.get("value") or "") or None
 
 
 def _uploaded_files(values: dict[str, Any], block_id: str) -> list[dict[str, Any]]:
@@ -333,6 +394,7 @@ def evaluate_credential_submission(payload: dict[str, Any]) -> CredentialSubmiss
             channel_id=channel_id,
             message_ts=message_ts,
             file_id=file_id,
+            space=_selected(values, _SPACE_BLOCK),
         )
 
     if kind == "env_file":

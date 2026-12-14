@@ -27,7 +27,7 @@ from daimon.adapters.discord.agent_setup.state import (
     WebhookBlock,
 )
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.core import channel_backend
+from daimon.core import channel_backend, space_reads
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_details import AgentDetails, GitHubDeploymentFacts, load_agent_details
 from daimon.core.agent_identity import (
@@ -439,6 +439,14 @@ async def load_details_for(
                 panel_links(runtime.settings.web, _tenant_id(state), admin=state.is_admin),
             ),
             records=runtime.sessionmaker,
+            keys_place=space_reads.speaking_in(
+                _tenant_id(state),
+                platform="discord",
+                room=str(state.channel_id),
+                thread=state.thread_id,
+                dm=not state.guild_id,
+                owner=state.account_id,
+            ),
         )
         state.avatar_urls[agent.name] = None
         if not state.is_admin:

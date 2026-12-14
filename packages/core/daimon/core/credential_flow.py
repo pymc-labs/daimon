@@ -18,6 +18,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import MultiFernet
+from daimon.core import key_saves
 from daimon.core.agent_pins import FormPinRefused
 from daimon.core.continuity.messages import ChangeAvailability, ConfigurationChange
 from daimon.core.credential_requests import (
@@ -27,9 +28,11 @@ from daimon.core.credential_requests import (
 )
 from daimon.core.credential_submit import (
     EnvSubmitPlan,
+    FormKeys,
     apply_env_file_submit,
     apply_env_submit,
     consume_credential_submit,
+    form_audience,
     guard_credential_save,
     settle_credential_submit,
     write_mcp_submit,
@@ -74,6 +77,7 @@ class CardEdit(TypedDict, total=False):
     replaces: str | None
     retry_reason: str | None
     saving_notice: str | None
+    audience: str | None
 
 
 class CredentialPort(Protocol):
@@ -140,7 +144,11 @@ async def submit_env(
     value: str,
     plan: EnvSubmitPlan,
 ) -> None:
-    """Consume, write and queue in one transaction, then walk the card to its end."""
+    """Consume, write and queue in one transaction, then walk the card to its end. A key
+    that cannot be saved where the form is (Spaces On) is refused before the form is
+    spent, so the person can use it once the problem is solved."""
+    if plan.refused is not None:
+        return await port.reply(_refused_text(plan.refused))
     try:
         result = await apply_env_submit(
             port.sessionmaker,
@@ -155,6 +163,9 @@ async def submit_env(
     except FormPinRefused as refused:
         # Decided with the consume: rolled back, nothing stored.
         return await port.reply(refused.refusal)
+    except key_saves.KeySaveRefused as refused:
+        # Decided before the consume: nothing stored, the request stays live.
+        return await port.reply(_refused_text(refused))
     except AgentEnvEncryptionRequiredError as err:
         # Rolled back with the consume: nothing stored, the request stays live.
         log.error(f"{port.log_prefix}.env_write_refused_no_crypto_keys")
@@ -168,7 +179,8 @@ async def submit_env(
     log.info(f"{port.log_prefix}.env.submit", key=consumed.target, state=state)
     # First: if the terminal edit fails, a card saying "Saving…" is a better
     # last state than one still offering a button that can only be refused.
-    await port.edit_card(consumed, "received")
+    audience = form_audience(plan.keys)
+    await port.edit_card(consumed, "received", audience=audience)
     if state != "applied":
         refusal: RefusalReason | None = None
         replaces = None
@@ -183,6 +195,7 @@ async def submit_env(
         kind="key",
         detail=consumed.target,
         availability=availability_for_request(consumed),
+        audience=audience,
     )
     await port.edit_card(consumed, "applied", outcome=change)
     if result.queued:
@@ -195,8 +208,10 @@ async def submit_env_file(
     row: CredentialRequestRow,
     agent: BetaManagedAgentsAgent,
     entries: tuple[EnvEntry, ...],
+    keys: FormKeys,
 ) -> None:
-    """Whole-file in both directions: a key already held, by name or alias, writes nothing."""
+    """Whole-file in both directions: a key already held, by name or alias, writes nothing.
+    Spaces On, held in the form's Space (`keys`)."""
     try:
         consumed, collisions, queued, held = await apply_env_file_submit(
             port.sessionmaker,
@@ -205,10 +220,14 @@ async def submit_env_file(
             platform=port.platform,
             entries=entries,
             now=datetime.now(UTC),
+            keys=keys,
             location_verified=port.location_verified(row),
         )
     except FormPinRefused as refused:
         return await port.reply(refused.refusal)
+    except key_saves.KeySaveRefused as refused:
+        # Decided before the consume: nothing stored, the request stays live.
+        return await port.reply(_refused_text(refused))
     except AgentEnvEncryptionRequiredError as err:
         log.error(f"{port.log_prefix}.env_file_refused_no_crypto_keys")
         return await port.reply(str(err))
@@ -238,10 +257,20 @@ async def submit_env_file(
         kind="keys_bulk",
         availability=availability_for_request(consumed),
         count=len(entries),
+        audience=form_audience(keys),
     )
     await port.edit_card(consumed, "applied", outcome=change)
     if queued:
         await port.resume(consumed)
+
+
+def _refused_text(refused: key_saves.KeySaveRefused) -> str:
+    """A key form's Spaces refusal. One that needs a Space chosen came from a form that
+    offered no choice (opened before the person had two Spaces, or before Spaces was on):
+    the card's button opens a form that offers one."""
+    if refused.kind == "choose":
+        return f"{refused.what} Press the button on the card again to choose one."
+    return str(refused)
 
 
 def spent_outcome(reason: RefusalReason) -> CredentialRequestOutcome:

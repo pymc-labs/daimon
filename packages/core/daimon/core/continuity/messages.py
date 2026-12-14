@@ -24,6 +24,8 @@ from daimon.core.env_file import MEMBER_SECRET_SUFFIX_HINT, EnvProblem, EnvRejec
 from pydantic import BaseModel, ConfigDict
 
 __all__ = [
+    "UNSURE",
+    "YOU_CHOOSE",
     "ChangeAvailability",
     "ChangeKind",
     "ConfigurationChange",
@@ -42,6 +44,7 @@ __all__ = [
     "render_timer_target_changed",
     "render_wake_target_changed",
     "render_unsaved_work_question",
+    "who_can_use",
 ]
 
 ChangeKind = Literal[
@@ -84,10 +87,40 @@ class ConfigurationChange(BaseModel):
     count: int | None = None
     copied_file_count: int | None = None
     unsaved_work: UnsavedWorkChoice | None = None
+    #: Spaces On, who can use a saved key (`who_can_use`); None below On.
+    audience: str | None = None
 
 
-def _render_saved_lines(first_line: str, target_name: str, availability: ChangeAvailability) -> str:
-    anyone_line = f"Anyone who talks to {target_name} can use it."
+#: Who can use a key a form saves, before the person chose under "Who can use this key".
+YOU_CHOOSE: Final = "you choose"
+#: Who can use a key a form saves, when the form could not learn it in time: left unsaid.
+UNSURE: Final = "unsure"
+
+
+def who_can_use(who: str | None, below_on: str, *, many: bool = False) -> str:
+    """The sentence a key's card, form or receipt says of who can use it. Spaces On, in the
+    words "Who can use this key" shows: `who` is a Space's choice ("People in core",
+    "Everyone on the team"), `YOU_CHOOSE`, or `UNSURE` (nothing said). Below On (`who`
+    None), `below_on`, as before."""
+    if who is None:
+        return below_on
+    it = "them" if many else "it"
+    if who == UNSURE:
+        return ""
+    if who == YOU_CHOOSE:
+        return f"You choose who can use {it} when you save."
+    return f"{who} can use {it}."
+
+
+def _render_saved_lines(
+    first_line: str,
+    target_name: str,
+    availability: ChangeAvailability,
+    audience: str | None = None,
+    *,
+    many: bool = False,
+) -> str:
+    anyone_line = who_can_use(audience, f"Anyone who talks to {target_name} can use it.", many=many)
     if availability in ("saved", "preparation_failed"):
         lines = [first_line, anyone_line]
     elif availability == "ready_now":
@@ -97,14 +130,22 @@ def _render_saved_lines(first_line: str, target_name: str, availability: ChangeA
     return "\n".join(lines)
 
 
-def _render_key_saved(target_name: str, key: str | None, availability: ChangeAvailability) -> str:
+def _render_key_saved(
+    target_name: str, key: str | None, availability: ChangeAvailability, audience: str | None
+) -> str:
     if key is None:
         raise ValueError("kind='key' requires detail (the key name)")
-    return _render_saved_lines(f"{key} saved for {target_name}.", target_name, availability)
+    return _render_saved_lines(
+        f"{key} saved for {target_name}.", target_name, availability, audience
+    )
 
 
 def _render_keys_bulk_saved(
-    target_name: str, detail: str | None, count: int | None, availability: ChangeAvailability
+    target_name: str,
+    detail: str | None,
+    count: int | None,
+    availability: ChangeAvailability,
+    audience: str | None,
 ) -> str:
     if detail is not None:
         raise ValueError("kind='keys_bulk' does not use detail; it names no single key")
@@ -116,7 +157,7 @@ def _render_keys_bulk_saved(
         first_line = f"1 key saved for {target_name}."
     else:
         first_line = f"{count} keys saved for {target_name}."
-    return _render_saved_lines(first_line, target_name, availability)
+    return _render_saved_lines(first_line, target_name, availability, audience, many=count > 1)
 
 
 def _render_key_removed(target_name: str, key: str | None) -> str:
@@ -323,10 +364,12 @@ def render_change_confirmation(change: ConfigurationChange) -> str:
     """Render the person-facing confirmation for one configuration change."""
     kind = change.kind
     if kind == "key":
-        return _render_key_saved(change.target_name, change.detail, change.availability)
+        return _render_key_saved(
+            change.target_name, change.detail, change.availability, change.audience
+        )
     if kind == "keys_bulk":
         return _render_keys_bulk_saved(
-            change.target_name, change.detail, change.count, change.availability
+            change.target_name, change.detail, change.count, change.availability, change.audience
         )
     if kind == "key_removed":
         return _render_key_removed(change.target_name, change.detail)

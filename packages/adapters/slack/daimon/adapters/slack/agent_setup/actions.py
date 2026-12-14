@@ -733,6 +733,7 @@ async def load_details_view(
             channel_id=meta.channel_id,
             thread_id=None,
             is_admin=is_admin,
+            viewer_user_id=viewer_user_id,
         )
         if details is None:
             return None

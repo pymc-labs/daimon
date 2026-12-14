@@ -3,11 +3,18 @@
 The policy lock stays inside consume_form_unless_pinned's transaction. The
 key-set lock covers the second related-name read and every conditional write.
 Discord's savepoint and Slack/Teams' rollback-and-consume sequence are retained.
+
+Where a key form's keys go is read once per submission (`form_keys`): Off and Report only,
+by agent, as before; Spaces On, into the Space of the place the form was posted
+(`daimon.core.key_saves`, `call_place.of_form`), or the one of theirs the person chose in
+the form ("Who can use this key", `form_ask`). A Spaces switch with no value saves
+nothing, and the form stays usable.
 """
 
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
@@ -18,9 +25,15 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import MultiFernet
+from daimon.core import key_saves, space_reads
 from daimon.core.agent_pins import consume_form_unless_pinned
+from daimon.core.call_place import of_form
 from daimon.core.continuity.continuation import record_input_continuation
-from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
+from daimon.core.continuity.messages import (
+    YOU_CHOOSE,
+    ConfigurationChange,
+    render_change_confirmation,
+)
 from daimon.core.credential_requests import CredentialRequestOutcome
 from daimon.core.env_file import (
     MEMBER_SECRET_SUFFIX_HINT,
@@ -64,11 +77,150 @@ def env_name_refusal(name: str, problem: str) -> str:
     )
 
 
+@dataclass
+class FormKeys:
+    """Where one submission's keys go: the Spaces switch, read once for the submission;
+    whether the submitter is a workspace admin; and the Space they chose in the form, if
+    any. Decided once (`_form_target`), when first needed."""
+
+    switch: space_reads.Switch
+    admin: bool
+    chosen: uuid.UUID | None = None
+    found: tuple[key_saves.Here, uuid.UUID] | None = None
+
+
+def form_keys(
+    session_factory: async_sessionmaker[AsyncSession],
+    row: CredentialRequestRow,
+    *,
+    admin: bool,
+    chosen: uuid.UUID | None = None,
+) -> FormKeys:
+    """The Spaces switch for one key form submission, read once (`space_reads.Switch`)."""
+    return FormKeys(_switch(session_factory, row), admin, chosen)
+
+
+def _switch(
+    session_factory: async_sessionmaker[AsyncSession], row: CredentialRequestRow
+) -> space_reads.Switch:
+    platform = None if row.platform in (None, "web") else row.platform
+    return space_reads.Switch.read(
+        session_factory, None, tenant_id=row.tenant_id, platform=platform
+    )
+
+
+async def _form_target(
+    session_factory: async_sessionmaker[AsyncSession],
+    row: CredentialRequestRow,
+    keys: FormKeys,
+) -> tuple[key_saves.Here, uuid.UUID] | None:
+    """None Off and Report only (by agent); Spaces On, where the person is and the Space the
+    key goes into. Raises `key_saves.KeySaveRefused` for a key that would go nowhere or
+    that this person may not save there, and `key_saves.SwitchUnread` for no value."""
+    mode = await space_reads.key_mode(keys.switch)
+    if mode == "by agent":
+        return None
+    if mode == "none":
+        raise key_saves.SwitchUnread
+    if keys.found is None:
+        here = await key_saves.form_here(session_factory, of_form(row), admin=keys.admin)
+        keys.found = (here, here.target(keys.chosen))
+    return keys.found
+
+
+@dataclass(frozen=True)
+class FormAsk:
+    """What a key form shows besides the value. Spaces On: "Who can use this key", one
+    choice per Space, and who can use the key, in the words of that choice (`YOU_CHOOSE`
+    before the choice). Off and Report only, nothing: the form reads as before."""
+
+    choices: tuple[key_saves.Choice, ...] = ()
+    audience: str | None = None
+
+
+async def form_ask(
+    session_factory: async_sessionmaker[AsyncSession],
+    row: CredentialRequestRow,
+    *,
+    admin: Callable[[], Awaitable[bool]] | None = None,
+) -> FormAsk:
+    """What a key form asks besides the value (`FormAsk`): a choice only where the form is
+    private and its person is in two or more Spaces. Raises `key_saves.KeySaveRefused`
+    when the form would save nowhere (an unreadable switch, a place outside every Space)
+    or, given `admin` (the opener's live role, read only then), when its person is not in
+    the room's Space, so the form says so before anything is typed."""
+    mode = await space_reads.key_mode(_switch(session_factory, row))
+    if mode == "by agent":
+        return FormAsk()
+    if mode == "none":
+        raise key_saves.SwitchUnread
+    here = await key_saves.form_here(session_factory, of_form(row), admin=False)
+    if here.in_room:
+        space = here.room_space
+        if space is None or not here.decided:
+            return FormAsk((), here.label(here.target(None)))
+        if space not in here.order and admin is not None and not await admin():
+            here.target(None)
+        return FormAsk((), here.label(space))
+    if len(here.choices) > 1:
+        return FormAsk(here.choices, YOU_CHOOSE)
+    return FormAsk((), here.label(here.target(None)))
+
+
+def form_audience(keys: FormKeys) -> str | None:
+    """Spaces On, who can use the key a submission saved, as "Who can use this key" names
+    the Space it went into; None by agent."""
+    if keys.found is None:
+        return None
+    here, space = keys.found
+    return here.label(space)
+
+
+def chosen_space(value: str | None) -> uuid.UUID | None:
+    """The Space a form's "Who can use this key" answer names, or None."""
+    try:
+        return uuid.UUID(value) if value else None
+    except ValueError:
+        return None
+
+
+async def form_refusal(
+    session_factory: async_sessionmaker[AsyncSession],
+    row: CredentialRequestRow,
+    keys: FormKeys,
+) -> key_saves.KeySaveRefused | None:
+    """Why a key form's key cannot be saved where it would go, or None; decided before the
+    form is spent, so the person can use it again. Spaces On only: a place outside every
+    Space, a Space this person may not save in, no Space chosen of two, a key only an admin
+    changes, and a form that adds a name its Space already holds."""
+    try:
+        found = await _form_target(session_factory, row, keys)
+        if found is not None and row.kind == "env":
+            here, space = found
+            async with session_factory() as session:
+                was = (await key_saves.held_in(session, here, space)).get(row.target)
+            key_saves.may_change(here, was)
+            if row.replaces_updated_at is None:
+                key_saves.adds_only(here, space, was, step=_ask_to_replace(row))
+    except key_saves.KeySaveRefused as refused:
+        return refused
+    return None
+
+
+def _ask_to_replace(row: CredentialRequestRow) -> str:
+    """Where a key form whose name is already saved sends the person: a new form, from the
+    agent, that replaces the copy as it stands."""
+    return f"To change it, ask {row.target_name or 'the agent'} to replace it."
+
+
 @dataclass(frozen=True)
 class EnvSubmitPlan:
     related_before: frozenset[str]
     shadowed: str | None
     refuse_replacement: bool
+    keys: FormKeys
+    #: Spaces On: why the key cannot be saved where the form is, before anything is spent.
+    refused: key_saves.KeySaveRefused | None = None
 
 
 async def prepare_env_submit(
@@ -76,21 +228,37 @@ async def prepare_env_submit(
     *,
     row: CredentialRequestRow,
     replacement_refused: Callable[[], Awaitable[bool]],
+    keys: FormKeys,
 ) -> EnvSubmitPlan:
     """Snapshot aliases/family, then re-decide a replacement before taking locks.
 
     The callback reads the submitter's live platform role and fresh target
     facts. It runs only when the card or an alias requires the replace gate.
     Adapters retain their existing order relative to the key-name role read.
+    Spaces On, the names are the target Space's, and a key that cannot go there is a
+    refusal in the plan (`refused`), decided before the form is spent.
     """
-    async with session_factory() as session:
-        held = await list_turn_key_names(session, tenant_id=row.tenant_id, agent_id=row.agent_id)
+    refused = await form_refusal(session_factory, row, keys)
+    if refused is not None:
+        return EnvSubmitPlan(frozenset(), None, False, keys, refused)
+    found = await _form_target(session_factory, row, keys)
+    if found is None:
+        async with session_factory() as session:
+            held: Sequence[str] = await list_turn_key_names(
+                session, tenant_id=row.tenant_id, agent_id=row.agent_id
+            )
+        replacing = row.replaces_updated_at is not None
+    else:
+        here, space = found
+        async with session_factory() as session:
+            spaced = await key_saves.held_in(session, here, space)
+        held = list(spaced)
+        # A form asked of several Spaces replaces only where the chosen one holds the key.
+        replacing = key_saves.replaces(spaced.get(row.target), row.replaces_updated_at)
     related_before = env_related_held(row.target, held)
-    shadowed = env_alias_shadowed(row.target, held) if row.replaces_updated_at is None else None
-    refuse = (row.replaces_updated_at is not None or shadowed is not None) and (
-        await replacement_refused()
-    )
-    return EnvSubmitPlan(related_before, shadowed, refuse)
+    shadowed = None if replacing else env_alias_shadowed(row.target, held)
+    refuse = (replacing or shadowed is not None) and (await replacement_refused())
+    return EnvSubmitPlan(related_before, shadowed, refuse, keys)
 
 
 @dataclass(frozen=True)
@@ -114,43 +282,52 @@ async def apply_env_submit(
 ) -> EnvSubmitResult:
     """Consume, lock, recheck, conditionally write, settle and queue atomically.
 
-    `platform` None queues nothing: the web chat runs its follow-up itself.
+    `platform` None queues nothing: the web chat runs its follow-up itself. Spaces On,
+    the key goes into the plan's Space, over the copy the form was asked for only.
     """
+    if plan.refused is not None:
+        raise plan.refused
+    found = await _form_target(session_factory, row, plan.keys)
     state: CardState = "applied"
     outcome: CredentialRequestOutcome = "applied"
     queued = False
     async with session_factory() as session, session.begin():
+        # Spaces On: the decision is checked against the policy, under its lock, before
+        # the form is spent; an outdated one rolls back with nothing spent.
+        spaced = None if found is None else await key_saves.held_in(session, *found, lock=True)
         consumed = await consume_form_unless_pinned(
             session, row=row, agent=agent, now=now, location_verified=location_verified
         )
         if consumed is None:
             return EnvSubmitResult(None)
-        await lock_agent_keys(session, tenant_id=consumed.tenant_id, agent_id=consumed.agent_id)
-        appeared = (
-            env_related_held(
-                consumed.target,
-                await list_turn_key_names(
-                    session, tenant_id=consumed.tenant_id, agent_id=consumed.agent_id
-                ),
+        if spaced is None:
+            await lock_agent_keys(session, tenant_id=consumed.tenant_id, agent_id=consumed.agent_id)
+            held: Sequence[str] = await list_turn_key_names(
+                session, tenant_id=consumed.tenant_id, agent_id=consumed.agent_id
             )
-            != plan.related_before
-        )
+        else:
+            held = list(spaced)
+        appeared = env_related_held(consumed.target, held) != plan.related_before
         if plan.refuse_replacement:
             state, outcome = "refused", "write_failed"
         elif appeared:
             state, outcome = "superseded", "stale_replacement"
         else:
-            written = await put_agent_file_if_unchanged(
-                session,
-                tenant_id=consumed.tenant_id,
-                agent_id=consumed.agent_id,
-                key=consumed.target,
-                content=value,
-                set_by_account_id=consumed.account_id,
-                expected_updated_at=consumed.replaces_updated_at,
-            )
+            if found is None:
+                written = await put_agent_file_if_unchanged(
+                    session,
+                    tenant_id=consumed.tenant_id,
+                    agent_id=consumed.agent_id,
+                    key=consumed.target,
+                    content=value,
+                    set_by_account_id=consumed.account_id,
+                    expected_updated_at=consumed.replaces_updated_at,
+                )
+            else:
+                written, state, outcome = await _save_in_space(session, consumed, value, found)
             if written is None:
-                state, outcome = "superseded", "stale_replacement"
+                if state == "applied":
+                    state, outcome = "superseded", "stale_replacement"
             elif platform == "discord":
                 queued = await record_input_continuation(session, consumed, platform=platform)
         await credential_requests.set_credential_request_outcome(
@@ -161,6 +338,36 @@ async def apply_env_submit(
     return EnvSubmitResult(consumed, state, outcome, queued)
 
 
+async def _save_in_space(
+    session: AsyncSession,
+    consumed: CredentialRequestRow,
+    value: str,
+    found: tuple[key_saves.Here, uuid.UUID],
+) -> tuple[object | None, CardState, CredentialRequestOutcome]:
+    """Spaces On: write the form's key into its Space, over exactly the copy the form was
+    asked for (`key_saves.replaces`), or as a new name there. A key only an admin changes
+    is refused; any other copy is a newer one, and is left alone."""
+    here, space = found
+    try:
+        written = await key_saves.save_in(
+            session,
+            here,
+            target=space,
+            key=consumed.target,
+            content=value,
+            set_by=consumed.account_id,
+            version=None,
+            allowed=lambda _replaces: None,
+            asked=consumed.replaces_updated_at,
+            step=_ask_to_replace(consumed),
+        )
+    except key_saves.KeySaveRefused as refused:
+        if refused.kind == "forbidden":
+            return None, "refused", "write_failed"
+        return None, "superseded", "stale_replacement"
+    return written, "applied", "applied"
+
+
 class _KeyAppearedMidWrite(Exception):
     def __init__(self, entry: EnvEntry) -> None:
         super().__init__(entry.name)
@@ -168,19 +375,36 @@ class _KeyAppearedMidWrite(Exception):
 
 
 async def _write_entries(
-    session: AsyncSession, consumed: CredentialRequestRow, entries: Sequence[EnvEntry]
+    session: AsyncSession,
+    consumed: CredentialRequestRow,
+    entries: Sequence[EnvEntry],
+    found: tuple[key_saves.Here, uuid.UUID] | None,
 ) -> None:
+    """Add every entry as a new name: by agent, or (`found`, Spaces On) into its Space."""
     for entry in entries:
-        written = await put_agent_file_if_unchanged(
-            session,
-            tenant_id=consumed.tenant_id,
-            agent_id=consumed.agent_id,
-            key=entry.name,
-            content=entry.value,
-            set_by_account_id=consumed.account_id,
-            expected_updated_at=None,
-        )
-        if written is None:
+        if found is None:
+            written = (
+                await put_agent_file_if_unchanged(
+                    session,
+                    tenant_id=consumed.tenant_id,
+                    agent_id=consumed.agent_id,
+                    key=entry.name,
+                    content=entry.value,
+                    set_by_account_id=consumed.account_id,
+                    expected_updated_at=None,
+                )
+                is not None
+            )
+        else:
+            written = await key_saves.add_in(
+                session,
+                found[0],
+                target=found[1],
+                key=entry.name,
+                content=entry.value,
+                set_by=consumed.account_id,
+            )
+        if not written:
             raise _KeyAppearedMidWrite(entry)
 
 
@@ -192,38 +416,49 @@ async def apply_env_file_submit(
     platform: ChatPlatform,
     entries: Sequence[EnvEntry],
     now: datetime,
+    keys: FormKeys,
     location_verified: bool = False,
 ) -> tuple[CredentialRequestRow | None, tuple[EnvEntry, ...], bool, frozenset[str]]:
     """Whole-file import; collisions spend the request and store no entries.
 
     Preserve the existing per-platform late-collision rollback boundaries.
-    Exceptions propagate to the adapter's existing error/audit boundary.
+    Exceptions propagate to the adapter's existing error/audit boundary. Spaces On, the
+    keys go into the form's Space, checked against the keys that Space holds; a key that
+    cannot go there raises `key_saves.KeySaveRefused` before the form is spent.
     """
+    found = await _form_target(session_factory, row, keys)
     try:
         async with session_factory() as session, session.begin():
+            # As `apply_env_submit`: an outdated Spaces decision rolls back unspent.
+            spaced = None if found is None else await key_saves.held_in(session, *found, lock=True)
             consumed = await consume_form_unless_pinned(
                 session, row=row, agent=agent, now=now, location_verified=location_verified
             )
             if consumed is None:
                 return None, (), False, frozenset()
-            await lock_agent_keys(session, tenant_id=consumed.tenant_id, agent_id=consumed.agent_id)
-            held = frozenset(
-                file.key
-                for file in await list_agent_files(
+            if spaced is None:
+                await lock_agent_keys(
                     session, tenant_id=consumed.tenant_id, agent_id=consumed.agent_id
                 )
-            )
+                held = frozenset(
+                    file.key
+                    for file in await list_agent_files(
+                        session, tenant_id=consumed.tenant_id, agent_id=consumed.agent_id
+                    )
+                )
+            else:
+                held = frozenset(spaced)
             collisions = env_import_collisions(entries, held)
             if not collisions:
                 if platform == "discord":
                     try:
                         async with session.begin_nested():
-                            await _write_entries(session, consumed, entries)
+                            await _write_entries(session, consumed, entries, found)
                     except _KeyAppearedMidWrite as err:
                         collisions = (err.entry,)
                         held = held | {err.entry.name}
                 else:
-                    await _write_entries(session, consumed, entries)
+                    await _write_entries(session, consumed, entries, found)
             queued = False
             if not collisions and platform == "discord":
                 queued = await record_input_continuation(session, consumed, platform=platform)

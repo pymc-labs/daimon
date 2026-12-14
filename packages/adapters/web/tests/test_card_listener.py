@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -221,6 +222,89 @@ async def test_saving_a_key_nobody_waits_on_starts_no_turn(
     async with db_session_factory() as session:
         saved = await get_agent_file(session, tenant_id=ws.tenant_id, agent_id=agent_id, key=KEY)
     assert saved is not None and saved.content == VALUE, "the value is still stored"
+
+
+async def test_a_key_card_asks_who_can_use_it_and_a_refusal_spends_nothing(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Spaces On, a person in two Spaces chooses on the card, and the Space chosen reaches
+    the save; a key its Space refuses is the 409 the chat shows, and the card stays open. A
+    card posted before there was a choice to make gets one when the save asks for it."""
+    from daimon.adapters.web import credential_cards
+    from daimon.core.continuity.messages import YOU_CHOOSE
+    from daimon.core.credential_submit import FormAsk
+    from daimon.core.key_saves import Choice, KeySaveRefused
+
+    core, ops = uuid.uuid4(), uuid.uuid4()
+    asks = [
+        FormAsk(),
+        FormAsk((Choice(core, "People in core"), Choice(ops, "People in ops")), YOU_CHOOSE),
+    ]
+
+    async def ask(*_a: object, **_k: object) -> FormAsk:
+        return asks.pop(0) if len(asks) > 1 else asks[0]
+
+    chosen: list[object] = []
+    from daimon.core.credential_submit import form_keys as real_keys
+    from daimon.core.credential_submit import prepare_env_submit as real_prepare
+
+    def form_keys(*a: Any, **kw: Any) -> Any:
+        chosen.append(kw["chosen"])
+        return real_keys(*a, **kw)
+
+    def refusing(refusal: KeySaveRefused) -> Any:
+        async def refused(*a: Any, **kw: Any) -> Any:
+            plan = await real_prepare(*a, **kw)
+            return dataclasses.replace(plan, refused=refusal)
+
+        return refused
+
+    choose = KeySaveRefused(
+        "Choose who can use this key.", "Pick one of your Spaces, then save.", kind="choose"
+    )
+
+    async def script(client: httpx.AsyncClient, sid: str, first: httpx.Response) -> Any:
+        card = sse_frames(first.text)[-1][1]["message"]["card"]
+        url = f"/api/chat/sessions/{sid}/cards/{card['id']}"
+        with patch.object(credential_cards, "prepare_env_submit", refusing(choose)):
+            asked = await client.post(url, json={"answer": "save", "value": VALUE})
+        detail: dict[str, Any] = (await client.get(f"/api/chat/sessions/{sid}")).json()
+        cards: list[dict[str, Any]] = [m["card"] for m in detail["messages"] if m.get("card")]
+        held = next(c for c in cards if c["id"] == card["id"])
+        body = {"answer": "save", "value": VALUE, "space": str(ops)}
+        with patch.object(
+            credential_cards,
+            "prepare_env_submit",
+            refusing(KeySaveRefused("Nowhere.", "Ask an admin.")),
+        ):
+            no = await client.post(url, json=body)
+        yes = await client.post(url, json=body)
+        await asyncio.sleep(0.05)
+        return card, asked, held, no, yes
+
+    with (
+        patch.object(credential_cards, "form_ask", ask),
+        patch.object(credential_cards, "form_keys", form_keys),
+    ):
+        (card, asked, held, no, yes), _, _ = await _chat(
+            web_client, db_session_factory, tmp_path, script, requested_work=None
+        )
+
+    assert card["choices"] == [] and card["fact"].startswith("Anyone using"), "posted before"
+    assert (asked.status_code, asked.json()["detail"]) == (
+        409,
+        "Choose who can use this key. Pick one of your Spaces, then save.",
+    )
+    assert held["state"] == "pending" and held["choices"] == [
+        {"space": str(core), "label": "People in core"},
+        {"space": str(ops), "label": "People in ops"},
+    ], "the stored card offers the choice the save asked for"
+    assert held["fact"] == "You choose who can use it when you save. The value isn't shown in chat."
+    assert (no.status_code, no.json()["detail"]) == (409, "Nowhere. Ask an admin.")
+    assert yes.json()["message"]["card"]["state"] == "saved", "the refusals spent nothing"
+    assert chosen == [None, ops, ops]
 
 
 async def test_only_the_requester_may_answer(

@@ -6,12 +6,13 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import daimon.adapters.discord.credential_button as credential_button_mod
 import discord
 import httpx
+import pytest
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.discord.credential_button import CredentialRequestButton
@@ -449,7 +450,23 @@ async def test_interaction_check_allows_requester_with_valid_row_and_sends_nothi
 # --- callback ----------------------------------------------------------------
 
 
-async def test_callback_dispatches_env_modal_for_env_kind() -> None:
+def _choices(monkeypatch: Any, answer: object, audience: str | None = None) -> None:
+    from daimon.core.credential_submit import FormAsk
+
+    async def form_ask(*_a: object, **_k: object) -> object:
+        if isinstance(answer, BaseException):
+            raise answer
+        return FormAsk(cast(Any, answer), audience)
+
+    monkeypatch.setattr(credential_button_mod, "form_ask", form_ask)
+
+
+def _said(modal: Any) -> str:
+    return "\n".join(str(getattr(item, "content", "")) for item in modal.children)
+
+
+async def test_callback_dispatches_env_modal_for_env_kind(monkeypatch: Any) -> None:
+    _choices(monkeypatch, ())
     row = _row(token="envcallback1234567890123", kind="env")
     item = CredentialRequestButton(token=row.token, label="Add credential", request_row=row)
     bot = _fake_bot(MagicMock())
@@ -460,9 +477,51 @@ async def test_callback_dispatches_env_modal_for_env_kind() -> None:
     interaction.response.send_modal.assert_awaited_once()
     sent_modal = interaction.response.send_modal.call_args.args[0]
     assert isinstance(sent_modal, EnvCredentialModal), "env-kind rows must open EnvCredentialModal"
+    assert sent_modal.who_input is None, "nothing to choose: no choice"
 
 
-async def test_callback_dispatches_env_file_modal_for_env_file_kind() -> None:
+@pytest.mark.parametrize("kind", ["env", "env_file"])
+async def test_a_key_form_asks_who_can_use_it_only_with_spaces_to_choose(
+    monkeypatch: Any, kind: Literal["env", "env_file"]
+) -> None:
+    """Spaces On: a person in two Spaces chooses in the form, required, with no default, and
+    the form says the choice decides who can use the key; a form that would save nowhere is
+    the error card instead of the form; a slow answer says nothing of who can use it."""
+    from daimon.core.continuity.messages import YOU_CHOOSE
+    from daimon.core.key_saves import Choice, KeySaveRefused
+
+    core, ops = uuid.uuid4(), uuid.uuid4()
+    both = (Choice(core, "People in core"), Choice(ops, "People in ops"))
+    _choices(monkeypatch, both, YOU_CHOOSE)
+    row = _row(token="envchoice12345678901234", kind=kind)
+    item = CredentialRequestButton(token=row.token, label="Add credential", request_row=row)
+    interaction = _interaction(user_id=_REQUESTER_ID, client=_fake_bot(MagicMock()))
+    await item.callback(interaction)
+    modal = interaction.response.send_modal.call_args.args[0]
+    pick = modal.who_input
+    assert [(o.label, o.value) for o in pick.options] == [
+        ("People in core", str(core)),
+        ("People in ops", str(ops)),
+    ]
+    assert pick.required and pick.min_values == 1 and not any(o.default for o in pick.options)
+    assert "You choose who can use" in _said(modal) and "Anyone" not in _said(modal)
+
+    _choices(monkeypatch, TimeoutError())
+    slow = _interaction(user_id=_REQUESTER_ID, client=_fake_bot(MagicMock()))
+    await item.callback(slow)
+    unsure = slow.response.send_modal.call_args.args[0]
+    assert unsure.who_input is None and "can use" not in _said(unsure), "unknown: unsaid"
+
+    _choices(monkeypatch, KeySaveRefused("You aren't in a Space.", "Ask an admin."))
+    refused = _interaction(user_id=_REQUESTER_ID, client=_fake_bot(MagicMock()))
+    await item.callback(refused)
+    refused.response.send_modal.assert_not_awaited()
+    view = refused.response.send_message.call_args.kwargs["view"]
+    assert "You aren't in a Space. Ask an admin." in "\n".join(component_text(view.to_components()))
+
+
+async def test_callback_dispatches_env_file_modal_for_env_file_kind(monkeypatch: Any) -> None:
+    _choices(monkeypatch, ())
     row = _row(token="envfilecallback12345678", kind="env_file", target=ENV_FILE_TARGET)
     item = CredentialRequestButton(token=row.token, label="Add keys from .env", request_row=row)
     bot = _fake_bot(MagicMock())

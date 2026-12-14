@@ -85,6 +85,8 @@ class NewMessage(BaseModel):
 class CardAnswer(BaseModel):
     answer: CardChoice | Literal["save", "skip"]
     value: str | None = Field(default=None, max_length=100_000)
+    # A key card's "Who can use this key": the chosen Space's id.
+    space: str | None = Field(default=None, max_length=64)
 
 
 class Rating(BaseModel):
@@ -459,6 +461,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
                 clicker_platform=principal.platform,
                 is_admin=principal.role is Role.ADMIN,
                 value=(body.value or "") if body.answer == "save" else None,
+                space=body.space,
             )
         except CredentialRefused as refused:
             raise HTTPException(status_code=409, detail=str(refused)) from None

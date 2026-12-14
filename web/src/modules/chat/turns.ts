@@ -135,13 +135,13 @@ async function refreshMeter(qc: QueryClient) {
   } catch { /* the next visit reads it */ }
 }
 
-type RunOpts = { body?: () => Promise<unknown>; from?: string; retry?: boolean; sent?: (d: SessionDetail) => boolean }
+type RunOpts = { body?: () => Promise<unknown>; from?: string; retry?: boolean; sent?: (d: SessionDetail) => boolean; refused?: () => Promise<void> }
 
 /**
  * Stream one turn into the thread. `body` posts; without it, re-attach to the running turn after event `from`.
  * A dropped stream re-attaches in a loop with backoff while the server says the turn runs.
  */
-async function run(qc: QueryClient, sid: string, path: string, { body, from, retry = false, sent }: RunOpts) {
+async function run(qc: QueryClient, sid: string, path: string, { body, from, retry = false, sent, refused }: RunOpts) {
   const ctrl = new AbortController()
   const { signal } = ctrl
   ctrls.set(sid, ctrl)
@@ -192,7 +192,10 @@ async function run(qc: QueryClient, sid: string, path: string, { body, from, ret
     }
   } catch (e) {
     if (signal.aborted) patchLast(sid, (m) => ({ ...m, streaming: false, stopped: true, steps: m.steps?.map((s) => (s.status === "running" ? { ...s, status: "error" as const } : s)) }))
-    else patchLast(sid, (m) => ({ ...m, streaming: false, card: refusal(e) }))
+    else {
+      patchLast(sid, (m) => ({ ...m, streaming: false, card: refusal(e) }))
+      if (e instanceof ApiError && refused) await refused().catch(() => undefined)
+    }
   }
   patchLast(sid, (m) => (m.streaming ? { ...m, streaming: false } : m))
   if (ctrls.get(sid) === ctrl) ctrls.delete(sid)
@@ -229,7 +232,13 @@ export function answer(qc: QueryClient, sid: string, cardId: string, a: CardAnsw
     messages: [...t.messages.map((m) => (m.card?.id === cardId ? { ...m, card: settle(m.card, a) } : m)), placeholder()],
   }))
   const sent = (d: SessionDetail) => d.messages.some((m) => m.card?.id === cardId && m.card.kind !== "refusal" && m.card.state !== "pending")
-  return run(qc, sid, `/api/chat/sessions/${sid}/cards/${cardId}`, { body: async () => a, sent })
+  // A refused answer spent nothing: the card as the server holds it comes back (still open, with its choices as they stand).
+  const refused = async () => {
+    const d = await api.get<SessionDetail>(`/api/chat/sessions/${sid}`)
+    const held = d.messages.find((m) => m.card?.id === cardId)
+    if (held?.card) set(sid, (t) => ({ ...t, messages: t.messages.map((m) => (m.card?.id === cardId ? { ...m, card: held.card } : m)) }))
+  }
+  return run(qc, sid, `/api/chat/sessions/${sid}/cards/${cardId}`, { body: async () => a, sent, refused })
 }
 
 /** The refusal card's way back: the agent answers on Claude again; says what changed. */

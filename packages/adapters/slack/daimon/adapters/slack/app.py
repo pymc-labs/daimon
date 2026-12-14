@@ -733,10 +733,12 @@ class SlackApp:
                 "dispatch_continuations": dispatch_continuations,
             }
             if decision.kind == "env":
-                await run_env_credential_submission(self.runtime, value=decision.value, **common)
+                await run_env_credential_submission(
+                    self.runtime, value=decision.value, space=decision.space, **common
+                )
             elif decision.kind == "env_file":
                 await run_env_file_credential_submission(
-                    self.runtime, file_id=decision.file_id or "", **common
+                    self.runtime, file_id=decision.file_id or "", space=decision.space, **common
                 )
             elif decision.kind == "mcp":
                 await run_mcp_credential_submission(self.runtime, value=decision.value, **common)

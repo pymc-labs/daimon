@@ -712,6 +712,71 @@ async def test_each_kind_opens_one_input_sized_for_what_it_takes(
     assert (field.get("style") == "Password") is not multiline, "a token is never shown"
 
 
+async def test_a_key_form_asks_who_can_use_it_only_with_spaces_to_choose(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    account_id: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spaces On, a person in two Spaces chooses in the dialog (required, no default), and
+    the submission saves into the one chosen; a form that would save nowhere is a notice
+    instead of the dialog."""
+    from daimon.core.continuity.messages import YOU_CHOOSE
+    from daimon.core.credential_submit import FormAsk
+    from daimon.core.key_saves import Choice, KeySaveRefused
+
+    core, ops = uuid.uuid4(), uuid.uuid4()
+    answer: list[object] = [(Choice(core, "People in core"), Choice(ops, "People in ops"))]
+
+    async def form_ask(*_a: object, **_k: object) -> object:
+        if isinstance(answer[0], Exception):
+            raise answer[0]
+        return FormAsk(cast(Any, answer[0]), YOU_CHOOSE)
+
+    chosen: list[object] = []
+    real_keys = module.form_keys
+
+    def form_keys(*a: Any, **kw: Any) -> Any:
+        chosen.append(kw["chosen"])
+        return real_keys(*a, **kw)
+
+    monkeypatch.setattr(module, "form_ask", form_ask)
+    monkeypatch.setattr(module, "form_keys", form_keys)
+    row = await _request(db_session_factory, account_id)
+    async with _running(TeamsApiFake(), _runtime(db_session_factory)) as (service, _):
+        form = await post_activity(service, _open(row.token))
+        card = form["task"]["value"]["card"]["content"]
+        pick = next(item for item in card["body"] if item.get("id") == "space")
+        assert pick["label"] == "Who can use this key" and pick["isRequired"] is True
+        assert "value" not in pick, "no default"
+        assert [c["value"] for c in pick["choices"]] == [str(core), str(ops)]
+        said = json.dumps(card)
+        assert "You choose who can use it when you save." in said and "Anyone" not in said
+        submit = _invoke(
+            "task/submit",
+            {"action": module.SUBMIT, "token": row.token, "secret": SECRET, "space": str(ops)},
+        )
+        await post_activity(service, submit)
+        await service.turns.drain(5)
+        assert chosen == [ops]
+        answer[0] = KeySaveRefused("You aren't in a Space.", "Ask an admin.")
+        other = await _request(db_session_factory, account_id)
+        refused = json.dumps(await post_activity(service, _open(other.token)))
+        answer[0] = (Choice(core, "People in core"), Choice(ops, "People in ops"))
+
+        async def form_refusal(*_a: object) -> KeySaveRefused:
+            return KeySaveRefused("Choose who can use this key.", "Pick one.", kind="choose")
+
+        monkeypatch.setattr(module, "form_refusal", form_refusal)
+        again = json.dumps(await post_activity(service, _submit(other.token)))
+        async with db_session_factory() as session:
+            live = await peek_credential_request(session, token=other.token)
+    assert "You aren't in a Space. Ask an admin." in refused and '"space"' not in refused
+    assert "Choose who can use this key. Pick one." in again and '"space"' in again, (
+        "said in the dialog, which stays open with its choice"
+    )
+    assert live is not None and live.used_at is None, "nothing spent"
+
+
 async def test_a_multi_line_env_value_is_stored_as_typed(
     db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
 ) -> None:

@@ -208,7 +208,7 @@ def _list_note(details: AgentDetails, name: DetailListName) -> str | None:
     if name == "skills" and details.skills_listing_truncated:
         return "-# Some skill names may be missing."
     if name == "keys":
-        return f"-# {shared_keys_sentence(details.name)}"
+        return f"-# {shared_keys_sentence(details.name, by_space=details.keys_by_space)}"
     return None
 
 

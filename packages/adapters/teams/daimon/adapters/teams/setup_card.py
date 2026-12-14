@@ -229,7 +229,8 @@ def _detail_lists(
     if details.skills_listing_truncated:
         body.append(_text("Some skill names may be missing.", subtle=True))
     if details.keys:
-        body.append(_text(shared_keys_sentence(details.name), subtle=True))
+        keys_line = shared_keys_sentence(details.name, by_space=details.keys_by_space)
+        body.append(_text(keys_line, subtle=True))
     return body
 
 

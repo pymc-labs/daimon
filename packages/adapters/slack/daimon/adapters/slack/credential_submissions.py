@@ -65,7 +65,9 @@ from daimon.core.credential_requests import (
     split_skill_repo_target,
 )
 from daimon.core.credential_submit import (
+    chosen_space,
     consume_credential_submit,
+    form_keys,
     guard_credential_save,
     prepare_env_submit,
     prepare_mcp_submit,
@@ -474,6 +476,7 @@ async def run_env_credential_submission(
     token: str,
     value: str,
     dispatch_continuations: ContinuationTrigger,
+    space: str | None = None,
 ) -> None:
     """Post-ack: atomic consume + agent_files write + continuation, as one.
 
@@ -517,14 +520,16 @@ async def run_env_credential_submission(
             runtime, client, row=request, team_id=team_id, user_id=user_id
         )
 
-    plan = await prepare_env_submit(
-        runtime.sessionmaker, row=request, replacement_refused=replacement_refused
-    )
-
     # The name a member may store is re-checked against the submitter's live
     # role. `key_add` needs no gate, but the NAME does: a tool-control or
     # redirect name is refused for a member even on a brand-new key.
     is_admin = await resolve_is_admin(client, user_id=user_id, host_team_id=team_id, action=None)
+    plan = await prepare_env_submit(
+        runtime.sessionmaker,
+        row=request,
+        replacement_refused=replacement_refused,
+        keys=form_keys(runtime.sessionmaker, request, admin=is_admin, chosen=chosen_space(space)),
+    )
     name_problem = env_name_problem(request.target, is_admin=is_admin)
     if name_problem is not None:
         return await port.reply(_env_name_refusal(request.target, name_problem))
@@ -559,6 +564,7 @@ async def run_env_file_credential_submission(
     token: str,
     file_id: str,
     dispatch_continuations: ContinuationTrigger,
+    space: str | None = None,
 ) -> None:
     """Post-ack: fetch the uploaded `.env`, then consume + write as one.
 
@@ -638,6 +644,7 @@ async def run_env_file_credential_submission(
         row=request,
         agent=agent,
         entries=entries,
+        keys=form_keys(runtime.sessionmaker, request, admin=is_admin, chosen=chosen_space(space)),
     )
 
 

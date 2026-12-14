@@ -23,6 +23,7 @@ from urllib.parse import urlparse, urlsplit
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._call_place import place_for, switch_for
 from daimon.adapters.mcp.tools._channel_policy import turn_origin_place
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._owner import caller_owns_agent
@@ -54,10 +55,12 @@ from daimon.adapters.mcp.tools.teams._send import (
     _post_teams_credential_card_impl,  # pyright: ignore[reportPrivateUsage]
     edit_teams_card_state,
 )
+from daimon.core import key_saves, space_reads
 from daimon.core.access_policy import DM_SCOPE_PREFIX
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.config import PollableTool, load_watches_settings
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK, sanitize_requested_work
+from daimon.core.continuity.messages import YOU_CHOOSE
 from daimon.core.credential_requests import (
     DEFAULT_TTL,
     ENV_FILE_TARGET,
@@ -445,6 +448,7 @@ async def _mint_and_post(
     replaces_updated_at: datetime | None = None,
     branch: str | None = None,
     changes_agent: bool = True,
+    audience: str | None = None,
 ) -> RequestCredentialResult:
     on_web = origin.platform == "web"
     if on_web and kind != "env":
@@ -544,10 +548,11 @@ async def _mint_and_post(
                 mcp_server_url=mcp_server_url,
                 branch=branch,
                 origin=origin_place,
+                audience=audience,
             )
         elif auth.platform == "teams":
             message_id = await _post_teams_credential_card_impl(
-                runtime, auth, row=row, origin=origin_place
+                runtime, auth, row=row, origin=origin_place, audience=audience
             )
         else:
             message_id = await _post_credential_button_impl(
@@ -564,6 +569,7 @@ async def _mint_and_post(
                 mcp_server_url=mcp_server_url,
                 branch=branch,
                 origin=origin_place,
+                audience=audience,
             )
     except ToolError as exc:
         # The row already exists (single-use + TTL bound it regardless), but
@@ -657,7 +663,25 @@ async def _request_agent_key_impl(
     kind: CredentialRequestKind = "env_file" if key is None else "env"
     target = ENV_FILE_TARGET if key is None else key
     replaces_updated_at: datetime | None = None
-    if key is not None:
+    found = await _form_space(runtime, auth)
+    audience: str | None = None
+    if found is not None:
+        here, space = found
+        audience = YOU_CHOOSE if space is None else here.label(space)
+        if key is not None and space is not None:
+            replaces_updated_at = await _space_replacement(
+                runtime, auth, here=here, space=space, ma_agent=ma_agent, key=key
+            )
+        elif key is not None:
+            # The person chooses the Space in the form: it replaces the one copy among their
+            # Spaces as it stands now, and the submission decides who may replace it.
+            try:
+                replaces_updated_at = await key_saves.asked_version(
+                    runtime.session_factory, here, key
+                )
+            except key_saves.KeySaveRefused as refused:
+                raise ToolError(_NO_FORM + str(refused)) from None
+    elif key is not None:
         async with runtime.session_factory() as session:
             existing = await get_agent_file(
                 session, tenant_id=auth.tenant_id, agent_id=agent_id, key=key
@@ -697,7 +721,62 @@ async def _request_agent_key_impl(
         origin=origin,
         requested_work=_bounded_pending_task(pending_task, echoes=(agent_name, target)),
         replaces_updated_at=replaces_updated_at,
+        audience=audience,
     )
+
+
+_NO_FORM = "No form was posted. Tell the person in plain words: "
+
+
+async def _form_space(
+    runtime: McpRuntime, auth: AuthIdentity
+) -> tuple[key_saves.Here, uuid.UUID | None] | None:
+    """None Off and Report only: the key goes to the agent, as before. Spaces On, where the
+    form's key will go: the place's Space, or None for a private form whose person is in
+    two or more Spaces (the form asks "Who can use this key"). A key that would reach
+    nobody, or that this person may not save here, posts no form."""
+    mode = await space_reads.key_mode(switch_for(runtime, auth))
+    if mode == "by agent":
+        return None
+    if mode == "none":
+        raise ToolError(space_reads.unknown_key_text("the key form"))
+    place = await place_for(runtime, auth)()
+    here = await key_saves.form_here(runtime.session_factory, place, admin=auth.admin_for())
+    if not here.in_room and len(here.choices) > 1:
+        return here, None
+    try:
+        return here, here.target(None)
+    except key_saves.KeySaveRefused as refused:
+        raise ToolError(_NO_FORM + str(refused)) from None
+
+
+async def _space_replacement(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    here: key_saves.Here,
+    space: uuid.UUID,
+    ma_agent: BetaManagedAgentsAgent,
+    key: str,
+) -> datetime | None:
+    """Spaces On: the copy of `key` in `space` the form replaces (its change time), or None
+    for a new name there, after the same replacement checks as by agent."""
+    async with runtime.session_factory() as session:
+        held = await key_saves.held_in(session, here, space)
+    existing = held.get(key)
+    try:
+        key_saves.may_change(here, existing)
+    except key_saves.KeySaveRefused as refused:
+        raise ToolError(_NO_FORM + str(refused)) from None
+    if existing is not None:
+        await _require_key_replacement_allowed(runtime, auth, ma_agent=ma_agent, key=key)
+        return existing.updated_at
+    shadowed = env_alias_shadowed(key, held)
+    if shadowed is not None:
+        await _require_key_replacement_allowed(
+            runtime, auth, ma_agent=ma_agent, key=shadowed, adding=key
+        )
+    return None
 
 
 def _reject_reserved_server(runtime: McpRuntime, *, server_name: str, url: str) -> None:

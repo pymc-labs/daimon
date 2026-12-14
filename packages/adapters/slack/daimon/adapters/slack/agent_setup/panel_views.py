@@ -831,7 +831,13 @@ def _detail_list_blocks(details: AgentDetails, *, meta: PanelMetadata) -> list[d
         if kind == "skills" and details.skills_listing_truncated:
             blocks.append(_context("Some skill names may be missing."))
         if kind == "keys":
-            blocks.append(_context(shared_keys_sentence(escape_mrkdwn(details.name))))
+            blocks.append(
+                _context(
+                    shared_keys_sentence(
+                        escape_mrkdwn(details.name), by_space=details.keys_by_space
+                    )
+                )
+            )
     return blocks
 
 

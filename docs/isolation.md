@@ -159,11 +159,15 @@ personal, redacted. Nothing is moved automatically.
 A member may add a new key name to an agent. Replacing or removing a key on an
 agent other people use needs an admin.
 
-With [Spaces](features.md#spaces) On, listing and removing an agent's keys from chat
-shows the keys of the Spaces where you are. In a Space's room an admin may remove
-keys; anyone else must also be a member of that Space, and a guest role does not
-count. Only an admin changes a key shared across Spaces. A key an agent saves for
-itself stays with the agent, reaching only its own Space's places.
+With [Spaces](features.md#spaces) On, a key entered in a chat's key form goes to
+the room's Space. In a private chat it goes to your Space, or to the one you choose
+under "Who can use this key". Listing and removing keys from chat, and an agent's
+setup panel, show the keys of the Spaces where you are.
+
+In a Space's room an admin may save or remove keys; anyone else must also be a
+member of that Space, and a guest role does not count. Only an admin changes a key
+shared across Spaces. A key an agent saves for itself stays with the agent,
+reaching only its own Space's places.
 
 <!-- knowledge: web -->
 With Spaces On, a key saved on an agent's page in the web app belongs to a Space:

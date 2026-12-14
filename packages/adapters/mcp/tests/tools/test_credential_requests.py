@@ -2595,3 +2595,124 @@ async def test_the_agents_owner_may_connect_and_rotate_on_their_own_agent(
         )
     result = await request()
     assert result.message_id == "9501"
+
+
+async def test_spaces_on_a_key_form_is_asked_for_where_its_key_would_go(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spaces On, before a form is posted: a key that would reach nobody posts none and the
+    agent says why; privately, two Spaces leave the choice to the form; a key already in
+    the place's Space is replaced over that copy only, and one shared with every Space only
+    by an admin. Below On, the agent's keys as before; with no value, no form."""
+    from types import SimpleNamespace
+
+    from daimon.core import key_saves, space_reads
+    from daimon.core.space_reads import unknown_key_text
+
+    mod: Any = _credential_requests_mod
+    space, stamp = uuid.uuid4(), datetime(2024, 1, 1, tzinfo=UTC)
+    mode = ["by place"]
+    here: list[Any] = []
+
+    async def key_mode(_switch: object) -> str:
+        return mode[0]
+
+    async def form_here(*_a: object, **_k: object) -> Any:
+        return here[0]
+
+    def place_for(*_a: object) -> Any:
+        async def place() -> None:
+            return None
+
+        return place
+
+    held: dict[str, Any] = {}
+
+    async def held_in(*_a: object, **_k: object) -> dict[str, Any]:
+        return held
+
+    allowed: list[str] = []
+
+    async def require(*_a: object, key: str, **_k: object) -> None:
+        allowed.append(key)
+
+    monkeypatch.setattr(space_reads, "key_mode", key_mode)
+    monkeypatch.setattr(key_saves, "form_here", form_here)
+    monkeypatch.setattr(key_saves, "held_in", held_in)
+    monkeypatch.setattr(mod, "place_for", place_for)
+    monkeypatch.setattr(mod, "_require_key_replacement_allowed", require)
+    runtime, auth = MagicMock(), _auth_identity()
+
+    def nowhere(_chosen: object) -> uuid.UUID:
+        raise key_saves.KeySaveRefused("This room isn't in a Space.", "Ask an admin.")
+
+    here[:] = [SimpleNamespace(in_room=True, choices=(), target=nowhere, admin=False)]
+    with pytest.raises(ToolError, match=r"^No form was posted\. .*This room isn't in a Space\."):
+        await mod._form_space(runtime, auth)
+    two = SimpleNamespace(in_room=False, choices=(1, 2), target=nowhere, admin=False)
+    here[:] = [two]
+    assert await mod._form_space(runtime, auth) == (two, None), "the form asks"
+
+    def at_space(_chosen: object) -> uuid.UUID:
+        return space
+
+    room = SimpleNamespace(in_room=True, choices=(1,), target=at_space, admin=False)
+    here[:] = [room]
+    assert await mod._form_space(runtime, auth) == (room, space)
+
+    copy = SimpleNamespace(key="API_KEY", updated_at=stamp, shared_across_spaces=False)
+    held.update(API_KEY=copy)
+    ask = {"here": room, "space": space, "ma_agent": None}
+    assert await mod._space_replacement(runtime, auth, **ask, key="API_KEY") == stamp
+    assert await mod._space_replacement(runtime, auth, **ask, key="NEW_KEY") is None
+    assert allowed == ["API_KEY"], "a replacement takes the gate, a new name does not"
+    held.update(API_KEY=SimpleNamespace(key="API_KEY", updated_at=stamp, shared_across_spaces=True))
+    with pytest.raises(ToolError, match="shared with every Space"):
+        await mod._space_replacement(runtime, auth, **ask, key="API_KEY")
+
+    # The card says who can use the key in the choice's words; asked of two Spaces, the
+    # form carries when their copies were read, so it replaces the chosen one's as it was.
+    minted: list[dict[str, Any]] = []
+
+    async def mint(*_a: object, **kw: Any) -> None:
+        minted.append(kw)
+
+    async def asked_version(*_a: object) -> datetime:
+        return stamp
+
+    async def origin_of(*_a: object) -> Any:
+        return SimpleNamespace()
+
+    async def agent_of(*_a: object) -> Any:
+        return uuid.uuid4(), SimpleNamespace(name="helper")
+
+    monkeypatch.setattr(mod, "_mint_and_post", mint)
+
+    def writable(_session: object) -> bool:
+        return True
+
+    def core_label(_space: object) -> str:
+        return "People in core"
+
+    monkeypatch.setattr(mod, "agent_env_writes_allowed", writable)
+    monkeypatch.setattr(mod, "_require_origin", origin_of)
+    monkeypatch.setattr(mod, "_resolve_agent_uuid", agent_of)
+    monkeypatch.setattr(key_saves, "asked_version", asked_version)
+    two.label = room.label = core_label
+    request = {"agent_name": "helper", "purpose": "p", "channel_id": "c"}
+    here[:] = [two]
+    await mod._request_agent_key_impl(runtime, auth, key="API_KEY", **request)
+    here[:] = [room]
+    held.update(API_KEY=copy)
+    await mod._request_agent_key_impl(runtime, auth, key="API_KEY", **request)
+    assert [(m["replaces_updated_at"], m["audience"]) for m in minted] == [
+        (stamp, "you choose"),
+        (stamp, "People in core"),
+    ]
+
+    mode[0] = "by agent"
+    assert await mod._form_space(runtime, auth) is None
+    mode[0] = "none"
+    with pytest.raises(ToolError) as unread:
+        await mod._form_space(runtime, auth)
+    assert str(unread.value) == unknown_key_text("the key form")

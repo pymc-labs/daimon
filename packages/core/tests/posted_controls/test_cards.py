@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from daimon.core.continuity.messages import FORBIDDEN_TOKENS, ConfigurationChange
+from daimon.core.continuity.messages import FORBIDDEN_TOKENS, YOU_CHOOSE, ConfigurationChange
 from daimon.core.credential_requests import build_custom_id, build_skill_repo_target
 from daimon.core.posted_controls.cards import (
     ALREADY_USED_MESSAGE,
@@ -172,6 +172,26 @@ def test_requested_copy_names_the_key_and_who_can_use_it() -> None:
         "the env card states shared ownership and that the value stays out of chat"
     )
     assert card.buttons[0].label == "🔐 Enter it privately", "env collects one value privately"
+
+
+def test_spaces_on_a_key_card_says_who_can_use_it_in_the_choice_s_words() -> None:
+    """Spaces On, a key card names who can use the key as "Who can use this key" does: a
+    Space's people, everyone on the team, or the person's choice still to come. A token is
+    the agent's, so its card reads as below On."""
+    for audience, line in (
+        ("People in core", "People in core can use it."),
+        ("Everyone on the team", "Everyone on the team can use it."),
+        (YOU_CHOOSE, "You choose who can use it when you save."),
+    ):
+        for state in ("requested", "received"):
+            card = build("env", state, audience=audience)
+            assert card.facts == (f"{line} The value isn't shown in chat.",), (audience, state)
+    assert build("env_file", "requested", audience="People in core").facts == (
+        "We save the keys, not the file. People in core can use them.",
+    ), "a file's keys are many"
+    assert build("mcp", "requested", audience="People in core").facts == (
+        f"{MCP_URL} needs a token. Anyone using {AGENT} can use it.",
+    ), "a token is the agent's"
 
 
 def test_requested_env_file_copy_describes_the_upload() -> None:

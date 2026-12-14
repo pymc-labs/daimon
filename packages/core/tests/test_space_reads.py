@@ -160,6 +160,9 @@ TODAYS_ANSWER: dict[Site, str] = {
             ("core/daimon/core/agent_keys.py", "list_key_names", "list_agent_file_revisions"),
             ("core/daimon/core/agent_keys.py", "remove_key", "list_agent_file_revisions"),
             ("core/daimon/core/agent_keys.py", "set_key", "list_agent_file_revisions"),
+            ("adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py", "_request_agent_key_impl", "get_agent_file"),
+            ("core/daimon/core/agent_details.py", "load_agent_details", "list_agent_files"),
+            ("core/daimon/core/credential_submit.py", "apply_env_file_submit", "list_agent_files"),
         )
     },
 }  # fmt: skip
@@ -187,6 +190,10 @@ KEEPS: dict[Site, str] = {
         "_self_read_file_impl",
         "get_agent_file",
     ): ("an agent's own private notes belong to the agent, not to a place"),
+    ("core/daimon/core/turn_keys.py", "list_turn_key_names", "list_agent_files"): (
+        "the agent's key names by agent, not a session's: for the agent's own notes "
+        "(`self_edit`), and for the key forms below On (On they read their Space's)"
+    ),
 }
 
 #: Areas not yet routed through the seam, each site counted (the plan's 71 + 11 sites less
@@ -324,14 +331,7 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
         ): 1,
     },
     "the .env keys": {
-        (
-            "adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py",
-            "_request_agent_key_impl",
-            "get_agent_file",
-        ): 1,
-        ("core/daimon/core/agent_details.py", "load_agent_details", "list_agent_files"): 1,
         ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): 1,
-        ("core/daimon/core/credential_submit.py", "apply_env_file_submit", "list_agent_files"): 1,
         (
             "core/daimon/core/session_preparation_stages.py",
             "desired_snapshot_for",
@@ -345,7 +345,6 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
         ): 1,
         ("core/daimon/core/turn/provider_env.py", "agent_env_file", "list_agent_files"): 1,
         ("core/daimon/core/turn_keys.py", "list_mounted_key_names", "list_agent_files"): 1,
-        ("core/daimon/core/turn_keys.py", "list_turn_key_names", "list_agent_files"): 1,
     },
     "tool rule settings": {
         (
@@ -384,29 +383,21 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
 AREA_COUNTS: dict[str, int] = {
     "tool rule settings": 12,
     "repository grants": 34,
-    "the .env keys": 10,
+    "the .env keys": 6,
 }
 
 #: Why each `.env` key site above is not routed yet, and what it waits on. A session's
 #: `.env` is prepared before its turn's record exists, so it reads by the session's own
 #: place, which comes with the session vault's move and the replacing of a session whose
-#: place changed (not built here). A key form's own check reads what its write by agent will
-#: meet, and the setup panels list the keys beside those forms on the same chat apps: both
-#: move with the key forms' writes by Space (`daimon.core.key_saves`), the next change.
+#: place changed (not built here).
 _COMPOSES = "composes a session's `.env`: waits on the session's own place"
-_WRITES = "a key form's own check: moves with the key forms' writes by Space"
-_VIEWS = "the setup panels' key names, beside the key forms: move with those forms"
 ENV_WAITS: dict[Site, str] = {
-    ("adapters/mcp/daimon/adapters/mcp/tools/credential_requests.py", "_request_agent_key_impl", "get_agent_file"): _WRITES,
-    ("core/daimon/core/agent_details.py", "load_agent_details", "list_agent_files"): _VIEWS,
     ("core/daimon/core/credential_env.py", "upload_env_and_mount", "list_agent_files"): _COMPOSES,
-    ("core/daimon/core/credential_submit.py", "apply_env_file_submit", "list_agent_files"): _WRITES,
     ("core/daimon/core/session_preparation_stages.py", "desired_snapshot_for", "list_agent_files"): _COMPOSES,
     ("core/daimon/core/session_update_ops.py", "_replace_env_file", "list_agent_files"): _COMPOSES,
     ("core/daimon/core/sessions.py", "project_session_resources", "list_agent_file_revisions"): _COMPOSES,
     ("core/daimon/core/turn/provider_env.py", "agent_env_file", "list_agent_files"): _COMPOSES,
     ("core/daimon/core/turn_keys.py", "list_mounted_key_names", "list_agent_files"): _COMPOSES,
-    ("core/daimon/core/turn_keys.py", "list_turn_key_names", "list_agent_files"): _WRITES,
 }  # fmt: skip
 
 #: The `.env` reads routed through the seam (`space_reads.env_rows`, `env_file`), found from
@@ -1653,6 +1644,12 @@ SWITCH_READS: dict[tuple[str, str], str] = {
         "the check of a watch's edited arguments (its access and its key)"
     ),
     ("core/daimon/core/here_card.py", "load_here_card"): "a here card",
+    ("core/daimon/core/agent_details.py", "load_agent_details"): (
+        "an agent's details on a setup panel (a here card hands in its own)"
+    ),
+    ("core/daimon/core/credential_submit.py", "_switch"): (
+        "a key form's opening, or its submission (read once for the submission, `form_keys`)"
+    ),
     ("core/daimon/core/agent_keys.py", "_by_place"): (
         "an agent page's key list, where a key can go, or one key change"
     ),
@@ -3194,6 +3191,32 @@ async def test_an_agents_page_lists_the_servers_and_rules_of_its_own_space(named
     assert [(r.agent_id, r.agent_name, r.tool_key, r.rule) for r in rules] == [
         ("agent_core", "core-agent", f"{DAIMON_SERVER_NAME}/get_session", "deny")
     ]
+
+
+async def test_a_panels_reader_is_looked_up_only_when_the_place_is_asked(named: _Named) -> None:
+    """A setup panel names its reader by chat-app user id (`speaking_as`): building the place
+    reads nothing, so a panel below On, which never asks it, adds no statement; asked, it is
+    that person's place, and nobody's for a user Daimon does not know."""
+
+    def unread() -> Any:
+        raise AssertionError("the reader was looked up before the place was asked")
+
+    lazy = space_reads.speaking_as(
+        cast(Any, unread), named.tenant, platform="discord", user_id=ANA_D,
+        room=CORE_ROOM, thread=None, dm=False,
+    )  # fmt: skip
+    assert callable(lazy)
+    ana = space_reads.speaking_as(
+        named.sessions, named.tenant, platform="discord", user_id=ANA_D,
+        room=CORE_ROOM, thread=None, dm=False,
+    )  # fmt: skip
+    stranger = space_reads.speaking_as(
+        named.sessions, named.tenant, platform="discord", user_id="799999999999999999",
+        room=CORE_ROOM, thread=None, dm=False,
+    )  # fmt: skip
+    found = await ana()
+    assert (found.person, found.room_id) == (named.ana, CORE_ROOM)
+    assert (await stranger()).person is None
 
 
 # ---- The tool servers' keys, read by place ----------------------------------------------------
@@ -5140,7 +5163,8 @@ SEAM_STORE_READS: dict[str, frozenset[tuple[str, str]]] = {
         {
             ("core/daimon/core/space_access.py", "env_files"),
             ("core/daimon/core/key_saves.py", "_reached"),
-            ("core/daimon/core/key_saves.py", "save"),
+            ("core/daimon/core/key_saves.py", "held_in"),
+            ("core/daimon/core/key_saves.py", "asked_version"),
         }
     ),
     "files_of": frozenset({(SEAM, "env_rows"), (SEAM, "env_file")}),
