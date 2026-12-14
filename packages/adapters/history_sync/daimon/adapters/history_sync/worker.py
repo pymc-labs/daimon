@@ -75,6 +75,7 @@ from daimon.core.history_copy import (
     sources_wanted,
 )
 from daimon.core.history_meaning import Embedder
+from daimon.core.recorder_sign_in import people_signed_in
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.tenants import list_tenants_by_platform
@@ -300,23 +301,28 @@ class HistorySync:
 
     async def _meetings(self, tenant: TenantRow) -> None:
         """The meetings pass, whatever the chat copy does: the collections some Space holds
-        are copied while `history_search` is Report only or On; otherwise none is, and the
-        pass removes what is left of the copy. Nothing runs while the switch or the policy's
-        Spaces cannot be read (nothing is dropped then), nor once a pass with no collection
-        found nothing left (`Result.idle`), until a collection is to be copied again."""
+        are copied while `history_search` is Report only or On, and the recordings in no
+        collection too while someone in the workspace has their own sign-in to the recorder
+        (only they can open one, `meetings_source`). Report only is the copy's pre-fill:
+        private recordings' text is stored and embedded from then, though none shows until
+        On. Otherwise none is copied, and the pass removes
+        what is left of the copy. Nothing runs while the switch or the policy's Spaces
+        cannot be read (nothing is dropped then), nor once a pass that copies nothing found
+        nothing left (`Result.idle`), until something is to be copied again."""
         async with self._sessions() as session:
             wanted = await sources_wanted(session, tenant.id, tenant.platform)
             if wanted is None:
                 return
             held = await held_collections(session, tenant.id) if wanted else frozenset[str]()
+            personal = bool(wanted and await people_signed_in(session, tenant.id, limit=1))
         if held is None:
             log.warning("history_sync.spaces_unreadable", tenant_id=str(tenant.id))
             return
-        if held:
+        if held or personal:
             self._meetings_clear.discard(tenant.id)
         elif tenant.id in self._meetings_clear:
             return
-        result = await self._copy_meetings(tenant, held)
+        result = await self._copy_meetings(tenant, held, personal=personal)
         if result is not None and result.idle:
             self._meetings_clear.add(tenant.id)
 
@@ -553,7 +559,7 @@ class HistorySync:
         )
 
     async def _copy_meetings(
-        self, tenant: TenantRow, held: frozenset[str]
+        self, tenant: TenantRow, held: frozenset[str], *, personal: bool = False
     ) -> MeetingsResult | None:
         """One meetings pass; None when another writer holds the meetings lock. The recorder
         is called only while some collection is to be copied (`_meetings`), the recorder is
@@ -561,7 +567,8 @@ class HistorySync:
         `meetings_source`). Otherwise the pass only tidies the copy, under the meetings lock:
         it reads its state and its collections, removes any no longer held, and takes the
         waiting deliveries (forgetting those done with)."""
-        api = self._recorder.connect(tenant.id) if self._recorder is not None and held else None
+        copies = bool(held) or personal
+        api = self._recorder.connect(tenant.id) if self._recorder is not None and copies else None
         async with Writer.hold(self._writer, tenant.id, MEETINGS, schema=self._schema) as writer:
             if writer is None:
                 log.info("history_sync.busy", tenant_id=str(tenant.id), source=MEETINGS)
@@ -573,6 +580,7 @@ class HistorySync:
                 budget=MeetingsBudget(self._meeting_pages, self._meeting_reads),
                 stop=self._stop,
                 clock=self._clock,
+                personal=personal,
             )
         log.info(
             "history_sync.meetings_done",

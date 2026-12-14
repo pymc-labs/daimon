@@ -70,6 +70,17 @@ MEANING = load_migration("history_meaning_reads")
 MEETINGS = load_migration("history_meetings")
 POSTS = load_migration("history_company_posts")
 DRIVE = load_migration("history_drive_copy")
+LATER = tuple(
+    load_migration(name)
+    for name in (
+        "history_drive_read",
+        "history_withheld",
+        "history_personal_meetings",
+        "history_personal_recordings",
+    )
+)
+"""The store's later migrations, which the copy's writes reach (a personal recording's
+people)."""
 GUILD = "800000000000000001"
 BOT = "900000000000000001"
 START = datetime(2026, 3, 2, 9, 0, tzinfo=UTC)
@@ -446,6 +457,8 @@ async def world(db_committing_engine: AsyncEngine) -> AsyncIterator[World]:
         await conn.run_sync(_run(lambda: MEETINGS.install(schema, roles)))
         await conn.run_sync(_run(lambda: POSTS.install(schema, roles)))
         await conn.run_sync(_run(lambda: DRIVE.install(schema, roles)))
+        for later in LATER:
+            await conn.run_sync(_run(lambda m=later: m.install(schema, roles)))
     url = db_committing_engine.url.render_as_string(hide_password=False)
     writer = writer_engine(url)
     _on_connect(writer, f'SET ROLE "{roles.sync_writer}"')

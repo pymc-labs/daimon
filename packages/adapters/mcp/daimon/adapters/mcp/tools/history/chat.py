@@ -2,10 +2,11 @@
 part of a meeting or a post in full, read chat messages in order, and say how fresh the copy
 of each room, meeting collection and the company posts is.
 
-Meetings are those of the recorder collections a Space opens where the person asks. A
-person's own recordings are not read yet: Daimon does not know who a person is at the
-meeting recorder. Company posts are the public posts of the workspace's company page, found
-from every place. The note that some results were left out because others read the place
+Meetings are those of the recorder collections a Space opens where the person asks, and,
+in the person's own place, their own: a meeting the recorder lists them among, or a
+recording in no collection they uploaded or that is shared with them, each only once the
+recorder opens it to them. Company posts are the public posts of the workspace's company
+page, found from every place. The note that some results were left out because others read the place
 (`held_back`) is about chat only; meetings have none, since only collections opened here are
 searched, and company posts are public.
 

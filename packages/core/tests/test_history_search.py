@@ -57,6 +57,7 @@ MIGRATIONS = [
         "history_drive_read",
         "history_withheld",
         "history_personal_meetings",
+        "history_personal_recordings",
     )
 ]
 ANA, BEN = "730000000000000001", "730000000000000002"

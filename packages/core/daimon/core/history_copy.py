@@ -33,7 +33,9 @@ A copied meeting the recorder lists a person among, from any copied collection, 
 that person's own place only after it is opened at the recorder as them
 (`recorder_person`), with their own saved sign-in to the recorder
 (`recorder_sign_in.save_person_recorder_sign_in`); a person without one sees none that way.
-A personal recording is never copied.
+A personal recording (in no collection) is copied while someone in the workspace has such a
+sign-in, and is one of a person's own only when the recorder names them its uploader or
+shares it with them, never as a participant; the same check opens it.
 """
 
 from __future__ import annotations

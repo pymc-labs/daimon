@@ -440,6 +440,73 @@ async def test_a_person_s_own_sign_in_is_kept_alive_only_while_history_search_co
     assert len([r for r in rec.tokens if b"person-r" in r.content]) == 1, "fresh now"
 
 
+async def test_recordings_in_no_collection_are_copied_only_while_someone_can_open_them(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording in no collection is copied only while someone in the workspace has their
+    own sign-in to the recorder, kept under the unit no Space holds with the people it is
+    for (never its participants). Erasing one of them takes them off it; once nobody has a
+    sign-in, the next pass removes every such copy and its people."""
+    rec = await _recording(world, monkeypatch)
+    rec.fake.personal = True
+    rec.fake.meetings["mine"] = Meet(
+        None, people=(("Pat@Example.test", "Pat"),), shared=({"email": "Ana@Example.test"},)
+    )
+    await world.switch("spaces", "on")
+    await world.switch("history_search", "shadow")
+    await world.worker(at=NOW, recorder=rec.recorders).pass_once()
+    assert set(await _parts(world)) == {"m1"}
+
+    async with world.sessions.begin() as s:
+        tenant = await s.get(Tenant, world.tenant_id)
+        assert tenant is not None
+        account = await make_account(s, tenant=TenantRow.model_validate(tenant))
+        await space_keys.save_person_copy_key(
+            s,
+            tenant_id=world.tenant_id,
+            account_id=account.id,
+            name=RECORDER_KEY,
+            access_token="person-a",
+            refresh_token="person-r",
+            client_id="client-1",
+            token_endpoint="https://signin.bluedothq.com/token",
+            expires_at=NOW + timedelta(hours=1),
+        )
+    await world.worker(at=NOW, recorder=rec.recorders).pass_once()
+    assert set(await _parts(world)) == {"m1", "mine"}
+    viewers = (
+        "SELECT i.unit, v.person, v.uploader FROM {s}.meeting_viewers v"
+        " JOIN {s}.items i ON i.id = v.item_id ORDER BY 2"
+    )
+    assert await world.rows(viewers) == [
+        (meetings_unit(""), "email::ana@example.test", False),
+        (meetings_unit(""), "email::uma@example.test", True),
+    ]
+    assert await _erase(world, "email::ana@example.test") == 0, "no copied text was hers"
+    assert await world.rows("SELECT person FROM {s}.meeting_viewers") == [
+        ("email::uma@example.test",)
+    ]
+    # Its uploader erased: the recording goes whole, and no later pass reads it again.
+    assert await _preview(world, "email::uma@example.test") == 1
+    assert await _erase(world, "email::uma@example.test") == 1
+    assert set(await _parts(world)) == {"m1"}
+    rec.fake.calls.clear()
+    await world.worker(at=NOW, recorder=rec.recorders).pass_once()
+    assert "mine" not in rec.fake.reads() and set(await _parts(world)) == {"m1"}
+
+    async with world.sessions.begin() as s:
+        found = await space_keys.read_person_copy_key(
+            s, tenant_id=world.tenant_id, account_id=account.id, name=RECORDER_KEY
+        )
+        assert found is not None
+        await space_keys.delete_person_copy_key(
+            s, tenant_id=world.tenant_id, name=RECORDER_KEY, version=found.version
+        )
+    await world.worker(at=NOW, recorder=rec.recorders).pass_once()
+    assert set(await _parts(world)) == {"m1"}
+    assert await world.rows("SELECT count(*) FROM {s}.meeting_viewers") == [(0,)]
+
+
 async def _signed_in(world: World, *ends: timedelta) -> None:
     """A person with their own sign-in per end, its refresh token `person-r<n>`, ending at
     `NOW + end`: long before the database's now, so each is due."""
