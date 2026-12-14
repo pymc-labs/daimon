@@ -275,4 +275,10 @@ describe("channel rows", () => {
     expect(toolRuleChange({ agent: "a", tool: "x", rule: "deny" }, rules)).toMatchObject({ scope: "chat_and_routines", expected_revision: 4 })
     expect(toolRuleChange({ agent: "a", tool: "y", rule: "allow" }, rules).expected_revision).toBe(0)
   })
+
+  it("changes a Space's rule in a room, whichever agent the tool is picked from", () => {
+    const rules = [{ agent: null, tool: "x", tool_label: "X", server_name: "S", rule: "ask" as const, scope: "chat" as const, revision: 3 }]
+    expect(toolRuleChange({ agent: "b", tool: "x", rule: "deny" }, rules)).toMatchObject({ agent: "b", scope: "chat", expected_revision: 3 })
+    expect(toolRuleChange({ agent: null, tool: "x", rule: null }, rules)).toMatchObject({ agent: null, expected_revision: 3 })
+  })
 })

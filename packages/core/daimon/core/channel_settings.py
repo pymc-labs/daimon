@@ -16,6 +16,7 @@ from typing import Literal
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import rule_settings
 from daimon.core.access_policy import OPEN_RULE, TenantAccessPolicy
 from daimon.core.agent_model_names import AmbiguousModel
 from daimon.core.authz import Action, Place, authorize, build_agent_ref
@@ -276,13 +277,16 @@ async def set_tool_rule(
     *,
     tool_safety: bool,
     channel_id: str,
-    agent: BetaManagedAgentsAgent,
+    agent: BetaManagedAgentsAgent | None,
     tool_key: str,
     rule: tool_rules.Rule | None,
     scope: tool_rules.Scope = "chat",
     expected_revision: int | None = None,
+    platform: str | None = None,
 ) -> tool_rules.AgentToolRule:
-    """Set (None: clear) `agent`'s rule for `tool_key` in this channel.
+    """Set (None: clear) a rule for `tool_key` in this channel: `agent`'s below Spaces On;
+    On, the room's Space's (`rule_settings.room_home`), whatever agent runs here. `agent`
+    names the tool's connection; On, a clear or change of a rule already set needs none.
 
     Refused while tool safety is off; `expected_revision` is the rule's own compare.
     The rule's history table records it.
@@ -295,30 +299,41 @@ async def set_tool_rule(
         policy,
         subject=actor.subject,
         action=Action.SET_CHANNEL_AGENT_TOOL_RULE,
-        agent=build_agent_ref(agent.name, agent.metadata),
+        agent=build_agent_ref(agent.name, agent.metadata) if agent is not None else None,
         place=Place(channel_id=channel_id),
     )
     if actor.subject.via_agent_key or not decision:
         raise refusal_for(decision)
+    try:
+        home = await rule_settings.room_home(
+            sessionmaker, tenant_id=actor.tenant_id, platform=platform, channel_id=channel_id
+        )
+    except rule_settings.RuleChangeRefused as exc:
+        raise ChannelChangeRefused(str(exc), kind="invalid", reason="rules_unknown") from exc
+    if home.held is not None:
+        raise ChannelChangeRefused(str(home.held), kind="invalid", reason="rules_held")
+    if agent is None and not home.by_space:
+        raise ChannelChangeRefused(_BAD_TOOL, kind="invalid", reason="bad_tool")
     async with sessionmaker.begin() as session:
-        existing = await tool_rules.get_rule(
+        existing = await rule_settings.current(
             session,
-            tenant_id=actor.tenant_id,
-            agent_id=agent.id,
+            home,
+            agent_id=agent.id if agent is not None else "",
             tool_key=tool_key,
             channel_id=channel_id,
         )
-        url = (
-            existing.server_url
-            if existing is not None and rule is None
-            else tool_server_url(agent, tool_key)
-        )
+        if existing is not None and (rule is None or agent is None):
+            url = existing.server_url
+        elif agent is not None:
+            url = tool_server_url(agent, tool_key)
+        else:
+            raise ChannelChangeRefused(_BAD_TOOL, kind="invalid", reason="bad_tool")
         try:
-            row = await tool_rules.set_rule(
+            row = await rule_settings.save(
                 session,
-                tenant_id=actor.tenant_id,
-                agent_id=agent.id,
-                agent_name=agent.name,
+                home,
+                agent_id=agent.id if agent is not None else "",
+                agent_name=agent.name if agent is not None else "",
                 tool_key=tool_key,
                 channel_id=channel_id,
                 server_url=url,

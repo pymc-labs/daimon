@@ -14,10 +14,12 @@ from pydantic import BaseModel
 
 
 class RulesDoc(BaseModel):
-    """`active` is false while tool safety is off: the rules can be read, not changed."""
+    """`active` is false while tool safety is off: the rules can be read, not changed.
+    `applies_to`, with Spaces On, is who the rules are for ("Everyone on the team")."""
 
     active: bool
     rules: list[AgentRule]
+    applies_to: str | None = None
 
 
 class RuleBody(BaseModel):
@@ -34,12 +36,16 @@ def agent_tool_rules_router(runtime: WebRuntime) -> APIRouter:
     @router.get("/{agent_id}/tool-rules")
     async def rules(caller: Viewer, agent_id: str) -> RulesDoc:  # pyright: ignore[reportUnusedFunction]
         try:
-            rows = await agent_tool_rule_admin.list_agent_rules(
+            found = await agent_tool_rule_admin.list_agent_rules(
                 change_deps(runtime).edit, actor=actor_of(caller), ma_agent_id=agent_id
             )
         except AgentEditError as exc:
             raise edit_refusal(exc) from exc
-        return RulesDoc(active=safety.enabled and safety.agent_rules, rules=rows)
+        return RulesDoc(
+            active=safety.enabled and safety.agent_rules,
+            rules=found.rules,
+            applies_to=found.applies_to,
+        )
 
     @router.put("/{agent_id}/tool-rules")
     async def put_rule(caller: Editor, agent_id: str, body: RuleBody) -> AgentRule:  # pyright: ignore[reportUnusedFunction]

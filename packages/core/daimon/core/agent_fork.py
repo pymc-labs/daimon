@@ -26,7 +26,7 @@ from anthropic.types.beta.agent_create_params import Tool
 from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
-from daimon.core import agent_lifecycle
+from daimon.core import agent_lifecycle, rule_settings
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_ownership import record_agent_creator
@@ -62,7 +62,7 @@ from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import bundle_from_upload
 from daimon.core.skills.ownership import AttachedSkillOwnership, partition_copy_skills
 from daimon.core.specs import merge_default_agent_toolset
-from daimon.core.stores import agent_owners, agent_tool_rules
+from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import UserSkillRow
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -423,16 +423,19 @@ async def _copy_rules_or_remove(
     new_name: str,
 ) -> None:
     """Rules first, owner after: a copy that couldn't take its source's rules is removed,
-    never left running looser than its source (rules are copied once, at the fork)."""
+    never left running looser than its source (rules are copied once, at the fork). With
+    Spaces On rules belong to Spaces and none is copied (`rule_settings.copy_rules`)."""
     try:
+        switch = rule_settings.rules_switch(sessionmaker, tenant_id)
         async with sessionmaker.begin() as session:
-            await agent_tool_rules.copy_rules(
+            await rule_settings.copy_rules(
                 session,
                 tenant_id=tenant_id,
                 source_agent_id=source_id,
                 agent_id=copy_id,
                 agent_name=new_name,
                 set_by=f"copy-of:{source_id}",
+                switch=switch,
             )
     except Exception as exc:
         _log.warning(

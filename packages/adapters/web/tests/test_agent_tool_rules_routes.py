@@ -52,6 +52,7 @@ async def test_an_admin_sets_a_rule_for_chat_and_routines_and_clears_it(
         "rules": [
             {"tool": "notes/write", "rule": "ask", "scope": "chat_and_routines", "revision": 1}
         ],
+        "applies_to": None,
     }
     assert stale.status_code == 409, "a rule read before another change is refused"
     assert cleared.status_code == 200 and after.json()["rules"][0]["rule"] is None

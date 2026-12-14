@@ -89,8 +89,8 @@ allow.
 
 ## Agent tool rules
 
-A current human admin can set `allow`, `ask` or `deny` for one third-party
-MCP tool on one agent:
+A current human admin can set `allow`, `ask` or `deny` for one agent's
+third-party MCP tool:
 
 ```bash
 daimon agents tool-rules --help
@@ -101,31 +101,33 @@ The MCP tool `set_agent_tool_rule` does the same. The key is exactly
 A server name never contains `/`, and attaching one is refused.
 Changing either makes the rule stop matching. Only a person can edit rules: an
 agent key, or an agent acting for an admin, is refused. Every edit is audited.
-Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
-([configuration.md](configuration.md#daimon_tool_safety__enabled)) and
-`DAIMON_TOOL_SAFETY__AGENT_RULES`
-([configuration.md](configuration.md#daimon_tool_safety__agent_rules)) are true.
+Rules are inactive until both
+[`DAIMON_TOOL_SAFETY__ENABLED`](configuration.md#daimon_tool_safety__enabled) and
+[`DAIMON_TOOL_SAFETY__AGENT_RULES`](configuration.md#daimon_tool_safety__agent_rules)
+are true.
 
-- **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
-  applies in its channel and its threads. `deny` beats `ask`, which beats
-  `allow`; the operator's deny list beats all. While Daimon cannot read the
-  Spaces setting, every Space's `ask` and `deny` also apply; ask again shortly.
+- **Scope.** An agent-wide rule applies wherever the agent runs, and a channel
+  rule in its channel and threads. `deny` beats `ask`, which beats `allow`; the
+  operator's deny list beats all. With [Spaces](features.md#spaces) On, rules
+  belong to the agent's or channel's Space. If Daimon cannot read that setting,
+  every Space's `ask` and `deny` also apply; ask again shortly.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
   for a read and refuses unattended outside
   [workflows](workflows.md#grants-and-the-rule-of-two). `deny` always refuses.
-- **Always allow.** With both settings on, a card for a third-party write also
-  shows **Always allow**. Any current admin, not only the requester, can press
-  it to save an agent-wide `allow` for chat. A non-admin's click leaves the
-  card pending.
+- **Always allow.** With both settings on, a third-party write's card also
+  shows **Always allow**. Any current admin can press it, saving an agent-wide
+  `allow` for chat. With Spaces On, it saves in the
+  chat's one Space, or is not offered. A non-admin's click leaves the card
+  pending.
 
 Daimon's tools take rules under `daimon-mcp/<tool>`. An older tool's rule binds any
 newer tool's call that could do its job. An agent-wide `deny` on `daimon-mcp/*`,
-the one wildcard, denies the agent every Daimon tool, including tools added later.
+the one wildcard, denies the agent every Daimon tool, including later ones.
 Operator tokens and agent keys are exempt.
 
-The rule must name the agent's own Daimon endpoint. If the server cannot read
-the rules, it refuses the call. The tool part of the key allows letters,
+The rule must name the agent's own Daimon endpoint. A server that cannot read
+the rules refuses the call. The tool part of the key allows letters,
 digits, `_`, `.` and `-`, up to 128 characters. Other names are refused on
 save, and stored ones are ignored and logged. An agent whose Daimon toolset
 enables tools by name sees exactly those tools, listed under their own names.
@@ -148,8 +150,7 @@ whatever channel the rule names.
 
 Admins choose whether attended chat asks before a third-party MCP write, for the
 workspace, an agent, a channel or a thread. The most specific choice wins, and an
-inherited default asks. [Approvals](approvals.md) covers the values, per-agent
-settings, direct messages and who may change them. They apply while `DAIMON_TOOL_SAFETY__ENABLED` is on.
+inherited default asks. [Approvals](approvals.md) covers the details. They apply while `DAIMON_TOOL_SAFETY__ENABLED` is on.
 
 An override relaxes only a third-party write. Deny and `ask` rules still apply,
 and Daimon's own confirmed actions, publishing and permission changes always ask.

@@ -45,9 +45,10 @@ from typing import Any, cast
 import pytest
 import pytest_asyncio
 import structlog
-from daimon.core import place_audience, space_access, space_reads
+from daimon.core import place_audience, rule_settings, space_access, space_reads
 from daimon.core._models import AgentToolRuleRecord, FeatureValue, Space
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import Subject
 from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_routine
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.features.resolver import ResolvedFeature
@@ -76,7 +77,7 @@ from daimon.core.turn.approvals import (
     switch_unread_refusal,
 )
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from sqlalchemy import event
+from sqlalchemy import event, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 ROOT = Path(__file__).parents[3] / "packages"
@@ -152,6 +153,12 @@ TODAYS_ANSWER: dict[Site, str] = {
     ("core/daimon/core/key_home.py", "_AgentKeyHome.tool_rules", "list_rules"): (
         "the key home's answer by agent (`key_home.AGENT_KEY_HOME`)"
     ),
+    ("core/daimon/core/rule_settings.py", "listed", "list_rules"): (
+        "a rule settings page's rules by agent, Off and Report only; On its Space's"
+    ),
+    ("core/daimon/core/rule_settings.py", "current", "get_rule"): (
+        "the rule a change by agent replaces, Off and Report only; On its Space's"
+    ),
     **{
         site: "today's keys by agent, Off and Report only; On through `daimon.core.key_saves`"
         for site in (
@@ -169,6 +176,14 @@ TODAYS_ANSWER: dict[Site, str] = {
 
 #: Reads that stay keyed by the agent, and why.
 KEEPS: dict[Site, str] = {
+    (
+        "adapters/web/daimon/adapters/web/channels.py",
+        "channels_router.history",
+        "list_channel_rule_history",
+    ): (
+        "a room's history keeps every rule change made in that room, whichever agent or Space "
+        "it was made for"
+    ),
     (
         "adapters/mcp/daimon/adapters/mcp/tools/self_edit.py",
         "_self_list_files_impl",
@@ -346,42 +361,8 @@ NOT_YET_AREAS: dict[str, dict[Site, int]] = {
         ("core/daimon/core/turn/provider_env.py", "agent_env_file", "list_agent_files"): 1,
         ("core/daimon/core/turn_keys.py", "list_mounted_key_names", "list_agent_files"): 1,
     },
-    "tool rule settings": {
-        (
-            "adapters/cli/daimon/adapters/cli/commands/agents.py",
-            "tool_rules_clear_command._run",
-            "get_rule",
-        ): 1,
-        (
-            "adapters/cli/daimon/adapters/cli/commands/agents.py",
-            "tool_rules_list_command._run",
-            "list_rules",
-        ): 1,
-        ("adapters/mcp/daimon/adapters/mcp/tools/agent_tool_rules.py", "_clear", "get_rule"): 1,
-        ("adapters/mcp/daimon/adapters/mcp/tools/agent_tool_rules.py", "_list", "list_rules"): 1,
-        (
-            "adapters/web/daimon/adapters/web/channel_settings.py",
-            "channel_settings_router.get_settings",
-            "list_rules",
-        ): 1,
-        (
-            "adapters/web/daimon/adapters/web/channels.py",
-            "channels_router.history",
-            "list_channel_rule_history",
-        ): 1,
-        ("core/daimon/core/agent_tool_rule_admin.py", "list_agent_rules", "list_rules"): 1,
-        ("core/daimon/core/agent_tool_rule_admin.py", "set_agent_rule", "get_rule"): 1,
-        ("core/daimon/core/agent_view.py", "load_agent_facts", "list_rules"): 1,
-        ("core/daimon/core/channel_settings.py", "set_tool_rule", "get_rule"): 1,
-        (
-            "core/daimon/core/posted_controls/tool_rule_confirmation.py",
-            "snapshot_tool_rule",
-            "get_rule",
-        ): 2,
-    },
 }
 AREA_COUNTS: dict[str, int] = {
-    "tool rule settings": 12,
     "repository grants": 34,
     "the .env keys": 6,
 }
@@ -1655,6 +1636,9 @@ SWITCH_READS: dict[tuple[str, str], str] = {
     ),
     ("core/daimon/core/agent_view.py", "_listed_tools"): "an agent page's tool lists",
     ("core/daimon/core/agent_view.py", "load_agent_facts"): "the agents list, once for all",
+    ("core/daimon/core/rule_settings.py", "rules_switch"): (
+        "a rule settings page, editor or card press that holds no switch (read once, when asked)"
+    ),
     ("core/daimon/core/agent_lifecycle.py", "strip_credentialed_mcp_servers"): (
         "a fork or a conversion of one agent"
     ),
@@ -3191,6 +3175,420 @@ async def test_an_agents_page_lists_the_servers_and_rules_of_its_own_space(named
     assert [(r.agent_id, r.agent_name, r.tool_key, r.rule) for r in rules] == [
         ("agent_core", "core-agent", f"{DAIMON_SERVER_NAME}/get_session", "deny")
     ]
+
+
+# ---- Rule settings by Space (`daimon.core.rule_settings`) ------------------------------------
+
+ADMIN = Subject(is_admin=True, operator=True)
+UNKNOWN_ROOM_ID = "760000000000000009"
+
+
+def _rules_in(rows: list[Any]) -> list[tuple[str, str | None, str | None]]:
+    return [(r.tool_key.partition("/")[2], r.channel_id, r.rule) for r in rows]
+
+
+async def _save(
+    world: _Named, home: rule_settings.RuleHome, tool: str, room: str | None, rule: str | None,
+    *, expected: int | None = None,
+) -> Any:  # fmt: skip
+    async with world.sessions.begin() as s:
+        return await rule_settings.save(
+            s, home, agent_id=AGENT, agent_name="main", tool_key=f"{DAIMON_SERVER_NAME}/{tool}",
+            channel_id=room, server_url=DAIMON, rule=cast(Any, rule), set_by="admin",
+            actor=ADMIN, expected_revision=expected,
+        )  # fmt: skip
+
+
+async def _space_of_row(world: _Named, tool: str, room: str | None) -> list[uuid.UUID | None]:
+    async with world.sessions() as s:
+        found = await s.scalars(
+            select(AgentToolRuleRecord.space_id).where(
+                AgentToolRuleRecord.tenant_id == world.tenant,
+                AgentToolRuleRecord.tool_key == f"{DAIMON_SERVER_NAME}/{tool}",
+                AgentToolRuleRecord.channel_id.is_not_distinct_from(room),
+            )
+        )
+        return list(found)
+
+
+async def test_at_on_a_rooms_page_shows_and_changes_its_own_spaces_rules_in_that_room(
+    named: _Named,
+) -> None:
+    """On, a room's page is about the room's Space (`spaces.save_standing`, whoever views
+    it): it lists that Space's rules in the room, never another Space's or one for the whole
+    Space, and a change is saved for the Space, so it holds there for anyone and nowhere
+    else. Below On the page reads by agent as before; with no switch value it refuses."""
+    core = named_space_id(named.tenant, "core")
+    await _named_rules(
+        named,
+        (
+            ("core", CORE_ROOM, "describe_agent", "deny"),
+            ("workspace", CORE_ROOM, "list_watches", "deny"),
+            ("core", None, "get_session", "deny"),
+        ),
+    )
+    home = await rule_settings.room_home(
+        named.sessions, tenant_id=named.tenant, platform="discord", channel_id=CORE_ROOM,
+        switch=_switch_of(ON),
+    )  # fmt: skip
+    assert (home.space_id, home.applies_to, home.held) == (core, "People in core", None)
+    async with named.sessions() as s:
+        shown = await rule_settings.listed(s, home, channel_id=CORE_ROOM)
+    assert _rules_in(shown) == [("describe_agent", CORE_ROOM, "deny")]
+
+    made = await _save(named, home, "list_routines", CORE_ROOM, "ask", expected=0)
+    assert (made.rule, made.revision) == ("ask", 1)
+    assert await _space_of_row(named, "list_routines", CORE_ROOM) == [core]
+    with pytest.raises(agent_tool_rules.StaleAgentToolRule):
+        await _save(named, home, "list_routines", CORE_ROOM, "deny", expected=0)
+    ana_here = await _read(
+        named, ON, space_reads.at(_call(named, room=CORE_ROOM)), "list_routines", CORE_ROOM
+    )
+    ben_in_ops = await _read(
+        named, ON, space_reads.at(_call(named, room=OPS_ROOM, ben=True)), "list_routines", OPS_ROOM
+    )
+    assert (ana_here and ana_here.rule, ben_in_ops) == ("ask", None)
+
+    below = await rule_settings.room_home(
+        named.sessions, tenant_id=named.tenant, platform="discord", channel_id=CORE_ROOM,
+        switch=_switch_of(OFF),
+    )  # fmt: skip
+    assert not below.by_space and below.applies_to is None
+    async with named.sessions() as s:
+        today = await agent_tool_rules.list_rules(s, tenant_id=named.tenant, channel_id=CORE_ROOM)
+        assert await rule_settings.listed(s, below, channel_id=CORE_ROOM) == today
+    with pytest.raises(rule_settings.RuleChangeRefused) as refused:
+        await rule_settings.room_home(
+            named.sessions, tenant_id=named.tenant, platform="discord", channel_id=CORE_ROOM,
+            switch=space_reads.Switch(None),
+        )  # fmt: skip
+    assert (refused.value.what, refused.value.step) == (SWITCH_UNREAD_WHAT, SWITCH_UNREAD_STEP)
+
+
+async def test_at_on_a_room_daimon_cannot_decide_or_in_no_space_is_read_only_and_says_why(
+    named: _Named,
+) -> None:
+    """A room with no facts (fail closed) and a room in no Space show their rules read
+    only, with one line of what happened and what to do; nothing is saved there."""
+    await _named_rules(named, (("workspace", UNKNOWN_ROOM_ID, "list_files", "deny"),))
+    unknown, outside = [
+        await rule_settings.room_home(
+            named.sessions,
+            tenant_id=named.tenant,
+            platform="discord",
+            channel_id=room,
+            switch=_switch_of(ON),
+        )  # fmt: skip
+        for room in (UNKNOWN_ROOM_ID, GENERAL)
+    ]
+    assert unknown.held is not None and outside.held is not None
+    assert (unknown.held.kind, unknown.held.what, unknown.held.step) == (
+        "unknown", rule_settings.ROOM_UNKNOWN_WHAT, rule_settings.ROOM_UNKNOWN_STEP
+    )  # fmt: skip
+    assert (outside.held.kind, outside.held.what) == ("outside", rule_settings.ROOM_OUTSIDE_WHAT)
+    async with named.sessions() as s:
+        shown = await rule_settings.listed(s, unknown, channel_id=UNKNOWN_ROOM_ID)
+    assert _rules_in(shown) == [("list_files", UNKNOWN_ROOM_ID, "deny")], "shown, read only"
+    for home, room in ((unknown, UNKNOWN_ROOM_ID), (outside, GENERAL)):
+        with pytest.raises(rule_settings.RuleChangeRefused):
+            await _save(named, home, "get_watch", room, "allow")
+    assert await _space_of_row(named, "get_watch", GENERAL) == []
+
+
+async def test_at_on_an_agents_page_changes_its_spaces_rules_for_who_the_page_says(
+    named: _Named,
+) -> None:
+    """An agent's page is about the Space its rows moved to, or the workspace's, which every
+    agent without one shares: "Everyone on the team", the key pages' words. Its change is
+    the Space's, and a deny saved for everyone holds in a person's own DM."""
+    from daimon.core._models import SpaceAgent
+
+    core = named_space_id(named.tenant, "core")
+    async with named.sessions.begin() as s:
+        s.add(
+            SpaceAgent(
+                tenant_id=named.tenant, agent_uuid=uuid.uuid4(), ma_agent_id="agent_core",
+                agent_name="core-agent", space_id=core,
+            )
+        )  # fmt: skip
+    pinned, shared = [
+        await rule_settings.agent_home(
+            named.sessions, tenant_id=named.tenant, ma_agent_id=agent, switch=_switch_of(ON)
+        )
+        for agent in ("agent_core", "agent_other")
+    ]
+    assert (pinned.space_id, pinned.applies_to) == (core, "People in core")
+    assert (shared.space_id, shared.applies_to) == (
+        workspace_space_id(named.tenant), "Everyone on the team"
+    )  # fmt: skip
+    made = await _save(named, shared, "list_skills", None, "deny")
+    assert made.agent_id == f"space:{workspace_space_id(named.tenant)}", "the Space's own row"
+    in_dm = await _read(named, ON, space_reads.at(_call(named, room=None)), "list_skills", None)
+    assert in_dm is not None and in_dm.rule == "deny"
+    assert (await _save(named, pinned, "get_session", None, "ask")).agent_id == "agent_core"
+    with pytest.raises(rule_settings.RuleChangeRefused):
+        await rule_settings.agent_home(
+            named.sessions, tenant_id=named.tenant, ma_agent_id="agent_core",
+            switch=space_reads.Switch(None),
+        )  # fmt: skip
+    below = await rule_settings.agent_home(
+        named.sessions, tenant_id=named.tenant, ma_agent_id="agent_core", switch=_switch_of(OFF)
+    )
+    assert below == rule_settings.RuleHome(named.tenant)
+
+
+def _reference(world: _Named, *, space: uuid.UUID | None, room: str | None) -> Any:
+    from daimon.core.confirmation import ToolRuleCardReference
+
+    return ToolRuleCardReference(
+        tenant_id=world.tenant, agent_id=AGENT, agent_name="main",
+        tool_key=f"{DAIMON_SERVER_NAME}/list_agents", server_url=DAIMON, channel_id=room,
+        space_id=space,
+    )  # fmt: skip
+
+
+async def test_always_allow_is_offered_only_where_one_space_takes_it(
+    named: _Named, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A card's "Always allow" saves in the one Space its place reaches. It is not offered
+    (Approve once only) where the place reaches none or two Spaces, can't be established,
+    or the switch has no value; below On it saves by agent as before."""
+    from daimon.core import place_audience
+
+    core = named_space_id(named.tenant, "core")
+    card = _reference(named, space=None, room=CORE_ROOM)
+
+    async def offered(switch: str | None, place: CallPlace) -> Any:
+        found = _switch_of(switch) if switch else space_reads.Switch(None)
+        return await rule_settings.card_for(
+            named.sessions, switch=found, place=space_reads.at(place), reference=card
+        )
+
+    in_core = await offered(ON, _call(named, room=CORE_ROOM))
+    assert in_core is not None and in_core.space_id == core
+    assert await offered(ON, _call(named, room=GENERAL)) is None, "a room in no Space"
+    assert await offered(ON, CallPlace.unknown(named.tenant)) is None
+    assert await offered(None, _call(named, room=CORE_ROOM)) is None, "no switch value"
+    assert await offered(OFF, _call(named, room=CORE_ROOM)) == card, "below On, as before"
+
+    async def two_spaces(*_: Any, **__: Any) -> Audience:
+        return Audience("private", ("core", "ops"), (), (), "the person holds member roles")
+
+    monkeypatch.setattr(place_audience, "decide_place", two_spaces)
+    assert await offered(ON, _call(named, room=None)) is None, "two Spaces in reach"
+
+
+async def _press(world: _Named, reference: Any, *, scope: str = "agent") -> str:
+    from daimon.core.posted_controls.tool_rule_confirmation import save_always_allow
+
+    return await save_always_allow(
+        world.sessions, reference=reference, scope=cast(Any, scope), subject=ADMIN,
+        clicker="admin",
+    )  # fmt: skip
+
+
+async def _posted_card(world: _Named, *, room: str | None) -> Any:
+    """The card a turn posts for Ana's call in `room` (her DM when None), as `turn.run`
+    builds it: with the Space and the place at On."""
+    card = await rule_settings.card_for(
+        world.sessions, switch=_switch_of(ON), place=space_reads.at(_call(world, room=room)),
+        reference=_reference(world, space=None, room=room),
+    )  # fmt: skip
+    assert card is not None and card.space_id == named_space_id(world.tenant, "core")
+    assert card.place is not None and card.place.asker_user_id == ANA_D
+    return card
+
+
+async def _publish(world: _Named, facts: RawFacts, *, fresh: bool = True) -> None:
+    async with world.sessions.begin() as s:
+        now = datetime.now(UTC)
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=world.tenant, rooms={}, now=now,
+            fresh_until=now + (timedelta(hours=1) if fresh else -timedelta(hours=1)),
+        )  # fmt: skip
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=world.tenant, facts=facts, generation=generation, now=now
+        )
+
+
+async def _room_moved(world: _Named, _: pytest.MonkeyPatch) -> None:
+    """The core room is now the ops role's room, in the ops Space."""
+    channels = tuple(
+        replace(c, overwrites=(Overwrite(ROLE, STAFF, 0, _VR), Overwrite(ROLE, OPS_ROLE, _VR, 0)))
+        if c.id == CORE_ROOM
+        else c
+        for c in FACTS.channels
+    )
+    policy = from_yaml_spaces(
+        {
+            "core": {"member_roles": [CORE_ROLE], "rooms": []},
+            "ops": {"member_roles": [OPS_ROLE], "rooms": [OPS_ROOM, CORE_ROOM]},
+        }
+    )
+    async with world.sessions.begin() as s:
+        await set_access_policy(
+            s, tenant_id=world.tenant, policy=TenantAccessPolicy.model_validate(policy)
+        )
+        await put_named_spaces(
+            s, tenant_id=world.tenant, rooms={"core": (), "ops": (OPS_ROOM, CORE_ROOM)}
+        )
+    # Ana keeps seeing the room: she holds both roles.
+    both = (Member(ANA_D, (GUILD, STAFF, CORE_ROLE, OPS_ROLE)), *FACTS.members[1:])
+    await _publish(world, replace(FACTS, channels=channels, members=both))
+    moved = await rule_settings.card_space(
+        world.sessions, switch=_switch_of(ON), place=space_reads.at(_call(world, room=CORE_ROOM))
+    )
+    assert isinstance(moved, tuple) and moved[0] == named_space_id(world.tenant, "ops")
+
+
+async def _ana_left_core(world: _Named, _: pytest.MonkeyPatch) -> None:
+    left = replace(FACTS, members=(Member(ANA_D, (GUILD, STAFF)), *FACTS.members[1:]))
+    await _publish(world, left)
+
+
+async def _facts_stale(world: _Named, _: pytest.MonkeyPatch) -> None:
+    await _publish(world, FACTS, fresh=False)
+
+
+async def _facts_fail(_: _Named, monkeypatch: pytest.MonkeyPatch) -> None:
+    from daimon.core import place_audience
+
+    async def fails(*_: Any, **__: Any) -> Audience:
+        raise RuntimeError("the facts store is down")
+
+    monkeypatch.setattr(place_audience, "decide_place", fails)
+
+
+async def _unchanged(_: _Named, __: pytest.MonkeyPatch) -> None:
+    return None
+
+
+@pytest.mark.parametrize(
+    ("room", "change", "result"),
+    [
+        (CORE_ROOM, _unchanged, "saved"),
+        (None, _unchanged, "saved"),
+        (CORE_ROOM, _room_moved, "once"),
+        (None, _ana_left_core, "once"),
+        (CORE_ROOM, _facts_stale, "once"),
+        (CORE_ROOM, _facts_fail, "once"),
+    ],
+    ids=[
+        "room unchanged", "DM unchanged", "room moved to another Space",
+        "presser left the Space (her DM)", "facts stale", "facts unreadable",
+    ],
+)  # fmt: skip
+async def test_always_allow_saves_only_while_the_cards_place_still_reaches_its_space(
+    named: _Named, monkeypatch: pytest.MonkeyPatch, room: str | None, change: Any, result: str
+) -> None:
+    """At the press (`save_always_allow`, which every chat app's Always allow calls), Daimon
+    decides the card's place again from the facts then. It saves in the card's Space only
+    while the place still reaches exactly that Space; a room moved to another Space, a DM
+    whose person left the Space, and facts that are stale or can't be read approve this
+    time only and save nothing. Unchanged, the allow is saved there and the next call in
+    that place is allowed."""
+    card = await _posted_card(named, room=room)
+    await change(named, monkeypatch)
+    assert await _press(named, card) == result
+    saved = await _space_of_row(named, "list_agents", None)
+    assert saved == ([named_space_id(named.tenant, "core")] if result == "saved" else [])
+    if result == "saved":
+        here = await _read(named, ON, space_reads.at(_call(named, room=room)), "list_agents", room)
+        assert here is not None and here.rule == "allow"
+
+
+async def test_an_always_allow_press_on_a_card_from_before_approves_once_at_on(
+    named: _Named,
+) -> None:
+    """A card posted before this change carries no Space and no place: pressed at On, it
+    approves this time only, says so, and saves nothing. So does one carrying a Space with
+    no place."""
+    from daimon.core.confirmation import ToolRuleCardReference
+    from daimon.core.posted_controls.tool_rule_confirmation import (
+        ONCE_ONLY_MESSAGE,
+        not_saved_message,
+    )
+
+    old = _reference(named, space=None, room=CORE_ROOM).model_dump(mode="json")
+    for field in ("space_id", "place"):
+        old.pop(field)
+    older = ToolRuleCardReference.model_validate(old)
+    assert (older.space_id, older.place) == (None, None), "a card posted before still reads"
+    assert await _press(named, older) == "once" and not_saved_message("once") == ONCE_ONLY_MESSAGE
+    core = named_space_id(named.tenant, "core")
+    assert await _press(named, _reference(named, space=core, room=CORE_ROOM)) == "once"
+    assert await _space_of_row(named, "list_agents", None) == []
+
+
+@pytest.mark.parametrize("scope", ["agent", "channel"])
+async def test_below_on_an_always_allow_press_writes_the_row_the_store_writes_by_agent(
+    named: _Named, scope: str
+) -> None:
+    """Below On a press saves by agent exactly as `agent_tool_rules.set_rule` does (the write
+    before Spaces): every column of the saved row matches the store's own write of the same
+    rule, but for the tool and the time. A card carrying a Space and place (posted at On)
+    saves by agent too, without deciding its place."""
+    from daimon.core.features.snapshot import CACHE
+
+    async with named.sessions.begin() as s:
+        await s.execute(
+            update(FeatureValue)
+            .where(FeatureValue.tenant_id == named.tenant, FeatureValue.key == "spaces")
+            .values(value=OFF)
+        )
+    CACHE.clear()  # as `change_feature` does
+    card = _reference(named, space=None, room=CORE_ROOM)
+    posted_at_on = card.model_copy(
+        update={
+            "tool_key": f"{DAIMON_SERVER_NAME}/get_watch",
+            "space_id": named_space_id(named.tenant, "ops"),
+            "place": None,
+        }
+    )
+    assert await _press(named, card, scope=scope) == "saved"
+    assert await _press(named, posted_at_on, scope=scope) == "saved"
+    room = CORE_ROOM if scope == "channel" else None
+    async with named.sessions.begin() as s:
+        await agent_tool_rules.set_rule(
+            s, tenant_id=named.tenant, agent_id=AGENT, agent_name="main",
+            tool_key=f"{DAIMON_SERVER_NAME}/list_files", channel_id=room, server_url=DAIMON,
+            rule="allow", scope="chat", set_by="admin", actor=ADMIN, expected_revision=0,
+        )  # fmt: skip
+
+    async def row(tool: str) -> dict[str, Any]:
+        async with named.sessions() as s:
+            found = await s.scalar(
+                select(AgentToolRuleRecord).where(
+                    AgentToolRuleRecord.tenant_id == named.tenant,
+                    AgentToolRuleRecord.tool_key == f"{DAIMON_SERVER_NAME}/{tool}",
+                )
+            )
+        assert found is not None
+        columns = AgentToolRuleRecord.__table__.columns
+        return {
+            c.key: getattr(found, c.key)
+            for c in columns
+            if c.key not in ("id", "tool_key", "set_at")
+        }
+
+    store = await row("list_files")
+    assert await row("list_agents") == store and await row("get_watch") == store
+    assert store["agent_id"] == AGENT and store["channel_id"] == room
+
+
+async def test_a_copy_of_an_agent_takes_no_rules_at_on_and_its_sources_below(
+    named: _Named,
+) -> None:
+    await _named_rules(named, (("core", None, "get_session", "deny"),))
+
+    async def copied(switch: str) -> int:
+        async with named.sessions.begin() as s:
+            return await rule_settings.copy_rules(
+                s, tenant_id=named.tenant, source_agent_id=AGENT, agent_id=f"copy-{switch}",
+                agent_name=f"copy-{switch}", set_by="copy", switch=_switch_of(switch),
+            )  # fmt: skip
+
+    assert (await copied(ON), await copied(OFF)) == (0, 1)
 
 
 async def test_a_panels_reader_is_looked_up_only_when_the_place_is_asked(named: _Named) -> None:

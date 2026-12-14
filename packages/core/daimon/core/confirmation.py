@@ -115,6 +115,24 @@ SEND_HEADER_BYTES: Final[int] = 3000
 _WRITE_PATH_PREVIEW: Final[int] = 120
 
 
+class ToolRuleCardPlace(BaseModel):
+    """Where a card was asked, as `daimon.core.call_place.CallPlace` holds it: enough for
+    the press to decide the place's Spaces again from the facts then
+    (`rule_settings.card_home`)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    platform: str
+    kind: str | None
+    person: uuid.UUID | None
+    asker_user_id: str | None
+    room_id: str | None
+    thread_id: str | None = None
+    public_thread: bool = False
+    held: str | None = None
+    reach: bool = False
+
+
 class ToolRuleCardReference(BaseModel):
     """The endpoint and rule-key revisions a posted approval card captured."""
 
@@ -128,6 +146,14 @@ class ToolRuleCardReference(BaseModel):
     channel_id: str | None = None
     agent_revision: int = Field(default=0, ge=0)
     channel_revision: int = Field(default=0, ge=0)
+    space_id: uuid.UUID | None = None
+    """With Spaces On, the one Space the card's place reaches, where "Always allow" saves
+    (`rule_settings.card_space`). None below On, and on a card posted before this field:
+    pressed at On, such a card approves this time only."""
+    place: ToolRuleCardPlace | None = None
+    """With Spaces On, the card's place. At the press Daimon decides its Spaces again and
+    saves only if it still reaches exactly `space_id`; otherwise it approves this time
+    only. None below On, and on a card posted before this field."""
 
 
 class CardLink(BaseModel):

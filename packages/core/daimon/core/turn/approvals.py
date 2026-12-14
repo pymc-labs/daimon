@@ -22,6 +22,7 @@ that talks to a platform, and a hook that raises counts as a refusal."""
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -81,7 +82,11 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 RuleLookup = Callable[[ToolCall], Awaitable[ResolvedAgentToolRule | None]]
 AnnotationLookup = Callable[[ToolCall], Awaitable[ToolAnnotations | None]]
-RuleCardFor = Callable[[ToolCall], ToolRuleCardReference | None]
+RuleCardFor = Callable[
+    [ToolCall], ToolRuleCardReference | None | Awaitable[ToolRuleCardReference | None]
+]
+"""The rule a card's "Always allow" would save, or None for Approve once only. A turn's
+reads, with Spaces On, where it saves (`rule_settings.card_space`), so it may be awaited."""
 
 SkillUpdateLookup = Callable[[ToolCall], Awaitable[ServerSkillUpdateCard | None]]
 """The waiting update a skill-approval call names, read from the mirror."""
@@ -864,7 +869,10 @@ def interactive_decider(
                 and call.server_name not in trusted_servers
                 and rule_card_for is not None
             ):
-                prompt = prompt.model_copy(update={"tool_rule": rule_card_for(call)})
+                card = rule_card_for(call)
+                if inspect.isawaitable(card):
+                    card = await card
+                prompt = prompt.model_copy(update={"tool_rule": card})
             if call.tool_name == "approve_reach":
                 log.info("reach.approval_requested", title=prompt.title)
             response = await confirm(prompt)

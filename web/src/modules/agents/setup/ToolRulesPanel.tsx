@@ -41,6 +41,7 @@ export function ToolRulesPanel({ agent, config }: Props) {
   return (
     <Section title="Tool rules">
       <div className="space-y-3">
+        {data.data?.applies_to && <div className="text-xs text-muted-foreground">{data.data.applies_to}</div>}
         {(data.data?.rules ?? []).filter((r) => r.rule).map((r) => (
           <div key={r.tool} className="space-y-1.5">
             <Mono className="block truncate text-xs">{r.tool}</Mono>

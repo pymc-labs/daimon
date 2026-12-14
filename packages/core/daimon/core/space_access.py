@@ -903,6 +903,14 @@ async def _agent_spaces(
     return found
 
 
+async def agent_rule_space(
+    session: AsyncSession, tenant_id: uuid.UUID, ma_agent_id: str
+) -> uuid.UUID | None:
+    """The Space an agent's page shows and changes tool rules in, as `KEY_HOME.tool_rules`
+    lists them: the Space its rows moved to, or the workspace's; None with no Space row."""
+    return (await _agent_spaces(session, tenant_id, ma_ids=[ma_agent_id])).get(ma_agent_id)
+
+
 KEY_HOME: KeyHome | None = SpaceKeyHome()
 """The key home at On (`daimon.core.key_home.key_home` asks it only there)."""
 

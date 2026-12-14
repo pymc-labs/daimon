@@ -1,6 +1,7 @@
 {
   "description": [
-    "Clear one agent's tool rule."
+    "Clear one agent's tool rule. Where the team uses Spaces, the rule of the agent's",
+    "Space, or of the channel's Space in that channel."
   ],
   "parameters": {
     "additionalProperties": false,

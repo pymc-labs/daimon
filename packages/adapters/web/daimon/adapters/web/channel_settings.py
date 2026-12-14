@@ -28,7 +28,7 @@ from daimon.adapters.web.channels import (
 )
 from daimon.adapters.web.routines import routine_title
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.core import routine_service
+from daimon.core import routine_service, rule_settings
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.channel_backend import NO_CAPTURE, make_backend_service
 from daimon.core.channel_changes import ChannelChangeRefused, Expected
@@ -62,7 +62,6 @@ from daimon.core.features.service import TierSetting, read_features
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.models_catalog import list_model_choices
 from daimon.core.routine_service import RoutineCaller, RoutineRefused
-from daimon.core.stores import agent_tool_rules as tool_rules
 from daimon.core.stores.channel_changes import WORKSPACE_ID
 from daimon.core.stores.channel_skills import list_channel_skills
 from daimon.core.stores.domain import RoutineRow, TenantBackendPolicy
@@ -116,7 +115,8 @@ class SkillJson(BaseModel):
 
 
 class ToolRuleJson(BaseModel):
-    agent: str
+    agent: str | None
+    """The agent whose rule it is; None with Spaces On, where a rule is the room's Space's."""
     tool: str
     tool_label: str
     """The tool as people read it, without its server."""
@@ -129,6 +129,10 @@ class ToolRuleJson(BaseModel):
 class ToolRulesJson(BaseModel):
     editable: bool
     rules: list[ToolRuleJson]
+    applies_to: str | None = None
+    """With Spaces On, who the room's rules are for ("People in <its Space>")."""
+    held: str | None = None
+    """Why the rules are read only here, and what to do, in one line (Spaces On)."""
 
 
 class PinJson(BaseModel):
@@ -239,7 +243,9 @@ class SkillChange(BaseModel):
 
 
 class ToolRuleChange(BaseModel):
-    agent: str
+    agent: str | None = None
+    """The agent whose connection names the tool; with Spaces On, not needed to change or
+    clear a rule already set."""
     tool: str
     rule: Literal["allow", "ask", "deny"] | None
     scope: Literal["chat", "chat_and_routines"] = "chat"
@@ -434,12 +440,24 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
         tenant_id, platform = caller.person.tenant_id, row.platform
         listed = await agents(caller)
         by_id = {a.id: a.name for a in listed}
+        home: rule_settings.RuleHome | None = None
+        unread: str | None = None
+        try:
+            home = await rule_settings.room_home(
+                runtime.sessionmaker, tenant_id=tenant_id, platform=platform, channel_id=channel_id
+            )
+        except rule_settings.RuleChangeRefused as exc:
+            unread = str(exc)
         async with runtime.sessionmaker() as db:
             tenant = await get_tenant(db, tenant_id)
             skills = await list_channel_skills(
                 db, tenant_id=tenant_id, platform=platform, channel_id=channel_id
             )
-            rules = await tool_rules.list_rules(db, tenant_id=tenant_id, channel_id=channel_id)
+            rules = (
+                await rule_settings.listed(db, home, channel_id=channel_id)
+                if home is not None
+                else []
+            )
             pin = await provider_pin(
                 db, tenant_id=tenant_id, platform=platform, channel_id=channel_id
             )
@@ -494,11 +512,12 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
         person_name = {k: v.display_name or v.handle for k, v in people.items()}
         if not is_admin(caller.role):
             routines = await member_routines(caller, routines)
+        by_space = home is not None and home.by_space
         refs = await agent_refs(
             runtime,
             caller,
             [
-                *(r.agent_name for r in rules),
+                *(r.agent_name for r in rules if not by_space),
                 *(r.agent_name for r, _ in routines),
                 *(t.value for t in threads if t.kind == "handoff"),
             ],
@@ -509,10 +528,15 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
             approvals=approvals,
             skills=[SkillJson(skill_id=s.skill_id, name=s.name) for s in skills],
             tool_rules=ToolRulesJson(
-                editable=tool_safety() and is_admin(caller.role),
+                editable=tool_safety()
+                and is_admin(caller.role)
+                and home is not None
+                and home.held is None,
+                applies_to=home.applies_to if home is not None else None,
+                held=unread or (str(home.held) if home is not None and home.held else None),
                 rules=[
                     ToolRuleJson(
-                        agent=r.agent_name,
+                        agent=None if by_space else r.agent_name,
                         tool=r.tool_key,
                         server_name=split_tool(r.tool_key)[0],
                         tool_label=split_tool(r.tool_key)[1],
@@ -642,13 +666,14 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
         caller: ChannelAdmin, channel_id: str, body: ToolRuleChange
     ) -> ChangeResultJson:
         platform = await platform_row(caller, channel_id)
-        agent = await agent_named(caller, body.agent)
+        agent = await agent_named(caller, body.agent) if body.agent else None
         with channel_refusals():
             await set_tool_rule(
                 runtime.sessionmaker,
                 actor_of(caller, channel_id, platform, "tool_rule"),
                 tool_safety=tool_safety(),
                 channel_id=channel_id,
+                platform=platform,
                 agent=agent,
                 tool_key=body.tool,
                 rule=body.rule,

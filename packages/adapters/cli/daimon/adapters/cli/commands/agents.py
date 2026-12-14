@@ -35,7 +35,7 @@ from daimon.adapters.cli.tenant import (
     resolve_tenant_display,
     resolve_tenant_override,
 )
-from daimon.core import channel_backend
+from daimon.core import channel_backend, rule_settings
 from daimon.core.agent_convert import (
     convert_agent_to_anthropic,
     convert_agent_to_daimon,
@@ -137,6 +137,35 @@ async def _tool_rule_target(
     return tenant_id, agent, url, str(principal.id)
 
 
+async def _rule_home(
+    rt: CliRuntime, tenant_id: uuid.UUID, agent_id: str, channel: str | None
+) -> rule_settings.RuleHome:
+    """Where the rules named are: the agent's below Spaces On; On, its page's Space, or the
+    channel's own Space (`daimon.core.rule_settings`)."""
+    try:
+        if channel is None:
+            return await rule_settings.agent_home(
+                rt.sessionmaker, tenant_id=tenant_id, ma_agent_id=agent_id
+            )
+        return await rule_settings.room_home(
+            rt.sessionmaker, tenant_id=tenant_id, platform=None, channel_id=channel
+        )
+    except rule_settings.RuleChangeRefused as exc:
+        raise StoreError(str(exc)) from exc
+
+
+def _print_home(console: Console, home: rule_settings.RuleHome) -> None:
+    if home.applies_to:
+        console.print(f"Space: {home.applies_to}")
+    if home.held is not None:
+        console.print(f"Read only: {home.held}")
+
+
+def _changeable(home: rule_settings.RuleHome) -> None:
+    if home.held is not None:
+        raise StoreError(str(home.held))
+
+
 @tool_rules_app.command("list")
 def tool_rules_list_command(
     ctx: typer.Context,
@@ -150,10 +179,13 @@ def tool_rules_list_command(
     async def _run() -> None:
         async with build_runtime(load_settings()) as rt:
             tenant_id, agent, _, _ = await _tool_rule_target(rt, ctx.obj, agent_name)
+            home = await _rule_home(rt, tenant_id, agent.id, channel)
             async with rt.sessionmaker() as session:
-                rows = await tool_rules_store.list_rules(
-                    session, tenant_id=tenant_id, agent_id=agent.id, channel_id=channel
+                rows = await rule_settings.listed(
+                    session, home, agent_id=agent.id, channel_id=channel
                 )
+            if not as_json:
+                _print_home(console, home)
             emit_rows(
                 console,
                 rows,
@@ -187,10 +219,12 @@ def tool_rules_set_command(
                 rt, ctx.obj, agent_name, tool_key
             )
             assert url is not None
+            home = await _rule_home(rt, tenant_id, agent.id, channel)
+            _changeable(home)
             async with rt.sessionmaker.begin() as session:
-                row = await tool_rules_store.set_rule(
+                row = await rule_settings.save(
                     session,
-                    tenant_id=tenant_id,
+                    home,
                     agent_id=agent.id,
                     agent_name=agent.name,
                     tool_key=tool_key,
@@ -205,6 +239,7 @@ def tool_rules_set_command(
                 f"{agent_name} {tool_key} channel={channel or 'all'}: "
                 f"{row.rule} ({row.scope}), revision {row.revision}"
             )
+            _print_home(console, home)
             if not rt.settings.tool_safety.agent_rules:
                 console.print("Inactive until DAIMON_TOOL_SAFETY__AGENT_RULES is enabled.")
 
@@ -224,13 +259,11 @@ def tool_rules_clear_command(
     async def _run() -> None:
         async with build_runtime(load_settings()) as rt:
             tenant_id, agent, url, actor = await _tool_rule_target(rt, ctx.obj, agent_name)
+            home = await _rule_home(rt, tenant_id, agent.id, channel)
+            _changeable(home)
             async with rt.sessionmaker.begin() as session:
-                existing = await tool_rules_store.get_rule(
-                    session,
-                    tenant_id=tenant_id,
-                    agent_id=agent.id,
-                    tool_key=tool_key,
-                    channel_id=channel,
+                existing = await rule_settings.current(
+                    session, home, agent_id=agent.id, tool_key=tool_key, channel_id=channel
                 )
                 if existing is not None:
                     url = existing.server_url
@@ -241,9 +274,10 @@ def tool_rules_clear_command(
                     url = next((s.url for s in agent.mcp_servers if s.name == server), None)
                 if url is None:
                     raise StoreError("no stored rule or attached MCP server for that tool")
-                row = await tool_rules_store.clear_rule(
+                row = await rule_settings.save(
                     session,
-                    tenant_id=tenant_id,
+                    home,
+                    rule=None,
                     agent_id=agent.id,
                     agent_name=agent.name,
                     tool_key=tool_key,
@@ -256,6 +290,7 @@ def tool_rules_clear_command(
                 f"{agent_name} {tool_key} channel={channel or 'all'}: cleared, "
                 f"revision {row.revision}"
             )
+            _print_home(console, home)
 
     run_cli(_run(), console=console)
 

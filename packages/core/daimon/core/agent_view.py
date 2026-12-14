@@ -22,7 +22,7 @@ from anthropic.types.beta.beta_managed_agents_anthropic_skill_params import (
     BetaManagedAgentsAnthropicSkillParams,
 )
 from cryptography.fernet import MultiFernet
-from daimon.core import space_reads
+from daimon.core import rule_settings, space_reads
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_editing import (
     BUILTIN_NAMES,
@@ -64,7 +64,6 @@ from daimon.core.stores import (
     agent_backends,
     agent_helpers,
     agent_owners,
-    agent_tool_rules,
     identity,
     platform_names,
     turn_outcomes,
@@ -978,8 +977,12 @@ async def load_agent_facts(
             switch=switch,
         )
         backends = await agent_backends.current_many(session, tenant_id, uuids.values())
-        rules = await agent_tool_rules.list_rules(
-            session, tenant_id=tenant_id, agent_ids=[agent.id for agent in agents]
+        # The rules each page shows: its agent's below On, its Space's On.
+        rules = await rule_settings.page_rules(
+            session,
+            tenant_id=tenant_id,
+            agents={agent.id: agent.name for agent in agents},
+            switch=switch,
         )
         rules_by_agent: dict[str, list[AgentToolRule]] = {}
         for rule in rules:

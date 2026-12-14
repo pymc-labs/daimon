@@ -357,7 +357,8 @@ export function toolRuleChange(
   next: Pick<ToolRule, "agent" | "tool" | "rule"> & { scope?: ToolRule["scope"] },
   rules: ToolRule[],
 ): ToolRuleChange {
-  const prior = rules.find((r) => r.agent === next.agent && r.tool === next.tool)
+  // A rule the room's Space holds has no agent: any agent's tool of that name is it.
+  const prior = rules.find((r) => (r.agent === null || r.agent === next.agent) && r.tool === next.tool)
   return { agent: next.agent, tool: next.tool, rule: next.rule, scope: next.scope ?? prior?.scope, expected_revision: prior?.revision ?? 0 }
 }
 
