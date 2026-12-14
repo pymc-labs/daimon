@@ -21,14 +21,17 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from daimon.core import google_access, google_iam_signer, history_copy
+from daimon.core._models import AgentMcpCredential
 from daimon.core.config import GoogleDelegation, Settings, load_settings
 from daimon.core.google_access import NO_EMAIL, NOT_BOUND, OUTSIDE, NoToken, PersonToken
 from daimon.core.google_iam_signer import METADATA_URL, SCOPES, TOKEN_URL, WRITES, Account
-from daimon.core.stores import external_ids
+from daimon.core.stores import external_ids, space_keys
 from daimon.core.stores.external_ids import EMAIL, IMPORTED, ExternalId
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import ValidationError
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 READER = "people-reader@example-project.iam.gserviceaccount.com"
@@ -356,6 +359,118 @@ async def test_drive_opens_as_the_person_with_the_reader_s_read_only_token(
     assert str(claims["scope"]).split() == list(SCOPES["drive"])
 
 
+async def _connected(
+    session: AsyncSession, tenant: uuid.UUID, values: Mapping[str, object] | None
+) -> None:
+    """The workspace's Drive connection (`history_copy.DRIVE_KEY`), or none."""
+    session.info["crypto_keys"] = (Fernet.generate_key().decode(),)
+    if values is not None:
+        await space_keys.save_copy_key(
+            session, tenant_id=tenant, name=history_copy.DRIVE_KEY, values=values
+        )
+
+
+async def test_the_drive_copy_reads_as_the_named_company_user(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Drive copy's reader (`history_copy.drive_access`): the company user the
+    connection names, as the workspace's reader with the read-only scopes; the all-staff
+    group from the connection; the domains from the operator. The token is in no repr."""
+    google = _Google()
+    tenant, ana = await _person(db_session, "ana@example.com")
+    _serving(monkeypatch, google, **{f"t_{tenant}": _ours(("example.com", "example.org"))})
+    await _connected(db_session, tenant, {"account": str(ana), "group": " Staff@Example.org "})
+    found = await history_copy.drive_access(db_session, tenant)
+    assert isinstance(found, history_copy.DriveAccess)
+    assert (found.token, found.group, found.domains) == (
+        TOKEN,
+        "staff@example.org",
+        ("example.com", "example.org"),
+    )
+    assert TOKEN not in repr(found)
+    [(url, claims)] = google.signed()
+    assert READER in url and claims["sub"] == "ana@example.com"
+    assert str(claims["scope"]).split() == list(SCOPES["drive"])
+    await _connected(db_session, tenant, {"account": str(ana)})
+    no_group = await history_copy.drive_access(db_session, tenant)
+    assert isinstance(no_group, history_copy.DriveAccess) and no_group.group == ""
+
+
+@pytest.mark.parametrize(
+    ("case", "said"),
+    [
+        ("no-binding", "no_access"),
+        ("no-connection", "no_access"),
+        ("group-elsewhere", "sign_in"),
+        ("not-an-account", "sign_in"),
+        ("account-elsewhere", "sign_in"),
+        ("no-tie", "sign_in"),
+        ("refused", "sign_in"),
+        ("outage", None),
+        ("unreadable", None),
+        ("key-another-encryption-key", None),
+        ("key-not-one-object", None),
+        ("key-no-encryption-key", None),
+    ],
+)
+async def test_the_drive_copy_without_a_usable_reader(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, case: str, said: str | None
+) -> None:
+    """No access, so the copy is removed, only without the operator's binding or the
+    workspace's connection. Sign in, so the copy is kept, for a connection that can't be
+    used: a group outside the workspace's domains, no account of this workspace, a user
+    with no company email tie, or a grant Google refuses. Google not answering, the binding
+    unreadable, or a saved connection that can't be opened (another encryption key, not one
+    JSON object, no encryption key set) raises: the worker does nothing of Drive that pass.
+    Google is asked only when the connection is usable."""
+    google = _Google()
+    tenant, ana = await _person(db_session, None if case == "no-tie" else "ana@example.com")
+    _, ben = await _person(db_session, "ben@example.com")
+    _serving(monkeypatch, google, **({} if case == "no-binding" else {f"t_{tenant}": _ours()}))
+    values: dict[str, object] | None = {"account": str(ana), "group": "staff@example.com"}
+    match case:
+        case "no-connection":
+            values = None
+        case "group-elsewhere":
+            values = {"account": str(ana), "group": "staff@elsewhere.example.org"}
+        case "not-an-account":
+            values = {"account": "ana@example.com"}
+        case "account-elsewhere":
+            values = {"account": str(ben)}
+        case "refused":
+            google.exchange = httpx.Response(400, json={"error": "invalid_grant"})
+        case "outage":
+            google.exchange = httpx.Response(503, text="down")
+        case "unreadable":
+            monkeypatch.setattr(google_access, "_operator", [])
+        case _:
+            pass
+    await _connected(db_session, tenant, values)
+    match case:
+        case "key-another-encryption-key":
+            db_session.info["crypto_keys"] = (Fernet.generate_key().decode(),)
+        case "key-not-one-object":
+            (key,) = db_session.info["crypto_keys"]
+            await db_session.execute(
+                update(AgentMcpCredential)
+                .where(AgentMcpCredential.tenant_id == tenant)
+                .values(encrypted_token=Fernet(key).encrypt(b'["a list"]'))
+            )
+        case "key-no-encryption-key":
+            db_session.info["crypto_keys"] = ()
+        case _:
+            pass
+    if said is None:
+        failure = (
+            space_keys.CopyKeyUnreadable if case.startswith("key-") else (NoToken, LookupError)
+        )
+        with pytest.raises(failure):
+            await history_copy.drive_access(db_session, tenant)
+    else:
+        assert await history_copy.drive_access(db_session, tenant) == said
+    assert bool(google.calls) is (case in {"refused", "outage"})
+
+
 def test_the_setting_names_the_reader_s_scopes_as_asked() -> None:
     """The operator setting's text lists exactly the scopes the reader asks for, so the
     domain-wide delegation it describes is the one a read needs."""
@@ -405,15 +520,19 @@ WAYS_IN: dict[str, str] = {
 }
 """`google_access`'s functions that reach the signer, by their exact signature: none takes
 a person's address, an account to act as for a person, or a scope."""
-OTHER_PUBLIC: set[str] = {"bound", "forget", "operator", "use_operator"}
+OTHER_PUBLIC: set[str] = {"bound", "domains", "forget", "operator", "use_operator"}
 """`google_access`'s other public functions, which reach no token."""
-PERSON_TOKEN_CALLERS: set[tuple[str, str]] = {("history_copy.py", "drive_person")}
+PERSON_TOKEN_CALLERS: set[tuple[str, str]] = {
+    ("history_copy.py", "drive_person"),
+    ("history_copy.py", "drive_access"),
+}
 """Who asks for a person's Google token, by file and function."""
 OPERATOR_NAMED: set[str] = {
     "packages/adapters/mcp/daimon/adapters/mcp/tools/history/__init__.py",
+    "packages/adapters/history_sync/daimon/adapters/history_sync/main.py",
 }
 """Where a process names the operator's binding for the seams that take no settings: where
-the history tools that open Drive as the person are added."""
+the history tools that open Drive as the person are added, and the copy worker's start."""
 
 
 def _imports_signer(tree: ast.AST) -> list[int]:
@@ -537,6 +656,6 @@ def test_a_person_s_token_is_asked_only_where_listed_with_constant_uses() -> Non
         if isinstance(node, ast.ImportFrom):
             continue
         assert call is not None, f"{path}: use_operator used, not called"
-        assert ast.unparse(call.args[0]).endswith(".settings.google_delegation"), path
+        assert ast.unparse(call.args[0]).endswith("settings.google_delegation"), path
         named.add(path.relative_to(REPO).as_posix())
     assert named == OPERATOR_NAMED

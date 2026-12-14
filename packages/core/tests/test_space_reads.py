@@ -5997,7 +5997,8 @@ async def test_integration_keys_reach_no_tool_server_read_or_mirror_at_any_switc
 
 
 #: Who may read or write a key the history copy holds (`integration_registry.COPY_KEYS`):
-#: the key home's two entry points only from the copy worker and the meetings webhook, the
+#: the key home's two entry points only from the copy worker, the meetings webhook and the
+#: Drive copy's reader (`history_copy.drive_access`, which the worker alone calls), the
 #: store's only from the key home; no product code saves the workspace's yet. A person's own
 #: is read, renewed and saved only by the recorder sign-in rule, and read for the history
 #: search only by its person seam.
@@ -6005,6 +6006,7 @@ COPY_KEY_CALLERS: dict[str, set[str]] = {
     "copy_key": {
         "daimon.adapters.history_sync.recorder",
         "daimon.adapters.mcp.tools.history.meetings_webhook",
+        "daimon.core.history_copy",
     },
     "replace_copy_key": {"daimon.adapters.history_sync.recorder", "daimon.core.key_home"},
     "read_copy_key": {"daimon.core.key_home"},
@@ -6050,7 +6052,7 @@ async def test_the_copy_key_path_takes_only_the_copy_s_own_keys() -> None:
     from daimon.core.integration_registry import BY_KEY, COPY_KEYS, REGISTRY
     from daimon.core.stores import space_keys
 
-    assert {"meetings"} == COPY_KEYS
+    assert {"meetings", "drive"} == COPY_KEYS
     assert not COPY_KEYS & {i.key for i in REGISTRY} and not COPY_KEYS & BY_KEY.keys()
     assert space_keys.copy_key_target("meetings") == "daimon:integration/meetings"
     with pytest.raises(space_keys.UnknownIntegration):

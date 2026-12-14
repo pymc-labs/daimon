@@ -23,6 +23,7 @@ from daimon.adapters.history_sync.drive_api import DriveApi
 from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import writer_engine
 from daimon.adapters.history_sync.worker import HistorySync
+from daimon.core import google_access
 from daimon.core.config import Settings, load_settings
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.health import start_liveness_responder
@@ -110,6 +111,9 @@ async def _serve(settings: Settings, stop: asyncio.Event) -> int:
     posts_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.posts_timeout_s))
     company_page = CompanyPage(posts_http, version=sync.posts_api_version.strip())
     drive_http = httpx.AsyncClient(timeout=httpx.Timeout(sync.drive_timeout_s))
+    # The Drive reader (`history_copy.drive_access`) acts in Google through the operator's
+    # binding, read from these settings.
+    google_access.use_operator(lambda: settings.google_delegation)
     worker = HistorySync(
         sessions,
         writer,
