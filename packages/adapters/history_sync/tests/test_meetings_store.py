@@ -9,19 +9,30 @@ an erased person's lines never come back.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 import httpx
 import pytest
 from daimon.adapters.history_sync import worker as worker_module
-from daimon.adapters.history_sync.meetings_source import Budget, Result, copy_meetings
+from daimon.adapters.history_sync.meetings_source import (
+    Budget,
+    Result,
+    copy_meetings,
+    recorder_waiting,
+)
 from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import MEETINGS, Writer, meetings_unit
+from daimon.core._models import Tenant
 from daimon.core.history_copy import RECORDER_KEY
 from daimon.core.stores import history as history_store
 from daimon.core.stores import space_keys
+from daimon.core.stores.domain import TenantRow
+from daimon.testing.factories import make_account
 from sqlalchemy import text
+from structlog.testing import capture_logs
 
 from . import test_history_sync as chat
 from .test_history_sync import World
@@ -305,7 +316,14 @@ class _Recording:
         return len(self.fake.calls) + len(self.fake.tokens) + len(self.tokens)
 
 
-async def _recording(world: World, monkeypatch: pytest.MonkeyPatch) -> _Recording:
+async def _recording(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    person: Callable[[httpx.Request], httpx.Response] | None = None,
+) -> _Recording:
+    """`person` answers the renewal of a person's own sign-in (its refresh token starts
+    `person-r`), when given."""
+
     async def held(*_args: Any) -> frozenset[str]:
         return frozenset({HELD})
 
@@ -316,6 +334,8 @@ async def _recording(world: World, monkeypatch: pytest.MonkeyPatch) -> _Recordin
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/token":
             tokens.append(request)
+            if person is not None and b"person-r" in request.content:
+                return person(request)
             return httpx.Response(200, json={"access_token": "new-a", "expires_in": 900})
         return fake.handler(request)
 
@@ -383,3 +403,159 @@ async def test_meetings_are_removed_at_off_whatever_the_chat_copy_does(
     world.connections.clear()
     await worker.pass_once()
     assert world.connections == [] and rec.calls() == before
+
+
+async def test_a_person_s_own_sign_in_is_kept_alive_only_while_history_search_copies(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each pass renews a person's own recorder sign-in when it is due, while
+    `history_search` is Report only or On; at Off, or with the recorder not set up, nothing
+    is sent for it."""
+    rec = await _recording(world, monkeypatch)
+    async with world.sessions.begin() as s:
+        tenant = await s.get(Tenant, world.tenant_id)
+        assert tenant is not None
+        account = await make_account(s, tenant=TenantRow.model_validate(tenant))
+        await space_keys.save_person_copy_key(
+            s,
+            tenant_id=world.tenant_id,
+            account_id=account.id,
+            name=RECORDER_KEY,
+            access_token="person-a",
+            refresh_token="person-r",
+            client_id="client-1",
+            token_endpoint="https://signin.bluedothq.com/token",
+            expires_at=NOW + timedelta(seconds=30),
+        )
+    await world.switch("history_search", "off")
+    await world.worker(at=NOW, recorder=rec.recorders).pass_once()
+    await world.worker(at=NOW).pass_once()
+    assert not [r for r in rec.tokens if b"person-r" in r.content]
+
+    await world.switch("history_search", "shadow")
+    await world.worker(at=NOW, recorder=rec.recorders).pass_once()
+    sent = [r for r in rec.tokens if b"person-r" in r.content]
+    assert len(sent) == 1 and sent[0].url.host == "signin.bluedothq.com"
+    await world.worker(at=NOW, recorder=rec.recorders).pass_once()
+    assert len([r for r in rec.tokens if b"person-r" in r.content]) == 1, "fresh now"
+
+
+async def _signed_in(world: World, *ends: timedelta) -> None:
+    """A person with their own sign-in per end, its refresh token `person-r<n>`, ending at
+    `NOW + end`: long before the database's now, so each is due."""
+    async with world.sessions.begin() as s:
+        tenant = await s.get(Tenant, world.tenant_id)
+        assert tenant is not None
+        for n, end in enumerate(ends):
+            account = await make_account(s, tenant=TenantRow.model_validate(tenant))
+            await space_keys.save_person_copy_key(
+                s,
+                tenant_id=world.tenant_id,
+                account_id=account.id,
+                name=RECORDER_KEY,
+                access_token=f"person-a{n}",
+                refresh_token=f"person-r{n}",
+                client_id="client-1",
+                token_endpoint="https://signin.bluedothq.com/token",
+                expires_at=NOW + end,
+            )
+
+
+def _renewed(rec: _Recording) -> list[str]:
+    """The people's refresh tokens sent, in order."""
+    return [
+        part.split("=", 1)[1]
+        for r in rec.tokens
+        for part in r.content.decode().split("&")
+        if part.startswith("refresh_token=person-r")
+    ]
+
+
+async def test_the_keep_alive_takes_a_bounded_batch_soonest_end_first_and_goes_on_next_pass(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pass renews at most its batch of people, the sign-in ending soonest first, and
+    starts none once its time is spent; a renewed one's end moves on, so the people not
+    reached come first on the next pass."""
+    rec = await _recording(world, monkeypatch)
+    await _signed_in(world, *(timedelta(minutes=m) for m in (4, 0, 3, 1, 2)))
+    await world.switch("history_search", "shadow")
+    ticks = [0.0]
+    real = rec.recorders.keep_alive
+
+    async def slow(tenant_id: Any, account_id: Any) -> Any:
+        ticks[0] += 20.0  # each renewal takes 20 s of the pass's time
+        return await real(tenant_id, account_id)
+
+    monkeypatch.setattr(rec.recorders, "keep_alive", slow)
+
+    def worker(**kw: Any) -> worker_module.HistorySync:
+        return world.worker(at=NOW, recorder=rec.recorders, elapsed=lambda: ticks[0], **kw)
+
+    await worker(sign_ins=2).pass_once()
+    assert _renewed(rec) == ["person-r1", "person-r3"]
+    with capture_logs() as logs:
+        await worker(sign_in_seconds=30.0).pass_once()
+    assert _renewed(rec)[2:] == ["person-r4", "person-r2"], "the time ran out at the third"
+    (kept,) = [e for e in logs if e["event"] == "history_sync.sign_ins_kept"]
+    assert (kept["fresh"], kept["left"]) == (2, 3), "two renewed, three left for later"
+    await worker().pass_once()
+    assert _renewed(rec)[4:] == ["person-r0"]
+
+
+async def test_people_whose_renewal_fails_never_hold_the_others_back(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each person a pass starts counts as tried in the round, whatever came of it: after a
+    whole batch whose renewals fail, the next pass takes the person after them, not that
+    batch again. Once everyone has been tried, a new round starts from the soonest end."""
+
+    def two_fail(request: httpx.Request) -> httpx.Response:
+        if b"person-r2" not in request.content:
+            return httpx.Response(500)
+        return httpx.Response(200, json={"access_token": "person-new", "expires_in": 900})
+
+    rec = await _recording(world, monkeypatch, person=two_fail)
+    await _signed_in(world, *(timedelta(minutes=m) for m in (0, 1, 2)))
+    await world.switch("history_search", "shadow")
+    worker = world.worker(at=NOW, recorder=rec.recorders, sign_ins=2)
+    await worker.pass_once()
+    assert _renewed(rec) == ["person-r0", "person-r1"]
+    await worker.pass_once()
+    assert _renewed(rec)[2:] == ["person-r2"], "the one after the failed batch"
+    with capture_logs() as logs:
+        await worker.pass_once()
+    (kept,) = [e for e in logs if e["event"] == "history_sync.sign_ins_kept"]
+    assert kept.get("busy") == 2, "a new round: the two that failed, their renewals still marked"
+
+
+@pytest.mark.parametrize("asked_by", ["a person's renewal", "the meetings copy"])
+async def test_nothing_is_sent_while_the_recorder_s_asked_wait_lasts(
+    world: World, monkeypatch: pytest.MonkeyPatch, asked_by: str
+) -> None:
+    """The recorder's asked wait is one rule for the workspace: asked for by a person's
+    renewal or by the meetings copy, it is kept, and until it ends neither the copy nor
+    anyone's renewal sends anything to the recorder."""
+
+    def limited(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"retry-after": "120"})
+
+    rec = await _recording(
+        world, monkeypatch, person=limited if asked_by == "a person's renewal" else None
+    )
+    if asked_by == "the meetings copy":
+        rec.fake.limit_after = 0
+    await _signed_in(world, timedelta(0))
+    await world.switch("history_search", "shadow")
+    await world.worker(at=NOW, recorder=rec.recorders).pass_once()
+    sent = _renewed(rec)
+    assert sent == (["person-r0"] if asked_by == "a person's renewal" else [])
+    async with Writer.hold(world.writer, world.tenant_id, MEETINGS, schema=world.schema) as w:
+        assert w is not None
+        assert await recorder_waiting(w, lambda: NOW) == NOW + timedelta(seconds=120)
+
+    before = rec.calls()
+    await world.worker(at=NOW + timedelta(seconds=119), recorder=rec.recorders).pass_once()
+    assert rec.calls() == before, "nothing during the wait"
+    await world.worker(at=NOW + timedelta(seconds=121), recorder=rec.recorders).pass_once()
+    assert rec.calls() > before

@@ -15,6 +15,8 @@ Drive pass the Drive folders its Spaces hold (`drive_source.copy_drive`), each o
 only while `history_search` is Report only or On
 (`history_copy.sources_wanted`), whether or not a chat copy is kept; otherwise each removes
 what is left of its copy and never calls its source. A personal recording is never read.
+Under the same switch, each person's own sign-in to the recorder is renewed when it is due
+(`recorder_sign_in.keep_alive`), so it does not lapse between their searches.
 When the recorder, LinkedIn or Drive asks to wait, nothing calls it for that workspace until
 then: the time is kept in the store, so a restart or another worker waits too.
 
@@ -49,11 +51,15 @@ from daimon.adapters.history_sync.drive_source import copy_drive, drop_unheld
 from daimon.adapters.history_sync.meaning import embed_windows
 from daimon.adapters.history_sync.meetings_source import Budget as MeetingsBudget
 from daimon.adapters.history_sync.meetings_source import Result as MeetingsResult
-from daimon.adapters.history_sync.meetings_source import copy_meetings
+from daimon.adapters.history_sync.meetings_source import (
+    copy_meetings,
+    recorder_asked_to_wait,
+    recorder_waiting,
+)
 from daimon.adapters.history_sync.posts_source import Budget as PostsBudget
 from daimon.adapters.history_sync.posts_source import Result as PostsResult
 from daimon.adapters.history_sync.posts_source import copy_posts, page_recheck, page_renewal
-from daimon.adapters.history_sync.recorder import Recorders
+from daimon.adapters.history_sync.recorder import RateLimited, Recorders
 from daimon.adapters.history_sync.store import DRIVE, MEETINGS, POSTS, SCHEMA, Vectors, Writer
 from daimon.core.history_copy import (
     DriveAccess,
@@ -80,6 +86,13 @@ PageKeyRead = Callable[[AsyncSession, uuid.UUID], Awaitable[PageKey | PageKeyMis
 """The workspace's one company page key (`history_copy.company_page_key`)."""
 DriveAccessRead = Callable[[AsyncSession, uuid.UUID], Awaitable[DriveAccess | DriveAccessMissing]]
 """The workspace's one Drive reader (`history_copy.drive_access`)."""
+
+
+SIGN_INS_PER_PASS = 20
+"""The most people whose own recorder sign-in one pass keeps alive, per workspace."""
+SIGN_IN_SECONDS_PER_PASS = 30.0
+"""After this long, a pass starts no other person's renewal in the workspace (one under way
+ends within its own timeout, `recorder_sign_in.PERSON_RENEW_SECONDS`)."""
 
 
 def _now() -> datetime:
@@ -116,8 +129,11 @@ class HistorySync:
         embed_batch: int = 100,
         embed_cap: int = 0,
         embed_seconds: float = 120.0,
+        sign_ins: int = SIGN_INS_PER_PASS,
+        sign_in_seconds: float = SIGN_IN_SECONDS_PER_PASS,
         schema: str = SCHEMA,
         clock: Callable[[], datetime] = _now,
+        elapsed: Callable[[], float] | None = None,
     ) -> None:
         self._sessions = sessions
         self._writer = writer_engine
@@ -142,8 +158,11 @@ class HistorySync:
         self._embed_batch = embed_batch
         self._embed_cap = embed_cap
         self._embed_seconds = embed_seconds
+        self._sign_ins_per_pass = sign_ins
+        self._sign_in_seconds = sign_in_seconds
         self._schema = schema
         self._clock = clock
+        self._elapsed = elapsed
         # Per workspace, the unit its last pass did not reach, where the next one starts.
         self._resume: dict[uuid.UUID, str] = {}
         # Workspaces with no collection to copy whose last meetings pass found nothing of
@@ -155,6 +174,9 @@ class HistorySync:
         # Per workspace, the folders and the reader read's answer with no reader at which its
         # last Drive pass found nothing to change: no pass runs while both stay the same.
         self._drive_idle: dict[uuid.UUID, tuple[frozenset[str], DriveAccessMissing]] = {}
+        # Per workspace, the people whose own recorder sign-in the keep-alive has tried in
+        # this round, whatever came of it: later passes take the others first.
+        self._sign_ins_tried: dict[uuid.UUID, set[uuid.UUID]] = {}
 
     async def run(self, *, interval_s: float) -> None:
         """Copy passes, and beside them meaning passes, each `interval_s` apart, until told
@@ -252,6 +274,7 @@ class HistorySync:
                 return
             for source, step in (
                 (MEETINGS, self._meetings),
+                (MEETINGS, self._sign_ins),
                 (POSTS, self._posts),
                 (DRIVE, self._drive_folders),
             ):
@@ -296,6 +319,60 @@ class HistorySync:
         result = await self._copy_meetings(tenant, held)
         if result is not None and result.idle:
             self._meetings_clear.add(tenant.id)
+
+    async def _sign_ins(self, tenant: TenantRow) -> None:
+        """Keep people's own sign-ins to the recorder alive, while `history_search` is Report
+        only or On (the copy's pre-fill runs then too) and the recorder is set up: one renewed
+        when it is due, so it does not lapse between their searches
+        (`recorder_sign_in.keep_alive`).
+
+        The people are taken in rounds. A pass takes at most `sign_ins` people not yet tried
+        in the round, the one whose token ends soonest first, and starts none after
+        `sign_in_seconds`. Each one started counts as tried, whatever came of it, so a person
+        whose renewal fails, or whose saved sign-in cannot be opened (left stored, and logged
+        as `space_keys.unreadable`), never holds the others back: those not reached come
+        first on the next pass. Once everyone has been tried, a new round begins. Each is read again
+        at its turn, so one removed or erased since the list was read is left alone. Nothing
+        is sent while the recorder's asked wait lasts (`meetings_source.recorder_waiting`, the
+        copy's one rule), and a wait it asks for here is kept for both. Under the meetings
+        lock, as the copy's writes."""
+        if self._recorder is None:
+            return
+        async with self._sessions() as session:
+            if not await sources_wanted(session, tenant.id, tenant.platform):
+                return
+        elapsed = self._elapsed or asyncio.get_running_loop().time
+        async with Writer.hold(self._writer, tenant.id, MEETINGS, schema=self._schema) as writer:
+            if writer is None:
+                log.info("history_sync.busy", tenant_id=str(tenant.id), source="sign_ins")
+                return
+            if await recorder_waiting(writer, self._clock) is not None:
+                return
+            deadline = elapsed() + self._sign_in_seconds
+            kept: dict[str, int] = {}
+            tried = self._sign_ins_tried.setdefault(tenant.id, set())
+            people = await self._recorder.people(
+                tenant.id, limit=self._sign_ins_per_pass, skip=tried
+            )
+            if not people and tried:
+                tried.clear()  # everyone was tried: a new round
+                people = await self._recorder.people(tenant.id, limit=self._sign_ins_per_pass)
+            for account in people:
+                if self._stop.is_set() or elapsed() >= deadline:
+                    kept["left"] = kept.get("left", 0) + 1
+                    continue
+                tried.add(account)
+                try:
+                    outcome: str = await self._recorder.keep_alive(tenant.id, account)
+                except RateLimited as err:
+                    tried.discard(account)  # the recorder asked to wait: not their turn yet
+                    await recorder_asked_to_wait(writer, err.retry_after, self._clock)
+                    outcome = "rate_limited"
+                kept[outcome] = kept.get(outcome, 0) + 1
+                if outcome == "rate_limited":
+                    break
+        if kept:
+            log.info("history_sync.sign_ins_kept", tenant_id=str(tenant.id), **kept)
 
     async def _posts(self, tenant: TenantRow) -> None:
         """The posts pass, whatever the chat copy does: the company page's posts are copied

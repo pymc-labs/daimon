@@ -40,6 +40,7 @@ from daimon.adapters.history_sync.store import DropWhy, Meeting, Stored, Writer,
 from daimon.core import key_home
 from daimon.core.history_copy import RECORDER_KEY
 from daimon.core.key_home import NoKey, SavedKey
+from daimon.core.recorder_sign_in import token_until
 from daimon.core.stores import space_keys
 from daimon.core.stores.tenants import delete_tenant
 from daimon.testing.factories import make_tenant
@@ -773,7 +774,7 @@ def sign_in(
         return await answer if asyncio.iscoroutine(answer) else answer
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    return SignIn(home.sessions, home.tenant_id, http, timeout_s=5.0, clock=now), seen
+    return SignIn(home.sessions, home.tenant_id, http, timeout_s=5.0, clock=now, now=now), seen
 
 
 def saved(access: str, refresh: str, minutes: float) -> dict[str, Any]:
@@ -799,12 +800,10 @@ def mark(at: datetime, *, retry: bool = False) -> dict[str, Any]:
 
 
 async def test_a_token_far_from_its_end_is_used_as_saved() -> None:
-    signin = SignIn.__new__(SignIn)
-    signin.clock = clock
     values = saved("old-a", "old-r", 10)
-    assert signin._usable(values) == "old-a"  # type: ignore[attr-defined]
-    values["expires_at"] = (NOW + timedelta(seconds=30)).isoformat()
-    assert signin._usable(values) is None  # type: ignore[attr-defined]
+    ends = datetime.fromisoformat(values["expires_at"])
+    assert token_until(values["access_token"], ends, NOW) == "old-a"
+    assert token_until("old-a", NOW + timedelta(seconds=30), NOW) is None
 
 
 async def test_a_token_near_expiry_is_renewed_and_saved_before_it_is_used(

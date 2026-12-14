@@ -11,6 +11,7 @@ no history tool and refuse each call before any of its code runs. What is read w
 from __future__ import annotations
 
 import ast
+import asyncio
 import datetime as dt
 import json
 import typing
@@ -31,7 +32,7 @@ from daimon.core import history_search, private_answer
 from daimon.core.call_place import CallPlace
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.features.tool_gate import gated_tools
-from daimon.core.history_copy import PersonDrive, PersonRecorder
+from daimon.core.history_copy import RECORDER_KEY, PersonDrive, PersonRecorder
 from daimon.core.history_search import (
     Asking,
     Filters,
@@ -43,12 +44,14 @@ from daimon.core.history_search import (
     RoomCopy,
 )
 from daimon.core.private_answer import Withheld
-from daimon.core.recorder_api import RECORDER_URL
+from daimon.core.recorder_api import RECORDER_URL, RenewalBusy
 from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
+from daimon.core.stores import space_keys
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.platform_names import KnownName
-from daimon.testing.factories import make_tenant
+from daimon.core.stores.tenants import delete_tenant
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.recorder_tools import refused_arguments
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -56,7 +59,7 @@ from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.tools import FunctionTool, Tool
 from pydantic import HttpUrl, PostgresDsn, SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 PACK = Path(history.__file__).parent
 SERVER, ROOM, THREAD = "700000000000000001", "720000000000000001", "720000000000000004"
@@ -712,6 +715,152 @@ async def test_a_person_s_recorder_token_goes_to_the_recorder_s_https_endpoint_a
     monkeypatch.setattr(_host, "RECORDER_URL", address)
     assert not await _host.RecorderMeetings(client, clock=lambda: SENT)(SIGNED, "meeting-0001")
     assert seen == []
+
+
+class _Renewing:
+    """Stands in for a person's saved sign-in (`recorder_sign_in.person_sign_in`): counts
+    each renewal started and each `access`, answers after `gate` opens."""
+
+    def __init__(self, answer: str | Exception = "renewed-token-0123456789") -> None:
+        self.answer = answer
+        self.started: list[dict[str, Any]] = []
+        self.asked: list[str | None] = []
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.done = False
+
+    def __call__(self, *args: Any, **kwargs: Any) -> _Renewing:
+        self.started.append({"args": args, "until": kwargs["wait_until"]()})
+        return self
+
+    async def access(self, *, stale: str | None = None) -> str:
+        self.asked.append(stale)
+        await self.gate.wait()
+        self.done = True
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+OWNED = replace(
+    SIGNED,
+    expires_at=SENT + dt.timedelta(seconds=30),
+    tenant_id=uuid.uuid4(),
+    account_id=uuid.uuid4(),
+)
+"""A saved token of the person's that is due: under a minute left."""
+
+
+def _opened_thrice() -> tuple[httpx.Response, ...]:
+    return tuple(r for _ in range(3) for r in _session(_called({"structuredContent": MEETING})))
+
+
+async def test_a_saved_token_is_had_once_for_all_of_a_call_s_checks_within_its_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three meetings checked at once: the saved sign-in is asked once for its token, within
+    the call's budget, and never told the saved token is stale (only the database's clock
+    says whether it is due); every check sends the token it gave. A token with no saved
+    sign-in behind it is used as it is."""
+    renewing = _Renewing()
+    monkeypatch.setattr(_host, "person_sign_in", renewing)
+    seen, client = _recorder(*_opened_thrice())
+    sessions = cast(async_sessionmaker[AsyncSession], object())
+    budget = dt.timedelta(seconds=3)
+    opens = _host.RecorderMeetings(client, sessions=sessions, budget=budget, clock=lambda: SENT)
+    got = await asyncio.gather(*(opens(OWNED, "meeting-0001") for _ in range(3)))
+    assert got == [True] * 3 and renewing.asked == [None]
+    assert [s["until"] for s in renewing.started] == [SENT + budget]
+    assert renewing.started[0]["args"][1:3] == (OWNED.tenant_id, OWNED.account_id)
+    assert {r.headers["Authorization"] for r in seen} == {"Bearer renewed-token-0123456789"}
+
+    seen, client = _recorder(*_session(_called({"structuredContent": MEETING})))
+    fresh = _host.RecorderMeetings(client, sessions=sessions, clock=lambda: SENT)
+    assert await fresh(replace(OWNED, account_id=None), "meeting-0001")
+    assert len(renewing.started) == 1
+    assert {r.headers["Authorization"] for r in seen} == {f"Bearer {OWNED.token}"}
+
+
+@pytest.mark.parametrize("host", ["an hour slow", "an hour fast"])
+async def test_the_database_s_clock_decides_whether_a_saved_token_is_due_not_the_host_s(
+    db_committing_engine: AsyncEngine, host: str
+) -> None:
+    """The live check on the real saved sign-in, with this host's clock an hour wrong. Slow,
+    it would take a token the database says has ended for fresh: the token is renewed once,
+    and the meeting opens with the renewed one. Fast, it would renew a token the database
+    says is fresh: nothing is sent to the sign-in host, and the saved token opens it."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    ended = host == "an hour slow"
+    saved_token, renewed_token = "saved-token-0123456789", "renewed-token-0123456789"
+    expires = dt.datetime.now(dt.UTC) + dt.timedelta(minutes=-1 if ended else 10)
+    async with sessions.begin() as s:
+        tenant = await make_tenant(s, workspace_id=f"w-{uuid.uuid4().hex[:10]}")
+        account = await make_account(s, tenant=tenant)
+        await space_keys.save_person_copy_key(
+            s,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            name=RECORDER_KEY,
+            access_token=saved_token,
+            refresh_token="saved-refresh",
+            client_id="client-1",
+            token_endpoint="https://signin.bluedothq.com/oauth/token",
+            expires_at=expires,
+        )
+    renewals: list[httpx.Request] = []
+    meeting = list(_session(_called({"structuredContent": MEETING})))
+    calls: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "signin.bluedothq.com":
+            renewals.append(request)
+            answer = {"access_token": renewed_token, "refresh_token": "r2", "expires_in": 900}
+            return httpx.Response(200, json=answer)
+        calls.append(request)
+        return meeting.pop(0)
+
+    skew = dt.timedelta(hours=-1 if ended else 1)
+    person = PersonRecorder(saved_token, expires, "ana@example.test", tenant.id, account.id)
+    try:
+        opens = _host.RecorderMeetings(
+            httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+            sessions=sessions,
+            clock=lambda: dt.datetime.now(dt.UTC) + skew,
+        )
+        assert await opens(person, "meeting-0001")
+        assert len(renewals) == (1 if ended else 0)
+        used = renewed_token if ended else saved_token
+        assert calls and {r.headers["Authorization"] for r in calls} == {f"Bearer {used}"}
+    finally:
+        async with sessions.begin() as s:
+            await delete_tenant(s, tenant_id=tenant.id)
+
+
+async def test_a_renewal_that_fails_opens_nothing_and_one_cut_off_runs_to_its_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A renewal that fails (refused, busy elsewhere past the budget) opens nothing and calls
+    the recorder for nothing. A check cut off by the call's deadline leaves the renewal it
+    started running, so its answer is saved rather than left half done."""
+    sessions = cast(async_sessionmaker[AsyncSession], object())
+    monkeypatch.setattr(_host, "person_sign_in", _Renewing(RenewalBusy("busy")))
+    seen, client = _recorder()
+    opens = _host.RecorderMeetings(client, sessions=sessions, clock=lambda: SENT)
+    assert not await opens(OWNED, "meeting-0001") and seen == []
+
+    slow = _Renewing()
+    slow.gate.clear()
+    monkeypatch.setattr(_host, "person_sign_in", slow)
+    seen, client = _recorder()
+    opens = _host.RecorderMeetings(client, sessions=sessions, clock=lambda: SENT)
+    check = asyncio.ensure_future(opens(OWNED, "meeting-0001"))
+    await asyncio.sleep(0)
+    check.cancel()
+    slow.gate.set()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert check.cancelled() and slow.done and seen == []
+    assert not _host._UNDER_WAY  # pyright: ignore[reportPrivateUsage]
 
 
 # --- Discord as it is now ------------------------------------------------------------------

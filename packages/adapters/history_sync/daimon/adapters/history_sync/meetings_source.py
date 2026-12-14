@@ -220,6 +220,34 @@ class _State:
         except ValueError:
             return None
 
+    def waiting(self, now: datetime) -> datetime | None:
+        """When the wait the recorder asked for ends, while it lasts; else None."""
+        until = self.wait_until()
+        return until if until is not None and now < until else None
+
+    async def asked_to_wait(self, seconds: float, now: datetime) -> None:
+        """Keep the wait the recorder asked for, never shortening one kept before."""
+        until = now + timedelta(seconds=seconds)
+        earlier = self.wait_until()
+        self.marks["wait_until"] = max(until, earlier or until).isoformat()
+        await self.save()
+
+
+async def recorder_waiting(writer: Store, clock: Callable[[], datetime]) -> datetime | None:
+    """When the wait the recorder asked the workspace for ends, while it lasts: the copy
+    worker sends it nothing before then, neither the meetings copy's calls nor the
+    keep-alive's renewals of people's sign-ins. The history tools' live check neither reads
+    nor keeps this wait: a wait asked of it fails that check, nothing more."""
+    return (await _State.load(writer)).waiting(clock())
+
+
+async def recorder_asked_to_wait(
+    writer: Store, seconds: float, clock: Callable[[], datetime]
+) -> None:
+    """Keep the wait the recorder asked for (`RateLimited.retry_after`) for every later call
+    to it from the workspace's copy worker (`recorder_waiting`)."""
+    await (await _State.load(writer)).asked_to_wait(seconds, clock())
+
 
 @dataclass(slots=True)
 class _Pending:
@@ -272,8 +300,8 @@ async def copy_meetings(
                 state.position = {}
                 await state.save()
             return result
-        waiting = state.wait_until()
-        if waiting is not None and clock() < waiting:
+        waiting = state.waiting(clock())
+        if waiting is not None:
             result.waiting_until = waiting
             return result
         if recorder is None:
@@ -283,10 +311,7 @@ async def copy_meetings(
         pass
     except RateLimited as err:
         result.failed, result.retry_after = "rate_limited", err.retry_after
-        until = clock() + timedelta(seconds=err.retry_after)
-        earlier = state.wait_until()
-        state.marks["wait_until"] = max(until, earlier or until).isoformat()
-        await state.save()
+        await state.asked_to_wait(err.retry_after, clock())
     except ReconnectNeeded:
         result.failed = "sign_in"
         await _sign_in(writer, held, clock, state, needed=True)

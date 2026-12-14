@@ -29,6 +29,7 @@ import httpx
 GET_MEETING = "get_meeting"
 LIST_MEETINGS = "list_meetings"
 LIST_COLLECTIONS = "list_collections"
+GET_CURRENT_USER = "get_current_user"
 PAGE_SIZE = 16
 """The most meetings the recorder lists in one page."""
 PROTOCOL = "2025-03-26"
@@ -263,6 +264,16 @@ class Connection:
             tuple(lines),
         )
 
+    async def current_email(self) -> str | None:
+        """The address of the person this session's token belongs to, as the recorder says
+        (`get_current_user`), trimmed and in lower case; None when the answer gives none."""
+        answer = await self._tool(GET_CURRENT_USER, {})
+        for found in (answer.get("email"), _obj(answer.get("user")).get("email")):
+            email = _text(found).strip().lower()
+            if email:
+                return email
+        return None
+
     async def meeting_opens(self, meeting_id: str) -> bool:
         """Whether the recorder opens `meeting_id` to this session's caller now: only its
         documented answer for that meeting counts (`proves_meeting`). `NotFound` when it is
@@ -432,6 +443,7 @@ def _flatten(blocks: object) -> str:
 
 
 __all__ = [
+    "GET_CURRENT_USER",
     "GET_MEETING",
     "LIST_COLLECTIONS",
     "LIST_MEETINGS",
