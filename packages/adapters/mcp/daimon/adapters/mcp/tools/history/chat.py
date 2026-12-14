@@ -382,9 +382,11 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
                 session,
                 tenant_id=ask.place.tenant_id,
                 platform="discord",
-                channel_ids={r.channel for r in rooms if not (r.meetings or r.posts)},
+                channel_ids={r.channel for r in rooms if not (r.meetings or r.posts or r.drive)},
             )
         posts = next((r for r in rooms if r.posts), None)
+        # Drive folders are not listed until a Drive file can be shown
+        # (`history_copy.drive_person`); they are never rooms.
         return StatusAnswer(
             posts=None
             if posts is None or posts.state not in POSTS_STATES
@@ -409,7 +411,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
                     since=None if r.since is None else _time(r.since),
                 )
                 for r in rooms
-                if not (r.meetings or r.posts)
+                if not (r.meetings or r.posts or r.drive)
             ],
         )
 

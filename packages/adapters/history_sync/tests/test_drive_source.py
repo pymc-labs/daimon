@@ -829,12 +829,13 @@ async def test_the_migration_undoes_and_redoes_cleanly(world: World) -> None:
 DRIVE_READ_CALLERS: dict[str, set[str]] = {
     "drive_access": {"daimon.adapters.history_sync.worker"},
     "held_folders": {"daimon.adapters.history_sync.worker"},
+    "drive_person": {"daimon.core.history_search"},
 }
 
 
 def test_only_the_drive_worker_reads_the_drive_reader() -> None:
     """Found from the code: the Drive reader and the held folders are read by the worker
-    alone."""
+    alone, and a person's way into Drive by the history search alone."""
     root = Path(__file__).parents[3]
     found: dict[str, set[str]] = {name: set() for name in DRIVE_READ_CALLERS}
     for path in sorted(root.rglob("daimon/**/*.py")):
