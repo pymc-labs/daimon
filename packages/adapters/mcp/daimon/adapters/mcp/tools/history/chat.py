@@ -386,8 +386,8 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
                 channel_ids={r.channel for r in rooms if not (r.meetings or r.posts or r.drive)},
             )
         posts = next((r for r in rooms if r.posts), None)
-        # Drive folders are not listed until a Drive file can be shown
-        # (`history_copy.drive_person`); they are never rooms.
+        # Drive folders are not listed: no status sentence for Drive has a test that maps it
+        # to what works yet. They are never rooms.
         return StatusAnswer(
             posts=None
             if posts is None or posts.state not in POSTS_STATES

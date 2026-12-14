@@ -79,6 +79,8 @@ may raise when it can't be read."""
 
 _made: list[tuple[httpx.AsyncBaseTransport | None, _Keeper]] = []
 """The process's one token keeper and the transport it was made for."""
+_operator: list[Delegation] = []
+"""Where this process reads the operator's delegation (`use_operator`)."""
 
 
 class NoToken(Exception):
@@ -121,6 +123,22 @@ def bound[T](
     except Exception as failed:  # any failure to read the binding denies
         logger.warning("google.binding_unreadable", binding=what, error=type(failed).__name__)
         return None
+
+
+def use_operator(source: Delegation) -> None:
+    """Name where this process reads the operator's delegation, `Settings.google_delegation`:
+    called at start by each process that acts in Google as a person for a seam whose
+    signature carries no settings (`history_copy.drive_person`, `history_copy.drive_access`).
+    Until then `operator` raises, and every workspace is unbound."""
+    _operator[:] = [source]
+
+
+def operator() -> Mapping[uuid.UUID, GoogleDelegation]:
+    """The operator's delegation by workspace, as this process named it (`use_operator`);
+    raises when it named none, which `bound` reads as no binding."""
+    if not _operator:
+        raise LookupError("this process named no Google delegation")
+    return _operator[0]()
 
 
 class _Keeper(GoogleIamSigner):
@@ -275,6 +293,8 @@ __all__ = [
     "Use",
     "bound",
     "forget",
+    "operator",
     "own_token",
     "person_token",
+    "use_operator",
 ]

@@ -27,16 +27,18 @@ on its own, so a long one is read to its end over several calls.
 
 A Drive file shows only once it has been opened in Drive just now, as the person it is shown
 for, within what the place reaches in the store: a file under a folder a Space opens here
-that is shared with everyone in the workspace, and in the person's own place, a file of any
-copied folder shared with them by name. Before release, the files of the ranked parts the
-place reaches (`drive_pick`) are opened as the person, all at once, under one deadline
-(`Asking.live_budget`, at most `Asking.live_checks` checks); the release takes only the
-files every check opened, and checks what the place reaches again in its own snapshot. A
-failure, a timeout or a person Daimon cannot open Drive as (`history_copy.drive_person`)
-shows no Drive file. In a room the check is made as the person asking, for the files shared
-with everyone, and only while the folder's copy is fresh and the file's sharing was read
-recently (the store's `_drive_may`). No person has a way into Drive yet, so no Drive file is
-shown.
+that is shared with everyone in the workspace, and in the person's own place, as a member of
+a Space whose Drive personal access is on (`Audience.personal_drive`), a file of any copied
+folder shared with them by name. Without it their own place opens only the shared files of
+their Spaces' folders, as a room does (`_drive_pick_own`). Before release, the files of the
+ranked parts the place reaches (`drive_pick`) are opened as the person, all at once, under
+one deadline (`Asking.live_budget`, at most `Asking.live_checks` checks); the release takes
+only the files every check opened, and checks what the place reaches again in its own
+transaction, by the same Drive rule as the selection (`_drive_pick`), on the place's last
+decision. A failure, a timeout or a person Daimon cannot open Drive as
+(`history_copy.drive_person`) shows no Drive file. In a room the check is made as the person
+asking, for the files shared with everyone, and only while the folder's copy is fresh and
+the file's sharing was read recently (the store's `_drive_may`).
 
 A person's own meetings work the same way, in the same check: in their own place, a copied
 meeting the recorder lists them among, from any copied collection, shows only once the
@@ -47,7 +49,9 @@ check, as before. No person has their own recorder sign-in yet, so none shows th
 Where the place may not show everything the person could read in their own place (a DM
 with Daimon), the answer says that something was held back (`Found.held_back`), never what
 or how much. For Drive that is said only when a file the person's own place finds, and this
-place does not, opened in Drive as the person in the same live check; for a person's own
+place does not, opened in Drive as the person in the same live check, and never for a
+person whose own place has no Drive personal access, asked again after the check; for a
+person's own
 meeting, when the recorder opened it as them in that check. A meeting of a collection the
 person's own Spaces hold and this place's do not needs no check.
 """
@@ -450,7 +454,15 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
             found_meetings = [(str(row.meeting), bool(row.live)) for row in rows]
             held_back = any(not live for _, live in found_meetings)
             withheld = [MEETING_OPENED + m for m, live in found_meetings if live]
-        if own is not None and not held_back and room is None and filters.author is None:
+        # The store's own-place reach counts files shared by name; without Drive personal
+        # access the person's own place does not show them, so no Drive file makes a notice.
+        if (
+            own is not None
+            and own.personal_drive
+            and not held_back
+            and room is None
+            and filters.author is None
+        ):
             rows = await conn.execute(
                 text(
                     f"SELECT file FROM {ask.schema}.drive_withheld(CAST(:t AS uuid), :q, :since,"
@@ -682,7 +694,7 @@ async def _release(
     through = last if page is not None and not by_id else None
     ids = [c.id for c in candidates] if by_id else None
     asked = checked.asked or bool(opened)
-    held_back = not opened.isdisjoint(withheld)
+    behind = opened.intersection(withheld)
     opened = opened.difference(withheld)  # never released here
     decision = await place_decision(ask.sessions, ask.place) if asked else first
     busy = False
@@ -703,13 +715,30 @@ async def _release(
         except _MovedOn as moved:
             decision, busy = moved.decision, False
             continue
+        except _Narrowed as narrowed:
+            opened -= narrowed.files
+            continue
         except _Busy:
             busy = True
             await _pause()
             decision = await place_decision(ask.sessions, ask.place)
             continue
+        held_back = await _held_back(ask, behind)
         return replace(found, more_after=last if more else None, held_back=held_back)
     raise Busy if busy else PlaceUnknown
+
+
+async def _held_back(ask: Asking, behind: set[str]) -> bool:
+    """Whether the answer says something was held back, for the `withheld` items the live
+    check opened: a meeting the recorder opened as the person, or a Drive file Drive opened
+    as them while their own place still has Drive personal access, decided again now (it
+    may have ended during the check). The two never depend on each other."""
+    if any(item.startswith(MEETING_OPENED) for item in behind):
+        return True
+    if not behind:
+        return False
+    own = await _own_audience(ask)
+    return own is not None and own.personal_drive
 
 
 _ATTEMPTS: Final = 3
@@ -732,6 +761,14 @@ class Busy(Exception):
 class _MovedOn(Exception):
     def __init__(self, decision: PlaceDecision) -> None:
         self.decision = decision
+
+
+class _Narrowed(Exception):
+    """The release took Drive files its decision's Drive rule does not reach (`_drive_pick`);
+    it is undone and tried again without them."""
+
+    def __init__(self, files: set[str]) -> None:
+        self.files = files
 
 
 class _Busy(Exception):
@@ -818,6 +855,13 @@ async def _released(
             if getattr(error.orig, "sqlstate", None) == _LOCKED:
                 raise _Busy from None
             raise
+        # The store's release takes one `own` for Drive and the person's meetings; the Drive
+        # rule is the selection's, checked again here, after the release's locks.
+        taken = {str(row.id) for row in rows if row.origin == "drive"}
+        if taken:
+            reached = {f for _, f in await _drive_pick(conn, ask, windows, audience, people)}
+            if not taken <= reached:
+                raise _Narrowed(taken - reached)  # leaving the transaction undoes the release
         async with ask.sessions() as fence:
             try:
                 await lock_policy_writes_shared(fence, tenant_id=tenant)
@@ -864,6 +908,7 @@ def _basis(decision: PlaceDecision) -> tuple[object, ...]:
         tuple(_meetings(audience)),
         tuple(_folders(audience)),
         audience.own,
+        _drive_pick_own(audience),
         decision.policy_rev,
         decision.facts_generation,
     )
@@ -980,6 +1025,40 @@ def _drive_where(audience: Audience, people: _People) -> dict[str, Any]:
     return {"folders": _folders(audience), "people": list(people.keys), "own": audience.own}
 
 
+def _drive_pick_own(audience: Audience) -> bool:
+    """Whether a place's Drive rule reaches the files the store reaches only as the person's
+    own (shared with them by name): in their own place, with Drive personal access.
+    Otherwise it reaches only the shared files of the folders the place's Spaces open, under
+    a room's rule. The person's own meetings keep `Audience.own`."""
+    return audience.own and audience.personal_drive
+
+
+async def _drive_pick(
+    conn: AsyncConnection,
+    ask: Asking,
+    parts: Sequence[uuid.UUID],
+    audience: Audience,
+    people: _People,
+) -> list[tuple[uuid.UUID, str]]:
+    """The Drive rule, one for the selection and the release: the files of `parts` that
+    `audience` reaches for `people` (`drive_pick`, with `_drive_pick_own`), in the parts'
+    order, as (part, file)."""
+    rows = await conn.execute(
+        text(
+            f"SELECT part_id, file FROM {ask.schema}.drive_pick(CAST(:t AS uuid),"
+            " CAST(:parts AS uuid[]), CAST(:folders AS text[]), CAST(:people AS text[]), :own)"
+        ),
+        {
+            "t": ask.place.tenant_id,
+            "parts": list(parts),
+            "folders": _folders(audience),
+            "people": list(people.keys),
+            "own": _drive_pick_own(audience),
+        },
+    )
+    return [(row.part_id, str(row.file)) for row in rows]
+
+
 async def _people(ask: Asking) -> _People:
     """The person asking, as Drive and the meeting recorder know them, when Daimon can open
     either as them; else no one, and neither shows anything of theirs. Asked only for what
@@ -1036,16 +1115,8 @@ async def _open_live(
         async with ask.connect() as conn:
             await _scope(conn, ask.place.tenant_id)
             if ask.drive is not None and people.ways:
-                rows = await conn.execute(
-                    text(
-                        f"SELECT part_id, file FROM {ask.schema}.drive_pick(CAST(:t AS uuid),"
-                        " CAST(:parts AS uuid[]), CAST(:folders AS text[]),"
-                        " CAST(:people AS text[]), :own)"
-                    ),
-                    params,
-                )
-                for row in rows:
-                    picked.setdefault(row.part_id, []).append(str(row.file))
+                for part, file in await _drive_pick(conn, ask, windows, first.audience, people):
+                    picked.setdefault(part, []).append(file)
             if ask.recorder is not None and people.recorder:
                 rows = await conn.execute(
                     text(

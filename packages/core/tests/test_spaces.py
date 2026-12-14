@@ -254,17 +254,22 @@ def test_a_pinned_room_uses_its_own_space_and_fails_closed_on_any_other_viewer()
 
 
 def test_a_private_place_uses_every_member_space_without_repositories() -> None:
+    """Drive files shared with a person by name may show only in their private place, as a
+    member of a Space whose `drive.personal_access` is on; never in a room."""
     dual = ask(TEAM, "dual")
     assert (dual.place, dual.spaces, dual.own) == ("private", ("acme", "globex"), True)
+    assert not dual.personal_drive, "no Space of theirs has Drive personal access"
     assert dual.shares == (Share("meetings", "m-acme", "acme"),)
     # The same answer on every private path; pinned rooms stay out of private chat.
     for path in PRIVATE_PATHS:
         assert decide(TEAM, Call(path, "dual")) == dual
         alice = decide(TEAM, Call(path, "alice"))
-        assert alice.spaces == ("team",)
+        assert (alice.spaces, alice.personal_drive) == (("team",), True)
         assert all(not s.kind.startswith("repository") for s in alice.shares)
         assert not {key(ACME_ROOM), key(GLOBEX_ROOM), key(EXCLUDED)} & set(alice.chat_rooms)
     assert ask(TEAM, "alumnus").spaces == ()
+    in_room = ask(TEAM, "alice", GENERAL)
+    assert (in_room.spaces, in_room.personal_drive) == (("team",), False), "never in a room"
     standing = spaces.asker_standing(TEAM, "dual")
     assert (standing.spaces, standing.pinned_rooms) == (
         ("acme", "globex"),

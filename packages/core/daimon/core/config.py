@@ -3766,8 +3766,10 @@ class Settings(BaseSettings):
             "may act as. Daimon acts for a person only through their workspace's accounts, "
             "and only when the company email it holds for them is in one of its domains. A "
             "domain belongs to one workspace only. Daimon's own Google identity needs the "
-            "Service Account Token Creator role on both accounts, and each account needs "
-            "domain-wide delegation for its scopes. Set DAIMON_GOOGLE_DELEGATION to a JSON "
+            "Service Account Token Creator role on each account. The reader needs domain-wide "
+            "delegation of the read-only scopes drive.readonly, drive.activity.readonly, "
+            "documents.readonly, presentations.readonly and spreadsheets.readonly. Set "
+            "DAIMON_GOOGLE_DELEGATION to a JSON "
             'object, such as {"<tenant UUID>": {"reader": "reader@project.iam.gserviceaccount'
             '.com", "delegate": "delegate@project.iam.gserviceaccount.com", "domains": '
             '["example.com"]}}.'

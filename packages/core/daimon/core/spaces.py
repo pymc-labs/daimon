@@ -11,7 +11,8 @@ Space lists who belongs to it and what it holds:
 - `rooms` (optional): Discord channels pinned to the Space. A Space without rooms holds
   every room that is pinned to no Space and whose viewers all hold its roles.
 - what it holds: `meetings` (recorder collections), `drive` (`folders`, and
-  `personal_access`), `integrations` (the builtin ones, by name), `mcp_servers`,
+  `personal_access`: its members' files shared with them by name, in their private place,
+  `Audience.personal_drive`), `integrations` (the builtin ones, by name), `mcp_servers`,
   `repos_read` and `repos_write` (GitHub repository ids, opened to rooms only) and
   `agent`.
 
@@ -566,6 +567,10 @@ class Audience:
     """Threads (keys) under a room in `chat_rooms` that the room rule leaves out here."""
     open_threads: tuple[str, ...] | None = None
     """With the rule an allow-list: these threads, and no other, are read here."""
+    personal_drive: bool = False
+    """Drive files shared with the person by name, beyond the folders the Spaces open here,
+    may show: only in their private place, as a member of a Space whose
+    `drive.personal_access` is on. Never in a room."""
 
     @property
     def own(self) -> bool:
@@ -1012,6 +1017,7 @@ def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         tuple(dict.fromkeys(s for sp in mine for s in _shares(sp, repos=False))),
         closed,
         through,
+        personal_drive=any(sp.personal_access for sp in mine),
     )
 
 

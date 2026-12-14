@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
 from daimon.adapters.mcp.tools.history import chat, meetings_webhook
+from daimon.core import google_access
 from daimon.core.features.staged import StagedSwitch
 
 if TYPE_CHECKING:
@@ -23,7 +24,9 @@ SWITCH: Final[StagedSwitch] = "history_search"
 
 
 def register_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
-    """Add the pack's tools to the server."""
+    """Add the pack's tools to the server, and name the operator's Google binding for the
+    live Drive check (`history_copy.drive_person`)."""
+    google_access.use_operator(lambda: runtime.settings.google_delegation)
     chat.register(mcp, runtime)
 
 
