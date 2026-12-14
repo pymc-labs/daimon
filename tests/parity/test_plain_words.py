@@ -114,6 +114,21 @@ _ALLOWED_TEXT: dict[tuple[str, str], str] = {
         "packages/adapters/mcp/daimon/adapters/mcp/tools/integrations/spend/__init__.py",
         "Unnamed workspace",
     ): "Anthropic's own name for a group of its API keys",
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/integrations/notion/__init__.py",
+        "Change values of one row",
+    ): "Notion's own name for the space its pages are in, always as Notion workspace",
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/integrations/notion/__init__.py",
+        "Take the Notion workspace",
+    ): "Notion's own name for the space its pages are in, always as Notion workspace",
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/integrations/notion/__init__.py",
+        "Daimon's Notion key is for another Notion workspace",
+    ): "Notion's own name for the space its pages are in, always as Notion workspace",
+    ("packages/core/daimon/core/integration_registry.py", "Notion workspace"): (
+        "Notion's own name for the space its pages are in, a label on Notion's change card"
+    ),
     ("packages/core/daimon/core/_erasure_guards.py", "mux_account_erased(NEW.applied"): (
         "SQL naming a JSON key of a stored usage record; never shown"
     ),

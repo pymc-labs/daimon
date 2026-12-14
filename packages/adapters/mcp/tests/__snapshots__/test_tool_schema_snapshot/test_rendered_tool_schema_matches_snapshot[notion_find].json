@@ -1,0 +1,64 @@
+{
+  "description": [
+    "Find Notion pages and tables shared with Daimon's integration, by words in their",
+    "titles, newest first. Each row is an id, whether it is a page or a table, its title",
+    "and its link. For you, not to pass on: notion_page and notion_rows take a title, so",
+    "call this only to see what exists; for what was said or decided, search the history",
+    "instead. For more, call again with cursor set to next_cursor."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "cursor": {
+        "anyOf": [
+          {
+            "maxLength": 200,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "next_cursor from the answer before."
+      },
+      "kind": {
+        "anyOf": [
+          {
+            "enum": [
+              "page",
+              "table"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only pages, or only tables."
+      },
+      "limit": {
+        "default": 20,
+        "description": "Results to return, 1-100.",
+        "maximum": 100,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "query": {
+        "anyOf": [
+          {
+            "maxLength": 500,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Words to look for in titles; none lists them."
+      }
+    },
+    "type": "object"
+  }
+}

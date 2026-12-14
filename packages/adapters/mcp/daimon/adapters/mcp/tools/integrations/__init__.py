@@ -12,7 +12,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final
 
-from daimon.adapters.mcp.tools.integrations import dub, hubspot, linkedin, mailchimp, spend
+from daimon.adapters.mcp.tools.integrations import (
+    dub,
+    hubspot,
+    linkedin,
+    mailchimp,
+    notion,
+    spend,
+)
 from daimon.core.features.staged import StagedSwitch
 
 if TYPE_CHECKING:
@@ -22,7 +29,7 @@ if TYPE_CHECKING:
 
 SWITCH: Final[StagedSwitch] = "builtin_integrations"
 
-FAMILIES: Final = (dub, mailchimp, spend, linkedin, hubspot)
+FAMILIES: Final = (dub, mailchimp, spend, linkedin, hubspot, notion)
 """Each integration's package, with `register(mcp, runtime)`."""
 
 
