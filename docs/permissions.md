@@ -214,10 +214,10 @@ never an admin's. Its holder sees only the agent-chat tools. Turns are billed
 to, and capped for, that person's account. An admin's key lasts 90 days and an
 owner's 30.
 
-Every request re-checks who made the key: they must still be an admin or own
-that agent. Demoting an admin or removing an owner stops their keys on the next
-request. Leaving the server does not revoke a key, so an admin removes them as
-owner. A session already running keeps its one-hour credential.
+Each request checks that the key's maker is still an admin or owns the agent.
+Demoting an admin or removing an owner stops their keys on the next request; a
+running session keeps its one-hour credential. Leaving the server revokes no
+key; an admin removes them as owner. Archiving the agent revokes its keys.
 
 **Coding keys** on Details lists an agent's live keys, never the token (shown
 once). An owner sees and revokes only their own keys. An admin sees and revokes

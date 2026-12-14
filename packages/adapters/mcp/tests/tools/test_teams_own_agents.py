@@ -193,6 +193,39 @@ async def test_a_teams_own_agent_posts_and_sends_nowhere_else(
     assert len(fake.posts) == 1, "no refused send reaches Teams"
 
 
+async def test_an_own_agent_that_cant_be_found_reads_and_lists_nothing(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A call acting as ROOM's own agent, once the lookup can't find it, reads nothing."""
+    world, runtime, _ = await _world(committing_sessionmaker)
+    key = world.auth(executing="agent_local")
+    held = await load_read_policy(runtime, key, origin_context_id=None)
+    assert not held.allows(OTHER), "found, it is held to ROOM"
+    del world.state.agents["agent_local"]
+
+    gone = await load_read_policy(runtime, key, origin_context_id=None)
+
+    assert not gone.agent.resolved
+    assert not gone.allows(OTHER)
+    assert not gone.lists(OTHER) and not gone.lists(ROOM), "a channel list names nothing"
+    rules_only = TenantAccessPolicy(agent_rules={"local": AgentRule(runs_in=(ROOM,))})
+    assert ChannelReadPolicy(rules_only, agent=gone.agent).withholds_hits, (
+        "a search shows no platform count of hits it withholds"
+    )
+    with pytest.raises(ToolError, match="agent could not be found"):
+        await _teams_get_message_impl(
+            runtime,
+            key,
+            channel_id=f"{OTHER};messageid=1700000000000",
+            message_id="1700000000001",
+            read_policy=gone,
+        )
+    shared = await load_read_policy(
+        runtime, world.auth(executing="agent_shared"), origin_context_id=None
+    )
+    assert shared.allows(OTHER), "an agent that is found still reads open channels"
+
+
 async def test_a_teams_channel_kept_to_its_own_agents_is_read_only_by_them(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:

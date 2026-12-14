@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -25,6 +26,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import mint_agent_mcp_token, token_jti
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
@@ -33,9 +35,10 @@ from daimon.core.stores.access_policy import (
     set_access_policy,
 )
 from daimon.core.stores.agent_memory_stores import get_memory_store_id, insert_memory_store
+from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
@@ -261,9 +264,24 @@ async def test_forget_archived_agent_still_clears_scope_rows_when_the_policy_is_
 async def test_forget_archived_agent_drops_rows_keyed_by_its_id(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """No agents table cascades, so rows keyed by the agent's id go explicitly."""
+    """No agents table cascades, so rows keyed by the agent's id go explicitly, and its
+    keys are revoked: no lookup finds it, so no rule would hold what they read."""
     tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
     agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_doomed")
+    keys: dict[str, uuid.UUID] = {}
+    for name, agent_id in (("doomed", agent_uuid), ("other", uuid.uuid4())):
+        token = await mint_agent_mcp_token(
+            db_session,
+            account_id=account.id,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            label=None,
+            secret=b"s" * 32,
+            now=datetime.now(UTC),
+            purpose="coding",
+        )
+        keys[name] = token_jti(token)
     db_session.add(
         ThreadModelConsent(
             tenant_id=tenant.id,
@@ -282,6 +300,10 @@ async def test_forget_archived_agent_drops_rows_keyed_by_its_id(
     async with db_session_factory() as s:
         left = await s.scalar(select(func.count()).select_from(ThreadModelConsent))
         assert left == 0
+        doomed = await get_mcp_token(s, jti=keys["doomed"])
+        other = await get_mcp_token(s, jti=keys["other"])
+        assert doomed is not None and doomed.revoked_at is not None
+        assert other is not None and other.revoked_at is None, "another agent's key stays"
 
 
 async def test_archiving_a_shared_agent_a_private_channel_picks_is_refused_outside_it(

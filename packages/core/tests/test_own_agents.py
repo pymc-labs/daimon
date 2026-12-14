@@ -14,7 +14,7 @@ from daimon.core.answering_map import (
     SetupThreadRef,
     hide_across_homes,
 )
-from daimon.core.authz import Action, AgentRef, Place, Subject, authorize
+from daimon.core.authz import Action, AgentRef, Place, SessionFacts, Subject, authorize
 from daimon.core.channel_rules import ChannelRuleStatus, channel_rule_status
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.permissions import agent_permissions, channel_permissions
@@ -110,6 +110,30 @@ def test_an_own_agent_never_posts_or_messages_outside() -> None:
     assert reason(Action.POST, "c1") is None
     assert reason(Action.POST, "c2") == "own_agents_only"
     assert reason(Action.DIRECT_MESSAGE, None) == "own_agents_only"
+
+
+@pytest.mark.parametrize("action", [Action.READ_CHANNEL, Action.READ_SESSION])
+def test_an_agent_that_cant_be_found_reads_nothing_while_a_rule_judges_agents(
+    action: Action,
+) -> None:
+    """It may be c1's own, held to c1, so it fails closed as a post does."""
+
+    def reason(policy: TenantAccessPolicy, agent: AgentRef) -> str | None:
+        return authorize(
+            policy,
+            subject=Subject(),
+            action=action,
+            agent=agent,
+            place=Place(channel_id="c2"),
+            session=SessionFacts(owned=True, channel="c2"),
+        ).reason
+
+    assert reason(POLICY, AgentRef.of("local")) == "own_agents_only"
+    assert reason(POLICY, AgentRef.unresolved()) == "agent_unresolved"
+    own_room_only = TenantAccessPolicy(channel_rules={"c1": OWN})
+    assert reason(own_room_only, AgentRef.unresolved()) == "agent_unresolved"
+    assert reason(POLICY, AgentRef.none()) is None, "the operator has no agent to hold"
+    assert reason(TenantAccessPolicy(), AgentRef.unresolved()) is None, "no rule judges agents"
 
 
 def test_binding_refusals_keep_own_agents_in_and_others_out() -> None:

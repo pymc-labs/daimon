@@ -15,7 +15,7 @@ from daimon.core.authz import AgentRef, build_agent_ref
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.ma_resolver import ResolverCache, find_agent_by_derived_uuid_cached
 from daimon.core.mux_backend import resource_scope
-from daimon.core.permissions import any_agent_rules, any_own_readers
+from daimon.core.permissions import needs_executing_agent
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -34,7 +34,7 @@ async def executing_agent_ref(
     which no rule binds; with no agent rule or own-readers rule nothing is looked up. An
     agent that can't be resolved is `AgentRef.unresolved`, which fails closed while agent
     rules exist."""
-    if agent_id is None or not (any_agent_rules(policy) or any_own_readers(policy)):
+    if agent_id is None or not needs_executing_agent(policy):
         return AgentRef.none()
     if self_hosted or anthropic_disabled():
         record = await SelfHostedAgents(sessions).find_by_derived_uuid(
