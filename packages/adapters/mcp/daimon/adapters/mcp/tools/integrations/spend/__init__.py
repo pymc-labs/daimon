@@ -153,10 +153,10 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             runtime, ctx, SPEND, "spend_report", {"since": since, "until": until}
         )
         start, end = _window(since, until)
-        secret = api.admin_key(use.key)
-        costs = await api.costs(secret, start, end)
-        usage = await api.usage(secret, start, end, "workspace_id")
-        workspaces = await api.names(secret, "workspaces")
+        key = api.key(runtime, use)
+        costs = await api.costs(key, start, end)
+        usage = await api.usage(key, start, end, "workspace_id")
+        workspaces = await api.names(key, "workspaces")
         try:
             rows = calc.join(costs, usage)
         except ValueError:
@@ -188,9 +188,9 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         For you, not to pass on: for billed totals, use spend_report."""
         use = await _host.begin(runtime, ctx, SPEND, "spend_keys", {"since": since, "until": until})
         start, end = _window(since, until)
-        secret = api.admin_key(use.key)
-        usage = await api.usage(secret, start, end, "api_key_id")
-        keys = await api.names(secret, "api_keys")
+        key = api.key(runtime, use)
+        usage = await api.usage(key, start, end, "api_key_id")
+        keys = await api.names(key, "api_keys")
         rows = calc.by_key(usage)
         notes = [ESTIMATE, LAG_KEYS]
         if unpriced := calc.unpriced(rows):

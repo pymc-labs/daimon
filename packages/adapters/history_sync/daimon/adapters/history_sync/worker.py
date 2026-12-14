@@ -52,7 +52,7 @@ from daimon.adapters.history_sync.meetings_source import Result as MeetingsResul
 from daimon.adapters.history_sync.meetings_source import copy_meetings
 from daimon.adapters.history_sync.posts_source import Budget as PostsBudget
 from daimon.adapters.history_sync.posts_source import Result as PostsResult
-from daimon.adapters.history_sync.posts_source import copy_posts, page_renewal
+from daimon.adapters.history_sync.posts_source import copy_posts, page_recheck, page_renewal
 from daimon.adapters.history_sync.recorder import Recorders
 from daimon.adapters.history_sync.store import DRIVE, MEETINGS, POSTS, SCHEMA, Vectors, Writer
 from daimon.core.history_copy import (
@@ -332,6 +332,7 @@ class HistorySync:
                 stop=self._stop,
                 clock=self._clock,
                 renew=page_renewal(self._sessions, tenant.id),
+                recheck=page_recheck(self._sessions, tenant.id),
             )
         log.info(
             "history_sync.posts_done",
