@@ -194,7 +194,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         row's id is the list_id the other mailchimp tools take."""
         given = {"count": count, "offset": offset}
         use = await _host.begin(runtime, ctx, MAILCHIMP, "mailchimp_audiences", given)
-        body = await api.get(use.key, "/lists", given)
+        body = await api.get(runtime, use, "/lists", given)
         return Table(**_page("Audiences", AUDIENCE, body, "lists", offset))
 
     @mcp.tool(annotations=_host.tool_annotations("mailchimp_members"))
@@ -222,10 +222,10 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         audience = f"/lists/{api.segment(list_id)}"
         if segment_id is None:
             params = {"count": count, "offset": offset, "status": status}
-            body = await api.get(use.key, f"{audience}/members", params)
+            body = await api.get(runtime, use, f"{audience}/members", params)
             return Table(**_page("Members of the audience", MEMBER, body, "members", offset))
         path = f"{audience}/segments/{api.segment(str(segment_id))}/members"
-        body = await api.get(use.key, path, {"count": count, "offset": offset,
+        body = await api.get(runtime, use, path, {"count": count, "offset": offset,
                                              **_segment_statuses(status)})  # fmt: skip
         return Table(**_page("Members of the segment", MEMBER, body, "members", offset))
 
@@ -242,7 +242,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         a known audience, use mailchimp_members."""
         given = {"query": query, "list_id": list_id}
         use = await _host.begin(runtime, ctx, MAILCHIMP, "mailchimp_search", given)
-        body = await api.get(use.key, "/search-members", given)
+        body = await api.get(runtime, use, "/search-members", given)
         exact = cast(dict[str, object], body.get("exact_matches") or {}).get("members")
         loose = cast(dict[str, object], body.get("full_search") or {}).get("members")
         rows: list[object] = [
@@ -271,7 +271,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         given = {"list_id": list_id, "count": count, "offset": offset}
         use = await _host.begin(runtime, ctx, MAILCHIMP, "mailchimp_segments", given)
         params = {"count": count, "offset": offset}
-        body = await api.get(use.key, f"/lists/{api.segment(list_id)}/segments", params)
+        body = await api.get(runtime, use, f"/lists/{api.segment(list_id)}/segments", params)
         return Table(**_page("Segments of the audience", SEGMENT, body, "segments", offset))
 
     @mcp.tool(annotations=_host.tool_annotations("mailchimp_campaigns"))
@@ -304,7 +304,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
             "since_send_time": since_send_time, "before_send_time": before_send_time,
         }  # fmt: skip
         use = await _host.begin(runtime, ctx, MAILCHIMP, "mailchimp_campaigns", given)
-        body = await api.get(use.key, "/campaigns", given)
+        body = await api.get(runtime, use, "/campaigns", given)
         return Table(**_page("Campaigns", CAMPAIGN, body, "campaigns", offset))
 
     @mcp.tool(annotations=_host.tool_annotations("mailchimp_campaign"))
@@ -325,10 +325,10 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         given = {"campaign_id": campaign_id, "include_content": include_content,
                  "format": format}  # fmt: skip
         use = await _host.begin(runtime, ctx, MAILCHIMP, "mailchimp_campaign", given)
-        report = await api.get(use.key, f"/reports/{api.segment(campaign_id)}")
+        report = await api.get(runtime, use, f"/reports/{api.segment(campaign_id)}")
         content = None
         if include_content:
-            body = await api.get(use.key, f"/campaigns/{api.segment(campaign_id)}/content")
+            body = await api.get(runtime, use, f"/campaigns/{api.segment(campaign_id)}/content")
             content = _content(body, format)
         return MailchimpCampaign(
             campaign_id=campaign_id,
@@ -350,7 +350,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         mailchimp_automation_emails."""
         given = {"count": count, "offset": offset}
         use = await _host.begin(runtime, ctx, MAILCHIMP, "mailchimp_automations", given)
-        body = await api.get(use.key, "/automations", given)
+        body = await api.get(runtime, use, "/automations", given)
         return Table(**_page("Automations", AUTOMATION, body, "automations", offset))
 
     @mcp.tool(annotations=_host.tool_annotations("mailchimp_automation_emails"))
@@ -364,7 +364,7 @@ def register(mcp: FastMCP, runtime: McpRuntime) -> None:
         status, emails sent, opens, clicks and rates, to find the step that does worst."""
         given = {"workflow_id": workflow_id}
         use = await _host.begin(runtime, ctx, MAILCHIMP, "mailchimp_automation_emails", given)
-        body = await api.get(use.key, f"/automations/{api.segment(workflow_id)}/emails")
+        body = await api.get(runtime, use, f"/automations/{api.segment(workflow_id)}/emails")
         emails = sorted(
             _items(body.get("emails")),
             key=lambda e: _order(cast(dict[str, object], e).get("position")),
