@@ -30,7 +30,7 @@ for, within what the place reaches in the store: a file under a folder a Space o
 that is shared with everyone in the workspace, and in the person's own place, a file of any
 copied folder shared with them by name. Before release, the files of the ranked parts the
 place reaches (`drive_pick`) are opened as the person, all at once, under one deadline
-(`Asking.drive_budget`, at most `Asking.drive_checks` files); the release takes only the
+(`Asking.live_budget`, at most `Asking.live_checks` checks); the release takes only the
 files every check opened, and checks what the place reaches again in its own snapshot. A
 failure, a timeout or a person Daimon cannot open Drive as (`history_copy.drive_person`)
 shows no Drive file. In a room the check is made as the person asking, for the files shared
@@ -38,10 +38,18 @@ with everyone, and only while the folder's copy is fresh and the file's sharing 
 recently (the store's `_drive_may`). No person has a way into Drive yet, so no Drive file is
 shown.
 
+A person's own meetings work the same way, in the same check: in their own place, a copied
+meeting the recorder lists them among, from any copied collection, shows only once the
+recorder opened it just now as them (`meeting_pick`, `RecorderCheck`,
+`history_copy.recorder_person`). A meeting of a collection a Space opens here needs no
+check, as before. No person has their own recorder sign-in yet, so none shows that way.
+
 Where the place may not show everything the person could read in their own place (a DM
 with Daimon), the answer says that something was held back (`Found.held_back`), never what
 or how much. For Drive that is said only when a file the person's own place finds, and this
-place does not, opened in Drive as the person in the same live check.
+place does not, opened in Drive as the person in the same live check; for a person's own
+meeting, when the recorder opened it as them in that check. A meeting of a collection the
+person's own Spaces hold and this place's do not needs no check.
 """
 
 from __future__ import annotations
@@ -56,7 +64,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
 from daimon.core.call_place import CallPlace
-from daimon.core.history_copy import POSTS_UNIT, PersonDrive, drive_person
+from daimon.core.history_copy import (
+    POSTS_UNIT,
+    PersonDrive,
+    PersonRecorder,
+    drive_person,
+    recorder_person,
+)
 from daimon.core.place_audience import PlaceDecision, place_decision
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.spaces import Audience
@@ -104,6 +118,19 @@ class DriveCheck(Protocol):
         """Whether Drive opens the file for the person now and it is not in the trash. Any
         failure, and a token past its expiry, is False; never raises."""
         ...
+
+
+class RecorderCheck(Protocol):
+    """The meeting recorder as it is now, for the live check of a person's own meeting."""
+
+    async def __call__(self, person: PersonRecorder, meeting_id: str, /) -> bool:
+        """Whether the recorder opens the meeting for the person now. Any failure, and a
+        token past its expiry, is False; never raises."""
+        ...
+
+
+MEETING_OPENED: Final = "meeting:"
+"""How the live check names a meeting it opened (`meeting:<id>`), beside Drive file ids."""
 
 
 class PlaceUnknown(Exception):
@@ -317,20 +344,28 @@ class Asking:
     """Computes a search's meaning; None ranks by words alone and sends nothing."""
     drive: DriveCheck | None = None
     """Opens a Drive file as a person, for the live check; None shows no Drive file."""
-    drive_budget: timedelta = timedelta(seconds=3)
-    """Most time the live check takes in one call; a file not opened by then is left out."""
-    drive_checks: int = 20
-    """Most Drive files one call opens; the rest are left out."""
+    recorder: RecorderCheck | None = None
+    """Opens a meeting at the recorder as a person, for the live check; None shows none of
+    a person's own meetings."""
+    live_budget: timedelta = timedelta(seconds=3)
+    """Most time the live check takes in one call, Drive and the recorder at once; what is
+    not opened by then is left out."""
+    live_checks: int = 20
+    """Most Drive files and meetings one call opens; the rest are left out."""
 
 
 @dataclass(frozen=True)
 class _People:
-    """Whom a Drive file is shown for, and how they are opened in Drive: the person asking,
-    or no one (no Drive file shows)."""
+    """Whom a Drive file or one of the person's own meetings is shown for, and how they are
+    opened: the person asking, or no one (none shows)."""
 
     keys: tuple[str, ...] = ()
-    """As the copy's grants name them (`email::<address>`)."""
+    """As the copy names a person (`email::<address>`): in a file's grants, among a
+    meeting's people."""
     ways: tuple[PersonDrive, ...] = ()
+    """Into Drive."""
+    recorder: tuple[PersonRecorder, ...] = ()
+    """Into the meeting recorder."""
 
 
 async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Found:
@@ -392,9 +427,29 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
                 **words,
             },
         )
-        # The Drive files the person's own place finds and this one does not: a notice
-        # only once the live check opens one of them as the person, below.
+        # The Drive files and the person's own meetings their own place finds and this one
+        # does not: a notice only once the live check opens one of them as the person,
+        # below. A meeting their own Spaces hold needs no check.
         withheld: list[str] = []
+        if own is not None and not held_back and room is None and filters.author is None:
+            rows = await conn.execute(
+                text(
+                    f"SELECT meeting, live FROM {ask.schema}.meetings_withheld(CAST(:t AS uuid),"
+                    " :q, :since, :until, CAST(:meetings AS text[]), CAST(:people AS text[]),"
+                    " :own, CAST(:wide_meetings AS text[]), CAST(:people AS text[]), :n)"
+                ),
+                {
+                    "t": tenant,
+                    **words,
+                    **_drive_where(audience, people),
+                    "meetings": _meetings(audience),
+                    "wide_meetings": _meetings(own),
+                    "n": ask.live_checks,
+                },
+            )
+            found_meetings = [(str(row.meeting), bool(row.live)) for row in rows]
+            held_back = any(not live for _, live in found_meetings)
+            withheld = [MEETING_OPENED + m for m, live in found_meetings if live]
         if own is not None and not held_back and room is None and filters.author is None:
             rows = await conn.execute(
                 text(
@@ -407,10 +462,10 @@ async def search(ask: Asking, query: str, filters: Filters, *, limit: int) -> Fo
                     **words,
                     **_drive_where(audience, people),
                     "wide_folders": _folders(own),
-                    "n": ask.drive_checks,
+                    "n": ask.live_checks,
                 },
             )
-            withheld = [str(row.file) for row in rows]
+            withheld = [str(row.file) for row in rows] + withheld
     async with ask.connect() as conn:
         await _scope(conn, tenant)
         candidates = await _candidates(
@@ -597,12 +652,13 @@ async def _release(
     people: _People | None = None,
     withheld: Sequence[str] = (),
 ) -> Found:
-    """Confirm older messages with Discord, open the Drive files in Drive as `people`, decide
-    the place again, and release.
+    """Confirm older messages with Discord, open the Drive files and the person's own
+    meetings as `people`, decide the place again, and release.
 
-    `withheld` are Drive files the person's own place finds and this one does not; they are
-    opened in the same live check, after the windows' files and within the same time and
-    count, and the answer says something was held back only when one of them opened.
+    `withheld` are Drive files and meetings (`meeting:<id>`) the person's own place finds
+    and this one does not; they are opened in the same live check, after the windows' own,
+    within the same time and count, and the answer says something was held back only when
+    one of them opened.
 
     `candidates` are what `first` lists, in the reading's order: every message of the
     windows, or for a part (`page`) at most `page` of them past `after`, one more telling
@@ -615,7 +671,7 @@ async def _release(
     more = page is not None and len(candidates) > page
     candidates = list(candidates[:page])
     people = people or _People()
-    opened = set[str]() if by_id else await _open_drive(ask, first, windows, people, withheld)
+    opened = set[str]() if by_id else await _open_live(ask, first, windows, people, withheld)
     checked = await _confirm(ask, [c for c in candidates if not c.seen])
     stop = next((i for i, c in enumerate(candidates) if checked.unasked(c)), None)
     if page is not None and stop:
@@ -924,67 +980,115 @@ def _drive_where(audience: Audience, people: _People) -> dict[str, Any]:
 
 
 async def _people(ask: Asking) -> _People:
-    """The person asking, as Drive knows them, when Daimon can open Drive as them; else no
-    one, and no Drive file shows. Asked only when the call can check Drive at all."""
-    if ask.drive is None or ask.place.person is None:
+    """The person asking, as Drive and the meeting recorder know them, when Daimon can open
+    either as them; else no one, and neither shows anything of theirs. Asked only for what
+    the call can check at all."""
+    person = ask.place.person
+    if person is None or (ask.drive is None and ask.recorder is None):
         return _People()
+    drive = await _way(ask, drive_person, person) if ask.drive is not None else None
+    recorder = await _way(ask, recorder_person, person) if ask.recorder is not None else None
+    ways = (drive,) if isinstance(drive, PersonDrive) else ()
+    signs = (recorder,) if isinstance(recorder, PersonRecorder) else ()
+    emails = {f"email::{w.email.strip().lower()}" for w in (*ways, *signs)}
+    if not emails:
+        return _People()
+    return _People(tuple(sorted(emails)), ways, signs)
+
+
+async def _way(
+    ask: Asking,
+    seam: Callable[[AsyncSession, uuid.UUID, uuid.UUID], Awaitable[object]],
+    person: uuid.UUID,
+) -> object:
+    """What a person seam answers; None when it fails (an answer without their things, never
+    a failed call)."""
     try:
         async with ask.sessions() as session:
-            way = await drive_person(session, ask.place.tenant_id, ask.place.person)
-    except Exception:  # an answer without Drive files, never a failed call
-        return _People()
-    if way == "no_access":
-        return _People()
-    return _People((f"email::{way.email.strip().lower()}",), (way,))
+            return await seam(session, ask.place.tenant_id, person)
+    except Exception:  # an answer without the person's own things, never a failed call
+        return None
 
 
-async def _open_drive(
+async def _open_live(
     ask: Asking,
     first: PlaceDecision,
     windows: Sequence[uuid.UUID],
     people: _People,
     withheld: Sequence[str] = (),
 ) -> set[str]:
-    """The live check: the Drive files of `windows` the place reaches, then the `withheld`
-    files, opened in Drive as every person at once, at most `ask.drive_checks` of them under
-    `ask.drive_budget`; those every check opened. A failure or a timeout leaves a file
-    out."""
-    check = ask.drive
-    if check is None or not people.ways or not (windows or withheld):
+    """The live check: the Drive files of `windows` the place reaches and the meetings it
+    reaches only as the person's own, in the windows' order, then the `withheld` ones,
+    opened as every person at once, at most `ask.live_checks` of them under
+    `ask.live_budget`; those every check opened (a meeting as `meeting:<id>`). A failure, a
+    timeout or no way in leaves one out."""
+    if not people.keys or not (windows or withheld):
         return set()
-    picked: list[str] = []
+    picked: dict[uuid.UUID, list[str]] = {}
     if windows:
+        params = {
+            "t": ask.place.tenant_id,
+            "parts": list(windows),
+            "meetings": _meetings(first.audience),
+            **_drive_where(first.audience, people),
+        }
         async with ask.connect() as conn:
             await _scope(conn, ask.place.tenant_id)
-            rows = await conn.execute(
-                text(
-                    f"SELECT part_id, file FROM {ask.schema}.drive_pick(CAST(:t AS uuid),"
-                    " CAST(:parts AS uuid[]), CAST(:folders AS text[]),"
-                    " CAST(:people AS text[]), :own)"
-                ),
-                {
-                    "t": ask.place.tenant_id,
-                    "parts": list(windows),
-                    **_drive_where(first.audience, people),
-                },
-            )
-            picked = [str(row.file) for row in rows]
-    files = list(dict.fromkeys([*picked, *withheld]))[: max(ask.drive_checks, 0)]
-    if not files:
+            if ask.drive is not None and people.ways:
+                rows = await conn.execute(
+                    text(
+                        f"SELECT part_id, file FROM {ask.schema}.drive_pick(CAST(:t AS uuid),"
+                        " CAST(:parts AS uuid[]), CAST(:folders AS text[]),"
+                        " CAST(:people AS text[]), :own)"
+                    ),
+                    params,
+                )
+                for row in rows:
+                    picked.setdefault(row.part_id, []).append(str(row.file))
+            if ask.recorder is not None and people.recorder:
+                rows = await conn.execute(
+                    text(
+                        f"SELECT part_id, meeting FROM {ask.schema}.meeting_pick("
+                        "CAST(:t AS uuid), CAST(:parts AS uuid[]), CAST(:meetings AS text[]),"
+                        " CAST(:people AS text[]), :own)"
+                    ),
+                    params,
+                )
+                for row in rows:
+                    picked.setdefault(row.part_id, []).append(MEETING_OPENED + str(row.meeting))
+    ranked = [item for part in windows for item in picked.get(part, ())]
+    items = list(dict.fromkeys([*ranked, *withheld]))[: max(ask.live_checks, 0)]
+    tasks: dict[tuple[int, str], asyncio.Future[bool]] = {}
+    for item in items:
+        if item.startswith(MEETING_OPENED):
+            check, meeting = ask.recorder, item.removeprefix(MEETING_OPENED)
+            for n, sign in enumerate(people.recorder):
+                if check is not None:
+                    tasks[n, item] = asyncio.ensure_future(check(sign, meeting))
+        else:
+            for n, way in enumerate(people.ways):
+                if ask.drive is not None:
+                    tasks[n, item] = asyncio.ensure_future(ask.drive(way, item))
+    if not tasks:
         return set()
-    tasks = {
-        (n, file): asyncio.ensure_future(check(way, file))
-        for file in files
-        for n, way in enumerate(people.ways)
-    }
-    _, late = await asyncio.wait(tasks.values(), timeout=ask.drive_budget.total_seconds())
+    _, late = await asyncio.wait(tasks.values(), timeout=ask.live_budget.total_seconds())
     for task in late:
         task.cancel()
 
-    def opened(task: asyncio.Future[bool]) -> bool:
-        return task.done() and not task.cancelled() and task.exception() is None and task.result()
+    def opened(task: asyncio.Future[bool] | None) -> bool:
+        return (
+            task is not None
+            and task.done()
+            and not task.cancelled()
+            and task.exception() is None
+            and task.result()
+        )
 
-    return {f for f in files if all(opened(tasks[n, f]) for n in range(len(people.ways)))}
+    def every(item: str) -> bool:
+        ways = people.recorder if item.startswith(MEETING_OPENED) else people.ways
+        return bool(ways) and all(opened(tasks.get((n, item))) for n in range(len(ways)))
+
+    return {item for item in items if every(item)}
 
 
 def _documents(audience: Audience) -> list[str]:
@@ -1032,6 +1136,8 @@ __all__ = [
     "CheckFailed",
     "DiscordCheck",
     "DriveCheck",
+    "MEETING_OPENED",
+    "RecorderCheck",
     "DrivePart",
     "Filters",
     "Found",
