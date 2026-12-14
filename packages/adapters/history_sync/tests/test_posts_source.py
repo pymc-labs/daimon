@@ -604,6 +604,37 @@ async def test_a_renewal_that_fails_or_finds_another_page_removes_nothing(
     assert await _pass_row(world) == ("sign_in", True) and set(await _stored(world)) == {_share(1)}
 
 
+async def test_a_key_removed_while_its_renewal_runs_is_never_used(
+    world: World, renewing: _Tokens
+) -> None:
+    """Removed while LinkedIn renews its token: the renewal is never saved or used, nothing
+    is listed, and the pass ends quietly with the copy kept (`token_renewal.REMOVED` ends it
+    as a change of key does). The next pass, with no key, removes the copy."""
+    fake = FakeLinkedIn([element(1)])
+    await _save_page_key(world, **_GRANT, access_token=_OLD)
+    await _worker_pass(world, fake)
+    await _save_page_key(world, **_GRANT, access_token=_OLD, expires_at=1)
+    calls = len(fake.calls)
+
+    async def removed() -> None:
+        renewing.meanwhile = None
+        async with world.sessions.begin() as s:
+            await s.execute(
+                text(
+                    "DELETE FROM agent_mcp_credentials WHERE tenant_id = :tenant "
+                    "AND mcp_server_url = :target"
+                ),
+                {"tenant": world.tenant_id, "target": space_keys.integration_target("linkedin")},
+            )
+
+    renewing.meanwhile = removed
+    assert await _worker_pass(world, fake, NOW + RELIST_AFTER) == "key_changed"
+    assert len(renewing.calls) == 1 and len(fake.calls) == calls
+    assert set(await _stored(world)) == {_share(1)} and await _saved_token(world) == "no_key"
+    await _worker_pass(world, fake, NOW + RELIST_AFTER)
+    assert await _stored(world) == {}
+
+
 async def test_another_page_s_key_replaces_the_copy_only_once_its_first_read_succeeds(
     world: World, renewing: _Tokens
 ) -> None:

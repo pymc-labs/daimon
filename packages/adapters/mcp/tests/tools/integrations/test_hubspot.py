@@ -15,11 +15,12 @@ import httpx
 import pytest
 from daimon.adapters.mcp.tools.integrations import _vendor
 from daimon.adapters.mcp.tools.integrations.hubspot import BEYOND, INCOMPLETE, UNNAMED_OWNER, auth
+from daimon.core import key_home, token_renewal
 from daimon.core.confirmation import NOT_ONE_LINE, CardRefusal, integration_card
 from daimon.core.integration_registry import BY_KEY
 from fastmcp.exceptions import ToolError
 
-from .conftest import Rig, room_place, save_key, save_sign_in, saved_values
+from .conftest import Rig, remove_key, room_place, save_key, save_sign_in, saved_values
 
 # A made-up value in the shape of a HubSpot account token, joined from parts so that no
 # literal in this file reads as a real one.
@@ -451,6 +452,53 @@ async def test_a_key_replaced_during_a_change_for_another_account_sends_nothing(
     await rig.call("hubspot_change", CHANGE)
     [patch] = hubspot.sent("PATCH")
     assert patch.headers["authorization"] == f"Bearer {OTHER}"
+
+
+async def test_a_key_removed_during_a_change_stops_it_before_the_change(
+    rig: Rig, hubspot: HubSpot
+) -> None:
+    """Removed after the record is read, the change is never sent: the key in hand isn't
+    used once its saved copy is gone (`token_renewal.REMOVED`)."""
+    await save_key(rig, "hubspot", KEY)
+
+    async def removed() -> None:
+        await remove_key(rig, "hubspot")
+
+    hubspot.on_read = removed
+    said = await _refused(rig, "hubspot_change", CHANGE)
+    assert said == token_renewal.REMOVED.format(name="HubSpot")
+    assert hubspot.sent("PATCH") == []
+
+
+@pytest.mark.parametrize(
+    ("failing", "said"),
+    [(False, token_renewal.REMOVED), (True, token_renewal.UNCHECKED)],
+    ids=["removed", "unreadable"],
+)
+async def test_a_failed_renewal_never_falls_back_to_a_key_removed_or_unchecked(
+    rig: Rig, hubspot: HubSpot, monkeypatch: pytest.MonkeyPatch, failing: bool, said: str
+) -> None:
+    """The token is due but not yet expired, and HubSpot fails to renew it. The saved
+    sign-in is read again before the token in hand is used: removed while the renewal ran,
+    or unreadable then, the change is never sent."""
+    await _signed_in(rig, expires_at=int(time.time()) + 60)
+    hubspot.token = httpx.Response(503, text="down")
+    real = key_home.saved_key
+
+    async def broken(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("the database is restarting")
+
+    async def meanwhile() -> None:
+        if failing:
+            monkeypatch.setattr(key_home, "saved_key", broken)
+        else:
+            await remove_key(rig, "hubspot")
+
+    hubspot.on_token = meanwhile
+    said_now = await _refused(rig, "hubspot_change", CHANGE)
+    monkeypatch.setattr(key_home, "saved_key", real)
+    assert said_now == said.format(name="HubSpot")
+    assert len(hubspot.token_calls) == 1 and hubspot.calls == [], "nothing sent"
 
 
 async def test_a_renewal_that_finds_another_account_stops_and_never_falls_back(

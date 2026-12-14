@@ -14,9 +14,10 @@ import pytest
 from daimon.adapters.mcp.tools.integrations.notion import NOTHING_FOUND, api
 from daimon.core.confirmation import CardRefusal, integration_card
 from daimon.core.key_home import SavedKey
+from daimon.core.token_renewal import REMOVED, UNCHECKED
 from fastmcp.exceptions import ToolError
 
-from .conftest import Rig, Vendor, fake_vendor
+from .conftest import Rig, Vendor, after_reads, fake_vendor
 
 # A made-up value in a shape the code accepts; not Notion's real token shape.
 TOKEN = "made_up_notion_key_0123456789"
@@ -358,6 +359,25 @@ async def test_a_key_replaced_while_a_tool_runs_stops_it_before_its_next_call(
     resaved = lambda: rig.home.keys.update(notion=SavedKey({"token": TOKEN}, "shared", "v3"))  # noqa: E731
     notion.before = _on("GET", f"/v1/pages/{ROW}", resaved, nth=2)
     assert (await rig.call("notion_change", CHANGE))["row_id"] == ROW
+
+
+@pytest.mark.parametrize(
+    ("failing", "said"), [(False, REMOVED), (True, UNCHECKED)], ids=["removed", "unreadable"]
+)
+async def test_a_key_removed_or_unreadable_after_the_row_s_last_read_sends_no_change(
+    rig: Rig, notion: Notion, monkeypatch: pytest.MonkeyPatch, failing: bool, said: str
+) -> None:
+    """Removed after the row's last read, the change is never sent: the key in hand isn't
+    used once its saved copy is gone. The key store failing at the recheck is no removal,
+    but the key in hand isn't used for the change either."""
+
+    def at_last_read() -> None:
+        so_far = sum(1 for _, name in rig.home.asks if name == "notion")
+        after_reads(monkeypatch, rig.home, "notion", so_far, failing=failing)
+
+    notion.before = _on("GET", f"/v1/pages/{ROW}", at_last_read, nth=2)
+    assert await _refused(rig, "notion_change", CHANGE) == said.format(name="Notion")
+    assert _patches(notion) == [] and notion.sent()[-1] == ("GET", f"/v1/pages/{ROW}")
 
 
 async def test_a_number_is_sent_as_the_card_writes_it_or_not_at_all(

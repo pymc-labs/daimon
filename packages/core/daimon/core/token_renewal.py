@@ -14,13 +14,18 @@ seconds before `expires_at`, epoch seconds), and again after the vendor refused 
   earlier call may have renewed or replaced it. A copy read again for another connection
   than the one in hand (another page or account, `Grant.same`, or another person's) ends
   the call (`ConnectionChanged`), and so does a renewal whose write lost to one: one call
-  never moves to another account. A copy that is gone, or can't be read, leaves the one in
-  hand to serve.
+  never moves to another account. A copy that is gone (removed, or out of the place's
+  reach) ends it too (`ConnectionRemoved`): the copy in hand is never used once its saved
+  copy is gone. A copy that can't be read (the key store failing for a moment) is no
+  removal, but the copy in hand isn't used either, read or write, since whether it is
+  still saved can't be told: the call ends to be tried again (`KeyUnchecked`).
 - When another renewal wrote first, the copy saved now is used if it is the same connection
   and its token is good.
-- A renewal that fails otherwise leaves the saved copy as it was; a token not yet expired is
-  still used, and one that has expired ends with the vendor's refusal (`Ended` when it says
-  the grant is gone). A connection change never falls back to the token in hand.
+- A renewal that fails otherwise leaves the saved copy as it was. The copy is then read
+  again, by the same rule, before any token is used: its token is used while not yet
+  expired, and one that has expired ends with the vendor's refusal (`Ended` when it says
+  the grant is gone). A connection change, a removal or a copy that can't be read, found
+  at any read, never falls back to the token in hand.
 
 The vendor's own part (`Grant`: the shape of its saved values, what makes two copies one
 connection, its renewal call) is the vendor's: LinkedIn's is here (`LINKEDIN`, with the one
@@ -70,9 +75,29 @@ class Ended(Refused):
     """The grant has ended, or the copy can't renew its token: it needs connecting again."""
 
 
+REMOVED: Final = (
+    "{name} was disconnected while this ran, so nothing more was sent to {name}. Ask an "
+    "admin to connect {name} again."
+)
+UNCHECKED: Final = (
+    "Daimon couldn't check that {name} is still connected, so nothing more was sent to "
+    "{name}. Try again in a moment."
+)
+
+
 class ConnectionChanged(Refused):
     """The saved copy changed to another connection while this ran: nothing more is sent.
     Never caught to fall back to the token in hand."""
+
+
+class ConnectionRemoved(ConnectionChanged):
+    """The saved copy is gone (`REMOVED`): nothing more is sent with the copy in hand."""
+
+
+class KeyUnchecked(Refused):
+    """The saved copy couldn't be read, so whether it is still saved can't be told
+    (`UNCHECKED`): nothing more is sent, and the call may be tried again. Never caught to
+    fall back to the token in hand."""
 
 
 @dataclass(frozen=True)
@@ -97,6 +122,9 @@ class Grant:
     """A renewal that couldn't be saved, so it wasn't used."""
     changed: str
     """The connection changed while the call renewed it."""
+    name: str
+    """The vendor's name as a person says it, for core's own words (`REMOVED`,
+    `UNCHECKED`)."""
 
 
 class Copy(Protocol):
@@ -179,29 +207,35 @@ async def current(grant: Grant, copy: Copy, held: SavedKey, send: Send) -> tuple
     """The saved copy and the values to call with, from `held` (the copy the caller read):
     read again and renewed first when its token is due. Raises `Refused`."""
     grant.settings(held.values)
-    held = await _latest(grant, copy, held) or held
+    held = await _latest(grant, copy, held)
     values = grant.settings(held.values)
     if not renewable(values) or good(values):
         return held, values
     try:
         return await renew(grant, copy, held, send)
-    except ConnectionChanged:
+    except (ConnectionChanged, KeyUnchecked):
         raise
     except Refused:
+        # The fallback: the copy saved now, read again by the same rule (it may have been
+        # removed, changed or become unreadable while the renewal ran), used while its token
+        # hasn't expired; never the copy in hand unchecked.
+        now = await _latest(grant, copy, held)
+        values = grant.settings(now.values)
         if good(values, early=0):
-            return held, values
+            return now, values
         raise
 
 
-async def _latest(grant: Grant, copy: Copy, held: SavedKey) -> SavedKey | None:
-    """The copy saved now; None when there is none or it can't be read, and the copy in
-    hand serves. A copy saved for another connection than `held` raises `ConnectionChanged`."""
+async def _latest(grant: Grant, copy: Copy, held: SavedKey) -> SavedKey:
+    """The copy saved now, for the same connection as `held`. Raises `ConnectionRemoved`
+    when there is none, `KeyUnchecked` when it can't be read, and `ConnectionChanged` when
+    it is for another connection: in none of them is the copy in hand used."""
     try:
         now = await copy.latest()
-    except Exception:  # named boundary: the copy in hand still serves
-        return None
+    except Exception:  # named boundary: a passing failure of the key store, not a removal
+        raise KeyUnchecked(UNCHECKED.format(name=grant.name)) from None
     if now is None:
-        return None
+        raise ConnectionRemoved(REMOVED.format(name=grant.name))
     try:
         same = now.whose == held.whose and grant.same(now.values, held.values)
     except Refused:
@@ -216,7 +250,7 @@ async def renew(grant: Grant, copy: Copy, sent: SavedKey, send: Send) -> tuple[S
     used. When the saved copy already has another good token, that one is used; otherwise
     the new one is written only over the copy it renewed, and if another renewal wrote
     first, its copy is used when its token is good. Raises `Refused`."""
-    old = await _latest(grant, copy, sent) or sent
+    old = await _latest(grant, copy, sent)
     values = grant.settings(old.values)
     if values.get("access_token") != sent.values.get("access_token") and good(values):
         return old, values
@@ -232,12 +266,17 @@ async def renew(grant: Grant, copy: Copy, sent: SavedKey, send: Send) -> tuple[S
     try:
         if await copy.replace(old, renewed):
             return SavedKey(renewed, old.whose, old.version), renewed
-        now = await copy.latest()
     except Refused:
         raise
     except Exception:  # named boundary: a token never goes out unsaved
         raise Refused(grant.unsaved) from None
-    if now is None or now.whose != old.whose:
+    try:
+        now = await copy.latest()
+    except Exception:  # named boundary: a passing failure of the key store, not a removal
+        raise KeyUnchecked(UNCHECKED.format(name=grant.name)) from None
+    if now is None:
+        raise ConnectionRemoved(REMOVED.format(name=grant.name))
+    if now.whose != old.whose:
         raise ConnectionChanged(grant.changed)
     try:
         same = grant.same(now.values, values)
@@ -272,9 +311,10 @@ async def renew_workspace_key(
     - `"sign_in"`: the key isn't whole, has no grant to renew with, or the vendor says the
       grant has ended: it needs connecting again.
     - Raises `ConnectionChanged` (a `vendor_calls.Refused`) when the key saved now is for another
-      connection (page or account): do nothing this pass; the next reads the key saved
-      now. Raises `Refused` when the vendor couldn't be asked, answered in a way Daimon
-      can't read, or the renewal couldn't be saved: try again later.
+      connection (page or account), or is gone (`ConnectionRemoved`): do nothing this pass;
+      the next reads the key saved now. Raises `Refused` when the vendor couldn't be asked,
+      answered in a way Daimon can't read, the renewal couldn't be saved, or the key
+      couldn't be read again (`KeyUnchecked`): try again later.
 
     The vendor is asked through `vendor_calls.send` on `transport` (None: httpx's own): HTTPS
     to the grant's fixed address, no redirect, no trace header, secrets hidden."""
@@ -425,6 +465,7 @@ LINKEDIN: Final = Grant(
     ended=LINKEDIN_ENDED,
     unsaved=LINKEDIN_UNSAVED,
     changed=LINKEDIN_CHANGED,
+    name=LINKEDIN_NAME,
 )
 """LinkedIn's renewal, for the LinkedIn integration and the history copy alike."""
 
@@ -438,7 +479,11 @@ __all__ = [
     "LINKEDIN_NAME",
     "LINKEDIN_NOT_SET",
     "LINKEDIN_UNSAVED",
+    "REMOVED",
+    "UNCHECKED",
     "ConnectionChanged",
+    "ConnectionRemoved",
+    "KeyUnchecked",
     "Copy",
     "Ended",
     "Grant",

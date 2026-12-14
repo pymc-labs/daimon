@@ -2,7 +2,11 @@
 
 The saved key holds `api_key` and, optionally, the campaign `rules` (`dub.rules`). Every
 call goes through the shared boundary (`_vendor.send`), so no result or error carries the
-key and no answer is read past its limit.
+key and no answer is read past its limit. Just before the call, the saved key is read again
+by core's one rule (`token_renewal.current`, through `_grant`, as LinkedIn's, HubSpot's and
+Notion's calls are): a key replaced by another API key, removed, or that can't be read again
+ends the tool with nothing sent. A Dub key holds no grant, so it is never renewed; its API
+key is what makes two saved copies one connection (`GRANT.same`).
 """
 
 from __future__ import annotations
@@ -12,8 +16,9 @@ import time
 from collections.abc import Mapping
 from typing import Final, cast
 
-from daimon.adapters.mcp.tools.integrations import _vendor
-from daimon.core.key_home import SavedKey
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.integrations import _grant, _host, _vendor
+from daimon.core.token_renewal import Ended, Grant, NotWhole, Send
 from fastmcp.exceptions import ToolError
 
 BASE: Final = "https://api.dub.co"
@@ -23,15 +28,34 @@ CHECK: Final = (
     "name to see whether the link was made."
 )
 NO_KEY_VALUE: Final = "Dub's saved key has no API key in it. Ask an admin to connect Dub again."
+CHANGED: Final = "Dub's connection changed while this ran, so nothing was sent to Dub. Try again."
 _DUPLICATE: Final = ("already exist", "already taken", "already in use", "duplicate")
 _MESSAGE_MAX: Final = 300
 
 
-def api_key(key: SavedKey) -> str:
-    value = key.values.get("api_key")
+def _settings(values: Mapping[str, object]) -> Mapping[str, object]:
+    """The saved values, when they hold an API key (`Grant.settings`)."""
+    value = values.get("api_key")
     if not isinstance(value, str) or not value:
-        raise ToolError(NO_KEY_VALUE)
-    return value
+        raise NotWhole(NO_KEY_VALUE)
+    return values
+
+
+def _same(a: Mapping[str, object], b: Mapping[str, object]) -> bool:
+    """Two saved copies are one connection: the same API key (`Grant.same`)."""
+    return _settings(a)["api_key"] == _settings(b)["api_key"]
+
+
+async def _ask(values: Mapping[str, object], send: Send) -> Mapping[str, object]:
+    """Never asked: a Dub key holds no grant to renew with (`token_renewal.renewable`)."""
+    raise Ended(NO_KEY_VALUE)
+
+
+GRANT: Final = Grant(
+    "dub", settings=_settings, same=_same, ask=_ask, ended=NO_KEY_VALUE, unsaved=CHANGED,
+    changed=CHANGED, name=NAME,
+)  # fmt: skip
+"""Dub's part of core's one rule for a saved key in use (`token_renewal.Grant`)."""
 
 
 def unreadable(method: str) -> str:
@@ -73,7 +97,8 @@ def _too_many(reply: _vendor.Reply, path: str) -> str:
 
 
 async def call(
-    key: SavedKey,
+    runtime: McpRuntime,
+    use: _host.Use,
     method: str,
     path: str,
     *,
@@ -81,9 +106,10 @@ async def call(
     body: Mapping[str, object] | None = None,
     conflict: str | None = None,
 ) -> object:
-    """One Dub call: its decoded JSON, or a `ToolError` in plain words. `conflict` is what a
-    409 says."""
-    secret = api_key(key)
+    """One Dub call with the key saved now (`_grant.current`): its decoded JSON, or a
+    `ToolError` in plain words. `conflict` is what a 409 says."""
+    _, values = await _grant.current(GRANT, runtime, use)
+    secret = str(values["api_key"])
     reply = await _vendor.send(
         NAME,
         BASE,
@@ -109,4 +135,13 @@ async def call(
         raise ToolError(unreadable(method)) from None
 
 
-__all__ = ["BASE", "CHECK", "NAME", "NO_KEY_VALUE", "api_key", "call", "unreadable"]
+__all__ = [
+    "BASE",
+    "CHANGED",
+    "CHECK",
+    "GRANT",
+    "NAME",
+    "NO_KEY_VALUE",
+    "call",
+    "unreadable",
+]

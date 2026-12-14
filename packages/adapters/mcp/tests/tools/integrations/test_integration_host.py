@@ -513,7 +513,9 @@ async def test_a_place_with_no_key_is_told_what_to_do(
 async def test_the_key_is_the_one_saved_for_the_call_s_place(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The home is asked with the call's own place: who, where, and whether others read."""
+    """The home is asked with the call's own place: who, where, and whether others read; at
+    `begin` and again just before the call (`token_renewal.current`), the same place each
+    time."""
     fake_vendor(monkeypatch, "api.dub.co", lambda _: httpx.Response(200, json=[]))
     rig.home.keys["dub"] = KEY
     await rig.switch("spaces", "off")
@@ -523,9 +525,10 @@ async def test_the_key_is_the_one_saved_for_the_call_s_place(
     assert rig.home.asks == []
     await rig.switch("spaces", "on")
     assert (await rig.call("dub_links", {}))["links"] == []
-    [(asked, integration)] = rig.home.asks
-    assert asked is rig.place and integration == "dub"
-    assert asked.hide_personal, "a shared room hides a person's own sign-in"
+    assert len(rig.home.asks) == 2, "read at begin, and again just before the call"
+    for asked, integration in rig.home.asks:
+        assert asked is rig.place and integration == "dub"
+        assert asked.hide_personal, "a shared room hides a person's own sign-in"
 
 
 async def test_content_held_back_is_said_and_offered_privately(
