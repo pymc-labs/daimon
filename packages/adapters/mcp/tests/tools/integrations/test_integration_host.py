@@ -141,14 +141,20 @@ async def test_every_write_has_its_own_approval_card_in_plain_words() -> None:
     helper every card path reads (`confirmation.integration_card`): the chat card Discord,
     Slack and Teams draw (`prompt_for_tool_call`) and the call card of a turn with none of
     its own. It says what happens and shows the facts the decision needs, each an input of
-    the call, and names no tool or input."""
+    the call, and names no tool, none of the call's own inputs, and no other tool's input
+    that is plainly code (one with an underscore). Another tool's input that is a plain word
+    a person says ("page", Dub's page number) is that word on a card, not a name for code:
+    banning it would leave Notion's cards no word for a Notion page."""
     tools = await _pack_tools()
-    names = {name for tool in tools.values() for name in tool.parameters.get("properties", {})}
-    names |= set(tools)
+    coded = {
+        name for tool in tools.values() for name in tool.parameters.get("properties", {})
+        if "_" in name
+    }  # fmt: skip
     for row in REGISTRY:
         assert set(row.cards) == row.writes, f"{row.key}: every write has a card"
         for tool, card in row.cards.items():
             props = tools[tool].parameters.get("properties", {})
+            names = set(props) | set(tools) | coded
             assert card.facts, f"{tool}: the card shows what the person approves"
             for fact in card.facts:
                 assert fact.field in props, f"{tool}: {fact.label} shows an input of the call"

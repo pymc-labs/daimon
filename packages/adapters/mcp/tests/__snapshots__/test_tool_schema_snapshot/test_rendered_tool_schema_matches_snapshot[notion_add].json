@@ -1,0 +1,34 @@
+{
+  "description": [
+    "Add lines to the end of a Notion page, as Daimon's Notion integration: each a paragraph, or a to-do when it starts with [ ] (or [x] for one already done), as the page reads back. Nothing already on the page changes. It waits for a person's approval first, and its card shows the Notion workspace, the page with a link to it and each line exactly as it is added. Daimon can't remove lines it added; they can be deleted in Notion. At most 20 lines at once. For you, not to pass on: in a conversation it waits for a person's press on its card; a routine a person approved with this write in it may run it unattended. Take the Notion workspace, the page's title and page_id from notion_page, exactly as shown there, and put each line on its own line of lines_to_add. The card shows every line whole and can't show a long addition, so add a long text in parts. After an error that says Daimon can't tell whether it was done, look with notion_page before anything else and never add the lines again before you have looked."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "lines_to_add": {
+        "description": "The lines to add, 1-20, one a line: a line that starts with [ ] is a to-do, [x] a done one, any other a paragraph.",
+        "maxLength": 40160,
+        "type": "string"
+      },
+      "page_id": {
+        "description": "The page's id, from notion_page.",
+        "type": "string"
+      },
+      "page_name": {
+        "description": "The page's title, exactly as notion_page shows it.",
+        "type": "string"
+      },
+      "workspace_name": {
+        "description": "The Notion workspace, exactly as notion_page names it.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "workspace_name",
+      "page_name",
+      "page_id",
+      "lines_to_add"
+    ],
+    "type": "object"
+  }
+}

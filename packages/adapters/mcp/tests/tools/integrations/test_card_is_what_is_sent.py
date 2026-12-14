@@ -52,8 +52,11 @@ from .test_hubspot import KEY as HUBSPOT_KEY
 from .test_hubspot import OWNERS as HUBSPOT_OWNERS
 from .test_hubspot import HubSpot
 from .test_linkedin import COMPANY, ORG, SAID, TOKEN, LinkedIn
+from .test_notion import ADD as NOTION_ADD
+from .test_notion import ADD_ROW as NOTION_ADD_ROW
 from .test_notion import CHANGE as NOTION_CHANGE
 from .test_notion import SCHEMA as NOTION_SCHEMA
+from .test_notion import TABLE as NOTION_TABLE
 from .test_notion import TOKEN as NOTION_TOKEN
 from .test_notion import Notion
 
@@ -123,16 +126,16 @@ def _hubspot_values(shown: str) -> Flat:
     return out
 
 
-def _notion_values(shown: str) -> Flat:
-    """Each column's new value from the lines the card shows (`Fact.each`): the column by
-    its name, the value as Notion documents it for the column's kind, a choice by its name,
-    a checkbox's Yes as true, a number as a number."""
+def _notion_values(shown: str, label: str = "New") -> Flat:
+    """Each column's new value from the lines the card shows (`Fact.each`, the value under
+    `label`): the column by its name, the value as Notion documents it for the column's
+    kind, a choice by its name, a checkbox's Yes as true, a number as a number."""
     news: dict[str, list[str]] = {}
     for line in shown.split("\n"):
         if not line.startswith(" "):
             news[line] = []
-        elif line.startswith("  New: ") and line != "  New: blank":
-            news[list(news)[-1]].append(line.removeprefix('  New: "').removesuffix('"'))
+        elif line.startswith(f"  {label}: ") and line != f"  {label}: blank":
+            news[list(news)[-1]].append(line.removeprefix(f'  {label}: "').removesuffix('"'))
     out: Flat = {}
     for column, values in news.items():
         kind = NOTION_SCHEMA[column]["type"]
@@ -154,6 +157,22 @@ def _notion_values(shown: str) -> Flat:
         else:
             out[at] = first
     return out
+
+
+def _notion_lines(shown: str) -> Flat:
+    """Each line the card shows as the block Notion documents for it: one shown starting
+    `[ ] ` or `[x] ` a to-do, not done or done, as the page reads back; any other a
+    paragraph."""
+    out: list[dict[str, object]] = []
+    for line in shown.split("\n"):
+        box = line[:4]
+        if box in ("[ ] ", "[x] "):
+            rich = [{"type": "text", "text": {"content": line[4:]}}]
+            out.append({"type": "to_do", "to_do": {"rich_text": rich, "checked": box == "[x] "}})
+        else:
+            rich = [{"type": "text", "text": {"content": line}}]
+            out.append({"type": "paragraph", "paragraph": {"rich_text": rich}})
+    return {"body.children": out}
 
 
 _HUBSPOT_ID = HUBSPOT_CHANGE["record_id"]
@@ -247,6 +266,27 @@ WRITES: dict[str, Write] = {
          "header.authorization": (f"Bearer {NOTION_TOKEN}", "the saved key, never shown"),
          "header.notion-version": ("2026-03-11", "the API version Daimon reads Notion at")},
     ),
+    "notion_add": Write(
+        NOTION_ADD,
+        # The page's link opens the page the lines are added to.
+        {"page_id": lambda v: {"path": f"/v1/blocks/{v.rsplit('/', 1)[-1]}/children"},
+         "lines_to_add": _notion_lines},
+        {"method": ("PATCH", "Notion's append-block-children call"),
+         "header.authorization": (f"Bearer {NOTION_TOKEN}", "the saved key, never shown"),
+         "header.notion-version": ("2026-03-11", "the API version Daimon reads Notion at")},
+    ),
+    "notion_add_row": Write(
+        NOTION_ADD_ROW,
+        {"new_values": lambda v: _notion_values(v, "Value")},
+        {"method": ("POST", "Notion's create-a-page call"),
+         "path": ("/v1/pages", "Notion's create-a-page call"),
+         "body.parent.type": ("data_source_id", "a row's parent is its table, by Notion's "
+                              "protocol"),
+         "body.parent.data_source_id": (NOTION_TABLE, "the one table of the database the "
+                                        "card's link opens, read from Notion just before"),
+         "header.authorization": (f"Bearer {NOTION_TOKEN}", "the saved key, never shown"),
+         "header.notion-version": ("2026-03-11", "the API version Daimon reads Notion at")},
+    ),
 }  # fmt: skip
 #: Facts a write checks against the vendor before it sends, and never sends.
 CHECKED: dict[str, frozenset[str]] = {
@@ -255,6 +295,9 @@ CHECKED: dict[str, frozenset[str]] = {
     "linkedin_update": frozenset({"page_name", "current_text"}),
     "linkedin_delete": frozenset({"page_name", "current_text"}),
     "notion_change": frozenset({"workspace_name", "table_name", "row_name"}),
+    "notion_add": frozenset({"workspace_name", "page_name"}),
+    # The database is read, and the row goes to its one table (`body.parent`).
+    "notion_add_row": frozenset({"workspace_name", "table_name", "database_id"}),
 }
 #: Inputs of a write that are not on its card, each with why.
 NOT_A_FACT: dict[str, dict[str, str]] = {

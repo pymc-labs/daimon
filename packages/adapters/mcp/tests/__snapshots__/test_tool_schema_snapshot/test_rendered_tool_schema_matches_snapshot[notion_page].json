@@ -3,7 +3,9 @@
     "Read a Notion page shared with Daimon's integration: its title, its link and its",
     "top-level blocks, each with its id, its kind and its words; a to-do shows whether it",
     "is done, and a child page or table its title. At most 300 blocks. Give the page by",
-    "its title, link or id: a title several pages share is answered with their links."
+    "its title, link or id: a title several pages share is answered with their links.",
+    "For you, not to pass on: notion_add takes the Notion workspace, the page's title",
+    "and page_id exactly as shown here."
   ],
   "parameters": {
     "additionalProperties": false,
