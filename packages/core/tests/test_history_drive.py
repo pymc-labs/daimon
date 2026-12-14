@@ -3,8 +3,9 @@ check at answer time.
 
 A Drive file shows only once Drive opened it, just now, as the person it is shown for, and
 only within what the place reaches: a folder a Space opens here and a share with everyone,
-or in the person's own place a share with them by name. The place decision is real but for
-its shares, which these tests set per place, as the meetings tests do. The copy is written
+or in the person's own place, with Drive personal access, a share with them by name. The
+place decision is real but for its shares and its personal access, which these tests set
+per place, as the meetings tests do. The copy is written
 by the store's own write functions, as the worker does (`test_drive_source` runs the
 worker's pass on it). Drive itself is a fake check; nothing waits past a short deadline.
 """
@@ -50,19 +51,34 @@ PERSON = uuid.UUID("00000000-0000-4000-8000-0000000000a1")
 WAY = PersonDrive("person-token-0123456789", datetime.now(UTC) + timedelta(hours=1), ANA_MAIL)
 
 
+@dataclass
+class Personal:
+    """Whether the person's own place has Drive personal access (a Space of theirs with
+    `drive.personal_access` on), decision by decision; the last answer stays."""
+
+    answers: list[bool] = field(default_factory=lambda: [True])
+
+    def next(self) -> bool:
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
 @pytest.fixture(autouse=True)
-def shares(monkeypatch: pytest.MonkeyPatch) -> None:
+def shares(monkeypatch: pytest.MonkeyPatch) -> Personal:
     real = place_audience.place_decision
+    personal = Personal()
 
     async def decided(sessions: Any, place: CallPlace) -> PlaceDecision:
         decision = await real(sessions, place)
         opened = OPENS.get((place.kind, place.room_id), ())
         audience = replace(
-            decision.audience, shares=tuple(Share("folder", f, "a space") for f in opened)
+            decision.audience,
+            shares=tuple(Share("folder", f, "a space") for f in opened),
+            personal_drive=decision.audience.own and personal.next(),
         )
         return replace(decision, audience=audience)
 
     monkeypatch.setattr(history_search, "place_decision", decided)
+    return personal
 
 
 @dataclass
@@ -226,6 +242,30 @@ async def test_a_drive_file_shows_only_once_drive_opens_it_for_the_person(
     assert counted == [(3,)], "each released file is on its receipt"
 
 
+async def test_without_personal_access_her_own_place_opens_only_the_shared_files(
+    copy: Copy, person: Person, shares: Personal
+) -> None:
+    """With no Space of hers giving Drive personal access, her own place shows the team
+    folder's file shared with everyone and never opens the file shared with her by name; a
+    room says nothing was held back for it. Personal access ending after the live check,
+    before the release or at its last decision, releases only what the release's own
+    decision reaches: the shared file, not hers."""
+    await _copied(copy)
+    shares.answers = [False]
+    drive = Drive()
+    assert _files(await _found(copy, _dm(copy), drive)) == [SHARED]
+    assert drive.calls == [(ANA_MAIL, SHARED)], "her own file was never opened"
+    drive.calls.clear()
+    found = await _found(copy, _room(copy, GENERAL), drive, query="keeps")
+    assert (_files(found), found.held_back, drive.calls) == ([], False, [])
+
+    for answers in ([True, False], [True, True, False]):  # ends before the release, or at it
+        shares.answers = answers
+        drive = Drive()
+        assert _files(await _found(copy, _dm(copy), drive)) == [SHARED], answers
+        assert sorted(drive.calls) == [(ANA_MAIL, SHARED), (ANA_MAIL, MINE)], "opened, dropped"
+
+
 async def test_a_file_drive_does_not_open_in_time_is_left_out(copy: Copy, person: Person) -> None:
     """A file Drive refuses, one whose check outlasts the deadline, and those past the most
     checked are left out; the rest show. No way into Drive as the person, a lookup that
@@ -248,23 +288,37 @@ async def test_a_file_drive_does_not_open_in_time_is_left_out(copy: Copy, person
     assert person.asked == asked, "no check, no lookup"
 
 
-async def test_the_release_decides_again_in_its_own_snapshot(copy: Copy, person: Person) -> None:
+async def test_the_release_decides_again_in_its_own_snapshot(
+    copy: Copy, person: Person, shares: Personal
+) -> None:
     """A file whose share with everyone is taken away while it is being opened, and a file
-    held in the meantime, are left out though Drive opened them. A search for a room or a
-    person finds no file."""
+    held in the meantime, are left out though Drive opened them. In her own place without
+    Drive personal access, a file shared with everyone at the selection and with her alone
+    by the release is left out too: the release takes the selection's Drive rule. A search
+    for a room or a person finds no file."""
     await _copied(copy)
 
-    async def unshared(way: PersonDrive, file_id: str) -> bool:
-        if file_id == SHARED:
-            await copy.write(
-                _file(
-                    SHARED, "Budget", "The offsite budget is approved.", everyone=False, people=()
-                ),  # fmt: skip
-                lock="drive",
-            )
-        return True
+    def sharing(**shared: Any) -> Any:
+        async def check(way: PersonDrive, file_id: str) -> bool:
+            if file_id == SHARED:
+                await copy.write(
+                    _file(SHARED, "Budget", "The offsite budget is approved.", **shared),
+                    lock="drive",
+                )
+            return True
 
-    assert _files(await _found(copy, _room(copy, GENERAL), unshared)) == []  # type: ignore[arg-type]
+        return check
+
+    unshared = sharing(everyone=False, people=())
+    assert _files(await _found(copy, _room(copy, GENERAL), unshared)) == []
+    only_hers, everyone = sharing(everyone=False, people=(ANA,)), sharing(everyone=True, people=())
+    for personal, shown in ((False, []), (True, [SHARED])):
+        await everyone(WAY, SHARED)
+        shares.answers = [personal]
+        drive = Drive()
+        assert _files(await _found(copy, _dm(copy), drive, query="offsite")) == [SHARED]
+        found = await _found(copy, _dm(copy), only_hers, query="offsite")
+        assert _files(found) == shown, f"personal access {personal}"
 
     async def held(way: PersonDrive, file_id: str) -> bool:
         await copy.write(_sql("SELECT {s}.hold_drive_file(:t, :id)", id=file_id), lock="drive")
@@ -302,12 +356,13 @@ async def test_an_opened_part_is_checked_again(copy: Copy, person: Person) -> No
 
 
 async def test_a_room_says_when_the_person_s_own_files_were_left_out(
-    copy: Copy, person: Person
+    copy: Copy, person: Person, shares: Personal
 ) -> None:
     """The team room finds Ana's own file by its words but may not show it: the answer says
-    something was held back only once Drive opened that file as her in the same live check.
-    Drive refusing it, her token expired, the check outlasting the deadline or the call's
-    checks used up: no notice. Her DM holds nothing back."""
+    something was held back only once Drive opened that file as her in the same live check,
+    and her own place still has Drive personal access after it. Drive refusing it, her
+    token expired, the check outlasting the deadline, personal access turned off during the
+    check or the call's checks used up: no notice. Her DM holds nothing back."""
     await _copied(copy)
     room = _room(copy, GENERAL)
     drive = Drive()
@@ -328,6 +383,17 @@ async def test_a_room_says_when_the_person_s_own_files_were_left_out(
         assert (_files(found), found.held_back) == ([], False), drive
         assert drive.calls == [(ANA_MAIL, MINE)]
     person.answer = WAY
+
+    class EndsDuring(Drive):
+        """Drive opens her file while her Space's Drive personal access is turned off."""
+
+        async def __call__(self, way: PersonDrive, file_id: str) -> bool:
+            shares.answers = [False]
+            return await super().__call__(way, file_id)
+
+    found = await _found(copy, room, EndsDuring(), query="keeps")
+    assert (_files(found), found.held_back) == ([], False), "turned off during the check"
+    shares.answers = [True]
     capped = await _found(copy, room, Drive(), query="offsite keeps", live_checks=1)
     assert (_files(capped), capped.held_back) == ([SHARED], False), "the shown file came first"
     found = await _found(copy, _dm(copy), Drive(), query="keeps")

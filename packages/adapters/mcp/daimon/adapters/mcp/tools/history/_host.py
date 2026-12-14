@@ -18,8 +18,8 @@ check of a copied Drive file (`DriveFiles`) opens it in Drive as the person aski
 their own token, which goes to Drive's API alone; the check of one of the person's own
 meetings (`RecorderMeetings`) opens it at the meeting recorder the same way, with the
 person's own saved sign-in (`history_copy.recorder_person`), renewed within the check's time
-when the database's clock says it is due. No person has a way into Drive yet
-(`history_copy.drive_person`), so no Drive file is shown; a person without their own
+when the database's clock says it is due. The person's Drive token comes through the
+workspace's Google binding (`history_copy.drive_person`). A person without their own
 recorder sign-in sees none of their own meetings.
 
 Results are other people's messages, marked as such (`Answer`). A tool that left something

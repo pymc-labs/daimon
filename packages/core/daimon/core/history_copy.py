@@ -26,8 +26,8 @@ the key exists only because an admin connected LinkedIn.
 Drive files are copied, under the same switch, from the Drive folders some Space holds
 (`held_folders`), read as the workspace's one Drive reader (`drive_access`). No workspace
 has one yet, so nothing of Drive is read or kept. A stored Drive file is shown only after it
-is opened in Drive as the person it is shown for (`drive_person`); no person has a way in
-yet, so no Drive file is shown.
+is opened in Drive as the person it is shown for (`drive_person`, the person's own token
+through the workspace's Google binding).
 
 A copied meeting the recorder lists a person among, from any copied collection, shows in
 that person's own place only after it is opened at the recorder as them
@@ -46,7 +46,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Final, Literal
 
-from daimon.core import key_home, token_renewal
+import structlog
+from daimon.core import google_access, key_home, token_renewal
 from daimon.core.features.snapshot import FeaturePlace, feature_in_or_none
 from daimon.core.spaces import spaces_of
 from daimon.core.stores.access_policy import load_access_policy
@@ -54,6 +55,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     import httpx
+
+logger = structlog.get_logger()
 
 COPY_SWITCHES = ("spaces", "history_search")
 """The switches that keep a copy, from Report only."""
@@ -254,16 +257,34 @@ async def drive_person(
     """A person's own way into Drive, for the history search's live check and nothing else:
     `history_search` is the only caller, once per search or open that may show a Drive file.
 
+    The token is the person's, from the workspace's reader account with the read-only Drive
+    scope (`google_access.person_token`): only for the company email the operator's import
+    tied to them in this workspace, in one of the workspace's domains
+    (`Settings.google_delegation`).
+
     - `PersonDrive`: a token to open files as the person, and their Google address.
-    - `"no_access"`: Daimon cannot open Drive as this person (they have no Google account in
-      the workspace, or none can be had for them now). No Drive file is shown for them.
+    - `"no_access"`: Daimon cannot open Drive as this person: the workspace has no Google
+      binding, the person has no company email tie, their email is outside the
+      workspace's domains, or Google refused the grant. No Drive file is shown for them.
 
-    Raises when it cannot answer now: the search then shows no Drive file in that answer.
-
-    Every person answers `"no_access"` until Google sign-in as a person exists, so no Drive
-    file is shown anywhere yet."""
-    del session, tenant_id, account_id
-    return "no_access"
+    Raises when it cannot answer now (Google did not answer): the search then shows no
+    Drive file in that answer."""
+    try:
+        found = await google_access.person_token(
+            session,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            use="read",
+            delegation=google_access.operator,
+        )
+    except google_access.NoToken as failed:
+        if not failed.refused:
+            raise
+        logger.info("history.drive_person_refused", code=failed.code)
+        return "no_access"
+    if isinstance(found, str):
+        return "no_access"
+    return PersonDrive(found.token, found.expires_at, found.email)
 
 
 @dataclass(frozen=True, slots=True)

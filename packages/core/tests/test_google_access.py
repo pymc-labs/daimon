@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import re
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -20,8 +21,8 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
-from daimon.core import google_access, google_iam_signer
-from daimon.core.config import GoogleDelegation, load_settings
+from daimon.core import google_access, google_iam_signer, history_copy
+from daimon.core.config import GoogleDelegation, Settings, load_settings
 from daimon.core.google_access import NO_EMAIL, NOT_BOUND, OUTSIDE, NoToken, PersonToken
 from daimon.core.google_iam_signer import METADATA_URL, SCOPES, TOKEN_URL, WRITES, Account
 from daimon.core.stores import external_ids
@@ -331,6 +332,68 @@ def test_the_operator_binding_loads_and_a_domain_belongs_to_one_workspace(
             load_settings(_env_file=None)
 
 
+def _serving(monkeypatch: pytest.MonkeyPatch, google: _Google, **by: GoogleDelegation) -> None:
+    """This process names `by` as the operator's binding, and Google is `google`."""
+    keeper = google_access._Keeper(transport=google.transport)
+    monkeypatch.setattr(google_access, "_made", [(None, keeper)])
+    monkeypatch.setattr(google_access, "_operator", [_bind(**by)])
+
+
+async def test_drive_opens_as_the_person_with_the_reader_s_read_only_token(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live Drive check's way in (`history_copy.drive_person`): the person's own token
+    from the workspace's reader, read-only, and their company email; the token in no repr."""
+    google = _Google()
+    tenant, ana = await _person(db_session, "ana@example.com")
+    _serving(monkeypatch, google, **{f"t_{tenant}": _ours()})
+    found = await history_copy.drive_person(db_session, tenant, ana)
+    assert isinstance(found, history_copy.PersonDrive)
+    assert (found.token, found.email) == (TOKEN, "ana@example.com")
+    assert TOKEN not in repr(found)
+    [(url, claims)] = google.signed()
+    assert READER in url and claims["sub"] == "ana@example.com"
+    assert str(claims["scope"]).split() == list(SCOPES["drive"])
+
+
+def test_the_setting_names_the_reader_s_scopes_as_asked() -> None:
+    """The operator setting's text lists exactly the scopes the reader asks for, so the
+    domain-wide delegation it describes is the one a read needs."""
+    described = Settings.model_fields["google_delegation"].description or ""
+    named = set(re.findall(r"\b[a-z]+(?:\.[a-z]+)*\.readonly\b", described))
+    assert named == {s.rsplit("/", 1)[-1] for s in SCOPES[google_access.USES["read"]]}
+
+
+@pytest.mark.parametrize(
+    "case", ["no-binding", "no-operator", "no-tie", "other-domain", "refused", "outage"]
+)
+async def test_drive_is_not_opened_as_a_person_daimon_may_not_act_for(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """No access, with Google never asked, for a workspace without a binding (or a process
+    that named none), a person without an email tie, or one outside the workspace's
+    domains; no access when Google refuses the grant. Google failing raises, so the search
+    shows no Drive file in that answer."""
+    google = _Google()
+    email = {"no-tie": None, "other-domain": "ana@elsewhere.example.org"}.get(
+        case, "ana@example.com"
+    )
+    tenant, ana = await _person(db_session, email)
+    _serving(monkeypatch, google, **({} if case == "no-binding" else {f"t_{tenant}": _ours()}))
+    if case == "no-operator":
+        monkeypatch.setattr(google_access, "_operator", [])
+    if case == "refused":
+        google.exchange = httpx.Response(400, json={"error": "invalid_grant"})
+    if case == "outage":
+        google.exchange = httpx.Response(503, text="down")
+        with pytest.raises(NoToken) as caught:
+            await history_copy.drive_person(db_session, tenant, ana)
+        assert not caught.value.refused
+        return
+    assert await history_copy.drive_person(db_session, tenant, ana) == "no_access"
+    assert bool(google.calls) is (case == "refused")
+
+
 SIGNER: Final = "daimon.core.google_iam_signer"
 WAYS_IN: dict[str, str] = {
     "person_token": "(session: 'AsyncSession', *, tenant_id: 'uuid.UUID', account_id:"
@@ -342,8 +405,15 @@ WAYS_IN: dict[str, str] = {
 }
 """`google_access`'s functions that reach the signer, by their exact signature: none takes
 a person's address, an account to act as for a person, or a scope."""
-OTHER_PUBLIC: set[str] = {"bound", "forget"}
+OTHER_PUBLIC: set[str] = {"bound", "forget", "operator", "use_operator"}
 """`google_access`'s other public functions, which reach no token."""
+PERSON_TOKEN_CALLERS: set[tuple[str, str]] = {("history_copy.py", "drive_person")}
+"""Who asks for a person's Google token, by file and function."""
+OPERATOR_NAMED: set[str] = {
+    "packages/adapters/mcp/daimon/adapters/mcp/tools/history/__init__.py",
+}
+"""Where a process names the operator's binding for the seams that take no settings: where
+the history tools that open Drive as the person are added."""
 
 
 def _imports_signer(tree: ast.AST) -> list[int]:
@@ -412,3 +482,61 @@ def test_only_google_access_reaches_the_signer_through_two_fixed_ways_in() -> No
     assert public == set(WAYS_IN) | OTHER_PUBLIC
     for name, signature in WAYS_IN.items():
         assert str(inspect.signature(getattr(google_access, name))) == signature, name
+
+
+def _uses(name: str) -> list[tuple[Path, str, ast.AST, ast.Call | None]]:
+    """Every mention of `name` outside tests and `google_access`: its file, the function it
+    is in, the node, and the call it is the callee of (None for an import or any other use,
+    which could hide a call under another name)."""
+    found: list[tuple[Path, str, ast.AST, ast.Call | None]] = []
+    for path in sorted(REPO.glob("packages/**/*.py")) + sorted(REPO.glob("apps/**/*.py")):
+        if "/tests/" in str(path) or path.name == "google_access.py":
+            continue
+        text = path.read_text()
+        if name not in text:
+            continue
+        tree = ast.parse(text)
+        within: dict[int, str] = {}
+        callee: dict[int, ast.Call] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                for inner in ast.walk(node):
+                    within.setdefault(id(inner), node.name)
+            if isinstance(node, ast.Call):
+                callee[id(node.func)] = node
+        for node in ast.walk(tree):
+            if (
+                (isinstance(node, ast.Attribute) and node.attr == name)
+                or (isinstance(node, ast.Name) and node.id == name)
+                or (isinstance(node, ast.ImportFrom) and any(a.name == name for a in node.names))
+            ):
+                found.append((path, within.get(id(node), ""), node, callee.get(id(node))))
+    return found
+
+
+def test_a_person_s_token_is_asked_only_where_listed_with_constant_uses() -> None:
+    """Found from the code, outside tests: `person_token` is never renamed on import or used
+    other than called, so its calls are all of its uses. They are in
+    `PERSON_TOKEN_CALLERS`, each with a constant use and the operator's binding as this
+    process named it. The binding is named (`use_operator`) only in `OPERATOR_NAMED`, from
+    the process's settings."""
+    calls: set[tuple[str, str]] = set()
+    for path, function, node, call in _uses("person_token"):
+        if isinstance(node, ast.ImportFrom):
+            assert all(a.asname is None for a in node.names), f"{path}: renamed"
+            continue
+        assert call is not None, f"{path}: person_token used, not called"
+        given = {k.arg: k.value for k in call.keywords}
+        assert set(given) >= {"tenant_id", "account_id", "use", "delegation"}, path
+        assert isinstance(given["use"], ast.Constant), "the use is a constant in code"
+        assert ast.unparse(given["delegation"]) == "google_access.operator", path
+        calls.add((path.name, function))
+    assert calls == PERSON_TOKEN_CALLERS
+    named: set[str] = set()
+    for path, _, node, call in _uses("use_operator"):
+        if isinstance(node, ast.ImportFrom):
+            continue
+        assert call is not None, f"{path}: use_operator used, not called"
+        assert ast.unparse(call.args[0]).endswith(".settings.google_delegation"), path
+        named.add(path.relative_to(REPO).as_posix())
+    assert named == OPERATOR_NAMED
