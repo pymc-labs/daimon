@@ -13,12 +13,10 @@ from decimal import Decimal
 
 import pytest
 from daimon.adapters.web.cards import CardChoice
-from daimon.core._models import WebMessage
 from daimon.core.confirmation import ConfirmationPrompt
-from daimon.core.stores.domain import WebMessageBlocks
+from daimon.core.stores import web_chat
 from daimon.testing.builders import provision_workspace
 from daimon.testing.turn_router import build_turn_router
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..drivers.web import WebDriver
@@ -46,15 +44,21 @@ async def _posted(driver: WebDriver, sessionmaker: async_sessionmaker[AsyncSessi
     )
 
 
-async def _stored_state(sessionmaker: async_sessionmaker[AsyncSession], handle: str) -> str:
-    """The card's state as the database keeps it, read apart from the app."""
+async def _stored_state(
+    driver: WebDriver, sessionmaker: async_sessionmaker[AsyncSession], handle: str
+) -> str:
+    """The card's state as the chat store keeps it, read apart from the app: the chat is
+    the one the card was posted in (its message's `destination_id`)."""
+    [posted] = [
+        m
+        for m in driver.captured_messages()
+        if m.native_flags.get("card_id") == handle and m.edit_of is None
+    ]
     async with sessionmaker() as db:
-        [blocks] = (
-            await db.scalars(
-                select(WebMessage.blocks).where(WebMessage.blocks["card"]["id"].astext == handle)
-            )
-        ).all()
-    card = WebMessageBlocks.model_validate(blocks).card
+        message = await web_chat.get_card_message(
+            db, thread_id=uuid.UUID(posted.destination_id), card_id=handle
+        )
+    card = None if message is None else message.blocks.card
     assert card is not None and card.kind == "approval"
     return card.state
 
@@ -84,7 +88,7 @@ async def test_the_requesters_answer_reaches_the_turn_and_settles_the_card(
     assert pressed.card_after is not None, "the press settles the card"
     assert pressed.card_after.edit_of is not None, "the posted card is edited in place"
     assert pressed.card_after.native_flags["card_state"] == answer
-    assert await _stored_state(sessionmaker, handle) == answer
+    assert await _stored_state(web_driver, sessionmaker, handle) == answer
     reply = web_driver.captured_messages()[-1]
     assert reply.edit_of is None and reply.text == answer, "the turn carries on with the answer"
 
@@ -97,7 +101,7 @@ async def test_always_is_refused_where_the_card_offers_no_rule(
     pressed = await web_driver.click_confirmation(handle, user_id=_REQUESTER, button="always")
 
     assert (pressed.status, pressed.card_after) == (409, None), pressed
-    assert await _stored_state(sessionmaker, handle) == "pending"
+    assert await _stored_state(web_driver, sessionmaker, handle) == "pending"
 
 
 async def test_a_stranger_is_refused_and_the_card_waits(
@@ -109,7 +113,7 @@ async def test_a_stranger_is_refused_and_the_card_waits(
 
     assert (pressed.status, pressed.card_after) == (404, None), "the chat is not theirs"
     assert pressed.private_text, "only the stranger is told"
-    assert await _stored_state(sessionmaker, handle) == "pending"
+    assert await _stored_state(web_driver, sessionmaker, handle) == "pending"
 
 
 async def test_a_card_whose_turn_has_ended_answers_nothing(
@@ -124,7 +128,7 @@ async def test_a_card_whose_turn_has_ended_answers_nothing(
 
     assert (again.status, again.card_after) == (409, None), again
     assert again.private_text, "the requester is told it is no longer open"
-    assert await _stored_state(sessionmaker, handle) == "denied"
+    assert await _stored_state(web_driver, sessionmaker, handle) == "denied"
     assert web_driver.captured_messages() == settled, "and nothing else is posted"
 
 
@@ -138,4 +142,6 @@ async def test_a_press_after_the_sign_in_has_ended_answers_nothing(
     pressed = await web_driver.click_confirmation(handle, user_id=_REQUESTER, button="approve")
 
     assert (pressed.status, pressed.private_text) == (401, "Sign in to continue."), pressed
-    assert await _stored_state(sessionmaker, handle) == "pending", "the card still waits"
+    assert await _stored_state(web_driver, sessionmaker, handle) == "pending", (
+        "the card still waits"
+    )
