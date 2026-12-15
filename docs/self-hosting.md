@@ -166,15 +166,23 @@ at most once.
 ### Remove the history store
 
 Migration `0265_drop_history_store` drops the `history` schema with any copied chat, and
-the `vector` extension unless something else uses it. Stop the copy worker before you check
-out the release, since the new Compose file does not name it:
+the `vector` extension unless something else uses it. If you run the copy worker, stop it
+before you check out the release, since the new Compose file does not name it:
 
 ```bash
-docker compose --profile history stop history_sync
+docker compose --profile history stop --timeout 30 history_sync
 ```
 
-Or remove it after the upgrade with `docker compose up -d --remove-orphans --timeout 95`.
-Downgrading builds an empty store; copied rows do not come back.
+After the upgrade, `docker compose up -d --remove-orphans --timeout 95` deletes the stopped
+container. Missed the stop? The old worker keeps running and, for each workspace it copied,
+logs a failure every pass. If it holds a lock when `init` migrates, the migration fails
+after 5 seconds and changes nothing. Run that `up` command: it removes the worker and
+migrates again. No data is lost beyond the copied chat. Downgrading builds an empty store;
+copied rows do not come back.
+
+Daimon ignores `DAIMON_HISTORY_SYNC__*`, `DAIMON_FEATURES__HISTORY_SEARCH` and
+`DAIMON_FEATURES__BUILTIN_INTEGRATIONS` with a startup warning; delete them. The store's
+roles (`definer`, `sync_writer`, `reader`, `replayer`) are unused and may be dropped.
 
 ## Store charts and artifacts
 
