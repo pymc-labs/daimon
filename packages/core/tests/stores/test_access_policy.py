@@ -520,13 +520,20 @@ async def _category_rule(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.U
     )
 
 
-async def _thread_rule(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
-    """`channel_settings`: a thread's own rule, cleared so it follows its channel again."""
+async def _with_rules(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> None:
+    """The set-up the clearing edits need, written before the test reads the revision: a
+    thread's own rule and rules for two agents."""
     async with sm.begin() as session:
         await lock_access_policy(session, tenant_id=tenant_id)
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        thread_rule = with_channel_rule(policy, "C1:171.2", ChannelRule(readers="inside"))
-        await set_access_policy(session, tenant_id=tenant_id, policy=thread_rule)
+        policy = with_channel_rule(policy, "C1:171.2", ChannelRule(readers="inside"))
+        for agent in ("scribe", "daimon"):
+            policy = with_agent_rule(policy, agent, AgentRule(runs_in=("C1",)))
+        await set_access_policy(session, tenant_id=tenant_id, policy=policy)
+
+
+async def _thread_rule(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
+    """`channel_settings`: a thread's own rule, cleared so it follows its channel again."""
     actor = ChannelActor(tenant_id=tenant_id, account_id=None, subject=ADMIN, surface="web")
     return await clear_thread_override(
         sm, actor, platform="slack", channel_id="C1", thread_id="C1:171.2", kind="thread_rule"
@@ -561,19 +568,14 @@ async def _agent_rules(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUI
     policy without the agent's rules (`without_agent_rules`)."""
     async with sm.begin() as session:
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        ruled = with_agent_rule(policy, "scribe", AgentRule(runs_in=("C1",)))
-        await set_access_policy(session, tenant_id=tenant_id, policy=ruled)
         return await set_access_policy(
-            session, tenant_id=tenant_id, policy=without_agent_rules(ruled, ("scribe",))
+            session, tenant_id=tenant_id, policy=without_agent_rules(policy, ("scribe",))
         )
 
 
 async def _rename(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
     """An agent's rename, which moves its rules in the stored row itself."""
     async with sm.begin() as session:
-        policy = await load_access_policy(session, tenant_id=tenant_id)
-        ruled = with_agent_rule(policy, "daimon", AgentRule(runs_in=("C1",)))
-        await set_access_policy(session, tenant_id=tenant_id, policy=ruled)
         return await rename_policy_keys(session, tenant_id=tenant_id, old="daimon", new="default")
 
 
@@ -623,7 +625,10 @@ async def test_an_ordinary_edit_keeps_the_stored_spaces_exactly(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], edit: str
 ) -> None:
     tenant_id = await _old_row(db_session)
+    await _with_rules(db_session_factory, tenant_id)
+    db_session.expire_all()
     before = await policy_revision(db_session, tenant_id=tenant_id)
+    assert (await _stored(db_session, tenant_id))["spaces"] == OLD_SPACES
 
     await EDITS[edit](db_session_factory, tenant_id)
 
