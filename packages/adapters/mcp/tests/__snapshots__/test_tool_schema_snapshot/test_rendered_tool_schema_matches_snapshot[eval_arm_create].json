@@ -163,6 +163,17 @@
           "backend": {
             "type": "string"
           },
+          "context_profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "effort": {
             "anyOf": [
               {

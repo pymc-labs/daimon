@@ -15,7 +15,7 @@ from daimon.core.turn.state import ContentBlock, ToolUseBlock, TurnState
 from pydantic import JsonValue
 
 PROTOCOL_VERSION: Final = "2025-06-18"
-_CLIENT: Final = {"name": "daimon-eval-probe", "version": "1"}
+_CLIENT: Final[JsonObject] = {"name": "daimon-eval-probe", "version": "1"}
 
 
 def _text(result: JsonValue) -> str:

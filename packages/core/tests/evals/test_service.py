@@ -6,15 +6,28 @@ import base64
 import json
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from daimon.core.config import EvalsSettings
+from daimon.core.config import EvalsSettings, EvalTarget
 from daimon.core.evals.access import Share, Subject, WorkspaceRole
 from daimon.core.evals.bundle import DirSource, ZipSource, sign, to_zip
 from daimon.core.evals.draft import Completion
-from daimon.core.evals.format import JsonObject, Run, sha256_hex
+from daimon.core.evals.format import (
+    Arm,
+    Case,
+    JsonObject,
+    LiveArm,
+    Run,
+    Safety,
+    Suite,
+    SuiteTarget,
+    sha256_hex,
+    to_document,
+)
+from daimon.core.evals.runs import target_refusal
 from daimon.core.evals.service import (
     BlindRun,
     EvalForbidden,
@@ -27,8 +40,9 @@ from daimon.core.evals.service import (
     SuiteDraft,
     SuitePick,
 )
-from daimon.core.evals.validate import LoadedRun, ValidationReport, validate_bundle
+from daimon.core.evals.validate import LoadedRun, ValidationReport, case_problems, validate_bundle
 from daimon.core.stores import evals as store
+from daimon.testing.eval_world import eval_case
 from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import bare_settings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -270,3 +284,45 @@ async def test_run_when_a_reviewer_reads_it_then_arms_and_item_ids_are_neutral(
     owner = await service.run(alex, run_id)
     assert isinstance(owner, Run) and [a.id for a in owner.arms] == ["baseline-a"], "owner: real"
     assert (await service.run(alex, run_id, blind=True)).model_dump()["arms"] == ["Arm 1"]
+
+
+def _target_run(
+    *, backend: str = "probe", profile: str = "alex", context: str | None = None,
+    declared: bool = True, confirm: str | None = None,
+) -> tuple[Suite, list[Case], list[Arm], dict[str, EvalTarget]]:  # fmt: skip
+    case = eval_case({"targets": [{"name": "records", "personas": {"u1": {"profile": profile}}}]})
+    suite = Suite(id="s", version=1, name="S", cases=[],
+                  targets=[SuiteTarget(name="records")] if declared else None)  # fmt: skip
+    arm = Arm(id="a", label="A", kind="live",
+              live=LiveArm(backend=backend, model="m", context_profile=context))  # fmt: skip
+    config = EvalTarget(url="http://target.example/mcp", profiles={"alex": {}}, confirm=confirm)
+    return suite, [case], [arm], {"records": config}
+
+
+@pytest.mark.parametrize(("kwargs", "safety", "refused"), [
+    ({}, "read_only", None),
+    ({"confirm": "x"}, "draft_then_cancel", None),
+    ({}, "draft_then_cancel", "can't tell a confirm"),
+    ({"backend": "anthropic"}, "read_only", "only on CLI or probe arms"),
+    ({"profile": "sam"}, "read_only", "has no profile sam"),
+    ({"context": "bare"}, "read_only", "context profile this suite lacks"),
+    ({"declared": False}, "read_only", "not declared in the suite"),
+])  # fmt: skip
+def test_target_refusal_when_run_cannot_reach_its_target_then_says_why(
+    kwargs: dict[str, Any], safety: Safety, refused: str | None
+) -> None:
+    suite, cases, arms, targets = _target_run(**kwargs)
+    reason = target_refusal(suite, cases, arms, safety, targets)
+    assert (reason is None) if refused is None else (reason and refused in reason), reason
+    assert target_refusal(suite, cases, arms, safety, {}), "an unconfigured target refuses"
+
+
+def test_case_problems_when_target_personas_or_probe_are_unmapped_then_listed() -> None:
+    targets = [{"name": "records", "personas": {"u9": {"profile": "alex"}}}]
+    case = eval_case({"targets": targets}, probe=[{"target": "other", "tool": "t", "as": "u1"}])
+    problems = case_problems(to_document(case), need_hash=False)
+    assert problems == [
+        "case: target records maps u9, who is not a participant",
+        "case: target records does not map the requester",
+        "case: probe call t as u1 on other is not mapped by the case's targets",
+    ], problems

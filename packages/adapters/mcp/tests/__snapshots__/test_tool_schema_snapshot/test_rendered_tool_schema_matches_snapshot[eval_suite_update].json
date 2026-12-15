@@ -73,6 +73,46 @@
         },
         "type": "object"
       },
+      "ContextFile": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "mode": {
+            "default": 420,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "type": "object"
+      },
+      "ContextProfile": {
+        "additionalProperties": false,
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/$defs/ContextFile"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "files"
+        ],
+        "type": "object"
+      },
+      "JsonValue": {},
       "JudgeConfig": {
         "additionalProperties": false,
         "properties": {
@@ -143,6 +183,179 @@
           "id",
           "kind",
           "models"
+        ],
+        "type": "object"
+      },
+      "LabelRule": {
+        "additionalProperties": false,
+        "properties": {
+          "calls": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/CallPattern"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "id": {
+            "type": "string"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "LabelSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "commands_allow": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "commands_deny": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "custom": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/LabelRule"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "off": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "payload_cap_bytes": {
+            "default": 100000,
+            "type": "integer"
+          },
+          "payload_share": {
+            "default": 0.8,
+            "type": "number"
+          },
+          "retry_errors": {
+            "default": 3,
+            "type": "integer"
+          },
+          "retry_pages": {
+            "default": 10,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "McpTool": {
+        "additionalProperties": false,
+        "properties": {
+          "annotations": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/$defs/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "input_schema": {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          "name": {
+            "type": "string"
+          },
+          "output_schema": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/$defs/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "name",
+          "input_schema"
         ],
         "type": "object"
       },
@@ -346,6 +559,17 @@
             ],
             "default": null
           },
+          "labels": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LabelSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "network": {
             "anyOf": [
               {
@@ -415,6 +639,20 @@
             ],
             "default": null
           },
+          "context_profiles": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/ContextProfile"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "defaults": {
             "anyOf": [
               {
@@ -458,6 +696,20 @@
             ],
             "default": null
           },
+          "targets": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/SuiteTarget"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "tool_aliases": {
             "anyOf": [
               {
@@ -475,6 +727,32 @@
         },
         "required": [
           "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "SuiteTarget": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/McpTool"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
           "name"
         ],
         "type": "object"

@@ -54,6 +54,14 @@
             "minimum": 1,
             "type": "integer"
           },
+          "safety": {
+            "default": "read_only",
+            "enum": [
+              "read_only",
+              "draft_then_cancel"
+            ],
+            "type": "string"
+          },
           "suite": {
             "$ref": "#/$defs/SuitePin"
           }

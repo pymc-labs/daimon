@@ -48,15 +48,11 @@ from daimon.core.evals.format import (
 from daimon.core.evals.runner.gemini import GeminiArms
 from daimon.core.evals.runner.harness import HarnessArms
 from daimon.core.evals.runner.item import ItemDeps, TurnRequest, link_world_calls
+from daimon.core.evals.runner.locks import environment_lock, release_environment
 from daimon.core.evals.runner.openai import OpenAIArms
 from daimon.core.evals.runner.probe import ProbeTurns
 from daimon.core.evals.runner.tools import McpService
-from daimon.core.evals.runner.turns import (
-    EvalTurns,
-    PodSettings,
-    environment_lock,
-    release_environment,
-)
+from daimon.core.evals.runner.turns import EvalTurns, PodSettings
 from daimon.core.evals.runner.worker import ArmTurns, run_next
 from daimon.core.evals.runs import RunDraft, RunService
 from daimon.core.evals.sandbox.runtime import CommandResult, PodHandle, PodSpec, SandboxError
