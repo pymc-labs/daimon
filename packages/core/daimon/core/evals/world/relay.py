@@ -388,6 +388,8 @@ class TargetRelay:
         try:
             for world_target in case.world.targets or ():
                 config = self._target(world_target.name)
+                if tenant_id not in config.workspaces:
+                    raise TargetError(f"target {world_target.name} is not available here")
                 if not config.reset:
                     continue
                 key = f"target:{world_target.name}"

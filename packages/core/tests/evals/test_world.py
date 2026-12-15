@@ -355,7 +355,8 @@ async def test_relay_over_http_when_draft_then_cancel_then_confirms_are_refused_
     case = _target_case(u1={"profile": "alex"})
     item_id = await make_running_item(db_session, tenant.id, case)
     config = EvalTarget(url=eval_target.URL, confirm=eval_target.CONFIRM_ARG,
-                        profiles={"alex": {"headers": {"X-User": "alex"}}})  # fmt: skip
+                        profiles={"alex": {"headers": {"X-User": "alex"}}},
+                        workspaces=[tenant.id])  # fmt: skip
     async with eval_target.serve_http() as transport:
         relay = TargetRelay(db_session_factory, {"records": config}, transport=transport)
         await relay.open(item_id, tenant.id, case, "draft_then_cancel", asyncio.Event())
@@ -401,6 +402,18 @@ async def test_relay_over_http_when_draft_then_cancel_then_confirms_are_refused_
     assert logged[3].rpc and logged[3].rpc.response_bytes > 0 and logged[3].rpc.persona == "u1"
 
 
+async def test_relay_open_when_the_workspace_left_the_target_then_the_item_is_refused(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="web")
+    case = _target_case(u1={"profile": "alex"})
+    item_id = await make_running_item(db_session, tenant.id, case)
+    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}})
+    relay = TargetRelay(db_session_factory, {"records": config})
+    with pytest.raises(relay_module.TargetError):
+        await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
+
+
 async def test_end_group_when_the_process_was_reaped_then_no_signal_is_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -425,6 +438,7 @@ async def test_relay_over_stdio_when_read_only_then_unannotated_reads_are_refuse
         command=server, reset=[sys.executable, "-c", hook, str(seen)], timeout_s=60,
         profiles={"alex": {"env": {"EVAL_TARGET_USER": "alex"}},
                   "sam": {"env": {"EVAL_TARGET_USER": "sam"}}},
+        workspaces=[tenant.id],
     )  # fmt: skip
     relay = TargetRelay(db_session_factory, {"records": config})
     await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
@@ -489,7 +503,8 @@ async def test_relay_when_target_misbehaves_then_no_cookie_carries_and_all_is_lo
     case = _target_case(u1={"profile": "alex"}, u2={"profile": "sam"})
     item_id = await make_running_item(db_session, tenant.id, case)
     seen: list[httpx.Request] = []
-    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}, "sam": {}})
+    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}, "sam": {}},
+                        workspaces=[tenant.id])  # fmt: skip
     relay = TargetRelay(db_session_factory, {"records": config}, transport=_fake_target(seen))
     await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
     try:
@@ -527,7 +542,8 @@ async def test_relay_over_stdio_when_first_calls_race_then_one_process_starts(
         tenant = await make_tenant(session, platform="web")
         item_id = await make_running_item(session, tenant.id, case)
     server = [sys.executable, "-m", "daimon.testing.eval_target"]
-    config = EvalTarget(command=server, timeout_s=60, profiles={"alex": {}})
+    config = EvalTarget(command=server, timeout_s=60, profiles={"alex": {}},
+                        workspaces=[tenant.id])  # fmt: skip
     relay = TargetRelay(db_session_factory, {"records": config})
     starts: list[str] = []
     start = relay_module._StdioUpstream.start  # pyright: ignore[reportPrivateUsage]
@@ -555,7 +571,7 @@ async def test_relay_when_calls_race_for_the_last_slots_then_the_limit_holds(
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="web")
         item_id = await make_running_item(session, tenant.id, case)
-    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}})
+    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}}, workspaces=[tenant.id])
     relay = TargetRelay(db_session_factory, {"records": config}, transport=_fake_target([]))
     await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
     try:
