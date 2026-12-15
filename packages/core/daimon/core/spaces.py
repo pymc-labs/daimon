@@ -13,8 +13,9 @@ Space lists who belongs to it and what it holds:
 - what it holds: `mcp_servers`, `repos_read` and `repos_write` (GitHub repository ids,
   opened to rooms only) and `agent`.
 - `meetings`, `drive` and `integrations`, which a Space held in an earlier release: carried
-  under their own names and written back as they are, opening nothing
-  (`SpaceSpec.carried_settings`). `daimon spaces convert` places them on a tool server.
+  under their own names and written back as stored, opening nothing
+  (`SpaceSpec.carried_settings`). A Spaces file may keep or remove one, never add or change
+  one (`carried_added_or_changed`), so the earlier release still reads every stored policy.
 
 `excluded_rooms` names rooms whose chat is never read. A workspace that names no Space has
 one open Space, `WORKSPACE`, that holds its keys and repositories and attaches nothing else.
@@ -183,8 +184,8 @@ class SpaceSpec:
     repos_write: tuple[str, ...] = ()
     agent: str | None = None
     carried_settings: Mapping[str, object] = field(default_factory=dict[str, object], hash=False)
-    """The `CARRIED_KEYS` that say something, as stored: Daimon reads none of them and they
-    open nothing. Kept so that saving the Spaces again writes them back unchanged."""
+    """The `CARRIED_KEYS` the Space holds, as stored, empty or not: Daimon reads none of them
+    and they open nothing. Kept so that saving the Spaces again writes them back unchanged."""
 
     @property
     def pinned(self) -> bool:
@@ -312,36 +313,65 @@ def _repos(
     return tuple(dict.fromkeys(out))
 
 
-def _says_something(value: object) -> bool:
-    """Whether a carried setting holds anything: an earlier release stored all three keys,
-    empty when unset (`[]`, or a `drive` of no folders and `personal_access` false)."""
-    if isinstance(value, Mapping):
-        return any(cast("Mapping[str, object]", value).values())
-    return bool(value)
+#: What the earlier release read for a `drive` entry it was not given.
+_DRIVE_UNSET: Final[Mapping[str, object]] = {"folders": [], "personal_access": False}
 
 
-def _carried_form(value: object) -> str:
-    """A carried setting as canonical JSON, to compare two by type as well as value (`true`
-    is not `1`). A mapping's empty entries are left out: the earlier release read a missing
-    `folders` as none and a missing `personal_access` as false."""
-    if isinstance(value, Mapping):
-        entries = cast("Mapping[str, object]", value).items()
-        value = {k: v for k, v in entries if not (v is None or v is False or v == [])}
-    return json.dumps(value, sort_keys=True, default=str)
+def _same(a: object, b: object) -> bool:
+    """Equal in type as well as value, all the way down (`true` is not `1`, `"1"` is not
+    `1`); a mapping's key order does not count, a list's order does."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        x, y = cast("dict[str, object]", a), cast("dict[str, object]", b)
+        return x.keys() == y.keys() and all(_same(x[k], y[k]) for k in x)
+    if isinstance(a, list):
+        x, y = cast("list[object]", a), cast("list[object]", b)
+        return len(x) == len(y) and all(map(_same, x, y))
+    return a == b
+
+
+def _as_read(key: str, value: object) -> object:
+    """A carried setting as the earlier release read it: a `drive` without `folders` held
+    none, and one without `personal_access` held false. Nothing else is filled in."""
+    if key == "drive" and isinstance(value, dict):
+        drive = cast("dict[str, object]", value)
+        return drive | {k: unset for k, unset in _DRIVE_UNSET.items() if k not in drive}
+    return value
 
 
 def carried_added_or_changed(
     stored: Mapping[str, object], filed: Mapping[str, object]
 ) -> tuple[str, ...]:
     """The carried settings of a Space in a Spaces file (`filed`) that the stored Space of
-    the same name (`stored`) does not hold as they are. A file may keep or remove a carried
-    setting, never add or change one: each was accepted by the release that stored it, which
-    must still read the Spaces after a rollback."""
+    the same name (`stored`) does not hold. A file may keep or remove a carried setting,
+    never add or change one: each was accepted by the release that stored it, which must
+    still read the Spaces after a rollback."""
     return tuple(
         key
         for key, value in filed.items()
-        if key not in stored or _carried_form(value) != _carried_form(stored[key])
+        if key not in stored or not _same(_as_read(key, value), _as_read(key, stored[key]))
     )
+
+
+def with_stored_carried(
+    filed: Mapping[str, SpaceSpec], stored: Mapping[str, SpaceSpec]
+) -> dict[str, SpaceSpec]:
+    """The Spaces of a file with each carried setting it keeps written as `stored` holds it,
+    so what is saved is what the earlier release saved, whatever spelling the file used."""
+    out: dict[str, SpaceSpec] = {}
+    for name, sp in filed.items():
+        held = stored.get(name)
+        if held is None:
+            out[name] = sp
+            continue
+        unkept = carried_added_or_changed(held.carried_settings, sp.carried_settings)
+        kept = {
+            key: value if key in unkept else held.carried_settings[key]
+            for key, value in sp.carried_settings.items()
+        }
+        out[name] = replace(sp, carried_settings=kept)
+    return out
 
 
 def _space(
@@ -386,7 +416,7 @@ def _space(
             strict=strict_repo_ids,
         ),
         agent=None if agent is None else _text(agent, where=f"{at} agent"),
-        carried_settings={k: raw[k] for k in CARRIED_KEYS if _says_something(raw.get(k))},
+        carried_settings={key: raw[key] for key in CARRIED_KEYS if key in raw},
     )
 
 

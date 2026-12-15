@@ -6,6 +6,7 @@ The workspace has two teams. "north" holds every room whose viewers all hold the
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Callable, Mapping
@@ -14,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -26,12 +27,12 @@ from daimon.adapters.cli.commands.spaces import (
     spaces_export,
 )
 from daimon.adapters.cli.tenant import TenantSelector
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import TenantAccessPolicy, is_discord_snowflake
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.space_access import Access, NoRoom, Place, Room, Standing, resolve_place
-from daimon.core.spaces import WORKSPACE, Audience, Call, spaces_of
+from daimon.core.spaces import CARRIED_KEYS, WORKSPACE, Audience, Call, spaces_of
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import (
     PolicyBase,
@@ -53,11 +54,14 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.spaces import Pin, named_space_id
 from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
+from hypothesis import given
+from hypothesis import strategies as st
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 GUILD = "1300000000000000001"
 NORTH_ROLE, SOUTH_ROLE = "1300000000000000021", "1300000000000000022"
+OPEN_ROLE = "1300000000000000023"
 ALICE, BOB, CAROL = "1300000000000000011", "1300000000000000012", "1300000000000000013"
 OPEN_ROOM, NORTH_ROOM, SOUTH_ROOM = (
     "1300000000000000031",
@@ -812,42 +816,228 @@ async def test_a_room_put_in_a_room_set_after_the_check_is_refused_under_the_loc
 
 
 # ---- Old settings: kept or removed by a file, never added or changed --------------------------
+# The release before old settings were carried reads them, and refuses a Space it cannot
+# read, which makes the whole policy unreadable: every DM and routine of the workspace then
+# refuses. So whatever this release stores after a rollback must be something it reads.
+# Both releases cannot run in one suite: its reader and its own export-then-apply are
+# copied here from `core/spaces.py` and `commands/spaces.py` as that release had them.
 
-#: The workspace's Spaces as an earlier release stored them: every Space with the three old
-#: keys, empty where unset.
-OLD_SPACES = {
-    "north": {
-        "rooms": [],
-        "member_roles": [NORTH_ROLE],
-        "guest_roles": [],
-        "meetings": ["m-north"],
-        "drive": {"folders": ["f-north"], "personal_access": True},
-        "integrations": [],
-        "mcp_servers": ["notes"],
-        "repos_read": [],
-        "repos_write": [],
-        "agent": None,
-    },
-    "south": {
-        "rooms": [SOUTH_ROOM],
-        "member_roles": [SOUTH_ROLE],
-        "guest_roles": [],
-        "meetings": [],
-        "drive": {"folders": [], "personal_access": False},
-        "integrations": [],
-        "mcp_servers": [],
-        "repos_read": [],
-        "repos_write": [],
-        "agent": None,
-    },
+#: The keys of a stored Space the earlier release read; any other refuses the Space.
+EARLIER_KEYS = (
+    "rooms",
+    "member_roles",
+    "guest_roles",
+    "meetings",
+    "drive",
+    "integrations",
+    "mcp_servers",
+    "repos_read",
+    "repos_write",
+    "agent",
+)
+#: Integrations from the earlier release's own table that a Space could name; the table
+#: also held seven vendor integrations, which these tests do not use.
+EARLIER_INTEGRATIONS = frozenset({"site_stats", "spend"})
+_DRIVE_KEYS = frozenset({"folders", "personal_access"})
+
+
+def _list(value: object, where: str) -> list[object]:
+    if value is None:
+        return []
+    if isinstance(value, list | tuple):
+        return list(cast("list[object]", value))
+    raise ValueError(f"{where} must be a list")
+
+
+def _text(value: object, where: str) -> str:
+    if isinstance(value, bool) or not isinstance(value, str | int):
+        raise ValueError(f"{where} holds {value!r}, which is not an id or a name")
+    if not (text := str(value).strip()):
+        raise ValueError(f"{where} holds an empty entry")
+    return text
+
+
+def _names(value: object, where: str, *, ids: bool = False) -> list[str]:
+    out = [_text(entry, where) for entry in _list(value, where)]
+    if ids and not all(is_discord_snowflake(x) for x in out):
+        raise ValueError(f"{where} holds an id that is not numeric")
+    return list(dict.fromkeys(out))
+
+
+def earlier_release_reads(space: Mapping[str, object]) -> dict[str, Any]:
+    """One stored Space as the earlier release read it, written back as it wrote it (every
+    key, the old ones empty where unset). Raises `ValueError` where it refused."""
+    if unknown := set(space) - set(EARLIER_KEYS):
+        raise ValueError(f"unknown keys: {sorted(unknown)}")
+    members = _names(space.get("member_roles"), "member_roles", ids=True)
+    guests = [
+        g for g in _names(space.get("guest_roles"), "guest_roles", ids=True) if g not in members
+    ]
+    if not members and not guests:
+        raise ValueError("no member_roles or guest_roles")
+    drive = space.get("drive") or {}
+    if not isinstance(drive, Mapping):
+        raise ValueError("drive must be a mapping")
+    drive = cast("Mapping[str, object]", drive)
+    if set(drive) - _DRIVE_KEYS:
+        raise ValueError("drive has unknown keys")
+    personal = drive.get("personal_access", False)
+    if not isinstance(personal, bool):
+        raise ValueError("drive.personal_access must be true or false")
+    integrations = _names(space.get("integrations"), "integrations")
+    if unknown_integrations := set(integrations) - EARLIER_INTEGRATIONS:
+        raise ValueError(f"unknown integrations: {sorted(unknown_integrations)}")
+    agent = space.get("agent")
+    return {
+        "rooms": _names(space.get("rooms"), "rooms", ids=True),
+        "member_roles": members,
+        "guest_roles": guests,
+        "meetings": _names(space.get("meetings"), "meetings"),
+        "drive": {"folders": _names(drive.get("folders"), "drive.folders"), "personal_access": personal},
+        "integrations": integrations,
+        "mcp_servers": _names(space.get("mcp_servers"), "mcp_servers"),
+        "repos_read": [str(int(r)) if r.isdecimal() else r for r in _names(space.get("repos_read"), "repos_read")],
+        "repos_write": [str(int(r)) if r.isdecimal() else r for r in _names(space.get("repos_write"), "repos_write")],
+        "agent": None if agent is None else _text(agent, "agent"),
+    }  # fmt: skip
+
+
+def earlier_release_applies(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """What the earlier release stored on applying its own export of `policy`: each Space
+    read and written back whole."""
+    spaces = {n: earlier_release_reads(sp) for n, sp in policy["spaces"].items()}
+    return {**policy, "spaces": spaces}
+
+
+def this_release_applies(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """What this release stores on applying its own export of `policy`: `export-yaml`'s
+    document, as YAML, made into a policy as `check` and `apply` make it."""
+    current = TenantAccessPolicy.model_validate(policy)
+    text = yaml.safe_dump(spaces_cmd.export_doc(current, {}), sort_keys=False)
+    _, _, made = spaces_cmd.filed_policy(yaml.safe_load(text), current, {})
+    return made.model_dump(mode="json")
+
+
+def _as_stored(policy: Mapping[str, Any]) -> str:
+    """The stored Spaces, byte for byte (JSON keeps `true` and `1` apart)."""
+    return json.dumps(policy["spaces"], sort_keys=True)
+
+
+def _saying(policy: Mapping[str, Any]) -> dict[str, dict[str, object]]:
+    """Each Space's old settings that hold something."""
+    held = {n: {k: sp.get(k) for k in CARRIED_KEYS} for n, sp in policy["spaces"].items()}
+    return {n: {k: v for k, v in old.items() if v and v != EMPTY_DRIVE} for n, old in held.items()}
+
+
+EMPTY_DRIVE = {"folders": [], "personal_access": False}
+_SPACE = {
+    "rooms": [],
+    "guest_roles": [],
+    "mcp_servers": ["notes"],
+    "repos_read": [],
+    "repos_write": [],
+    "agent": None,
 }
-#: The keys of a stored Space the earlier release reads; it refuses any other, and an
-#: `mcp_servers` that is not a list, for the whole policy.
-EARLIER_RELEASE_KEYS = frozenset(OLD_SPACES["north"])
+#: Three Spaces: two as the earlier release stored them (one with old settings, one with
+#: them all empty) and one as this release stores a Space a file kept no old setting in.
+MIXED = {
+    "spaces": {
+        "alpha": {
+            **_SPACE,
+            "member_roles": [NORTH_ROLE],
+            "meetings": ["m-north", "7"],
+            "drive": {"folders": ["f-north"], "personal_access": True},
+            "integrations": ["spend", "site_stats"],
+        },
+        "beta": {
+            **_SPACE,
+            "rooms": [SOUTH_ROOM],
+            "member_roles": [SOUTH_ROLE],
+            "meetings": [],
+            "drive": EMPTY_DRIVE,
+            "integrations": [],
+        },
+        "gamma": {**_SPACE, "member_roles": [OPEN_ROLE], "repos_read": ["7101"], "agent": "scribe"},
+    },
+    "excluded_room_ids": [],
+}
 
 
-async def _saved_old_row(w: World) -> None:
-    stored = {"spaces": OLD_SPACES, "space_order": list(OLD_SPACES)}
+def test_the_earlier_release_reader_refuses_what_that_release_refused() -> None:
+    space = MIXED["spaces"]["alpha"]
+    assert earlier_release_reads(space) == space, "it reads a Space it wrote as it is"
+    for broken in (
+        {**space, "drive": {"folders": [], "personal_access": None}},
+        {**space, "drive": {"folders": [], "shared": []}},
+        {**space, "integrations": ["crm"]},
+        {**space, "meetings": [True]},
+        {**space, "mcp_servers": "notes"},
+        {**space, "colour": "blue"},
+    ):
+        with pytest.raises(ValueError):
+            earlier_release_reads(broken)
+
+
+def test_every_order_of_up_to_four_applies_by_either_release_keeps_every_old_setting() -> None:
+    """Applies by the earlier release and this one, in any order, during a rolling deploy or
+    after a rollback: the old settings that hold something never change, the earlier release
+    reads every result, and this release's apply stores what it read unchanged. The 30
+    orders are the paths of a tree, walked once."""
+    said = _saying(MIXED)
+    releases = {"earlier": earlier_release_applies, "this": this_release_applies}
+    walked = 0
+    level: list[dict[str, Any]] = [MIXED]
+    for _ in range(4):
+        level = [releases[r](stored) for stored in level for r in releases]
+        for stored in level:
+            assert _saying(stored) == said
+            for space in stored["spaces"].values():
+                earlier_release_reads(space)
+            assert _as_stored(this_release_applies(stored)) == _as_stored(stored)
+        walked += len(level)
+    assert walked == 30
+
+
+_names_drawn = st.lists(
+    st.text("abcdefgh-7", min_size=1, max_size=5).filter(lambda t: t.strip() == t),
+    max_size=3,
+    unique=True,
+)
+_EARLIER_OLD = st.fixed_dictionaries(
+    {
+        "meetings": _names_drawn,
+        "drive": st.fixed_dictionaries({"folders": _names_drawn, "personal_access": st.booleans()}),
+        "integrations": st.lists(st.sampled_from(sorted(EARLIER_INTEGRATIONS)), unique=True),
+    }
+)
+
+
+@st.composite
+def stored_policies(draw: st.DrawFn) -> dict[str, Any]:
+    """A stored policy of up to three Spaces, each as the earlier release stored it (every
+    old key, empty or not) or as this release stores it after a file removed some or all."""
+    stored: dict[str, Any] = {}
+    for n, role in enumerate((NORTH_ROLE, SOUTH_ROLE, OPEN_ROLE)[: draw(st.integers(1, 3))]):
+        old = draw(_EARLIER_OLD)
+        kept = draw(st.sampled_from(("all", "some")))
+        if kept == "some":
+            old = {k: v for k, v in old.items() if draw(st.booleans())}
+        stored[f"space-{n}"] = {**_SPACE, "member_roles": [role], **old}
+    return {"spaces": stored, "excluded_room_ids": []}
+
+
+@given(stored=stored_policies())
+def test_export_then_apply_stores_every_stored_shape_unchanged(stored: dict[str, Any]) -> None:
+    """Every old setting is kept by its presence, empty or not; the earlier release reads
+    the result."""
+    again = this_release_applies(stored)
+    assert _as_stored(again) == _as_stored(stored)
+    for space in again["spaces"].values():
+        earlier_release_reads(space)
+
+
+async def _saved(w: World, policy: Mapping[str, Any]) -> None:
+    stored = {**policy, "space_order": list(policy["spaces"])}
     async with w.sessions.begin() as session:
         await set_access_policy(
             session, tenant_id=w.tenant, policy=TenantAccessPolicy.model_validate(stored)
@@ -868,89 +1058,146 @@ def _file_of(tmp_path: Path, doc: Mapping[str, object]) -> Path:
     return _file(tmp_path, yaml.safe_dump({"why": "test", "approved_by": "an admin", **doc}))
 
 
-async def test_check_names_the_old_settings_a_file_keeps_and_says_they_open_nothing(
+async def test_check_and_apply_of_the_export_change_nothing_and_say_old_settings_open_nothing(
     schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
     w = await _world(schema_sessionmaker)
-    await _saved_old_row(w)
+    await _saved(w, MIXED)
+    before = await _stored_spaces(w)
     exported = await _exported(w)
-    assert exported["spaces"]["north"]["drive"] == OLD_SPACES["north"]["drive"], "as stored"
-    assert "meetings" not in exported["spaces"]["south"], "an empty old setting is left out"
+    assert exported["spaces"]["beta"]["drive"] == EMPTY_DRIVE, "an empty one is kept by naming it"
+    assert not set(CARRIED_KEYS) & set(exported["spaces"]["gamma"])
+    path = _file_of(tmp_path, exported)
 
-    report, code = await _checked(w, _file_of(tmp_path, exported))
-
+    report, code = await _checked(w, path)
     assert code == 0, report
     assert "- Nothing: the Spaces are as stored." in report
     assert (
-        "Old settings open nothing until `daimon spaces convert` is run. "
-        'Kept as they are: "north" (meetings, drive).'
+        "Old settings open nothing. Keep the stored value unchanged or remove it. "
+        'Kept as stored: "alpha" (meetings, drive, integrations), "beta" (meetings, drive, '
+        "integrations)."
     ) in report
+    await _apply(w, path, _base(report), stage_only=True)
+    assert json.dumps(await _stored_spaces(w), sort_keys=True) == json.dumps(before, sort_keys=True)
 
 
-async def test_a_file_that_removes_an_old_setting_applies_and_the_earlier_release_reads_it(
-    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+def _alpha(**changes: object) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def change(doc: dict[str, Any]) -> dict[str, Any]:
+        doc["spaces"]["alpha"].update(changes)
+        return doc
+
+    return change
+
+
+def _alpha_drive(**changes: object) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def change(doc: dict[str, Any]) -> dict[str, Any]:
+        doc["spaces"]["alpha"]["drive"] = {**doc["spaces"]["alpha"]["drive"], **changes}
+        return doc
+
+    return change
+
+
+def _without(key: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def change(doc: dict[str, Any]) -> dict[str, Any]:
+        del doc["spaces"]["alpha"][key]
+        return doc
+
+    return change
+
+
+def _reordered_drive(doc: dict[str, Any]) -> dict[str, Any]:
+    doc["spaces"]["alpha"]["drive"] = dict(reversed(doc["spaces"]["alpha"]["drive"].items()))
+    return doc
+
+
+def _beta_drive_unset(doc: dict[str, Any]) -> dict[str, Any]:
+    doc["spaces"]["beta"]["drive"] = {}
+    return doc
+
+
+@pytest.mark.parametrize(
+    ("change", "kept"),
+    [
+        (_without("drive"), {"meetings": ["m-north", "7"], "integrations": ["spend", "site_stats"]}),
+        (_reordered_drive, None),
+        (_beta_drive_unset, None),
+    ],
+    ids=["one-removed", "drive-keys-in-another-order", "drive-written-without-its-unset-keys"],
+)  # fmt: skip
+async def test_a_file_that_keeps_or_removes_old_settings_applies_and_the_earlier_release_reads_it(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    change: Callable[[dict[str, Any]], dict[str, Any]],
+    kept: dict[str, object] | None,
 ) -> None:
+    """What a kept old setting stores is the stored value, whatever spelling the file used."""
     w = await _world(schema_sessionmaker)
-    await _saved_old_row(w)
-    doc = await _exported(w)
-    del doc["spaces"]["north"]["drive"]
-    path = _file_of(tmp_path, doc)
+    await _saved(w, MIXED)
+    before = await _stored_spaces(w)
+    path = _file_of(tmp_path, change(await _exported(w)))
 
-    report = await _check(w, path)
-    assert 'The Space "north", old settings: removes drive.' in report
+    report, code = await _checked(w, path)
+    assert code == 0, report
     await _apply(w, path, _base(report), stage_only=True)
 
     stored = await _stored_spaces(w)
-    assert stored["north"]["meetings"] == ["m-north"] and "drive" not in stored["north"]
-    for name, space in stored.items():
-        assert set(space) <= EARLIER_RELEASE_KEYS, name
-        assert isinstance(space["mcp_servers"], list), name
-
-
-def _north(doc: dict[str, Any], **changes: object) -> dict[str, Any]:
-    doc["spaces"]["north"].update(changes)
-    return doc
+    if kept is None:
+        assert json.dumps(stored, sort_keys=True) == json.dumps(before, sort_keys=True)
+    else:
+        assert 'The Space "alpha", old settings: removes drive.' in report
+        assert {k: stored["alpha"][k] for k in CARRIED_KEYS if k in stored["alpha"]} == kept
+    for space in stored.values():
+        earlier_release_reads(space)
 
 
 @pytest.mark.parametrize(
     ("change", "said"),
     [
         (
-            lambda doc: doc["spaces"]["south"].update(integrations=["crm-sync"]) or doc,
-            'The Space "south" adds the old setting integrations.',
+            lambda doc: {**doc, "spaces": {**doc["spaces"], "gamma": {**doc["spaces"]["gamma"], "integrations": ["site_stats"]}}},
+            'The Space "gamma" adds the old setting integrations.',
         ),
+        (_alpha(meetings=["m-north", "7", "m-elsewhere"]), 'The Space "alpha" changes the old setting meetings.'),
+        (_alpha(meetings=["m-north", 7]), 'The Space "alpha" changes the old setting meetings.'),
+        (_alpha_drive(personal_access=1), 'The Space "alpha" changes the old setting drive.'),
+        (_alpha_drive(personal_access=None), 'The Space "alpha" changes the old setting drive.'),
+        (_alpha_drive(shared=[]), 'The Space "alpha" changes the old setting drive.'),
+        (_alpha_drive(bogus=False), 'The Space "alpha" changes the old setting drive.'),
         (
-            lambda doc: _north(doc, meetings=["m-north", "m-elsewhere"]),
-            'The Space "north" changes the old setting meetings.',
-        ),
-        (
-            lambda doc: _north(doc, drive={"folders": ["f-north"], "personal_access": 1}),
-            'The Space "north" changes the old setting drive.',
-        ),
-        (
-            lambda doc: {**doc, "spaces": {"northern": doc["spaces"]["north"]}},
-            'The Space "northern" adds the old setting meetings.',
+            lambda doc: {**doc, "spaces": {"alpha-2": doc["spaces"]["alpha"], "beta": doc["spaces"]["beta"]}},
+            'The Space "alpha-2" adds the old setting meetings.',
         ),
     ],
-    ids=["added", "changed", "one-for-true", "renamed"],
-)
+    ids=[
+        "added",
+        "changed",
+        "number-for-text",
+        "one-for-true",
+        "null-for-a-bool",
+        "an-extra-empty-key",
+        "an-extra-false-key",
+        "renamed",
+    ],
+)  # fmt: skip
 async def test_a_file_that_adds_or_changes_an_old_setting_is_refused_by_check_and_apply(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     change: Callable[[dict[str, Any]], dict[str, Any]],
     said: str,
 ) -> None:
+    """Each of these the earlier release would refuse, or read as something else."""
     w = await _world(schema_sessionmaker)
-    await _saved_old_row(w)
+    await _saved(w, MIXED)
+    before = await _stored_spaces(w)
     path = _file_of(tmp_path, change(await _exported(w)))
     revision = await _revision(w)
 
     report, code = await _checked(w, path)
     assert code == spaces_cmd.REFUSES, report
-    assert f"- {said} A Spaces file may keep or remove an old setting" in report
+    assert f"- {said} Old settings open nothing: a Spaces file may keep" in report
     stored = await _base_of(w)
     base = f"{stored.rev}:{stored.digest[:16]}:{_proposal(report)[:16]}"  # check prints none
     with pytest.raises(SpacesRefused, match=re.escape(said)):
         await _apply(w, path, base, stage_only=True)
     assert await _revision(w) == revision
-    assert await _stored_spaces(w) == OLD_SPACES
+    assert await _stored_spaces(w) == before

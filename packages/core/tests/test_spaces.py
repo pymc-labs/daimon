@@ -8,7 +8,6 @@ against an oracle written without the module, on a small profile by default; set
 from __future__ import annotations
 
 import ast
-import itertools
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -127,7 +126,7 @@ TEAM_POLICY = compiled(
             "guest_roles": [GUEST_A],
             "meetings": ["m-team"],
             "drive": {"folders": ["f-team"], "personal_access": True},
-            "integrations": ["crm-sync"],
+            "integrations": ["site_stats"],
             "repos_write": ["101"],
         },
         "acme": {
@@ -519,7 +518,7 @@ def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> 
     assert team.carried_settings == {
         "meetings": ["5f0000000000000000000001", "5f0000000000000000000002"],
         "drive": {"personal_access": True},
-        "integrations": ["crm-sync", "site-figures"],
+        "integrations": ["site_stats", "spend"],
     }, "kept as the file holds them, opening nothing (`run` below)"
     assert team.repos_write == (
         "900000001",
@@ -632,7 +631,7 @@ class Gen:
                 "member_roles": [P_TEAM],
                 "guest_roles": [P_GUEST],
                 "meetings": ["m-core"],
-                "integrations": ["crm-sync"],
+                "integrations": ["site_stats"],
                 "repos_write": ["11"],
             }
             if self.lab:
@@ -831,79 +830,16 @@ def test_every_place_kind_is_one_the_decision_knows() -> None:
 
 
 # ---- Old settings: carried, written back, opening nothing -------------------------------------
+# What a Spaces file may do with them, through `daimon spaces export-yaml | check | apply`, and
+# that the earlier release reads what is stored after each, is in the command line's tests.
 
-#: The keys of a stored Space that the release before old settings were carried reads
-#: (`_SPACE_KEYS` in its `core/spaces.py`). That release refuses a Space with any other key,
-#: or with `mcp_servers` that is not a list, and then the whole policy: every DM and routine
-#: of the workspace refuses. Recorded here because both releases cannot run in one suite.
-EARLIER_RELEASE_KEYS = frozenset(
-    {
-        "rooms",
-        "member_roles",
-        "guest_roles",
-        "meetings",
-        "drive",
-        "integrations",
-        "mcp_servers",
-        "repos_read",
-        "repos_write",
-        "agent",
-    }
-)
-_LISTS = EARLIER_RELEASE_KEYS - {"drive", "agent"}
-
-
-def earlier_release_reads(space: Mapping[str, Any]) -> None:
-    """The earlier release's checks of one stored Space's shape, as its reader made them:
-    raises `ValueError` where it refuses. It also refused an integration name outside its
-    own table, which a Spaces file now cannot add (`carried_added_or_changed`)."""
-    if unknown := set(space) - EARLIER_RELEASE_KEYS:
-        raise ValueError(f"unknown keys: {sorted(unknown)}")
-    for key in _LISTS:
-        if not isinstance(space.get(key) or [], list):
-            raise ValueError(f"{key} must be a list")
-    drive = space.get("drive") or {}
-    if not isinstance(drive, dict) or set(drive) - {"folders", "personal_access"}:
-        raise ValueError("drive has unknown keys")
-    if not isinstance(drive.get("personal_access", False), bool):
-        raise ValueError("drive.personal_access must be true or false")
-
-
-def earlier_release_applies(stored: Mapping[str, Any]) -> dict[str, Any]:
-    """What the earlier release stores when the Spaces file it exports from `stored` is
-    applied again: every key, the three old ones empty where unset."""
-    out: dict[str, Any] = {}
-    for name, space in stored["spaces"].items():
-        earlier_release_reads(space)
-        drive = space.get("drive") or {}
-        out[name] = {
-            **{key: list(space.get(key) or []) for key in sorted(_LISTS)},
-            "drive": {
-                "folders": list(drive.get("folders") or []),
-                "personal_access": drive.get("personal_access", False),
-            },
-            "agent": space.get("agent"),
-        }
-    return {**stored, "spaces": out}
-
-
-def applies(stored: Mapping[str, Any]) -> dict[str, Any]:
-    """What this release stores when the Spaces file it exports from `stored` is applied
-    again: each Space's stored form with its empty values left out, compiled again."""
-    file = {
-        name: {k: v for k, v in sp.to_json().items() if v}
-        for name, sp in spaces.spaces_of(stored).items()
-    }
-    return {**stored, **compiled(file, excluded_rooms=stored["excluded_room_ids"])}
-
-
-#: Old settings that say something, as an earlier release stored them.
+#: Old settings as the earlier release stored them, with integrations its own table named.
 OLD = {
     "meetings": ["m-sales"],
     "drive": {"folders": ["f-1"], "personal_access": True},
-    "integrations": ["crm-sync"],
+    "integrations": ["site_stats"],
 }
-#: The same three keys, empty, as an earlier release stored them for a Space without them.
+#: The same three keys, empty, as the earlier release stored them for a Space without them.
 EMPTY_OLD = {"meetings": [], "drive": {"folders": [], "personal_access": False}, "integrations": []}
 SAVED_OLD_ROW = {
     "spaces": {
@@ -915,7 +851,7 @@ SAVED_OLD_ROW = {
             "mcp_servers": ["notes"],
             "repos_read": ["201"],
             "repos_write": [],
-            "agent": "helper",
+            "agent": "scribe",
         },
         "beta": {
             "rooms": [],
@@ -932,15 +868,12 @@ SAVED_OLD_ROW = {
 }
 
 
-def _held(policy: Mapping[str, Any]) -> dict[str, dict[str, object]]:
-    return {n: dict(sp.carried_settings) for n, sp in spaces.spaces_of(policy).items()}
-
-
-def test_a_saved_row_with_old_settings_reads_and_keeps_those_that_say_something() -> None:
+def test_a_saved_row_with_old_settings_reads_and_keeps_each_as_stored_empty_or_not() -> None:
     found = spaces.spaces_of(SAVED_OLD_ROW)
     assert found["alpha"].carried_settings == OLD
-    assert found["beta"].carried_settings == {}, "empty old settings are dropped"
-    assert found["alpha"].to_json() == SAVED_OLD_ROW["spaces"]["alpha"], "written back as read"
+    assert found["beta"].carried_settings == EMPTY_OLD, "an empty one is kept: it is there"
+    for name, sp in found.items():
+        assert sp.to_json() == SAVED_OLD_ROW["spaces"][name], "written back as read"
 
 
 def _general_only(policy: Mapping[str, Any]) -> dict[str, Any]:
@@ -965,26 +898,7 @@ def test_a_saved_row_with_old_settings_opens_exactly_what_its_general_settings_o
     assert decide(with_old, Call(routine, "alice", GENERAL)).spaces == ("beta",)
 
 
-def test_every_order_of_up_to_four_applies_by_either_release_keeps_every_old_setting() -> None:
-    """Applies by the earlier release and this one, in any order, during a rolling deploy or
-    after a rollback: each keeps every old setting, and both releases read the result."""
-    releases = {"earlier": earlier_release_applies, "this": applies}
-    orders = [o for n in range(1, 5) for o in itertools.product(releases, repeat=n)]
-    assert len(orders) == 30
-    for order in orders:
-        stored: dict[str, Any] = SAVED_OLD_ROW
-        for release in order:
-            stored = releases[release](stored)
-        assert _held(stored) == {"alpha": OLD, "beta": {}}, order
-        for space in stored["spaces"].values():
-            earlier_release_reads(space)
-
-
-def test_this_release_stores_only_keys_the_earlier_release_reads() -> None:
-    stored = applies(SAVED_OLD_ROW)
-    for name, space in stored["spaces"].items():
-        assert set(space) <= EARLIER_RELEASE_KEYS, name
-        assert isinstance(space["mcp_servers"], list), name
+_DRIVE = {"folders": ["f-1"], "personal_access": False}
 
 
 @pytest.mark.parametrize(
@@ -993,92 +907,77 @@ def test_this_release_stores_only_keys_the_earlier_release_reads() -> None:
         (OLD, OLD, ()),
         (OLD, {"meetings": ["m-sales"]}, ()),
         (OLD, {}, ()),
+        (EMPTY_OLD, EMPTY_OLD, ()),
         ({}, {"meetings": ["m-sales"]}, ("meetings",)),
-        (OLD, {**OLD, "integrations": ["crm-sync", "notes-app"]}, ("integrations",)),
-        (OLD, {**OLD, "drive": {"folders": ["f-1"], "personal_access": 1}}, ("drive",)),
-        (OLD, {**OLD, "drive": {"folders": ["f-1"], "personal_access": "yes"}}, ("drive",)),
-        (
-            {"drive": {"folders": [], "personal_access": True}},
-            {"drive": {"personal_access": True}},
-            (),
-        ),
-        (
-            {"drive": {"folders": ["f-1"]}},
-            {"drive": {"folders": ["f-1"], "personal_access": False}},
-            (),
-        ),
-        (
-            {"drive": {"folders": ["f-1"]}},
-            {"drive": {"folders": ["f-1"], "personal_access": 0}},
-            ("drive",),
-        ),
+        ({}, {"meetings": []}, ("meetings",)),
+        (OLD, {**OLD, "integrations": ["site_stats", "spend"]}, ("integrations",)),
+        (OLD, {**OLD, "meetings": ["m-sales", "m-sales"]}, ("meetings",)),
+        (OLD, {**OLD, "integrations": []}, ("integrations",)),
+        ({"drive": _DRIVE}, {"drive": {"personal_access": False, "folders": ["f-1"]}}, ()),
+        ({"drive": EMPTY_OLD["drive"]}, {"drive": {}}, ()),
+        ({"drive": {"folders": [], "personal_access": True}}, {"drive": {"personal_access": True}}, ()),
+        ({"drive": _DRIVE}, {"drive": {"folders": ["f-1"]}}, ()),
+        ({"drive": _DRIVE}, {"drive": {**_DRIVE, "personal_access": None}}, ("drive",)),
+        ({"drive": _DRIVE}, {"drive": {**_DRIVE, "shared": []}}, ("drive",)),
+        ({"drive": _DRIVE}, {"drive": {**_DRIVE, "bogus": False}}, ("drive",)),
+        ({"drive": _DRIVE}, {"drive": {**_DRIVE, "folders": None}}, ("drive",)),
+        ({"drive": _DRIVE}, {"drive": None}, ("drive",)),
+        ({"drive": EMPTY_OLD["drive"]}, {"drive": None}, ("drive",)),
+        (OLD, {"drive": {"folders": ["f-1"], "personal_access": 1}}, ("drive",)),
+        ({"drive": _DRIVE}, {"drive": {**_DRIVE, "personal_access": 0}}, ("drive",)),
+        ({"meetings": [1]}, {"meetings": ["1"]}, ("meetings",)),
+        ({"meetings": ["1"]}, {"meetings": [1]}, ("meetings",)),
+        (OLD, {"meetings": "m-sales"}, ("meetings",)),
     ],
     ids=[
         "kept",
         "some-removed",
         "all-removed",
+        "empty-kept",
         "added",
+        "empty-added",
         "changed",
-        "one-for-true",
-        "text-for-true",
+        "repeated",
+        "emptied",
+        "key-order",
+        "drive-unset-both-ways",
         "no-folders-written-or-not",
         "false-written-or-not",
+        "null-for-false",
+        "extra-empty-list",
+        "extra-false",
+        "null-folders",
+        "null-drive",
+        "null-for-unset-drive",
+        "one-for-true",
         "zero-for-false",
+        "text-for-number",
+        "number-for-text",
+        "text-for-list",
     ],
-)
+)  # fmt: skip
 def test_a_file_may_keep_or_remove_an_old_setting_never_add_or_change_one(
     stored: Mapping[str, object], filed: Mapping[str, object], refused: tuple[str, ...]
 ) -> None:
-    """Compared by type as well as value: `1` is not `true`, though Python counts them equal.
-    A missing `folders` or `personal_access` is what the earlier release read as none."""
+    """Kept means equal in type as well as value, all the way down (`1` is not `true`,
+    though Python counts them equal), in any key order. The only other sameness is the one
+    the earlier release read: a `drive` without `folders` holds none, and one without
+    `personal_access` holds false. Nothing else is filled in or dropped."""
     assert spaces.carried_added_or_changed(stored, filed) == refused
 
 
-_ids = st.lists(st.text("abcdefgh-", min_size=1, max_size=6), min_size=1, max_size=3)
-_EMPTY = {"meetings": [], "drive": {"folders": [], "personal_access": False}, "integrations": []}
-_SAYS = {
-    "meetings": _ids,
-    "integrations": _ids,
-    "drive": st.one_of(
-        st.fixed_dictionaries({"folders": _ids, "personal_access": st.booleans()}),
-        st.just({"folders": [], "personal_access": True}),
-        st.just({"personal_access": True}),
-    ),
-}
-
-
-@st.composite
-def saved_spaces(draw: st.DrawFn) -> tuple[dict[str, Any], dict[str, dict[str, object]]]:
-    """A saved policy as an earlier release stored it, and the old settings that say
-    something in it, known by how each was drawn."""
-    stored: dict[str, Any] = {}
-    expected: dict[str, dict[str, object]] = {}
-    for n, role in enumerate((TEAM_A, ACME, GLOBEX)[: draw(st.integers(1, 3))]):
-        name = f"space-{n}"
-        space: dict[str, Any] = {"member_roles": [role], "mcp_servers": ["notes"]}
-        expected[name] = {}
-        for key in spaces.CARRIED_KEYS:
-            match draw(st.sampled_from(("absent", "empty", "says"))):
-                case "empty":
-                    space[key] = _EMPTY[key]
-                case "says":
-                    space[key] = expected[name][key] = draw(_SAYS[key])
-                case _:
-                    pass
-        stored[name] = space
-    return {"spaces": stored, "excluded_room_ids": []}, expected
-
-
-@given(drawn=saved_spaces())
-def test_reading_exporting_and_compiling_again_keep_every_old_setting(
-    drawn: tuple[dict[str, Any], dict[str, dict[str, object]]],
-) -> None:
-    """The oracle is how each old setting was drawn: empty ones are dropped, every other one
-    survives the read, the export to a file and the compile of that file, unchanged."""
-    stored, expected = drawn
-    assert _held(stored) == expected
-    again = applies(stored)
-    assert _held(again) == expected
-    assert _held(applies(again)) == expected
-    for space in again["spaces"].values():
-        earlier_release_reads(space)
+def test_an_old_setting_a_file_keeps_is_written_as_stored() -> None:
+    stored = spaces.spaces_of(SAVED_OLD_ROW)
+    filed = {
+        "alpha": replace(stored["alpha"], carried_settings={"drive": {"personal_access": True, "folders": ["f-1"]}}),
+        "beta": replace(stored["beta"], carried_settings={"drive": {}, "meetings": []}),
+        "gamma": replace(stored["beta"], name="gamma", carried_settings={"meetings": ["m-new"]}),
+    }  # fmt: skip
+    kept = spaces.with_stored_carried(filed, stored)
+    assert kept["alpha"].carried_settings == {"drive": OLD["drive"]}
+    assert kept["beta"].carried_settings == {
+        "drive": EMPTY_OLD["drive"],
+        "meetings": [],
+    }, "the stored spelling, whatever the file wrote"
+    assert kept["gamma"] is filed["gamma"], "no stored Space: added, and refused elsewhere"
+    assert list(kept) == list(filed)

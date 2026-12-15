@@ -457,7 +457,7 @@ OLD_SPACES = {
         "guest_roles": [],
         "meetings": ["m-team"],
         "drive": {"folders": ["f-team"], "personal_access": True},
-        "integrations": ["crm-sync"],
+        "integrations": ["site_stats"],
         "mcp_servers": ["notes"],
         "repos_read": [],
         "repos_write": ["101"],
@@ -561,10 +561,10 @@ async def _agent_rules(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUI
     policy without the agent's rules (`without_agent_rules`)."""
     async with sm.begin() as session:
         policy = await load_access_policy(session, tenant_id=tenant_id)
-        ruled = with_agent_rule(policy, "helper", AgentRule(runs_in=("C1",)))
+        ruled = with_agent_rule(policy, "scribe", AgentRule(runs_in=("C1",)))
         await set_access_policy(session, tenant_id=tenant_id, policy=ruled)
         return await set_access_policy(
-            session, tenant_id=tenant_id, policy=without_agent_rules(ruled, ("helper",))
+            session, tenant_id=tenant_id, policy=without_agent_rules(ruled, ("scribe",))
         )
 
 

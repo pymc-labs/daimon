@@ -4,7 +4,9 @@ A Spaces file is YAML as `daimon.core.spaces.load_yaml_spaces_doc` reads it: eac
 roles, pinned rooms and what it holds, the rooms whose chat is never read
 (`excluded_rooms`), `resolved_repo_ids`, `why` and `approved_by`. Everything particular to a
 deployment (its Spaces, rooms, roles and repositories) comes from the file. A repository
-may be named `owner/name` when the workspace has connected it.
+may be named `owner/name` when the workspace has connected it. A Space's old settings
+(`meetings`, `drive`, `integrations`) open nothing: a file may keep each as stored or remove
+it, never add or change one, and what it keeps is saved as stored.
 
 - `check FILE [--full]` changes nothing. Totals and refusals come first, then a few
   examples of each list (`--full` shows them all): what `apply` would change; which rooms
@@ -49,17 +51,20 @@ from daimon.core.config import load_settings
 from daimon.core.errors import DaimonError
 from daimon.core.place_audience import room_facts_for
 from daimon.core.spaces import (
+    CARRIED_KEYS,
     HELD_PATH,
     STALE,
     WORKSPACE,
     Audience,
     Call,
+    SpacesDocument,
     SpaceSpec,
     canonical_policy_sha256,
     carried_added_or_changed,
     decide,
     load_yaml_spaces_doc,
     spaces_of,
+    with_stored_carried,
 )
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import (
@@ -122,8 +127,6 @@ _LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "carried_settings": ("old setting", "old settings"),
 }
 _HOLDS: Final = ("mcp_servers", "repos_read", "repos_write", "carried_settings")
-_CONVERT: Final = "`daimon spaces convert`"
-"""The command that places a Space's old settings on a tool server."""
 
 
 class SpacesRefused(DaimonError):
@@ -318,9 +321,9 @@ def _carried_problems(before: Mapping[str, SpaceSpec], after: Mapping[str, Space
         for key in carried_added_or_changed(stored, sp.carried_settings):
             verb = "changes" if key in stored else "adds"
             out.append(
-                f'The Space "{name}" {verb} the old setting {key}. A Spaces file may keep or '
-                f"remove an old setting, never add or change one: run {_CONVERT} to place "
-                "old settings on a tool server."
+                f'The Space "{name}" {verb} the old setting {key}. Old settings open nothing: '
+                "a Spaces file may keep the stored value unchanged or remove it, never add or "
+                "change one."
             )
     return out
 
@@ -337,8 +340,8 @@ def _carried_note(after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec
             kept.append(f'"{name}" ({", ".join(same)})')
     if not any(sp.carried_settings for sp in (*after.values(), *before.values())):
         return None
-    held = f" Kept as they are: {', '.join(kept)}." if kept else ""
-    return f"Old settings open nothing until {_CONVERT} is run.{held}"
+    held = f" Kept as stored: {', '.join(kept)}." if kept else ""
+    return f"Old settings open nothing. Keep the stored value unchanged or remove it.{held}"
 
 
 def _excluded_changes(was: tuple[str, ...], now: tuple[str, ...], names: _Names) -> list[str]:
@@ -571,6 +574,23 @@ def _stored_part(policy: TenantAccessPolicy, keys: Mapping[str, object]) -> dict
     return policy.model_dump(mode="json", include=set(keys))
 
 
+def filed_policy(
+    doc: Mapping[str, object], current: TenantAccessPolicy, repos: Mapping[str, int]
+) -> tuple[SpacesDocument, dict[str, Any], TenantAccessPolicy]:
+    """What a Spaces file makes of the stored policy `current`: the checked file, the part
+    of the policy it sets, and the whole policy. Each old setting the file keeps is written
+    as `current` holds it. Raises `SpacesRefused` on a file with a problem."""
+    try:
+        checked = load_yaml_spaces_doc(doc, repo_ids={n: str(r) for n, r in repos.items()})
+    except ValueError as err:
+        raise SpacesRefused(f"The Spaces file has a problem: {err}. Nothing was changed.") from err
+    filed = {**checked.policy, "space_order": list(checked.policy[_SPACES_KEY])}
+    kept = with_stored_carried(spaces_of(filed), spaces_of(_stored_part(current, filed)))
+    part = {**filed, _SPACES_KEY: {name: sp.to_json() for name, sp in kept.items()}}
+    rest = {k: v for k, v in current.model_dump(mode="json").items() if k not in part}
+    return checked, part, TenantAccessPolicy.model_validate({**rest, **part})
+
+
 async def _plan(
     session: AsyncSession,
     tenant_id: uuid.UUID,
@@ -580,14 +600,8 @@ async def _plan(
     default_agent: str | None,
 ) -> _Plan:
     repos = await space_store.connected_repo_ids(session, tenant_id=tenant_id)
-    try:
-        checked = load_yaml_spaces_doc(doc, repo_ids={n: str(r) for n, r in repos.items()})
-    except ValueError as err:
-        raise SpacesRefused(f"The Spaces file has a problem: {err}. Nothing was changed.") from err
     current, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
-    part = {**checked.policy, "space_order": list(checked.policy[_SPACES_KEY])}
-    rest = {k: v for k, v in current.model_dump(mode="json").items() if k not in part}
-    policy = TenantAccessPolicy.model_validate({**rest, **part})
+    checked, part, policy = filed_policy(doc, current, repos)
     stored = _stored_part(current, part)
     before, after = spaces_of(stored), spaces_of(part)
     names = _Names(_room_names(raw), {str(r): n for n, r in repos.items()})
@@ -1189,7 +1203,7 @@ def _space_doc(sp: SpaceSpec, repo_name: Mapping[str, str]) -> dict[str, Any]:
     for key, value in sp.to_json().items():
         if key.startswith("repos_"):
             value = [repo_name.get(r, r) for r in cast("list[str]", value)]
-        if value:
+        if value or key in CARRIED_KEYS:  # an old setting is kept by naming it, even empty
             entry[key] = value
     return entry
 

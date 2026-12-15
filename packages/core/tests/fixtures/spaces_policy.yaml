@@ -20,8 +20,8 @@ spaces:
     drive:
       personal_access: true
     integrations:
-    - crm-sync
-    - site-figures
+    - site_stats
+    - spend
     repos_write:
     - example-org/agent-memory
     - example-org/handbook
