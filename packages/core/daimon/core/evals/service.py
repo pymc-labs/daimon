@@ -72,6 +72,7 @@ from daimon.core.evals.format import (
     Arm,
     BlobEntry,
     Case,
+    ContextProfile,
     EventStream,
     ItemCaseRef,
     JsonObject,
@@ -84,6 +85,7 @@ from daimon.core.evals.format import (
     Suite,
     SuiteDefaults,
     SuitePin,
+    SuiteTarget,
     ToolAlias,
     TranscriptEvent,
     canonical_json,
@@ -109,6 +111,7 @@ from daimon.core.evals.validate import (
     case_problems,
     case_warnings,
     schema_problems,
+    suite_problems,
     validate_bundle,
 )
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
@@ -181,6 +184,8 @@ class SuiteDraft(_Out):
     tags: list[str] | None = None
     tool_aliases: list[ToolAlias] | None = None
     defaults: SuiteDefaults | None = None
+    targets: list[SuiteTarget] | None = None
+    context_profiles: list[ContextProfile] | None = None
     cases: list[SuiteCasePick] | None = None
 
 
@@ -586,13 +591,15 @@ class EvalService:
             refs = _pins_of(previous)
             if draft.cases is not None:
                 refs = await self._picked(session, suite, draft.cases)
-            document = to_document(
-                Suite(
-                    id=draft.id, version=suite.current_version + 1, name=draft.name,
-                    description=draft.description, tags=draft.tags, created_at=datetime.now(UTC),
-                    cases=refs, tool_aliases=draft.tool_aliases, defaults=draft.defaults,  # pyright: ignore[reportArgumentType]
-                )
+            pinned = Suite(
+                id=draft.id, version=suite.current_version + 1, name=draft.name,
+                description=draft.description, tags=draft.tags, created_at=datetime.now(UTC),
+                cases=refs, tool_aliases=draft.tool_aliases, defaults=draft.defaults,  # pyright: ignore[reportArgumentType]
+                targets=draft.targets, context_profiles=draft.context_profiles,
             )  # fmt: skip
+            if problems := suite_problems(pinned, ()):
+                raise EvalRefused("This suite is not valid.", problems)
+            document = to_document(pinned)
             await self._store_version(session, suite, document, actor)
         return Suite.model_validate(document)
 

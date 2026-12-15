@@ -224,3 +224,22 @@ async def list_sims(
         .order_by(EvalSimCache.created_at, EvalSimCache.key)
     )
     return list(rows)
+
+
+async def first_listings(session: AsyncSession, *, run_id: uuid.UUID) -> dict[str, Document]:
+    """The first live `tools/list` reply per target in a run, by target name: what the
+    run's contract check compares with the suite's saved copy."""
+    method = EvalWorldCall.document["rpc"]["method"].astext
+    rows = await session.execute(
+        select(EvalWorldCall.document)
+        .join(EvalRunItem, EvalRunItem.id == EvalWorldCall.item_id)
+        .where(EvalRunItem.run_id == run_id, EvalWorldCall.origin == "live",
+               method == "tools/list")
+        .order_by(EvalWorldCall.created_at, EvalWorldCall.seq)
+    )  # fmt: skip
+    found: dict[str, Document] = {}
+    for (document,) in rows:
+        server = document.get("server")
+        if isinstance(server, str) and server not in found:
+            found[server] = document
+    return found
