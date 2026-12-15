@@ -919,6 +919,7 @@ _WORKSPACE: Final[tuple[FeatureSpec, ...]] = tuple(
         page="web.md#turn-it-on",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
+        depends_on=("evals",) if module == "evals" else (),
     )
     for module in WEB_MODULES
 )
