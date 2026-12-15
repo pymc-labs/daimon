@@ -71,6 +71,33 @@ describe("evals module", () => {
   })
 })
 
+describe("live targets", () => {
+  it("sends the safety choice for a suite with targets", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+    Element.prototype.scrollIntoView = () => {}
+    Element.prototype.hasPointerCapture = () => false
+    const lines = [{ category: "agent", items: 1, expected_usd: 1 }]
+    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? me(["evals"]) : path.endsWith("/suites") ? [{ id: "s", name: "Suite", version: 1, role: "owner", scrub_status: "scrubbed" }] : path.includes("/arms") ? arms : path.includes("/cases") ? cases : { ...suite, targets: [{ name: "records" }] }) as never)
+    vi.mocked(api.post).mockImplementation(async (path: string) => (path.includes("/estimate") ? { low_usd: 1, expected_usd: 2, high_usd: 4, at: "", lines, admin_approval_usd: 25 } : { ...run, id: "r2" }) as never)
+    renderAt("/evals/suites/s/run", "/evals/suites/:suite/run", <NewRun />)
+    await userEvent.click(await screen.findByRole("checkbox", { name: /Arm X/ }))
+    await userEvent.click(await screen.findByRole("combobox", { name: "Safety" }))
+    await userEvent.click(await screen.findByRole("option", { name: "Draft, then cancel" }))
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/evals/runs/estimate", expect.objectContaining({ safety: "draft_then_cancel" })))
+  })
+
+  it("shows labels, safety counts and the contract in the summary", async () => {
+    const arm = { arm_id: "arm-x", label: "Arm X", items: 2, scored: 2, errors: 0, passed: 1, pass_rate: 0.5, rubric_score: null, cost_usd: 0, pass_at_k: {}, pass_pow_k: {}, breakdown: {}, call_p50_ms: 84, call_p95_ms: 210, labels: { retry_loop: 1 }, safety: { writes: 0, confirms: 0, refusals: 2 } }
+    const summary = { run_id: "r", arms: [arm], comparisons: [], preferences: [], calibration: [], judge_cost_usd: 0, notes: [], contracts: [{ target: "records", saved: true, added: [], removed: [], changed: ["update_record"], missing_read_only: [], unannotated: ["find_record"] }] }
+    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? me(["evals"]) : path.endsWith("/suites") ? [] : path.endsWith("/items?limit=500") ? [] : path.endsWith("/summary") ? summary : run) as never)
+    renderAt("/evals/runs/r", "/evals/runs/:run", <TooltipProvider><Run /></TooltipProvider>)
+    expect(await screen.findByText("Live targets")).toBeInTheDocument()
+    expect(screen.getByText("retry loop")).toBeInTheDocument()
+    expect(screen.getByText("update_record")).toBeInTheDocument()
+    expect(screen.getByText("find_record")).toBeInTheDocument()
+  })
+})
+
 describe("spend approval", () => {
   const estimate = { low_usd: 1, expected_usd: 2, high_usd: 4, at: "", lines: [{ category: "agent", items: 1, expected_usd: 1 }], admin_approval_usd: 25 }
 

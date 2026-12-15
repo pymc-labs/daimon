@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 
-import { api, qs } from "@/lib/api"
+import { ApiError, api, qs } from "@/lib/api"
 import { useMe } from "@/lib/hooks"
 import type { Arm, BlindRun, Case, CaseSummary, CaseView, Compare, QueueView, Run, RunItem, RunItemSummary, RunSummary, Suite, SuiteRole, SuiteSummary } from "./types"
 
@@ -39,5 +39,11 @@ export const useCompare = (run: string, blind: boolean) =>
 export const useItem = (id: string, blind: boolean) =>
   useQuery({ queryKey: ["evals", "item", id, blind], queryFn: () => api.get<RunItem>(`${E}/items/${id}${qs({ blind: blind ? 1 : 0 })}`), staleTime: Infinity, enabled: !!id })
 export const useQueues = () => useQuery({ queryKey: ["evals", "queues"], queryFn: () => api.get<QueueView[]>(`${E}/queues`) })
+
+/** The server's refusal text from a failed response. */
+export async function refusal(res: Response, fallback: string) {
+  const j = await res.json().catch(() => null)
+  return new ApiError(res.status, typeof j?.detail === "string" ? j.detail : j?.detail?.message ?? fallback)
+}
 
 export { E }

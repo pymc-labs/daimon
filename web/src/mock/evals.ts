@@ -248,6 +248,7 @@ function buildItem(r: Run, caseId: string, armId: string, repeat: number): RunIt
     { seq: 2, surface: "mcp", service: "files", tool: "read_file", origin: "recorded" as const, request: { path: "numbers.csv" }, response: { rows: 120 } },
     ...(baseline ? [] : [{ seq: 3, surface: "http", service: "web", tool: "get", origin: "simulated" as const, request: { url: "https://example.com/rates" }, response: { status: 200 }, effects: [{ verb: "web.page.read" }] }]),
     ...(write ? [{ seq: 4, surface: "http", service: "tracker", tool: "issues.create", origin: "overlay" as const, request: { title: "Nightly build fails" }, response: { number: 95 }, effects: [{ verb: "tracker.issue.create" }] }] : []),
+    ...(armId === "replica-fast" ? [{ seq: 8, surface: "mcp", server: "records", tool: "list_records", origin: "live" as const, request: { name: "list_records" }, response: { result: { records: 3 }, latency_ms: 84 }, rpc: { method: "tools/call", kind: "read" as const, persona: "requester", request_bytes: 120, response_bytes: 2048 } }] : []),
     ...(armId === "replica-fast" ? [{ seq: 9, surface: "http", service: "mail", tool: "send", origin: "denied" as const, reason: "Not in the recorded world" }] : []),
   ]
   const bad = s.id === "c-chart" && armId === "replica-fast"
@@ -268,6 +269,7 @@ const lines = (armId: string, s: Spec): ScoreLine[] => {
     line("Calls the expected tools", "code", { passed: true }),
     line("Answers the question that was asked", "llm", { passed: !weak, rationale: weak ? "The reply leaves out the recommendation." : "Covers the three changes and gives a recommendation." }),
     line("Tone fits the channel", "llm", { score: weak ? 3 : 4 }),
+    ...(armId === "replica-fast" ? [line("label/retry_loop", "code", { passed: false, rationale: "list_records failed 3 times in a row." })] : []),
   ]
 }
 
@@ -293,7 +295,7 @@ function blindItem(r: Run, view: string, caseId: string, armId: string, label: s
       id: `out${i + 1}`, name: o.name, media_type: o.media_type, blob: named(`out${i + 1}`, o.blob),
       renders: o.renders?.map((x, k) => named(`out${i + 1}.r${k + 1}`, x)), text: o.text && named(`out${i + 1}.t`, o.text),
     })),
-    world_calls: it.world_calls?.map(({ reason: _r, ...w }) => ({ ...w, origin: "recorded" as const })),
+    world_calls: it.world_calls?.map(({ reason: _r, rpc: _p, ...w }) => ({ ...w, origin: "recorded" as const, response: w.response && { ...w.response, latency_ms: undefined } })),
   }
 }
 
@@ -322,6 +324,7 @@ function summary(r: Run): RunSummary {
     const rate = [0.75, 0.88, 0.62][ARMS.findIndex((x) => x.id === a.id)] ?? 0.7
     const bd = (items: number) => ({ items, passed: Math.round(items * rate), pass_rate: Math.round(items * rate) / items })
     return { arm_id: a.id, label: a.label, items: 8, scored: 8, errors: a.id === "replica-fast" ? 1 : 0, passed: Math.round(8 * rate), pass_rate: rate, rubric_score: +(0.6 + rate * 0.3).toFixed(2), cost_usd: [0.64, 1.28, 0.4][ARMS.findIndex((x) => x.id === a.id)] ?? 0.5,
+      item_p50_s: 12, item_p95_s: 31, ...(a.id === "replica-fast" ? { call_p50_ms: 84, call_p95_ms: 210, labels: { retry_loop: 1 }, safety: { writes: 0, confirms: 0, refusals: 2 } } : {}),
       pass_at_k: { 1: rate }, pass_pow_k: { 1: rate }, breakdown: { fidelity: { full: bd(3), tools: bd(3), text: bd(1), authored: bd(1) }, platform: { discord: bd(2), slack: bd(2), teams: bd(2), web: bd(2) } } }
   })
   return {
@@ -329,6 +332,7 @@ function summary(r: Run): RunSummary {
     comparisons: arms.length > 1 ? [{ candidate: arms[1]!.arm_id, reference: arms[0]!.arm_id, metric: "pass_rate", cases: 8, clusters: 6, difference: 0.125, low: -0.0625, high: 0.3125, margin: 0.05, non_inferior: arms[1]!.arm_id === "replica", only_candidate: 2, only_reference: 1, mcnemar_p: 0.62 }] : [],
     preferences: arms.length > 1 ? [{ grader: "human", arm_a: arms[0]!.arm_id, arm_b: arms[1]!.arm_id, a_wins: 2, b_wins: 4, ties: 2, sign_test_p: 0.41 }] : [],
     calibration: [{ judge: "judge-a", n: 24, agreement: 0.83, kappa: 0.66, flagged: false }, { judge: "judge-b", n: 24, agreement: 0.67, kappa: 0.31, flagged: true }],
+    contracts: [{ target: "records", saved: true, added: [], removed: [], changed: ["update_record"], missing_read_only: [], unannotated: ["find_record"] }],
     judge_cost_usd: 0.7, notes: ["Baselines have one recorded answer per case, so their variance is unknown."],
   }
 }
@@ -474,6 +478,14 @@ export const evalsHandlers: HttpHandler[] = [
   http.get("/api/evals/runs/:id/summary", async ({ params }) => {
     await wait(200); const r = runOf(String(params.id))
     return !r ? notFound() : blindFor(r, false) ? forbidden("Reviewers cannot see run results. Ask an editor.") : json(summary(view(r)))
+  }),
+  http.get("/api/evals/runs/:id/blind-export", async ({ params }) => {
+    await wait(300); const r = runOf(String(params.id))
+    return !r ? notFound() : callerRole(r.suite.id) !== "owner" ? forbidden("Only the owner or an admin can export a run blind.") : new HttpResponse("PK mock blind export", { headers: { "Content-Type": "application/zip", "Content-Disposition": `attachment; filename="${r.id}-blind.zip"`, "X-Content-Type-Options": "nosniff" } })
+  }),
+  http.get("/api/evals/runs/:id/blind-key", async ({ params }) => {
+    await wait(200); const r = runOf(String(params.id))
+    return !r ? notFound() : callerRole(r.suite.id) !== "owner" ? forbidden("Only the owner or an admin can export a run blind.") : json({ run: r.id, arms: Object.fromEntries([...armLabels(r)].map(([id, label]) => [label, id])), items: {} })
   }),
   http.get("/api/evals/runs/:id/compare", async ({ params, request }) => {
     await wait(200); const r = runOf(String(params.id)); const q = new URL(request.url).searchParams

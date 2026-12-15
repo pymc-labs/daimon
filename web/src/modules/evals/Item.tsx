@@ -4,10 +4,12 @@ import { useState } from "react"
 import { Money } from "@/components/common"
 import { cn } from "@/lib/utils"
 import { duration } from "@/lib/format"
+import { bytes } from "../chat/format"
 import { isCase } from "./bits"
 import { ChatThread, fromEvents } from "./previews"
 import type { Skin } from "./previews/parts"
 import type { Anchor, Case, CaseView, Origin, Output, Platform, RunItem, ScoreLine, WorldCall } from "./types"
+import { Pill } from "../agents/bits"
 import { FileDiff } from "./viewers"
 import { Artifact } from "./viewers"
 import { Payload } from "./viewers/Json"
@@ -21,6 +23,14 @@ export const names = (c?: Case): Record<string, string> =>
   Object.fromEntries([...(c?.surface.participants ?? []), ...(c ? [c.surface.bot] : [])].map((p) => [p.id, p.display_name]))
 /** Who wrote what, from the full case or from the reviewers' cut of it. */
 export const peopleOf = (c?: Case | CaseView): Record<string, string> => (!c ? {} : isCase(c) ? names(c) : c.participants)
+
+/** What a relayed call to a live target carried: method, kind, persona, bytes and time. */
+const wire = (c: WorldCall) => {
+  const { rpc: r } = c
+  if (!r) return ""
+  const ms = c.response?.latency_ms
+  return [r.method, r.kind, r.persona, bytes(r.request_bytes + r.response_bytes), ms == null ? null : duration(ms)].filter(Boolean).join(", ")
+}
 
 const Section = ({ title, children, aside }: { title: string; children: React.ReactNode; aside?: React.ReactNode }) => (
   <section className="border-t px-3 py-3">
@@ -42,6 +52,8 @@ function Calls({ calls, pin, blind }: { calls: WorldCall[]; pin?: (a: Omit<Ancho
               <span className="w-5 shrink-0 text-faint tabular">{c.seq}</span>
               <span className="truncate font-mono">{[c.service ?? c.server, c.tool].filter(Boolean).join(".") || c.surface}</span>
               {c.effects?.[0] && <span className="truncate text-muted-foreground">{c.effects[0].verb}</span>}
+              {!blind && c.rpc && <span className="truncate text-muted-foreground tabular max-sm:hidden">{wire(c)}</span>}
+              {!blind && c.origin === "denied" && c.reason && <span className="truncate text-destructive">{c.reason}</span>}
             </button>
             {!blind && <span className={cn("shrink-0 rounded border px-1.5 text-[11px]", ORIGIN[c.origin])}>{c.origin}</span>}
             {pin && <button aria-label="Comment" className="opacity-0 group-hover/call:opacity-100 focus-visible:opacity-100" onClick={() => pin({ target: "world_call", ref: String(c.seq) })}><MessageSquarePlus className="size-3.5" /></button>}
@@ -53,11 +65,15 @@ function Calls({ calls, pin, blind }: { calls: WorldCall[]; pin?: (a: Omit<Ancho
   )
 }
 
+const LABEL = "label/"
+
 function Scores({ scores }: { scores: ScoreLine[] }) {
   if (!scores.length) return <div className="text-sm text-faint">Not scored</div>
+  const labels = scores.filter((s) => s.criterion.startsWith(LABEL))
   return (
     <ul className="space-y-1.5">
-      {scores.map((s, i) => (
+      {!!labels.length && <li className="flex flex-wrap gap-1.5">{labels.map((l, i) => <Pill key={`${l.criterion}:${i}`} className="text-destructive"><span title={l.rationale ?? undefined}>{l.criterion.slice(LABEL.length).replace(/_/g, " ")}</span></Pill>)}</li>}
+      {scores.filter((s) => !s.criterion.startsWith(LABEL)).map((s, i) => (
         <li key={`${s.criterion}:${s.grader}:${i}`} className="flex items-start gap-2 text-sm">
           <span className="mt-0.5 shrink-0">{s.unknown ? <span className="text-faint">?</span> : s.passed === false ? <X className="size-4 text-destructive" /> : s.passed || s.score != null ? <Check className="size-4 text-success" /> : null}</span>
           <span className="min-w-0 flex-1">

@@ -8,17 +8,11 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { ApiError } from "@/lib/api"
 import { plural } from "@/lib/format"
-import { E, useIsAdmin } from "./api"
+import { E, refusal, useIsAdmin } from "./api"
 import type { ImportReport } from "./types"
 
 /** The server refuses bundles above its `max_bundle_mb`; checking here saves the upload. */
 const MAX_MB = 128
-
-/** The server's refusal text from a failed response. */
-async function refusal(res: Response, fallback: string) {
-  const j = await res.json().catch(() => null)
-  return new ApiError(res.status, typeof j?.detail === "string" ? j.detail : j?.detail?.message ?? fallback)
-}
 
 const Row = ({ label, children }: { label: string; children: React.ReactNode }) => <label className="grid gap-1.5 text-sm"><span className="text-muted-foreground">{label}</span>{children}</label>
 

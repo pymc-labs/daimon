@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Columns2, Gavel, Users, XCircle } from "lucide-react"
+import { Columns2, Download, Gavel, Users, XCircle } from "lucide-react"
 import { useState } from "react"
 import { Link, useNavigate, useParams } from "react-router"
 
@@ -16,7 +16,7 @@ import { api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { usd } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { E, isLive, useCases, useIsAdmin, useRole, useRun, useRunItems, useSummary } from "./api"
+import { E, isLive, refusal, useCases, useIsAdmin, useRole, useRun, useRunItems, useSummary } from "./api"
 import { ApproveBar, EstimateView } from "./Approve"
 import { canEdit, isBlindRun, RunPill } from "./bits"
 import { Summary } from "./Summary"
@@ -46,6 +46,26 @@ function Grid({ run, items }: { run: RunDoc; items: RunItemSummary[] }) {
         </tbody>
       </table>
     </div>
+  )
+}
+
+/** Save a blind export of the run, or the key that names its arms and items, as the server streams it. */
+function BlindDownload({ run, what }: { run: string; what: "export" | "key" }) {
+  const save = useMutation({
+    mutationFn: async () => {
+      const res = await fetch(`${E}/runs/${run}/blind-${what}`, { credentials: "include" })
+      if (!res.ok) throw await refusal(res, "Download failed")
+      const name = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") ?? "")?.[1] ?? `${run}-blind-${what}.${what === "key" ? "json" : "zip"}`
+      const url = URL.createObjectURL(await res.blob())
+      Object.assign(document.createElement("a"), { href: url, download: name }).click()
+      URL.revokeObjectURL(url)
+    },
+  })
+  return (
+    <>
+      {save.error && <span role="alert" className="text-xs text-destructive">{save.error.message}</span>}
+      <Button variant="outline" size="sm" disabled={save.isPending} onClick={() => save.mutate()}><Download />{what === "export" ? "Blind export" : "Blind key"}</Button>
+    </>
   )
 }
 
@@ -147,6 +167,7 @@ export function Run() {
           {live && editor && <Button variant="outline" size="sm" disabled={cancel.isPending} onClick={async () => { if (await confirm({ title: "Cancel run?", body: "Items still running stop. Finished items keep their results.", action: "Cancel run", destructive: true })) cancel.mutate() }}><XCircle />Cancel</Button>}
           {finished && editor && !!r.judges?.length && <Button variant="outline" size="sm" onClick={() => setJudging(true)}><Gavel />Judge</Button>}
           {finished && editor && <Button variant="outline" size="sm" onClick={() => setQueueing(true)}><Users />Review</Button>}
+          {finished && role === "owner" && <><BlindDownload run={id} what="export" /><BlindDownload run={id} what="key" /></>}
           {r.status !== "estimated" && r.status !== "draft" && <Button size="sm" asChild><Link to={`/evals/runs/${id}/compare`}><Columns2 />Compare</Link></Button>}
         </>
       )}

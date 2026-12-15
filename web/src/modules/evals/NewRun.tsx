@@ -7,6 +7,7 @@ import { QueryState } from "@/components/QueryState"
 import { Page } from "@/components/shell/Page"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api"
 import { shortDate } from "@/lib/format"
@@ -14,7 +15,9 @@ import { cn } from "@/lib/utils"
 import { E, useArms, useCases, useSuite, useSuites } from "./api"
 import { ApproveBar, EstimateView } from "./Approve"
 import { canEdit } from "./bits"
-import type { Run, RunDraft, RunEstimate } from "./types"
+import type { Run, RunDraft, RunEstimate, Safety } from "./types"
+
+const SAFETY: Record<Safety, string> = { read_only: "Read only", draft_then_cancel: "Draft, then cancel" }
 
 const Section = ({ title, children }: { title: string; children: React.ReactNode }) => <section className="space-y-2"><h2 className="text-sm font-medium">{title}</h2>{children}</section>
 
@@ -43,11 +46,12 @@ export function NewRun() {
   const [repeats, setRepeats] = useState("1")
   const [splits, setSplits] = useState<string[]>([])
   const [tags, setTags] = useState<string[]>([])
+  const [safety, setSafety] = useState<Safety>("read_only")
   const s = info.data
   const judgeIds = judges ?? s?.defaults?.judges?.map((j) => j.id) ?? []
   const picked = (cases.data ?? []).filter((c) => (!tags.length || tags.some((t) => c.tags?.includes(t))) && (!splits.length || splits.includes(s?.cases.find((x) => x.id === c.id)?.split ?? "test")))
   const draft: RunDraft | null = s && chosen.length && picked.length
-    ? { suite: { id: s.id, version: s.version }, case_ids: picked.length === cases.data?.length ? undefined : picked.map((c) => c.id), arm_ids: chosen, repeats: Math.max(1, Math.min(20, Math.floor(Number(repeats)) || 1)), judge_ids: judgeIds }
+    ? { suite: { id: s.id, version: s.version }, case_ids: picked.length === cases.data?.length ? undefined : picked.map((c) => c.id), arm_ids: chosen, repeats: Math.max(1, Math.min(20, Math.floor(Number(repeats)) || 1)), judge_ids: judgeIds, ...(s.targets?.length ? { safety } : {}) }
     : null
   const estimate = useQuery({ queryKey: ["evals", "estimate", draft], queryFn: () => api.post<RunEstimate>(`${E}/runs/estimate`, draft), enabled: !!draft, retry: false })
   const start = useMutation({ mutationFn: (cap: number) => api.post<Run>(`${E}/runs`, { ...draft, cap_usd: cap }), onSuccess: (r) => go(`/evals/runs/${r.id}`) })
@@ -86,6 +90,14 @@ export function NewRun() {
             </Section>
           )}
         </div>
+        {!!s?.targets?.length && (
+          <Section title="Safety">
+            <Select value={safety} onValueChange={(v) => setSafety(v as Safety)}>
+              <SelectTrigger aria-label="Safety" className="h-8 w-48"><SelectValue /></SelectTrigger>
+              <SelectContent>{(Object.keys(SAFETY) as Safety[]).map((v) => <SelectItem key={v} value={v}>{SAFETY[v]}</SelectItem>)}</SelectContent>
+            </Select>
+          </Section>
+        )}
         <Section title="Estimate">
           {!draft ? <div className="rounded-lg border py-8 text-center text-sm text-muted-foreground">Pick at least one arm</div> : (
             <QueryState query={estimate} skeleton={<Skeleton className="h-40" />}>{(e) => <EstimateView estimate={e} arms={arms.data} />}</QueryState>

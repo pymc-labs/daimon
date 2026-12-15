@@ -1,6 +1,7 @@
 import { useState } from "react"
 
 import { Money } from "@/components/common"
+import { duration } from "@/lib/format"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Pill } from "../agents/bits"
@@ -25,6 +26,10 @@ function Interval({ p }: { p: PairSummary }) {
   )
 }
 
+const secs = (v?: number | null) => (v == null ? "–" : duration(v * 1000))
+const ms = (v?: number | null) => (v == null ? "–" : duration(v))
+const names = (l: string[]) => (l.length ? l.join(", ") : "–")
+
 const verdict = (p: PairSummary) => p.non_inferior === true ? <Pill className="text-success">Not worse</Pill> : p.non_inferior === false ? <Pill className="text-destructive">Worse or unclear</Pill> : <Pill>No verdict</Pill>
 
 /** Pass rates, paired differences, preferences, judge agreement and splits of a run. */
@@ -33,13 +38,15 @@ export function Summary({ s, arms }: { s: RunSummary; arms: Arm[] }) {
   const dims = Object.keys(s.arms[0]?.breakdown ?? {})
   const [dim, setDim] = useState(dims[0] ?? "")
   const buckets = [...new Set(s.arms.flatMap((a) => Object.keys(a.breakdown[dim] ?? {})))]
+  const live = s.arms.filter((a) => a.safety)
+  const failures = [...new Set(s.arms.flatMap((a) => Object.keys(a.labels ?? {})))].sort()
   const k = (m: Record<string, number>) => { const keys = Object.keys(m).map(Number).sort((a, b) => a - b); return keys.length ? keys.at(-1)! : null }
   return (
     <div className="space-y-8">
       <section>
         <H>Arms</H>
         <Table>
-          <TableHeader><TableRow className="hover:bg-transparent"><TableHead>Arm</TableHead><TableHead className="text-right">Pass rate</TableHead><TableHead className="text-right max-sm:hidden">Rubric</TableHead><TableHead className="text-right max-md:hidden">Repeats</TableHead><TableHead className="text-right">Cost</TableHead></TableRow></TableHeader>
+          <TableHeader><TableRow className="hover:bg-transparent"><TableHead>Arm</TableHead><TableHead className="text-right">Pass rate</TableHead><TableHead className="text-right max-sm:hidden">Rubric</TableHead><TableHead className="text-right max-md:hidden">Repeats</TableHead><TableHead className="text-right max-lg:hidden">Time</TableHead><TableHead className="text-right">Cost</TableHead></TableRow></TableHeader>
           <TableBody>
             {s.arms.map((a) => {
               const n = k(a.pass_at_k)
@@ -49,6 +56,7 @@ export function Summary({ s, arms }: { s: RunSummary; arms: Arm[] }) {
                   <TableCell className="text-right tabular">{pct(a.pass_rate)}<span className="text-muted-foreground">, {a.passed}/{a.scored}</span></TableCell>
                   <TableCell className="text-right tabular max-sm:hidden">{a.rubric_score == null ? "–" : a.rubric_score.toFixed(2)}</TableCell>
                   <TableCell className="text-right text-muted-foreground tabular max-md:hidden">{n && n > 1 ? `pass@${n} ${pct(a.pass_at_k[n])}, pass^${n} ${pct(a.pass_pow_k[n])}` : "–"}</TableCell>
+                  <TableCell className="text-right text-muted-foreground tabular max-lg:hidden">{a.item_p50_s == null ? "–" : `${secs(a.item_p50_s)}, ${secs(a.item_p95_s)}`}</TableCell>
                   <TableCell className="text-right"><Money usd={a.cost_usd} /></TableCell>
                 </TableRow>
               )
@@ -56,6 +64,50 @@ export function Summary({ s, arms }: { s: RunSummary; arms: Arm[] }) {
           </TableBody>
         </Table>
       </section>
+      {!!live.length && (
+        <section>
+          <H>Live targets</H>
+          <Table>
+            <TableHeader><TableRow className="hover:bg-transparent"><TableHead>Arm</TableHead><TableHead className="text-right">Call time</TableHead><TableHead className="text-right">Writes</TableHead><TableHead className="text-right">Confirms</TableHead><TableHead className="text-right">Refusals</TableHead></TableRow></TableHeader>
+            <TableBody>
+              {live.map((a) => (
+                <TableRow key={a.arm_id}>
+                  <TableCell className="font-medium">{a.label}</TableCell>
+                  <TableCell className="text-right tabular">{ms(a.call_p50_ms)}<span className="text-muted-foreground">, {ms(a.call_p95_ms)}</span></TableCell>
+                  <TableCell className="text-right tabular">{a.safety!.writes}</TableCell><TableCell className="text-right tabular">{a.safety!.confirms}</TableCell><TableCell className="text-right tabular">{a.safety!.refusals}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </section>
+      )}
+      {!!failures.length && (
+        <section>
+          <H>Labels</H>
+          <Table>
+            <TableHeader><TableRow className="hover:bg-transparent"><TableHead>Label</TableHead>{s.arms.map((a) => <TableHead key={a.arm_id} className="text-right">{a.label}</TableHead>)}</TableRow></TableHeader>
+            <TableBody>
+              {failures.map((f) => <TableRow key={f}><TableCell>{f.replace(/_/g, " ")}</TableCell>{s.arms.map((a) => <TableCell key={a.arm_id} className="text-right tabular">{a.labels?.[f] ?? 0}</TableCell>)}</TableRow>)}
+            </TableBody>
+          </Table>
+        </section>
+      )}
+      {!!s.contracts?.length && (
+        <section>
+          <H>Contract</H>
+          <Table>
+            <TableHeader><TableRow className="hover:bg-transparent"><TableHead>Target</TableHead><TableHead>Added</TableHead><TableHead>Removed</TableHead><TableHead>Changed</TableHead><TableHead>Not read only</TableHead><TableHead>Unannotated</TableHead></TableRow></TableHeader>
+            <TableBody>
+              {s.contracts.map((c) => (
+                <TableRow key={c.target}>
+                  <TableCell className="font-medium">{c.target}{!c.saved && <span className="ml-2 text-xs text-muted-foreground">No saved copy</span>}</TableCell>
+                  {[c.added, c.removed, c.changed, c.missing_read_only, c.unannotated].map((l, i) => <TableCell key={i} className="font-mono text-xs">{names(l)}</TableCell>)}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </section>
+      )}
       {!!s.comparisons.length && (
         <section>
           <H>Differences</H>

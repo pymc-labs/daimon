@@ -17,6 +17,8 @@ export type Suite = {
   id: string; version: number; name: string; description?: string; tags?: string[]
   owner?: { kind: string; id: string; display_name?: string }
   cases: { id: string; revision: number; hash: string; weight: number; split: "dev" | "test" | "holdout" }[]
+  /** Live targets the suite names. */
+  targets?: { name: string }[]
   /** Who the suite is shared with; the server adds it for people who may share. */
   shares?: Share[]
   defaults?: { repeats?: number; judges?: Judge[]; review?: { layout: "single" | "side_by_side"; blind: boolean } }
@@ -99,7 +101,9 @@ export type Run = {
 }
 /** What a reviewer gets for a run: arms only by neutral label, no name, cost or approver. */
 export type BlindRun = { id: string; suite: { id: string; version: number }; arms: string[]; case_ids: string[] | null; repeats: number; status: RunStatus; origin: string; started_at?: string; finished_at?: string }
-export type RunDraft = { suite: { id: string; version: number }; case_ids?: string[]; arm_ids: string[]; repeats: number; judge_ids: string[] }
+/** What live targets may do: read-only tools only, or writes short of a confirm. */
+export type Safety = "read_only" | "draft_then_cancel"
+export type RunDraft = { suite: { id: string; version: number }; case_ids?: string[]; arm_ids: string[]; repeats: number; judge_ids: string[]; safety?: Safety }
 /** The estimate of a draft run, with the spend above which only the operator approves (an admin can approve up to it). */
 export type RunEstimate = Estimate & { admin_approval_usd: number }
 export type JudgeRequest = { id: string; kind: Judge["kind"]; models?: ModelChoice[]; aggregate: "majority" | "mean" | "all"; batch: boolean; approve_cap_usd?: number }
@@ -117,9 +121,11 @@ export type ChatEvent = {
   kind: "message" | "edit" | "delete" | "reaction_add" | "reaction_remove" | "card" | "card_update" | "typing" | "status" | "title" | "notice" | "file"
   actor: string; message_id?: string; text?: string; format?: "markdown" | "plain"; reply_to?: string; emoji?: string; card?: NeutralCard; files?: string[]; scripted?: string
 }
+/** A relayed message to a live target as the wire carried it. */
+export type RpcLog = { method: string; kind?: "read" | "write" | "confirm"; persona?: string; request_bytes: number; response_bytes: number; error?: string }
 export type WorldCall = {
   seq: number; t_ms?: number; surface: string; service?: string; server?: string; tool?: string; origin: Origin
-  request?: unknown; response?: unknown; effects?: { verb: string; target?: string }[]; reason?: string
+  request?: unknown; response?: { latency_ms?: number } & Record<string, unknown>; rpc?: RpcLog; effects?: { verb: string; target?: string }[]; reason?: string
 }
 export type Output = {
   id: string; name: string; media_type: string; blob: BlobRef; renders?: BlobRef[]; text?: BlobRef; path?: string
@@ -137,6 +143,16 @@ export type Rate = { items: number; passed: number; pass_rate: number | null }
 export type ArmSummary = {
   arm_id: string; label: string; items: number; scored: number; errors: number; passed: number; pass_rate: number | null; rubric_score: number | null
   cost_usd: number; pass_at_k: Record<string, number>; pass_pow_k: Record<string, number>; breakdown: Record<string, Record<string, Rate>>
+  item_p50_s?: number | null; item_p95_s?: number | null; call_p50_ms?: number | null; call_p95_ms?: number | null
+  /** Items per failure label. */
+  labels?: Record<string, number>
+  /** Absent when the arm made no calls to live targets. */
+  safety?: SafetyCounts | null
+}
+export type SafetyCounts = { writes: number; confirms: number; refusals: number }
+/** A live target's tools against the suite's saved copy of them. */
+export type ContractReport = {
+  target: string; saved: boolean; added: string[]; removed: string[]; changed: string[]; missing_read_only: string[]; unannotated: string[]
 }
 export type PairSummary = {
   candidate: string; reference: string; metric: string; cases: number; clusters: number; difference: number | null; low: number | null; high: number | null
@@ -145,7 +161,7 @@ export type PairSummary = {
 export type PreferenceSummary = { grader: string; arm_a: string; arm_b: string; a_wins: number; b_wins: number; ties: number; sign_test_p: number | null }
 export type Calibration = { judge: string; n: number; agreement: number | null; kappa: number | null; flagged: boolean }
 export type RunSummary = {
-  run_id: string; arms: ArmSummary[]; comparisons: PairSummary[]; preferences: PreferenceSummary[]; calibration: Calibration[]; judge_cost_usd: number; notes: string[]
+  run_id: string; arms: ArmSummary[]; comparisons: PairSummary[]; preferences: PreferenceSummary[]; calibration: Calibration[]; judge_cost_usd: number; notes: string[]; contracts?: ContractReport[]
 }
 
 /** One answer's score as the comparison lists it; empty when blind. */
