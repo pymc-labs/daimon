@@ -6,6 +6,7 @@ import asyncio
 import functools
 import json
 import os
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -22,7 +23,7 @@ from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core import direct_messages as core_direct_messages
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.config import McpSettings, TurnQueueSettings
+from daimon.core.config import McpSettings, OutboundSettings, TurnQueueSettings
 from daimon.core.direct_messages import cold_dm_text, reply_to_dm, start_dm
 from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
@@ -52,6 +53,7 @@ from daimon.testing import build_turn_router
 from daimon.testing.db import build_test_engine
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.membership import FixtureMembershipResolver
+from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings
 from fastmcp.server.context import Context
 from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
@@ -2088,3 +2090,68 @@ async def test_discord_generic_guidance_does_not_resolve_guild_or_run_a_model(db
     bot.get_guild.assert_not_called()
     message.channel.send.assert_awaited_once()
     assert _card(message.channel.send.await_args.kwargs) == cold_dm_text("discord", dms_on=None)
+
+
+@pytest.mark.usefixtures("plain_cards")
+async def test_dm_reply_delivery_and_deduplication(
+    db_session: Any, db_session_factory: Any
+) -> None:
+    tenant, deps, admission, _sent, streams, created = await _setup(db_session, db_session_factory)
+    await _start(tenant, deps, admission)
+    settings = mock_settings(**PLAIN_CARDS, dm_debounce_seconds="0")
+    settings.outbound = OutboundSettings()
+    settings.discord.max_concurrent_turns = 10
+    settings.turn_queue = TurnQueueSettings()
+    runtime = DiscordRuntime(
+        settings=settings,
+        anthropic=deps.anthropic,
+        sessionmaker=db_session_factory,
+        notebook_rate_limiter=MagicMock(),
+        billing_config=None,
+        deployment_default=deps.deployment_default,
+        resolver_cache=deps.resolver_cache,
+        turn_deps=deps,
+    )
+    bot: Any = DaimonBot(runtime=runtime, intents=discord.Intents.default())
+    bot.runtime = replace(bot.runtime, turn_deps=deps)
+    guild = MagicMock(spec=discord.Guild)
+    guild.owner_id = 1
+    member = MagicMock(spec=discord.Member)
+    member.id = 42
+    member.roles = []
+    member.guild_permissions.administrator = False
+    member.guild_permissions.manage_guild = False
+    guild.fetch_member = AsyncMock(return_value=member)
+    channel = MagicMock(spec=discord.DMChannel)
+    channel.id = "dm-42"
+    sent = MagicMock(spec=discord.Message)
+    sent.id = 4200
+    sent.channel = channel
+    sent.edit = AsyncMock(return_value=sent)
+    channel.send = AsyncMock(return_value=sent)
+
+    @asynccontextmanager
+    async def typing() -> AsyncIterator[None]:
+        yield
+
+    channel.typing = typing
+
+    def message(message_id: int, content: str) -> Any:
+        result = MagicMock(spec=discord.Message)
+        result.author.bot = False
+        result.author.id = 42
+        result.channel = channel
+        result.id = message_id
+        result.content = content
+        return result
+
+    with patch.object(bot, "get_guild", return_value=guild):
+        cog = DirectMessageCog(bot)
+        await cog.on_message(message(1, "private first question"))
+        await cog.on_message(message(2, "private follow-up"))
+        await cog.on_message(message(2, "private follow-up"))
+    assert len(streams) == 2
+    assert len(created) == 1
+    assert channel.send.await_count == 4, "each of the two turns: its card, then its answer"
+    assert bot.turn_queue.in_flight() == 0
+    assert bot.turn_queue.depth() == 0
