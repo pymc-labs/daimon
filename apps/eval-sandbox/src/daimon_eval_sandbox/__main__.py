@@ -4,6 +4,7 @@
 - `init` (Kubernetes init container): apply the packet rules.
 - `gateway`: the transparent proxy and fake resolver.
 - `main`: wait for files and the gateway, trust the eval CA, then run the executor.
+- `cli`: a CLI arm's turn server (`cli.py`), the `cli` executor.
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ GATEWAY_DIR: Final = Path("/run/eval/gateway")
 MAIN_DIR: Final = Path("/run/eval/main")
 STATE_DIR: Final = Path("/run/eval/state")
 WORKSPACE: Final = "/workspace"
+#: The CLI executor's HOME: its config and sessions, closed to the agent.
+CLI_HOME: Final = Path("/run/eval/home")
 AGENT_BIN: Final = "/opt/eval/agent-bin"
 CA_FILE: Final = "/etc/ssl/certs/ca-certificates.crt"
 CA_VARS: Final = {
@@ -171,6 +174,8 @@ def executor_argv(executor: str, env: dict[str, str]) -> list[str]:
             return [*python, "daimon_harness"]
         case "probe":
             return ["sleep", "infinity"]
+        case "cli":
+            return [*python, "daimon_eval_sandbox", "cli"]
         case _:
             raise SystemExit(f"unknown executor {executor!r}")
 
@@ -202,7 +207,12 @@ def _main() -> None:
         env |= {"HOME": "/root", "PATH": SYSTEM_PATH, "HARNESS_TOOL_ENV": json.dumps(agent)}
         command = argv
     else:
-        env |= {"HOME": "/home/exec", "USER": "exec"}
+        home = "/home/exec"
+        if executor == "cli":
+            CLI_HOME.mkdir(mode=0o700, exist_ok=True)
+            os.chown(CLI_HOME, EXEC_UID, EXEC_UID)
+            home = str(CLI_HOME)
+        env |= {"HOME": home, "USER": "exec"}
         # setuid/setgid stay in the bounding set only so `agent-exec` (file caps) can drop to agent.
         command = [*_drop(EXEC_UID, groups="agent", bounding="-all,+setuid,+setgid"), *argv]
     os.umask(0o002)
@@ -245,6 +255,10 @@ def main() -> None:
         from mux.drivers.anthropic.environment_worker import run
 
         asyncio.run(run())
+    elif role == "cli":
+        from daimon_eval_sandbox.cli import turn_server
+
+        turn_server(dict(os.environ)).serve_forever()
     elif role == "manifest":
         print(json.dumps(manifest()))
     elif role == "probe":

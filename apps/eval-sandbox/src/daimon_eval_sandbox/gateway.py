@@ -3,7 +3,9 @@
 The gateway dials out in two cases only, both checked in `server_connect`, which every
 upstream connection passes (raw TCP, failed hooks and tunnels included): TLS to a
 control-plane host on the executor's port, tunnelled untouched, and package-registry reads
-when the `eval_package_registries` feature allows them. Every other dial is refused.
+when the `eval_package_registries` feature allows them. Every other dial is refused. The
+executor's requests to live MCP targets (`targets`, a CLI arm's) go to the world, which relays
+them.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ class GatewayConfig:
     item: str
     control_plane: frozenset[str]
     registries: Literal["passthrough", "deny"] = "deny"
+    targets: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls, path: Path) -> GatewayConfig:
@@ -57,6 +60,7 @@ class GatewayConfig:
             world_url=str(raw["world_url"]).rstrip("/"), world_token=str(raw["world_token"]),
             item=str(raw["item"]), registries=registries,
             control_plane=frozenset(str(h).lower() for h in raw.get("control_plane", [])),
+            targets=frozenset(str(h).lower() for h in raw.get("targets", [])),
         )  # fmt: skip
 
 
@@ -102,7 +106,7 @@ class Gateway:
     async def request(self, flow: http.HTTPFlow) -> None:
         port = flow.client_conn.sockname[1]
         host = flow.request.pretty_host.lower()
-        if port == EXEC_PORT:
+        if port == EXEC_PORT and host not in self.config.targets:
             _log("gateway.exec_refused", host=host)
             flow.kill()
             return

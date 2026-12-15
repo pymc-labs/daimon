@@ -14,6 +14,7 @@ from daimon_eval_sandbox.gateway import (
     AGENT_PORT,
     AGENT_UID,
     EXEC_PORT,
+    EXEC_UID,
     Gateway,
     GatewayConfig,
     fake_ip,
@@ -104,6 +105,17 @@ async def test_executor_traffic_to_other_hosts_is_closed() -> None:
     with taddons.context(gateway):
         await gateway.request(flow)
     assert flow.error is not None and not seen, "the executor reaches control-plane hosts only"
+
+
+async def test_executor_request_to_a_live_target_goes_to_the_world() -> None:
+    seen: list[httpx.Request] = []
+    config = GatewayConfig(**{**CONFIG.__dict__, "targets": frozenset({"records.target.invalid"})})
+    gateway = Gateway(config, _world(seen, {"status": 200, "refused": False}))
+    flow = _flow(EXEC_PORT, host="records.target.invalid")
+    with taddons.context(gateway):
+        await gateway.request(flow)
+    assert flow.response is not None and flow.response.status_code == 200, "the world answers"
+    assert json.loads(seen[0].content)["client_uid"] == EXEC_UID, "sent as the executor's call"
 
 
 @pytest.mark.parametrize(("mode", "method", "upstream"), [
