@@ -32,6 +32,7 @@ from mux.profiles import CONTROL_PLANE_HOSTS
 #: The worker the pod runs: a provider's environment worker, or "probe" (none).
 Executor = Provider | Literal["probe"]
 #: The image's uids (`apps/eval-sandbox/image`).
+EXEC_UID: Final = 10000
 AGENT_UID: Final = 10001
 GATEWAY_UID: Final = 61000
 AGENT_SHELL: Final = "/opt/eval/agent-bin/bash"

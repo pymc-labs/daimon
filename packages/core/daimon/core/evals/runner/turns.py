@@ -18,7 +18,6 @@ serves (`runner.openai`), so those run side by side."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import secrets
 import shlex
@@ -51,6 +50,7 @@ from daimon.core.evals.format import Case, Usage
 from daimon.core.evals.runner.gemini import GeminiArms
 from daimon.core.evals.runner.harness import HarnessArms
 from daimon.core.evals.runner.item import TurnRequest
+from daimon.core.evals.runner.locks import environment_lock, release_environment
 from daimon.core.evals.runner.openai import OpenAIArms
 from daimon.core.evals.runner.tools import (
     Caller,
@@ -217,41 +217,6 @@ class CaseContext:
 def principal_id(item_id: uuid.UUID, person: str) -> str:
     """A case person's platform id in one item: no approval, role or state carries over."""
     return f"{item_id.hex[:20]}:{person}"
-
-
-async def environment_lock(
-    engine: AsyncEngine, environment_id: str, cancel: asyncio.Event, poll_s: float = 5.0
-) -> AsyncConnection:
-    """A connection holding the Postgres lock on a shared environment, once no other worker
-    holds it; SandboxError when `cancel` is set first. `release_environment` frees it."""
-    key = f"eval-environment:{environment_id}"
-    while True:
-        conn = await engine.connect()
-        try:
-            held = await conn.scalar(text("select pg_try_advisory_lock(hashtextextended(:k, 0))"),
-                                     {"k": key})  # fmt: skip
-            await conn.commit()
-        except BaseException:
-            await conn.close()
-            raise
-        if held:
-            return conn
-        await conn.close()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(cancel.wait(), poll_s)
-        if cancel.is_set():
-            raise SandboxError("the shared eval environment stayed busy")
-
-
-async def release_environment(conn: AsyncConnection) -> None:
-    try:
-        await conn.execute(text("select pg_advisory_unlock_all()"))
-        await conn.commit()
-    except Exception:
-        # A dropped connection frees its locks.
-        await conn.invalidate()
-    finally:
-        await conn.close()
 
 
 def _engine(deps: TurnDeps) -> AsyncEngine:
