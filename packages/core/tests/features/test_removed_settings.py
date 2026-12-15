@@ -10,8 +10,14 @@ from daimon.core.config import FeatureEnvSettings, load_settings
 from daimon.core.defaults.loader import load_agent_specs
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.removed import REMOVED_FEATURE_KEYS
+from daimon.core.features.service import read_features
+from daimon.core.features.snapshot import CACHE, FeaturePlace, resolve_features
 from daimon.core.specs import AgentSpec
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.testing.factories import make_tenant
 from pydantic import ValidationError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 
@@ -126,6 +132,38 @@ def test_a_history_store_variable_starts_with_a_warning_naming_it(
         settings = load_settings(_env_file=str(env_file))
     assert not {"history_search", "builtin_integrations"} & set(settings.features)
     assert _variables_warned(logs) == [variable], logs
+
+
+async def test_a_stored_value_of_a_removed_switch_changes_nothing(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A workspace's or room's saved value for a removed switch stays in its row but is
+    never read: the features resolve and list as if it were not there."""
+    tenant = await make_tenant(db_session)
+    place = FeaturePlace(tenant.id, "discord", channel_id="C1")
+    settings = load_settings(_env_file=None)
+    CACHE.clear()
+    before = await resolve_features(db_session_factory, settings, place)
+    for key in ("history_search", "builtin_integrations"):
+        for target in (FeatureTarget("workspace"), FeatureTarget("channel", channel_id="C1")):
+            await set_feature_value(
+                db_session,
+                tenant_id=tenant.id,
+                target=target,
+                key=key,
+                value="on",
+                locked=True,
+                set_by=None,
+                surface="web",
+            )
+    await db_session.commit()
+    CACHE.clear()
+
+    after = await resolve_features(db_session_factory, settings, place)
+
+    assert after.features == before.features
+    listed = {view.spec.key for view in await read_features(db_session_factory, settings, place)}
+    assert not REMOVED_FEATURE_KEYS & listed
 
 
 def test_agent_spec_drops_a_removed_feature_with_a_warning() -> None:
