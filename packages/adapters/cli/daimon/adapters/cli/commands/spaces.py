@@ -115,14 +115,11 @@ _LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "rooms": ("pinned room", "pinned rooms"),
     "member_roles": ("member role", "member roles"),
     "guest_roles": ("guest role", "guest roles"),
-    "meetings": ("meeting collection", "meeting collections"),
-    "folders": ("Drive folder", "Drive folders"),
-    "integrations": ("integration", "integrations"),
     "mcp_servers": ("tool server", "tool servers"),
     "repos_read": ("repository to read", "repositories to read"),
     "repos_write": ("repository to write", "repositories to write"),
 }
-_HOLDS: Final = ("meetings", "folders", "integrations", "mcp_servers", "repos_read", "repos_write")
+_HOLDS: Final = ("mcp_servers", "repos_read", "repos_write")
 
 
 class SpacesRefused(DaimonError):
@@ -244,8 +241,6 @@ def _describe(sp: SpaceSpec) -> str:
         else "no pinned room, so it holds each other room whose viewers all hold its roles"
     )
     parts += [_many(len(getattr(sp, key)), key) for key in _HOLDS if getattr(sp, key)]
-    if sp.personal_access:
-        parts.append("personal Drive access")
     if sp.agent:
         parts.append(f"the agent {sp.agent}")
     return ", ".join(parts)
@@ -264,11 +259,7 @@ def _space_changes(
             was, now = getattr(old, item.name), getattr(sp, item.name)
             if item.name == "name" or was == now:
                 continue
-            if item.name == "personal_access":
-                lines.append(
-                    f'The Space "{name}": personal Drive access turns {"on" if now else "off"}.'
-                )
-            elif item.name == "agent":
+            if item.name == "agent":
                 lines.append(
                     f'The Space "{name}": its agent {was or "none"} becomes {now or "none"}.'
                 )
@@ -604,15 +595,15 @@ _Have = frozenset[_Item] | None
 """What a person reaches at a place; None when Daimon cannot decide it."""
 
 NOT_COMPARED: Final = (
-    "Not compared here: which tool keys and sign-ins a person uses, a Space's agent and "
-    "personal Drive access. Those depend on where preparing the workspace puts each key and "
+    "Not compared here: which tool keys and sign-ins a person uses and a Space's agent. "
+    "Those depend on where preparing the workspace puts each key and "
     "on each person's own sign-ins, which this check does not evaluate."
 )
 
 
 def _have(found: Audience, chat: bool) -> _Have:
-    """What a decision opens: its Spaces, what they share there (repositories, folders,
-    meetings), and, when `chat` can be compared, the rooms whose chat shows."""
+    """What a decision opens: its Spaces, what they share there (repositories), and, when
+    `chat` can be compared, the rooms whose chat shows."""
     if found.place == "unknown" or found.reason == STALE:
         return None
     items = {_Item("space", s) for s in found.spaces}
@@ -623,7 +614,7 @@ def _have(found: Audience, chat: bool) -> _Have:
 
 
 _Kind = Literal["same", "less", "more", "other", "unknown"]
-_ORDER: Final = ("space", "repository", "repository:write", "folder", "meetings", "chat")
+_ORDER: Final = ("space", "repository", "repository:write", "chat")
 
 
 def _sorted(items: frozenset[_Item]) -> list[_Item]:
@@ -671,10 +662,6 @@ def _say(item: _Item, names: _Names) -> str:
             return f"{names.repo(item.which)} to read"
         case "repository:write":
             return f"{names.repo(item.which)} to write"
-        case "folder":
-            return f"the Drive folder {item.which}"
-        case "meetings":
-            return f"the meeting collection {item.which}"
         case _:
             return f"chat from {names.room(item.which)}"
 
@@ -837,7 +824,7 @@ def _no_facts(tenant_id: uuid.UUID) -> list[str]:
         "Daimon holds no fresh Discord facts for this workspace, so this check cannot say "
         "which rooms or people would reach more or less, or whether the rooms and roles the "
         "file names exist.",
-        "Daimon records these facts only while the spaces or history_search switch is at "
+        "Daimon records these facts only while the spaces switch is at "
         "Report only or On for this workspace. To get them:",
         f"1. daimon features set spaces shadow --tenant {tenant_id}",
         "2. Wait for the next Discord facts refresh (Daimon must be in the Discord server).",
@@ -1143,8 +1130,6 @@ def _space_doc(sp: SpaceSpec, repo_name: Mapping[str, str]) -> dict[str, Any]:
     for key, value in sp.to_json().items():
         if key.startswith("repos_"):
             value = [repo_name.get(r, r) for r in cast("list[str]", value)]
-        if key == "drive":
-            value = {k: v for k, v in cast("dict[str, object]", value).items() if v}
         if value:
             entry[key] = value
     return entry

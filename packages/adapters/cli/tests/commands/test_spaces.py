@@ -604,7 +604,7 @@ async def test_with_no_discord_facts_the_check_says_how_to_get_them(
     path = _file(tmp_path)
     report = await _check(w, path)
     assert (
-        "Daimon records these facts only while the spaces or history_search switch is at "
+        "Daimon records these facts only while the spaces switch is at "
         "Report only or On for this workspace. To get them:\n"
         f"1. daimon features set spaces shadow --tenant {w.tenant}\n"
         "2. Wait for the next Discord facts refresh" in report

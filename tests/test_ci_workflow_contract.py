@@ -149,7 +149,6 @@ def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
         "pytest-staging-config",
         "pytest-light",
         "pytest-notebook-host",
-        "pytest-pgvector",
         "journeys-offline",
     }
     for name, job in pytest_jobs.items():

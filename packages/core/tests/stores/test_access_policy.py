@@ -98,7 +98,7 @@ async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty
     )
     assert not {"spaces", "excluded_room_ids"} & (await _stored(db_session, tenant.id)).keys()
     compiled = from_yaml_spaces(
-        {"team": {"member_roles": ["301"], "meetings": ["m-1"]}}, excluded_rooms=["401"]
+        {"team": {"member_roles": ["301"], "agent": "a-1"}}, excluded_rooms=["401"]
     )
     policy = TenantAccessPolicy(**compiled)
     await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
@@ -111,7 +111,7 @@ async def test_spaces_that_fail_their_checks_are_refused_and_a_stored_one_fails_
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="900")
-    no_roles = TenantAccessPolicy(spaces={"team": {"meetings": ["m-1"]}})
+    no_roles = TenantAccessPolicy(spaces={"team": {"agent": "a-1"}})
     with pytest.raises(ValueError, match="role"):
         await set_access_policy(db_session, tenant_id=tenant.id, policy=no_roles)
     with pytest.raises(ValueError, match="numeric"):
@@ -120,7 +120,7 @@ async def test_spaces_that_fail_their_checks_are_refused_and_a_stored_one_fails_
         text(
             "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, CAST(:p AS jsonb))"
         ),
-        {"t": tenant.id, "p": '{"spaces": {"team": {"meetings": ["m-1"]}}}'},
+        {"t": tenant.id, "p": '{"spaces": {"team": {"agent": "a-1"}}}'},
     )
     with pytest.raises(AccessPolicyUnreadable):
         await load_access_policy(db_session, tenant_id=tenant.id)

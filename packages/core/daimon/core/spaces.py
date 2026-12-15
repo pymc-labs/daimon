@@ -10,10 +10,8 @@ Space lists who belongs to it and what it holds:
   Space's member role lets its holder use this Space inside its own rooms.
 - `rooms` (optional): Discord channels pinned to the Space. A Space without rooms holds
   every room that is pinned to no Space and whose viewers all hold its roles.
-- what it holds: `meetings` (recorder collections), `drive` (`folders`, and
-  `personal_access`), `integrations` (the builtin ones, by name), `mcp_servers`,
-  `repos_read` and `repos_write` (GitHub repository ids, opened to rooms only) and
-  `agent`.
+- what it holds: `mcp_servers`, `repos_read` and `repos_write` (GitHub repository ids,
+  opened to rooms only) and `agent`.
 
 `excluded_rooms` names rooms whose chat is never read. A workspace that names no Space has
 one open Space, `WORKSPACE`, that holds its keys and repositories and attaches nothing else.
@@ -45,8 +43,6 @@ The facts snapshot is a JSON object, read in one database snapshot:
 - `guild`: `{"id", "owner"}`; `roles`: role id -> permission bits.
 - `rooms`: `[{"id", "type", "parent", "overwrites": [[type, id, allow, deny], ...]}]`.
 - `members`: `[{"id", "roles", "bot", "timed_out_until"}]`.
-- `copied_threads` (optional): thread id -> `[parent id, Discord channel type]`, for
-  threads the history copy stored before the facts listed them.
 - `asker` (optional): `{"account": id | null}`.
 - `audience_hold`: the `audience_hold` feature's value; with `on`, `room_facts` (room id ->
   narrow) and `public_threads` (thread id -> parent id) carry the automatic room rule.
@@ -64,7 +60,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 
-from daimon.core import integration_registry
 from daimon.core.access_policy import (
     TenantAccessPolicy,
     attach_automatic_rules,
@@ -89,8 +84,6 @@ from pydantic import ValidationError
 
 #: The one open Space of a workspace that names none.
 WORKSPACE: Final = "*"
-#: The builtin integrations a Space may attach by name (`daimon.core.integration_registry`).
-INTEGRATIONS: Final = frozenset(integration_registry.BY_KEY)
 
 # Why a call got its answer; for operators and logs, never shown to a person as is.
 UNREADABLE: Final = "the permissions could not be read, so nothing is open"
@@ -182,10 +175,6 @@ class SpaceSpec:
     rooms: tuple[str, ...] = ()
     member_roles: tuple[str, ...] = ()
     guest_roles: tuple[str, ...] = ()
-    meetings: tuple[str, ...] = ()
-    folders: tuple[str, ...] = ()
-    personal_access: bool = False
-    integrations: tuple[str, ...] = ()
     mcp_servers: tuple[str, ...] = ()
     repos_read: tuple[str, ...] = ()
     repos_write: tuple[str, ...] = ()
@@ -210,9 +199,6 @@ class SpaceSpec:
             "rooms": list(self.rooms),
             "member_roles": list(self.member_roles),
             "guest_roles": list(self.guest_roles),
-            "meetings": list(self.meetings),
-            "drive": {"folders": list(self.folders), "personal_access": self.personal_access},
-            "integrations": list(self.integrations),
             "mcp_servers": list(self.mcp_servers),
             "repos_read": list(self.repos_read),
             "repos_write": list(self.repos_write),
@@ -225,16 +211,12 @@ _SPACE_KEYS: Final = frozenset(
         "rooms",
         "member_roles",
         "guest_roles",
-        "meetings",
-        "drive",
-        "integrations",
         "mcp_servers",
         "repos_read",
         "repos_write",
         "agent",
     }
 )
-_DRIVE_KEYS: Final = frozenset({"folders", "personal_access"})
 _DOC_KEYS: Final = frozenset(
     {"why", "approved_by", "excluded_rooms", "spaces", "resolved_repo_ids"}
 )
@@ -343,27 +325,12 @@ def _space(
     )
     if not members and not guests:
         raise ValueError(f"{at} names no member_roles or guest_roles: nobody could use it")
-    drive_map = _mapping(raw.get("drive"), where=f"{at} drive")
-    unknown_drive = set(drive_map) - _DRIVE_KEYS
-    if unknown_drive:
-        raise ValueError(f"{at} drive has unknown keys: {sorted(unknown_drive)}")
-    personal = drive_map.get("personal_access", False)
-    if not isinstance(personal, bool):
-        raise ValueError(f"{at} drive.personal_access must be true or false")
-    integrations = _names(raw.get("integrations"), where=f"{at} integrations")
-    unknown_integrations = [i for i in integrations if i not in INTEGRATIONS]
-    if unknown_integrations:
-        raise ValueError(f"{at} names unknown integrations: {unknown_integrations}")
     agent = raw.get("agent")
     return SpaceSpec(
         name=name,
         rooms=_discord_ids(raw.get("rooms"), where=f"{at} rooms", strict=strict_ids),
         member_roles=members,
         guest_roles=guests,
-        meetings=_names(raw.get("meetings"), where=f"{at} meetings"),
-        folders=_names(drive_map.get("folders"), where=f"{at} drive.folders"),
-        personal_access=personal,
-        integrations=integrations,
         mcp_servers=_names(raw.get("mcp_servers"), where=f"{at} mcp_servers"),
         repos_read=_repos(
             raw.get("repos_read"),
@@ -535,7 +502,7 @@ class Call:
 class Share(NamedTuple):
     """One thing a Space opens here."""
 
-    kind: Literal["meetings", "folder", "repository", "repository:write"]
+    kind: Literal["repository", "repository:write"]
     id: str
     space: str
 
@@ -559,7 +526,7 @@ class Audience:
 
     @property
     def own(self) -> bool:
-        """A person's own narrower things (a file or meeting shared with them) may show."""
+        """A person's own narrower things (one shared with them) may show."""
         return self.place == "private"
 
     def shut(self, thread: str) -> bool:
@@ -678,10 +645,6 @@ def _parse(facts: Mapping[str, Any]) -> _Facts | None:
         own[rid] = tuple(
             DiscordOverwrite(str(o[1]), int(o[0]), int(o[2]), int(o[3])) for o in room["overwrites"]
         )
-    # A thread the history copy stored is known by the kind Discord gave it then; a row in
-    # the facts wins.
-    for thread, (parent, kind) in _json(facts.get("copied_threads")).items():
-        meta.setdefault(thread, (int(kind), str(parent)))
     # A thread reads with its parent's overwrites. One whose parent the facts lack has no
     # readers Daimon can know, so it is left out: a call from it is unknown.
     rooms: dict[str, tuple[DiscordOverwrite, ...]] = {}
@@ -882,10 +845,7 @@ def _ruled(
 def _shares(sp: SpaceSpec, *, repos: bool) -> tuple[Share, ...]:
     """What a Space opens. Repositories open in rooms only: in a private place a person's
     own GitHub access decides."""
-    out = [
-        *(Share("meetings", c, sp.name) for c in sp.meetings),
-        *(Share("folder", d, sp.name) for d in sp.folders),
-    ]
+    out: list[Share] = []
     if repos:
         out += [Share("repository", r, sp.name) for r in sp.repos_read]
         out += [Share("repository:write", r, sp.name) for r in sp.repos_write]
@@ -1110,31 +1070,3 @@ def asker_standing(facts: Mapping[str, Any], asker_discord: str | None) -> Asker
     mine = [sp for sp in pol.spaces.values() if me.role_ids & sp.members]
     rooms = frozenset(r for sp in mine for r in sp.rooms if r in f.rooms and f.bits(me, r) & _VIEW)
     return AskerStanding(tuple(sp.name for sp in mine), rooms, MEMBER if mine else NOT_MEMBER)
-
-
-# ---- What a Drive share opens ---------------------------------------------------------------
-
-#: A Drive entry that opens a file to everyone in the Space that holds it.
-EVERYONE: Final = "everyone"
-
-
-def drive_share(p: Mapping[str, Any], *, group: str, domains: Collection[str]) -> str | None:
-    """What one Drive permission entry opens beyond the people it names: `EVERYONE` for the
-    workspace's all-members `group` in any role, the workspace's own domain with
-    `allowFileDiscovery` true, and anyone with discovery on.
-
-    None for a deleted or expiring entry, a link-only share, another domain and any other
-    group. Never public: a file made public on the web by mistake must not reach an outside
-    reader through Daimon. A person's own entry (`type: user`) is the caller's to match."""
-    if p.get("deleted") or p.get("expirationTime"):
-        return None
-    kind = p.get("type")
-    if kind == "group":
-        email = str(p.get("emailAddress") or "").lower()
-        return EVERYONE if group and email == group.lower() else None
-    if kind == "domain":
-        listed = str(p.get("domain") or "").lower() in {d.lower() for d in domains}
-        return EVERYONE if listed and p.get("allowFileDiscovery") is True else None
-    if kind == "anyone":
-        return EVERYONE if p.get("allowFileDiscovery") is True else None
-    return None

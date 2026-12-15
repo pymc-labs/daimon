@@ -123,16 +123,12 @@ TEAM_POLICY = compiled(
         "team": {
             "member_roles": [TEAM_A],
             "guest_roles": [GUEST_A],
-            "meetings": ["m-team"],
-            "drive": {"folders": ["f-team"], "personal_access": True},
-            "integrations": ["hubspot"],
             "repos_write": ["101"],
         },
         "acme": {
             "rooms": [ACME_ROOM],
             "member_roles": [ACME],
             "guest_roles": [TEAM_A],
-            "meetings": ["m-acme"],
             "repos_read": ["201"],
         },
         "globex": {
@@ -175,11 +171,7 @@ def ask(facts: Mapping[str, Any], who: str | None, room: str | None = None, **kw
 def test_a_member_in_a_room_of_the_space_without_rooms_gets_that_space_alone() -> None:
     got = ask(TEAM, "alice", GENERAL)
     assert (got.place, got.spaces, got.reason) == ("space", ("team",), spaces.IN_SPACE)
-    assert got.shares == (
-        Share("meetings", "m-team", "team"),
-        Share("folder", "f-team", "team"),
-        Share("repository:write", "101", "team"),
-    )
+    assert got.shares == (Share("repository:write", "101", "team"),)
     # Chat from rooms every viewer reads whole, never a pinned or an excluded room.
     assert got.chat_rooms == (key(GENERAL), key(WITH_GUESTS))
     assert got.readers == ("alice", "ben", "bob")
@@ -210,14 +202,14 @@ def test_a_viewer_from_outside_closes_the_room_to_every_space() -> None:
 def test_a_pinned_room_uses_its_own_space_and_fails_closed_on_any_other_viewer() -> None:
     got = ask(TEAM, "alice", ACME_ROOM)
     assert (got.spaces, got.place) == (("acme",), "space")
-    assert got.shares == (Share("meetings", "m-acme", "acme"), Share("repository", "201", "acme"))
+    assert got.shares == (Share("repository", "201", "acme"),)
     assert got.chat_rooms == (key(ACME_ROOM),)
     # A team guest or an outsider who can view the room closes it, and so does a member of
     # another Space who is no guest of this one.
     no_guests = compiled(
         {
             "team": {"member_roles": [TEAM_A]},
-            "acme": {"rooms": [ACME_ROOM], "member_roles": [ACME], "meetings": ["m"]},
+            "acme": {"rooms": [ACME_ROOM], "member_roles": [ACME]},
         }
     )
     for intruder, policy in (("guest", TEAM_POLICY), ("alumnus", TEAM_POLICY), ("ben", no_guests)):
@@ -230,7 +222,7 @@ def test_a_pinned_room_uses_its_own_space_and_fails_closed_on_any_other_viewer()
 def test_a_private_place_uses_every_member_space_without_repositories() -> None:
     dual = ask(TEAM, "dual")
     assert (dual.place, dual.spaces, dual.own) == ("private", ("acme", "globex"), True)
-    assert dual.shares == (Share("meetings", "m-acme", "acme"),)
+    assert dual.shares == ()
     # The same answer on every private path; pinned rooms stay out of private chat.
     for path in PRIVATE_PATHS:
         assert decide(TEAM, Call(path, "dual")) == dual
@@ -249,8 +241,8 @@ def test_a_private_place_uses_every_member_space_without_repositories() -> None:
 def test_disjoint_spaces_without_rooms_stay_apart_and_an_overlap_fails_closed() -> None:
     policy = compiled(
         {
-            "eng": {"member_roles": [ENG], "meetings": ["m-eng"], "repos_read": ["1"]},
-            "finance": {"member_roles": [FIN], "meetings": ["m-fin"], "repos_read": ["2"]},
+            "eng": {"member_roles": [ENG], "repos_read": ["1"]},
+            "finance": {"member_roles": [FIN], "repos_read": ["2"]},
         }
     )
     people = {"eng_u": [ENG], "fin_u": [FIN], "both_u": [ENG, FIN], "plain": []}
@@ -262,10 +254,7 @@ def test_disjoint_spaces_without_rooms_stay_apart_and_an_overlap_fails_closed() 
     }
     facts = world(people, rooms, policy)
     eng = ask(facts, "eng_u", GENERAL)
-    assert (eng.spaces, eng.shares) == (
-        ("eng",),
-        (Share("meetings", "m-eng", "eng"), Share("repository", "1", "eng")),
-    )
+    assert (eng.spaces, eng.shares) == (("eng",), (Share("repository", "1", "eng"),))
     assert ask(facts, "fin_u", SMALL).spaces == ("finance",)
     both = ask(facts, "both_u", WITH_GUESTS)
     assert (both.spaces, both.reason) == ((), spaces.AMBIGUOUS)
@@ -447,7 +436,6 @@ def test_a_held_call_claims_the_room_it_is_held_to_or_nothing() -> None:
         ({"a": {"member_roles": [ACME], "bogus": []}}, {}, "unknown keys"),
         ({"a": {"member_roles": ["ROLE_PLACEHOLDER"]}}, {}, "not a numeric id"),
         ({"a": {"member_roles": [ACME], "rooms": ["general"]}}, {}, "not a numeric id"),
-        ({"a": {"member_roles": [ACME], "integrations": ["linear"]}}, {}, "unknown integrations"),
         (
             {"a": {"member_roles": [ACME], "repos_read": ["example-org/missing"]}},
             {},
@@ -459,9 +447,7 @@ def test_a_held_call_claims_the_room_it_is_held_to_or_nothing() -> None:
             "not a repository id",
         ),
         ({"a": {"member_roles": ACME}}, {}, "must be a list"),
-        ({"a": {"member_roles": [ACME], "drive": {"personal_access": "yes"}}}, {}, "true or false"),
-        ({"a": {"member_roles": [ACME], "drive": {"shared": True}}}, {}, "unknown keys"),
-        ({"a": {"meetings": ["m"]}}, {}, "names no member_roles"),
+        ({"a": {"agent": "x"}}, {}, "names no member_roles"),
         ({"*": {"member_roles": [ACME]}}, {}, "not a usable Space name"),
         (
             {"a": {"rooms": [EXCLUDED], "member_roles": [ACME]}},
@@ -517,18 +503,14 @@ def test_compiling_resolves_names_and_reading_the_stored_form_back_changes_nothi
 
 def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> None:
     """A synthetic file shaped like a real one: a team Space without rooms holding every
-    builtin integration and its repositories, and two pinned Spaces whose guests are the
+    repository, and two pinned Spaces whose guests are the
     team's members."""
     doc = spaces.load_yaml_spaces_doc(yaml.safe_load(FIXTURE.read_text()))
     assert (doc.why, doc.approved_by) == ("Move the workspace onto Spaces", "an-admin")
     found = spaces.spaces_of(doc.policy)
     assert list(found) == ["team", "acme", "globex"]
     team, acme, globex = found["team"], found["acme"], found["globex"]
-    assert (team.pinned, team.personal_access, set(team.integrations)) == (
-        False,
-        True,
-        spaces.INTEGRATIONS,
-    )
+    assert team.pinned is False
     assert team.repos_write == (
         "900000001",
         "900000002",
@@ -571,10 +553,9 @@ def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> 
         return got.spaces, frozenset(s.id for s in got.shares), signed_room_of(facts, call)
 
     team_repos = frozenset(team.repos_write)
-    team_meetings = frozenset(team.meetings)
-    assert run("alice", None) == (("team",), team_meetings, "dm")
+    assert run("alice", None) == (("team",), frozenset(), "dm")
     for room in (GENERAL, WITH_GUESTS):
-        assert run("ben", room) == (("team",), team_meetings | team_repos, "team")
+        assert run("ben", room) == (("team",), team_repos, "team")
     assert run("alice", SMALL)[2] == "narrow"
     assert run("contractor", WITH_GUESTS) == ((), frozenset(), "contained")
     assert run("contractor", None)[0] == ()
@@ -585,22 +566,6 @@ def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> 
     stale = world(people, rooms, doc.policy, fresh=False)
     for room in (GENERAL, ACME_ROOM, None):
         assert matched_spaces(stale, Call(ROOM if room else DM, "alice", room)) == ()
-
-
-def test_drive_share_opens_the_group_the_domain_and_findable_links_only() -> None:
-    def share(**p: Any) -> str | None:
-        return spaces.drive_share(p, group="all@example.test", domains=("example.test",))
-
-    assert share(type="group", emailAddress="ALL@example.test") == spaces.EVERYONE
-    assert share(type="group", emailAddress="other@example.test") is None
-    assert share(type="domain", domain="example.test", allowFileDiscovery=True) == spaces.EVERYONE
-    assert share(type="domain", domain="example.test", allowFileDiscovery=False) is None
-    assert share(type="domain", domain="elsewhere.test", allowFileDiscovery=True) is None
-    assert share(type="anyone", allowFileDiscovery=True) == spaces.EVERYONE
-    assert share(type="anyone") is None
-    assert share(type="group", emailAddress="all@example.test", deleted=True) is None
-    assert share(type="group", emailAddress="all@example.test", expirationTime="2027-01-01") is None
-    assert share(type="user", emailAddress="a@example.test") is None
 
 
 def test_the_resolver_names_no_built_in_audience() -> None:
@@ -656,18 +621,15 @@ class Gen:
             yaml_spaces["core"] = {
                 "member_roles": [P_TEAM],
                 "guest_roles": [P_GUEST],
-                "meetings": ["m-core"],
                 "repos_write": ["11"],
             }
             if self.lab:
-                yaml_spaces["lab"] = {"member_roles": [P_LAB], "meetings": ["m-lab"]}
+                yaml_spaces["lab"] = {"member_roles": [P_LAB]}
             if self.proj_rooms:
                 yaml_spaces["proj"] = {
                     "rooms": list(self.proj_rooms),
                     "member_roles": [P_PROJ],
                     "guest_roles": list(self.proj_guests),
-                    "meetings": ["m-proj"],
-                    "drive": {"folders": ["f-proj"]},
                     "repos_read": ["21"],
                 }
         people = {u: ROLES_OF[k] for u, k in self.people.items()}
@@ -718,12 +680,12 @@ def oracle(g: Gen) -> Expected:
                 {P_TEAM},
                 {P_TEAM, P_GUEST},
                 (),
-                (Share("meetings", "m-core", "core"),),
+                (),
                 (Share("repository:write", "11", "core"),),
             )
         )
         if g.lab:
-            specs.append(("lab", {P_LAB}, {P_LAB}, (), (Share("meetings", "m-lab", "lab"),), ()))
+            specs.append(("lab", {P_LAB}, {P_LAB}, (), (), ()))
         if g.proj_rooms:
             specs.append(
                 (
@@ -731,7 +693,7 @@ def oracle(g: Gen) -> Expected:
                     {P_PROJ},
                     {P_PROJ, *g.proj_guests},
                     g.proj_rooms,
-                    (Share("meetings", "m-proj", "proj"), Share("folder", "f-proj", "proj")),
+                    (),
                     (Share("repository", "21", "proj"),),
                 )
             )

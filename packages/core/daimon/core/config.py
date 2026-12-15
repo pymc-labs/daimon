@@ -3377,58 +3377,6 @@ class RetentionSettings(BaseModel):
     )
 
 
-class HistorySyncSettings(BaseModel):
-    """The history copy worker (`python -m daimon.adapters.history_sync`). It copies a
-    workspace's chat into Daimon's own history store while `spaces` or `history_search` is
-    Report only or On, and copies nothing otherwise."""
-
-    database_url: SecretStr | None = Field(
-        default=None,
-        description=(
-            "Postgres connection string for the worker's own login (`sync_writer`), which may "
-            "run only the history store's write functions. Unset, the worker copies nothing "
-            "and logs `history_sync.off` once."
-        ),
-    )
-    pass_interval_s: float = Field(
-        default=600.0,
-        gt=0,
-        description=(
-            "Seconds between the end of one copy pass and the start of the next. Keep it well "
-            "under two hours: a room's copy is hidden when its last complete pass is older."
-        ),
-    )
-    room_pages_per_pass: int = Field(
-        default=20,
-        ge=1,
-        description=(
-            "Most pages of 100 messages one pass reads from one room or thread. The rest waits "
-            "for the next pass, and the room's pass is recorded as incomplete."
-        ),
-    )
-    workspace_pages_per_pass: int = Field(
-        default=200,
-        ge=1,
-        description=(
-            "Most pages of 100 messages one pass reads from one workspace, so a large backfill "
-            "never holds up the others. The next pass starts where this one stopped."
-        ),
-    )
-    health_port: int = Field(
-        default=8084, description="Port of the worker's liveness responder (`/healthz`)."
-    )
-
-    @field_validator("database_url")
-    @classmethod
-    def _postgres_url(cls, value: SecretStr | None) -> SecretStr | None:
-        """A Postgres URL, checked without the value in the error: it holds a password."""
-        if value is not None and not value.get_secret_value().startswith(
-            ("postgresql://", "postgresql+asyncpg://", "postgres://")
-        ):
-            raise ValueError("must be a postgresql:// or postgresql+asyncpg:// URL")
-        return value
-
-
 class Settings(BaseSettings):
     compute: ComputeSettings = Field(default_factory=ComputeSettings)
     long_jobs: LongJobsSettings = Field(default_factory=LongJobsSettings)
@@ -3439,7 +3387,6 @@ class Settings(BaseSettings):
     monitoring: MonitoringSettings = Field(default_factory=MonitoringSettings)
     ops_events: OpsEventsSettings = Field(default_factory=OpsEventsSettings)
     retention: RetentionSettings = Field(default_factory=RetentionSettings)
-    history_sync: HistorySyncSettings = Field(default_factory=HistorySyncSettings)
     security_audit_retention_days: int | None = Field(
         default=None,
         ge=0,

@@ -13,6 +13,7 @@ the import-linter ORM contract.
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -35,6 +36,7 @@ from daimon.core._models import (
     UserConfig,
 )
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.erasure import ERASABLE, Subject
 from daimon.core.purge import (
     AccountPurgeResult,
     PrincipalPurgeResult,
@@ -45,7 +47,6 @@ from daimon.core.purge import (
 )
 from daimon.core.stores import credential_requests as credential_requests_store
 from daimon.core.stores import external_ids as external_ids_store
-from daimon.core.stores import history as history_store
 from daimon.core.stores import host_call_cards as host_call_cards_store
 from daimon.core.stores import message_feedback as message_feedback_store
 from daimon.core.stores import routines as routines_store
@@ -358,25 +359,32 @@ async def test_purge_account_with_linked_principals(
         tie=external_ids_store.ExternalId("email", "ana@example.com", "admin"),
     )
     await db_session.commit()
-    # The history entry runs after the principals and the ties are gone; it still gets
-    # the whole subject, read before anything went.
-    seen: list[dict[str, Any]] = []
+    # An entry that runs after the principals and the ties are gone still gets the whole
+    # subject, read before anything went.
+    seen: list[Subject] = []
+    (late,) = [e for e in ERASABLE if e.key == "routine_tool_approvals"]
+    assert late.account is not None
+    late_account = late.account
 
-    async def erase_person(session: AsyncSession, **subject: Any) -> int:
+    async def spy(session: AsyncSession, subject: Subject) -> int:
         assert await external_ids_store.count_for_account(session, account_id=account.id) == 0
         seen.append(subject)
-        return 0
+        return await late_account(session, subject)
 
-    monkeypatch.setattr(history_store, "erase_person", erase_person)
+    monkeypatch.setattr(
+        purge_module,
+        "ERASABLE",
+        tuple(replace(e, account=spy) if e is late else e for e in ERASABLE),
+    )
 
     report = await purge_account(sm=db_session_factory, account_id=account.id)
 
-    assert seen == [
-        {
-            "account_id": account.id,
-            "chat_users": ((tenant.id, "discord", "user-l"),),
-            "external": (("email", "ana@example.com"),),
-        }
+    assert [(s.account_id, s.chat_users, s.external_values) for s in seen] == [
+        (
+            account.id,
+            ((tenant.id, "discord", "user-l"),),
+            (("email", "ana@example.com"),),
+        )
     ]
 
     assert report.db.principal_links >= 1, "link row deleted as part of account purge"

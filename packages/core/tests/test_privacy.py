@@ -1094,7 +1094,6 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "account_external_ids": "account_external_ids",
         "pending_identity_links": "pending_identity_links",
         "access_policy_notes": "access_policy_notes",
-        "history": "history",
         "github_user_access": "github_user_access",
         "routine_tool_approvals": "routine_tool_approvals",
         "prompt_rewrite_backups": "prompt_rewrite_backups",

@@ -104,8 +104,6 @@ _NARROWED: dict[str, str] = {
     "thread_new": "read when /new runs, before an agent is chosen",
     "audience_hold": "a server admin's choice, read at admission once for the whole server",
     "spaces": _STAGED,
-    "history_search": _STAGED,
-    "builtin_integrations": _STAGED,
     "dm_history_depth": "DMs have no channel or thread; an agent and its workspace set the memory",
     "dm_debounce_seconds": "read before any agent is chosen, so only the workspace sets it",
     "tool_safety": "operator-only security switch",

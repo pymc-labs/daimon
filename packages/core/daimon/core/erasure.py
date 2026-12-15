@@ -31,7 +31,6 @@ from daimon.core.stores import (
     github_connect,
     github_user_access,
     held_timers,
-    history,
     host_call_cards,
     identity,
     lead_intake,
@@ -422,24 +421,6 @@ async def _count_cards(session: AsyncSession, subject: Subject) -> int:
     return await host_call_cards.count_for_account(session, account_id=subject.account_id)
 
 
-async def _history_count(session: AsyncSession, subject: Subject) -> int:
-    return await history.count_person(
-        session,
-        account_id=subject.account_id,
-        chat_users=subject.chat_users,
-        external=subject.external_values,
-    )
-
-
-async def _history_erase(session: AsyncSession, subject: Subject) -> int:
-    return await history.erase_person(
-        session,
-        account_id=subject.account_id,
-        chat_users=subject.chat_users,
-        external=subject.external_values,
-    )
-
-
 ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "gemini_records", (gemini.count_records_for_account, gemini.delete_records_for_account)
@@ -619,15 +600,8 @@ ERASABLE: tuple[Erasable, ...] = (
         "access_policy_notes",
         (access_policy.count_notes_by_account, access_policy.clear_notes_by_account),
     ),
-    # The person's copied history, and what Daimon keeps of their own GitHub access: each
-    # module erases its own rows and names its tables. The history is kept by who wrote it
-    # where, so it reads the whole subject, chat user ids and accounts elsewhere included.
-    Erasable(
-        "history",
-        count=_history_count,
-        account=_history_erase,
-        tables=history.TABLES,
-    ),
+    # What Daimon keeps of the person's own GitHub access: the module erases its own rows
+    # and names its tables.
     replace(
         by_account(
             "github_user_access",

@@ -44,7 +44,7 @@ async def test_a_staged_route_runs_only_where_its_switch_is_on(
                 db_session,
                 tenant_id=tenants[value],
                 target=FeatureTarget("workspace"),
-                key="history_search",
+                key="spaces",
                 value=value,
                 set_by=None,
                 surface="cli",
@@ -52,7 +52,7 @@ async def test_a_staged_route_runs_only_where_its_switch_is_on(
     await db_session.commit()
     runtime = cast(McpRuntime, SimpleNamespace(session_factory=db_session_factory))
     route = StagedRoute("/hook", _answer, _tenant_of)
-    endpoint = staged.gated("history_search", route, runtime)
+    endpoint = staged.gated("spaces", route, runtime)
     statuses = {
         name: (await endpoint(_request(str(tenant)))).status_code
         for name, tenant in tenants.items()
@@ -62,10 +62,10 @@ async def test_a_staged_route_runs_only_where_its_switch_is_on(
 
 
 def test_the_server_adds_every_pack_s_tools_and_routes(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert [p.SWITCH for p in staged.PACKS] == ["history_search", "builtin_integrations"]
+    assert staged.PACKS == (), "no pack is built in: a workspace attaches its own server"
     added: list[str] = []
     pack = ModuleType("pack")
-    pack.SWITCH = "builtin_integrations"  # pyright: ignore[reportAttributeAccessIssue]
+    pack.SWITCH = "github_user_access"  # pyright: ignore[reportAttributeAccessIssue]
     pack.register_tools = lambda mcp, runtime: added.append("tools")  # pyright: ignore[reportAttributeAccessIssue]
     pack.routes = lambda runtime: [StagedRoute("/x", _answer, _tenant_of, ("GET",))]  # pyright: ignore[reportAttributeAccessIssue]
     monkeypatch.setattr(staged, "PACKS", (pack,))
