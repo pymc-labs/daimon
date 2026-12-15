@@ -782,8 +782,14 @@ def _mutants() -> dict[str, Callable[[pytest.MonkeyPatch], None]]:
         m.setattr(spaces, "_all_viewers_in", lambda f, viewers, roles: True)
 
     def repos_in_private(m: pytest.MonkeyPatch) -> None:
-        real = spaces._shares
-        m.setattr(spaces, "_shares", lambda sp, repos: real(sp, repos=True))
+        real = spaces._private
+
+        def opens_repos(facts: Mapping[str, Any], pol: Any, call: Call) -> Audience:
+            got = real(facts, pol, call)
+            mine = (s for name in got.spaces for s in spaces._shares(pol.spaces[name]))
+            return replace(got, shares=tuple(dict.fromkeys(mine)))
+
+        m.setattr(spaces, "_private", opens_repos)
 
     def first_of_many(m: pytest.MonkeyPatch) -> None:
         real = spaces._matched_unpinned
@@ -924,6 +930,8 @@ _DRIVE = {"folders": ["f-1"], "personal_access": False}
         ({"meetings": [1]}, {"meetings": ["1"]}, ("meetings",)),
         ({"meetings": ["1"]}, {"meetings": [1]}, ("meetings",)),
         (OLD, {"meetings": "m-sales"}, ("meetings",)),
+        ({"integrations": ["a", "b"]}, {"integrations": ["b", "a"]}, ("integrations",)),
+        ({"meetings": []}, {"meetings": None}, ("meetings",)),
     ],
     ids=[
         "kept",
@@ -950,6 +958,8 @@ _DRIVE = {"folders": ["f-1"], "personal_access": False}
         "text-for-number",
         "number-for-text",
         "text-for-list",
+        "list-reordered",
+        "null-for-empty",
     ],
 )  # fmt: skip
 def test_a_file_may_keep_or_remove_an_old_setting_never_add_or_change_one(

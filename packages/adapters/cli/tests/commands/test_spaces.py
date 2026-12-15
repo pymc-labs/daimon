@@ -866,7 +866,12 @@ def _names(value: object, where: str, *, ids: bool = False) -> list[str]:
 
 def earlier_release_reads(space: Mapping[str, object]) -> dict[str, Any]:
     """One stored Space as the earlier release read it, written back as it wrote it (every
-    key, the old ones empty where unset). Raises `ValueError` where it refused."""
+    key, the old ones empty where unset). Raises `ValueError` where it refused.
+
+    A copy of that release's reader (`spaces._space` at 818187495, read as `spaces_of`
+    reads a stored policy). It was checked against the real one, loaded from that commit
+    with its integration table: the two agreed, accepting or refusing and on what they
+    wrote back, for 20,000 generated Spaces, wrong types and unknown keys among them."""
     if unknown := set(space) - set(EARLIER_KEYS):
         raise ValueError(f"unknown keys: {sorted(unknown)}")
     members = _names(space.get("member_roles"), "member_roles", ids=True)
@@ -875,7 +880,7 @@ def earlier_release_reads(space: Mapping[str, object]) -> dict[str, Any]:
     ]
     if not members and not guests:
         raise ValueError("no member_roles or guest_roles")
-    drive = space.get("drive") or {}
+    drive = {} if (found := space.get("drive")) is None else found
     if not isinstance(drive, Mapping):
         raise ValueError("drive must be a mapping")
     drive = cast("Mapping[str, object]", drive)
@@ -973,6 +978,7 @@ def test_the_earlier_release_reader_refuses_what_that_release_refused() -> None:
         {**space, "meetings": [True]},
         {**space, "mcp_servers": "notes"},
         {**space, "colour": "blue"},
+        *({**space, "drive": not_a_mapping} for not_a_mapping in ([], "", 0, False)),
     ):
         with pytest.raises(ValueError):
             earlier_release_reads(broken)

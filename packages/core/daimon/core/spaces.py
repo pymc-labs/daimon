@@ -901,14 +901,13 @@ def _ruled(
 # ---- The decision ---------------------------------------------------------------------------
 
 
-def _shares(sp: SpaceSpec, *, repos: bool) -> tuple[Share, ...]:
-    """What a Space opens. Repositories open in rooms only: in a private place a person's
-    own GitHub access decides."""
-    out: list[Share] = []
-    if repos:
-        out += [Share("repository", r, sp.name) for r in sp.repos_read]
-        out += [Share("repository:write", r, sp.name) for r in sp.repos_write]
-    return tuple(out)
+def _shares(sp: SpaceSpec) -> tuple[Share, ...]:
+    """What a Space opens in its room: its repositories. It opens nothing in a private
+    place, where a person's own GitHub access decides."""
+    return (
+        *(Share("repository", r, sp.name) for r in sp.repos_read),
+        *(Share("repository:write", r, sp.name) for r in sp.repos_write),
+    )
 
 
 def _holds(f: _Facts, person: str | None, roles: frozenset[str]) -> bool:
@@ -1001,7 +1000,7 @@ def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         chat,
         (),
         MEMBER if mine else NOT_MEMBER,
-        tuple(dict.fromkeys(s for sp in mine for s in _shares(sp, repos=False))),
+        (),
         closed,
         through,
     )
@@ -1032,9 +1031,7 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         chat, closed, through = _ruled(pol, f, rooms, origin, call.reads)
         if sp is None:
             return Audience("space", (), chat, readers, OPEN_WORKSPACE, (), closed, through)
-        return Audience(
-            "space", (sp.name,), chat, readers, IN_SPACE, _shares(sp, repos=True), closed, through
-        )
+        return Audience("space", (sp.name,), chat, readers, IN_SPACE, _shares(sp), closed, through)
 
     sp = pol.pinned_at(here)
     if sp is not None:
