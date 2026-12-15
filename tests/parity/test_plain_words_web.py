@@ -11,10 +11,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .test_no_foreign_platform_names import _REPO  # pyright: ignore[reportPrivateUsage]
+from daimon.testing.source_scan import REPO_ROOT
+
 from .test_plain_words import _internal_terms  # pyright: ignore[reportPrivateUsage]
 
-_SRC = _REPO / "web" / "src"
+_SRC = REPO_ROOT / "web" / "src"
 _SKIPPED = ("/mock/", "/components/ui/", "/test/")
 #: Whole files that may use a term, and why.
 _ALLOWED_FILES: dict[str, str] = {}
@@ -35,7 +36,7 @@ def _files() -> list[Path]:
         for path in sorted(_SRC.rglob("*.ts*"))
         if not any(part in path.as_posix() for part in _SKIPPED)
         and ".test." not in path.name
-        and path.relative_to(_REPO).as_posix() not in _ALLOWED_FILES
+        and path.relative_to(REPO_ROOT).as_posix() not in _ALLOWED_FILES
     ]
 
 
@@ -58,7 +59,7 @@ def _allowed(rel: str, term: str) -> bool:
 def test_web_text_uses_everyday_words() -> None:
     offences = []
     for path in _files():
-        rel = path.relative_to(_REPO).as_posix()
+        rel = path.relative_to(REPO_ROOT).as_posix()
         for line, text in _texts(path):
             terms = {t for t in _internal_terms(text, slack=True) if not _allowed(rel, t)}
             if terms:
@@ -70,7 +71,7 @@ def test_web_text_uses_everyday_words() -> None:
 
 def test_web_text_has_no_dot_separators_or_em_dashes() -> None:
     offences = [
-        f"{path.relative_to(_REPO).as_posix()}:{line}: {text[:90]!r}"
+        f"{path.relative_to(REPO_ROOT).as_posix()}:{line}: {text[:90]!r}"
         for path in _files()
         for line, text in _texts(path)
         if " · " in text or "—" in text
@@ -85,7 +86,7 @@ def test_every_web_allowance_is_still_needed() -> None:
         (prefix, term)
         for (prefix, term) in _ALLOWED_TERMS
         for path in _files()
-        if path.relative_to(_REPO).as_posix().startswith(prefix)
+        if path.relative_to(REPO_ROOT).as_posix().startswith(prefix)
         for _, text in _texts(path)
         if term in _internal_terms(text, slack=True)
     }

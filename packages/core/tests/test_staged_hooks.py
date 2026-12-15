@@ -12,7 +12,6 @@ import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 
 import pytest
 from daimon.core import key_home, space_access
@@ -23,11 +22,17 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.signed_room import SignedRoom, routine_room
 from daimon.core.stores.agent_tool_rules import AgentToolRule
 from daimon.testing.factories import make_tenant
+from daimon.testing.source_scan import (
+    REPO_ROOT,
+    is_value_on_test,
+    loose_value_tests,
+    on_reads,
+    sample_findings,
+)
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 13, tzinfo=UTC)
-ROOT = Path(__file__).parents[3]
 
 #: The file of `switch_on`, the one test of On.
 STAGED = "core/daimon/core/features/staged.py"
@@ -51,8 +56,8 @@ UNGATED: dict[str, Mention] = {
         "(`hides_tools`, `features/test_session_toolset.py`)"
     ),
     "core/daimon/core/erasure.py": Mention(
-        "an erasure entry, run whatever the switch says: a copy made in Report only is still "
-        "the person's"
+        "the erasure entry for the person's cached GitHub access, run whatever the switch "
+        "says: a cache filled while `github_user_access` was Report only is still the person's"
     ),
     "core/daimon/core/features/registry.py": Mention("declares the switches"),
     STAGED: Mention("names the staged switches"),
@@ -188,31 +193,13 @@ def _calls_switch_on(node: ast.AST) -> bool:
     )
 
 
-def _a_value_against_on(node: ast.Compare) -> bool:
-    sides = (node.left, *node.comparators)
-    return any(isinstance(n, ast.Constant) and n.value == "on" for n in sides) and any(
-        isinstance(n, ast.Attribute) and n.attr == "value" for n in sides
-    )
-
-
 def _on_problems(hook: ast.AST) -> list[str]:
     """Why `hook` (a reader's whole file) may open on something other than On: a comparison
     of a `.value` with "on" that is not `<x>.value == "on"`, a read of `.on`, or no test for
     On at all. Other comparisons with "on" (an audience hold's mode) are not a switch's."""
-    problems: list[str] = []
-    tests_on = False
-    for node in ast.walk(hook):
-        if isinstance(node, ast.Attribute) and node.attr == "on":
-            problems.append(f"reads .on: {ast.unparse(node)}")
-        if _calls_switch_on(node):
-            tests_on = True
-        if isinstance(node, ast.Compare) and _a_value_against_on(node):
-            equal = [type(op) for op in node.ops] == [ast.Eq]
-            of_value = isinstance(node.left, ast.Attribute) and node.left.attr == "value"
-            if equal and of_value:
-                tests_on = True
-            else:
-                problems.append(ast.unparse(node))
+    problems = [f"reads .on: {ast.unparse(node)}" for node in on_reads(hook, STAGED_SWITCHES)]
+    problems += [ast.unparse(node) for node in loose_value_tests(hook)]
+    tests_on = any(_calls_switch_on(n) or is_value_on_test(n) for n in ast.walk(hook))
     return problems if tests_on else [*problems, "never tests On"]
 
 
@@ -220,20 +207,27 @@ def _staged_keys() -> Iterator[tuple[str, int, bool]]:
     """Each staged switch key in product code that is not a docstring: (file, line, whether
     it is an argument of `switch_on`)."""
     files = [
-        *(ROOT / "packages/core").glob("daimon/**/*.py"),
-        *(ROOT / "packages/adapters").glob("*/daimon/**/*.py"),
+        *(REPO_ROOT / "packages/core").glob("daimon/**/*.py"),
+        *(REPO_ROOT / "packages/adapters").glob("*/daimon/**/*.py"),
     ]
     for file in sorted(files):
         text = file.read_text()
         if not any(f"{q}{key}{q}" in text for key in STAGED_SWITCHES for q in "'\""):
             continue  # a cheap pass first: the key in either quote
-        path = str(file.relative_to(ROOT / "packages"))
+        path = str(file.relative_to(REPO_ROOT / "packages"))
         tree = ast.parse(text)
-        docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
+        # A bare string statement: a docstring, or the note under a field.
+        prose = {
+            id(n.value)
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Expr)
+            and isinstance(n.value, ast.Constant)
+            and isinstance(n.value.value, str)
+        }
         through = {id(a) for n in ast.walk(tree) if _calls_switch_on(n) for a in n.args}  # pyright: ignore[reportAttributeAccessIssue]
         for key in ast.walk(tree):
             staged = isinstance(key, ast.Constant) and key.value in STAGED_SWITCHES
-            if staged and id(key) not in docs:
+            if staged and id(key) not in prose:
                 yield path, key.lineno, id(key) in through
 
 
@@ -251,7 +245,7 @@ def test_every_staged_switch_is_read_through_switch_on() -> None:
     readers = {STAGED, *(m.read_by for m in UNGATED.values() if m.read_by)}
     readers |= {path for path, _, through in found if through}
     for path in sorted(readers):
-        problems = _on_problems(ast.parse((ROOT / "packages" / path).read_text()))
+        problems = _on_problems(ast.parse((REPO_ROOT / "packages" / path).read_text()))
         assert not problems, (path, problems)
 
 
@@ -262,12 +256,19 @@ def test_every_staged_switch_is_read_through_switch_on() -> None:
         ('return await switch_on(s, t, "spaces")', True),
         ('return f.value != "on"', False),
         ('return f.value in ("on", "shadow")', False),
-        ('return "on" == f.value', False),
+        ('return "on" == f.value', True),
         ("return f.on", False),
         ('return f.value == "on" or g.on', False),
         ("return True", False),
         ('return f.value == "on" and mode != "on"', True),
         ('return f.value == "on"\n\ndef other(f):\n    return f.on', False),
+        ('return f.value == "on"\n\ndef other(f):\n    return f.value in ("on", "shadow")', False),
+        ('return f.value == "on" or g.value in ("on", "shadow")', False),
+        ('return f.value == "on" or g.value in ["shadow", "on"]', False),
+        ('g.on = True\n    return f.value == "on"', True),
+        ('return f.value == "on" and g.on("outbound_reach")', True),
+        ('return f.value == "on" and g.on("spaces")', False),
+        ('return f.value == "on" and self.on', True),
     ],
     ids=[
         "value-is-on",
@@ -280,10 +281,17 @@ def test_every_staged_switch_is_read_through_switch_on() -> None:
         "no-test",
         "another-setting-s-mode",
         "another-function-of-the-file-reads-on",
+        "another-function-of-the-file-tests-on-and-shadow",
+        "a-valid-test-or-a-loose-one",
+        "a-loose-one-in-a-list",
+        "sets-on",
+        "on-of-another-key",
+        "on-of-the-switch-s-key",
+        "an-object-s-own-on",
     ],
 )
 def test_the_hook_test_rejects_any_other_reading_of_on(body: str, opens_only_at_on: bool) -> None:
     """`.on` is true for every value but off and hidden, so for Report only (`shadow`) too,
     which must change nothing."""
-    hook = ast.parse(f"async def hook(f, g, s, t):\n    {body}\n")  # a reader's whole file
-    assert (not _on_problems(hook)) is opens_only_at_on
+    problems = sample_findings(_on_problems, f"async def hook(f, g, s, t):\n    {body}\n")
+    assert (not problems) is opens_only_at_on
