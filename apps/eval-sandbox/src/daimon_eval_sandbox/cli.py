@@ -1,14 +1,16 @@
 """The CLI arm's turn server (executor `cli`). Each `POST /turn` runs Claude Code or Codex CLI
 once on the prompt it carries, resuming the CLI's session on follow-ups, and answers with the
-JSONL the CLI printed. The CLI runs as the executor uid with its own HOME; its MCP servers are
-the item's live targets at `<target>.target.invalid`, which the gateway hands to the world.
-Stdlib HTTP on the harness port, behind the item's bearer token."""
+JSONL the CLI printed. The server runs as root, so the executor uid cannot read its token; the
+CLI runs as the executor uid (`run_as`) with its own HOME and a placeholder provider key, which
+the gateway replaces. Its MCP servers are the item's live targets at `<target>.target.invalid`,
+which the gateway hands to the world. Stdlib HTTP on the harness port, behind the item's token."""
 
 from __future__ import annotations
 
 import hmac
 import json
 import subprocess
+from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Final
 
@@ -44,9 +46,11 @@ def cli_argv(kind: str, model: str, targets: list[str], session: str | None) -> 
             raise SystemExit(f"unknown CLI {kind!r}")
 
 
-def turn_server(env: dict[str, str], *, port: int = PORT, cwd: str = WORKSPACE) -> HTTPServer:
-    """The server, which runs one turn at a time. The settings leave `env` first, so the CLI
-    sees only its provider key and the executor's environment."""
+def turn_server(
+    env: dict[str, str], *, port: int = PORT, cwd: str = WORKSPACE, run_as: Sequence[str] = ()
+) -> HTTPServer:
+    """The server, which runs one turn at a time, each CLI behind the `run_as` prefix. The
+    settings leave `env` first, so the CLI sees only the executor's environment."""
     token = env.pop("CLI_TOKEN")
     kind, model = env.pop("CLI_KIND"), env.pop("CLI_MODEL")
     targets = [t for t in env.pop("CLI_TARGETS", "").split(",") if t]
@@ -60,7 +64,8 @@ def turn_server(env: dict[str, str], *, port: int = PORT, cwd: str = WORKSPACE) 
             length = int(self.headers.get("content-length", 0))
             asked: dict[str, str | None] = json.loads(self.rfile.read(length))
             done = subprocess.run(
-                cli_argv(kind, model, targets, asked.get("session")), input=asked["prompt"],
+                [*run_as, *cli_argv(kind, model, targets, asked.get("session"))],
+                input=asked["prompt"],
                 capture_output=True, text=True, env=env, cwd=cwd, check=False,
             )  # fmt: skip
             body = json.dumps({"exit_code": done.returncode, "stdout": done.stdout,

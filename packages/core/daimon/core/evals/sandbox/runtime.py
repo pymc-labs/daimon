@@ -92,6 +92,9 @@ class PodSpec:
     shared_environment: str | None = None
     #: Live MCP target hosts the executor reaches through the world (a CLI arm's).
     targets: frozenset[str] = frozenset()
+    #: Headers the gateway sets on the executor's calls to its control plane (a CLI arm's
+    #: provider key), which it then opens instead of tunnelling. Never in the executor's env.
+    exec_headers: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 def environment_label(environment_id: str) -> str:
@@ -178,6 +181,7 @@ def gateway_config(spec: PodSpec) -> bytes:
             "control_plane": sorted(spec.control_plane | own | spec.passthrough),
             "registries": spec.registries,
             "targets": sorted(spec.targets),
+            "exec_headers": dict(spec.exec_headers),
         }
     ).encode()
 

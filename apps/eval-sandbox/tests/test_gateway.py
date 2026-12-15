@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import socket
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -96,6 +97,24 @@ def test_control_plane_sni_passes_through_only_for_the_executor(port: int, tunne
     assert hello.ignore_connection is tunnelled, "only the executor port tunnels untouched"
     wanted = ("api.anthropic.com", 443) if tunnelled else ("198.18.0.9", 443)
     assert context.server.address == wanted, "a tunnel dials the real host by name"
+
+
+async def test_provider_key_when_exec_headers_then_set_on_control_plane_calls_only() -> None:
+    seen: list[httpx.Request] = []
+    gateway = Gateway(replace(CONFIG, exec_headers={"x-api-key": "sk"}), _world(seen, {}))
+    client = tflow.tclient_conn()
+    client.sockname = ("127.0.0.1", EXEC_PORT)
+    sni = SimpleNamespace(sni="api.anthropic.com")
+    hello = tls.ClientHelloData(Context(client, options.Options()), sni)  # type: ignore[arg-type]
+    gateway.tls_clienthello(hello)
+    assert not hello.ignore_connection, "the gateway opens provider TLS to set the key"
+    flow, other = _flow(EXEC_PORT, host="api.anthropic.com"), _flow(EXEC_PORT)
+    with taddons.context(gateway):
+        await gateway.request(flow)
+        await gateway.request(other)
+    assert flow.request.headers["x-api-key"] == "sk" and flow.request.host == "api.anthropic.com"
+    assert flow.error is None and flow.response is None and not seen, "sent to the provider"
+    assert other.error is not None and "x-api-key" not in other.request.headers, "others closed"
 
 
 async def test_executor_traffic_to_other_hosts_is_closed() -> None:

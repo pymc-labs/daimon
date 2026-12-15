@@ -16,7 +16,8 @@ from daimon_eval_sandbox.cli import cli_argv, turn_server
 FAKE_CLI = """#!{python}
 import json, os, sys
 print(json.dumps({{"argv": sys.argv[1:], "stdin": sys.stdin.read(),
-                  "token": os.environ.get("CLI_TOKEN"), "key": os.environ.get("ANTHROPIC_API_KEY")}}))
+                  "token": os.environ.get("CLI_TOKEN"), "key": os.environ.get("ANTHROPIC_API_KEY"),
+                  "as": os.environ.get("RUN_AS")}}))
 """
 
 
@@ -28,8 +29,8 @@ def server_url(tmp_path: Path) -> Iterator[str]:
     fake.write_text(FAKE_CLI.format(python=sys.executable))
     fake.chmod(0o755)
     env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CLI_TOKEN": "tok", "CLI_KIND": "claude_code",
-           "CLI_MODEL": "m", "CLI_TARGETS": "records", "ANTHROPIC_API_KEY": "sk"}  # fmt: skip
-    server = turn_server(env, port=0, cwd=str(tmp_path))
+           "CLI_MODEL": "m", "CLI_TARGETS": "records", "ANTHROPIC_API_KEY": "placeholder"}  # fmt: skip
+    server = turn_server(env, port=0, cwd=str(tmp_path), run_as=["env", "RUN_AS=exec"])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_address[1]}/turn"
@@ -42,7 +43,8 @@ def test_turn_when_posted_with_the_token_then_the_cli_runs_on_the_prompt(server_
     ran = json.loads(reply["stdout"])
     assert reply["exit_code"] == 0 and ran["stdin"] == "hi", "the prompt goes on stdin"
     assert ran["argv"][-2:] == ["--resume", "s-1"], "a follow-up resumes the CLI's session"
-    assert ran["token"] is None and ran["key"] == "sk", "the CLI gets its key, not the token"
+    assert ran["token"] is None and ran["key"] == "placeholder", "the CLI never gets the token"
+    assert ran["as"] == "exec", "each CLI runs behind the drop prefix"
     servers = json.loads(ran["argv"][ran["argv"].index("--mcp-config") + 1])["mcpServers"]
     assert servers == {"records": {"type": "http", "url": "http://records.target.invalid/mcp"}}
 

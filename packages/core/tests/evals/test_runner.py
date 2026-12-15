@@ -45,7 +45,12 @@ from daimon.core.evals.format import (
     Usage,
     to_document,
 )
-from daimon.core.evals.runner.cli import CliTurns, parse_claude_code, parse_codex
+from daimon.core.evals.runner.cli import (
+    PLACEHOLDER_KEY,
+    CliTurns,
+    parse_claude_code,
+    parse_codex,
+)
 from daimon.core.evals.runner.gemini import GeminiArms
 from daimon.core.evals.runner.harness import HarnessArms
 from daimon.core.evals.runner.item import ItemDeps, TurnRequest, link_world_calls
@@ -1143,13 +1148,15 @@ async def test_cli_arm_when_item_runs_then_pod_turn_transcript_and_metered_usage
     world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods(address="10.0.0.5")
     settings = PodSettings(runtime=pods, image="cli@sha256:0", ca=fixture_ca(),
                            world_url="http://world", environment_id="unused")  # fmt: skip
-    turns = CliTurns(db_session_factory, world, settings, {"ANTHROPIC_API_KEY": "sk"},
+    turns = CliTurns(db_session_factory, world, settings, {"ANTHROPIC_API_KEY": "sk", "CODEX_API_KEY": "other"},
                      lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)))  # fmt: skip
     item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, cli=turns), world))
     assert item and not isinstance(item, bool) and item.status == "done", item
     (spec,) = pods.started
     assert (spec.executor, spec.control_plane) == ("cli", frozenset({"api.anthropic.com"}))
-    assert spec.executor_config["ANTHROPIC_API_KEY"] == "sk", "the CLI's key, in its env only"
+    assert spec.executor_config["ANTHROPIC_API_KEY"] == PLACEHOLDER_KEY, "no key in the CLI's env"
+    assert "CODEX_API_KEY" not in spec.executor_config, "only the arm's own provider"
+    assert spec.exec_headers == {"x-api-key": "sk"}, "the gateway sets the arm's own key"
     assert pods.stopped == ["pod-1"] and posted[0]["session"] is None, "one fresh session"
     tools = [(e.tool.name, e.tool.server) for e in (item.transcript and item.transcript.events)
              or [] if e.tool]  # fmt: skip

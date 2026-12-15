@@ -37,6 +37,12 @@ log = structlog.get_logger()
 
 PROVIDERS: Final[Mapping[str, Provider]] = {"claude_code": "anthropic", "codex_cli": "openai"}
 """Whose models each CLI calls, with the key in `cli_config`."""
+KEYS: Final[Mapping[str, tuple[str, str, str]]] = {
+    "claude_code": ("ANTHROPIC_API_KEY", "x-api-key", "{}"),
+    "codex_cli": ("CODEX_API_KEY", "authorization", "Bearer {}"),
+}
+"""Each CLI's key variable, and the header the gateway sets it in on calls to its provider."""
+PLACEHOLDER_KEY: Final = "set-by-the-eval-gateway"
 _HOST_LABEL: Final = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 _CONNECT_TRIES: Final = 60
 """Seconds the pod's turn server may take to listen once the pod is ready."""
@@ -280,7 +286,8 @@ class _Item:
 
 
 class CliTurns:
-    """`pods` names the CLI image; `config` holds the CLIs' provider keys (`cli_config`)."""
+    """`pods` names the CLI image; `config` holds the CLIs' provider keys (`cli_config`). The
+    pod gets only the arm's own key, in its gateway: the CLI's variable holds a placeholder."""
 
     def __init__(
         self, sessions: async_sessionmaker[AsyncSession], world: FakeWorld, pods: PodSettings,
@@ -326,13 +333,17 @@ class CliTurns:
         names = [t.name for t in case.world.targets or ()]
         if bad := [n for n in names if not _HOST_LABEL.fullmatch(n)]:
             raise ValueError(f"CLI arms reach targets by host name; not one: {bad}")
+        variable, header, value = KEYS[live.backend]
+        if variable not in self._config:
+            raise ValueError(f"CLI arms on {live.backend} need {variable} in cli_config")
         item = self._items[request.item_id] = _Item(secrets.token_urlsafe(32))
-        config = {**self._config, "CLI_KIND": live.backend, "CLI_MODEL": live.model,
+        config = {variable: PLACEHOLDER_KEY, "CLI_KIND": live.backend, "CLI_MODEL": live.model,
                   "CLI_TOKEN": item.token, "CLI_TARGETS": ",".join(names)}  # fmt: skip
         item.pod = await start_pod(
             self._pods, self._world, request, "cli", config,
             control_plane=CONTROL_PLANE_HOSTS[PROVIDERS[live.backend]],
             targets=frozenset(f"{n}{TARGET_SUFFIX}" for n in names),
+            exec_headers={header: value.format(self._config[variable])},
         )  # fmt: skip
         if item.pod.address is None:
             raise SandboxError(f"eval pod {item.pod.id} has no address for its turn server")

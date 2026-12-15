@@ -4,7 +4,8 @@
 - `init` (Kubernetes init container): apply the packet rules.
 - `gateway`: the transparent proxy and fake resolver.
 - `main`: wait for files and the gateway, trust the eval CA, then run the executor.
-- `cli`: a CLI arm's turn server (`cli.py`), the `cli` executor.
+- `cli`: a CLI arm's turn server (`cli.py`), the `cli` executor, as root; each CLI as the
+  executor uid.
 """
 
 from __future__ import annotations
@@ -65,6 +66,11 @@ def _drop(uid: int, *, groups: str, bounding: str, no_new_privs: bool = False) -
         *(["--no-new-privs"] if no_new_privs else []),
         "--",
     ]
+
+
+#: To the executor uid. setuid/setgid stay in the bounding set only so `agent-exec` (file caps)
+#: can drop to agent.
+EXEC_DROP: Final = _drop(EXEC_UID, groups="agent", bounding="-all,+setuid,+setgid")
 
 
 def _gateway() -> None:
@@ -206,15 +212,15 @@ def _main() -> None:
         # agent's environment, and no agent wrapper, which only the executor uid may run.
         env |= {"HOME": "/root", "PATH": SYSTEM_PATH, "HARNESS_TOOL_ENV": json.dumps(agent)}
         command = argv
+    elif executor == "cli":
+        # The turn server keeps its token as root and drops each CLI run (`EXEC_DROP`).
+        CLI_HOME.mkdir(mode=0o700, exist_ok=True)
+        os.chown(CLI_HOME, EXEC_UID, EXEC_UID)
+        env |= {"HOME": str(CLI_HOME), "USER": "exec"}
+        command = argv
     else:
-        home = "/home/exec"
-        if executor == "cli":
-            CLI_HOME.mkdir(mode=0o700, exist_ok=True)
-            os.chown(CLI_HOME, EXEC_UID, EXEC_UID)
-            home = str(CLI_HOME)
-        env |= {"HOME": home, "USER": "exec"}
-        # setuid/setgid stay in the bounding set only so `agent-exec` (file caps) can drop to agent.
-        command = [*_drop(EXEC_UID, groups="agent", bounding="-all,+setuid,+setgid"), *argv]
+        env |= {"HOME": "/home/exec", "USER": "exec"}
+        command = [*EXEC_DROP, *argv]
     os.umask(0o002)
     sys.exit(subprocess.run(command, env=env, cwd=WORKSPACE, input=stdin).returncode)
 
@@ -258,7 +264,7 @@ def main() -> None:
     elif role == "cli":
         from daimon_eval_sandbox.cli import turn_server
 
-        turn_server(dict(os.environ)).serve_forever()
+        turn_server(dict(os.environ), run_as=EXEC_DROP).serve_forever()
     elif role == "manifest":
         print(json.dumps(manifest()))
     elif role == "probe":
