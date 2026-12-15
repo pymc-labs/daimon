@@ -1,0 +1,855 @@
+"""Contract suite for `daimon.core.spaces`, the one Spaces decision.
+
+Worlds are built as the facts snapshot the resolver reads. The property test checks `decide`
+against an oracle written without the module, on a small profile by default; set
+`SPACES_PROPERTY_EXAMPLES` for the full run.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from daimon.core import spaces
+from daimon.core.access_policy import ChannelRule, room_fact_rules
+from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+from daimon.core.spaces import (
+    PATHS,
+    WORKSPACE,
+    Audience,
+    Call,
+    Share,
+    decide,
+    matched_spaces,
+    signed_room_of,
+)
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+GUILD = "700000000000000001"
+VR = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
+NOW = datetime(2026, 12, 12, 18, 0, tzinfo=UTC)
+
+TEAM_A, TEAM_B, TEAM_C = "710000000000000001", "710000000000000002", "710000000000000003"
+GUEST_A = "710000000000000004"
+ACME = "710000000000000011"
+GLOBEX = "710000000000000012"
+ENG, FIN = "710000000000000021", "710000000000000022"
+
+GENERAL = "720000000000000001"
+SMALL = "720000000000000002"
+WITH_GUESTS = "720000000000000003"
+ACME_ROOM = "720000000000000004"
+GLOBEX_ROOM = "720000000000000005"
+ALUMNI = "720000000000000006"
+EXCLUDED = "720000000000000007"
+
+DM = ("turn", "discord", "dm")
+ROOM = ("turn", "discord", "channel")
+WEB = ("turn", "web", "web")
+MCP = ("handle", "mcp", "personal")
+PRIVATE_PATHS = (DM, WEB, MCP)
+FIXTURE = Path(__file__).parent / "fixtures" / "spaces_policy.yaml"
+
+
+def key(room: str) -> str:
+    return f"discord:{GUILD}:{room}"
+
+
+def world(
+    people: Mapping[str, Iterable[str]],
+    rooms: Mapping[str, Iterable[str]],
+    policy: Mapping[str, Any],
+    *,
+    fresh: bool = True,
+    threads: Mapping[str, tuple[str, int]] | None = None,
+    hold: str = "off",
+    room_facts: Mapping[str, bool] | None = None,
+) -> dict[str, Any]:
+    """A facts snapshot: `rooms` maps a room to the people who view and read it; nobody else
+    can. `threads` maps a thread to its parent and Discord channel type."""
+    roles = {r for rs in people.values() for r in rs}
+    return {
+        "now": NOW.isoformat(),
+        "state": {
+            "complete": True,
+            "fresh_until": (
+                NOW + (timedelta(hours=1) if fresh else -timedelta(minutes=1))
+            ).isoformat(),
+        },
+        "guild": {"id": GUILD, "owner": "nobody"},
+        "roles": {GUILD: VR, **dict.fromkeys(roles, 0)},
+        "rooms": [
+            *(
+                {
+                    "id": rid,
+                    "type": 0,
+                    "parent": None,
+                    "overwrites": [[0, GUILD, 0, VR], *[[1, u, VR, 0] for u in readers]],
+                }
+                for rid, readers in rooms.items()
+            ),
+            *(
+                {"id": tid, "type": kind, "parent": parent, "overwrites": []}
+                for tid, (parent, kind) in (threads or {}).items()
+            ),
+        ],
+        "members": [
+            {"id": u, "roles": list(rs), "bot": False, "timed_out_until": None}
+            for u, rs in people.items()
+        ],
+        "asker": {"account": "an-account"},
+        "audience_hold": hold,
+        "room_facts": dict(room_facts or {}),
+        "policy": dict(policy),
+    }
+
+
+def compiled(yaml_spaces: Mapping[str, Any], **kw: Any) -> dict[str, Any]:
+    return spaces.from_yaml_spaces(yaml_spaces, **kw)
+
+
+# A workspace with one Space for the whole team and two pinned Spaces.
+TEAM_POLICY = compiled(
+    {
+        "team": {
+            "member_roles": [TEAM_A],
+            "guest_roles": [GUEST_A],
+            "meetings": ["m-team"],
+            "drive": {"folders": ["f-team"], "personal_access": True},
+            "integrations": ["hubspot"],
+            "repos_write": ["101"],
+        },
+        "acme": {
+            "rooms": [ACME_ROOM],
+            "member_roles": [ACME],
+            "guest_roles": [TEAM_A],
+            "meetings": ["m-acme"],
+            "repos_read": ["201"],
+        },
+        "globex": {
+            "rooms": [GLOBEX_ROOM],
+            "member_roles": [GLOBEX],
+            "guest_roles": [TEAM_A],
+            "repos_write": ["301"],
+        },
+    },
+    excluded_rooms=[EXCLUDED],
+)
+PEOPLE = {
+    "alice": [TEAM_A],
+    "bob": [TEAM_A],
+    "ben": [TEAM_A],
+    "guest": [GUEST_A],
+    "acme_u": [ACME],
+    "dual": [ACME, GLOBEX],
+    "alumnus": [],
+}
+ROOMS = {
+    GENERAL: ("alice", "bob", "ben"),
+    SMALL: ("alice", "bob"),
+    WITH_GUESTS: ("alice", "bob", "ben", "guest"),
+    ACME_ROOM: ("alice", "acme_u", "dual"),
+    GLOBEX_ROOM: ("alice", "dual"),
+    ALUMNI: ("alice", "alumnus"),
+    EXCLUDED: ("alice", "bob", "ben"),
+}
+TEAM = world(PEOPLE, ROOMS, TEAM_POLICY)
+
+
+def ask(facts: Mapping[str, Any], who: str | None, room: str | None = None, **kw: Any) -> Audience:
+    return decide(facts, Call(ROOM if room else DM, who, room, **kw))
+
+
+# ---- The four outcomes -----------------------------------------------------------------------
+
+
+def test_a_member_in_a_room_of_the_space_without_rooms_gets_that_space_alone() -> None:
+    got = ask(TEAM, "alice", GENERAL)
+    assert (got.place, got.spaces, got.reason) == ("space", ("team",), spaces.IN_SPACE)
+    assert got.shares == (
+        Share("meetings", "m-team", "team"),
+        Share("folder", "f-team", "team"),
+        Share("repository:write", "101", "team"),
+    )
+    # Chat from rooms every viewer reads whole, never a pinned or an excluded room.
+    assert got.chat_rooms == (key(GENERAL), key(WITH_GUESTS))
+    assert got.readers == ("alice", "ben", "bob")
+    small = ask(TEAM, "alice", SMALL)
+    assert set(small.chat_rooms) == {key(GENERAL), key(SMALL), key(WITH_GUESTS)}
+    assert matched_spaces(TEAM, Call(ROOM, "alice", GENERAL)) == ("team",)
+
+
+def test_guests_keep_a_room_open_but_a_guest_alone_never_uses_a_space() -> None:
+    assert ask(TEAM, "ben", WITH_GUESTS).spaces == ("team",)
+    as_guest = ask(TEAM, "guest", WITH_GUESTS)
+    assert (as_guest.spaces, as_guest.shares, as_guest.reason) == ((), (), spaces.GUEST_ONLY)
+    assert as_guest.chat_rooms == (key(WITH_GUESTS),)
+    for path in PATHS:
+        for room in (None, GENERAL, WITH_GUESTS, ACME_ROOM):
+            got = decide(TEAM, Call(path, "guest", room))
+            assert (got.spaces, got.shares) == ((), ()), (path, room)
+    assert spaces.asker_standing(TEAM, "guest").spaces == ()
+
+
+def test_a_viewer_from_outside_closes_the_room_to_every_space() -> None:
+    got = ask(TEAM, "alice", ALUMNI)
+    assert (got.place, got.spaces, got.shares, got.reason) == ("outside", (), (), spaces.OUTSIDE)
+    assert got.chat_rooms == (key(ALUMNI),)
+    assert signed_room_of(TEAM, Call(ROOM, "alice", ALUMNI)) == "contained"
+
+
+def test_a_pinned_room_uses_its_own_space_and_fails_closed_on_any_other_viewer() -> None:
+    got = ask(TEAM, "alice", ACME_ROOM)
+    assert (got.spaces, got.place) == (("acme",), "space")
+    assert got.shares == (Share("meetings", "m-acme", "acme"), Share("repository", "201", "acme"))
+    assert got.chat_rooms == (key(ACME_ROOM),)
+    # A team guest or an outsider who can view the room closes it, and so does a member of
+    # another Space who is no guest of this one.
+    no_guests = compiled(
+        {
+            "team": {"member_roles": [TEAM_A]},
+            "acme": {"rooms": [ACME_ROOM], "member_roles": [ACME], "meetings": ["m"]},
+        }
+    )
+    for intruder, policy in (("guest", TEAM_POLICY), ("alumnus", TEAM_POLICY), ("ben", no_guests)):
+        rooms = {**ROOMS, ACME_ROOM: ("acme_u", intruder)}
+        leaked = ask(world(PEOPLE, rooms, policy), "acme_u", ACME_ROOM)
+        assert (leaked.spaces, leaked.shares, leaked.reason) == ((), (), spaces.OUTSIDE_SPACE)
+        assert leaked.chat_rooms == (key(ACME_ROOM),)
+
+
+def test_a_private_place_uses_every_member_space_without_repositories() -> None:
+    dual = ask(TEAM, "dual")
+    assert (dual.place, dual.spaces, dual.own) == ("private", ("acme", "globex"), True)
+    assert dual.shares == (Share("meetings", "m-acme", "acme"),)
+    # The same answer on every private path; pinned rooms stay out of private chat.
+    for path in PRIVATE_PATHS:
+        assert decide(TEAM, Call(path, "dual")) == dual
+        alice = decide(TEAM, Call(path, "alice"))
+        assert alice.spaces == ("team",)
+        assert all(not s.kind.startswith("repository") for s in alice.shares)
+        assert not {key(ACME_ROOM), key(GLOBEX_ROOM), key(EXCLUDED)} & set(alice.chat_rooms)
+    assert ask(TEAM, "alumnus").spaces == ()
+    standing = spaces.asker_standing(TEAM, "dual")
+    assert (standing.spaces, standing.pinned_rooms) == (
+        ("acme", "globex"),
+        {ACME_ROOM, GLOBEX_ROOM},
+    )
+
+
+def test_disjoint_spaces_without_rooms_stay_apart_and_an_overlap_fails_closed() -> None:
+    policy = compiled(
+        {
+            "eng": {"member_roles": [ENG], "meetings": ["m-eng"], "repos_read": ["1"]},
+            "finance": {"member_roles": [FIN], "meetings": ["m-fin"], "repos_read": ["2"]},
+        }
+    )
+    people = {"eng_u": [ENG], "fin_u": [FIN], "both_u": [ENG, FIN], "plain": []}
+    rooms = {
+        GENERAL: ("eng_u",),
+        SMALL: ("fin_u",),
+        WITH_GUESTS: ("both_u",),
+        ALUMNI: ("eng_u", "plain"),
+    }
+    facts = world(people, rooms, policy)
+    eng = ask(facts, "eng_u", GENERAL)
+    assert (eng.spaces, eng.shares) == (
+        ("eng",),
+        (Share("meetings", "m-eng", "eng"), Share("repository", "1", "eng")),
+    )
+    assert ask(facts, "fin_u", SMALL).spaces == ("finance",)
+    both = ask(facts, "both_u", WITH_GUESTS)
+    assert (both.spaces, both.reason) == ((), spaces.AMBIGUOUS)
+    assert ask(facts, "eng_u", ALUMNI).spaces == ()
+    assert ask(facts, "both_u").spaces == ("eng", "finance")
+
+
+def test_a_workspace_of_pinned_spaces_only_opens_nothing_outside_their_rooms() -> None:
+    policy = compiled(
+        {
+            "acme": {"rooms": [ACME_ROOM], "member_roles": [ACME]},
+            "globex": {"rooms": [GLOBEX_ROOM], "member_roles": [GLOBEX]},
+        }
+    )
+    people = {"acme_u": [ACME], "dual": [ACME, GLOBEX], "plain": []}
+    rooms = {ACME_ROOM: ("acme_u", "dual"), GLOBEX_ROOM: ("dual",), GENERAL: ("acme_u", "plain")}
+    facts = world(people, rooms, policy)
+    assert ask(facts, "acme_u", GENERAL).spaces == ()
+    assert ask(facts, "plain").spaces == ()
+    assert ask(facts, "plain", GENERAL).spaces == ()
+    assert ask(facts, "dual").spaces == ("acme", "globex")
+    assert ask(facts, "acme_u", ACME_ROOM).spaces == ("acme",)
+
+
+def test_a_workspace_with_no_spaces_keeps_its_one_open_space_on_every_path() -> None:
+    facts = world({"m": []}, {GENERAL: ("m",)}, compiled({}))
+    stale = world({"m": []}, {GENERAL: ("m",)}, {}, fresh=False)
+    for f in (facts, stale):
+        for path in PATHS:
+            got = decide(f, Call(path, "m", GENERAL))
+            assert (got.spaces, got.shares) == ((WORKSPACE,), ()), path
+    assert ask(facts, "m", GENERAL).chat_rooms == (key(GENERAL),)
+    assert spaces.asker_standing(facts, "m").spaces == (WORKSPACE,)
+    assert signed_room_of(facts, Call(ROOM, "m", GENERAL)) == "team"
+    assert signed_room_of(stale, Call(ROOM, "m", GENERAL)) == "contained"
+
+
+def test_stale_facts_an_unreadable_policy_and_a_missing_hold_mode_fail_closed() -> None:
+    stale = world(PEOPLE, ROOMS, TEAM_POLICY, fresh=False)
+    for room in (None, GENERAL, ACME_ROOM):
+        got = ask(stale, "alice", room)
+        assert (got.spaces, got.shares, got.chat_rooms, got.reason) == ((), (), (), spaces.STALE)
+    assert spaces.asker_standing(stale, "alice").spaces == ()
+    broken = [
+        {**TEAM, "policy": {**TEAM_POLICY, "spaces": {"x": {"bogus": 1}}}},
+        {**TEAM, "policy": {**TEAM_POLICY, "invoker_role_ids": ["not-a-role"]}},
+        {**TEAM, "policy": None},
+        {k: v for k, v in TEAM.items() if k != "audience_hold"},
+    ]
+    for facts in broken:
+        got = ask(facts, "alice", GENERAL)
+        assert (got.place, got.spaces, got.reason) == ("unknown", (), spaces.UNREADABLE)
+        assert spaces.asker_standing(facts, "alice").spaces == ()
+
+
+def test_paths_without_room_facts_open_no_space() -> None:
+    for path, row in PATHS.items():
+        if row.kind in ("outside", "unknown"):
+            got = decide(TEAM, Call(path, "alice", GENERAL))
+            assert (got.spaces, got.shares, got.chat_rooms) == ((), (), ()), path
+    nobody = decide({**TEAM, "asker": {"account": None}}, Call(DM, None))
+    assert (nobody.place, nobody.reason) == ("unknown", spaces.NO_PERSON)
+    web_only = decide(TEAM, Call(WEB, None))
+    assert (web_only.place, web_only.spaces, web_only.reason) == ("private", (), spaces.NO_DISCORD)
+    # A routine with no destination recorded gets no Space.
+    assert matched_spaces(TEAM, Call(("routine", "discord", None), "alice")) == ()
+
+
+def test_a_held_call_shows_only_in_the_own_place_of_someone_who_views_the_room() -> None:
+    held = decide(TEAM, Call(DM, "bob", None, held=SMALL))
+    assert held == ask(TEAM, "bob", SMALL)
+    assert decide(TEAM, Call(DM, "ben", None, held=SMALL)).reason == spaces.HELD_ELSEWHERE
+    assert decide(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL)).reason == spaces.HELD_ELSEWHERE
+
+
+def test_a_space_room_reads_rooms_its_viewers_read_whole_but_never_another_pinned_space() -> None:
+    """Chat follows Discord's read rule: a room outside pinned Spaces that every viewer reads
+    whole is read, outside viewers and all; a pinned room of another Space never is."""
+    rooms = {
+        **ROOMS,
+        ALUMNI: ("alice", "bob", "ben", "alumnus"),
+        ACME_ROOM: ("alice", "bob", "ben", "acme_u"),
+    }
+    facts = world(PEOPLE, rooms, TEAM_POLICY)
+    got = ask(facts, "alice", GENERAL)
+    assert (got.spaces, got.reason) == (("team",), spaces.IN_SPACE)
+    assert key(ALUMNI) in got.chat_rooms, "an unassigned room every viewer reads whole"
+    assert key(ACME_ROOM) not in got.chat_rooms, "a pinned room of another Space"
+    assert ask(facts, "alice", ACME_ROOM).chat_rooms == (key(ACME_ROOM),), "fenced both ways"
+
+
+def test_threads_follow_their_parent_room() -> None:
+    public, private = "730000000000000001", "730000000000000002"
+    facts = world(PEOPLE, ROOMS, TEAM_POLICY, threads={public: (SMALL, 11), private: (SMALL, 12)})
+    in_thread = ask(facts, "alice", public)
+    assert (in_thread.spaces, in_thread.readers) == (("team",), ("alice", "bob"))
+    unseen = "730000000000000003"
+    lacking = decide(facts, Call(ROOM, "alice", unseen, parent=SMALL, public_thread=True))
+    assert lacking.spaces == ("team",)
+    assert decide(facts, Call(ROOM, "alice", unseen, parent=SMALL)).reason == spaces.UNKNOWN_ROOM
+    assert signed_room_of(facts, Call(ROOM, "alice", private)) == "narrow"
+
+
+def test_excluded_rooms_and_the_policy_room_rules_limit_chat() -> None:
+    assert key(EXCLUDED) not in ask(TEAM, "alice", GENERAL).chat_rooms
+    assert key(EXCLUDED) not in ask(TEAM, "alice", EXCLUDED).chat_rooms
+    inside = {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "inside"}}}
+    facts = {**TEAM, "policy": inside}
+    assert key(SMALL) not in ask(facts, "alice").chat_rooms
+    assert key(SMALL) in ask(facts, "alice", SMALL).chat_rooms
+    # The automatic room rule from the room facts while the hold is on, and own-DM reach lifts
+    # only a limit the facts made.
+    held = world(PEOPLE, ROOMS, TEAM_POLICY, hold="on", room_facts={GENERAL: False, SMALL: True})
+    assert key(SMALL) not in ask(held, "alice").chat_rooms
+    assert key(SMALL) in ask(held, "alice", reach=True).chat_rooms
+    by_hand = {**held, "policy": inside}
+    assert key(SMALL) not in ask(by_hand, "alice", reach=True).chat_rooms
+    # A room kept to its own agents reads only its own chat and opens no Space.
+    own = {
+        **TEAM,
+        "policy": {**TEAM_POLICY, "channel_rules": {SMALL: {"readers": "own", "writers": "own"}}},
+    }
+    kept = ask(own, "alice", SMALL)
+    assert (kept.spaces, kept.reason, kept.chat_rooms) == ((), spaces.KEPT_APART, (key(SMALL),))
+    # The entry point's own read context is asked too.
+    refused = ask(TEAM, "alice", SMALL, reads=lambda c, p, **_: c != GENERAL)
+    assert key(GENERAL) not in refused.chat_rooms
+
+
+def test_the_room_fact_rule_reads_narrow_rooms_inside_and_unusable_facts_know_none() -> None:
+    rules, unknown_narrow, missing, public = room_fact_rules(
+        {"1": True, "2": False, "3": True}, usable=True, public_threads={"3": "1"}
+    )
+    assert rules == {"1": ChannelRule(readers="inside"), "2": ChannelRule()}
+    assert (unknown_narrow, missing, public) == (True, False, {"3": "1"})
+    assert room_fact_rules({"1": True}, usable=False) == ({}, True, True, {})
+
+
+def test_signed_room_claims() -> None:
+    def claim(who: str | None, room: str | None, facts: Mapping[str, Any] = TEAM) -> str:
+        return signed_room_of(facts, Call(ROOM if room else DM, who, room))
+
+    assert claim("alice", None) == "dm"
+    assert claim("alice", GENERAL) == "team"
+    assert claim("alice", WITH_GUESTS) == "team"  # guests present
+    assert claim("alice", SMALL) == "narrow"  # some members cannot view it
+    assert claim("guest", WITH_GUESTS) == "contained"
+    assert claim("alice", ACME_ROOM) == "team"
+    assert claim("alice", ALUMNI) == "contained"
+    assert claim("alice", GENERAL, world(PEOPLE, ROOMS, TEAM_POLICY, fresh=False)) == "contained"
+    assert claim("alumnus", None) == "contained"  # a private place with no Space
+
+
+def test_a_held_call_claims_the_room_it_is_held_to_or_nothing() -> None:
+    # Held and allowed: the held room's claim, never the private place's.
+    assert signed_room_of(TEAM, Call(DM, "bob", None, held=SMALL)) == "narrow"
+    assert signed_room_of(TEAM, Call(DM, "bob", None, held=GENERAL)) == "team"
+    assert signed_room_of(TEAM, Call(WEB, "alice", None, held=ACME_ROOM)) == "team"
+    # Held and refused, from a DM by someone who cannot view the room, or from another room.
+    assert signed_room_of(TEAM, Call(DM, "ben", None, held=SMALL)) == "contained"
+    assert signed_room_of(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL)) == "contained"
+    assert signed_room_of(TEAM, Call(DM, "alice", None, held=ALUMNI)) == "contained"
+
+
+# ---- The policy file ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("yaml_spaces", "kw", "message"),
+    [
+        (
+            {
+                "a": {"rooms": [ACME_ROOM], "member_roles": [ACME]},
+                "b": {"rooms": [ACME_ROOM], "member_roles": [ACME]},
+            },
+            {},
+            "pinned in both",
+        ),
+        ({"a": {"member_roles": [ACME], "bogus": []}}, {}, "unknown keys"),
+        ({"a": {"member_roles": ["ROLE_PLACEHOLDER"]}}, {}, "not a numeric id"),
+        ({"a": {"member_roles": [ACME], "rooms": ["general"]}}, {}, "not a numeric id"),
+        ({"a": {"member_roles": [ACME], "integrations": ["linear"]}}, {}, "unknown integrations"),
+        (
+            {"a": {"member_roles": [ACME], "repos_read": ["example-org/missing"]}},
+            {},
+            "no numeric GitHub",
+        ),
+        (
+            {"a": {"member_roles": [ACME], "repos_read": ["example-org/x"]}},
+            {"repo_ids": {"example-org/x": "abc"}},
+            "not a repository id",
+        ),
+        ({"a": {"member_roles": ACME}}, {}, "must be a list"),
+        ({"a": {"member_roles": [ACME], "drive": {"personal_access": "yes"}}}, {}, "true or false"),
+        ({"a": {"member_roles": [ACME], "drive": {"shared": True}}}, {}, "unknown keys"),
+        ({"a": {"meetings": ["m"]}}, {}, "names no member_roles"),
+        ({"*": {"member_roles": [ACME]}}, {}, "not a usable Space name"),
+        (
+            {"a": {"rooms": [EXCLUDED], "member_roles": [ACME]}},
+            {"excluded_rooms": [EXCLUDED]},
+            "also excluded",
+        ),
+        ({"a": {"member_roles": [True]}}, {}, "not an id or a name"),
+    ],
+)
+def test_the_policy_file_refuses_what_it_cannot_check(
+    yaml_spaces: dict[str, Any], kw: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        spaces.from_yaml_spaces(yaml_spaces, **kw)
+
+
+def test_the_policy_file_refuses_unknown_top_level_keys_and_old_names() -> None:
+    with pytest.raises(ValueError, match="unknown top-level keys"):
+        spaces.load_yaml_spaces_doc({"spaces": {}, "never_copied_rooms": []})
+    for old in ("ask_roles", "reader_roles", "tools", "tools_mcp", "repos"):
+        with pytest.raises(ValueError, match="unknown keys"):
+            spaces.from_yaml_spaces({"a": {"member_roles": [ACME], old: []}})
+
+
+def test_compiling_resolves_names_and_reading_the_stored_form_back_changes_nothing() -> None:
+    policy = spaces.from_yaml_spaces(
+        {
+            "a": {
+                "member_roles": [ACME, ACME],
+                "guest_roles": [ACME, TEAM_A],
+                "repos_write": ["Example-Org/Demo", 7],
+            }
+        },
+        repo_ids={"example-org/demo": 424242},
+    )
+    a = policy["spaces"]["a"]
+    assert (a["member_roles"], a["guest_roles"], a["repos_write"]) == (
+        [ACME],
+        [TEAM_A],
+        ["424242", "7"],
+    )
+    again = spaces.from_yaml_spaces(policy["spaces"], excluded_rooms=policy["excluded_room_ids"])
+    assert again == policy
+    assert spaces.spaces_of(policy)["a"].repos_write == ("424242", "7")
+    loose = spaces.from_yaml_spaces(
+        {"a": {"member_roles": [ACME], "repos_read": ["example-org/later"]}}, strict_repo_ids=False
+    )
+    assert loose["spaces"]["a"]["repos_read"] == ["example-org/later"]
+    shuffled = dict(reversed(list(policy.items())))
+    assert spaces.canonical_policy_sha256(shuffled) == spaces.canonical_policy_sha256(policy)
+    assert len(spaces.canonical_policy_sha256(policy)) == 64
+
+
+def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> None:
+    """A synthetic file shaped like a real one: a team Space without rooms holding every
+    builtin integration and its repositories, and two pinned Spaces whose guests are the
+    team's members."""
+    doc = spaces.load_yaml_spaces_doc(yaml.safe_load(FIXTURE.read_text()))
+    assert (doc.why, doc.approved_by) == ("Move the workspace onto Spaces", "an-admin")
+    found = spaces.spaces_of(doc.policy)
+    assert list(found) == ["team", "acme", "globex"]
+    team, acme, globex = found["team"], found["acme"], found["globex"]
+    assert (team.pinned, team.personal_access, set(team.integrations)) == (
+        False,
+        True,
+        spaces.INTEGRATIONS,
+    )
+    assert team.repos_write == (
+        "900000001",
+        "900000002",
+        "900000003",
+        "900000004",
+        "900000005",
+        "900000006",
+    )
+    assert (acme.rooms, acme.repos_read, acme.repos_write, acme.agent) == (
+        (ACME_ROOM,),
+        ("900000007",),
+        ("900000005",),
+        "acme-agent",
+    )
+    assert globex.mcp_servers == ("globex-hub",)
+    assert doc.policy["excluded_room_ids"] == [EXCLUDED]
+
+    people = {
+        "alice": [TEAM_A],
+        "bob": [TEAM_B],
+        "ben": [TEAM_C],
+        "contractor": [GUEST_A],
+        "acme_u": [ACME],
+        "dual": [ACME, GLOBEX],
+        "alumnus": [],
+    }
+    rooms = {
+        GENERAL: ("alice", "bob", "ben"),
+        SMALL: ("alice", "bob"),
+        WITH_GUESTS: ("alice", "bob", "ben", "contractor"),
+        ACME_ROOM: ("alice", "acme_u"),
+        GLOBEX_ROOM: ("alice", "dual"),
+        ALUMNI: ("alice", "alumnus"),
+    }
+    facts = world(people, rooms, doc.policy)
+
+    def run(who: str, room: str | None) -> tuple[tuple[str, ...], frozenset[str], str]:
+        call = Call(ROOM if room else DM, who, room)
+        got = decide(facts, call)
+        return got.spaces, frozenset(s.id for s in got.shares), signed_room_of(facts, call)
+
+    team_repos = frozenset(team.repos_write)
+    team_meetings = frozenset(team.meetings)
+    assert run("alice", None) == (("team",), team_meetings, "dm")
+    for room in (GENERAL, WITH_GUESTS):
+        assert run("ben", room) == (("team",), team_meetings | team_repos, "team")
+    assert run("alice", SMALL)[2] == "narrow"
+    assert run("contractor", WITH_GUESTS) == ((), frozenset(), "contained")
+    assert run("contractor", None)[0] == ()
+    assert run("alice", ACME_ROOM) == (("acme",), frozenset({"900000007", "900000005"}), "team")
+    assert run("acme_u", None) == (("acme",), frozenset(), "dm")
+    assert run("dual", None)[0] == ("acme", "globex")
+    assert run("alice", ALUMNI) == ((), frozenset(), "contained")
+    stale = world(people, rooms, doc.policy, fresh=False)
+    for room in (GENERAL, ACME_ROOM, None):
+        assert matched_spaces(stale, Call(ROOM if room else DM, "alice", room)) == ()
+
+
+def test_drive_share_opens_the_group_the_domain_and_findable_links_only() -> None:
+    def share(**p: Any) -> str | None:
+        return spaces.drive_share(p, group="all@example.test", domains=("example.test",))
+
+    assert share(type="group", emailAddress="ALL@example.test") == spaces.EVERYONE
+    assert share(type="group", emailAddress="other@example.test") is None
+    assert share(type="domain", domain="example.test", allowFileDiscovery=True) == spaces.EVERYONE
+    assert share(type="domain", domain="example.test", allowFileDiscovery=False) is None
+    assert share(type="domain", domain="elsewhere.test", allowFileDiscovery=True) is None
+    assert share(type="anyone", allowFileDiscovery=True) == spaces.EVERYONE
+    assert share(type="anyone") is None
+    assert share(type="group", emailAddress="all@example.test", deleted=True) is None
+    assert share(type="group", emailAddress="all@example.test", expirationTime="2027-01-01") is None
+    assert share(type="user", emailAddress="a@example.test") is None
+
+
+def test_the_resolver_names_no_built_in_audience() -> None:
+    """No role, tier or room word is built in: every audience comes from the policy file."""
+    tree = ast.parse(Path(spaces.__file__).read_text())
+    words: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            words.append(node.id)
+        elif isinstance(node, ast.Attribute):
+            words.append(node.attr)
+        elif isinstance(node, ast.FunctionDef | ast.ClassDef):
+            words.append(node.name)
+        elif isinstance(node, ast.arg):
+            words.append(node.arg)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            words.append(node.value)
+    assert not [w for w in words if re.search(r"staff|client", w, re.IGNORECASE)]
+
+
+# ---- Property: decide against an independent oracle -------------------------------------------
+
+EXAMPLES = int(os.environ.get("SPACES_PROPERTY_EXAMPLES", "25"))
+P_TEAM, P_GUEST, P_PROJ, P_LAB = TEAM_A, GUEST_A, ACME, ENG
+ROLES_OF = {
+    "member": (P_TEAM,),
+    "guest": (P_GUEST,),
+    "proj": (P_PROJ,),
+    "lab": (P_LAB,),
+    "both": (P_TEAM, P_LAB),
+    "outsider": (),
+}
+ROOM_IDS = [f"74000000000000000{i}" for i in range(5)]
+SLACK_ROOM = ("turn", "slack", "channel")
+NO_DESTINATION = ("routine", "discord", None)
+
+
+@dataclass(frozen=True)
+class Gen:
+    people: dict[str, str]
+    readers: dict[str, tuple[str, ...]]
+    configured: bool
+    lab: bool
+    proj_rooms: tuple[str, ...]
+    proj_guests: tuple[str, ...]
+    fresh: bool
+    call: Call
+
+    @property
+    def facts(self) -> dict[str, Any]:
+        yaml_spaces: dict[str, Any] = {}
+        if self.configured:
+            yaml_spaces["core"] = {
+                "member_roles": [P_TEAM],
+                "guest_roles": [P_GUEST],
+                "meetings": ["m-core"],
+                "repos_write": ["11"],
+            }
+            if self.lab:
+                yaml_spaces["lab"] = {"member_roles": [P_LAB], "meetings": ["m-lab"]}
+            if self.proj_rooms:
+                yaml_spaces["proj"] = {
+                    "rooms": list(self.proj_rooms),
+                    "member_roles": [P_PROJ],
+                    "guest_roles": list(self.proj_guests),
+                    "meetings": ["m-proj"],
+                    "drive": {"folders": ["f-proj"]},
+                    "repos_read": ["21"],
+                }
+        people = {u: ROLES_OF[k] for u, k in self.people.items()}
+        return world(people, self.readers, compiled(yaml_spaces), fresh=self.fresh)
+
+
+@st.composite
+def generated(draw: st.DrawFn) -> Gen:
+    n = draw(st.integers(1, 6))
+    people = {f"u{i}": draw(st.sampled_from(sorted(ROLES_OF))) for i in range(n)}
+    ids = sorted(people)
+    rooms = ROOM_IDS[: draw(st.integers(1, len(ROOM_IDS)))]
+    readers = {
+        r: tuple(sorted(set(draw(st.lists(st.sampled_from(ids), min_size=1))))) for r in rooms
+    }
+    path = draw(st.sampled_from([DM, WEB, MCP, ROOM, ROOM, ROOM, SLACK_ROOM, NO_DESTINATION]))
+    return Gen(
+        people=people,
+        readers=readers,
+        configured=draw(st.integers(0, 5)) > 0,
+        lab=draw(st.booleans()),
+        proj_rooms=tuple(draw(st.lists(st.sampled_from(rooms), max_size=2, unique=True))),
+        proj_guests=tuple(draw(st.lists(st.sampled_from([P_TEAM, P_GUEST]), unique=True))),
+        fresh=draw(st.integers(0, 7)) > 0,
+        call=Call(
+            path, draw(st.sampled_from(ids)), draw(st.sampled_from(rooms)) if path == ROOM else None
+        ),
+    )
+
+
+Expected = tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[Share, ...]]
+
+
+def oracle(g: Gen) -> Expected:
+    """What `decide` must answer, from the generated world alone."""
+    open_all = (WORKSPACE,) if not g.configured else ()
+
+    def roles(u: str | None) -> set[str]:
+        return set(ROLES_OF[g.people[u]]) if u in g.people else set()
+
+    specs: list[
+        tuple[str, set[str], set[str], tuple[str, ...], tuple[Share, ...], tuple[Share, ...]]
+    ] = []
+    if g.configured:
+        specs.append(
+            (
+                "core",
+                {P_TEAM},
+                {P_TEAM, P_GUEST},
+                (),
+                (Share("meetings", "m-core", "core"),),
+                (Share("repository:write", "11", "core"),),
+            )
+        )
+        if g.lab:
+            specs.append(("lab", {P_LAB}, {P_LAB}, (), (Share("meetings", "m-lab", "lab"),), ()))
+        if g.proj_rooms:
+            specs.append(
+                (
+                    "proj",
+                    {P_PROJ},
+                    {P_PROJ, *g.proj_guests},
+                    g.proj_rooms,
+                    (Share("meetings", "m-proj", "proj"), Share("folder", "f-proj", "proj")),
+                    (Share("repository", "21", "proj"),),
+                )
+            )
+    pinned = {r for s in specs for r in s[3]}
+    member_roles = {r for s in specs for r in s[1]}
+    asker = g.call.asker_discord
+    path = g.call.path
+    if path in PRIVATE_PATHS:
+        if not g.fresh:
+            return ("private", open_all, (), (), ())
+        chat = tuple(key(r) for r, rd in g.readers.items() if asker in rd and r not in pinned)
+        mine = [s for s in specs if roles(asker) & s[1]]
+        return (
+            "private",
+            open_all or tuple(s[0] for s in mine),
+            chat,
+            (),
+            tuple(x for s in mine for x in s[4]),
+        )
+    if path == SLACK_ROOM:
+        return ("outside", open_all, (), (), ())
+    if path == NO_DESTINATION or not g.fresh:
+        return ("unknown", open_all, (), (), ())
+    here = g.call.channel
+    assert here is not None
+    viewers = set(g.readers[here])
+    readers = tuple(sorted(viewers))
+    everyone_reads = [r for r, rd in g.readers.items() if asker in rd and viewers <= set(rd)]
+    no_space = (
+        "outside",
+        open_all,
+        tuple(key(r) for r in everyone_reads if r == here),
+        readers,
+        (),
+    )
+
+    def all_hold(allowed: set[str]) -> bool:
+        return all(roles(u) & allowed for u in viewers)
+
+    proj = next((s for s in specs if here in s[3]), None)
+    if proj is not None:
+        name, members, allowed, rooms, private_shares, repo_shares = proj
+        if not all_hold(allowed) or not roles(asker) & (members | (allowed & member_roles)):
+            return no_space
+        chat = tuple(key(r) for r in everyone_reads if r in rooms)
+        return ("space", (name,), chat, readers, private_shares + repo_shares)
+    chat = tuple(key(r) for r in everyone_reads if r not in pinned)
+    if not g.configured:
+        return ("space", open_all, chat, readers, ())
+    matched = [s for s in specs if not s[3] and all_hold(s[2])]
+    if len(matched) != 1 or not roles(asker) & matched[0][1]:
+        return no_space
+    name, _, _, _, private_shares, repo_shares = matched[0]
+    return ("space", (name,), chat, readers, private_shares + repo_shares)
+
+
+def check(decide_fn: Callable[[Mapping[str, Any], Call], Audience], g: Gen) -> None:
+    got = decide_fn(g.facts, g.call)
+    assert (got.place, got.spaces, got.chat_rooms, got.readers, got.shares) == oracle(g)
+    assert matched_spaces(g.facts, g.call) == got.spaces
+
+
+@settings(max_examples=EXAMPLES, deadline=None, database=None)
+@given(g=generated())
+def test_decide_matches_the_oracle(g: Gen) -> None:
+    check(decide, g)
+
+
+def _mutants() -> dict[str, Callable[[pytest.MonkeyPatch], None]]:
+    def guest_may_use(m: pytest.MonkeyPatch) -> None:
+        m.setattr(spaces, "_may_use", lambda pol, f, asker, sp: spaces._holds(f, asker, sp.viewers))
+
+    def no_viewer_check(m: pytest.MonkeyPatch) -> None:
+        m.setattr(spaces, "_all_viewers_in", lambda f, viewers, roles: True)
+
+    def repos_in_private(m: pytest.MonkeyPatch) -> None:
+        real = spaces._shares
+        m.setattr(spaces, "_shares", lambda sp, repos: real(sp, repos=True))
+
+    def first_of_many(m: pytest.MonkeyPatch) -> None:
+        real = spaces._matched_unpinned
+        m.setattr(spaces, "_matched_unpinned", lambda pol, f, viewers: real(pol, f, viewers)[:1])
+
+    def pinned_rooms_in_chat(m: pytest.MonkeyPatch) -> None:
+        m.setattr(spaces._Policy, "pinned_rooms", property(lambda self: frozenset()))
+
+    def stale_counts(m: pytest.MonkeyPatch) -> None:
+        m.setattr(spaces, "_usable", lambda facts: True)
+
+    return {
+        f.__name__: f
+        for f in (
+            guest_may_use,
+            no_viewer_check,
+            repos_in_private,
+            first_of_many,
+            pinned_rooms_in_chat,
+            stale_counts,
+        )
+    }
+
+
+@pytest.mark.parametrize("mutant", sorted(_mutants()))
+def test_the_oracle_catches_each_broken_rule(mutant: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    _mutants()[mutant](monkeypatch)
+
+    @settings(max_examples=300, deadline=None, database=None, derandomize=True)
+    @given(g=generated())
+    def probe(g: Gen) -> None:
+        check(decide, g)
+
+    with pytest.raises(AssertionError):
+        probe()
+
+
+def test_every_place_kind_is_one_the_decision_knows() -> None:
+    assert {row.kind for row in PATHS.values()} == {"private", "facts", "outside", "unknown"}
+    assert replace(Audience("private", (), (), (), ""), open_threads=("t",)).threads_arg() == [
+        "*",
+        "t",
+    ]

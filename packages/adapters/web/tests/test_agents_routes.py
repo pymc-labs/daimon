@@ -470,9 +470,13 @@ async def test_a_failed_provider_write_keeps_the_saved_change_and_says_so(
         applied = await client.post("/api/agents/ag_w/apply", json={}, headers=_OWN)
         after = (await client.get("/api/agents/ag_w")).json()
         draft = await client.get("/api/agents/ag_w/draft")
+    from daimon.core.agent_guidance import without_credential_guidance
+
     assert applied.status_code == 409, applied.text
     assert applied.json()["detail"] == "Saved, but the model didn't change. Try again."
-    assert (agents.agent.system or "").endswith("Be thorough."), "the rest is saved"
+    assert without_credential_guidance(agents.agent.system or "") == "Be thorough.", (
+        "the rest is saved"
+    )
     assert after["model"]["backend"] == before["backend"], "the provider did not move"
     assert draft.json() is None, "the saved draft is gone"
 

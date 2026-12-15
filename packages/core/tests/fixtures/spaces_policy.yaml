@@ -1,0 +1,77 @@
+# A made-up workspace with the shape of a real Spaces file: one Space without rooms for the
+# whole team, and two Spaces pinned to one room each. Every id and name here is invented.
+why: Move the workspace onto Spaces
+approved_by: an-admin
+excluded_rooms:
+- '720000000000000007'
+spaces:
+  team:
+    member_roles:
+    - '710000000000000001'
+    - '710000000000000002'
+    - '710000000000000003'
+    guest_roles:
+    - '710000000000000004'
+    - '710000000000000005'
+    - '710000000000000006'
+    meetings:
+    - 5f0000000000000000000001
+    - 5f0000000000000000000002
+    - 5f0000000000000000000003
+    drive:
+      personal_access: true
+    integrations:
+    - hubspot
+    - google
+    - toggl
+    - notion
+    - mailchimp
+    - dub
+    - linkedin
+    - site_stats
+    - spend
+    repos_write:
+    - example-org/agent-memory
+    - example-org/handbook
+    - example-org/Forecasting
+    - example-org/website
+    - example-org/acme-agent
+    - example-org/globex-agent
+  acme:
+    rooms:
+    - '720000000000000004'
+    member_roles:
+    - '710000000000000011'
+    guest_roles:
+    - '710000000000000001'
+    - '710000000000000002'
+    - '710000000000000003'
+    agent: acme-agent
+    mcp_servers:
+    - acme-hub
+    repos_read:
+    - example-org/acme-analysis
+    repos_write:
+    - example-org/acme-agent
+  globex:
+    rooms:
+    - '720000000000000005'
+    member_roles:
+    - '710000000000000012'
+    guest_roles:
+    - '710000000000000001'
+    - '710000000000000002'
+    - '710000000000000003'
+    agent: globex-agent
+    mcp_servers:
+    - globex-hub
+    repos_write:
+    - example-org/globex-agent
+resolved_repo_ids:
+  example-org/agent-memory: 900000001
+  example-org/handbook: 900000002
+  example-org/forecasting: 900000003
+  example-org/website: 900000004
+  example-org/acme-agent: 900000005
+  example-org/globex-agent: 900000006
+  example-org/acme-analysis: 900000007

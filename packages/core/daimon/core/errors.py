@@ -47,6 +47,17 @@ class AgentNameCollision(DaimonError):
     """An agent already uses the requested name in this workspace."""
 
 
+class AgentNameReserved(UserFacingError):
+    """The name is `<agent>-reader` for an existing agent (`reader_agent.refuse_reader_name`)."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"The name {name} is kept for the copy of an agent that answers its "
+            "published reports. Pick another name."
+        )
+        self.name = name
+
+
 class ConfigError(DaimonError):
     """Bad env vars or missing required keys at command start."""
 
@@ -83,6 +94,13 @@ class SettlePending(StoreError):
 
 class RoutineAlreadyRunning(StoreError):
     """An enabled routine cannot be resumed and rescheduled again."""
+
+
+class RoutineMoved(StoreError):
+    """The routine runs as a workflow now; it changes there, or after it converts back."""
+
+    def __init__(self) -> None:
+        super().__init__("This routine moved to Workflows. Change it there.")
 
 
 class TurnError(DaimonError):

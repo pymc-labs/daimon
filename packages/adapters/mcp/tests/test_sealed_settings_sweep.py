@@ -251,6 +251,8 @@ _READS = "reads only; changes nothing"
 _LIVE = "needs live provider (a chat platform, Microsoft or compute provider call); posts or edits content, not a setting. Its channel is checked by the isolation view"
 _TURN = "starts or ends a turn or session; not a channel or agent setting. Access is the isolation view and the turn gate"
 _SCHEDULED = "a routine, timer, watch or long job of the caller; content side, as web SAVE_ROUTINE. The reader rule applies when it runs"
+_WORKFLOW = "a workflow of the caller, held by the workflow's roles; content side, as a routine. It names channels and agents but changes no channel's or agent's settings"
+_STEP = "a running workflow step's own result or question, held by the step's grant (its attempt id); it changes no channel's or agent's settings"
 _TENANT = "tenant-wide: people, admins, credits, allowances, promo codes, invites, support or providers; not scoped to a channel or an agent"
 _OWN = "the caller's own data or preference"
 _NEW = "creates or edits a tenant library item or a new agent or environment; it changes no private channel and no agent's own setup"
@@ -260,6 +262,27 @@ _CARD = "needs live provider (a request card posted into a channel); the agent a
 
 #: Every other tool of `/mcp`, with why it is not swept.
 EXEMPT: dict[str, str] = {
+    "replace_away_statuses": _TENANT,
+    "renew_operator_token": "the caller's own operator token: swaps itself for a fresh one; it changes no channel's or agent's settings",
+    "list_workflows": _READS,
+    "get_workflow": _READS,
+    "validate_workflow": _READS,
+    "list_workflow_runs": _READS,
+    "get_workflow_run": _READS,
+    "create_workflow": _WORKFLOW,
+    "edit_workflow_draft": _WORKFLOW,
+    "publish_workflow": _WORKFLOW,
+    "run_workflow": _WORKFLOW,
+    "cancel_workflow_run": _WORKFLOW,
+    "retry_workflow_run": _WORKFLOW,
+    "fork_workflow_run": _WORKFLOW,
+    "set_workflow_paused": _WORKFLOW,
+    "clear_workflow_state": _WORKFLOW,
+    "complete_step": _STEP,
+    "fail_step": _STEP,
+    "finish_early": _STEP,
+    "step_context": _STEP,
+    "ask_human": _STEP,
     "add_server_skill": _NEW,
     "approve_reach": _LIVE,
     "approve_server_skill_update": _NEW,
@@ -294,6 +317,10 @@ EXEMPT: dict[str, str] = {
     "create_attachment_upload_url": _LIVE,
     "create_environment": _NEW,
     "create_file_upload_url": _LIVE,
+    # The reshaped own tools run the same internals as the tools they replace.
+    "attach": _LIVE,
+    "post": _LIVE,
+    "publish": _LIVE,
     "create_notebook_upload_url": _LIVE,
     "create_promo_code": _TENANT,
     "create_routine": _SCHEDULED,
@@ -304,6 +331,7 @@ EXEMPT: dict[str, str] = {
     "delete_allowance": _TENANT,
     "delete_message": _LIVE,
     "delete_notebook": _LIVE,
+    "delete_post": _LIVE,
     "delete_reply": _LIVE,
     "delete_report": _LIVE,
     "delete_routine": _SCHEDULED,
@@ -343,6 +371,7 @@ EXEMPT: dict[str, str] = {
     "eval_suites_list": _READS,
     "explain_agent_resolution": _READS,
     "fetch_youtube_transcript": _READS,
+    "fix_post": _LIVE,
     "forget_watch_credential": _SCHEDULED,
     "fork_agent": _NEW,
     "fork_server_skill": _NEW,
@@ -371,12 +400,15 @@ EXEMPT: dict[str, str] = {
     "grant_admin": _TENANT,
     "hand_off_task": _TURN,
     "issue_visitor_link": _TENANT,
+    "lead_intake_decide": _OWN,
     "lead_intake_get": _READS,
     "lead_intake_health": _READS,
     "lead_intake_list": _READS,
+    "lead_intake_research_subject": _OWN,
     "lead_intake_read_source": _READS,
     "lead_intake_resolve": _OWN,
     "lead_intake_resume": _OWN,
+    "lead_intake_set_research": _OWN,
     "lead_intake_submit": _OWN,
     "list_admins": _READS,
     "list_agent_keys": _READS,
@@ -454,6 +486,8 @@ EXEMPT: dict[str, str] = {
     "revoke_web_link": _TENANT,
     "rotate_watch_key": _SCHEDULED,
     "run_routine": _SCHEDULED,
+    "schedule": _SCHEDULED,
+    "schedules": _SCHEDULED,
     "save_library_skill_files": _NEW,
     "search_daimon_docs": _READS,
     "search_daimon_source": _READS,

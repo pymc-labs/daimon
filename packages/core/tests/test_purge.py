@@ -44,6 +44,8 @@ from daimon.core.purge import (
     sweep_privacy_session_deletes,
 )
 from daimon.core.stores import credential_requests as credential_requests_store
+from daimon.core.stores import external_ids as external_ids_store
+from daimon.core.stores import history as history_store
 from daimon.core.stores import host_call_cards as host_call_cards_store
 from daimon.core.stores import message_feedback as message_feedback_store
 from daimon.core.stores import routines as routines_store
@@ -336,6 +338,7 @@ async def test_purge_account_keeps_a_conversations_model_choice_and_consent(
 async def test_purge_account_with_linked_principals(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -348,9 +351,33 @@ async def test_purge_account_with_linked_principals(
         account=account,
     )
     await link_principals(db_session, cli=cli, platform=pp)
+    await external_ids_store.link(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        tie=external_ids_store.ExternalId("email", "ana@example.com", "admin"),
+    )
     await db_session.commit()
+    # The history entry runs after the principals and the ties are gone; it still gets
+    # the whole subject, read before anything went.
+    seen: list[dict[str, Any]] = []
+
+    async def erase_person(session: AsyncSession, **subject: Any) -> int:
+        assert await external_ids_store.count_for_account(session, account_id=account.id) == 0
+        seen.append(subject)
+        return 0
+
+    monkeypatch.setattr(history_store, "erase_person", erase_person)
 
     report = await purge_account(sm=db_session_factory, account_id=account.id)
+
+    assert seen == [
+        {
+            "account_id": account.id,
+            "chat_users": ((tenant.id, "discord", "user-l"),),
+            "external": (("email", "ana@example.com"),),
+        }
+    ]
 
     assert report.db.principal_links >= 1, "link row deleted as part of account purge"
     assert report.db.cli_principals == 1, "cli principal deleted"
@@ -734,7 +761,13 @@ async def test_privacy_sweep_continues_after_repeated_item_exception(
     await db_session.commit()
     attempted: list[uuid.UUID] = []
 
-    async def retry(_client: Any, sm: async_sessionmaker[AsyncSession], *, account_id: uuid.UUID):
+    async def retry(
+        _client: Any,
+        sm: async_sessionmaker[AsyncSession],
+        *,
+        account_id: uuid.UUID,
+        legacy_anthropic: Any = None,
+    ):
         attempted.append(account_id)
         if account_id == failing_id:
             raise RuntimeError("permanent upstream error")

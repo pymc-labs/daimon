@@ -10,13 +10,13 @@ from daimon.adapters.discord.stale_thread_switch import (
     STALE_TEMPLATE,
     StaleThreadSwitchButton,
 )
-from daimon.adapters.discord.theme import COLOR_BLURPLE
+from daimon.core.discord_card import component_text
 
 _OLD_ID = "tmr:12:" + "a" * 64
 
 
 async def test_an_old_switch_button_says_the_pick_already_applies():
-    """The old card's button is caught after a restart and answers with a neutral card."""
+    """The old card's button is caught after a restart and answers with a card."""
     match = re.fullmatch(STALE_TEMPLATE, _OLD_ID)
     assert match is not None, "an old card's custom_id is matched"
     interaction = MagicMock()
@@ -26,6 +26,7 @@ async def test_an_old_switch_button_says_the_pick_already_applies():
     sent = interaction.response.send_message.await_args
     assert sent is not None, "the press is answered"
     assert sent.kwargs["ephemeral"] is True, "only the presser sees it"
-    embed = sent.kwargs["embed"]
-    assert embed.description == ALREADY_RUNS, embed.description
-    assert embed.color.value == COLOR_BLURPLE, "information, not a failure"
+    assert "embed" not in sent.kwargs
+    card = sent.kwargs["view"]
+    assert component_text(card.to_components()) == [ALREADY_RUNS]
+    assert card.to_components()[0]["accent_color"] is None, "a card has no stripe"

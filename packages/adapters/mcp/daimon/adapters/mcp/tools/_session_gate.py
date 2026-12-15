@@ -9,6 +9,7 @@ there was approved.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import product
 from typing import Literal
 
 import anthropic
@@ -35,7 +36,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.relay_scope import without_identity_relays
 from daimon.core.session_seal import session_facts
-from daimon.core.session_snapshot import MaTool, hash_tools, session_tools
+from daimon.core.session_snapshot import MaTool, hash_tools, session_tools, snapshot_has_skills
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.lead_intake import confirmation_tools
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -43,6 +44,8 @@ from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
     DAIMON_SERVER_NAME,
+    DELETE_APPROVAL_TOOLS,
+    INTEGRATION_CONFIRMED_TOOLS,
     PROVIDER_MOVE_TOOLS,
     REACH_APPROVAL_TOOLS,
     WATCH_APPROVAL_TOOLS,
@@ -322,6 +325,7 @@ async def _recorded_as_gated_for(
     selection = backend_selection_enabled(runtime.settings.turn)
     confirmed = (
         frozenset(CARDED_TOOLS)
+        | INTEGRATION_CONFIRMED_TOOLS
         | backend_switch_tools(enabled=selection)
         | microsoft_send_tools(
             enabled=runtime.settings.microsoft_accounts.configured,
@@ -349,6 +353,10 @@ async def _recorded_as_gated_for(
         before_pin_set,
         before_pin_clear,
     )
+    # A bind from before the built-in integrations' writes asked holds none of them gated;
+    # it proves only a call to some other tool.
+    if INTEGRATION_CONFIRMED_TOOLS and tool_name not in INTEGRATION_CONFIRMED_TOOLS:
+        candidates += tuple(candidate - INTEGRATION_CONFIRMED_TOOLS for candidate in candidates)
     # A bind from before the thread pick asked holds only the agent switch gated, and one
     # from while provider moves applied at once holds neither; each still proves every
     # other card it gated.
@@ -361,17 +369,22 @@ async def _recorded_as_gated_for(
     lead_tools = await confirmation_tools(runtime.session_factory, auth.tenant_id)
     # A bind made before the carded tools or the reach card holds neither gated, and
     # the two vary independently. Such a template proves only a call to some other
-    # tool; no old hash can authorize a carded tool or a reach approval.
+    # tool; no old hash can authorize a carded tool or a reach approval. The reach and
+    # delete cards came in that order, so a bind holds both, the reach card alone, or
+    # neither, and no older one authorizes a delete.
     carded = frozenset(CARDED_TOOLS)
     pre_carded_ok = tool_name not in carded
-    for confirmed_tools, pre_watch, pre_reach, pre_carded, pre_skills in dict.fromkeys(
+    # A session with skills keeps read on; one bound before that rule had it stripped.
+    skill_variants = dict.fromkeys((snapshot_has_skills(recorded), False))
+    every_turn = REACH_APPROVAL_TOOLS | DELETE_APPROVAL_TOOLS
+    for confirmed_tools, pre_watch, pre_gates, pre_carded, pre_skills in dict.fromkeys(
         (
             (candidate - carded if pre_carded else candidate)
             | lead_tools
             | watch_tools
             | reach_tools,
             not watch_tools,
-            not reach_tools,
+            every_turn - reach_tools,
             pre_carded,
             pre_skills,
         )
@@ -391,15 +404,17 @@ async def _recorded_as_gated_for(
             WATCH_CONFIRMED_TOOLS - WATCH_APPROVAL_TOOLS - COMPUTE_APPROVAL_TOOLS,
             frozenset[str](),
         )
-        for reach_tools in (REACH_APPROVAL_TOOLS, frozenset[str]())
+        for reach_tools in (every_turn, REACH_APPROVAL_TOOLS, frozenset[str]())
         if (watch_tools or tool_name not in WATCH_CONFIRMED_TOOLS)
         and (tool_name in watch_tools or tool_name != "update_watch")
-        and (reach_tools or tool_name not in REACH_APPROVAL_TOOLS)
+        and (tool_name in reach_tools or tool_name not in every_turn)
     ):
         for asks_before_publishing, session_toolset in (
             (asks, each) for asks in (False, True) for each in toolsets
         ):
-            for daimon_rule_tools in dict.fromkeys((frozenset[str](), rule_tools)):
+            for daimon_rule_tools, has_skills in product(
+                dict.fromkeys((frozenset[str](), rule_tools)), skill_variants
+            ):
                 tools = session_tools(
                     agent,
                     hidden,
@@ -412,10 +427,11 @@ async def _recorded_as_gated_for(
                     legacy_memory_servers=session_toolset.legacy_memory_servers(
                         get_repo_memory_settings(runtime.settings).legacy_servers
                     ),
+                    has_skills=has_skills,
                 )
                 stripped = (
                     (WATCH_CONFIRMED_TOOLS if pre_watch else frozenset[str]())
-                    | (REACH_APPROVAL_TOOLS if pre_reach else frozenset[str]())
+                    | pre_gates
                     | (carded if pre_carded else frozenset[str]())
                     | (_SERVER_SKILL_TOOLS if pre_skills else frozenset[str]())
                 )

@@ -1,0 +1,343 @@
+"""The link import: who each of the source system's people is elsewhere, as Daimon's account
+links (`stores.external_ids`): their company email, their GitHub account's number, and each
+other account the source holds for them.
+
+The export holds the source's people and the shared `identities` (`source`); the code knows
+its shape, the file holds the content:
+
+    {"people": [{"id": "<person id>", "kind": "user", "status": "active",
+                 "email": "<company email or null>"}],
+     "identities": [{"person": "<person id>", "provider": "github", "workspace": "",
+                     "subject": "<the id at the provider>"}]}
+
+A person is found in Daimon by their chat user id (an identity whose provider is the
+workspace's chat app). Each of their other identities becomes a link of that kind
+(`github` holds the account's number), and their email a link of kind `email`.
+
+Every value is first put in its one spelling (`external_ids.normal_value`: an email trimmed
+and lowercased, a GitHub number in plain decimal), so two spellings are one value. A GitHub
+number the export did not write plainly goes to a person.
+
+Before any workspace is chosen, the whole export is checked for claims it cannot settle: one
+account elsewhere, or one chat user id, given to two people, or two values of one kind for
+one person. Those go to a person, in every workspace. Then, for this workspace, each link is
+written in its own transaction with `external_ids.add_if_free`: onto the person's account,
+or held for their chat user id until their account exists (`external_ids.hold`,
+`apply_pending`). A link already there is never replaced or removed: the same value is
+"already there", another value goes to a person, and a link someone makes at the same moment
+wins. A value another account here already holds goes to a person too. Running it again
+adds nothing; a dry run writes each link the same way and rolls it back.
+
+What it prints: numeric chat user ids (else the identity's position), people by their
+position (`people[3]`), link kinds, counts and fixed reasons. Never an email, an account
+value, a source person id or a token.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final, Literal
+
+from daimon.adapters.cli.commands.cutover import source
+from daimon.adapters.cli.commands.cutover.source import ExportError, Identity
+from daimon.core.errors import StoreError
+from daimon.core.stores import external_ids
+from daimon.core.stores.domain import CHAT_PLATFORMS, TenantRow
+from daimon.core.stores.external_ids import EMAIL, GITHUB, IMPORTED, ExternalId, normal_value
+from daimon.core.stores.identity import find_platform_principal
+from daimon.core.stores.tenants import get_tenant
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+__all__ = ["ExportError", "Export", "Person", "load_export", "parse_export", "run_import"]
+
+IMPORTABLE: Final = frozenset({"active", "invited"})
+"""The source's person statuses whose links are carried."""
+
+
+@dataclass(frozen=True)
+class Person:
+    id: str
+    kind: str
+    status: str
+    email: str | None
+    position: int = 0
+
+    def shown(self) -> str:
+        return f"people[{self.position}]"
+
+
+@dataclass(frozen=True)
+class Export:
+    people: list[Person]
+    identities: list[Identity]
+
+
+def parse_export(doc: object) -> Export:
+    """The export, checked strictly before anything is read or written."""
+    people: list[Person] = []
+    first: dict[str, int] = {}
+    for i, row in enumerate(source.rows(doc, "people")):
+        entry = f"people[{i}]"
+        person_id = source.ident(entry, row, "id")
+        if person_id in first:
+            raise ExportError(f"{entry}: id: the same as people[{first[person_id]}].")
+        first[person_id] = i
+        email = row.get("email")
+        if email is not None:
+            try:
+                email = normal_value(EMAIL, email) if isinstance(email, str) else None
+            except ValueError:
+                email = None
+            if email is None:
+                raise ExportError(f"{entry}: email: not an email address.")
+        people.append(
+            Person(
+                person_id,
+                source.kind(entry, row, "kind"),
+                source.kind(entry, row, "status"),
+                email,
+                i,
+            )
+        )
+    found = source.identities(doc)
+    for identity in found:
+        if identity.person not in first:
+            raise ExportError(f"identities[{identity.position}]: person: not in people.")
+    return Export(people, found)
+
+
+def load_export(path: Path) -> Export:
+    try:
+        return parse_export(source.read(path))
+    except ExportError as exc:
+        raise ExportError(f"{path}: {exc}") from exc
+
+
+# ---- Planning, over the whole export -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Link:
+    """One link the export gives: its value in its one spelling (`normal_value`), and why a
+    person decides when the export did not write it that way."""
+
+    person: str
+    kind: str
+    value: str
+    problem: str | None = None
+
+
+def _link(identity: Identity) -> _Link:
+    raw = identity.subject.strip()
+    try:
+        value = normal_value(identity.provider, raw)
+    except ValueError:
+        return _Link(identity.person, identity.provider, raw, f"not a {identity.provider} value")
+    if identity.provider == GITHUB and value != raw:
+        why = "the GitHub account's number is not written plainly"
+        return _Link(identity.person, identity.provider, value, why)
+    return _Link(identity.person, identity.provider, value)
+
+
+def _links(export: Export) -> list[_Link]:
+    """Every link the export gives, once each after normalising its value; a link one of
+    whose spellings is not plain keeps that problem."""
+    out: dict[tuple[str, str, str], _Link] = {}
+    found = [_Link(p.id, EMAIL, p.email) for p in export.people if p.email]
+    found += [_link(i) for i in export.identities if i.provider not in CHAT_PLATFORMS]
+    for link in found:
+        key = (link.person, link.kind, link.value.lower())
+        if key not in out or (link.problem and not out[key].problem):
+            out[key] = link
+    return list(out.values())
+
+
+def _unsettled(export: Export, links: Iterable[_Link]) -> dict[tuple[str, str], str]:
+    """(person, kind) pairs the export cannot settle, over the whole export, with why."""
+    links = list(links)
+    holders: dict[tuple[str, str], set[str]] = defaultdict(set)
+    values: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for link in links:
+        holders[link.kind, link.value.lower()].add(link.person)
+        values[link.person, link.kind].add(link.value.lower())
+    chat: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for i in export.identities:
+        if i.provider in CHAT_PLATFORMS:
+            chat[i.provider, i.subject].add(i.person)
+    shared_chat = {p for people in chat.values() if len(people) > 1 for p in people}
+    out: dict[tuple[str, str], str] = {}
+    for link in links:
+        key = (link.person, link.kind)
+        if link.person in shared_chat:
+            out[key] = "the export gives their chat id to another person too"
+        elif link.problem:
+            out[key] = link.problem
+        elif len(values[key]) > 1:
+            out[key] = f"the export gives them more than one {link.kind}"
+        elif len(holders[link.kind, link.value.lower()]) > 1:
+            out[key] = f"the export gives this {link.kind} to more than one person"
+    return out
+
+
+def _skipped(person: Person) -> str | None:
+    if person.kind != "user":
+        return "not a person in the source (a service account)"
+    if person.status not in IMPORTABLE:
+        return "the source does not mark them active or invited"
+    return None
+
+
+# ---- Importing ---------------------------------------------------------------------------------
+
+Outcome = Literal["linked", "held", "already", "person", "elsewhere"]
+
+
+@dataclass(frozen=True)
+class Result:
+    """What became of one link: whose, which kind, and why when a person must look."""
+
+    who: str
+    kind: str
+    outcome: Outcome
+    why: str = ""
+
+
+@dataclass(frozen=True)
+class _Target:
+    """Where a person's links go here: their account, or their chat ids until it exists."""
+
+    who: str
+    account: uuid.UUID | None
+    users: tuple[str, ...]
+
+
+async def _target(
+    session: AsyncSession, tenant: TenantRow, export: Export, person: Person
+) -> _Target | str | None:
+    """None: no chat id here. A string: why a person decides."""
+    here = [
+        i
+        for i in export.identities
+        if i.person == person.id
+        and i.provider == tenant.platform
+        and i.workspace in ("", tenant.external_id)
+    ]
+    users = sorted({i.subject for i in here})
+    if not users:
+        return None
+    who = f"{tenant.platform} user {here[0].shown()}" if len(users) == 1 else person.shown()
+    accounts: set[uuid.UUID] = set()
+    for user in users:
+        found = await find_platform_principal(
+            session, tenant_id=tenant.id, platform=tenant.platform, external_id=user
+        )
+        if found is not None:
+            accounts.add(found.account_id)
+    if len(accounts) > 1:
+        return f"{who}: their chat ids are {len(accounts)} accounts here"
+    return _Target(who, accounts.pop() if accounts else None, tuple(users))
+
+
+async def _write(session: AsyncSession, tenant: TenantRow, target: _Target, link: _Link) -> Result:
+    holders = await external_ids.accounts_with(
+        session, tenant_id=tenant.id, kind=link.kind, value=link.value
+    )
+    if any(a != target.account for a in holders):
+        return Result(target.who, link.kind, "person", "another account here has it; kept")
+    users = target.users if target.account is None else target.users[:1]
+    there: list[ExternalId] = []
+    for user in users:
+        tie = ExternalId(link.kind, link.value, IMPORTED, None, tenant.platform, user)
+        found = await external_ids.add_if_free(
+            session, tenant_id=tenant.id, account_id=target.account, tie=tie
+        )
+        if found is not None:
+            there.append(found)
+    if any(t.value.lower() != link.value.lower() for t in there):
+        return Result(target.who, link.kind, "person", f"they have another {link.kind}; kept")
+    if len(there) == len(users):
+        return Result(target.who, link.kind, "already")
+    return Result(target.who, link.kind, "linked" if target.account else "held")
+
+
+async def import_links(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    export: Export,
+    *,
+    dry_run: bool,
+) -> list[Result]:
+    """Settle the whole export, find where each person of this workspace goes, then write
+    each link in its own transaction (rolled back with `dry_run`)."""
+    links = _links(export)
+    unsettled = _unsettled(export, links)
+    people = {p.id: p for p in export.people}
+    results: list[Result] = []
+    planned: list[tuple[_Target, _Link]] = []
+    async with sessions() as session:
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None or tenant.archived_at is not None:
+            raise StoreError("Select an active tenant.")
+        targets: dict[str, _Target | str | None] = {}
+        for person in dict.fromkeys(link.person for link in links):
+            targets[person] = await _target(session, tenant, export, people[person])
+    accounts = Counter(t.account for t in targets.values() if isinstance(t, _Target) and t.account)
+    for link in links:
+        target = targets[link.person]
+        if target is None:
+            results.append(Result(people[link.person].shown(), link.kind, "elsewhere"))
+        elif isinstance(target, str):
+            who, _, why = target.partition(": ")
+            results.append(Result(who, link.kind, "person", why))
+        elif why := _skipped(people[link.person]) or unsettled.get((link.person, link.kind)):
+            results.append(Result(target.who, link.kind, "person", why))
+        elif target.account is not None and accounts[target.account] > 1:
+            why = "two people in the export are one account here"
+            results.append(Result(target.who, link.kind, "person", why))
+        else:
+            planned.append((target, link))
+    for target, link in planned:
+        async with sessions() as session:
+            tx = await session.begin()
+            try:
+                results.append(await _write(session, tenant, target, link))
+            except BaseException:
+                await tx.rollback()
+                raise
+            await (tx.rollback() if dry_run else tx.commit())
+    return results
+
+
+async def run_import(
+    sessions: async_sessionmaker[AsyncSession],
+    out: Callable[[str], None],
+    *,
+    tenant_id: uuid.UUID,
+    export: Export,
+    dry_run: bool,
+) -> int:
+    """Import and say what became of each link; 1 when one is left for a person."""
+    results = await import_links(sessions, tenant_id, export, dry_run=dry_run)
+    said = {
+        "linked": "would be linked" if dry_run else "linked",
+        "held": "would be held" if dry_run else "held until they first write",
+        "already": "already there",
+    }
+    for r in results:
+        if r.outcome in said:
+            out(f"{r.who}: {r.kind}: {said[r.outcome]}")
+        elif r.outcome == "person":
+            out(f"{r.who}: {r.kind}: for a person: {r.why}")
+    count = Counter(r.outcome for r in results)
+    verb = "Would link" if dry_run else "Linked"
+    out(
+        f"{verb} {count['linked']} account links; {count['held']} held for people with no "
+        f"account yet; {count['already']} already there; {count['person']} for a person; "
+        f"{count['elsewhere']} for another workspace."
+        + (" Nothing was written." if dry_run else "")
+    )
+    return 1 if count["person"] else 0

@@ -1,6 +1,6 @@
 [project]
 name = "daimon-adapter-sidecar"
-version = "0.2.0"
+version = "0.3.0"
 description = "Bounded callback event ingress for Daimon watches"
 requires-python = ">=3.12"
 dependencies = ["daimon-core", "aiohttp>=3.10", "sqlalchemy[asyncio]>=2", "asyncpg>=0.29", "pydantic-settings>=2.4"]

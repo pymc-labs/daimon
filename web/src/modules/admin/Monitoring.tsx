@@ -139,7 +139,7 @@ function NoticeRow({ e }: { e: MonitoredEvent }) {
   )
 }
 
-/** A kept conversation in order, in the chat's own message components; tool calls and notices are rows. */
+/** A kept conversation in order, in the chat's own message components; tool calls and older notices are rows. */
 function Thread({ events, agent }: { events: MonitoredEvent[]; agent: AgentRef }) {
   return (
     <div className="space-y-5">

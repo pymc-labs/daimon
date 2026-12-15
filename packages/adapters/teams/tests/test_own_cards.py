@@ -29,7 +29,8 @@ def _ctx(custom_id: str, reply_to_id: str | None = "activity-1") -> SimpleNamesp
 def cards(monkeypatch: pytest.MonkeyPatch) -> module.TeamsOwnCards:
     monkeypatch.setattr(module, "card_actor", AsyncMock(return_value=_ACTOR))
     monkeypatch.setattr(module, "deployment_on", lambda *_args: True)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    return module.TeamsOwnCards(SimpleNamespace(sessionmaker=None, settings=None))  # pyright: ignore[reportArgumentType]
+    runtime = SimpleNamespace(sessionmaker=None, settings=None)
+    return module.TeamsOwnCards(runtime, sender=AsyncMock(), spawn=AsyncMock())  # pyright: ignore[reportArgumentType]
 
 
 async def test_a_closing_press_names_the_clicker_message_and_tenant_and_replaces_the_card(

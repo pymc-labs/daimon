@@ -21,8 +21,8 @@ from __future__ import annotations
 from typing import Self
 
 from daimon.adapters.discord.agent_setup.state import PanelState
+from daimon.adapters.discord.card import card_edit
 from daimon.adapters.discord.layout import header, static_view
-from daimon.adapters.discord.theme import COLOR_GREYPLE
 
 import discord
 
@@ -39,7 +39,6 @@ def build_expired_view() -> discord.ui.LayoutView:
     """
     container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
         header(EXPIRED_PANEL_TITLE, subtext=EXPIRED_PANEL_SUBTEXT),
-        accent_colour=COLOR_GREYPLE,
     )
     return static_view(container)
 
@@ -61,10 +60,17 @@ async def edit_expired_message(
     """
     if interaction is None:
         return
+    # A card edit clears any content or embed, so a panel that was once a
+    # classic message expires into a card like any other.
     try:
-        await interaction.edit_original_response(
-            view=view, allowed_mentions=discord.AllowedMentions.none()
-        )
+        if isinstance(view, discord.ui.LayoutView):
+            await interaction.edit_original_response(
+                **card_edit(view), allowed_mentions=discord.AllowedMentions.none()
+            )
+        else:
+            await interaction.edit_original_response(
+                view=view, allowed_mentions=discord.AllowedMentions.none()
+            )
     except discord.NotFound:
         return
 

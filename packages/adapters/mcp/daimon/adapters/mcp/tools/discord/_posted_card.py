@@ -21,12 +21,7 @@ from __future__ import annotations
 import discord
 from daimon.core.posted_controls import CardButton, PostedCard
 
-__all__ = ["COLOR_AMBER", "build_card_view"]
-
-#: The posted-card accent. Byte-identical to `daimon.adapters.discord.theme`'s
-#: constant of the same name, spelled out here because the MCP adapter may not
-#: import the Discord adapter.
-COLOR_AMBER = 0xFEE75C
+__all__ = ["build_card_view"]
 
 
 def _build_card_button(button: CardButton) -> discord.ui.Button[discord.ui.LayoutView]:
@@ -70,12 +65,10 @@ def build_card_view(card: PostedCard) -> discord.ui.LayoutView:
     subtext block, then — only when the card has buttons — one action row,
     then the footer as subtext. An invisible separator sits between each
     pair, so the title, body, buttons and footer each get their own gap.
-    Every state wears the same amber accent: the headline emoji is the state
-    marker, so nothing here ever turns green on success.
+    No state wears an accent colour (a Daimon card has no stripe): the
+    headline emoji and words are the state marker.
     """
-    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
-        accent_colour=discord.Colour(COLOR_AMBER)
-    )
+    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
     container.add_item(discord.ui.TextDisplay(f"**{card.headline}**"))
     if card.facts:
         container.add_item(discord.ui.Separator(visible=False))

@@ -30,9 +30,9 @@ from daimon.adapters.discord.agent_setup.hydrate import (
 )
 from daimon.adapters.discord.agent_setup.navigation import STALE_PANEL_MESSAGE, PanelViewBase
 from daimon.adapters.discord.agent_setup.state import DenyingRole, PanelState, WebhookBlock
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.layout import hairline, header
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.errors import DaimonError
@@ -309,7 +309,7 @@ class RosterView(PanelViewBase):
 
         if interaction.guild_id != self.state.guild_id or not is_platform_admin(interaction):  # pyright: ignore[reportArgumentType]
             await interaction.response.send_message(
-                embed=build_notice_embed("Only a server admin can connect GitHub."), ephemeral=True
+                view=notice_card("Only a server admin can connect GitHub."), ephemeral=True
             )
             return
         await interaction.response.defer()
@@ -340,7 +340,7 @@ class RosterView(PanelViewBase):
 
         if self._is_superseded():
             await interaction.response.send_message(
-                embed=build_notice_embed(STALE_PANEL_MESSAGE), ephemeral=True
+                view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
             )
             return
         self.state.details_request_seq += 1
@@ -361,7 +361,7 @@ class RosterView(PanelViewBase):
                 causes=backend_refusal_causes(error),
             )
             await interaction.followup.send(
-                embed=build_notice_embed(render_error(error, request_id=request_id)), ephemeral=True
+                view=notice_card(render_error(error, request_id=request_id)), ephemeral=True
             )
             return
         # Multiple clicks on one still-live roster can complete out of order.
@@ -416,7 +416,7 @@ class RosterView(PanelViewBase):
                 causes=backend_refusal_causes(error),
             )
             await interaction.followup.send(
-                embed=build_notice_embed(render_error(error, request_id=request_id)), ephemeral=True
+                view=notice_card(render_error(error, request_id=request_id)), ephemeral=True
             )
             return
         await self.swap_to(interaction, routing)

@@ -33,6 +33,7 @@ from daimon.core.continuity.continuation import (
     ResponderChanged,
 )
 from daimon.core.continuity.wakes import enqueue_wake, poll_wakes_once
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
@@ -962,7 +963,10 @@ async def test_a_timer_never_runs_as_an_agent_it_was_not_set_with(
 
     bind.assert_not_called()
     run_turn.assert_not_called()
-    sent = [call.kwargs["embed"].description for call in thread.send.await_args_list]
+    sent = [
+        "\n".join(component_text(call.kwargs["view"].to_components()))
+        for call in thread.send.await_args_list
+    ]
     assert any("set with target-agent" in text and "other-agent" in text for text in sent), sent
     async with db_session_factory() as session:
         row = await get_continuation(session, idempotency_key=key)

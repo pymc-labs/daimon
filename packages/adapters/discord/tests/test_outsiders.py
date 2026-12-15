@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import discord
+import pytest
 from daimon.adapters.discord.outsiders import channel_outsiders, guild_rooms, is_public_thread
-from daimon.core.outsiders import INTERNAL_ROLES_HINT
+from daimon.core.outsiders import INTERNAL_ROLES_HINT, team_channel_note
 
 from . import audience_fakes as fake
 
@@ -86,3 +89,53 @@ def test_only_a_thread_discord_calls_public_is_public() -> None:
     assert is_public_thread(thread(discord.ChannelType.news_thread))
     assert not is_public_thread(thread(discord.ChannelType.private_thread))
     assert not is_public_thread(_open()) and not is_public_thread(None)
+
+
+def _team_marked(
+    name: str, extra_guests: int, *, mark: bool, private_thread: bool = False
+) -> tuple[Any, tuple[str, ...]]:
+    """A guest room (the outsider 30 plus `extra_guests` more) and the channel to ask about."""
+    overwrites = fake.internal_only()
+    for user_id in (30, *range(31, 31 + extra_guests)):
+        overwrites[fake.target(discord.User, user_id)] = discord.PermissionOverwrite(
+            view_channel=True
+        )
+    room = fake.channel(2, name, overwrites)
+    threads = [fake.thread(12, 2, private=True)] if private_thread else []
+    server = fake.guild(channels=[room], threads=threads)
+    server.members.extend(fake.member(31 + n, []) for n in range(extra_guests))
+    return (threads[0] if private_thread else room), ("2",) if mark else ()
+
+
+@pytest.mark.parametrize(
+    ("guests", "count"), [(0, 1), (2, 3)], ids=["one person", "several people"]
+)
+def test_a_marked_room_counts_its_outsiders_as_team_and_says_how_many(
+    guests: int, count: int
+) -> None:
+    channel, marked = _team_marked("guest", guests, mark=True)
+
+    result = channel_outsiders(channel, INTERNAL, TEAM, marked)
+
+    assert result.outsiders_can_view is False and result.team_channel
+    assert result.note == team_channel_note(count)
+    assert (result.note or "").startswith("1 person" if count == 1 else f"{count} people")
+
+
+@pytest.mark.parametrize(
+    ("name", "mark", "private_thread"),
+    [
+        ("guest", False, False),
+        ("client-acme", True, False),
+        ("guest", True, True),
+    ],
+    ids=["unmarked", "client name", "private thread under a marked room"],
+)
+def test_an_unmarked_client_named_or_private_thread_room_keeps_the_warning(
+    name: str, mark: bool, private_thread: bool
+) -> None:
+    channel, marked = _team_marked(name, 0, mark=mark, private_thread=private_thread)
+
+    result = channel_outsiders(channel, INTERNAL, TEAM, marked)
+
+    assert result.outsiders_can_view is True and not result.team_channel

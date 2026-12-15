@@ -704,7 +704,8 @@ def make_fake_memory_store_handler(
     """Stateful fake for /v1/memory_stores endpoints.
 
     Raises NotHandled for non-memory paths — compose with other handlers via
-    combine_handlers. Covers: store create/retrieve/archive/delete, memory
+    combine_handlers. Covers: store create/retrieve/update/archive/delete
+    (an update's metadata is a patch: a null value removes the key), memory
     create/list/retrieve/update/delete (update honours a content_sha256
     precondition). Versions endpoints are out of scope.
 
@@ -824,6 +825,24 @@ def make_fake_memory_store_handler(
             store = st.stores.get(sid)
             if store is None:
                 return not_found_response("no such store")
+            return httpx.Response(200, json=store)
+
+        if m and method == "POST":
+            sid = m.group("sid")
+            store = st.stores.get(sid)
+            if store is None:
+                return not_found_response("no such store")
+            body = json_body(request)
+            # Metadata is a patch: a key sent as null is removed.
+            metadata: dict[str, Any] = {
+                **(store.get("metadata") or {}),
+                **(body.pop("metadata", None) or {}),
+            }
+            store["metadata"] = {key: value for key, value in metadata.items() if value is not None}
+            store.update(
+                {key: body[key] for key in ("name", "description") if key in body},
+                updated_at=datetime.now(UTC).isoformat(),
+            )
             return httpx.Response(200, json=store)
 
         raise NotHandled

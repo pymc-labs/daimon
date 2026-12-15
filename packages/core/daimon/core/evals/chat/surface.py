@@ -14,7 +14,6 @@ from daimon.core.evals.chat.events import ChatLog, confirmation_card
 from daimon.core.evals.chat.previews import confirmation_payloads, message_payloads
 from daimon.core.evals.chat.script import ScriptPlayer, Seen
 from daimon.core.evals.format import BlobRef, Output
-from daimon.core.monitoring import MonitoringNotice
 from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, ReconnectReason
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 
@@ -64,10 +63,6 @@ class EvalSurfaceLifecycle:
     async def on_acknowledgment(self, phase: Acknowledgment) -> None:
         kind = "reaction_add" if phase == "accepted" else "reaction_remove"
         self.chat.add(kind, emoji="👀", message_id=self.reply_to)
-
-    async def on_monitoring_notice(self, notice: MonitoringNotice) -> bool:
-        self.chat.add("notice", text=notice.text, format="plain")
-        return True
 
     async def confirm(self, prompt: ConfirmationPrompt) -> ConfirmationAnswer:
         """The confirmation hook: the card goes to the chat and the script presses it."""

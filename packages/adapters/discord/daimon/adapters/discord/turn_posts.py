@@ -18,9 +18,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from daimon.adapters.discord.lifecycle import SendFn
+from daimon.adapters.discord.lifecycle import SENDING_ROLE, SendFn
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.channel_tidy import record_turn_post
+from daimon.core.stores.agent_posts import PostRole
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import discord
@@ -40,8 +41,16 @@ class TurnPostRecorder:
     requester_id: int
 
     async def message(
-        self, thread: discord.Thread, sent: discord.Message, *, turn_card_intent_id: uuid.UUID
+        self,
+        thread: discord.Thread,
+        sent: discord.Message,
+        *,
+        turn_card_intent_id: uuid.UUID,
+        role: PostRole | None = None,
     ) -> None:
+        """Record one message of the turn. `role` says what it is (status card, answer,
+        notice); a message sent without one is recorded unlabelled, and the tidy tools
+        then treat it as one message, never as its whole reply."""
         await record_turn_post(
             self.sessionmaker,
             tenant_id=self.tenant_id,
@@ -53,6 +62,7 @@ class TurnPostRecorder:
             source="turn",
             turn_card_intent_id=turn_card_intent_id,
             parent_channel_id=str(thread.parent_id),
+            role=role,
         )
 
     async def opened_thread(self, thread: discord.Thread) -> None:
@@ -74,14 +84,16 @@ class TurnPostRecorder:
         turn_card_intent_id: uuid.UUID,
         transport: DiscordPostTransport | None = None,
     ) -> SendFn:
-        """`thread.send` that records each message it sends for this turn."""
+        """`thread.send` that records each message it sends for this turn, with the role
+        the lifecycle sends it as (`SENDING_ROLE`)."""
 
         async def send(*args: Any, **kwargs: Any) -> discord.Message:  # noqa: ANN401
+            role = SENDING_ROLE.get()
             if transport is not None:
                 sent = await transport.send(*args, **kwargs)
             else:
                 sent = await thread.send(*args, **kwargs)
-            await self.message(thread, sent, turn_card_intent_id=turn_card_intent_id)
+            await self.message(thread, sent, turn_card_intent_id=turn_card_intent_id, role=role)
             return sent
 
         return send

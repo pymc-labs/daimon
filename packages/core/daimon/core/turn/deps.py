@@ -117,6 +117,9 @@ class TurnDeps:
     # Native MA client remains during the rollout; ancillary Messages calls
     # have a separate injection point and never go through Events/Sessions.
     messages: AsyncAnthropic | None = None
+    # The previous Anthropic workspace's client (`daimon.core.legacy_workspace`):
+    # reads a dead session's transcript the current key cannot find. Never runs a turn.
+    legacy_anthropic: AsyncAnthropic | None = None
     backend: ManagedAgents | None = None
     backend_session_ref: Callable[[str, Scope], ResourceRef] | None = None
     # `DAIMON_TURN__CHANNEL_BACKENDS`: admission reads channel backend configuration.
@@ -138,6 +141,10 @@ class TurnDeps:
     openai_daily_model_cap_usd: Decimal | None = None
     # `DAIMON_BILLING__GEMINI_DAILY_MODEL_CAP_USD`, the same cap for Gemini models.
     gemini_daily_model_cap_usd: Decimal | None = None
+    # `DAIMON_CHANNEL_OPENAI_PROJECT`: the project every call on the deployment's OpenAI
+    # key names, and where its code defaults file their records (`runtime_defaults`).
+    # None: the key's default project, under the fixed label, as before.
+    openai_project: str | None = None
     # `DAIMON_PROVIDER_DAILY_CEILING_USD__*`: each provider's daily spend across every
     # tenant. None (a bundle built by hand) checks nothing.
     provider_ceiling: ProviderCeiling | None = None
@@ -193,6 +200,12 @@ def _github_mcp_router(settings: Settings) -> bool:
     return getattr(github, "mcp_router", False) is True
 
 
+def _openai_project(settings: Settings) -> str | None:
+    """`DAIMON_CHANNEL_OPENAI_PROJECT`; tolerate settings mocks in adapter tests."""
+    project: object = getattr(settings, "channel_openai_project", None)
+    return project if isinstance(project, str) else None
+
+
 def build_turn_deps(
     settings: Settings,
     anthropic: AsyncAnthropic,
@@ -201,6 +214,7 @@ def build_turn_deps(
     deployment_default: DeploymentDefault,
     resolver_cache: ResolverCache,
     billing_config: BillingConfig | None,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> TurnDeps:
     """Derive `TurnDeps` from `settings`, once per adapter runtime."""
     turn_settings = cast(object, settings.turn)
@@ -220,6 +234,7 @@ def build_turn_deps(
         settings=settings if isinstance(cast(object, settings), Settings) else None,
         anthropic=anthropic,
         messages=anthropic,
+        legacy_anthropic=legacy_anthropic,
         turn_runtime_factory=build_channel_runtime,
         channel_backends=(
             turn_settings.channel_backends if isinstance(turn_settings, TurnSettings) else False
@@ -253,6 +268,7 @@ def build_turn_deps(
         preparation_gate=PreparationGate(_preparation_limit(settings)),
         openai_daily_model_cap_usd=settings.billing.openai_daily_model_cap_usd,
         gemini_daily_model_cap_usd=settings.billing.gemini_daily_model_cap_usd,
+        openai_project=_openai_project(settings),
         provider_ceiling=ProviderCeiling(settings.provider_daily_ceiling_usd.model_dump()),
         turn_context=(
             build_turn_context_fetch(

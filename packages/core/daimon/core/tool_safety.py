@@ -53,10 +53,14 @@ and keep their own copy and I/O.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast, get_args
 
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
+from daimon.core.integration_registry import CONFIRMED as CONFIRMED_INTEGRATION_TOOLS
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
+from daimon.core.own_tools import candidate_old_names
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
@@ -66,8 +70,10 @@ __all__ = [
     "COMPUTE_APPROVAL_TOOLS",
     "CONFIRMED_DAIMON_TOOLS",
     "REACH_APPROVAL_TOOLS",
+    "DELETE_APPROVAL_TOOLS",
     "RENAMED_DAIMON_TOOLS",
     "WATCH_APPROVAL_TOOLS",
+    "INTEGRATION_CONFIRMED_TOOLS",
     "WATCH_CONFIRMED_TOOLS",
     "DAIMON_SERVER_NAME",
     "OPEN_TOOL_SAFETY",
@@ -92,7 +98,9 @@ __all__ = [
     "has_confirmation_gate",
     "gate_protected_tool",
     "heal_reserved_server",
-    "needs_annotations",
+    "SessionAnnotationLookup",
+    "WITHHELD_ANNOTATIONS",
+    "annotation_use",
     "proxy_refusal",
     "unwrap_daimon_call",
     "session_tools_for_policy",
@@ -141,6 +149,9 @@ VerdictReason = Literal[
     #: A confirmed write in a run nobody watches, whose owner the agent-chat rule counts as
     #: present (`owner_tools`), after every deny and ask rule had its say.
     "agent_chat_owner",
+    #: A built-in integration's confirmed write in a routine whose approval at its revision
+    #: covers it (`daimon.core.routine_approval`), after every deny and ask rule.
+    "routine_approved",
 ]
 
 
@@ -227,10 +238,14 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     "request_channel_pin_clear": "preview_digest",
     # The card itself is the point: every call asks.
     "approve_reach": "threads",
+    # Nothing brings a deleted post back: every call names it, so every call asks.
+    "delete_post": "message",
     # Every call names its action, so every call asks.
     "microsoft_send": "action",
     # Every call names its method; asks only with tool safety on.
     "microsoft_write": "method",
+    # A built-in integration's writes that ask, as its row says.
+    **CONFIRMED_INTEGRATION_TOOLS,
 }
 
 
@@ -284,8 +299,15 @@ COMPUTE_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
 APPROVAL_SKIPPABLE_TOOLS: Final[frozenset[str]] = WATCH_APPROVAL_TOOLS | COMPUTE_APPROVAL_TOOLS
 
 
+#: The built-in integrations' writes that wait for a press (`integration_registry`). Every
+#: session asks on them; a routine runs one only under its approval (`routine_approval`).
+INTEGRATION_CONFIRMED_TOOLS: Final[frozenset[str]] = frozenset(CONFIRMED_INTEGRATION_TOOLS)
+
 #: Asked on every turn: the requester approves a reach over the budget (`daimon.core.outbound`).
 REACH_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"approve_reach"})
+
+#: Asked on every turn, whatever tool safety says: a deleted post cannot be brought back.
+DELETE_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"delete_post"})
 
 
 def confirmation_gated_tools() -> frozenset[str]:
@@ -375,7 +397,7 @@ def _session_confirmed_tools(
 #: A session that asks before publishing waits for the card on each, and an
 #: unattended run is refused them.
 PUBLISH_TOOLS: Final[frozenset[str]] = frozenset(
-    {"publish_report", "create_notebook_upload_url", "create_attachment_upload_url"}
+    {"publish_report", "create_notebook_upload_url", "create_attachment_upload_url", "publish"}
 )
 
 #: Daimon's tools a session can hold on `always_ask` by their own name.
@@ -583,6 +605,60 @@ class ToolAnnotations(BaseModel):
     destructive_hint: bool | None = None
 
 
+@dataclass(frozen=True)
+class SessionAnnotationLookup:
+    """A session's annotation lookup, with the attached servers it answers for.
+
+    `daimon.core.mcp_tool_annotations.mcp_annotation_lookup` builds it: `servers` are
+    the attached names the operator's list `trusted` covers for this session, where a
+    server attached at the deployment's identity relay counts by the relay entry its URL
+    names and any other by its attached name. A decider asks it only about `servers`
+    (`annotation_use`), and reads no hints from anything that is not one of these.
+
+    `entries` names that relay entry for each server trusted through one. Pins and
+    denials are matched by the attached name everywhere; one keyed by the entry's name
+    only stops that tool's read-only hint from counting (`annotation_use`).
+
+    `unlisted` answers, for an attached server the operator listed that this session
+    does not read, whether the read made before trust went by relay entry could have got
+    its list (`mcp_annotation_lookup` states the rule): then its tools are writes; if it
+    could not, they are judged by name, as they always were. `read` applies the same
+    rule itself when a reader other than that old one gives it no hint for a tool.
+    """
+
+    servers: frozenset[str]
+    trusted: frozenset[str]
+    read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]] = field(repr=False)
+    entries: Mapping[str, str] = field(default_factory=dict[str, str])
+    unlisted: Callable[[str], Awaitable[bool]] | None = field(default=None, repr=False)
+
+    async def __call__(self, call: ToolCall) -> ToolAnnotations | None:
+        return await self.read(call)
+
+    async def could_have_read(self, server_name: str) -> bool:
+        """Whether, before trust went by relay entry, a hint could have been read from
+        the listed server attached as `server_name`; True when that cannot be told."""
+        if self.unlisted is None:
+            return True
+        try:
+            return await self.unlisted(server_name)
+        except Exception:  # boundary: what cannot be told is "it could"
+            return True
+
+    @classmethod
+    def by_attached_name(
+        cls,
+        trusted: Iterable[str],
+        read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]],
+    ) -> SessionAnnotationLookup:
+        """A lookup that answers for the attached names `trusted`, with no relay in the
+        picture. For tests and for a caller that has itself decided which attached
+        servers count; production lookups come from `mcp_annotation_lookup`, which knows
+        the deployment's relay entries."""
+        names = frozenset(trusted)
+        return cls(servers=names, trusted=names, read=read)
+
+
 class ToolSafetyPolicy(BaseModel):
     """What the operator decided about attached tools.
 
@@ -638,15 +714,44 @@ class ToolSafetyPolicy(BaseModel):
             "true or readOnlyHint false as a write; each such auto-allow is logged. An "
             "effects pin or a denied entry still wins. An unlisted server's annotations are "
             "never read, so its tools are classified by name. Empty (the default) reads none. "
-            "Trust is by server name across every agent in the deployment: any agent that "
-            "attaches a server with a listed name has its hints counted, so list only names "
-            "you control. Names are matched exactly; there is no '*' wildcard."
+            "A server attached at Daimon's own identity relay counts when the list names its "
+            "entry in DAIMON_MCP_IDENTITY__SERVERS, the name its URL ends with, whatever name "
+            "an agent attached it under, where that entry allows the workspace and agent; a "
+            "listed name attached at the relay URL of an entry that is not listed does not "
+            "count. Effects and denied entries are matched by the attached name; one keyed by "
+            "such a server's entry name only stops that tool's read-only annotation from "
+            "counting. "
+            "Relay entries are listed in chat turns, wakes, routines, workflow agent "
+            "steps and agent chat, a signed one through the relay as the turn itself and only "
+            "on Managed Agents sessions; daimon run, checkpoints and long jobs list none. A "
+            "signed entry's list fails past 3 seconds. A direct server, or an entry attached "
+            "under its own name, whose list fails or names no annotation for a tool leaves "
+            "the name to decide. "
+            "An entry's name counts only through that entry's relay URL: a server attached "
+            "anywhere else under it is not listed, nor is any server under it where "
+            "DAIMON_MCP__PUBLIC_URL is unset. Where a listed name's annotations are not read "
+            "for such a reason, a signed entry has no session credential, or an entry attached "
+            "under another listed name gives no annotation for a tool, or one that a pin or "
+            "denied entry under the entry's name sets aside, the tool without an "
+            "effects pin is a write if the server's list could be read by that name before: "
+            "at any URL that is not this deployment's relay, or at a relay URL the agent has "
+            "a stored credential for. Otherwise it is classified by name. So the only tool "
+            "that runs where it asked before is one a listed, allowed relay entry marks "
+            "read-only, with no effects pin or denied entry for it under either name. "
+            "Any other server counts by the name it is attached under, across every agent in "
+            "the deployment: any agent that attaches a server under a listed name has its hints "
+            "counted, so list only names you control. Agent rules always use the attached "
+            "name. Names are matched exactly; there is no '*' wildcard."
         ),
     )
     denied: tuple[str, ...] = Field(
         default=(),
         description=(
-            'Servers or server/tool pairs that are always refused, e.g. ["hubspot/delete_deal"].'
+            'Servers or server/tool pairs that are always refused, e.g. ["hubspot/delete_deal"]. '
+            "One of Daimon's own tools is daimon-mcp/<tool>: it is refused for every caller, "
+            "an operator token included, with tool safety on or off, and a call a person "
+            "already approved on a card does not run. Another server's entry needs tool "
+            "safety on."
         ),
     )
     unattended_writes: tuple[str, ...] = Field(
@@ -675,13 +780,24 @@ class ToolSafetyPolicy(BaseModel):
 OPEN_TOOL_SAFETY: Final[ToolSafetyPolicy] = ToolSafetyPolicy()
 
 
+def is_daimon_server(server_name: str) -> bool:
+    """Daimon's own server or its in-process actions: neither is a connection."""
+    return server_name in (DAIMON_SERVER_NAME, DAIMON_ACTIONS_SERVER)
+
+
 def get_mcp_server_name_rejection(server_name: str) -> str | None:
-    """Return the rejection reason when ``server_name`` holds ``/``, else None.
+    """Return the rejection reason when ``server_name`` holds ``/`` or is the name reserved
+    for Daimon actions, else None.
 
     Tool keys are ``server/tool``, so a server named ``linear/bridge`` would
     stand for tools on ``linear``: its rules, operator keys and unattended
     allowlists could reach the wrong server. Pure; the caller surfaces it.
     """
+    if server_name == DAIMON_ACTIONS_SERVER:
+        return (
+            f"'{DAIMON_ACTIONS_SERVER}' is reserved for Daimon's own workflow actions. "
+            "Pick a different server name."
+        )
     if SERVER_SEPARATOR in server_name:
         return (
             f"Connection names cannot contain '{SERVER_SEPARATOR}' ('{server_name}'): it "
@@ -730,6 +846,38 @@ def _listed(keys: tuple[str, ...], *, server_name: str, tool_name: str) -> bool:
     return f"{server_name}/{tool_name}" in keys or server_name in keys
 
 
+def operator_denied_key(
+    policy: ToolSafetyPolicy,
+    *,
+    server_name: str,
+    tool_name: str,
+    arguments: Mapping[str, object] | None = None,
+    own: bool = False,
+) -> str | None:
+    """The key the operator's deny list (`denied`) refuses this call under, or `None`.
+
+    The one reading of the list for a call about to run: the decider, Daimon's own
+    server and an approved card's run all ask here. With `own` (one of Daimon's tools)
+    a deny on an older tool refuses the newer tool's call that stands for it, as an
+    agent rule does. It does not read `enabled`: a caller that enforces the list with
+    tool safety off (Daimon's own tools, always) asks here all the same.
+    """
+    olds = sorted(candidate_old_names(tool_name, arguments)) if own else []
+    for name in (tool_name, *olds):
+        if _listed(policy.denied, server_name=server_name, tool_name=name):
+            return f"{server_name}/{name}"
+    return None
+
+
+#: Audit reason for a call the operator's deny list refused at Daimon's own server.
+OPERATOR_DENIAL_REASON: Final = "operator_tool_deny"
+
+
+def operator_refusal(key: str) -> str:
+    """What the model is told when the operator's deny list refuses `key`."""
+    return f"Refused: an admin does not allow {key}. Do not retry it."
+
+
 def _name_says_read(tool_name: str) -> bool:
     """True only for a name that plainly reads: its leading verb is a read
     verb, and nothing else in it writes or chains another action.
@@ -773,6 +921,10 @@ def classify_tool(
     `read_only_hint=False` makes a write, only `read_only_hint=True` without a
     destructive hint makes a read, and a missing hint leaves the name to decide.
     """
+    if server_name == DAIMON_ACTIONS_SERVER:
+        # A Daimon action says what it does; one Daimon does not know writes.
+        action = daimon_action(server_name, tool_name)
+        return action.effect if action is not None else "write"
     override = _keyed(policy.effects, server_name=server_name, tool_name=tool_name)
     if override is not None:
         return override
@@ -788,27 +940,72 @@ def _gated(server_name: str | None, trusted_servers: frozenset[str]) -> bool:
     return server_name is not None and server_name not in trusted_servers
 
 
-def needs_annotations(
-    policy: ToolSafetyPolicy, call: ToolCall, *, trusted_servers: frozenset[str] = frozenset()
-) -> bool:
-    """Whether `decide_tool_call` would read `call`'s annotations: policy on, a
-    gated server the operator trusts for annotations (`trusted_annotations`),
-    and no operator `effects` override or `denied` entry for it.
+AnnotationUse = Literal["none", "read", "tighten", "withheld", "unread"]
+
+
+def annotation_use(
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    *,
+    trusted_servers: frozenset[str] = frozenset(),
+    lookup: SessionAnnotationLookup | None,
+) -> AnnotationUse:
+    """What `call`'s own annotations may do to its verdict.
+
+    `none`: they cannot matter. The policy is off, the server is not gated, an operator
+    `effects` override or `denied` entry under the attached name decides it, or nobody
+    trusts the server.
+
+    `read`: the server is trusted and nothing pins the tool, so its hint decides. Which
+    server is trusted is the session `lookup`'s answer, made from this policy's own list
+    (`mcp_tool_annotations.annotation_source`: a relay server by the entry its URL
+    names, any other by its attached name).
+
+    `tighten`: the server is trusted through a relay entry, and a pin or a denial is
+    keyed by that entry's name. Pins and denials are matched by the attached name alone
+    (`classify_tool`, `decide_tool_call`), so that key classifies nothing; it only stops
+    a read-only hint from counting. A hint that says the tool writes still does. A hint
+    set aside this way leaves a server listed by its attached name to the `unread` rule.
+
+    `withheld`: the operator's list names this attached server and there is no session
+    lookup made from that list to say more. A hint could have said the tool writes, and
+    none is read, so the tool is a write unless a pin says otherwise.
+
+    `unread`: the operator's list names this attached server and the session does not
+    read it: a relay entry's name attached elsewhere, an entry this path cannot list, no
+    relay context. The caller asks the lookup whether a hint could ever have been read
+    from it (`SessionAnnotationLookup.could_have_read`): then the tool is a write, as
+    for `withheld`; if not, the name decides as it always did. Taking a hint's trust
+    away never lets a tool run that the hint would have held back.
 
     Mirrors the guards in `decide_tool_call` before its `classify_tool` call
     (`policy.enabled`, a server, `_gated`) and the override check at the top of
-    `classify_tool`; a change to either must change this too, or a decider
-    skips a read that would have mattered (the name then decides, which only
-    ever asks more).
+    `classify_tool`; a change to either must change this too.
     """
-    return (
-        policy.enabled
-        and call.server_name is not None
-        and _gated(call.server_name, trusted_servers)
-        and call.server_name in policy.trusted_annotations
-        and _keyed(policy.effects, server_name=call.server_name, tool_name=call.tool_name) is None
-        and not _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name)
-    )
+    name = call.server_name
+    if (
+        not policy.enabled
+        or name is None
+        or not _gated(name, trusted_servers)
+        or _keyed(policy.effects, server_name=name, tool_name=call.tool_name) is not None
+        or _listed(policy.denied, server_name=name, tool_name=call.tool_name)
+    ):
+        return "none"
+    if lookup is None or lookup.trusted != frozenset(policy.trusted_annotations):
+        return "withheld" if name in policy.trusted_annotations else "none"
+    if name not in lookup.servers:
+        return "unread" if name in policy.trusted_annotations else "none"
+    entry = lookup.entries.get(name)
+    if entry is not None and (
+        _keyed(policy.effects, server_name=entry, tool_name=call.tool_name) is not None
+        or _listed(policy.denied, server_name=entry, tool_name=call.tool_name)
+    ):
+        return "tighten"
+    return "read"
+
+
+#: What a tool is taken for when a hint that might have called it a write was not read.
+WITHHELD_ANNOTATIONS: Final = ToolAnnotations(read_only_hint=False)
 
 
 def _confirmed_daimon_write(
@@ -946,6 +1143,7 @@ def decide_tool_call(
     confirmed_tools: frozenset[str] = frozenset(),
     agent_rule: ResolvedAgentToolRule | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approved: bool = False,
 ) -> ToolVerdict:
     """Provider permission can tighten a host verdict, never grant consent."""
     verdict = _decide_tool_call(
@@ -957,6 +1155,7 @@ def decide_tool_call(
         confirmed_tools=confirmed_tools,
         agent_rule=agent_rule,
         owner_tools=owner_tools,
+        routine_approved=routine_approved,
     )
     if call.permission == "deny":
         return ToolVerdict(outcome="deny", effect=verdict.effect, reason="agent_rule_deny")
@@ -985,6 +1184,7 @@ def _decide_tool_call(
     confirmed_tools: frozenset[str] = frozenset(),
     agent_rule: ResolvedAgentToolRule | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approved: bool = False,
 ) -> ToolVerdict:
     """Decide one blocked call.
 
@@ -999,15 +1199,33 @@ def _decide_tool_call(
     `call` is the tool itself: a daimon `call_tool` proxy call is unwrapped
     first (`unwrap_daimon_call`). With `agent_rules` on, an `agent_rule` on a
     trusted call is read like a third party's, except that it can only tighten
-    what daimon already enforces: `deny` wins over the fixed gates (not over an
-    operator deny of a confirmed write), `ask` pauses a tool that would
-    otherwise run, and `allow`, or no rule, leaves the fixed gates as they are.
+    what daimon already enforces: `deny` wins over the fixed gates, `ask` pauses a
+    tool that would otherwise run, and `allow`, or no rule, leaves the fixed gates as
+    they are. The operator's deny list comes before all of it, for every daimon tool:
+    a publish tool and a tool with no confirming field included.
 
     `owner_tools` are daimon's own confirmed tools whose owner a verified rule counts as
     present in a run nobody watches (`compute_sessions.agent_chat_owner`). Such a call is
     decided by `_owner_verdict`, with the policy on or off.
+
+    `routine_approved` says a routine's approval at its revision covers the call
+    (`daimon.core.routine_approval`). It counts only for a built-in integration's confirmed
+    write in a run nobody watches, which `_owner_verdict` then decides as for an owner.
     """
     trusted = call.server_name is not None and call.server_name in trusted_servers
+    if (
+        trusted
+        and call.server_name is not None
+        and operator_denied_key(
+            policy,
+            server_name=call.server_name,
+            tool_name=call.tool_name,
+            arguments=call.input,
+            own=True,
+        )
+        is not None
+    ):
+        return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
     if (
         not attended
         and trusted
@@ -1017,16 +1235,22 @@ def _decide_tool_call(
         )
     ):
         return _owner_verdict(policy, call, agent_rule)
+    if (
+        not attended
+        and routine_approved
+        and trusted
+        and call.tool_name in CONFIRMED_INTEGRATION_TOOLS
+        and _confirmed_daimon_write(
+            call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
+        )
+    ):
+        return _owner_verdict(policy, call, agent_rule, allowed="routine_approved")
     trusted_rule = agent_rule if trusted and policy.enabled and policy.agent_rules else None
     if trusted_rule is not None and trusted_rule.rule == "deny":
         confirmed = _confirmed_daimon_write(
             call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
         )
         assert call.server_name is not None
-        if confirmed and _listed(
-            policy.denied, server_name=call.server_name, tool_name=call.tool_name
-        ):
-            return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
         return ToolVerdict(
             outcome="deny",
             effect="write"
@@ -1125,20 +1349,22 @@ def _decide_tool_call(
 
 
 def _owner_verdict(
-    policy: ToolSafetyPolicy, call: ToolCall, agent_rule: ResolvedAgentToolRule | None
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    agent_rule: ResolvedAgentToolRule | None,
+    *,
+    allowed: VerdictReason = "agent_chat_owner",
 ) -> ToolVerdict:
     """A confirmed write in a run nobody watches whose owner a verified rule counts as
     present (`owner_tools`), with the policy on or off. It stays a write through every
-    check: an operator deny wins, an agent rule's deny wins, and an agent rule that asks
-    refuses, as nobody can answer. Only what is left runs."""
-    assert call.server_name is not None
-    if _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name):
-        return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
+    check: an agent rule's deny wins, and an agent rule that asks refuses, as nobody can
+    answer. Only what is left runs. The operator's deny was read before this
+    (`_decide_tool_call`)."""
     if agent_rule is not None and agent_rule.rule == "deny":
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_deny")
     if agent_rule is not None and agent_rule.rule == "ask":
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_ask")
-    return ToolVerdict(outcome="allow", effect="write", reason="agent_chat_owner")
+    return ToolVerdict(outcome="allow", effect="write", reason=allowed)
 
 
 def toolset_permission_policy(

@@ -111,7 +111,7 @@ left by SIGKILL or host loss while protecting other QA workers' allocations.
 `wait_done` execute through the Discord backend. `thread_reply` accepts `mention: true` and `reply_to: turnN.chunkM`; a false or
 omitted `mention` posts without a mention. Reply references must resolve to an
 observed message in an owned conversation. A combined file and reply reference
-currently returns PENDING because the reused uploader cannot encode that reference. `burst` verifies the channel model once before its scheduled posts and starts a concurrent read-only watcher immediately after each trigger. Each post is scheduled from the burst start, so probes and earlier turns cannot delay later triggers. Watchers finish before channel cleanup. Message creation timestamps (or snowflakes) measure first visibility; edits measure reused cards. Timing evidence and observed `agent_subtext_headers` are retained per turn. Channel text checks read bounded bot-only history across owned channels and threads after the `since_turn` terminal answer, excluding that turn’s messages; incomplete history or empty absence evidence is PENDING. Text patterns match each content/embed component independently with `re.MULTILINE` (anchored answer patterns full-match after stripping a recorded leading QA agent subtext header), so anchored answers are not concatenated with footers. `burst` posts mentions in the latest observed
+currently returns PENDING because the reused uploader cannot encode that reference. `burst` verifies the channel model once before its scheduled posts and starts a concurrent read-only watcher immediately after each trigger. Each post is scheduled from the burst start, so probes and earlier turns cannot delay later triggers. Watchers finish before channel cleanup. Message creation timestamps (or snowflakes) measure first visibility; edits measure reused cards. Timing evidence and observed `agent_subtext_headers` are retained per turn. Channel text checks read bounded bot-only history across owned channels and threads after the `since_turn` terminal answer, excluding that turn’s messages; incomplete history or empty absence evidence is PENDING. Text patterns match each content/embed/V2-card component independently with `re.MULTILINE` (anchored answer patterns full-match after stripping a recorded leading QA agent subtext header), so anchored answers are not concatenated with footers; an answer's last `-# ` summary line is its own component, as an embed footer was. `burst` posts mentions in the latest observed
 thread, or the owned parent if there is no thread. Each trigger receives an index;
 queued triggers can share a composite answer. Fingerprints exclude previous turns'
 unchanged messages from follow-up evidence. The collector settles after terminal
@@ -147,7 +147,7 @@ until the in-process staging hook exists. No unsupported capability passes.
 The original Discord assertion kinds are implemented: response and terminal
 latency, thread location/reuse, observed progress, blank messages, parent-channel
 posts, silent drops, regex presence and
-absence over content and all embed text, settled cards, reactions, attachment
+absence over content, all embed text and V2 card text, settled cards, reactions, attachment
 counts/uniqueness, scoped logs, read-only SQL, and the fixed Haiku judge.
 Running cards are fetched directly on every poll. Result `card_history` retains
 each immutable message snapshot, including its footer/timer, edit timestamp,
@@ -199,7 +199,8 @@ Headless context interpolation is unsupported and returns PENDING.
 
 FULL-tier `message_count` counts unique turn messages, excluding thread starters.
 `fences_balanced` checks each independently rendered content/embed component.
-`footer_on_last_message` requires the sole cost footer on the final message,
+`footer_on_last_message` requires the sole cost footer (an embed footer or the
+content's last `-# ` summary line) on the final message,
 ordered by Discord snowflake; a file-only post cannot carry the answer's footer.
 `Turn.settled` records terminal stability separately from the bounded end time,
 which is also recorded on a timeout. An unsettled observation cannot prove a
@@ -381,7 +382,8 @@ tenant-credit tokens are refused even behind wrappers or global options.
 require complete, read-only staging billing evidence. The settled turn's exact
 `usage_refs` identify per-request usage rows and ledger debit idempotency keys;
 foreign, missing or duplicate rows remain PENDING. The footer check parses only
-embed footer `$X used`, separately from `$X left`, and applies the declared
+the summary (an embed footer or the answer's last `-# ` line) `$X used`,
+separately from `$X left`, and applies the declared
 absolute tolerance. `<$0.001` is an interval, never a rounded scalar.
 
 `staging.billing_probe` is a read-only argv hook receiving `{env: staging,
@@ -446,17 +448,19 @@ without a matching early progress message FAILs. Tenant-cap mutation still needs
 an explicitly configured isolated QA operator hook.
 
 Progress text includes nested Discord V2 type-10 text displays. A component-only
-card whose running/terminal state the driver cannot identify is retained as
-`component_state_unknown`; it can only produce PENDING, never a false progress
+card whose running/terminal state the driver cannot identify (no V2 flag, or the
+driver reads it as `empty`) is retained as `component_state_unknown`; it can only produce PENDING, never a false progress
 PASS or FAIL.
 
 `card_text_now` reads legacy message/embed copy and nested Discord V2 type-10
 text displays from refreshed messages. Unreadable current messages are PENDING
 for both presence and absence checks; button labels do not count as card copy.
 Observer fingerprints include components so component-only edits remain visible.
-This card-only extraction does not add component footer text to answer matching:
-anchored answers still match the whole content after removing only a recorded
-QA-agent subtext header.
+Text matching reads a V2-flagged card's displays as an old card's embed text;
+components on a classic message are never answer text. Anchored answers still
+match the whole content after removing a recorded QA-agent subtext header and
+the trailing `-# ` summary line. A V2 card titled `### Daimon restarted before
+this request finished.` counts as a restart card, as the old embed did.
 
 ## Teams persona driver
 

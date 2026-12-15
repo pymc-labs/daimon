@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import structlog
+from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.untrusted import render_untrusted
 from mux.profiles import MANAGED_AGENTS
 from mux.profiles.selfhosted import LOOP
@@ -75,6 +76,9 @@ OFF_TEXT: Final[str] = "This card can't be used right now. Ask again later."
 ADMIN_TEXT: Final[str] = "Only an admin or an owner can approve this. Ask an admin or an owner."
 CRASHED_TEXT: Final[str] = "This may have run. Check before asking again."
 NOT_RUN_TEXT: Final[str] = "This didn't run. Ask again to retry."
+TURNED_OFF_TEXT: Final[str] = (
+    "This action is turned off. Nothing ran. Ask whoever runs Daimon for help."
+)
 FOOTER: Final[str] = "Only {requester} can approve. Expires {expires}."
 WAKE_SEED: Final[str] = (
     "Approved on the card. Tell the person what happened, from the result above."
@@ -180,8 +184,11 @@ async def post_call_card(
         message_id = await post(requested_call_card(row))
     except Exception as exc:
         # Any post failure (permissions, size, network, an eval caller) leaves no pressable
-        # card, so the record must not wait on one. One line: a refused ask is routine.
-        log.warning("host_call.post_failed", card_id=str(row.id), error=str(exc)[:200])
+        # card, so the record must not wait on one. An eval's refused ask is routine.
+        if is_eval_tenant(row.tenant_id):
+            log.warning("host_call.post_failed", card_id=str(row.id), error=str(exc)[:200])
+        else:
+            log.exception("host_call.post_failed", card_id=str(row.id))
         async with sessionmaker.begin() as session:
             await cards.cancel(
                 session, tenant_id=row.tenant_id, card_id=row.id, outcome=NOT_RUN_TEXT

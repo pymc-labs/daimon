@@ -17,7 +17,7 @@ from daimon.core.support_channel_check import (
     teams_check,
 )
 
-_ALL = DISCORD_VIEW_CHANNEL | DISCORD_SEND_MESSAGES | DISCORD_EMBED_LINKS
+_ALL = DISCORD_VIEW_CHANNEL | DISCORD_SEND_MESSAGES
 
 
 @pytest.mark.parametrize(
@@ -26,12 +26,12 @@ _ALL = DISCORD_VIEW_CHANNEL | DISCORD_SEND_MESSAGES | DISCORD_EMBED_LINKS
         (_ALL, None),
         (DISCORD_ADMINISTRATOR, None),
         (DISCORD_VIEW_CHANNEL | DISCORD_EMBED_LINKS, "Give Daimon Send Messages in #ask."),
-        (DISCORD_VIEW_CHANNEL | DISCORD_SEND_MESSAGES, "Give Daimon Embed Links in #ask."),
-        (DISCORD_VIEW_CHANNEL, "Give Daimon Send Messages and Embed Links in #ask."),
-        (0, "Give Daimon View Channel, Send Messages and Embed Links in #ask."),
+        (DISCORD_VIEW_CHANNEL, "Give Daimon Send Messages in #ask."),
+        (DISCORD_EMBED_LINKS, "Give Daimon View Channel and Send Messages in #ask."),
+        (0, "Give Daimon View Channel and Send Messages in #ask."),
     ],
 )
-def test_discord_needs_view_send_and_embed_and_names_what_is_missing(
+def test_discord_needs_view_and_send_and_names_what_is_missing(
     bits: int, detail: str | None
 ) -> None:
     check = discord_check(bits=bits, label="#ask")

@@ -1,0 +1,1 @@
+- **Run local tests with `make test`.** The setup helper creates and migrates a dedicated local test database. Use `make check` to include type, style and import checks.

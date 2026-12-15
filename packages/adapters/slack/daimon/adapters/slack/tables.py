@@ -20,8 +20,14 @@ async def table_block(table: MarkdownTable) -> dict[str, Any]:
 
 
 async def render_slack_tables(
-    text: str, *, enabled: bool = False, preserve_mentions: bool = True
+    text: str, *, enabled: bool = False, ping_people: bool = True
 ) -> list[tuple[str, dict[str, Any]]]:
+    """*text* as the messages to send, in order.
+
+    With *ping_people* off, channel links stay live and a mention of a person
+    still in *text* is shown as written, so the messages ping nobody.
+    """
+
     async def hook(table: MarkdownTable) -> tuple[str, dict[str, Any]]:
         return escape_markdown_block(table.raw, preserve_mentions=False), await table_block(table)
 
@@ -30,13 +36,13 @@ async def render_slack_tables(
     if all(isinstance(part, str) for part in parts):
         return [
             (chunk, {"type": "markdown", "text": chunk})
-            for chunk in answer_chunks(text, preserve_mentions=preserve_mentions)
+            for chunk in answer_chunks(text, ping_people=ping_people)
         ]
     for part in parts:
         if isinstance(part, str):
             if not part.strip():
                 continue
-            for chunk in answer_chunks(part, preserve_mentions=preserve_mentions):
+            for chunk in answer_chunks(part, ping_people=ping_people):
                 output.append((chunk, {"type": "markdown", "text": chunk}))
         else:
             # Each table gets its own message, keeping the 10,000-cell-character

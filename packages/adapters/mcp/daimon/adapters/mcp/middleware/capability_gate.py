@@ -18,10 +18,10 @@ settings, so that catalogue, stay fixed while it runs.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
@@ -34,12 +34,14 @@ from daimon.core.features.snapshot import FeaturePlace, resolve_features, server
 from daimon.core.features.surface import ask_to_turn_on
 from daimon.core.features.tool_gate import (
     GATED_KEYS,
+    MERGED_TOOL_FEATURES,
     gated_tools,
     hides_tools,
     server_gate_key,
 )
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.mux_backend import resource_scope
+from daimon.core.own_tools import candidate_old_names
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
 from daimon.core.stores.domain import TurnOriginRow
@@ -47,7 +49,10 @@ from daimon.core.stores.routines import get_routine
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.session_settle_state import AgentChatSession, find_agent_chat_session
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import RENAMED_DAIMON_TOOLS
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, ToolCall
+from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.workflows.agent_step import running_step_decider
+from daimon.core.workflows.place import bound_step
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
@@ -118,6 +123,20 @@ async def caller_places(
         if routine is not None and tenant is not None:
             # As its session's toolset reads it (`headless_runner.py`).
             return [routine_feature_place(routine, platform=tenant.platform)]
+    if auth.workflow_run_id is not None:
+        derived = auth.chat_agent_id
+        agent = None if derived is None else await _key_agent_id(runtime, auth, derived)
+        async with runtime.session_factory() as session:
+            step = await bound_step(
+                session,
+                tenant_id=auth.tenant_id,
+                run_id=auth.workflow_run_id,
+                execution_id=auth.execution_id,
+                agent_id=agent or "",
+            )
+            tenant = await get_tenant(session, auth.tenant_id)
+        if step is not None and tenant is not None:
+            return [routine_feature_place(step.subject, platform=tenant.platform)]
     if (chat := await _agent_chat_session(runtime, auth)) is not None:
         found, derived = chat
         # As its session's tools were chosen (`agent_chat.py`, `place_session`).
@@ -137,7 +156,12 @@ async def _agent_chat_session(
     session whose recorded grant is the credential's, created by its account
     (`find_agent_chat_session`). None for every other caller, a chat thread's credential
     after its turn ended included, and for a session no send recorded yet."""
-    own = auth.agent_id is None and auth.routine_id is None and auth.execution_id is None
+    own = (
+        auth.agent_id is None
+        and auth.routine_id is None
+        and auth.execution_id is None
+        and auth.workflow_run_id is None
+    )
     derived = auth.chat_agent_id
     if not (auth.is_chat_execution and own and derived is not None and auth.chat_session_id):
         return None
@@ -222,6 +246,90 @@ def _lists_everything(auth: AuthIdentity) -> bool:
     return auth.chat_agent_id is not None and auth.agent_id is None
 
 
+_NO_STEP: Final = "This workflow step isn't running, so Daimon's tools can't run for it."
+
+
+async def step_refusal(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, args: Mapping[str, Any] | None
+) -> str | None:
+    """Why a provider step's own Daimon call is refused, by its step's decider
+    (`agent_step.work_decider`) as its Managed Agents session refuses it: another step's id,
+    editing automations, a tool its list leaves out, a write it may not make. None: allowed.
+    Managed Agents decides in the session, so only a provider turn's credential (its registry
+    row's surface) or a self-hosted harness's is decided here."""
+    if auth.workflow_run_id is None or not auth.server_decides_step:
+        return None
+    step = await running_step_decider(
+        runtime.session_factory,
+        runtime.settings,
+        tenant_id=auth.tenant_id,
+        run_id=auth.workflow_run_id,
+        execution_id=auth.execution_id,
+        url=None,
+    )
+    if step is None:
+        return _NO_STEP
+
+    async def allow(_: ToolCall) -> ToolConfirmationResult:
+        return ToolConfirmationResult(allow=True)
+
+    call = ToolCall(
+        tool_use_id=f"step-{uuid.uuid4()}",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name=tool,
+        input=dict(args or {}),
+    )
+    result = await step[1](PolicyApproval(decide=allow)).decide(call)
+    return None if result.allow else result.deny_message or _NO_STEP
+
+
+def _gated(tool: str) -> bool:
+    """Whether a feature can take `tool` off a list: its own, or all of a merged tool's."""
+    return server_gate_key(tool) is not None or tool in MERGED_TOOL_FEATURES
+
+
+async def _refusal_for(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, origin_context_id: object
+) -> tuple[str, str] | None:
+    """Why `tool`'s capability refuses it at the caller's place, with the audit reason."""
+    key = server_gate_key(tool)
+    if key is None:
+        return None
+    if not server_setup_met(FEATURES[key], runtime.settings):
+        return _unset_refusal(tool, key), UNSET_REASON
+    try:
+        places = await caller_places(runtime, auth, origin_context_id)
+        found = [
+            (
+                await resolve_features(
+                    runtime.session_factory, runtime.settings, place, keys=(key,)
+                )
+            ).get(key)
+            for place in places
+        ]
+    except Exception:  # named boundary: an unreadable feature refuses the call
+        log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
+        return _UNREADABLE, DENIAL_REASON
+    if any(hides_tools(feature) for feature in found):
+        return _refusal(tool, key), DENIAL_REASON
+    return None
+
+
+async def capability_refusal(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, origin_context_id: str | None
+) -> str | None:
+    """Why `tool`'s capability refuses it here, recorded as a denial; None when it may run.
+
+    A new own tool calls this with the older tool it resolved a call to, so the part it
+    runs is gated as that tool is.
+    """
+    refusal = await _refusal_for(runtime, auth, tool, origin_context_id)
+    if refusal is None:
+        return None
+    record_denial(refusal[1])
+    return refusal[0]
+
+
 class CapabilityGateMiddleware(Middleware):
     """Refuses a call to a tool whose capability is Off at the caller's place or not set up."""
 
@@ -239,39 +347,34 @@ class CapabilityGateMiddleware(Middleware):
             # A conversation that began before the rename can still ask for the old
             # name. Say where the tool went instead of "unknown tool".
             raise ToolError(f"{tool} is now called {renamed}. Call {renamed} instead.")
+        ctx = context.fastmcp_context
+        auth = await ctx.get_state("auth") if ctx is not None else None
+        if isinstance(auth, AuthIdentity) and (
+            refused := await step_refusal(self._runtime, auth, tool, context.message.arguments)
+        ):
+            raise ToolError(refused)
         if tool == _SEARCH_TOOL:
             token = _SEARCHING.set(True)
             try:
                 return await call_next(context)
             finally:
                 _SEARCHING.reset(token)
-        key = server_gate_key(tool)
-        ctx = context.fastmcp_context
-        auth = await ctx.get_state("auth") if key is not None and ctx is not None else None
-        if key is None or not isinstance(auth, AuthIdentity):
+        if not isinstance(auth, AuthIdentity):
             return await call_next(context)
-        if not server_setup_met(FEATURES[key], self._runtime.settings):
-            record_denial(UNSET_REASON)
-            raise ToolError(_unset_refusal(tool, key))
-        try:
-            places = await caller_places(
-                self._runtime, auth, (context.message.arguments or {}).get("origin_context_id")
-            )
-            found = [
-                (
-                    await resolve_features(
-                        self._runtime.session_factory, self._runtime.settings, place, keys=(key,)
-                    )
-                ).get(key)
-                for place in places
-            ]
-        except Exception as exc:  # named boundary: an unreadable feature refuses the call
-            log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
-            record_denial(DENIAL_REASON)
-            raise ToolError(_UNREADABLE) from exc
-        if any(hides_tools(feature) for feature in found):
-            record_denial(DENIAL_REASON)
-            raise ToolError(_refusal(tool, key))
+        arguments = context.message.arguments or {}
+        origin_context_id = arguments.get("origin_context_id")
+        parts = candidate_old_names(tool, arguments)
+        # A new own tool is refused here only when every older tool its call can stand
+        # for is Off; the tool checks the one it resolves to (`capability_refusal`).
+        refusals = [
+            await _refusal_for(self._runtime, auth, part, origin_context_id)
+            for part in sorted(parts or {tool})
+        ]
+        refused = [refusal for refusal in refusals if refusal is not None]
+        if refused and len(refused) == len(refusals):
+            text, reason = refused[0]
+            record_denial(reason)
+            raise ToolError(text)
         return await call_next(context)
 
     async def on_list_tools(
@@ -286,7 +389,7 @@ class CapabilityGateMiddleware(Middleware):
             return tools
         settings = self._runtime.settings
         unset = gated_tools(k for k in GATED_KEYS if not server_setup_met(FEATURES[k], settings))
-        tools = [t for t in tools if t.name not in unset or server_gate_key(t.name) is None]
+        tools = [t for t in tools if t.name not in unset or not _gated(t.name)]
         if _lists_everything(auth) and not _SEARCHING.get():
             return tools
         try:
@@ -303,4 +406,4 @@ class CapabilityGateMiddleware(Middleware):
         off = gated_tools(
             key for key in GATED_KEYS if any(hides_tools(place.get(key)) for place in found)
         )
-        return [t for t in tools if t.name not in off or server_gate_key(t.name) is None]
+        return [t for t in tools if t.name not in off or not _gated(t.name)]

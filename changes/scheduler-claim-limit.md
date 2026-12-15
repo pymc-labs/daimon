@@ -1,0 +1,1 @@
+- **Extra routines wait for the next scheduler pass.** When many routines were due together, Daimon could mark more than 20 as started in one pass. A crash could then lose those extra runs. Routine and workflow posts beyond the delivery limit also stay queued for the next batch.

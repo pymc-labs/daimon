@@ -361,13 +361,13 @@ class GeminiArtifacts(Base):
             if turn_id is not None and turn_id != root:
                 refuse("historical_workspace_snapshot")
             ids: list[str] = []
+            # Not the turn: an unchanged file keeps its id on every later turn.
             candidates = {
                 path: (
                     request_digest(
                         {
                             "session": session.id,
                             "environment": env,
-                            "root": root,
                             "path": path,
                             "sha": hashlib.sha256(data).hexdigest(),
                         }

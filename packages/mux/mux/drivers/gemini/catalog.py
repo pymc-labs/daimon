@@ -5,6 +5,7 @@ Host metadata and skill version manifests remain authored intent; they are
 not fictional provider metadata or provider version numbers.
 """
 
+import logging
 from copy import deepcopy
 
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope
@@ -19,6 +20,8 @@ from mux.drivers.gemini.transport import NO_TOOLS_TOOL, Object, Transport, objec
 from mux.errors import ProviderError, ScopeViolation
 from mux.profiles.gemini import INLINE_REUSE, OPT_IN_MODELS
 from mux.state.operations import request_digest
+
+log = logging.getLogger(__name__)
 
 MODE = "gemini.named_agent_catalog@1"
 
@@ -265,7 +268,8 @@ class GeminiCatalogAdapter(GeminiAgents):
             raise ProviderError("conflict", retryable=False, native_code="catalog_identity_drift")
         return object_value(definition)
 
-    async def retrieve(self, scope: Scope, ref: ResourceRef) -> Agent:
+    async def _retained(self, scope: Scope, ref: ResourceRef) -> tuple[Agent, Object]:
+        """The owned agent and the definition it was verified with, still what compiles."""
         self._admit_catalog(scope)
         self._check(scope, ref, "agent")
         # A pure read: the committed snapshot, never the account's write lock.
@@ -287,8 +291,52 @@ class GeminiCatalogAdapter(GeminiAgents):
                 raise ProviderError(
                     "conflict", retryable=False, native_code="catalog_compiler_drift"
                 )
+        return agent, expected
+
+    async def retrieve(self, scope: Scope, ref: ResourceRef) -> Agent:
+        agent, expected = await self._retained(scope, ref)
         verify_definition(await self._catalog_transport.get_agent(ref.id), expected)
         return agent
+
+    async def restore(self, scope: Scope, ref: ResourceRef) -> bool:
+        """Post a verified agent again under its id when Google no longer has it.
+
+        Google keeps agents per project: after the deployment's key moves to another
+        Google project, or the agent is deleted, a read answers not found. The retained
+        definition was verified against this id when the agent was created. Google
+        refuses a second agent with an id it holds (conflict), so concurrent calls make
+        one. True when it was made again, False when Google still had it. Reads never
+        call this: absence alone never certifies an agent.
+        """
+        _, expected = await self._retained(scope, ref)
+        try:
+            await self._catalog_transport.get_agent(ref.id)
+        except ProviderError as error:
+            if error.category != "not_found":
+                raise
+        else:
+            return False
+        log.warning("gemini_catalog_agent_missing action=recreate")
+        try:
+            acknowledgement = await self._catalog_transport.create_agent(expected)
+        except ProviderError as error:
+            if error.category != "conflict":
+                raise
+        else:
+            if acknowledgement.get("id") != ref.id:
+                raise ProviderError(
+                    "upstream", retryable=False, native_code="catalog_create_unverified"
+                )
+        try:
+            observed = await self._catalog_transport.get_agent(ref.id)
+        except ProviderError as error:
+            if error.category == "not_found":
+                raise ProviderError(
+                    "upstream", retryable=False, native_code="catalog_create_unverified"
+                ) from None
+            raise
+        verify_definition(observed, expected)
+        return True
 
     async def skill_deployments(
         self, scope: Scope, retained: Agent

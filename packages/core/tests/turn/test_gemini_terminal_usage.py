@@ -238,6 +238,24 @@ async def test_public_repeated_429_keeps_original_failure_and_durable_unknown(
     assert restarted.report() == (receipt,)
 
 
+async def test_access_lost_returns_the_prepared_failure_and_keeps_unknown_usage(
+    native_host: NativeHost,
+) -> None:
+    native_host.wire.status = "in_progress"
+    native_host.wire.usage = {}
+    native_host.wire.get_status = 403
+    native_host.wire.repeat_get_error = True
+    lifecycle = RecordingLifecycle()
+    outcome = await run(native_host, lifecycle=lifecycle)
+    assert outcome.termination == TerminationReason.UPSTREAM
+    assert len(lifecycle.terminal_failures) == 1
+    assert lifecycle.terminal_failures[0][1] is outcome.state.error
+    (pending,) = await native_host.journal.state_store.pending_outbox()
+    assert pending.observation.completeness == "unknown"
+    assert pending.observation.turn_id and not pending.observation.final
+    assert await balance(native_host) == 0
+
+
 async def test_single_429_followed_by_measured_get_charges_once(native_host: NativeHost) -> None:
     refuse_meter(native_host)
     native_host.wire.repeat_get_error = False

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 from daimon.adapters.discord.commands.agent_setup import AgentSetupCog
+from daimon.adapters.discord.commands.away import AwayCog
 from daimon.adapters.discord.commands.billing import BillingCog
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
 from daimon.adapters.discord.commands.github import GitHubCog
@@ -22,6 +23,7 @@ from daimon.adapters.discord.commands.privacy import PrivacyCog
 from daimon.adapters.discord.commands.routines import RoutinesCog
 from daimon.adapters.discord.commands.settings import SettingsCog
 from daimon.adapters.discord.commands.share_secret import ShareSecretCog
+from daimon.adapters.discord.commands.workflows import WorkflowsCog
 from daimon.core.platform_words import DESCRIPTIONS, WORDS
 
 
@@ -100,7 +102,7 @@ class TestBuildHelpView:
             for text in _collect_text_display_content(build_help_view())
             if text.startswith("/here")
         )
-        assert len(commands.splitlines()) == 15
+        assert len(commands.splitlines()) == 18
         assert all(line.startswith("/") for line in commands.splitlines())
         assert "/dm-me" in content
         assert "/model" in content
@@ -157,6 +159,7 @@ class TestSharedDescriptions:
     def test_every_command_description_equals_the_table(self) -> None:
         cogs = [
             AgentSetupCog,
+            AwayCog,
             BillingCog,
             DirectMessageCog,
             GitHubCog,
@@ -167,6 +170,7 @@ class TestSharedDescriptions:
             PrivacyCog,
             RoutinesCog,
             SettingsCog,
+            WorkflowsCog,
             ShareSecretCog,
         ]
         registered = {

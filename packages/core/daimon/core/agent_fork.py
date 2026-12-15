@@ -27,7 +27,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
 from daimon.core import agent_lifecycle
-from daimon.core.agent_guidance import apply_credential_guidance
+from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_ownership import record_agent_creator
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
@@ -57,6 +57,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, create_agent, retrieve_agent
 from daimon.core.neutral_resources import HostAgentCopy, NeutralResourceHost
+from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import bundle_from_upload
 from daimon.core.skills.ownership import AttachedSkillOwnership, partition_copy_skills
@@ -297,6 +298,9 @@ async def copy_agent(
         )
     if not decision:
         raise UserFacingError("Only an admin can copy an agent.")
+    await refuse_reader_name_in_tenant(
+        anthropic, tenant_id=tenant_id, name=new_name, records=sessionmaker
+    )
     if source.id.startswith(DAIMON_ID_PREFIXES):
         return await _copy_owned_agent(
             sessionmaker,
@@ -340,6 +344,7 @@ async def copy_agent(
         str(fork_params.get("system") or ""),
         guidance=guidance_applies(isolated=isolated, features=features),
         isolated=isolated,
+        new_tools=has_new_own_tools_in(fork_params["tools"]),
     )
     servers, tools = await agent_lifecycle.strip_credentialed_mcp_servers(
         sessionmaker=sessionmaker,
@@ -502,6 +507,9 @@ async def _copy_owned_agent(
                 spec.system or "",
                 guidance=guidance_applies(isolated=isolated, features=features),
                 isolated=isolated,
+                new_tools=has_new_own_tools_in(
+                    [tool.model_dump(mode="json") for tool in spec.tools or ()]
+                ),
             ),
             "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name in kept) or None,
             "tools": tuple(

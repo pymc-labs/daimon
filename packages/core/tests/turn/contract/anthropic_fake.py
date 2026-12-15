@@ -15,7 +15,7 @@ from mux.testing.drivers.anthropic.ma import list_response, session_response
 
 from .drive import SCOPE, Result, drive, session
 from .script import EARLIER, Clock, Script, piece
-from .wire import Progress, ScriptedBody, unavailable
+from .wire import Progress, ScriptedBody
 
 PROFILE = "anthropic.managed_agents"
 BASE = "/v1/sessions/session"
@@ -113,12 +113,12 @@ class MAWire:
             )
             return httpx.Response(200, json={"data": []})
         if path == BASE + "/events" and method == "GET":
-            if self.progress.read_fails():
-                return unavailable(request)
+            if (failure := self.progress.read_failure()) is not None:
+                return failure
             return list_response(self.history())
         if path == BASE and method == "GET":
-            if self.progress.read_fails():
-                return unavailable(request)
+            if (failure := self.progress.read_failure()) is not None:
+                return failure
             return session_response(
                 session_id="session", status="idle" if self.progress.ended else "running"
             )

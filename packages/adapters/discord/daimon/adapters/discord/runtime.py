@@ -22,6 +22,7 @@ from daimon.core.config import Settings
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
+from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -260,14 +261,17 @@ async def build_runtime(
     deployment_default = parse_deployment_default(settings.defaults_root)
     resolver_cache = new_resolver_cache()
     billing_config = load_billing_config()
-    async with AsyncAnthropic(
-        api_key=settings.anthropic.resolved_api_key(),
-        base_url=str(settings.anthropic.base_url),
-        max_retries=MA_MAX_RETRIES,
-        http_client=DefaultAsyncHttpxClient(
-            transport=SkillsRateLimitedTransport(settings.anthropic.skills_requests_per_minute)
-        ),
-    ) as anthropic:
+    async with (
+        AsyncAnthropic(
+            api_key=settings.anthropic.resolved_api_key(),
+            base_url=str(settings.anthropic.base_url),
+            max_retries=MA_MAX_RETRIES,
+            http_client=DefaultAsyncHttpxClient(
+                transport=SkillsRateLimitedTransport(settings.anthropic.skills_requests_per_minute)
+            ),
+        ) as anthropic,
+        open_legacy_client(settings.anthropic) as legacy_anthropic,
+    ):
         notebook_rate_limiter = RateLimiter(
             max_requests=settings.notebook.publish_rate_per_hour,
         )
@@ -278,6 +282,7 @@ async def build_runtime(
             deployment_default=deployment_default,
             resolver_cache=resolver_cache,
             billing_config=billing_config,
+            legacy_anthropic=legacy_anthropic,
         )
         owner_key = randbits(63)
         ownership_lost = asyncio.Event()

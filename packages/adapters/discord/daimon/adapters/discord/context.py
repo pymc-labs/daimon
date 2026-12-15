@@ -14,6 +14,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import structlog
 from daimon.adapters.discord.button_message import ButtonMessage
+from daimon.adapters.discord.embed import without_summary_line
 from daimon.adapters.discord.vision import is_oversized_image, is_vision_image_attachment
 from daimon.core.chat_history import (
     ContextOptions,
@@ -23,6 +24,7 @@ from daimon.core.chat_history import (
     render_context,
     render_message,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.features.model_input import CHANNEL_BACKFILL
 from daimon.core.media.vision import MAX_VISION_IMAGE_DIMENSION
 from daimon.core.untrusted import untrusted_block
@@ -92,12 +94,13 @@ def _reply_target_id(msg: discord.Message) -> int | None:
 
 
 def _embed_text(msg: discord.Message | discord.MessageSnapshot) -> str:
-    """Title and description text of ``msg``'s embeds.
+    """The text of a Daimon card in ``msg``: its card's text displays, or an older embed's.
 
-    A bot answer or status card is an embed with no message text; without this a
-    reply to it would show the agent an empty message.
+    A Daimon card has no message text: today it is a Components V2 card, and
+    before that it was an embed's title and description. Without this a reply
+    to one would show the agent an empty message.
     """
-    parts: list[str] = []
+    parts = component_text(getattr(msg, "components", None) or [])
     for embed in msg.embeds:
         for piece in (embed.title, embed.description):
             if isinstance(piece, str) and piece.strip():
@@ -394,6 +397,9 @@ def _history_message(
     if not text.strip():
         text = _embed_text(msg)
     extra: dict[str, str] = {}
+    if msg.author.bot:
+        # An answer's or a finished card's small time-and-cost line is for the reader.
+        text = without_summary_line(text)
     if max_content_chars is not None and len(text) > max_content_chars:
         text = text[:max_content_chars] + _TRUNCATION_MARK
         extra["truncated"] = "true"

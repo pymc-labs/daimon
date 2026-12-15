@@ -85,7 +85,8 @@ def admission_for(tenant: TenantRow, account_id: uuid.UUID, agent_id: str) -> Ad
 def patch_world(monkeypatch, admission: Admission):
     admit = AsyncMock(return_value=admission)
     bind = AsyncMock(return_value=SimpleNamespace(admission=admission, backend=None))
-    run = AsyncMock(return_value=SimpleNamespace(text="done", session_id="sesn_dm"))
+    turn = SimpleNamespace(content=[])
+    run = AsyncMock(return_value=SimpleNamespace(text="done", session_id="sesn_dm", state=turn))
     monkeypatch.setattr(direct_messages, "admit", admit)
     monkeypatch.setattr(direct_messages, "bind_session", bind)
     monkeypatch.setattr(direct_messages, "_run_admitted_dm_turn", run)
@@ -105,6 +106,7 @@ async def test_a_timer_runs_in_a_fresh_private_scope_with_its_prompt(
         "sesn_dm",
         "ag_target",
     )
+    assert reply.state is run.return_value.state, "its tool calls, for what it reported"
     scope = admit.await_args.kwargs["channel_id"]
     assert scope.startswith("dm:") and scope != row.thread_id, "a new scope, no history"
     assert admit.await_args.kwargs["dm_agent_name"] == "target-agent"
@@ -125,7 +127,7 @@ async def test_a_dm_timer_runs_on_gemini_as_its_owners_private_turn(
     )
     _admit, bind, run = patch_world(monkeypatch, admission)
     bind.return_value = SimpleNamespace(admission=admission, backend=object())
-    run.return_value = SimpleNamespace(text="done", session_id="sesn_dm", outputs=None)
+    run.return_value = SimpleNamespace(text="done", session_id="sesn_dm", outputs=None, state=None)
 
     reply = await run_dm_timer(deps_for(None, db_session_factory), row, prompt="seed text")
 
@@ -231,3 +233,44 @@ async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
 
     assert unattended.await_args.kwargs["own_dm_reach"] is reach
     assert unattended.await_args.kwargs["may_end_empty"] is reach
+
+
+@pytest.mark.parametrize("signs", [True, False])
+async def test_a_dm_watch_report_opens_its_owners_dm_before_its_turn_only_when_a_server_signs(
+    db_session_factory: async_sessionmaker, monkeypatch, signs: bool
+):
+    """With an opener (a server signs DM watch reports), the owner's DM is opened after
+    admission and bound into the turn, with no routine; without one, nothing is opened."""
+    tenant, account, row = await seed(db_session_factory, reason="watch_report")
+    admission = admission_for(tenant, account.id, "ag_target")
+    patch_world(monkeypatch, admission)
+
+    async def reauthorize(_deps: object, admitted: Admission) -> Admission:
+        return admitted
+
+    monkeypatch.setattr(direct_messages, "reauthorize", reauthorize)
+    bind = AsyncMock(
+        return_value=SimpleNamespace(admission=admission, backend=None, ma_session_id="sesn")
+    )
+    monkeypatch.setattr(direct_messages, "bind_session", bind)
+    monkeypatch.setattr(
+        direct_messages, "_run_unattended_turn", AsyncMock(return_value=SimpleNamespace(text="x"))
+    )
+    monkeypatch.setattr(
+        "daimon.core.stores.watches.record_delivery_session", AsyncMock(return_value=True)
+    )
+    opener = AsyncMock(return_value="555")
+    await run_dm_watch(
+        deps_for(None, db_session_factory), row, owner_user_id=OWNER, prompt="p", source=None,
+        budget_channel_id=None, open_dm=opener if signs else None,
+    )  # fmt: skip
+    assert bind.await_args is not None
+    bound: Admission = bind.await_args.args[1]
+    relay = bound.dm_routine_relay
+    if signs:
+        opener.assert_awaited_once()
+        assert relay is not None and (relay.channel, relay.routine_id) == ("555", None)
+        binding = relay.binding("Agent", session_key=uuid.uuid4(), grant="g")
+        assert (binding.dm_channel, binding.routine_id, binding.execution) == ("555", None, None)
+    else:
+        assert relay is None

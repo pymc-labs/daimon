@@ -27,6 +27,7 @@ from daimon.core.monitoring_sweep import sweep_monitored_events
 from daimon.core.ops_events_sweep import sweep_ops_events
 from daimon.core.stores import (
     agent_posts,
+    delivered_files,
     file_uploads,
     mux_erasure,
     retention,
@@ -105,6 +106,8 @@ async def _security_audit(sm: async_sessionmaker[AsyncSession], days: int, now: 
         for event, prune in (
             ("security_audit_events.deleted", security_audit.prune_events),
             ("agent_posted_messages.deleted", agent_posts.prune_posts),
+            # Only records without bytes: a copy taken off its message stays with the tenant.
+            ("delivered_files.deleted", delivered_files.prune_deliveries),
         ):
             while True:
                 async with sm() as session, session.begin():
