@@ -163,8 +163,43 @@ def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
             elif "-m slow" not in command:
                 assert " -n 4 --dist worksteal " in command
             if "-m slow" not in command:
-                assert "--durations=20" in command
                 assert "--junitxml=" in command
+
+
+#: A pytest run in a step: `uv run [--with X] pytest` or `python -m pytest`, up to the end of
+#: its shell command.
+_PYTEST_RUN = re.compile(r"(?:\buv run(?: --with \S+)* pytest|-m pytest)\b[^&;\n]*")
+
+
+def _pytest_runs(run: str) -> list[str]:
+    """Every pytest run in a step's shell text, its continued lines joined."""
+    return _PYTEST_RUN.findall(run.replace("\\\n", " "))
+
+
+def test_the_pytest_run_scan_finds_each_spelling() -> None:
+    assert _pytest_runs("uv run pytest a -n 2 \\\n  --durations=50 && echo done") == [
+        "uv run pytest a -n 2    --durations=50 "
+    ]
+    assert _pytest_runs("uv pip install pytest pytest-xdist && exec python -m pytest b") == [
+        "-m pytest b"
+    ]
+    assert _pytest_runs("uv run --with playwright==1.63.0 pytest c") != []
+    assert _pytest_runs("uv run python scripts/ci/plan.py") == []
+
+
+def test_every_pytest_run_in_ci_lists_its_fifty_slowest_tests() -> None:
+    """So a slow test shows in every job's log, the standalone mux run and the image's own
+    Python included."""
+    runs = {
+        (name, step.get("name", "")): _pytest_runs(step.get("run", ""))
+        for name, job in _workflow("ci.yml")["jobs"].items()
+        for step in job.get("steps", [])
+    }
+    found = {where: found for where, found in runs.items() if found}
+    assert {name for name, _ in found} >= {"pytest-db", "mux-standalone", "image-smoke"}
+    for where, commands in found.items():
+        for command in commands:
+            assert "--durations=50" in command, (where, command)
 
 
 def test_core_legs_check_out_full_history() -> None:
@@ -986,7 +1021,7 @@ def test_guard_jobs_run_the_checks_in_parallel_and_stay_out_of_the_deploy_gate()
     assert "tests/simulated" in runs("image-smoke")
     # The tooling added to the image is what the lock pins.
     lock = (_ROOT / "uv.lock").read_text()
-    for pin in re.findall(r"\b(pytest[\w-]*)==([\d.]+)", runs("image-smoke")):
+    for pin in re.findall(r"\b(pytest[\w-]*|hypothesis)==([\d.]+)", runs("image-smoke")):
         assert f'name = "{pin[0]}"\nversion = "{pin[1]}"' in lock, pin
     assert any(s.get("with", {}).get("load") for s in jobs["image-smoke"]["steps"])
     assert "scripts/ci/migration_upgrade.py" in runs("migration-upgrade")
