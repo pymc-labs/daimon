@@ -1,0 +1,68 @@
+{
+  "arguments": {
+    "table": "launches",
+    "values": [
+      {
+        "column": "Name",
+        "new": "Beta"
+      }
+    ]
+  },
+  "card": {
+    "action": "Making the change in acme-records",
+    "consequence": "Sends exactly this to acme-records.",
+    "denied_action": "Cancelled. Nothing was changed in acme-records.",
+    "facts": [
+      "table: launches",
+      "values[0].column: Name",
+      "values[0].new: Beta"
+    ],
+    "title": "Make a change in acme-records?"
+  },
+  "card_cannot_undo": {
+    "action": "Making the change in acme-records",
+    "consequence": "Sends exactly this to acme-records. This can't be undone.",
+    "denied_action": "Cancelled. Nothing was changed in acme-records.",
+    "facts": [
+      "table: launches",
+      "values[0].column: Name",
+      "values[0].new: Beta"
+    ],
+    "title": "Make a change in acme-records?"
+  },
+  "line_endings": {
+    "card": {
+      "action": "Making the change in acme-records",
+      "consequence": "Sends exactly this to acme-records.",
+      "denied_action": "Cancelled. Nothing was changed in acme-records.",
+      "facts": [
+        "note:\n  │ a\n  │ b\n  │ c\n  │ d"
+      ],
+      "title": "Make a change in acme-records?"
+    },
+    "sent": {
+      "note": "a\r\nb\rc\nd"
+    },
+    "shown_and_sent_as": {
+      "note": "a\nb\nc\nd"
+    }
+  },
+  "name": "confirmation-card",
+  "refused": {
+    "a hidden character": {
+      "refused": true
+    },
+    "a key that names a secret": {
+      "refused": true
+    },
+    "a value over 8,000 characters": {
+      "refused": true
+    },
+    "nesting deeper than 8 levels": {
+      "refused": true
+    }
+  },
+  "server": "acme-records",
+  "tool": "records_add",
+  "why": "the card a person approves (every value on its face); what draws none"
+}
