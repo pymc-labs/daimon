@@ -39,7 +39,7 @@ from daimon_door import (
     key_id,
     write_result,
 )
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
 from .support import CONTRACT
@@ -174,8 +174,26 @@ def test_a_token_changed_in_any_byte_is_never_accepted(data: st.DataObject) -> N
 ANY_CHARACTER = st.characters(exclude_categories=()) | st.characters(categories=["Cs"])
 """Every code point, lone surrogates included and drawn often: Hypothesis's default text has
 none, and a lone surrogate is a string Python cannot encode as UTF-8."""
+DEEP = 100_000
+NESTED = [("[" * DEEP + "]" * DEEP).encode(), ('{"a":' * DEEP + "1" + "}" * DEEP).encode()]
+"""JSON nested deeper than Python's reader recurses: an array and an object."""
+NESTED_TOKENS = [
+    *(f"{b64(nested)}.e30.AA" for nested in NESTED),
+    *(
+        jwt.PyJWS().encode(
+            nested, KEY, algorithm="EdDSA", headers={"kid": key_id(KEY.public_key())}
+        )
+        for nested in NESTED
+    ),
+]
+"""A header nested too deep, which is read before any signature is checked, and a signed payload
+nested too deep, which is read after."""
 
 
+@example(NESTED_TOKENS[0])
+@example(NESTED_TOKENS[1])
+@example(NESTED_TOKENS[2])
+@example(NESTED_TOKENS[3])
 @given(
     st.text(ANY_CHARACTER, max_size=300)
     | st.builds(
@@ -193,7 +211,8 @@ def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(t
     """Oracle: CONTRACT section 4 step 1 answers a bad token with a refusal at the door. The text
     is any string, a bearer header with any string, or a real token with one character replaced.
     A replaced last character of a base64url part can decode to the same bytes, so that token is
-    still the one Daimon signed: it may verify, and its id is then spent as any other."""
+    still the one Daimon signed: it may verify, and its id is then spent as any other. Always
+    tried too: `NESTED_TOKENS`."""
     try:
         identity_of(text)
     except Refused as refused:
@@ -215,6 +234,9 @@ def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(t
         (lambda: sign(aud=[NAME]), "bad_token"),
         (lambda: sign(drop=("jti",)), "bad_token"),
         (lambda: sign(drop=("exp",)), "bad_token"),
+        (lambda: sign(drop=("iat",)), "bad_token"),
+        (lambda: sign(drop=("iss",)), "bad_token"),
+        (lambda: sign(drop=("aud",)), "bad_token"),
         (lambda: sign(jti=""), "bad_token"),
         (lambda: sign(sub=7), "bad_token"),
         (lambda: sign(exp="soon"), "bad_token"),
@@ -430,7 +452,7 @@ FITS: dict[str, Callable[[object], bool]] = {
     "readers": _texts,
     "closed_threads": _texts,
     "open_threads": lambda v: v is None or _texts(v),
-    "unlisted_threads": lambda v: v is None or v in ("open", "public_only"),
+    "unlisted_threads": lambda v: v in ("open", "public_only"),
     "room": lambda v: v is None or isinstance(v, str),
     "thread": lambda v: v is None or isinstance(v, str),
     "policy_rev": lambda v: v is None or _whole(v),
@@ -445,7 +467,8 @@ FITS: dict[str, Callable[[object], bool]] = {
     "spaces.0.settings": lambda v: v is None or isinstance(v, dict),
 }
 """What each field may hold under version 1, from the table of section 3: strict JSON types,
-no coercion (`"1"` is not `1`, `true` is not `1`)."""
+no coercion (`"1"` is not `1`, `true` is not `1`). `unlisted_threads` is typed `string`: only its
+absence has a meaning, so null does not fit."""
 READ_BACK: dict[str, Callable[[Audience], object]] = {
     "person.sub": lambda a: a.person.sub,
     "person.account": lambda a: a.person.account,
@@ -514,6 +537,26 @@ def _read_back(audience: Audience, path: str) -> object:
     return list(value) if isinstance(value, tuple) else value
 
 
+NAMES_A_PLACE = (
+    'Closed means `place: "unknown"`',
+    "no proof depends on it",
+    "(any `entry`), in a place the document names",
+)
+"""What the contract says decides whether a document names a place: `place` alone."""
+
+
+def names_a_place(place: str) -> bool:
+    """Section 3's closed document is `place: "unknown"`; `entry` takes no part (its row: "no
+    proof depends on it"; section 10's routine row: "any `entry`")."""
+    return place != "unknown"
+
+
+def test_a_place_is_named_by_place_alone_as_the_contract_says() -> None:
+    contract = " ".join(CONTRACT.read_text().split())
+    for words in NAMES_A_PLACE:
+        assert words in contract, f"the contract changed: {words!r}"
+
+
 @given(VALID, st.sampled_from(sorted(FITS)), st.one_of(JSON, SAMPLES), st.booleans())
 def test_a_valid_document_reads_whole_and_one_field_changed_reads_only_if_it_still_fits(
     doc: dict[str, Any], path: str, value: object, remove: bool
@@ -527,7 +570,7 @@ def test_a_valid_document_reads_whole_and_one_field_changed_reads_only_if_it_sti
     assert [(s.name, s.standing, s.settings) for s in read.spaces] == [
         (s["name"], s["standing"], s["settings"]) for s in doc["spaces"]
     ], "the Spaces read as sent"
-    placed = doc["place"] != "unknown" and doc["entry"] != "unknown"
+    placed = names_a_place(doc["place"])
     opened = [s["name"] for s in doc["spaces"] if s["settings"] is not None] if placed else []
     assert [space.name for space in read.open_spaces] == opened, "only a placed call opens Spaces"
 
@@ -659,6 +702,16 @@ def test_under_version_1_a_field_it_does_not_know_is_ignored(extra: dict[str, An
         {"own": {"chat_rooms": {"chat:w:": [1]}}},
         {"private": {"elsewhere": None}},
         {"private": {"history": "all"}},
+        {"unlisted_threads": None},
+        {
+            "own": {
+                "spaces": [],
+                "chat_rooms": {},
+                "closed_threads": [],
+                "open_threads": None,
+                "unlisted_threads": None,
+            }
+        },
         {"spaces": [{"name": "alpha", "standing": "owner", "settings": None}]},
         {"spaces": [{"name": "alpha", "settings": None}]},
         {"spaces": [{"name": "a", "standing": "member", "settings": ["folder"]}]},
@@ -766,6 +819,28 @@ def test_a_token_that_names_a_person_needs_a_document_that_names_them() -> None:
     ), "a person named in the token, nobody in the document"
 
 
+@pytest.mark.parametrize(
+    ("change", "claims"),
+    [
+        ({"server": 7}, {}),
+        ({"person": {"sub": 7}}, {"sub": "chat:1"}),
+        ({"spaces": [{"name": 7, "standing": "member", "settings": None}]}, {"spaces": ["alpha"]}),
+        ({"policy_rev": "7"}, {"policy_rev": 7}),
+    ],
+)
+def test_a_version_1_document_is_read_whole_before_it_is_compared_with_the_token(
+    change: dict[str, Any], claims: dict[str, Any]
+) -> None:
+    """Section 3: a document that does not fit its own version is refused as malformed, even
+    where a field of the wrong type also differs from what the token names."""
+    doc = document(**change)
+    identity = identity_of(sign(doc, **claims))
+    assert refusal(lambda: door().audience(identity, {"daimon/audience": text_of(doc)})) == (
+        "document",
+        "document_unreadable",
+    ), change
+
+
 def test_a_document_for_another_server_or_not_one_string_is_refused() -> None:
     other = document(server="another-server")
     identity = identity_of(sign(other))
@@ -868,8 +943,7 @@ KINDS: tuple[ProofKind, ...] = get_args(ProofKind)
 
 def section_10(kind: str, by: str | None, *, attended: bool, placed: bool, needs: bool) -> bool:
     """Whether a write runs, row by row as section 10 words it. `placed`: the document names a
-    place (not `unknown`) for a known entry; `needs`: the server marks the tool as needing a
-    person."""
+    place (`names_a_place`); `needs`: the server marks the tool as needing a person."""
     if kind == "card":
         return True
     if kind == "gate_off" and by in APPROVERS:
@@ -907,21 +981,21 @@ def test_the_proof_table_is_the_contracts_section_10_for_every_combination() -> 
 
 def test_the_write_decision_at_the_call_is_the_contracts_section_10_for_every_combination() -> None:
     """The same table, exhaustively, through `Door.call` on a signed document: every kind, every
-    kind of `by`, attended or not, placed or not, a tool that needs a person or not."""
+    kind of `by`, attended or not, placed or not, a known `entry` or `unknown`, a tool that needs
+    a person or not."""
     text = '{"n":1}'
-    for kind, by, attended, placed, tool in itertools.product(
-        KINDS, BYS, (True, False), (True, False), sorted(WRITES)
+    for kind, by, attended, place, entry, tool in itertools.product(
+        KINDS, BYS, (True, False), ("space", "unknown"), ("routine", "unknown"), sorted(WRITES)
     ):
-        needs = tool == HELD
+        needs, placed = tool == HELD, names_a_place(place)
         op = digest(f"{NAME}\n{tool}\n{text}")
         proof = {"kind": kind, "id": "p-1", "op": op, **({} if by is None else {"by": by})}
-        place = "space" if placed else "unknown"
-        doc = document(proof=proof, attended=attended, place=place)
+        doc = document(proof=proof, attended=attended, place=place, entry=entry)
         params = {
             "name": tool,
             "_meta": {"daimon/audience": text_of(doc), "daimon/arguments": text},
         }
-        case = (kind, by, attended, placed, needs)
+        case = (kind, by, attended, place, entry, needs)
         if section_10(kind, by, attended=attended, placed=placed, needs=needs):
             assert door().call(identity_of(sign(doc)), params).arguments == {"n": 1}, case
         else:
@@ -965,7 +1039,7 @@ def test_a_write_runs_only_on_a_proof_section_10_accepts_and_only_on_the_signed_
     doc = document(proof=proof, attended=attended, place=place, entry=entry)
     meta = {"daimon/audience": text_of(doc), "daimon/arguments": text}
     params = {"name": tool, "arguments": given_arguments, "_meta": meta}
-    placed = place != "unknown" and entry != "unknown"
+    placed = names_a_place(place)
     runs = own_call and section_10(kind, by, attended=attended, placed=placed, needs=tool == HELD)
     identity = identity_of(sign(doc))
     if not runs:

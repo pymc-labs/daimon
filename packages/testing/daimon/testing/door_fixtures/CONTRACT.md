@@ -1,6 +1,6 @@
 # The Daimon door: what an attached server receives, and what it must do
 
-This is the contract between public Daimon and any server attached to it. It is true of the
+This is the contract between Daimon and any server attached to it. It is true of the
 Daimon code it was written against: the door, the one approval card with its plain words and progress,
 the entry's tools block, routines that write alone, the route for a person's own client signed in through the hub,
 and key rotation. It names no company, no vendor and no data. The door and a receiver's side ran between two
@@ -857,9 +857,8 @@ A test (`test_door_contract_fields.py`) fails when the fields this contract list
 table in section 3, the claims table in section 2, the proof kinds in section 5, the settings
 tables in section 1) and the fields the examples use differ.
 
-The frozen copy of this contract in the public repository is `daimon/testing/door_fixtures/CONTRACT.md`
-beside the recorded examples; the test reads that file, so a change to the contract is made there,
-in the same change as the code.
+This contract is `daimon/testing/door_fixtures/CONTRACT.md`, beside the recorded examples; the
+test reads that file, so a change to the contract is made there, in the same change as the code.
 
 ## 12. What an operator and a client author see (no wire change)
 

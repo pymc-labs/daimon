@@ -39,7 +39,8 @@ REQUIRED: Final = (
 )  # fmt: skip
 """The fields every version 1 document carries (some may be null): all but `own` and `private`,
 which the table of section 3 marks optional, and `unlisted_threads`, whose absence section 3
-gives a meaning ("keeps the strict rule"): it reads as None."""
+gives a meaning ("keeps the strict rule"): it reads as None, and when sent is one of its two
+strings, never null."""
 SPACE_REQUIRED: Final = ("name", "standing", "settings")
 """A Space is `{name, standing, settings}`; `settings` is null when it does not attach here."""
 OWN_REQUIRED: Final = ("spaces", "chat_rooms", "closed_threads", "open_threads")
@@ -159,7 +160,7 @@ class Audience:
             readers=fields.texts("readers"),
             closed_threads=fields.texts("closed_threads"),
             open_threads=fields.optional_texts("open_threads"),
-            unlisted_threads=fields.optional_choice("unlisted_threads", _UNLISTED),
+            unlisted_threads=fields.choice_if_present("unlisted_threads", _UNLISTED),
             room=fields.optional_text("room"),
             thread=fields.optional_text("thread"),
             policy_rev=fields.optional_int("policy_rev"),
@@ -172,9 +173,9 @@ class Audience:
 
     @property
     def placed(self) -> bool:
-        """The document names a place. When False the call is closed: it reads nothing that
-        depends on a place."""
-        return self.place != "unknown" and self.entry != "unknown"
+        """The document names a place: section 3's closed call is `place: "unknown"`, and reads
+        nothing that depends on a place. `entry` plays no part ("no proof depends on it")."""
+        return self.place != "unknown"
 
     @property
     def open_spaces(self) -> tuple[Space, ...]:
@@ -280,7 +281,13 @@ class _Fields:
         raise _unreadable(f"{self.path(key)} must be one of {', '.join(kinds)}")
 
     def optional_choice[T: str](self, key: str, kinds: tuple[T, ...]) -> T | None:
+        """One of `kinds`, or None for null (a field the table types "... or null")."""
         return None if self._raw.get(key) is None else self.choice(key, kinds)
+
+    def choice_if_present[T: str](self, key: str, kinds: tuple[T, ...]) -> T | None:
+        """One of `kinds`, or None when the field is absent: a field that may be left out but,
+        when sent, is never null."""
+        return self.choice(key, kinds) if key in self._raw else None
 
     def items(self, key: str) -> list[object]:
         value = self._raw.get(key)
@@ -359,7 +366,7 @@ def _own(fields: _Fields | None) -> Own | None:
         chat_rooms=fields.grouped_rooms("chat_rooms"),
         closed_threads=fields.texts("closed_threads"),
         open_threads=fields.optional_texts("open_threads"),
-        unlisted_threads=fields.optional_choice("unlisted_threads", _UNLISTED),
+        unlisted_threads=fields.choice_if_present("unlisted_threads", _UNLISTED),
     )
 
 

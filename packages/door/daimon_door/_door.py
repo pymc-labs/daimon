@@ -242,16 +242,18 @@ class Door:
             # Section 3: a version this reader does not know is closed; it does not guess where
             # that version keeps the fields the checks below compare.
             return VerifiedAudience(CLOSED)
-        signed_for = _SignedFor.of(document)
-        if signed_for.server != self.name:
+        # Read whole under the strict types first (`document_unreadable` on a misfit); only a
+        # document that fits is compared with the token.
+        audience = Audience.read(document)
+        if audience.server != self.name:
             raise Refused("other_server")
-        if identity.sub is not None and identity.sub != signed_for.sub:
+        if identity.sub is not None and identity.sub != audience.person.sub:
             raise Refused("other_person")
-        if claims.get("spaces") != signed_for.space_names:
+        if claims.get("spaces") != [space.name for space in audience.spaces]:
             raise Refused("other_spaces")
-        if claims.get("policy_rev") != signed_for.policy_rev:
+        if claims.get("policy_rev") != audience.policy_rev:
             raise Refused("other_policy_rev")
-        return VerifiedAudience(Audience.read(document))
+        return VerifiedAudience(audience)
 
     def write(
         self, tool: str, audience: VerifiedAudience, meta: Mapping[str, object] | None
@@ -328,7 +330,9 @@ class Door:
                     "verify_nbf": False,
                 },
             )
-        except jwt.PyJWTError:
+        except (jwt.PyJWTError, RecursionError):
+            # PyJWT parses the header before any signature is checked, and the payload after:
+            # JSON nested too deep raises RecursionError from either, a token's fault all the same.
             raise Refused("bad_token") from None
         expires_at, issued_at, token_id = claims["exp"], claims["iat"], claims["jti"]
         not_before, sub = claims.get("nbf", issued_at), claims.get("sub")
@@ -352,32 +356,6 @@ class Door:
         # PyJWT parsed the claims from JSON, so every value is a JSON value.
         signed = cast("dict[str, JsonValue]", claims)
         return Identity(token_id, self._issuer, sub, expires_at, MappingProxyType(signed))
-
-
-@dataclass(frozen=True)
-class _SignedFor:
-    """What a version 1 document says it was made for, read before its fields' types are checked:
-    the token must name the same. A field of the wrong shape reads as nothing, so the comparison
-    refuses it."""
-
-    server: object
-    sub: object
-    space_names: list[object]
-    policy_rev: object
-
-    @classmethod
-    def of(cls, document: dict[str, JsonValue]) -> _SignedFor:
-        person = document.get("person")
-        spaces = document.get("spaces")
-        return cls(
-            server=document.get("server"),
-            sub=person.get("sub") if isinstance(person, dict) else None,
-            space_names=[
-                space.get("name") if isinstance(space, dict) else None
-                for space in (spaces if isinstance(spaces, list) else [])
-            ],
-            policy_rev=document.get("policy_rev"),
-        )
 
 
 def _erasure_request(body: bytes) -> Erasure:
