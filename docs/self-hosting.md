@@ -180,10 +180,6 @@ after 5 seconds and changes nothing. Run that `up` command: it removes the worke
 migrates again. No data is lost beyond the copied chat. Downgrading builds an empty store;
 copied rows do not come back.
 
-Daimon ignores `DAIMON_HISTORY_SYNC__*`, `DAIMON_FEATURES__HISTORY_SEARCH` and
-`DAIMON_FEATURES__BUILTIN_INTEGRATIONS` with a startup warning; delete them. The store's
-roles (`definer`, `sync_writer`, `reader`, `replayer`) are unused and may be dropped.
-
 ## Store charts and artifacts
 
 Hosted MCP clients receive bounded chart images directly from the Anthropic
