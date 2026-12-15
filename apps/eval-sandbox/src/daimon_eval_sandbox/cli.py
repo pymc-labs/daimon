@@ -63,6 +63,8 @@ class _Run:
 
     def stop(self, grace_s: float = 10) -> None:
         """End the CLI and everything it started; the turn still answers with its output."""
+        if self.ended.is_set():
+            return
         for sig in (signal.SIGTERM, signal.SIGKILL):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(self.process.pid, sig)
@@ -84,6 +86,9 @@ def turn_server(
     one_turn = threading.Lock()
     running: list[_Run] = []
 
+    def _current() -> _Run | None:
+        return next(iter(running), None)
+
     class Turn(BaseHTTPRequestHandler):
         def _answer(self, status: int, body: dict[str, object]) -> None:
             data = json.dumps(body).encode()
@@ -99,20 +104,18 @@ def turn_server(
             self.send_error(401)
             return False
 
-        def _so_far(self) -> dict[str, object]:
-            return {"stdout": "".join(running[0].out) if running else ""}
-
         def do_GET(self) -> None:
             if self._allowed():
-                self._answer(200, self._so_far())
+                self._answer(200, {"stdout": "".join(run.out) if (run := _current()) else ""})
 
         def do_POST(self) -> None:
             if not self._allowed():
                 return
             if self.path == "/stop":
-                if running:
-                    running[0].stop()
-                self._answer(200, self._so_far())
+                run = _current()
+                if run:
+                    run.stop()
+                self._answer(200, {"stdout": "".join(run.out) if run else ""})
                 return
             asked: dict[str, str | None] = json.loads(
                 self.rfile.read(int(self.headers.get("content-length", 0)))
@@ -126,23 +129,32 @@ def turn_server(
                 one_turn.release()
 
         def _run(self, asked: dict[str, str | None]) -> dict[str, object]:
-            with tempfile.TemporaryFile("w+") as errors:
+            with tempfile.TemporaryFile("w+", errors="replace") as errors:
                 process = subprocess.Popen(
                     [*run_as, *cli_argv(kind, model, targets, asked.get("session"))],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True,
-                    env=env, cwd=cwd, start_new_session=True,
+                    errors="replace", env=env, cwd=cwd, start_new_session=True,
                 )  # fmt: skip
                 run = _Run(process)
                 running[:] = [run]
                 assert process.stdin is not None and process.stdout is not None
-                with contextlib.suppress(BrokenPipeError):
-                    process.stdin.write(asked["prompt"] or "")
-                    process.stdin.close()
-                run.out.extend(process.stdout)
-                exit_code = process.wait()
-                run.ended.set()
-                errors.seek(0)
-                return {"exit_code": exit_code, "stdout": "".join(run.out),
-                        "stderr": errors.read()[-4000:]}  # fmt: skip
+                try:
+                    with contextlib.suppress(BrokenPipeError):
+                        process.stdin.write(asked["prompt"] or "")
+                        process.stdin.close()
+                    run.out.extend(process.stdout)
+                    exit_code = process.wait()
+                    run.ended.set()
+                    errors.seek(0)
+                    return {"exit_code": exit_code, "stdout": "".join(run.out),
+                            "stderr": errors.read()[-4000:]}  # fmt: skip
+                except BaseException:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                    raise
+                finally:
+                    run.ended.set()
+                    running.clear()
 
     return ThreadingHTTPServer(("0.0.0.0", port), Turn)

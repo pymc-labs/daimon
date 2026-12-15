@@ -222,7 +222,9 @@ def _main() -> None:
         env |= {"HOME": "/home/exec", "USER": "exec"}
         command = [*EXEC_DROP, *argv]
     os.umask(0o002)
-    sys.exit(subprocess.run(command, env=env, cwd=WORKSPACE, input=stdin).returncode)
+    # The turn server's `python -m` puts its cwd on sys.path; suite files land in /workspace.
+    cwd = "/" if executor == "cli" else WORKSPACE
+    sys.exit(subprocess.run(command, env=env, cwd=cwd, input=stdin).returncode)
 
 
 def manifest() -> dict[str, list[str]]:

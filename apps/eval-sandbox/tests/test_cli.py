@@ -29,6 +29,12 @@ time.sleep(60)
 """
 
 
+BAD_BYTES_CLI = """#!{python}
+import sys
+sys.stdout.buffer.write(b"a\\xffb\\n")
+"""
+
+
 @pytest.fixture(params=[FAKE_CLI])
 def server_url(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[str]:
     bin_dir = tmp_path / "bin"
@@ -56,6 +62,20 @@ def test_turn_when_posted_with_the_token_then_the_cli_runs_on_the_prompt(server_
     assert "--max-turns" in ran["argv"], "a looping turn ends on its own"
     servers = json.loads(ran["argv"][ran["argv"].index("--mcp-config") + 1])["mcpServers"]
     assert servers == {"records": {"type": "http", "url": "http://records.target.invalid/mcp"}}
+
+
+def test_partial_and_stop_when_the_turn_finished_then_nothing_is_returned(server_url: str) -> None:
+    auth = {"authorization": "Bearer tok"}
+    assert httpx.post(server_url, json={"prompt": "hi"}, headers=auth).json()["stdout"]
+    base = server_url.removesuffix("/turn")
+    assert httpx.get(f"{base}/partial", headers=auth).json() == {"stdout": ""}, "nothing runs"
+    assert httpx.post(f"{base}/stop", headers=auth).json() == {"stdout": ""}, "stop is a no-op"
+
+
+@pytest.mark.parametrize("server_url", [BAD_BYTES_CLI], indirect=True)
+def test_turn_when_the_cli_prints_invalid_utf8_then_it_is_replaced(server_url: str) -> None:
+    reply = httpx.post(server_url, json={"prompt": "hi"}, headers={"authorization": "Bearer tok"})
+    assert reply.json()["stdout"] == "a\ufffdb\n", "bad bytes never fail the turn"
 
 
 def test_turn_when_the_token_is_wrong_then_nothing_runs(server_url: str) -> None:
