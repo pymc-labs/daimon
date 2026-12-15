@@ -224,12 +224,6 @@ after people use the new workspace, fix forward. `copy` refuses coordinator
 agents and stops on any copy that misses its version. The old workspace is
 never changed.
 
-Keep the `workspace_move_map` table after the move. MCP uses it to recognize
-coding keys issued before the agent was copied. The key keeps its original
-expiry and channel limits. Its holder must still have access to the agent.
-Verify that an existing coding client can list tools without changing its
-configuration. A key from two moves ago needs replacing.
-
 ### Encrypt agent environment values
 
 Agent environment values are encrypted with `DAIMON_CRYPTO__KEYS`. Without

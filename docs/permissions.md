@@ -204,24 +204,24 @@ previous one.
 
 ## Use coding keys
 
-**Use from your coding tools** on an agent's Details makes a key that lets
-Claude Code or another coding tool talk to that one agent. A server admin can
-make one for any agent, and an agent's owner for that agent only. Teams offers
-it to admins only.
+Open **Details → Use from your coding tools** to connect Claude Code or another
+coding tool to one agent. Server admins can create keys for any agent (90 days).
+Owners can create keys for their agents (30 days). Teams requires an admin.
 
-The key acts as the person who made it, with their ordinary member powers and
-never an admin's. Its holder sees only the agent-chat tools. Turns are billed
-to, and capped for, that person's account. An admin's key lasts 90 days and an
-owner's 30.
+A key grants only agent-chat tools with its creator's member permissions.
+Their account pays for turns and sets the spending cap.
 
-Every request re-checks who made the key: they must still be an admin or own
-that agent. Demoting an admin or removing an owner stops their keys on the next
-request. Leaving the server does not revoke a key, so an admin removes them as
-owner. A session already running keeps its one-hour credential.
+MCP checks admin or owner status on every request. Demotion or removal stops
+the key on the next request. Leaving the server alone doesn't revoke access.
+An admin must remove ownership. Running sessions keep their one-hour credential.
 
-**Coding keys** on Details lists an agent's live keys, never the token (shown
-once). An owner sees and revokes only their own keys. An admin sees and revokes
-every key for the agent.
+**Details → Coding keys** lists live keys. Owners can view and revoke their own.
+Admins can manage all of them. Copy the token at creation. It's shown once.
+
+After a [workspace move](operations.md#move-to-another-anthropic-workspace),
+MCP uses `workspace_move_map` to recognize keys issued before the agent was
+copied. Keep your client configuration. Expiry and channel limits still apply.
+Replace keys from two moves ago.
 
 ## Publishing
 
