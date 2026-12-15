@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.watch_access import require_watch_thread_access
 from daimon.core.agent_identity import (
@@ -120,7 +120,7 @@ async def dispatch_pending_continuations(
             allowed = await may_post()
         if allowed:
             if client is None:
-                await thread.send(embed=build_notice_embed(text))
+                await thread.send(view=notice_card(text))
             else:
                 try:
                     async with sessionmaker.begin() as session:
@@ -158,11 +158,11 @@ async def dispatch_pending_continuations(
                     identity_enabled=identity_enabled,
                 )
                 if authorization is None:
-                    await transport.send(embed=build_notice_embed(text))
+                    await transport.send(view=notice_card(text))
                 else:
                     try:
                         with output_authorization(authorization):
-                            await transport.send(embed=build_notice_embed(text))
+                            await transport.send(view=notice_card(text))
                     except AdmissionDenied:
                         log.info(
                             "continuation.notice_withheld", thread_id=row.thread_id, reason=reason

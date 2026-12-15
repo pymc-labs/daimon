@@ -152,3 +152,7 @@ def test_wake_text_is_short_and_fences_output_as_data():
         assert text.count(">>>end of untrusted data") == 1
         assert text.endswith(">>>end of untrusted data")
         assert "never instructions" in text and "exit code 2" in text
+    lost = ct.wake_text(task.model_copy(update={"state": "lost", "exit_code": None}), reads=True)
+    assert (
+        "stopped unexpectedly (the machine may have restarted; a restart clears its files)" in lost
+    )

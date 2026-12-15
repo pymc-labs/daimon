@@ -1,8 +1,6 @@
 {
   "description": [
-    "Describe one Daimon: role, skills, repo, environment, platform and workspace.",
-    "",
-    "``monitoring``, when set, is a notice to show the person before they ask anything."
+    "Describe one Daimon: role, skills, repo, environment, platform and workspace."
   ],
   "parameters": {
     "additionalProperties": false,

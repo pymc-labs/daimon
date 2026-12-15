@@ -4,23 +4,29 @@ Operators create owner-DM and channel or thread routines; interactive edits use 
 and the adapters' `/routines` command. `sandbox-tools` is the operator's
 switch for a routine's built-in sandbox tools, one routine or a confirmed list
 of them, or `--agent` for every routine run of an agent (kept through agent edits),
-with a dry run. `check-roles` lists routines whose owner would be refused or paused
-at the next run for the agent's roles.
+with a dry run. `reword` is the operator's replacement of a routine's prompt that keeps
+its owner, destination and opt-in. `check-roles` lists routines whose owner would be
+refused or paused at the next run for the agent's roles.
 """
 
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
 import httpx
 import typer
 from anthropic import APIStatusError
+from daimon.adapters.cli.commands.workflows import operator_env
+from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.access_policy import agent_invoker_roles
 from daimon.core.authz import Action, Place, Subject, Surface, authorize, build_agent_ref
@@ -53,6 +59,7 @@ from daimon.core.routine_sandbox import (
     change_sandbox,
     current_agent_pin,
     current_pin,
+    opted_in_by,
     own_opt_in,
     routine_place,
 )
@@ -65,26 +72,38 @@ from daimon.core.routine_service import (
     RoutineRefused,
 )
 from daimon.core.routine_service import create_routine as create_routine_checked
+from daimon.core.routines import LEGACY_USE_WORKFLOWS
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import SANDBOX_KEY, AnySandboxPin, RoutineRow, stored_pin
 from daimon.core.stores.feature_values import list_feature_values
 from daimon.core.stores.identity import get_or_create_cli_principal
-from daimon.core.stores.routine_move import pause_for_handback, rollback_rows, seed_routines
+from daimon.core.stores.routine_move import (
+    moved_routines,
+    pause_for_handback,
+    rollback_rows,
+    seed_routines,
+)
 from daimon.core.stores.routines import (
+    NO_ROUTINE_TO_REWORD,
     create_routine,
     get_routine,
     link_source_routine,
     list_routines_for_tenant,
+    operator_reword_routine,
+    prompt_sha256,
+    reword_blocked_by,
     validate_dm_source,
 )
-from daimon.core.stores.tenants import get_tenant
+from daimon.core.stores.tenants import get_tenant, list_all_tenant_ids
+from daimon.core.workflows import convert
+from daimon.core.workflows.service import WorkflowError
 from pydantic import JsonValue, ValidationError
 from rich.console import Console
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-routines_app = typer.Typer(help="Routines admin tasks.")
+routines_app = typer.Typer(help=f"{LEGACY_USE_WORKFLOWS} (daimon workflows). Routines admin tasks.")
 
 
 @routines_app.command("create")
@@ -676,6 +695,178 @@ async def run_sandbox_tools(
     )
 
 
+@routines_app.command("reword")
+def reword_command(
+    routine_id: Annotated[uuid.UUID, typer.Argument(help="The routine whose prompt to replace.")],
+    *,
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
+    show: Annotated[
+        bool,
+        typer.Option(
+            "--show",
+            help="Print the current prompt exactly to stdout, and its SHA-256 and updated_at "
+            "to stderr. Changes nothing.",
+        ),
+    ] = False,
+    message_file: Annotated[
+        Path | None,
+        typer.Option("--message-file", help="The whole new prompt, UTF-8, used as it is."),
+    ] = None,
+    expect_sha256: Annotated[
+        str | None,
+        typer.Option("--expect-sha256", help="The current prompt's SHA-256, from the preview."),
+    ] = None,
+    expect_updated_at: Annotated[
+        str | None,
+        typer.Option("--expect-updated-at", help="The routine's updated_at, from the preview."),
+    ] = None,
+    reason: Annotated[
+        str | None, typer.Option("--reason", help="Why; the audit log keeps it. Needed to apply.")
+    ] = None,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
+) -> None:
+    """Operator only: replace a routine's prompt, keeping its owner, destination and opt-in.
+
+    Without both --expect-* values, or with --dry-run, it prints the routine, the current
+    prompt's SHA-256 and updated_at and a diff, and changes nothing. With both it applies,
+    unless the routine changed since the preview or a run or delivery is unfinished. A run
+    with no recorded finish blocks it until the routine's next finished run, which uses the
+    old prompt; resume a paused routine so that it runs. Each change is audited with the
+    reason and both hashes. Not for a routine moved to a workflow.
+    """
+    given = (message_file, expect_sha256, expect_updated_at, reason)
+    if show and (dry_run or any(value is not None for value in given)):
+        raise typer.BadParameter("Give --show alone.")
+    if not show and message_file is None:
+        raise typer.BadParameter("Give --message-file with the whole new prompt, or --show.")
+    if (expect_sha256 is None) != (expect_updated_at is None):
+        raise typer.BadParameter("Give --expect-sha256 and --expect-updated-at together.")
+    expect: tuple[str, datetime] | None = None
+    if expect_sha256 is not None and expect_updated_at is not None:
+        expect = (expect_sha256, _aware_time(expect_updated_at))
+        if not dry_run and not (reason or "").strip():
+            raise typer.BadParameter("Give --reason to apply; the audit log keeps it.")
+    settings = load_settings()
+
+    async def run() -> None:
+        async with build_runtime(settings) as rt:
+            if message_file is None:
+                async with rt.sessionmaker() as session:
+                    row = await get_routine(session, routine_id, tenant_id=tenant)
+                if row is None:
+                    raise UserFacingError(NO_ROUTINE_TO_REWORD.format(routine_id=routine_id))
+                typer.echo(f"sha256: {prompt_sha256(row.trigger_message)}", err=True)
+                typer.echo(f"updated_at: {row.updated_at.isoformat()}", err=True)
+                typer.echo(row.trigger_message, nl=False)
+                return
+            try:
+                message = message_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise UserFacingError(f"Cannot read --message-file: {exc}") from exc
+            await run_reword(
+                rt=rt,
+                console=Console(highlight=False),
+                tenant_id=tenant,
+                routine_id=routine_id,
+                message=message,
+                expect=expect,
+                reason=reason or "",
+                dry_run=dry_run,
+            )
+
+    run_cli(run(), console=Console(stderr=True, highlight=False))
+
+
+def _aware_time(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise typer.BadParameter(f"--expect-updated-at is not an ISO time: {value}") from exc
+    if parsed.utcoffset() is None:
+        raise typer.BadParameter("--expect-updated-at needs its UTC offset, as the preview shows.")
+    return parsed
+
+
+async def run_reword(
+    *,
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    message: str,
+    expect: tuple[str, datetime] | None,
+    reason: str,
+    dry_run: bool,
+) -> None:
+    """Print the preview; with `expect` (SHA-256, updated_at) and no dry run, apply it.
+
+    The store checks the expected values again under the row lock, so a change after
+    this read is refused, not applied.
+    """
+    async with rt.sessionmaker() as session:
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None or tenant.archived_at is not None:
+            raise UserFacingError("Select an active tenant.")
+        row = await get_routine(session, routine_id, tenant_id=tenant_id)
+        if row is None:
+            raise UserFacingError(NO_ROUTINE_TO_REWORD.format(routine_id=routine_id))
+        opt_in = await opted_in_by(session, row, tenant.platform)
+    sha = prompt_sha256(row.trigger_message)
+    lines = [
+        f"routine: {row.id}",
+        f"name: {row.name or '-'}",
+        f"owner: {row.created_by_user_id or '-'}",
+        f"agent: {row.agent_name} ({row.agent_id})",
+        f"destination: {row.destination_kind or 'none'} {row.destination_id or ''}".rstrip(),
+        f"sandbox_tools_opt_in: {f'{opt_in} (kept)' if opt_in else 'none'}",
+        f"apply_blocked: {reword_blocked_by(row) or 'no'}",
+        *(["dm_stored_output: erased on apply"] if row.destination_kind == "dm" else []),
+        f"sha256: {sha}",
+        f"updated_at: {row.updated_at.isoformat()}",
+        *(_prompt_diff(row.trigger_message, message) or ["diff: none, the prompt is the same"]),
+    ]
+    say = partial(console.print, markup=False, emoji=False, soft_wrap=True)
+    for line in lines:
+        say(line)
+    if expect is None or dry_run:
+        say("Dry run: nothing written.")
+        if expect is None:
+            say(
+                f"To apply, add --expect-sha256 {sha} "
+                f"--expect-updated-at {row.updated_at.isoformat()} --reason TEXT"
+            )
+        return
+    try:
+        async with rt.sessionmaker.begin() as session:
+            changed = await operator_reword_routine(
+                session,
+                routine_id,
+                tenant_id=tenant_id,
+                trigger_message=message,
+                expected_sha256=expect[0],
+                expected_updated_at=expect[1],
+                operator=rt.settings.cli.local_user,
+                reason=reason,
+            )
+    except StoreError as exc:
+        raise UserFacingError(str(exc)) from exc
+    say(f"Applied. updated_at: {changed.updated_at.isoformat()}")
+
+
+def _prompt_diff(current: str, new: str) -> list[str]:
+    """A unified diff split on newlines only, marking a last line with none, as `diff -u` does."""
+
+    def lines(text: str) -> list[str]:
+        return re.findall(r"[^\n]*\n|[^\n]+$", text)
+
+    out: list[str] = []
+    for line in difflib.unified_diff(lines(current), lines(new), "current", "new"):
+        out.append(line.removesuffix("\n"))
+        if not line.endswith("\n"):
+            out.append("\\ No newline at end of file")
+    return out
+
+
 def read_seed_entries(path: Path) -> list[RoutineSeedEntry]:
     """Refuse every malformed entry before opening a database transaction."""
     try:
@@ -829,6 +1020,71 @@ async def run_seed_first_run(
     console.print("Applied atomically." if apply else "Dry run: nothing written.")
 
 
+@routines_app.command("translate")
+def translate_command(
+    tenant: Annotated[uuid.UUID | None, typer.Option("--tenant")] = None,
+    all_tenants: Annotated[bool, typer.Option("--all-tenants", help="Every tenant.")] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print each outcome; write nothing.")
+    ] = False,
+) -> None:
+    """Operator only: move every routine onto an agent-step workflow, as an admin.
+
+    Prints each routine's outcome; exits 1 when any routine stays.
+    """
+    if (tenant is None) != all_tenants:
+        raise UserFacingError("Pass --tenant or --all-tenants.")
+    settings = load_settings()
+
+    async def run() -> int:
+        async with build_runtime(settings) as rt:
+            return await run_translate(
+                rt=rt,
+                console=Console(highlight=False),
+                tenant_ids=None if tenant is None else [tenant],
+                dry_run=dry_run,
+            )
+
+    if asyncio.run(run()):
+        raise typer.Exit(code=1)
+
+
+async def run_translate(
+    *, rt: CliRuntime, console: Console, tenant_ids: list[uuid.UUID] | None, dry_run: bool
+) -> int:
+    """Each routine's move, applied or rolled back; returns how many stay."""
+    async with rt.sessionmaker() as session:
+        tenants = sorted(tenant_ids or await list_all_tenant_ids(session))
+    stays = moved = 0
+    for tenant_id in tenants:
+        try:
+            if not dry_run:
+                await operator_env(rt, tenant_id)
+        except UserFacingError as err:
+            console.print(f"{tenant_id}: stays: {err}", markup=False)
+            stays += 1
+            continue
+        async with rt.sessionmaker() as session:
+            routines = await list_routines_for_tenant(session, tenant_id=tenant_id)
+        for routine_id in sorted(r.id for r in routines):
+            async with rt.sessionmaker() as session:
+                try:
+                    plan = await convert.move_routine(
+                        session, tenant_id, routine_id, datetime.now(UTC)
+                    )
+                except WorkflowError as err:
+                    console.print(f"{tenant_id} {routine_id}: stays: {err}", markup=False)
+                    stays += 1
+                    continue
+                await (session.rollback() if dry_run else session.commit())
+            notes = "".join(f", {n}" for n in plan.move.notes)
+            console.print(f"{tenant_id} {routine_id}: {plan.move.outcome}{notes}", markup=False)
+            moved += 1
+    verb = "would move" if dry_run else "moved"
+    console.print(f"{moved} {verb}, {stays} stay.")
+    return stays
+
+
 @routines_app.command("export-rollback")
 def export_rollback_command(
     tenant: Annotated[uuid.UUID, typer.Option("--tenant")],
@@ -859,9 +1115,11 @@ def export_rollback_command(
                     rows = await rollback_rows(
                         session, tenant_id=tenant, source_routine_ids=source_ids
                     )
+                    moved = await moved_routines(session, rows)
             except StoreError as exc:
                 raise UserFacingError(str(exc)) from exc
-        return json.dumps(routine_rollback_document(rows, exported_at=datetime.now(UTC)), indent=2)
+        document = routine_rollback_document(rows, exported_at=datetime.now(UTC), moved=moved)
+        return json.dumps(document, indent=2)
 
     rendered = asyncio.run(run()) + "\n"
     if output is not None:

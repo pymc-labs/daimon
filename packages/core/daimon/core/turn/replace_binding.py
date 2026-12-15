@@ -38,10 +38,16 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
 )
 from daimon.core.session_snapshot import SessionSnapshot
+from daimon.core.stores.domain import TransferKind
 from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome
-from mux.contracts.events import AgentMessagePayload, UserMessagePayload
+from mux.contracts.events import (
+    AgentMessagePayload,
+    TextPart,
+    ToolUsePayload,
+    UserMessagePayload,
+)
 from mux.contracts.ids import PageRequest, ResourceRef, Scope
 from mux.contracts.ports import Artifacts, ManagedAgents
 from mux.contracts.resources import ProviderBinding, ResourceBinding
@@ -172,6 +178,28 @@ class OldSession:
 
 
 @dataclass(frozen=True, slots=True)
+class OldConversation:
+    """The replaced session's conversation tail, and whether it had working files.
+
+    `had_files` is False only when the session exchanged nothing but text: no tool
+    ran and no message carried a file or an image, so its workspace held nothing
+    of its own and the transcript is all there was to carry.
+    """
+
+    turns: list[TranscriptTurn]
+    had_files: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Carried:
+    """How a replacement frames what came across, and what it says was lost."""
+
+    framing: HandoffFraming
+    state: Literal["replaced", "replaced_after_loss"]
+    transfer_kind: TransferKind
+
+
+@dataclass(frozen=True, slots=True)
 class Replacement:
     binding: ProviderBinding
     continuity: ContinuityOutcome
@@ -216,17 +244,19 @@ async def hold_slot(
         await asyncio.shield(_release(store, lease))
 
 
-async def read_turns(scope: Scope, old: OldSession) -> list[TranscriptTurn] | None:
+async def read_turns(scope: Scope, old: OldSession) -> OldConversation | None:
     """The old conversation's tail, or None when it cannot be read."""
     if old.backend is None or old.ref is None:
         return None
     texts: list[tuple[Literal["user", "agent"], str]] = []
+    had_files = False
     page = PageRequest(limit=100, order="desc")
     try:
         for _ in range(MAX_EVENT_PAGES):
             result = await old.backend.events.list(scope, old.ref, page=page)
             for event in result.data:
                 payload = event.typed_payload()
+                had_files = had_files or _touches_workspace(payload)
                 if isinstance(payload, UserMessagePayload):
                     role: Literal["user", "agent"] = "user"
                 elif isinstance(payload, AgentMessagePayload) and payload.complete:
@@ -238,6 +268,9 @@ async def read_turns(scope: Scope, old: OldSession) -> list[TranscriptTurn] | No
             if not result.has_more or result.next_cursor is None:
                 break
             page = PageRequest(cursor=result.next_cursor, limit=100, order="desc")
+        else:
+            # Older pages went unread, so what they held is unknown.
+            had_files = True
     except MuxError as error:
         log.warning(
             "binding.transcript_unreadable",
@@ -247,7 +280,16 @@ async def read_turns(scope: Scope, old: OldSession) -> list[TranscriptTurn] | No
         )
         return None
     texts.reverse()
-    return select_recent_turn_texts(texts)
+    return OldConversation(select_recent_turn_texts(texts), had_files)
+
+
+def _touches_workspace(payload: object) -> bool:
+    """A tool ran, or a message carried more than text: the workspace may hold work."""
+    if isinstance(payload, ToolUsePayload):
+        return True
+    if isinstance(payload, UserMessagePayload | AgentMessagePayload):
+        return any(not isinstance(part, TextPart) for part in payload.content)
+    return False
 
 
 def _safe_name(filename: str, taken: set[str]) -> str:
@@ -376,19 +418,21 @@ async def _terminate(scope: Scope, old: OldSession, key: str) -> bool:
 
 def carry_framing(
     *,
-    turns: list[TranscriptTurn] | None,
+    conversation: OldConversation | None,
     files: Sequence[str],
     model_id: str,
     agent_name: str,
-) -> tuple[HandoffFraming, Literal["replaced", "replaced_after_loss"]]:
-    if turns is None:
-        return render_lost_workspace_framing(model_id=model_id, previous_session=None), (
-            "replaced_after_loss"
-        )
+) -> Carried:
+    """Frame what came across. A text-only conversation carried whole loses nothing."""
+    if conversation is None:
+        framing = render_lost_workspace_framing(model_id=model_id, previous_session=None)
+        return Carried(framing, "replaced_after_loss", "history")
+    turns = conversation.turns
     previous = render_previous_session(turns, from_agent_name=agent_name) if turns else None
-    return render_handoff_framing(
+    kind: TransferKind = "transcript" if conversation.had_files or files else "full"
+    framing = render_handoff_framing(
         model_id=model_id,
-        transfer_kind="transcript",
+        transfer_kind=kind,
         bundle_mount_path=None,
         from_agent_name=agent_name,
         to_agent_name=agent_name,
@@ -396,7 +440,8 @@ def carry_framing(
         previous_session=previous,
         not_carried=(),
         carried_files=files,
-    ), "replaced"
+    )
+    return Carried(framing, "replaced", kind)
 
 
 async def replace_binding(
@@ -436,10 +481,10 @@ async def replace_binding(
             store, expected, reading_scope, operation_key=key, session_ref=old.ref
         )
         with reading.holding(lease):
-            turns = await read_turns(reading_scope, old)
+            conversation = await read_turns(reading_scope, old)
             mounts, files = (
                 await carry_files(reading_scope, old, target_artifacts, key)
-                if target_artifacts is not None and turns is not None
+                if target_artifacts is not None and conversation is not None
                 else ((), ())
             )
         created = await create(era, mounts, lease)
@@ -460,8 +505,8 @@ async def replace_binding(
                 await abandon(successor)
             raise _busy(renewed_at, "binding_changed") from error
         terminated = await _terminate(old.scope or scope, old, key + ":terminate")
-    framing, state = carry_framing(
-        turns=turns,
+    carried = carry_framing(
+        conversation=conversation,
         files=files,
         model_id=model_id,
         agent_name=agent_name,
@@ -473,18 +518,21 @@ async def replace_binding(
         provider=binding.provider,
         profile=binding.profile,
         reasons=list(reasons),
-        state=state,
+        state=carried.state,
+        transfer_kind=carried.transfer_kind,
         files_carried=len(files),
         old_session_terminated=terminated,
     )
     return Replacement(
         binding=binding,
         continuity=ContinuityOutcome(
-            state=state,
+            state=carried.state,
             applied=reasons,
-            transfer_kind="transcript" if state == "replaced" else "history",
-            user_prefix=framing.user_prefix,
-            system_blocks=framing.system.blocks if framing.system is not None else (),
+            transfer_kind=carried.transfer_kind,
+            user_prefix=carried.framing.user_prefix,
+            system_blocks=carried.framing.system.blocks
+            if carried.framing.system is not None
+            else (),
             predecessor_session_id=old.session_id,
         ),
     )

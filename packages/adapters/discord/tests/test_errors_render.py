@@ -339,3 +339,21 @@ def test_a_turn_stopped_by_a_room_that_became_contained_gets_a_short_notice_not_
     # Any other admission refusal keeps the generic text.
     other = AdmissionDenied(reason="invoker_not_allowed")
     assert render_error(other, request_id=TEST_RID) == f"{OUR_SIDE}\n\n{REF}"
+
+
+def test_a_room_whose_audience_could_not_be_confirmed_says_so_and_what_to_do() -> None:
+    """Facts still unknown after the gate's wait: not "outsiders can see this room", which
+    nobody knows, and not "something went wrong": what happened, then a step."""
+    from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED
+    from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
+
+    refused = AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_UNCONFIRMED)
+    for error in (
+        refused,
+        TurnError(kind="upstream", cause=refused),
+        AudienceUnconfirmed(),
+    ):
+        assert render_error(error, request_id=TEST_RID) == (
+            "Daimon couldn't check who can read this room just now, so it didn't post its "
+            f"answer.\n\nAsk again in a minute.\n\n{REF}"
+        )

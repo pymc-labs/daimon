@@ -23,7 +23,7 @@ from daimon.core.session_compat import (
     decide_session_compatibility,
 )
 from daimon.core.session_snapshot import SessionSnapshot, fingerprint_identity
-from daimon.core.stores.domain import ThreadSessionRow
+from daimon.core.stores.domain import SessionPlace, ThreadSessionRow
 from daimon.core.stores.thread_session_lineage import (
     clear_fresh_start,
     get_lineage,
@@ -34,6 +34,7 @@ from daimon.core.stores.thread_session_lineage import (
 from daimon.core.stores.thread_sessions import (
     clear_active_turn,
     clear_active_turn_if_message_id,
+    create_thread_session,
     get_latest_thread_session,
     get_live_thread_session,
     get_thread_session_by_id,
@@ -376,6 +377,32 @@ async def test_create_thread_session_persists_account_id(
     assert fetched.account_id == account_id, (
         "account_id must survive the DB round-trip via get_live_thread_session"
     )
+    assert fetched.place is None, "a session made without its place has none"
+
+
+async def test_a_session_s_place_round_trips(
+    db_session: AsyncSession, tenant_id: uuid.UUID
+) -> None:
+    place = SessionPlace("discord", "100", "200", public_thread=True)
+    account_id = uuid.uuid4()
+    await create_thread_session(
+        db_session,
+        tenant_id=tenant_id,
+        platform="discord",
+        thread_id="200",
+        account_id=account_id,
+        ma_session_id="sess_place",
+        place=place,
+    )
+    db_session.expire_all()
+    fetched = await get_live_thread_session(
+        db_session,
+        tenant_id=tenant_id,
+        platform="discord",
+        thread_id="200",
+        account_id=account_id,
+    )
+    assert fetched is not None and fetched.place == place
 
 
 async def test_get_latest_thread_session_returns_newest_row_across_accounts(

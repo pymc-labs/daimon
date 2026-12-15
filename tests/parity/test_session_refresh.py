@@ -58,6 +58,9 @@ from .drivers.protocol import thread_ids
 from .drivers.slack_driver import SlackDriver
 from .drivers.teams_driver import TeamsDriver
 
+# The chat defaults moved on; these scenarios pin the older plain card they were written for.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 # The id both drivers' `create_session` stub returns, i.e. the session any
 # replacement lands on.
 _REPLACEMENT_SESSION_ID = "sess_parity_test"

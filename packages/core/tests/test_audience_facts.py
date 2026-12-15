@@ -44,7 +44,9 @@ CLOSED = (_role(GUILD, deny=VIEW),)
 
 
 def _facts(
-    *channels: AudienceChannel, members: list[AudienceMember] = MEMBERS
+    *channels: AudienceChannel,
+    members: list[AudienceMember] = MEMBERS,
+    marked: tuple[str, ...] = (),
 ) -> dict[str, RoomFacts]:
     return compute_room_facts(
         guild_id=GUILD,
@@ -53,6 +55,7 @@ def _facts(
         channels=list(channels),
         internal_role_ids=[CORE, FRIEND],
         team_role_ids=[CORE],
+        team_room_ids=marked,
     )
 
 
@@ -278,3 +281,56 @@ def test_a_thread_takes_a_name_seal_from_its_parent() -> None:
     thread = AudienceChannel("134", 11, "thread", parent_id="133")
 
     assert _facts(parent, thread)["134"].narrow
+
+
+def test_an_admins_mark_makes_outsiders_team_in_a_text_room() -> None:
+    guest = (*INTERNAL_ONLY, _person("outsider", allow=VIEW))
+    facts = _facts(
+        _room("140", "guest", *guest),
+        _room("141", "other-guest", *guest),
+        _room("142", "acme-client", *guest),
+        _room("143", "planning", *INTERNAL_ONLY),
+        marked=("140", "142", "143"),
+    )
+
+    assert not facts["140"].contained and facts["140"].team_by_mark
+    assert facts["140"].outsiders_count == 1
+    assert facts["141"].contained and not facts["141"].team_by_mark, "unmarked stays contained"
+    assert facts["142"].contained and not facts["142"].team_by_mark, "client in the name wins"
+    assert not facts["143"].contained and not facts["143"].team_by_mark, "no outsider, no mark"
+
+
+def test_a_mark_does_not_change_narrow() -> None:
+    sealed = (*INTERNAL_ONLY, _person("outsider", allow=VIEW), _person("u1", deny=VIEW))
+    facts = _facts(_room("144", "sealed", *sealed), marked=("144",))["144"]
+
+    assert facts.narrow and facts.team_by_mark and not facts.contained
+
+
+def test_a_mark_on_anything_but_a_text_room_marks_nothing() -> None:
+    guest = (*INTERNAL_ONLY, _person("outsider", allow=VIEW))
+    facts = _facts(
+        _room("145", "voice", *guest, type=2),
+        _room("146", "text", *guest),
+        AudienceChannel("147", 11, "thread", parent_id="146"),
+        AudienceChannel("148", 4, "category", overwrites=guest),
+        marked=("145", "147", "148"),
+    )
+
+    assert facts["145"].contained and not facts["145"].team_by_mark
+    assert facts["147"] == facts["146"] and facts["147"].contained
+    assert "148" not in facts
+
+
+def test_threads_of_a_marked_room() -> None:
+    guest = (*INTERNAL_ONLY, _person("outsider", allow=VIEW))
+    facts = _facts(
+        _room("149", "guest", *guest),
+        AudienceChannel("150", 11, "public", parent_id="149"),
+        AudienceChannel("151", 12, "private", parent_id="149"),
+        marked=("149",),
+    )
+
+    assert facts["150"] == facts["149"] and facts["150"].team_by_mark
+    assert not facts["151"].contained, "the parent is not contained under the mark"
+    assert facts["151"].narrow and not facts["151"].team_by_mark

@@ -511,9 +511,9 @@ async def _slack_create_thread_impl(  # pyright: ignore[reportUnusedFunction]  #
     target_channel_id, thread_ts = _split_send_target(channel_id)
     if thread_ts is not None:
         raise ToolError(
-            "a thread root is posted to a channel, not into an existing thread — "
-            "use send_message with the composite channel_id:thread_ts form to reply "
-            "into an existing thread"
+            "a new thread opens in a channel, not inside an existing thread — to reply "
+            "into an existing thread, post to its channel_id:thread_ts form without "
+            "opening a new one"
         )
     requester_id = _require_slack_identity(auth)
     team_id = _require_team_id(auth)

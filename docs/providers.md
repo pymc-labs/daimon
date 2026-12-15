@@ -21,6 +21,7 @@ in one conversation.
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | Not supported |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
+| Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord and from another agent | No, it gets the link |
 | Reasoning effort | Yes | Low, medium, high | None | Not supported |
 | Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Not supported |
 | Routines | Yes | With sandbox tools turned on | Yes | Not supported |
@@ -186,6 +187,9 @@ file mounts work), and fixed container defaults.
 
    The runtime file records only this name, never the key.
 
+   Optionally set `DAIMON_CHANNEL_OPENAI_PROJECT=<openai-project-id>`: calls
+   no runtime file row covers then name it, refusing a key from elsewhere.
+
 2. Point the runtime at the file in `.env`:
 
    ```bash
@@ -284,6 +288,10 @@ runtimes so ambient headers cannot replace the channel's key or project.
 Gemini has no provisioning command. The published image includes the
 `daimon-mux[gemini]` extra.
 With `DAIMON_CHANNEL_GEMINI_KEY` set, Gemini runs with no runtime file row.
+Google keeps agents and conversations per Google project. After a key from
+another project replaces it, Daimon makes each template agent again on its next
+message. Each conversation continues in a fresh session that starts from Daimon's
+transcript.
 Add a row to the runtime file, which can hold both providers, only to override
 project, spend holds or storage:
 

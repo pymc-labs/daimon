@@ -7,6 +7,7 @@ import uuid
 
 import pytest
 from daimon.core._models import Base, TenantAccessPolicyRecord
+from daimon.core.stores.access_policy import policy_revision
 from daimon.core.stores.agent_avatars import get_or_create_avatar
 from daimon.core.stores.agent_rename import (
     _KEYED_NAME_COLUMNS,  # pyright: ignore[reportPrivateUsage]
@@ -213,6 +214,10 @@ async def test_rename_references_when_policy_names_agent_then_moves_rule_unless_
     assert policy is not None, "the policy row stays"
     assert policy[key] == expected, f"{key} after the rename: {policy}"
     assert policy["channel_rules"] == {"c1": {}}, "other policy keys are untouched"
+    moved = expected != rules
+    assert await policy_revision(db_session, tenant_id=tenant.id) == int(moved), (
+        "a rewrite is numbered like every write, so an editor that showed the old names is refused"
+    )
 
 
 @pytest.mark.parametrize(
@@ -282,6 +287,12 @@ _KEPT_NAME_COLUMNS = {
     ("turn_origins", "helper_key"): "a helper turn's session key, not a name",
     ("usage_reconcile_progress", "agent_chat_grant"): "an agent-chat session's grant, not a name",
     ("usage_reconcile_progress", "agent_chat_channel"): "a channel id, not a name",
+    # What preparing a workspace for Spaces saw. A rename moves the room pins, whose
+    # trigger then marks a prepared workspace for preparing again.
+    ("spaces", "pinned_agent_name"): "the name a room set was made from",
+    ("space_agents", "agent_name"): "the provider's listing when the workspace was prepared",
+    ("space_move_agents", "agent_name"): "the provider's listing when the workspace was prepared",
+    ("space_status", "default_agent_name"): "the default agent when the workspace was prepared",
 }
 # Moved outside the column lists: by `rename_selfhosted_agent` and by hand.
 _OTHER_RENAMED = {("selfhosted_agents", "name"), ("user_config", "agent_name")}
@@ -317,12 +328,23 @@ _KEPT_JSON_COLUMNS = {
 }
 
 
+# JSON payloads whose agent keys `rename_workflow_agents` rewrites.
+_MOVED_JSON_COLUMNS = {
+    ("workflows", "draft_spec"),
+    ("workflow_versions", "spec"),
+    ("workflow_versions", "agent_tools"),
+    ("workflow_publish_requests", "spec"),
+    ("workflow_triggers", "config"),
+}
+
+
 def test_kept_json_columns_when_schema_walked_then_still_exist() -> None:
     found = {
         (table.name, column.name)
         for table in Base.metadata.tables.values()
         for column in table.columns
     }
+    assert found >= _MOVED_JSON_COLUMNS, "the workflow rename rewrites columns that exist"
     assert set(_KEPT_JSON_COLUMNS) <= found, (
         f"drop entries for columns that are gone: {set(_KEPT_JSON_COLUMNS) - found}"
     )
@@ -353,7 +375,10 @@ async def test_count_references_when_dry_running_then_matches_what_the_rename_mo
     keys = await policy_keys_to_move(db_session, tenant_id=tid, old="daimon", new="default")
 
     expected = {f"{t}.{c}" for t, c in _LIVE_NAME_COLUMNS}
-    expected |= {f"{t}.{c}" for t, c, _ in _KEYED_NAME_COLUMNS} | {"user_config.agent_name"}
+    expected |= {f"{t}.{c}" for t, c, _ in _KEYED_NAME_COLUMNS} | {
+        "user_config.agent_name",
+        "workflows.spec",
+    }
     assert set(counts) == expected, "every column the rename moves is counted"
     nonzero = {label: n for label, n in counts.items() if n}
     assert nonzero == {"routines.agent_name": 2, "user_config.agent_name": 1}, (

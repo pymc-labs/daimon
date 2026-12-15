@@ -30,7 +30,7 @@ from daimon.adapters.discord.agent_setup.details_view import (
     SHOW_MORE_LABEL,
     DetailsView,
     build_details_container,
-    picture_details_embed,
+    picture_details_card,
 )
 from daimon.adapters.discord.agent_setup.mcp_access import CODING_TOOLS_REFUSAL
 from daimon.adapters.discord.agent_setup.state import PanelState
@@ -44,6 +44,7 @@ from daimon.core.agent_details import (
     SkillEntry,
     build_agent_details,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.github_repo_auth import RepoAccess
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -328,9 +329,11 @@ async def test_reset_avatar_button_updates_detail_image(
     confirmation.swap_to.assert_awaited_once()
 
 
-def test_picture_details_embed_keeps_visibility_guidance() -> None:
-    assert picture_details_embed().to_dict()["fields"][0]["value"] == (
-        "Anyone who sees a message can open the picture."
+def test_picture_details_card_keeps_visibility_guidance() -> None:
+    container = picture_details_card().to_component_dict()
+    assert container.get("accent_color") is None, "a card draws no stripe"
+    assert "**Visibility**\nAnyone who sees a message can open the picture." in "\n".join(
+        component_text([container])
     )
 
 
@@ -837,7 +840,9 @@ async def test_coding_tools_refuses_a_live_member_with_the_explanatory_refusal(
     await button.callback(interaction)
 
     kwargs = interaction.response.send_message.call_args.kwargs
-    message = interaction.response.send_message.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert message == CODING_TOOLS_REFUSAL, "a member gets the refusal naming the way round it"
     assert message == (
         "Only an admin or this agent's owner can make a coding key.\n\n"
@@ -979,7 +984,9 @@ async def _click_coding_tools(
     sent = interaction.response.send_message.call_args
     content = sent.kwargs.get("content")
     if content is None:
-        assert sent.kwargs["embed"].description == CODING_TOOLS_REFUSAL
+        assert (
+            "\n".join(component_text(sent.kwargs["view"].to_components())) == CODING_TOOLS_REFUSAL
+        )
         return None
     return content[content.index("Bearer ") + len("Bearer ") :].split('"')[0].strip()
 

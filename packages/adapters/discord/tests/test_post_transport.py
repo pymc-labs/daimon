@@ -11,6 +11,7 @@ import discord
 import pytest
 import structlog
 from daimon.adapters.discord import post_transport
+from daimon.adapters.discord.card import card_edit, notice_card
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.post_transport import (
     DiscordPostTransport,
@@ -115,7 +116,7 @@ async def test_excluded_guild_posts_as_bot_and_other_guild_uses_webhook() -> Non
     assert hook.send.call_args.kwargs["username"] == "Research"
 
 
-async def test_terminal_flush_without_card_omits_none_view() -> None:
+async def test_terminal_flush_without_card_posts_a_card() -> None:
     client, channel, hook = _world()
     transport = _discord_post_transport(client, channel)
     lifecycle = DiscordTurnLifecycle(
@@ -125,7 +126,9 @@ async def test_terminal_flush_without_card_omits_none_view() -> None:
         model_id="claude-sonnet-4-6",
     )
     await lifecycle._flush_terminal()  # pyright: ignore[reportPrivateUsage]
-    assert "view" not in hook.send.call_args.kwargs
+    sent = hook.send.call_args.kwargs
+    assert isinstance(sent["view"], discord.ui.LayoutView), "the finished card is a card"
+    assert "content" not in sent and "embeds" not in sent, "a new card sends neither"
 
 
 async def test_missing_permission_falls_back_to_bot() -> None:
@@ -610,7 +613,20 @@ async def test_recovery_edit_does_not_replace_unknown_webhook_card() -> None:
     channel.send.assert_not_awaited()
 
 
-async def test_missing_webhook_token_posts_edit_as_replacement() -> None:
+_CARD = notice_card("Stopped.")
+
+
+@pytest.mark.parametrize(
+    ("edit", "sent"),
+    [
+        ({"content": "updated"}, {"content": "-# Research\nupdated"}),
+        # A card's edit clears content and embeds; its replacement is a new card alone.
+        (card_edit(_CARD), {"view": _CARD}),
+    ],
+)
+async def test_missing_webhook_token_posts_edit_as_replacement(
+    edit: dict[str, object], sent: dict[str, object]
+) -> None:
     client, channel, hook = _world()
     message = MagicMock(spec=discord.Message)
     message.id = 40
@@ -621,9 +637,9 @@ async def test_missing_webhook_token_posts_edit_as_replacement() -> None:
     transport = _discord_post_transport(client, channel)
     channel.permissions_for.return_value.manage_webhooks = False
     client.http.channel_webhooks = AsyncMock(return_value=[])
-    replacement = await transport.edit(message, content="updated")
+    replacement = await transport.edit(message, **edit)
     assert replacement is channel.send.return_value
-    channel.send.assert_awaited_once_with(content="-# Research\nupdated")
+    channel.send.assert_awaited_once_with(**sent)
     hook.edit_message.assert_not_awaited()
 
 
@@ -748,6 +764,50 @@ async def test_lifecycle_prefix_is_not_duplicated_after_webhook_rejection() -> N
     assert channel.send.call_args.kwargs["content"] == "-# Research\nfirst"
     await transport.send(content="second")
     assert channel.send.call_args.kwargs["content"] == "second"
+
+
+async def test_a_late_debit_keeps_the_byline_the_bot_fallback_added_to_the_answer() -> None:
+    """The card goes up through the webhook, the answer has to go up as the bot with a
+    `-# name` byline; the cost edited in later keeps that byline."""
+    from daimon.core.turn.state import TextBlock, TurnState
+
+    client, channel, hook = _world()
+    answers: list[MagicMock] = []
+
+    def posted(**kwargs: object) -> MagicMock:
+        message = MagicMock(spec=discord.Message)
+        message.id, message.webhook_id, message.content = 50, None, kwargs.get("content")
+        message.edit = AsyncMock(return_value=message)
+        answers.append(message)
+        return message
+
+    card = MagicMock(spec=discord.Message)
+    card.id, card.webhook_id = 40, None
+    card.edit = AsyncMock(return_value=card)
+    rejected = discord.HTTPException(MagicMock(status=400), {"code": 50035, "message": "bad"})
+    hook.send = AsyncMock(side_effect=[card, rejected])
+    channel.send = AsyncMock(side_effect=posted)
+    transport = _discord_post_transport(client, channel)
+    lifecycle = DiscordTurnLifecycle(
+        send=transport.send,
+        edit=transport.edit,
+        delete=transport.delete,
+        agent_name="Research",
+        model_id="claude-sonnet-4-6",
+    )
+    await lifecycle.on_render(TurnState())
+    await lifecycle.on_terminal_success(
+        TurnState(content=[TextBlock(kind="text", text="The answer.")])
+    )
+    [answer] = answers
+    assert answer.content.startswith("-# Research\nThe answer.\n-# "), (
+        "the bot fallback adds the byline"
+    )
+
+    assert await lifecycle._show_late_debit(0.5)  # pyright: ignore[reportPrivateUsage]
+    shown = answer.edit.call_args.kwargs["content"]
+    assert shown.startswith("-# Research\nThe answer.\n-# "), "the byline stays"
+    assert shown.endswith("$0.5 used"), "with the debit"
 
 
 async def test_missing_permission_backs_off_for_sixty_seconds(

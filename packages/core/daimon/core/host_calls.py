@@ -75,6 +75,9 @@ OFF_TEXT: Final[str] = "This card can't be used right now. Ask again later."
 ADMIN_TEXT: Final[str] = "Only an admin or an owner can approve this. Ask an admin or an owner."
 CRASHED_TEXT: Final[str] = "This may have run. Check before asking again."
 NOT_RUN_TEXT: Final[str] = "This didn't run. Ask again to retry."
+TURNED_OFF_TEXT: Final[str] = (
+    "This action is turned off. Nothing ran. Ask whoever runs Daimon for help."
+)
 FOOTER: Final[str] = "Only {requester} can approve. Expires {expires}."
 WAKE_SEED: Final[str] = (
     "Approved on the card. Tell the person what happened, from the result above."

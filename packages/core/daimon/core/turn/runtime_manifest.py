@@ -28,6 +28,8 @@ from daimon.core.credential_env import ENV_REQUIREMENT_PREFIX
 from daimon.core.errors import DaimonError
 from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
+from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+from daimon.core.mcp_hold import step_tools_for
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
@@ -546,7 +548,7 @@ async def _capture_source_capabilities(
         *rows,
         *(
             row
-            for row in capture_template_rows(tenant)
+            for row in capture_template_rows(tenant, openai_project=request.deps.openai_project)
             if str(row.get("profile")) not in operator_profiles
         ),
     ]
@@ -973,12 +975,22 @@ async def _capture_source_capabilities(
                 for name, permission in sorted(permissions.items())
                 if permission == "ask"
             )
+            # A workflow step's credential also lists its step tools by name
+            # (`search_transform`; held: `mcp_hold.HELD_STEP_TOOLS`), but the source
+            # catalogue was minted without the run: the provider's allowlist must carry
+            # them or the step cannot finish.
+            step_tools = (
+                step_tools_for(request.admission.hold) - hidden
+                if isinstance(current_intake_execution.get(), WorkflowExecution)
+                else frozenset[str]()
+            )
             connection = servers[0].model_copy(
                 update={
                     "credential_ref": reference,
                     "tool_policy": {
                         "allowed_tools": [
-                            name for name in inputs.mcp_tools if permissions[name] == "auto"
+                            *(name for name in inputs.mcp_tools if permissions[name] == "auto"),
+                            *sorted(step_tools - set(inputs.mcp_tools)),
                         ]
                     },
                 }
@@ -1112,7 +1124,7 @@ async def _capture_source_capabilities(
                 names = skill_names(sizes)
             target = AgentSpec(
                 name=spec.name,
-                description=spec.description,
+                description=kept_description(spec, inputs.model),
                 model=inputs.model,
                 system=spec.system,
                 metadata=spec.metadata,
@@ -1684,6 +1696,12 @@ def _host_supplies_tools(source: BackendAgent) -> bool:
     return source.source is not None and source.source.ref.id.startswith("dm_agent_")
 
 
+def kept_description(spec: AgentSpec, model: ModelRef) -> str | None:
+    """The description a target carries: OpenAI agents have no description field, so the driver
+    refuses one; no target of theirs carries it."""
+    return None if model.provider == PERSISTENT_WORKSPACE.provider else spec.description
+
+
 def preview_source_drops(
     source: BackendAgent, model: ModelRef, *, effort: Effort | None = None
 ) -> AgentSpec:
@@ -1706,7 +1724,9 @@ def preview_source_drops(
     if profile == backend_selection(spec.model.provider).profile and not _host_supplies_tools(
         source
     ):
-        target = spec.model_copy(update={"model": model})
+        target = spec.model_copy(
+            update={"model": model, "description": kept_description(spec, model)}
+        )
         missing = classify_source_obligations(
             source,
             target,
@@ -1721,7 +1741,7 @@ def preview_source_drops(
         return target
     target = AgentSpec(
         name=spec.name,
-        description=spec.description,
+        description=kept_description(spec, model),
         model=model,
         system=spec.system,
         tools=(),
@@ -2060,7 +2080,7 @@ async def read_preparation_counterpart(
 ) -> ProviderPreparationRequest:
     """Verify the prepared source's owned native counterpart before handoff."""
 
-    from daimon.core.channel_backend import AgentBackendRefused
+    from daimon.core.channel_backend import AgentBackendRefused, log_backend_unsupported
 
     try:
         selected = await prepare_source(request)
@@ -2111,15 +2131,18 @@ async def read_preparation_counterpart(
             raise
         if error.cause == "channel_row_missing":
             raise
+        log_backend_unsupported("preparation_counterpart", error)
         raise AdmissionDenied(reason="backend_unsupported") from error
     except AgentBackendRefused as error:
         # A race with an edit is not missing provider setup: the same message works
         # once it settles. Any other backend refusal stays unsupported (J6g).
         if error.reason == "revision_busy":
             raise AdmissionDenied(reason="backend_unsupported", cause="preparation_busy") from error
+        log_backend_unsupported("preparation_counterpart", error)
         raise AdmissionDenied(reason="backend_unsupported") from error
     except UnsupportedCapability as error:
         # The provider is set up; this agent can't be built there (the log names why).
+        log_backend_unsupported("preparation_counterpart", error)
         raise AdmissionDenied(reason="backend_unsupported", cause="preparation_failed") from error
     except Exception as error:
         from daimon.core.channel_backend import backend_refusal_causes, transient_failure

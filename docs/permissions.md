@@ -108,20 +108,21 @@ Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
 ([configuration.md](configuration.md#daimon_tool_safety__agent_rules)) are true.
 
 - **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
-  applies in its channel and its threads. `deny` wins over `ask`, which wins
-  over `allow`, and the operator's deny list wins over all.
+  applies in its channel and its threads. `deny` beats `ask`, which beats
+  `allow`; the operator's deny list beats all.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
-  for a read and refuses unattended. `deny` always refuses.
+  for a read and refuses unattended outside
+  [workflows](workflows.md#grants-and-the-rule-of-two). `deny` always refuses.
 - **Always allow.** With both settings on, a card for a third-party write also
   shows **Always allow**. A current admin, who may be someone other than the
   requester, can press it to save an agent-wide `allow` for chat. A non-admin's
   click leaves the card pending.
 
-Daimon's own tools take rules under the key `daimon-mcp/<tool>`. An agent-wide
-`deny` on `daimon-mcp/*` denies every Daimon tool for that agent, including
-tools added later. Wildcards work only there, and only as an agent-wide
-`deny`. Operator tokens and agent keys are not affected.
+Daimon's tools take rules under `daimon-mcp/<tool>`. An older tool's rule binds any
+newer tool's call that could do its job. An agent-wide `deny` on `daimon-mcp/*`,
+the one wildcard, denies the agent every Daimon tool, including tools added later.
+Operator tokens and agent keys are exempt.
 
 The rule must name the agent's own Daimon endpoint. If the server cannot read
 the rules, it refuses the call. The tool part of the key allows letters,
@@ -267,12 +268,13 @@ has the full table.
 
 On Discord and Slack, `/here` and a channel's Permissions screen warn when
 people outside the organisation can view a channel whose readers are not
-`own`. Admins can press **Make confidential** to set readers to `own`.
+`own`. Admins can press **Make confidential** to set readers to `own`, or on
+Discord make it a [team room](outside-people.md#team-rooms).
 
 On Discord, admins name the organisation's internal roles with **Name your
 internal roles** on the Permissions screen. The warning shows when a person
 with none of them can view the channel; without them it is not made. **Name
-your team roles** picks the team. Operators can set them:
+your team roles** picks the team. Operators set them:
 
 ```bash
 daimon tenants access-policy set discord GUILD_ID --internal-role ROLE_ID
@@ -281,12 +283,12 @@ daimon tenants access-policy set discord GUILD_ID --clear-internal-roles
 ```
 
 **Rooms with outside people** (`audience_hold`, Discord only) decides what Daimon
-does about such a room. Off changes nothing. Report only logs what On would do. On
+does there. Off changes nothing. Report only logs what On would do. On
 holds turns in a room that outsiders can read, and offers an internal asker a
 private answer in a DM. A room is held when an outsider can see it or Daimon cannot
 tell, and it opens again when the outsider leaves. Set it with
-`daimon features set audience_hold on --tier workspace`. To see the stored facts
-for a server:
+`daimon features set audience_hold on --tier workspace`. To see a server's stored
+facts:
 
 ```bash
 daimon tenants audience-report discord GUILD_ID

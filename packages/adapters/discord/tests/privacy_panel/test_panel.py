@@ -9,13 +9,20 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.privacy_panel.panel import (
     PrivacyPanelView,
     build_privacy_main_container,
 )
+from daimon.core.discord_card import component_text
 
 from .conftest import _make_runtime
+
+
+def _assert_notice_sent(send: Any, text: str) -> None:
+    """The one call to `send` was a private card with exactly `text` and no embed."""
+    (call,) = send.call_args_list
+    assert "embed" not in call.kwargs and call.kwargs["ephemeral"] is True
+    assert "\n".join(component_text(call.kwargs["view"].to_components())) == text
 
 
 def _find_button(view: discord.ui.LayoutView, label: str) -> discord.ui.Button[Any]:
@@ -65,12 +72,10 @@ async def test_old_delete_button_answers_pause_without_loading_preview() -> None
     interaction = MagicMock()
     interaction.response.send_message = AsyncMock()
     await view._on_delete(interaction)
-    interaction.response.send_message.assert_awaited_once_with(
-        embed=build_notice_embed(
-            "Deleting your account is paused during the event.\n\n"
-            "Ask the team running Daimon if you need it deleted now."
-        ),
-        ephemeral=True,
+    _assert_notice_sent(
+        interaction.response.send_message,
+        "Deleting your account is paused during the event.\n\n"
+        "Ask the team running Daimon if you need it deleted now.",
     )
 
 
@@ -137,7 +142,9 @@ async def test_interaction_check_rejects_non_invoker() -> None:
     result = await view.interaction_check(interaction)
     assert result is False, "interaction_check must reject non-invoker (return False)"
     interaction.response.send_message.assert_awaited_once()
-    sent_text = interaction.response.send_message.call_args.kwargs["embed"].description
+    sent_text = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert "command invoker" in sent_text, (
         f"Rejection message should mention 'command invoker'; got {sent_text!r}"
     )

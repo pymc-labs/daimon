@@ -26,6 +26,7 @@ from daimon.adapters.discord.billing_panel.panel import (
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.billing_panel import BillingPanelState, MemberRow
 from daimon.core.channel_budget import ChannelBudgetStatus
+from daimon.core.discord_card import component_text
 from daimon.core.promo_credit import ActiveTimedCredit
 from daimon.core.stores.domain import ChannelBudgetRow
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -349,7 +350,7 @@ async def test_topup_select_callback_posts_to_mcp_checkout_and_sends_ephemeral_u
     interaction.response.send_message.assert_awaited_once()
     call_args = interaction.response.send_message.call_args
     assert call_args.kwargs.get("ephemeral") is True, "top-up URL must be sent ephemerally"
-    sent_text = call_args.kwargs["embed"].description
+    sent_text = "\n".join(component_text(call_args.kwargs["view"].to_components()))
     assert checkout_url in sent_text, "the Stripe checkout URL must be forwarded to the admin"
     assert "10" in sent_text, "the amount must appear in the ephemeral message"
 
@@ -476,7 +477,7 @@ async def test_topup_select_renders_an_error_when_the_checkout_call_returns_a_no
     interaction.response.send_message.assert_awaited_once()
     call_args = interaction.response.send_message.call_args
     assert call_args.kwargs.get("ephemeral") is True, "the failure notice must be ephemeral"
-    sent_text = call_args.kwargs["embed"].description
+    sent_text = "\n".join(component_text(call_args.kwargs["view"].to_components()))
     assert "rid: " not in sent_text, "a failed checkout must not expose trace ids"
     assert "checkout.stripe.com" not in sent_text, "no checkout URL may be sent on a failure"
     assert db_session is not None
@@ -509,7 +510,9 @@ async def test_topup_select_refuses_a_demoted_admin_without_creating_a_checkout(
     await topup_select.callback(interaction)
 
     interaction.response.send_message.assert_awaited_once()
-    sent_text = interaction.response.send_message.call_args.kwargs["embed"].description
+    sent_text = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert "Manage Server" in sent_text, (
         f"the refusal must tell the member what permission is missing; got: {sent_text!r}"
     )
@@ -558,11 +561,15 @@ async def test_member_lookup_select_refuses_a_demoted_admin_without_reading_usag
 
     interaction.response.send_message.assert_awaited_once()
     call_args = interaction.response.send_message.call_args
-    sent_text = call_args.kwargs["embed"].description
+    sent_text = "\n".join(component_text(call_args.kwargs["view"].to_components()))
     assert "Manage Server" in sent_text, (
         f"the refusal must tell the member what permission is missing; got: {sent_text!r}"
     )
-    assert "view" not in call_args.kwargs, "no spend card may be rendered for a non-admin"
+    assert not [
+        item
+        for item in call_args.kwargs["view"].walk_children()
+        if isinstance(item, discord.ui.Select)
+    ], "no spend card may be rendered for a non-admin"
     interaction.followup.send.assert_not_awaited()
 
 

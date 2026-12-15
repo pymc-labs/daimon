@@ -145,6 +145,16 @@ def test_a_fold_may_edit_the_changelog_but_a_stray_line_may_not(tmp_path: Path) 
     assert "- **A.**" in found[0].message(), "the message names the stray line"  # type: ignore[attr-defined]
 
 
+def test_a_release_cut_may_write_its_changelog_section(tmp_path: Path) -> None:
+    repo = _history(tmp_path)
+    (repo / "pyproject.toml").write_text('[project]\nversion = "0.3.0"\n[tool.importlinter]\n')
+    (repo / "CHANGELOG.md").write_text(
+        "# Changelog\n\n## [Unreleased]\n\n## [0.3.0] - 2026-12-08\n\nUpgrade notes.\n"
+    )
+    _commit(repo)
+    assert _violations(repo) == [], "a change that sets a new version is a release cut"
+
+
 def test_only_numbered_base_migrations_are_protected(tmp_path: Path) -> None:
     repo = _history(tmp_path)
     hexed = "14d362cce079_file_uploads.py"

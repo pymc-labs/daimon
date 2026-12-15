@@ -22,6 +22,10 @@ NOW = dt.datetime(2026, 11, 26, 12, 0, tzinfo=dt.UTC)
         (RoomFacts(contained=True, narrow=False), "contained"),
         (RoomFacts(contained=True, narrow=True), "contained"),
         (UNKNOWN_FACTS, "contained"),
+        (RoomFacts(contained=False, narrow=False, team_by_mark=True), "team_by_mark"),
+        (RoomFacts(contained=False, narrow=True, team_by_mark=True), "team_by_mark"),
+        (RoomFacts(contained=True, narrow=False, team_by_mark=True), "contained"),
+        (RoomFacts(contained=False, narrow=False, known=False, team_by_mark=True), "contained"),
     ],
 )
 def test_room_of_puts_contained_and_unknown_first(facts: RoomFacts, room: str) -> None:
@@ -36,20 +40,27 @@ async def test_a_turn_off_discord_has_no_room() -> None:
         configuration_target_name=None, role=Role.USER, created_at=NOW, expires_at=NOW,
     )  # fmt: skip
     # No database is reached: the sessionmaker would fail if it were called.
-    assert await turn_room(None, origin, now=NOW) is None  # pyright: ignore[reportArgumentType]
+    assert await turn_room(None, origin, person="2", now=NOW) is None  # pyright: ignore[reportArgumentType]
 
 
 def test_a_room_is_signed_only_with_a_channel() -> None:
-    def claims(place: TurnPlace | None) -> dict[str, str | int]:
+    def claims(place: TurnPlace | None, room: SignedRoom = "team") -> dict[str, str | int]:
         return caller_claims(
             issuer="daimon-test", audience="https://tools.example.com", agent_id="agent-1",
             platform="discord", workspace_id="1", platform_user_id="2", agent_name="Helper",
-            place=place, room="team",
+            place=place, room=room,
         ).payload(now=NOW)  # fmt: skip
 
     assert claims(TurnPlace("3", "4"))["room"] == "team", "a place names its room"
     assert "room" not in claims(None), "no place, no room"
     assert "room" not in claims(TurnPlace(None, None)), "no channel, no room"
+    marked = claims(TurnPlace("3", "4"), "team_by_mark")
+    assert (marked["room"], marked["room_by"]) == ("team", "mark"), "a mark signs as team"
+    others: tuple[SignedRoom, ...] = ("team", "narrow", "contained", "dm")
+    for room in others:
+        assert "room_by" not in claims(TurnPlace("3", "4"), room), room
+    assert not {"room", "room_by"} & set(claims(None, "team_by_mark")), "no channel, neither"
+    assert not {"room", "room_by"} & set(claims(TurnPlace(None, None), "team_by_mark"))
 
 
 @pytest.mark.parametrize(

@@ -27,6 +27,7 @@ from daimon.adapters.mcp.tools.discord._client import (
     rest_client,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.discord._models import ThreadRow
+from daimon.adapters.mcp.tools.discord._post_transport import split_message_content
 from daimon.adapters.mcp.tools.discord._read import (
     _to_thread_row,  # pyright: ignore[reportPrivateUsage]
 )
@@ -80,12 +81,13 @@ async def _create_thread_impl(  # pyright: ignore[reportUnusedFunction]
         if not isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
             raise ToolError("channel does not support threads")
 
+        first, *rest = split_message_content(content)
         _check_create_thread_permission(channel, member)
         await _require_discord_channel_writable(runtime, auth, channel)
 
         if isinstance(channel, discord.ForumChannel):
             try:
-                thread, starter = await channel.create_thread(name=validated_name, content=content)
+                thread, starter = await channel.create_thread(name=validated_name, content=first)
             except discord.Forbidden as e:
                 raise ToolError(
                     "daimon is missing the send_messages permission needed to post in this forum"
@@ -95,12 +97,14 @@ async def _create_thread_impl(  # pyright: ignore[reportUnusedFunction]
                 thread = await channel.create_thread(
                     name=validated_name, type=discord.ChannelType.public_thread
                 )
-                starter = await thread.send(content=content)
+                starter = await thread.send(content=first)
             except discord.Forbidden as e:
                 raise ToolError(
                     "daimon is missing the permission needed to create this thread"
                 ) from e
 
+        # A starter holds one message; the rest follow in the thread, the footer last.
+        extras = [await thread.send(content=chunk) for chunk in rest]
         await record_agent_posts(
             runtime,
             auth,
@@ -116,7 +120,16 @@ async def _create_thread_impl(  # pyright: ignore[reportUnusedFunction]
                     channel_id=str(thread.id),
                     message_id=str(starter.id),
                     parent_channel_id=str(channel.id),
-                    content=content,
+                    content=first,
+                ),
+                *(
+                    PostRecord(
+                        channel_id=str(thread.id),
+                        message_id=str(message.id),
+                        parent_channel_id=str(channel.id),
+                        content=chunk,
+                    )
+                    for message, chunk in zip(extras, rest, strict=True)
                 ),
             ],
         )

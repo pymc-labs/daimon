@@ -4,7 +4,7 @@
     "",
     "Returns ``{\"handle\": ...}``. Wait for the reply with ``await_turn``: it",
     "returns when the Daimon says something or the turn ends, so there is",
-    "nothing to poll. Show the person ``monitoring`` when it is set."
+    "nothing to poll."
   ],
   "parameters": {
     "additionalProperties": false,

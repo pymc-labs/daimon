@@ -8,10 +8,9 @@ import { toast } from "sonner"
 import { api, ApiError, qs, stream, upload } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import type { ChatSession, CreditMeter, Me } from "@/lib/types"
-import type { Card, CardAnswer, Msg, Notice, SessionDetail, StreamEvent } from "./types"
+import type { Card, CardAnswer, Msg, SessionDetail, StreamEvent } from "./types"
 
-/** `monitoring` is set when admins began reading this chat after the page opened. */
-type Thread = { messages: Msg[]; busy: boolean; reconnecting: boolean; next?: number; loadingEarlier: boolean; monitoring?: Notice }
+type Thread = { messages: Msg[]; busy: boolean; reconnecting: boolean; next?: number; loadingEarlier: boolean }
 const threads = new Map<string, Thread>()
 const ctrls = new Map<string, AbortController>()
 const subs = new Set<() => void>()
@@ -108,7 +107,6 @@ function apply(sid: string, e: StreamEvent) {
   else if (e.type === "text") patchLast(sid, (m) => ({ ...m, content: e.text }))
   else if (e.type === "card") patchLast(sid, (m) => ({ ...m, card: e.card }))
   else if (e.type === "done") patchLast(sid, () => e.message)
-  else if (e.type === "monitoring") set(sid, (t) => ({ ...t, monitoring: e.notice }))
   else if (e.type === "settled") {
     // A card answered with no follow-up: the card's message is updated, and the placeholder goes.
     set(sid, (t) => ({ ...t, messages: t.messages.slice(0, -1).map((m) => (m.id === e.message?.id ? e.message : m)) }))
@@ -207,7 +205,10 @@ export function resume(qc: QueryClient, sid: string, from: string) {
   if (!ctrls.has(sid)) void run(qc, sid, `/api/chat/sessions/${sid}/stream`, { from })
 }
 
-export function send(qc: QueryClient, sid: string, content: string, files: File[] = []) {
+/** `prepare` runs before the post (a page saving its pending edits); `context` is read after it and sent with the message. */
+export type SendOpts = { prepare?: () => Promise<void>; context?: () => Record<string, unknown> }
+
+export function send(qc: QueryClient, sid: string, content: string, files: File[] = [], opts: SendOpts = {}) {
   const id = crypto.randomUUID()
   const shown = files.map((f) => ({ name: f.name, size: f.size }))
   set(sid, (t) => ({
@@ -215,7 +216,10 @@ export function send(qc: QueryClient, sid: string, content: string, files: File[
     messages: [...t.messages, { id, role: "user", content, created_at: new Date().toISOString(), attachments: shown.length ? shown : undefined }, placeholder()],
   }))
   // Files upload first; the message names them by id. The message id makes a retried post safe.
-  const body = async () => ({ id, content, attachments: await Promise.all(files.map(upload)) })
+  const body = async () => {
+    await opts.prepare?.()
+    return { id, content, attachments: await Promise.all(files.map(upload)), ...(opts.context && { context: opts.context() }) }
+  }
   return run(qc, sid, `/api/chat/sessions/${sid}/messages`, { body, retry: true, sent: (d) => d.messages.some((m) => m.id === id) })
 }
 

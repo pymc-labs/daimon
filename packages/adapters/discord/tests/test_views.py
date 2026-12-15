@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -10,11 +11,18 @@ import discord
 import pytest
 import structlog
 from daimon.adapters.discord import views
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.views import (
     CancelView,
     GuardedView,
 )
+from daimon.core.discord_card import component_text
+
+
+def _assert_notice_sent(send: Any, text: str) -> None:
+    """The one call to `send` was a private card with exactly `text` and no embed."""
+    (call,) = send.call_args_list
+    assert "embed" not in call.kwargs and call.kwargs["ephemeral"] is True
+    assert "\n".join(component_text(call.kwargs["view"].to_components())) == text
 
 
 def test_module_docstring_names_both_persistent_button_exceptions() -> None:
@@ -58,8 +66,10 @@ def _member_interaction(
     return interaction
 
 
-def _find_button(view: discord.ui.View, label: str) -> discord.ui.Button[GuardedView]:
-    for child in view.children:
+def _find_button(
+    view: discord.ui.View | discord.ui.LayoutView, label: str
+) -> discord.ui.Button[GuardedView]:
+    for child in view.walk_children():
         if isinstance(child, discord.ui.Button) and child.label == label:
             return child  # type: ignore[return-value]  # generic Button
     msg = f"No button with label {label!r}"
@@ -80,9 +90,8 @@ class TestGuardedView:
         interaction = _mock_interaction(user_id=456)
         result = await view.interaction_check(interaction)
         assert result is False, "should reject non-authorized user"
-        interaction.response.send_message.assert_called_once_with(
-            embed=build_notice_embed("Only the command invoker can use these buttons."),
-            ephemeral=True,
+        _assert_notice_sent(
+            interaction.response.send_message, "Only the command invoker can use these buttons."
         )
 
     @pytest.mark.asyncio
@@ -92,10 +101,7 @@ class TestGuardedView:
         interaction = _mock_interaction(user_id=123)
         result = await view.interaction_check(interaction)
         assert result is False, "should reject already-handled interaction"
-        interaction.response.send_message.assert_called_once_with(
-            embed=build_notice_embed("Already handled."),
-            ephemeral=True,
-        )
+        _assert_notice_sent(interaction.response.send_message, "Already handled.")
 
     def test_finalize_disables_children_and_sets_handled(self) -> None:
         view = GuardedView(allowed_user_id=123, timeout=60.0)
@@ -165,10 +171,7 @@ class TestCancelView:
         interaction2 = _mock_interaction(user_id=123)
         result = await view.interaction_check(interaction2)
         assert result is False, "second press should be rejected"
-        interaction2.response.send_message.assert_called_once_with(
-            embed=build_notice_embed("Already handled."),
-            ephemeral=True,
-        )
+        _assert_notice_sent(interaction2.response.send_message, "Already handled.")
 
     @pytest.mark.asyncio
     async def test_wrong_user_rejected(self) -> None:
@@ -215,11 +218,9 @@ class TestCancelView:
         view = CancelView(allowed_user_id=123, cancel=cancel)
         interaction = _member_interaction(user_id=456)
         assert await view.interaction_check(interaction) is False
-        interaction.response.send_message.assert_called_once_with(
-            embed=build_notice_embed(
-                "Only the person who asked, or a Daimon admin, can stop this reply."
-            ),
-            ephemeral=True,
+        _assert_notice_sent(
+            interaction.response.send_message,
+            "Only the person who asked, or a Daimon admin, can stop this reply.",
         )
         assert not cancel.is_set()
 
@@ -229,9 +230,27 @@ class TestCancelView:
         await _find_button(view, "Stop").callback(_mock_interaction(user_id=123))
         interaction = _member_interaction(user_id=456, administrator=True)
         assert await view.interaction_check(interaction) is False
-        interaction.response.send_message.assert_called_once_with(
-            embed=build_notice_embed("Already handled."), ephemeral=True
-        )
+        _assert_notice_sent(interaction.response.send_message, "Already handled.")
+
+    @pytest.mark.asyncio
+    async def test_it_is_the_working_card_with_stop_inside_and_no_stripe(self) -> None:
+        """One box, no accent colour: the card's text, a separator, then Stop in a row."""
+        view = CancelView(allowed_user_id=123, cancel=asyncio.Event())
+        stop = _find_button(view, "Stop")
+        assert view.show("**Thinking**\n-# Haiku 5.5") is view, "the same view stays on the card"
+        assert view.show("**Working on it…**\n> drafting") is view
+        (container,) = view.children
+        assert isinstance(container, discord.ui.Container)
+        assert container.accent_colour is None, "no stripe"
+        text, separator, row = container.children
+        assert isinstance(text, discord.ui.TextDisplay)
+        assert text.content == "**Working on it…**\n> drafting", "the text is rewritten in place"
+        assert isinstance(separator, discord.ui.Separator)
+        assert isinstance(row, discord.ui.ActionRow) and row.children == [stop]
+
+        await stop.callback(_mock_interaction(user_id=123))
+        assert stop.disabled, "a pressed Stop greys out"
+        assert view.text == "**Working on it…**\n> drafting", "and the card keeps its words"
 
     def test_timeout_is_none(self) -> None:
         cancel = asyncio.Event()

@@ -17,8 +17,8 @@ import httpx
 import pytest
 from daimon.adapters.discord.agent_setup.roster_view import RosterView
 from daimon.adapters.discord.commands.agent_setup import AgentSetupCog
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
@@ -112,14 +112,18 @@ async def test_pending_status_replies_without_fetching_roster(
 
     interaction.edit_original_response.assert_awaited_once()
     kwargs = interaction.edit_original_response.call_args.kwargs
-    content = kwargs["embed"].description
+    content = "\n".join(component_text(kwargs["view"].to_components()))
     assert "no agents yet" not in content.lower(), (
         "a seeding tenant must never be told the server has no agents"
     )
     assert "setting up" in content.lower() or "try again" in content.lower(), (
         f"pending status must say the install is being set up; got: {content!r}"
     )
-    assert "view" not in kwargs, "no panel view may be built for a pending tenant"
+    assert not [
+        part
+        for part in kwargs["view"].to_components()[0]["components"]
+        if part["type"] != 10  # a text display: only words, no panel controls
+    ], "no panel may be built for a pending tenant"
     assert calls == [], "a pending tenant must not trigger any MA agents-list/skills-list call"
     assert tenant_id is not None
 
@@ -139,7 +143,7 @@ async def test_failed_status_points_at_snag_followup(
 
     interaction.edit_original_response.assert_awaited_once()
     kwargs = interaction.edit_original_response.call_args.kwargs
-    content = kwargs["embed"].description
+    content = "\n".join(component_text(kwargs["view"].to_components()))
     assert "no agents yet" not in content.lower()
     assert "snag" in content.lower(), (
         f"failed status must point at the snag follow-up; got: {content!r}"
@@ -164,7 +168,7 @@ async def test_unknown_status_fails_closed_to_pending_style_message(
 
     interaction.edit_original_response.assert_awaited_once()
     kwargs = interaction.edit_original_response.call_args.kwargs
-    content = kwargs["embed"].description
+    content = "\n".join(component_text(kwargs["view"].to_components()))
     assert "no agents yet" not in content.lower()
     assert "try again" in content.lower(), (
         f"an unrecognized status must fail closed to the pending-style message; got: {content!r}"
@@ -217,9 +221,12 @@ async def test_stale_picture_option_is_refused_before_the_roster_loads(
     cog = AgentSetupCog(MagicMock())
     await cog.agent_setup.callback(cog, interaction)  # pyright: ignore[reportArgumentType]
 
-    interaction.response.send_message.assert_awaited_once_with(
-        embed=build_notice_embed("Custom pictures are turned off."), ephemeral=True
+    interaction.response.send_message.assert_awaited_once()
+    sent = interaction.response.send_message.await_args.kwargs
+    assert "\n".join(component_text(sent["view"].to_components())) == (
+        "Custom pictures are turned off."
     )
+    assert sent["ephemeral"] is True
     interaction.response.defer.assert_not_awaited()
     interaction.edit_original_response.assert_not_awaited()
     assert calls == [], "the refusal does not load the roster"
@@ -270,7 +277,6 @@ async def test_database_error_answers_the_deferred_reply(
         await cog.agent_setup.callback(cog, interaction)  # pyright: ignore[reportArgumentType]
 
     interaction.followup.send.assert_awaited_once()
-    assert (
-        "Something went wrong on our side."
-        in interaction.followup.send.await_args.kwargs["embed"].description
+    assert "Something went wrong on our side." in "\n".join(
+        component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
     )

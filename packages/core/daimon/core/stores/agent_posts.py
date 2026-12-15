@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnClause
 
 PostKind = Literal["message", "thread"]
-PostSource = Literal["tool", "turn", "auto_thread", "routine"]
+PostSource = Literal["tool", "turn", "auto_thread", "routine", "workflow"]
 # A turn's progress card, answer, notice or controls card, or a routine result.
 PostRole = Literal["status", "answer", "notice", "controls", "routine"]
 
@@ -120,30 +120,26 @@ async def get_post(
     return AgentPostRow.model_validate(row) if row is not None else None
 
 
-async def posted_under(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    parent_channel_id: str,
-    channel_ids: Collection[str],
-) -> bool:
-    """Whether an agent's own tool post in one of `channel_ids` is recorded under the parent.
+async def parents_of(
+    session: AsyncSession, *, tenant_id: uuid.UUID, channel_ids: Collection[str]
+) -> frozenset[str]:
+    """The parents an agent's own tool posts in `channel_ids` are recorded under.
 
     A deleted post counts: this asks where a thread sits, not what is still there.
     """
     if not channel_ids:
-        return False
-    found = await session.scalar(
-        select(AgentPostedMessage.id)
+        return frozenset()
+    rows = await session.scalars(
+        select(AgentPostedMessage.parent_channel_id)
         .where(
             AgentPostedMessage.tenant_id == tenant_id,
             AgentPostedMessage.source == "tool",
             AgentPostedMessage.channel_id.in_(channel_ids),
-            AgentPostedMessage.parent_channel_id == parent_channel_id,
+            AgentPostedMessage.parent_channel_id.is_not(None),
         )
-        .limit(1)
+        .distinct()
     )
-    return found is not None
+    return frozenset(p for p in rows if p is not None)
 
 
 async def list_posts_in(
@@ -169,6 +165,34 @@ async def list_posts_in(
     return [AgentPostRow.model_validate(row) for row in rows.all()]
 
 
+async def find_own_posts(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    agent_id: uuid.UUID,
+    message_id: str,
+    limit: int = 2,
+) -> list[AgentPostRow]:
+    """`agent_id`'s live posts and threads with this id, in whichever channel: a post named
+    by its id alone. A thread is its own row (`kind="thread"`), keyed by its parent, and
+    comes before a message of the same id. More than one channel means the id alone does
+    not say which post is meant."""
+    rows = await session.scalars(
+        select(AgentPostedMessage)
+        .where(
+            AgentPostedMessage.tenant_id == tenant_id,
+            AgentPostedMessage.platform == platform,
+            AgentPostedMessage.agent_id == agent_id,
+            AgentPostedMessage.message_id == message_id,
+            AgentPostedMessage.deleted_at.is_(None),
+        )
+        .order_by(AgentPostedMessage.kind.desc(), AgentPostedMessage.posted_at.desc())
+        .limit(limit)
+    )
+    return [AgentPostRow.model_validate(row) for row in rows.all()]
+
+
 async def list_recent_posts(
     session: AsyncSession,
     *,
@@ -177,8 +201,18 @@ async def list_recent_posts(
     channel_id: str,
     agent_id: uuid.UUID,
     limit: int,
+    thread_ts: str | None = None,
 ) -> list[AgentPostRow]:
-    """`agent_id`'s newest live messages in one channel, newest first."""
+    """`agent_id`'s newest live messages in one channel, newest first; with `thread_ts`,
+    only that thread's root and replies."""
+    in_thread = (
+        []
+        if thread_ts is None
+        else [
+            (AgentPostedMessage.thread_ts == thread_ts)
+            | (AgentPostedMessage.message_id == thread_ts)
+        ]
+    )
     rows = await session.scalars(
         select(AgentPostedMessage)
         .where(
@@ -188,6 +222,7 @@ async def list_recent_posts(
             AgentPostedMessage.agent_id == agent_id,
             AgentPostedMessage.kind == "message",
             AgentPostedMessage.deleted_at.is_(None),
+            *in_thread,
         )
         .order_by(AgentPostedMessage.posted_at.desc(), AgentPostedMessage.message_id.desc())
         .limit(limit)

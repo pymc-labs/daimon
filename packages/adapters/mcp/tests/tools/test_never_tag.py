@@ -211,8 +211,8 @@ async def test_requester_name_when_slack_asked_twice_then_looked_up_once(
     auth = _replace(auth, external_id="T_CACHE")
     runtime = _runtime(sessionmaker)
 
-    first = await _outbound._requester_name(runtime, auth, "C1", "U7")  # pyright: ignore[reportPrivateUsage]
-    second = await _outbound._requester_name(runtime, auth, "C2", "U7")  # pyright: ignore[reportPrivateUsage]
+    first = await _outbound._requester_name(runtime, auth, "C1", "U7", fallback="someone")  # pyright: ignore[reportPrivateUsage]
+    second = await _outbound._requester_name(runtime, auth, "C2", "U7", fallback="someone")  # pyright: ignore[reportPrivateUsage]
 
     assert (first, second) == ("Ann Example", "Ann Example"), "same name both times"
     assert calls == ["U7"], "one users.info call serves both posts"

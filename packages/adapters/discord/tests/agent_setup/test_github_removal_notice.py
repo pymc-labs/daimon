@@ -5,8 +5,10 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
 import pytest
 from daimon.adapters.discord.agent_setup import github_removal
+from daimon.core.discord_card import component_text
 
 
 class _Sessions:
@@ -55,8 +57,14 @@ async def test_removal_notice_uses_ephemeral_reconnect_button_without_dm(
     )
     sent = interaction.followup.send.await_args.kwargs
     assert sent["ephemeral"] is True
-    assert sent["view"].children[0].url == "https://mcp.test/connect"
-    assert sent["embed"].title == "Connect GitHub"
+    card = sent["view"].to_components()
+    assert "embed" not in sent and "content" not in sent
+    words = component_text(card)
+    assert words[0].startswith("### Connect GitHub\nGitHub connection to ")
+    (button,) = [
+        item for item in sent["view"].walk_children() if isinstance(item, discord.ui.Button)
+    ]
+    assert button.url == "https://mcp.test/connect"
     interaction.user.create_dm.assert_not_awaited()
     assert finish.await_args is not None
     assert finish.await_args.kwargs["delivered"] is True

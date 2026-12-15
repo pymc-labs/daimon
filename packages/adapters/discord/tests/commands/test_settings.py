@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from daimon.adapters.discord.commands import settings as cog
+from daimon.core.discord_card import component_text
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.settings_panel import PanelOption, PanelScreen, PanelSelect
 
@@ -59,9 +60,22 @@ def _view() -> cog.SettingsView:
     return cog.SettingsView(MagicMock(), PLACE, SCREEN)
 
 
+def _controls(view: discord.ui.LayoutView) -> list[discord.ui.Item[discord.ui.LayoutView]]:
+    """The card's selects and buttons, in order; they ride inside the card."""
+    return [
+        item
+        for item in view.walk_children()
+        if isinstance(item, discord.ui.Select | discord.ui.Button)
+    ]
+
+
+def _text(view: discord.ui.LayoutView) -> str:
+    return "\n".join(component_text(view.to_components()))
+
+
 def test_guild_only_and_a_select_per_control_with_a_back_button() -> None:
     assert getattr(cog.SettingsCog, "__discord_app_commands_guild_only__", False) is True
-    select, back = _view().children
+    select, back = _controls(_view())
     assert isinstance(select, discord.ui.Select) and isinstance(back, discord.ui.Button)
     assert [(o.label, o.value) for o in select.options] == [
         ("Hidden", "cost_footer:channel:hidden")
@@ -72,21 +86,23 @@ def test_guild_only_and_a_select_per_control_with_a_back_button() -> None:
 def test_a_long_list_adds_previous_and_next_buttons_after_back() -> None:
     """The panel's paging options are buttons that press the ops they name."""
     view = cog.SettingsView(MagicMock(), PLACE, PAGED)
-    buttons = [c for c in view.children if isinstance(c, discord.ui.Button)]
+    buttons = [c for c in _controls(view) if isinstance(c, discord.ui.Button)]
     assert [b.label for b in buttons] == ["Back", "Previous", "Next"]
 
 
 async def test_next_opens_the_page_it_names(press: AsyncMock) -> None:
     interaction = _interaction("")
-    await cog.SettingsView(MagicMock(), PLACE, PAGED).children[3].callback(interaction)  # type: ignore[call-arg]
+    await _controls(cog.SettingsView(MagicMock(), PLACE, PAGED))[3].callback(interaction)  # type: ignore[call-arg]
     assert _args(press)[3] == "open:chat:progress_plans~2"
 
 
-def test_the_embed_carries_the_lines_and_a_refusal_is_red() -> None:
-    assert "Channel: Default." in (cog.screen_embed(SCREEN).description or "")
-    refused = PanelScreen("X", ("a",), notice="Ask a server admin.", ok=False)
-    embed = cog.screen_embed(refused)
-    assert "Ask a server admin." in (embed.description or "") and embed.colour != cog.COLOR_BLURPLE
+def test_the_card_carries_the_lines_and_a_refusal_in_words_without_a_stripe() -> None:
+    assert "Channel: Default." in _text(_view())
+    refused = cog.SettingsView(
+        MagicMock(), PLACE, PanelScreen("X", ("a",), notice="Ask a server admin.", ok=False)
+    )
+    (container,) = refused.to_components()
+    assert "Ask a server admin." in _text(refused) and container.get("accent_color") is None
 
 
 async def test_a_press_goes_to_the_core_with_the_presser_and_redraws(press: AsyncMock) -> None:
@@ -99,7 +115,7 @@ async def test_a_press_goes_to_the_core_with_the_presser_and_redraws(press: Asyn
 
 async def test_back_opens_the_screen_it_names(press: AsyncMock) -> None:
     interaction = _interaction("")
-    await _view().children[1].callback(interaction)  # type: ignore[call-arg]
+    await _controls(_view())[1].callback(interaction)  # type: ignore[call-arg]
     assert _args(press)[3] == "open:chat"
 
 
@@ -118,4 +134,5 @@ async def test_a_control_from_another_server_changes_nothing(
     interaction = _interaction("cost_footer:channel:hidden")
     await _view().change(interaction)
     press.assert_not_awaited()
-    assert interaction.followup.send.await_args.kwargs["embed"].description == cog.OTHER_SERVER
+    sent = interaction.followup.send.await_args.kwargs["view"]
+    assert component_text(sent.to_components()) == [cog.OTHER_SERVER]

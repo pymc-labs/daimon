@@ -99,14 +99,21 @@ async def _create_timer_impl(
 
 
 async def _list_timers_impl(runtime: McpRuntime, auth: AuthIdentity) -> list[Timer]:
-    """A timer's note is the agent's own words about its conversation, so one set
-    across an isolated channel's line stays there, as its routines do."""
     rows = await timers.list_timers(
         runtime.session_factory, tenant_id=auth.tenant_id, account_id=auth.account_id
     )
+    return [_timer(row) for row in await visible_timers(runtime, auth, rows)]
+
+
+async def visible_timers(
+    runtime: McpRuntime, auth: AuthIdentity, rows: list[TaskContinuationRow]
+) -> list[TaskContinuationRow]:
+    """The timers among `rows` this caller is shown. A timer's note is the agent's own
+    words about its conversation, so one set across an isolated channel's line stays
+    there, as its routines do."""
     caller = await load_isolation_view(runtime, auth)
     return [
-        _timer(row)
+        row
         for row in rows
         if caller.sees(row.target_name)
         and caller.sees_place(row.parent_channel_id)

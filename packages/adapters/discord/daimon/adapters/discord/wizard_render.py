@@ -34,11 +34,6 @@ from daimon.core.wizard.state import build_custom_id
 
 import discord
 
-_ACCENT_COLOURS: dict[str, int] = {
-    "blurple": 0x5865F2,
-    "green": 0x57F287,
-}
-
 _BUTTON_STYLES: dict[str, discord.ButtonStyle] = {
     "primary": discord.ButtonStyle.primary,
     "secondary": discord.ButtonStyle.secondary,
@@ -59,9 +54,8 @@ def build_wizard_view(screen: Screen) -> discord.ui.LayoutView:
     """Translate a `Screen` into a real `LayoutView`, matching the posting
     process's component order exactly. See the module docstring for the one
     deliberate divergence (image resolution from `url` only, no `files`)."""
-    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
-        accent_colour=_ACCENT_COLOURS[screen.accent]
-    )
+    # No accent: a Daimon card has no stripe; the head text says "Submitted".
+    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
     container.add_item(discord.ui.TextDisplay(screen.head_text))
     container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 

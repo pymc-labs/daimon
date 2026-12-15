@@ -1,6 +1,6 @@
 [project]
 name = "daimon-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Daimon core library (Managed Agents client, stores, turn pipeline)"
 requires-python = ">=3.12"
 license = "MIT"
@@ -32,6 +32,8 @@ dependencies = [
     "pillow>=11,<13",
     "numpy>=2,<3",
     "python-ulid>=3.1,<4",
+    "cel-python>=0.5,<0.6",
+    "publicsuffixlist>=1.0,<2",
 ]
 
 [project.urls]

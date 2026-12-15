@@ -14,11 +14,13 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.adapters.discord.document_versions import SweepOwner
 from daimon.core import direct_messages as core_direct_messages
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.direct_messages import DirectMessageReply
+from daimon.core.discord_card import component_text
 from daimon.core.dm_access import DmAgent
 from daimon.core.errors import DaimonError
 from daimon.core.membership import CachedMembershipResolver, Membership
@@ -39,9 +41,9 @@ from mux.contracts.ids import Scope
 
 
 def sent_text(call):
-    """The words of one send: an embed's description, or plain content."""
-    if "embed" in call.kwargs:
-        return call.kwargs["embed"].description
+    """The words of one send: a card's text, or plain content."""
+    if isinstance(call.kwargs.get("view"), discord.ui.LayoutView):
+        return "\n".join(component_text(call.kwargs["view"].to_components()))
     return call.args[0] if call.args else None
 
 
@@ -87,7 +89,7 @@ def private_reply(row, text="private answer"):
 def message(message_id=101):
     msg = MagicMock(spec=discord.Message)
     msg.id = message_id
-    msg.author = SimpleNamespace(id=999, bot=False)
+    msg.author = SimpleNamespace(id=999, bot=False, mutual_guilds=[])
     msg.channel = MagicMock(spec=discord.DMChannel)
     msg.channel.id = 555
     msg.channel.send = AsyncMock(return_value=SimpleNamespace(id=888, edit=AsyncMock()))
@@ -541,10 +543,8 @@ async def test_controls_answer_at_once_while_a_reply_is_running(
         else:
             pressed = switch_view(msg).children[0 if control == "switch" else 1].callback(click)
         await asyncio.wait_for(pressed, timeout=1)
-    embed = click.response.send_message.await_args.kwargs["embed"]
-    assert embed.color == module.build_notice_embed("", neutral=True).color, (
-        "a busy notice is a neutral card"
-    )
+    busy = click.response.send_message.await_args.kwargs["view"]
+    assert isinstance(busy, discord.ui.LayoutView), "a busy notice is a card"
     assert click.response.send_message.await_args.kwargs["ephemeral"] is True
     assert (await conversation(db_session_factory)).scope_id == old.scope_id
     await cog.cog_unload()
@@ -913,15 +913,16 @@ async def test_dm_turn_card_rechecks_delivery_access_before_every_write(
 
 
 @pytest.mark.parametrize(
-    ("dm_pings", "pings", "expected"),
-    [(False, True, False), (True, False, False), (True, True, True)],
+    ("dm_pings", "pings"),
+    [(False, True), (True, False), (True, True)],
     ids=["dm-off", "pings-off", "both-on"],
 )
-async def test_dm_answer_pings_only_where_dm_completion_pings_and_completion_pings_are_on(
-    db_session_factory, monkeypatch, dm_pings, pings, expected
+async def test_a_dm_answer_is_a_new_message_that_never_mentions_the_asker(
+    db_session_factory, monkeypatch, dm_pings, pings
 ):
-    """On, the answer is a new message, which notifies by itself, and the card is deleted;
-    off, the answer edits the card in place. A DM answer never mentions the asker."""
+    """Whatever the completion pings, the answer is a new plain message under the card,
+    which is then deleted: a card can never become the answer. A DM answer never
+    mentions the asker, since a new DM notifies by itself."""
     from daimon.core.turn.state import TextBlock, TurnState
 
     cog, tenants, fetch, reply = await setup(db_session_factory, monkeypatch)
@@ -953,11 +954,9 @@ async def test_dm_answer_pings_only_where_dm_completion_pings_and_completion_pin
     card_message = posted[-1]
     await card.on_terminal_success(TurnState(content=[TextBlock(kind="text", text="The answer")]))
     fresh = posted[posted.index(card_message) + 1 :]
-    assert bool(fresh) is expected, "a ping is a new answer message, only when on"
+    assert [m.kwargs["content"].split("\n")[0] for m in fresh] == ["The answer"]
     assert not any("<@999>" in str(m.kwargs.get("content", "")) for m in posted)
-    assert (card_message.delete.await_count == 1) is expected, (
-        "the card is deleted behind a pinged answer and kept otherwise"
-    )
+    assert card_message.delete.await_count == 1, "the card goes once the answer is up"
 
 
 async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owner_id: int):
@@ -977,17 +976,16 @@ async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owne
             account=SimpleNamespace(id=principal.account_id),
             thread_id="4242",
         )
-        if enabled:
-            await set_workspace_feature(
-                session,
-                None,
-                tenant_id=tenants[0].id,
-                platform="discord",
-                key="thread_new",
-                value="on",
-                account_id=None,
-                surface="cli",
-            )
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=tenants[0].id,
+            platform="discord",
+            key="thread_new",
+            value="on" if enabled else "off",
+            account_id=None,
+            surface="cli",
+        )
     cog.bot.user = SimpleNamespace(id=1)
     thread = MagicMock(spec=discord.Thread)
     thread.owner_id, thread.parent_id = owner_id, 77
@@ -1007,7 +1005,9 @@ async def test_new_in_a_thread_daimon_started_starts_fresh_when_thread_new_is_on
     assert row is not None and row.fresh_start_requested_at is not None, (
         "the caller's session in the thread is marked to start fresh"
     )
-    assert "Starting fresh" in sent.kwargs["embed"].description, "the fresh-start notice"
+    assert "Starting fresh" in "\n".join(component_text(sent.kwargs["view"].to_components())), (
+        "the fresh-start notice"
+    )
 
 
 @pytest.mark.parametrize(("enabled", "owner_id"), [(False, 1), (True, 2)], ids=["off", "not-own"])
@@ -1242,6 +1242,9 @@ async def test_dm_turn_files_are_swept_into_the_dm_and_gated_by_dm_access(
     schedule = cog.bot.schedule_dm_output_sweep
     schedule.assert_called_once()
     assert schedule.call_args.args == (msg.channel, _FILES)
+    assert schedule.call_args.kwargs["owner"] == SweepOwner(tenants[0].id, True), (
+        "the DM's files are recorded under its workspace, as a person's turn"
+    )
     may_post = schedule.call_args.kwargs["may_post"]
     assert await may_post() is True
     delivery.side_effect = DirectMessageAccessRevoked("delivery_access_revoked", message="gone")
@@ -1313,6 +1316,7 @@ def dm_message(message_id=101, content="hello", attachments=(), snapshots=()):
 def attachment(filename="photo.png", *, voice=False):
     att = MagicMock(spec=discord.Attachment)
     att.filename = filename
+    att.size = 3
     att.is_voice_message.return_value = voice
     return att
 

@@ -44,8 +44,9 @@ PERSISTENT_WORKSPACE = Profile(
     mcp_policy_keys=("allowed_tools", "required"),
     tool_readback="compiled",
     skill_digest="content",
-    # SKILL.md uploads with plain frontmatter (`drivers/openai/skills.py` `plain_manifest`).
-    skill_copy_format="plain-frontmatter",
+    # SKILL.md uploads with plain frontmatter (`drivers/openai/skills.py` `plain_manifest`);
+    # v2 also writes escaped quoted values escape-free, so v1 copies upload again.
+    skill_copy_format="plain-frontmatter-v2",
     # The readback bounds in `drivers/openai/skills.py`: what is installed can be read back.
     skill_limits=SkillLimits(total_bytes=28 * MIB, file_bytes=25 * MIB, files=500),
     support={
@@ -70,6 +71,7 @@ PERSISTENT_WORKSPACE = Profile(
         # Missed events cannot be replayed; state is rebuilt from saved items.
         "reconcile": "emulated",
         "steer": "native",
+        "video_input": "unsupported",
         "native_event_replay": "unsupported",
         "event_previews": "native",
         # Actual-SDK tests verify owned metadata, host-resolved MCP credentials
@@ -111,6 +113,7 @@ CONVERSATION_ONLY = Profile(
         "usage_observations": "native",
         "reconcile": "emulated",
         "steer": "native",
+        "video_input": "unsupported",
         "native_event_replay": "unsupported",
         "event_previews": "native",
         # Resource access is independent of the conversation-only environment;
