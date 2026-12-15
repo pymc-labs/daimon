@@ -1,7 +1,22 @@
 # How Daimon works
 
-The concepts behind Daimon, in the order a new reader needs them. Each section
-says what the thing is and links to the page that covers it in full.
+Give two agents access to one team calculation and you can change the calculation in one place.
+Daimon checks where the agents can work. Your tool decides which records to return.
+
+## Check the same report in two places
+
+1. Choose one definition of sales. For example, count completed orders and exclude cancellations.
+2. Expose that calculation through an [MCP server](mcp-servers.md). MCP is a standard for calling tools.
+3. Connect the tool to each agent. Ask both to use it for the same dates, time zone and permitted records.
+4. Check which tool each agent actually called. Compare the returned totals before comparing the explanations.
+
+Connecting a tool leaves an agent free to choose another route. If the calculation must run every time,
+use a [workflow](workflows.md) with an explicit tool step. Restrict other routes separately.
+
+Anyone with a valid Daimon publication link can open it. For restricted reports, use a service that checks each reader when they open the link. A message already posted in a channel can be seen by the channel’s audience.
+
+Test the same question from two channels with different permissions. Check that the server refuses
+records the audience cannot see. Test a tool with an explicit ask rule in chat and in a routine.
 
 ## Workspace
 
@@ -25,9 +40,7 @@ agents, [Model providers](providers.md) for the backends and
 
 ## Channels, threads and direct messages
 
-Mention an agent in a channel and it answers in a **thread**. A thread is one
-conversation with one running session, so people in the thread share its files and
-history. A **channel rule** can limit who reads and writes in a channel, and an
+Mention an agent in a channel and it answers in a **thread**. By default each person has a session in the thread. A shared thread can use one session for its participants. A **channel rule** can limit who reads and writes in a channel, and an
 **agent rule** can keep an agent to some channels.
 
 A **direct message** (DM) is a private conversation between one person and an agent.
@@ -54,13 +67,12 @@ keeps **channel** memory of its own.
 
 **Repository memory** holds notes about a GitHub repo that every agent working on
 it shares. See [Isolation](isolation.md#agent-memory) and
-[Repository memory](repo-memory.md).
+[Repository memory](context.md#what-it-holds).
 
 ## Keys and MCP servers
 
 A **key** is a secret an agent uses for a service, such as a token for a data API.
-Agent keys are shared by everyone who uses the agent, and a member may add one but
-only an admin may replace it. A **coding key** lets Claude Code talk to one agent.
+A shared key can let multiple people use the same service account. Check its scope before connecting it. A **coding key** lets Claude Code talk to one agent.
 
 An **MCP server** gives an agent more tools, such as Notion or Linear. A server
 that signs people in lets each person connect their own account. See
@@ -84,11 +96,10 @@ chat, with an agent key. See [Helpers and handoffs](helpers.md).
 
 ## Approvals and permissions
 
-Before an agent writes to an outside service in a chat reply, Daimon posts an
-**Approve** card, and only the requester can answer it. Admins choose where agents
-ask and where they may write without asking. **Permissions** are the rules for who may
-read, write and change what. See [Approvals](approvals.md) and
-[Permissions](permissions.md).
+A [permission](permissions.md) decides whether a request may proceed.
+When a call requires [approval](approvals.md), the requester reviews it in chat.
+An unattended run cannot press a button. Check [unattended rules](unattended.md)
+before scheduling work.
 
 ## Features and their levels
 

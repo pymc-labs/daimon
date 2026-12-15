@@ -1806,7 +1806,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         platforms=EVERY_PLATFORM,
         requires=("repo_memory_setup",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
-        page="repo-memory.md#what-it-holds",
+        page="context.md#what-it-holds",
     ),
     FeatureSpec(
         key="context_provider",
@@ -1823,7 +1823,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         ),
         backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
-        page="context-providers.md#bind-a-provider",
+        page="context.md#bind-a-provider",
     ),
     FeatureSpec(
         key="history_depth",
