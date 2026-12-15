@@ -305,16 +305,18 @@ class _StdioUpstream:
 
 
 async def _end_group(process: asyncio.subprocess.Process, grace_s: float) -> None:
-    """Stop a process started in its own session, and anything left in its group."""
+    """Stop a process started in its own session, and anything left in its group. One that
+    exited and was reaped is left alone: its pid may belong to someone else now."""
 
     def signal_group(sig: signal.Signals) -> None:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(process.pid, sig)
 
-    if process.returncode is None:
-        signal_group(signal.SIGTERM)
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), grace_s)
+    if process.returncode is not None:
+        return
+    signal_group(signal.SIGTERM)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(process.wait(), grace_s)
     signal_group(signal.SIGKILL)
     await process.wait()
 
@@ -330,6 +332,10 @@ class _Open:
     upstreams: dict[tuple[str, str], _Upstream] = field(
         default_factory=dict[tuple[str, str], _Upstream]
     )
+    starts: dict[tuple[str, str], asyncio.Lock] = field(
+        default_factory=dict[tuple[str, str], asyncio.Lock]
+    )
+    """One lock per upstream, so two first calls start one process."""
     tools: dict[str, dict[str, JsonObject | None]] = field(
         default_factory=dict[str, dict[str, JsonObject | None]]
     )
@@ -423,8 +429,13 @@ class TargetRelay:
 
     async def _upstream(self, item_id: uuid.UUID, state: _Open, target: str,
                         persona: str) -> _Upstream:  # fmt: skip
-        if (found := state.upstreams.get((target, persona))) is not None:
-            return found
+        async with state.starts.setdefault((target, persona), asyncio.Lock()):
+            if (found := state.upstreams.get((target, persona))) is not None:
+                return found
+            return await self._start_upstream(item_id, state, target, persona)
+
+    async def _start_upstream(self, item_id: uuid.UUID, state: _Open, target: str,
+                              persona: str) -> _Upstream:  # fmt: skip
         config = self._target(target)
         mapped = next((t for t in state.case.world.targets or () if t.name == target), None)
         if mapped is None or persona not in mapped.personas:

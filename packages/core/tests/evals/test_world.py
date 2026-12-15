@@ -23,6 +23,7 @@ from daimon.core.evals.sandbox.runtime import EXEC_UID
 from daimon.core.evals.world.dispatch import FakeWorld, ItemNotRunningError, issue_world_token
 from daimon.core.evals.world.http_app import create_world_app
 from daimon.core.evals.world.model import HttpCall, ItemRef, WorldRequest
+from daimon.core.evals.world import relay as relay_module
 from daimon.core.evals.world.relay import TargetRelay, call_kind, refusal
 from daimon.core.evals.world.services.git import GitReply
 from daimon.core.evals.world.simulator import SimAnswer, SimContext, build_prompt, parse_answer
@@ -400,6 +401,17 @@ async def test_relay_over_http_when_draft_then_cancel_then_confirms_are_refused_
     assert logged[3].rpc and logged[3].rpc.response_bytes > 0 and logged[3].rpc.persona == "u1"
 
 
+async def test_end_group_when_the_process_was_reaped_then_no_signal_is_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[int] = []
+    monkeypatch.setattr(relay_module.os, "killpg", lambda pid, sig: sent.append(sig))
+    process = await asyncio.create_subprocess_exec("true", start_new_session=True)
+    await process.wait()
+    await relay_module._end_group(process, 1)  # pyright: ignore[reportPrivateUsage]
+    assert sent == [], "a reaped pid may belong to another process group now"
+
+
 async def test_relay_over_stdio_when_read_only_then_unannotated_reads_are_refused(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
@@ -504,6 +516,33 @@ async def test_relay_when_target_misbehaves_then_no_cookie_carries_and_all_is_lo
         ("tools/list", None, "ValidationError"),
         ("resources/read", "method", "This run relays only tools, so this message was not sent."),
     ], "a malformed reply and a refused method are both logged"  # fmt: skip
+
+
+async def test_relay_over_stdio_when_first_calls_race_then_one_process_starts(
+    db_committing_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    case = _target_case(u1={"profile": "alex"})
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="web")
+        item_id = await make_running_item(session, tenant.id, case)
+    server = [sys.executable, "-m", "daimon.testing.eval_target"]
+    config = EvalTarget(command=server, timeout_s=60, profiles={"alex": {}})
+    relay = TargetRelay(db_session_factory, {"records": config})
+    starts: list[str] = []
+    start = relay_module._StdioUpstream.start  # pyright: ignore[reportPrivateUsage]
+
+    async def counted(*args: Any) -> Any:
+        starts.append("start")
+        return await start(*args)
+
+    monkeypatch.setattr(relay_module._StdioUpstream, "start", counted)  # pyright: ignore[reportPrivateUsage]
+    await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
+    try:
+        await asyncio.gather(*(relay.rpc(item_id, "records", "u1", _rpc(n, "ping")) for n in (1, 2)))
+    finally:
+        await relay.close(item_id)
+    assert starts == ["start"], "two first calls for one persona start one process"
 
 
 async def test_relay_when_calls_race_for_the_last_slots_then_the_limit_holds(
