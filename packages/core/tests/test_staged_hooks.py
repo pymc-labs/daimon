@@ -29,58 +29,54 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 NOW = datetime(2026, 12, 13, tzinfo=UTC)
 ROOT = Path(__file__).parents[3]
 
-SWITCH_ON = ("core/daimon/core/features/staged.py", "switch_on")
+#: The file of `switch_on`, the one test of On.
+STAGED = "core/daimon/core/features/staged.py"
 
 
 @dataclass(frozen=True)
 class Mention:
-    """A staged switch's key in product code that is not an argument of `switch_on`."""
+    """A file that holds a staged switch's key outside a `switch_on(...)` call, and why."""
 
     reason: str
-    read_by: tuple[str, str] | None = None
-    """The function that reads the switch this names, held to the same test as a hook."""
+    read_by: str | None = None
+    """The file that reads the switch this names, held to the same test as a hook."""
 
 
-#: Every place a staged switch's key is written outside a `switch_on(...)` call, by file and
-#: function, found by `test_every_staged_switch_is_read_through_switch_on`.
-UNGATED: dict[tuple[str, str], Mention] = {
-    ("core/daimon/core/_models.py", "<module>"): Mention("the `spaces` table's name"),
-    ("core/daimon/core/capability_tools.py", "<module>"): Mention(
+#: Every file that holds a staged switch's key outside a `switch_on(...)` call, found by
+#: `test_every_staged_switch_is_read_through_switch_on`.
+UNGATED: dict[str, Mention] = {
+    "core/daimon/core/_models.py": Mention("the `spaces` table's name"),
+    "core/daimon/core/capability_tools.py": Mention(
         "the tools each switch offers; the feature gate hides and refuses them below On "
         "(`hides_tools`, `features/test_session_toolset.py`)"
     ),
-    ("core/daimon/core/erasure.py", "<module>"): Mention(
+    "core/daimon/core/erasure.py": Mention(
         "an erasure entry, run whatever the switch says: a copy made in Report only is still "
         "the person's"
     ),
-    ("core/daimon/core/features/registry.py", "<module>"): Mention("declares the switches"),
-    ("core/daimon/core/features/staged.py", "<module>"): Mention("names the staged switches"),
-    ("core/daimon/core/spaces.py", "<module>"): Mention("the access policy's `spaces:` key"),
-    ("core/daimon/core/spaces.py", "_specs"): Mention("the access policy's `spaces:` key"),
-    ("core/daimon/core/spaces.py", "from_yaml_spaces"): Mention("the `spaces:` key"),
-    ("core/daimon/core/spaces.py", "load_yaml_spaces_doc"): Mention("the `spaces:` key"),
-    ("core/daimon/core/spaces.py", "spaces_of"): Mention("the `spaces:` key"),
-    ("core/daimon/core/access_policy.py", "_spaces_in_order"): Mention(
+    "core/daimon/core/features/registry.py": Mention("declares the switches"),
+    STAGED: Mention("names the staged switches"),
+    "core/daimon/core/spaces.py": Mention(
+        "the access policy's and the Spaces file's `spaces:` key"
+    ),
+    "core/daimon/core/access_policy.py": Mention(
         "the access policy's `spaces` field, put in its `space_order`"
     ),
-    ("core/daimon/core/stores/access_policy.py", "_check_spaces"): Mention(
-        "the access policy's `spaces` field"
-    ),
-    ("adapters/cli/daimon/adapters/cli/commands/spaces.py", "<module>"): Mention(
+    "core/daimon/core/stores/access_policy.py": Mention("the access policy's `spaces` field"),
+    "adapters/cli/daimon/adapters/cli/commands/spaces.py": Mention(
         "the Spaces file's `spaces:` key; the commands read the switch with `spaces_on`"
     ),
-    ("adapters/cli/daimon/adapters/cli/main.py", "<module>"): Mention(
+    "adapters/cli/daimon/adapters/cli/main.py": Mention(
         "the `daimon spaces` group's name; the group runs before On on purpose "
         "(`adapters/cli/tests/commands/test_staged_groups.py`)"
     ),
-    ("adapters/discord/daimon/adapters/discord/audience_raw.py", "raw_facts_wanted"): Mention(
+    "adapters/discord/daimon/adapters/discord/audience_raw.py": Mention(
         "Discord's raw facts are written from Report only, so Report only measures on what On "
         "reads; they change nothing a person sees "
         "(`adapters/discord/tests/test_audience_raw.py`)"
     ),
-    ("adapters/scheduler/daimon/adapters/scheduler/staged.py", "<module>"): Mention(
-        "a loop's switch",
-        read_by=("adapters/scheduler/daimon/adapters/scheduler/staged.py", "run_staged_loop"),
+    "adapters/scheduler/daimon/adapters/scheduler/staged.py": Mention(
+        "a loop's switch", read_by="adapters/scheduler/daimon/adapters/scheduler/staged.py"
     ),
 }
 
@@ -186,57 +182,43 @@ async def test_a_signed_room_is_the_spaces_answer_only_where_spaces_is_on(
     assert await room() == ("C1", "team")
 
 
-def _function(path: str, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
-    tree = ast.parse((ROOT / "packages" / path).read_text())
-    [found] = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name == name
-    ]
-    return found
-
-
 def _calls_switch_on(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and (
         getattr(node.func, "id", getattr(node.func, "attr", None)) == "switch_on"
     )
 
 
+def _a_value_against_on(node: ast.Compare) -> bool:
+    sides = (node.left, *node.comparators)
+    return any(isinstance(n, ast.Constant) and n.value == "on" for n in sides) and any(
+        isinstance(n, ast.Attribute) and n.attr == "value" for n in sides
+    )
+
+
 def _on_problems(hook: ast.AST) -> list[str]:
-    """Why `hook` may open on something other than On: a comparison with "on" that is not
-    `<x>.value == "on"`, a read of `.on`, or no test for On at all."""
+    """Why `hook` (a reader's whole file) may open on something other than On: a comparison
+    of a `.value` with "on" that is not `<x>.value == "on"`, a read of `.on`, or no test for
+    On at all. Other comparisons with "on" (an audience hold's mode) are not a switch's."""
     problems: list[str] = []
     tests_on = False
     for node in ast.walk(hook):
         if isinstance(node, ast.Attribute) and node.attr == "on":
-            problems.append(f"line {node.lineno}: reads .on")
+            problems.append(f"reads .on: {ast.unparse(node)}")
         if _calls_switch_on(node):
             tests_on = True
-        if isinstance(node, ast.Compare) and any(
-            isinstance(side, ast.Constant) and side.value == "on"
-            for side in (node.left, *node.comparators)
-        ):
+        if isinstance(node, ast.Compare) and _a_value_against_on(node):
             equal = [type(op) for op in node.ops] == [ast.Eq]
             of_value = isinstance(node.left, ast.Attribute) and node.left.attr == "value"
             if equal and of_value:
                 tests_on = True
             else:
-                problems.append(f"line {node.lineno}: {ast.unparse(node)}")
+                problems.append(ast.unparse(node))
     return problems if tests_on else [*problems, "never tests On"]
 
 
-def _keys_in(node: ast.AST, where: str) -> Iterator[tuple[str, ast.Constant]]:
-    """Each staged switch key under `node`, with the function it is in."""
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.Constant) and child.value in STAGED_SWITCHES:
-            yield where, child
-        named = isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef)
-        yield from _keys_in(child, child.name if named else where)  # pyright: ignore[reportAttributeAccessIssue]
-
-
-def _staged_keys() -> Iterator[tuple[str, str, int, bool]]:
-    """Each staged switch key in product code that is not a docstring: (file, function,
-    line, whether it is an argument of `switch_on`)."""
+def _staged_keys() -> Iterator[tuple[str, int, bool]]:
+    """Each staged switch key in product code that is not a docstring: (file, line, whether
+    it is an argument of `switch_on`)."""
     files = [
         *(ROOT / "packages/core").glob("daimon/**/*.py"),
         *(ROOT / "packages/adapters").glob("*/daimon/**/*.py"),
@@ -249,27 +231,28 @@ def _staged_keys() -> Iterator[tuple[str, str, int, bool]]:
         tree = ast.parse(text)
         docs = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr)}
         through = {id(a) for n in ast.walk(tree) if _calls_switch_on(n) for a in n.args}  # pyright: ignore[reportAttributeAccessIssue]
-        for where, key in _keys_in(tree, "<module>"):
-            if id(key) not in docs:
-                yield path, where, key.lineno, id(key) in through
+        for key in ast.walk(tree):
+            staged = isinstance(key, ast.Constant) and key.value in STAGED_SWITCHES
+            if staged and id(key) not in docs:
+                yield path, key.lineno, id(key) in through
 
 
 def test_every_staged_switch_is_read_through_switch_on() -> None:
-    """Found from the code: a staged switch's key goes to `switch_on`, or it is in `UNGATED`
-    with its reason, and a function that reads it another way passes the hook test."""
+    """Found from the code: a staged switch's key goes to `switch_on`, or its file is in
+    `UNGATED` with its reason, and every file that reads a switch passes the hook test."""
     found = list(_staged_keys())
-    stray = [
-        f"{path}:{line} ({where})"
-        for path, where, line, through in found
-        if not through and (path, where) not in UNGATED
-    ]
-    assert not stray, f"read a staged switch through switch_on, or list it in UNGATED: {stray}"
-    stale = set(UNGATED) - {(path, where) for path, where, _, _ in found}
-    assert not stale, f"no longer names a staged switch: {stale}"
-    readers = {SWITCH_ON, *(m.read_by for m in UNGATED.values() if m.read_by)}
-    readers |= {(p, w) for p, w, _, through in found if through and w != "<module>"}
-    for path, name in sorted(readers):
-        assert not _on_problems(_function(path, name)), (path, name, _on_problems(_function(path, name)))  # fmt: skip
+    ungated = {path for path, _, through in found if not through}
+    stray = sorted(ungated - set(UNGATED))
+    assert not stray, (
+        f"read a staged switch through switch_on, or list the file in UNGATED: {stray}"
+    )
+    stale = sorted(set(UNGATED) - ungated)
+    assert not stale, f"no longer names a staged switch outside switch_on: {stale}"
+    readers = {STAGED, *(m.read_by for m in UNGATED.values() if m.read_by)}
+    readers |= {path for path, _, through in found if through}
+    for path in sorted(readers):
+        problems = _on_problems(ast.parse((ROOT / "packages" / path).read_text()))
+        assert not problems, (path, problems)
 
 
 @pytest.mark.parametrize(
@@ -283,10 +266,24 @@ def test_every_staged_switch_is_read_through_switch_on() -> None:
         ("return f.on", False),
         ('return f.value == "on" or g.on', False),
         ("return True", False),
+        ('return f.value == "on" and mode != "on"', True),
+        ('return f.value == "on"\n\ndef other(f):\n    return f.on', False),
+    ],
+    ids=[
+        "value-is-on",
+        "switch-on",
+        "value-is-not-on",
+        "value-in-on-and-shadow",
+        "on-on-the-left",
+        "reads-on",
+        "reads-on-too",
+        "no-test",
+        "another-setting-s-mode",
+        "another-function-of-the-file-reads-on",
     ],
 )
 def test_the_hook_test_rejects_any_other_reading_of_on(body: str, opens_only_at_on: bool) -> None:
     """`.on` is true for every value but off and hidden, so for Report only (`shadow`) too,
     which must change nothing."""
-    hook = ast.parse(f"async def hook(f, g, s, t):\n    {body}\n")
+    hook = ast.parse(f"async def hook(f, g, s, t):\n    {body}\n")  # a reader's whole file
     assert (not _on_problems(hook)) is opens_only_at_on
