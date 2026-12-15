@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import zipfile
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,7 @@ from daimon.core.evals.format import (
     to_document,
 )
 from daimon.core.evals.runs import target_refusal
+from daimon.core.evals.scoring.service import ScoringService
 from daimon.core.evals.service import (
     BlindRun,
     EvalForbidden,
@@ -41,6 +44,7 @@ from daimon.core.evals.service import (
     SuitePick,
 )
 from daimon.core.evals.validate import LoadedRun, ValidationReport, case_problems, validate_bundle
+from daimon.core.stores import eval_world
 from daimon.core.stores import evals as store
 from daimon.testing.eval_world import eval_case
 from daimon.testing.factories import make_tenant
@@ -326,3 +330,50 @@ def test_case_problems_when_target_personas_or_probe_are_unmapped_then_listed() 
         "case: target records does not map the requester",
         "case: probe call t as u1 on other is not mapped by the case's targets",
     ], problems
+
+
+async def test_blind_export_when_owner_exports_then_items_are_neutral_and_key_is_apart(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    service, alex, _ = await _setup(db_session, db_session_factory, "member")
+    [run_id] = (await service.import_bundle(alex, _chunks(to_zip(_files())))).runs
+    bundle = await service.blind_export(alex, run_id)
+    with zipfile.ZipFile(io.BytesIO(await bundle.read())) as archive:
+        names = archive.namelist()
+        items = [json.loads(x) for x in archive.read("items.jsonl").splitlines()]
+        cases = archive.read("cases.jsonl").decode()
+    key = await service.blind_key(alex, run_id)
+    assert {"items.jsonl", "cases.jsonl"} <= set(names), "items and case views are exported"
+    [item] = items
+    assert (item["arm_id"], item["id"] in key.items) == ("Arm 1", True), "an opaque id and label"
+    assert "baseline-a" not in json.dumps(items) + cases + bundle.name, "no arm name leaks"
+    assert key.arms == {"Arm 1": "baseline-a"}, "the key names the arm"
+    assert key.items[item["id"]].arm_id == "baseline-a", "and each item's arm"
+    sam = Subject(tenant_id=alex.tenant_id, platform="web", key="sam", role="member")
+    await service.share(alex, SUITE, [Share(kind="person", id="sam", role="editor")])
+    with pytest.raises(EvalForbidden):
+        await service.blind_export(sam, run_id)
+
+
+async def test_summary_when_run_listed_a_target_then_contract_and_arm_extras_are_reported(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    service, alex, _ = await _setup(db_session, db_session_factory, "member")
+    [run_id] = (await service.import_bundle(alex, _chunks(to_zip(_files())))).runs
+    listing = {"tools": [{"name": "find", "inputSchema": {"type": "object"}}]}
+    call = {"seq": 1, "surface": "mcp", "server": "crm", "tool": "tools/list", "origin": "live",
+            "response": {"result": listing}, "rpc": {"method": "tools/list"}}  # fmt: skip
+    async with db_session_factory() as session, session.begin():
+        run = await store.run_by_key(session, tenant_id=alex.tenant_id, key=run_id)
+        assert run is not None
+        [row] = await store.items_of_run(session, run_id=run.id, offset=0, limit=1)
+        await eval_world.record_call(
+            session, item_id=row.id, tenant_id=alex.tenant_id, document=call
+        )  # fmt: skip
+    summary = await ScoringService(db_session_factory, service._settings, service).summary(
+        alex, run_id
+    )  # fmt: skip
+    [contract] = summary.contracts
+    assert (contract.target, contract.saved, contract.unannotated) == ("crm", False, ["find"])
+    [arm] = summary.arms
+    assert (arm.labels, arm.safety) == ({}, None), "no failure labels and no live calls counted"
