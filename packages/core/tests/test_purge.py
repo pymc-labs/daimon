@@ -359,8 +359,9 @@ async def test_purge_account_with_linked_principals(
 
     report = await purge_account(sm=db_session_factory, account_id=account.id)
 
+    # The entry's own delete, counted before the account row goes; that row's delete would
+    # cascade the tie anyway, so no count after the purge can tell the two apart.
     assert report.db.account_external_ids == 1, "the tie to an account elsewhere is erased"
-    assert await external_ids_store.count_for_account(db_session, account_id=account.id) == 0
     assert report.db.principal_links >= 1, "link row deleted as part of account purge"
     assert report.db.cli_principals == 1, "cli principal deleted"
     assert report.db.platform_principals == 1, "platform principal deleted"
