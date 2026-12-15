@@ -22,6 +22,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import list_agents_by_tenant, list_environments_by_tenant
 from daimon.core.errors import SettlePending
+from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.ma import core_admin_port, delete_skill_and_versions
 from daimon.core.mcp_vault import RELAY_VAULT_PREFIX, SHARED_VAULT_PREFIX
 from daimon.core.mux_backend import managed_agents, platform_scope, resource_ref, resource_scope
@@ -98,14 +99,23 @@ async def retire(
         return await store.finish_retirement(session, tenant_id=tenant_id, archived_at=archived_at)
 
 
-def _session_deleter(client: AsyncAnthropic, scope: Scope) -> Deleter:
-    async def delete(session_id: str) -> None:
+def _session_deleter(
+    client: AsyncAnthropic, scope: Scope, legacy_anthropic: AsyncAnthropic | None
+) -> Deleter:
+    async def delete_in(reader: AsyncAnthropic, session_id: str) -> None:
         backend = managed_agents(
-            client, scope=scope, resources=frozenset({("session", session_id)})
+            reader, scope=scope, resources=frozenset({("session", session_id)})
         )
         port = core_admin_port(backend)
         await legacy_call(
             port.delete_session(scope, resource_ref(backend, "session", session_id, scope=scope))
+        )
+
+    async def delete(session_id: str) -> None:
+        # A session created before the deployment moved Anthropic workspaces is
+        # only in the previous one: it is gone only when both answer 404.
+        await with_legacy_fallback(
+            client, legacy_anthropic, lambda reader: delete_in(reader, session_id)
         )
 
     return delete
@@ -139,10 +149,23 @@ def names_owner(display_name: str, owner: str) -> bool:
 
 
 def deleters(
-    client: AsyncAnthropic, settings: Settings, http: httpx.AsyncClient, tenant_id: uuid.UUID
+    client: AsyncAnthropic,
+    settings: Settings,
+    http: httpx.AsyncClient,
+    tenant_id: uuid.UUID,
+    *,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> dict[str, Deleter]:
-    """One delete per queued kind; each treats an already missing resource as done."""
+    """One delete per queued kind; each treats an already missing resource as done.
+
+    `legacy_anthropic`, the previous Anthropic workspace's client, deletes a
+    session the current key cannot find."""
     client = client.with_options(timeout=_UPSTREAM_TIMEOUT_SECONDS)
+    legacy = (
+        legacy_anthropic.with_options(timeout=_UPSTREAM_TIMEOUT_SECONDS)
+        if legacy_anthropic is not None
+        else None
+    )
     scope = resource_scope(tenant_id=str(tenant_id), authorization_id="tenant-retirement")
     vault_scope = platform_scope("tenant_retirement.named_vaults")
     listed: list[tuple[str, str]] | None = None
@@ -179,7 +202,7 @@ def deleters(
                 await archive_environment(client, environment.id, scope=scope)
 
     return {
-        "sessions": _session_deleter(client, scope),
+        "sessions": _session_deleter(client, scope, legacy),
         "agents": agents,
         "environments": environments,
         "memory_stores": memory_store,
@@ -321,7 +344,11 @@ async def _finished(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) 
 
 
 async def sweep(
-    client: AsyncAnthropic, sm: async_sessionmaker[AsyncSession], settings: Settings
+    client: AsyncAnthropic,
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    *,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
     """Retry every retired tenant's upstream cleanup, isolating failures by tenant."""
     async with sm() as session:
@@ -330,7 +357,11 @@ async def sweep(
         for tenant_id, _pending in work:
             try:
                 await clean_upstream(
-                    sm, tenant_id=tenant_id, deleters=deleters(client, settings, http, tenant_id)
+                    sm,
+                    tenant_id=tenant_id,
+                    deleters=deleters(
+                        client, settings, http, tenant_id, legacy_anthropic=legacy_anthropic
+                    ),
                 )
             except Exception:
                 log.exception("tenant_retirement.sweep_failed", tenant_id=str(tenant_id))

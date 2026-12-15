@@ -19,6 +19,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 import jwt
@@ -37,6 +38,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.errors import ScopeViolation
+from structlog.testing import capture_logs
 
 from ..test_agent_backend import owned as owned
 from .test_declared_drop_preparation import switched_request as switched_request
@@ -51,10 +53,15 @@ from .test_gemini_full_source import (
 from .test_gemini_full_source import source_mcp as source_mcp
 from .test_gemini_runtime_transport import clients_for
 
+AGENT_READS_UNSEEN: list[bool] = []
+"""Agent reads Google answers not found while it holds the agent (one per entry)."""
+
 
 @pytest.fixture
 async def template(switched_request, source_mcp, monkeypatch, tmp_path, request):
     from daimon.core.channel_backend import AgentBackendService
+
+    AGENT_READS_UNSEEN.clear()
     from daimon.core.scope import DeploymentDefault
     from daimon.testing.asgi import mcp_session
 
@@ -125,6 +132,10 @@ async def template(switched_request, source_mcp, monkeypatch, tmp_path, request)
         if call.url.path.startswith("/v1beta/agents"):
             if call.method == "POST":
                 native.update(json.loads(call.content))
+            elif not native or (AGENT_READS_UNSEEN and AGENT_READS_UNSEEN.pop()):
+                # Google has no such agent (another project's key), or not yet for this
+                # read (a concurrent turn makes it before the next one).
+                return httpx.Response(404, json={"error": {"message": "not found"}})
             return httpx.Response(200, json=native)
         if call.method == "POST":
             posts.append(json.loads(call.content))
@@ -433,6 +444,69 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(te
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_template_agent_google_lost_is_made_again_on_its_next_turn(template):
+    """The deployment's key moved to another Google project, which has none of the old
+    project's agents. The next turn posts the template's agent again under its id,
+    instead of refusing every turn of that agent."""
+    request, _, native, calls, _ = template
+    await _prepared(request)
+    posted = dict(native)
+    native.clear()
+    calls.clear()
+
+    await _prepared(request)
+
+    assert native == posted
+    agents = [c.method for c in calls if c.url.path.startswith("/v1beta/agents")]
+    # The read finds it missing; the restore checks, posts and reads back; the read passes.
+    assert agents == ["GET", "GET", "POST", "GET", "GET"]
+    calls.clear()
+    await _prepared(request)
+    assert [c.method for c in calls if c.url.path.startswith("/v1beta/agents")] == ["GET"]
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_template_agent_another_turn_made_again_is_read_once_more(template):
+    """Two turns of one template after a key move: the other turn made the agent again
+    between this turn's refused read and its restore. This turn reads it, not refuses."""
+    request, _, native, calls, _ = template
+    await _prepared(request)
+    AGENT_READS_UNSEEN.append(True)
+    calls.clear()
+
+    await _prepared(request)
+
+    assert [c.method for c in calls if c.url.path.startswith("/v1beta/agents")] == [
+        "GET",
+        "GET",
+        "GET",
+    ]
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_an_agent_steps_credential_signs_its_run_and_lane(template):
+    """A provider step's Daimon credential carries the run and its lane's grant, as MA's chat
+    credential does: the server and the relay then apply that step's decider and claims."""
+    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+
+    request, *_ = template
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    grant = WorkflowExecution(uuid.uuid4(), uuid.uuid4())
+    held = current_intake_execution.set(grant)
+    try:
+        token = await transport.mcp_secrets(
+            request.scope, connection.credential_ref, connection.url
+        )
+    finally:
+        current_intake_execution.reset(held)
+    claims = jwt.decode(token, options={"verify_signature": False})
+    assert (claims["workflow_run_id"], claims["execution_id"]) == tuple(map(str, grant)), claims
+    await runtime.end_of_turn()
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_the_credential_refuses_another_scope_reference_or_destination(template):
     request, *_ = template
     selected, runtime = await _prepared(request)
@@ -464,11 +538,57 @@ async def test_a_catalogue_that_changed_since_consent_revokes_and_refuses(templa
     transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
     async with request.deps.sessionmaker() as db:
         before = {r.jti for r in await _tokens(db, request)}
-    with pytest.raises(ScopeViolation):
+    with capture_logs() as logs, pytest.raises(ScopeViolation):
         await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+    [logged] = [e for e in logs if e["event"] == "template_mcp.catalogue_mismatched"]
+    assert logged["extra"] == ["admin_only_tool"], f"the difference is logged: {logged}"
     async with request.deps.sessionmaker() as db:
         minted = [r for r in await _tokens(db, request) if r.jti not in before]
     assert minted and all(r.revoked_at is not None for r in minted), "refused credential revoked"
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize(("value", "kept"), [("off", True), ("shadow", True), ("on", False)])
+async def test_a_tool_added_behind_a_staged_switch_keeps_a_stored_copy_valid_until_on(
+    template, monkeypatch, value, kept
+):
+    """A stored copy's catalogue was captured before a staged switch's tools existed. Off or
+    Report only, they stay hidden, so `listed - hidden == expected - hidden` holds and the
+    credential is minted; On, the copy must be captured again first."""
+    from daimon.core.capability_tools import CAPABILITY_KEYS
+    from daimon.core.features import tool_gate
+    from daimon.core.features.registry import FEATURES
+    from daimon.core.features.resolver import ResolvedFeature
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
+    from daimon.core.mcp_oauth import discovery
+
+    request, *_ = template
+    staged = [key for key in CAPABILITY_KEYS if "shadow" in FEATURES[key].values]
+    assert len(staged) == 4, "history_search, builtin_integrations, github_user_access, spaces"
+    added = {key: f"{key}_tool" for key in staged}
+    for key, name in added.items():
+        monkeypatch.setitem(tool_gate._TOOLS, key, frozenset({name}))
+    tier = "default" if value == "off" else "deployment"
+    found = {key: ResolvedFeature(key, value, tier) for key in staged}
+    snapshot = FeatureSnapshot(FeaturePlace(request.tenant_id, "discord"), 1, found)
+    request = replace(request, admission=replace(request.admission, features=snapshot))
+    selected, runtime = await _prepared(request)
+    connection = _connection(selected)
+    real = discovery.list_mcp_tools
+
+    async def with_added(url, token):
+        return await real(url, token) | set(added.values())
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", with_added)
+    transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
+    if kept:
+        assert await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+        await runtime.end_of_turn()
+        return
+    with capture_logs() as logs, pytest.raises(ScopeViolation):
+        await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+    [logged] = [e for e in logs if e["event"] == "template_mcp.catalogue_mismatched"]
+    assert logged["extra"] == sorted(added.values()), "On lists them: the copy is stale"
 
 
 async def _tokens(db, request):
@@ -682,6 +802,44 @@ async def test_gated_and_publishing_tools_stay_unavailable_in_a_template(templat
     assert allowed == {"search_tools", "call_tool"}
     assert set(representation.unavailable_mcp_tools) == {f"mcp_tool:daimon-mcp:{t}" for t in GATED}
     assert represented_source(captured, representation.target) == representation
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(template, monkeypatch):
+    """The source catalogue is minted without the run, so a step's allowlist adds the step
+    tools by name (`complete_step`); any other turn's never lists them."""
+    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.mcp_oauth import discovery
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+
+    request, *_ = template
+
+    async def listed(_url, _token):
+        return frozenset({"search_tools", "call_tool"})
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", listed)
+
+    async def allowed(*, step: bool) -> set[str]:
+        run = WorkflowExecution(uuid.uuid4(), uuid.uuid4()) if step else None
+        held = current_intake_execution.set(run)
+        try:
+            captured = await capture_preparation_source(request, fresh=True)
+        finally:
+            current_intake_execution.reset(held)
+        (representation,) = [r for r in captured.representations if r.target.mcp_servers]
+        (connection,) = representation.target.mcp_servers
+        return set(connection.tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
+
+    assert "complete_step" in await allowed(step=True), "a step turn can finish its step"
+    assert "complete_step" not in await allowed(step=False), "a chat turn never gains step tools"
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_workflow_step_binds_on_its_own_pin(template: Any):
+    from .test_openai_template_mcp import step_binds_on_its_own_pin
+
+    request, *_ = template
+    await step_binds_on_its_own_pin(request)
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

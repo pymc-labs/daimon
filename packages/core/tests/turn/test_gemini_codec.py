@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from typing import Any, cast
 
 import pytest
 from anthropic.types.beta.sessions import BetaManagedAgentsEventParams
@@ -654,3 +655,46 @@ def test_argon_runs_as_its_own_channel_model() -> None:
         usage_store=None,
     )
     assert _runtime_model(runtime) == "gemini-4-argon"  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.asyncio
+async def test_a_persons_image_and_video_reach_gemini_natively_and_still_display(
+    harness: Harness,
+) -> None:
+    """The host's video block becomes an Interactions `video` input, and the turn's own
+    user message frames (by name) instead of failing the display of the turn."""
+    harness.transport.responses.append(interaction("first", text="blue then red"))
+    io = GeminiTurnIO(harness.backend, SCOPE, harness.session)
+    stream = await io.open_stream(read_timeout_s=1)
+    image = {"type": "base64", "media_type": "image/png", "data": "aGk="}
+    video = {"type": "base64", "media_type": "video/mp4", "data": "AAAAGGZ0eXBpc29t"}
+    await io.send(
+        [
+            {
+                "type": "user.message",
+                "content": cast(
+                    Any,
+                    [
+                        {"type": "image", "source": image},
+                        {"type": "video", "source": video},
+                        {"type": "text", "text": "what changes?"},
+                    ],
+                ),
+            }
+        ]
+    )
+    frames = [frame async for frame in stream]
+    assert harness.transport.requests[0]["input"] == [
+        {"type": "text", "text": "what changes?"},
+        {"type": "image", "data": "aGk=", "mime_type": "image/png"},
+        {"type": "video", "data": "AAAAGGZ0eXBpc29t", "mime_type": "video/mp4"},
+    ]
+    [user] = [f.native for f in frames if f.native is not None and f.native.type == "user.message"]
+    assert [block.text for block in user.content if block.type == "text"] == [
+        "[image image/png]",
+        "[video video/mp4, 12 bytes]",
+        "what changes?",
+    ]
+    assert any(f.native is not None and f.native.type == "agent.message" for f in frames), (
+        "the turn still answers"
+    )

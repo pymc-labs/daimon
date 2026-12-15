@@ -55,7 +55,7 @@ describe("Monitoring", () => {
     expect(q.get("from")).toBe(new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10))
   })
 
-  it("opens a conversation with its notice, questions, answers and tool outcomes", async () => {
+  it("opens a conversation with its questions, answers and tool outcomes, and an older kept notice as a row", async () => {
     serve([conversation])
     view("/admin/monitoring?agent=ag1")
     await userEvent.click(await screen.findByText("Owen Brooks"))

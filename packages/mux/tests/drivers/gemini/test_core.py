@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 from mux.contracts.actions import NativeInput, UserMessage, UserToolResult
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
-from mux.contracts.events import ImagePart, NativePart, TextPart, ToolResultPayload
+from mux.contracts.events import ImagePart, NativePart, TextPart, ToolResultPayload, VideoPart
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ChannelRef, ModelRef, PageRequest, ResourceRef, Scope, ThreadRef
 from mux.contracts.ports import ManagedAgents, Steering
@@ -20,7 +20,7 @@ from mux.contracts.resources import (
     ToolSpec,
 )
 from mux.drivers.gemini import GeminiManagedAgents
-from mux.drivers.gemini.core import compile_agent
+from mux.drivers.gemini.core import MAX_INLINE_VIDEO_BYTES, compile_agent
 from mux.drivers.gemini.storage import ALL, Keys
 from mux.drivers.gemini.transport import NO_TOOLS_TOOL, Object, close_iterator
 from mux.errors import (
@@ -138,6 +138,69 @@ async def test_a_message_with_an_image_sends_the_image_inline_after_its_text(set
     odd = UserMessage(content=(ImagePart(media_type="image/svg+xml", data_base64="aGk="),))
     with pytest.raises(UnsupportedCapability, match="input_modality"):
         await ma.events.send(SCOPE, s.ref, (odd,), key="svg")
+
+
+@pytest.mark.asyncio
+async def test_a_message_with_a_video_sends_it_inline_and_records_only_its_name(
+    setup: Setup,
+) -> None:
+    """The live-checked Interactions shape: `{"type": "video", "data", "mime_type"}`. A
+    QuickTime clip keeps `video/quicktime` (accepted live). The session record keeps a
+    placeholder, never the bytes, and a resend with the same key is the same delivery."""
+    ma, t, storage, state, s, _ = setup
+    t.responses.append(native())
+    clip = VideoPart(media_type="video/mp4", data_base64="AAAAGGZ0eXBpc29t")
+    mov = VideoPart(media_type="video/quicktime", data_base64="AAAAFGZ0eXBxdCAg")
+    message = UserMessage(content=(TextPart(text="watch this"), clip, mov))
+    receipt = await ma.events.send(SCOPE, s.ref, (message,), key="video")
+    assert t.requests[0]["input"] == [
+        {"type": "text", "text": "watch this"},
+        {"type": "video", "data": "AAAAGGZ0eXBpc29t", "mime_type": "video/mp4"},
+        {"type": "video", "data": "AAAAFGZ0eXBxdCAg", "mime_type": "video/quicktime"},
+    ]
+    page = await ma.events.list(SCOPE, s.ref, page=PageRequest())
+    sent = next(e for e in page.data if e.type == "user.message")
+    assert sent.payload["content"] == [
+        {"type": "text", "text": "watch this"},
+        {"type": "text", "text": "[video video/mp4, 12 bytes]"},
+        {"type": "text", "text": "[video video/quicktime, 12 bytes]"},
+    ]
+    assert "AAAAGGZ0eXBpc29t" not in repr(page.data)
+    restarted = GeminiManagedAgents(
+        t, storage=storage, state_store=state, account_scope_id="project"
+    )
+    assert await restarted.events.send(SCOPE, s.ref, (message,), key="video") == receipt
+    assert len(t.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parts",
+    [
+        (VideoPart(media_type="video/x-flv", data_base64="aGk="),),
+        (
+            VideoPart(
+                media_type="video/mp4", data_base64="A" * (MAX_INLINE_VIDEO_BYTES // 3 * 4 + 4)
+            ),
+        ),
+        (
+            VideoPart(
+                media_type="video/mp4", data_base64="A" * (MAX_INLINE_VIDEO_BYTES // 3 * 2 + 4)
+            ),
+            VideoPart(
+                media_type="video/webm", data_base64="A" * (MAX_INLINE_VIDEO_BYTES // 3 * 2 + 4)
+            ),
+        ),
+    ],
+    ids=["unknown-type", "one-over-cap", "together-over-cap"],
+)
+async def test_a_video_gemini_cannot_take_is_refused_before_any_request(
+    setup: Setup, parts: tuple[VideoPart, ...]
+) -> None:
+    ma, t, _, _, s, _ = setup
+    with pytest.raises(UnsupportedCapability, match="input_modality"):
+        await ma.events.send(SCOPE, s.ref, (UserMessage(content=parts),), key="refused")
+    assert not t.requests
 
 
 @pytest.mark.asyncio

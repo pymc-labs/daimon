@@ -1,0 +1,1 @@
+- **Check worker health with `docker compose ps`.** Compose probes Discord, Slack, Teams and the scheduler on their configured ports and flags a worker that stops answering.

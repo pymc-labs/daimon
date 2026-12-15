@@ -39,6 +39,7 @@ from daimon.core._models import (
 from daimon.core.errors import SettlePending
 from daimon.core.stores import github_links as github_links_store
 from daimon.core.stores import mux_erasure
+from daimon.core.stores.external_ids import remove_github_ties
 from daimon.core.stores.security_audit import erase_tenant
 from daimon.core.stores.session_settle_state import erase_agent_chat_provenance_for_tenant
 from daimon.core.stores.slack_connect_prompts import delete_connect_prompts_for_team
@@ -306,13 +307,11 @@ async def begin_retirement(
     await erase_tenant(session, tenant_id=tenant_id)
     # Its accounts' ids in agent-chat session records have no FK to cascade with.
     await erase_agent_chat_provenance_for_tenant(session, tenant_id=tenant_id)
+    tenant_accounts = select(Account.id).where(Account.tenant_id == tenant_id)
     await session.execute(
-        delete(AccountGitHubLink).where(
-            AccountGitHubLink.account_id.in_(
-                select(Account.id).where(Account.tenant_id == tenant_id)
-            )
-        )
+        delete(AccountGitHubLink).where(AccountGitHubLink.account_id.in_(tenant_accounts))
     )
+    await remove_github_ties(session, account_ids=tenant_accounts)
     for github_user_id in github_user_ids:
         await github_links_store.delete_unlinked_user(session, github_user_id=github_user_id)
     return archived_at

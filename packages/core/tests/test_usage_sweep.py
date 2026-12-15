@@ -611,6 +611,54 @@ async def test_the_drain_settles_finished_sends_and_leaves_running_ones(
     assert set(await _ledger(db_session)) == {f"turn:{SESSION}:evt_a"}
 
 
+async def test_the_drain_settles_a_session_left_in_the_previous_workspace(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """After a deployment moves Anthropic workspaces, the current key 404s on an
+    old session. The previous workspace's key finds it and reads its calls; only
+    a session gone from both has its request cleared unbilled."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    current, previous = _MA(), _MA(_session(tenant.id))
+    previous.turn("evt_old")
+    for sid in (SESSION, "sesn_gone"):
+        await _request(db_session_factory, session_id=sid)
+
+    debited = await sweep_headless_usage(
+        current.client, db_session_factory, markup=MARKUP, legacy_anthropic=previous.client
+    )
+
+    assert debited == 1, "the old session's call is debited"
+    assert set(await _ledger(db_session)) == {f"turn:{SESSION}:evt_old"}
+    assert current.listings == [], "the current workspace has no calls to read"
+    assert await _pending(db_session_factory) is None, "settled and gone-from-both both cleared"
+
+
+async def test_the_backlog_reads_a_session_left_in_the_previous_workspace(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    current, previous = _MA(), _MA(_session(tenant.id))
+    previous.turn("evt_old", at=NOW - timedelta(days=1))
+    await _cutoff(db_session_factory, NOW - timedelta(hours=1))
+
+    receipt = await settle_backlog(
+        current.client,
+        db_session_factory,
+        internal=frozenset({tenant.id}),
+        markup=MARKUP,
+        session_ids=(SESSION, "sesn_gone"),
+        apply=True,
+        legacy_anthropic=previous.client,
+    )
+
+    assert [(t.tenant_id, t.sessions, t.calls) for t in receipt.tenants] == [(tenant.id, 1, 1)]
+    assert set(await _ledger(db_session)) == {f"turn:{SESSION}:evt_old"}
+
+
 async def test_headless_searches_when_settled_then_each_success_bills_once(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

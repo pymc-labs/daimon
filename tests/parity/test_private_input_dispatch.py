@@ -51,6 +51,9 @@ from .drivers.discord_driver import DiscordDriver
 from .drivers.slack_driver import SlackDriver
 from .drivers.teams_driver import TeamsDriver, unsuperseded_continuations
 
+# The chat defaults moved on; these scenarios pin the older plain card they were written for.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 #: The work the form promised to resume once the value landed. Longer than
 #: `MIN_REQUESTED_WORK` and distinctive, so it can be found verbatim in the
 #: follow-up turn's outgoing user message.

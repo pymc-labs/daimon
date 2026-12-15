@@ -48,7 +48,6 @@ from openai import AsyncOpenAI
 from pydantic import JsonValue, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..test_native_tariffs import fixed_source_date as fixed_source_date
 from .test_openai_host import Wire
 from .test_openai_host import composed as composed
 from .test_provider_dispatch import ACCOUNT, PROFILE, REVISION, SCOPE, TENANT, admission
@@ -587,10 +586,16 @@ async def test_copy_skills_when_one_archive_is_bad_then_copies_the_rest_and_name
     assert losses == ("skill:skill_bad",), "the bad one is named, not raised"
 
 
+@pytest.mark.parametrize(
+    "stale_version",
+    ["7", "7+plain-frontmatter"],
+    ids=["before-plain-frontmatter", "before-escape-free-frontmatter"],
+)
 async def test_copy_skills_when_an_openai_copy_predates_plain_frontmatter_then_uploads_anew(
-    application: ProviderPreparationRequest, monkeypatch: pytest.MonkeyPatch
+    application: ProviderPreparationRequest, monkeypatch: pytest.MonkeyPatch, stale_version: str
 ) -> None:
-    """A copy uploaded before `plain_manifest` may be refused by every session, so it is not reused."""
+    """A copy uploaded by an earlier `plain_manifest` may be refused by every session
+    ("archive metadata does not match its Skills API version"), so it is not reused."""
     import io
     import zipfile
 
@@ -608,7 +613,7 @@ async def test_copy_skills_when_an_openai_copy_predates_plain_frontmatter_then_u
                 provider="openai",
                 account_scope_id="project",
                 skill_id="skill_team",
-                version="7",
+                version=stale_version,
                 copy_id="copy-stale",
                 copy_version="1",
             ),
@@ -688,3 +693,39 @@ async def test_copy_skills_when_an_upload_fails_then_only_a_permanent_error_is_a
         return
     copies, losses = await call
     assert (copies, losses) == ((), ("skill:skill_team",)), "a permanent refusal is a named loss"
+
+
+@pytest.mark.parametrize(
+    ("named", "made_in", "header"),
+    [
+        (None, "daimon-deployment", None),
+        ("proj_new", "proj_new", "proj_new"),
+        ("proj_new", "daimon-deployment", None),
+    ],
+    ids=["unset", "named", "made-before-naming"],
+)
+async def test_usage_reads_name_the_project_a_code_default_session_was_made_in(
+    monkeypatch: pytest.MonkeyPatch, named: str | None, made_in: str, header: str | None
+) -> None:
+    """Late usage and erasure reach a code-default session with the deployment key: in the
+    named project by naming it, under the fixed label with no header, as before."""
+    from daimon.core.turn.openai_deployment import usage_transport
+
+    from .test_openai_runtime_transport import clients_for
+
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "session"})
+
+    clients_for(monkeypatch, answer)
+    monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", raising=False)
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "offline")
+    transport = usage_transport("tenant", PROFILE, made_in, openai_project=named)
+    assert transport is not None, "the deployment key reads its own sessions"
+    await transport.request("GET", "/agents/sessions/session")
+    assert seen[0].headers.get("OpenAI-Project") == header, "the session's project is named"
+    assert usage_transport("tenant", PROFILE, "proj_other", openai_project=named) is None, (
+        "a project neither labelled nor named has no key"
+    )

@@ -44,7 +44,8 @@ type _BuiltinToolName = Literal[
 ]
 
 
-_URL_TOOLS: frozenset[str] = frozenset({"web_fetch", "web_search"})
+#: The built-ins whose config may carry `url_sources`.
+URL_TOOLS: frozenset[str] = frozenset({"web_fetch", "web_search"})
 
 
 class BuiltinToolConfig(ToolDefaults):
@@ -58,7 +59,7 @@ class BuiltinToolConfig(ToolDefaults):
     def matching_type(self) -> Self:
         if "type" in self.model_fields_set and self.type != self.name:
             raise ValueError("builtin tool config type must match its name")
-        if "url_sources" in self.model_fields_set and self.name not in _URL_TOOLS:
+        if "url_sources" in self.model_fields_set and self.name not in URL_TOOLS:
             raise ValueError("only a URL tool's config carries url_sources")
         return self
 

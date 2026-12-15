@@ -27,7 +27,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-from daimon.core.agent_guidance import apply_credential_guidance
+from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.agent_ownership import agent_name_lock, owns_agent, record_agent_creator
 from daimon.core.agent_pins import agent_pin_names
@@ -48,7 +48,7 @@ from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import AgentNameTaken, reconcile_agent
 from daimon.core.defaults.report import Action as ReconcileAction
 from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma, merge_skills_with_ma
-from daimon.core.errors import DaimonError
+from daimon.core.errors import AgentNameReserved, DaimonError
 from daimon.core.features.model_input import (
     TOOLSET_TYPE,
     agent_builtins,
@@ -74,6 +74,7 @@ from daimon.core.permissions import (
     sealed_outside,
     with_agent_rule,
 )
+from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.rule_views import binding_refusal, clear_refusal, render_binding_refusal
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec, merge_default_agent_toolset
@@ -81,6 +82,7 @@ from daimon.core.stores.access_policy import load_access_policy, lock_access_pol
 from daimon.core.stores.channel_changes import write_channel_default
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import get_mcp_server_name_rejection
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -449,7 +451,16 @@ async def write_agent_patch(
         )
         if value is not None
     }
-    if "system" in scalar_patch:
+    replace = patch.merge == "replace"
+
+    async def _guided(fresh: BetaManagedAgentsAgent, body: dict[str, Any]) -> None:
+        """The prompt under the guidance for the agent's final tools: on a prompt edit,
+        and on a tools edit that moves it to the other set of Daimon's own tools, whose
+        guidance names other tools."""
+        before = has_new_own_tools_in([ma_tool_to_param(t) for t in fresh.tools])
+        after = has_new_own_tools_in(body["tools"]) if "tools" in body else before
+        if "system" not in body and after == before:
+            return
         features = await resolve_agent_features(
             deps.session_factory,
             None,
@@ -458,12 +469,12 @@ async def write_agent_patch(
             keys=("guidance",),
         )
         isolated = agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
-        scalar_patch["system"] = apply_credential_guidance(
-            scalar_patch["system"],
+        body["system"] = apply_credential_guidance(
+            body.get("system", fresh.system or ""),
             guidance=guidance_applies(isolated=isolated, features=features),
             isolated=isolated,
+            new_tools=after,
         )
-    replace = patch.merge == "replace"
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
         if expected_version is not None and fresh.version != expected_version:
@@ -486,6 +497,13 @@ async def write_agent_patch(
                     kind="invalid",
                 )
         if patch.mcp_servers is not None:
+            # Every edit path writes here: a connection the agent already has under a name
+            # reserved since stays, and a new one may not take that name.
+            current = {str(server.name) for server in fresh.mcp_servers or []}
+            for entry in patch.mcp_servers:
+                name = str(entry.get("name") or "")
+                if name not in current and (rejection := get_mcp_server_name_rejection(name)):
+                    raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
             if not mcp_replace_allowed and any(
                 replaced_server_url(
                     fresh, server_name=str(entry.get("name")), url=str(entry.get("url"))
@@ -529,6 +547,7 @@ async def write_agent_patch(
             )
             if turned_on:
                 raise AgentEditError(forbidden_builtins_message(turned_on), kind="forbidden")
+        await _guided(fresh, body)
         return await ma_update_agent(
             deps.client,
             fresh.id,
@@ -955,6 +974,12 @@ async def create_agent(
                 agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name)
             )
         await reject_name_taken(deps, tenant_id=actor.tenant_id, name=spec.name)
+        try:
+            await refuse_reader_name_in_tenant(
+                deps.client, tenant_id=actor.tenant_id, name=spec.name, records=deps.session_factory
+            )
+        except AgentNameReserved as exc:
+            raise AgentEditError(str(exc), kind="invalid") from exc
         try:
             outcome = await reconcile_agent(
                 deps.client,

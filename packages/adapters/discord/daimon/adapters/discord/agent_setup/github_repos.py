@@ -5,11 +5,11 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from daimon.adapters.discord.agent_setup.github_embed_panel import (
-    EmbedActionRow,
+from daimon.adapters.discord.agent_setup.github_screen import (
+    CardActionRow,
 )
-from daimon.adapters.discord.agent_setup.github_embed_panel import (
-    GitHubEmbedPanel as PanelViewBase,
+from daimon.adapters.discord.agent_setup.github_screen import (
+    GitHubScreen as PanelViewBase,
 )
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.checks import admin_caller, is_platform_admin
@@ -78,7 +78,7 @@ class GitHubReposView(PanelViewBase):
         self.panel = panel
         container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
         container.add_item(discord.ui.TextDisplay(section_text(agent.name, panel)))
-        actions: EmbedActionRow = EmbedActionRow()
+        actions: CardActionRow = CardActionRow()
         if connect_url is not None:
             from daimon.adapters.discord.agent_setup.github_home import connect_button
 

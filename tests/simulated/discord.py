@@ -97,7 +97,7 @@ class Discord:
         if not isinstance(api, DiscordAPI):
             api = DiscordAPI(guild=GUILD, owner=PERSON)
             fakes[HOST] = api
-        api.channels = [{**_channel(), "permission_overwrites": []}]
+        api.channels = [{**_channel(), "permission_overwrites": [_bot_may_post()]}]
         api.threads = lambda: [json.loads(made.response_json) for made in self.http.creations]
         api.members = {str(PERSON): False, str(BOT): True}
 
@@ -269,13 +269,28 @@ class Discord:
         )
 
 
+def answer_of(shown: list[str]) -> str:
+    """The answer is a new message that pings the asker; the card it came from closes as Done."""
+    pinged = [text for text in shown if text.startswith(f"<@{PERSON}> ")]
+    assert len(pinged) == 1, f"one message pings the asker with the answer: {shown}"
+    assert shown[shown.index(pinged[0]) - 1].strip() == "Done.", f"the card closes: {shown}"
+    return pinged[0]
+
+
+def _bot_may_post() -> dict[str, Any]:
+    """@everyone may see the channel and post in it, as a bot access check reads."""
+    allowed = (1 << 10) | (1 << 11) | (1 << 38)  # view, send, send in threads
+    return {"id": str(GUILD), "type": 0, "allow": str(allowed), "deny": "0"}
+
+
 def _channel() -> dict[str, Any]:
     return {"id": str(CHANNEL), "type": 0, "name": "general", "position": 0, "guild_id": str(GUILD)}
 
 
 def _text(post: Any) -> str:
     message = post.message
-    return "\n".join([message.content, *message.embed_texts, *message.component_labels])
+    parts = [message.content, *message.embed_texts, *message.component_labels]
+    return "\n".join(part for part in parts if part)  # a card has no content
 
 
 def _user(user_id: int, *, bot: bool = False) -> dict[str, Any]:

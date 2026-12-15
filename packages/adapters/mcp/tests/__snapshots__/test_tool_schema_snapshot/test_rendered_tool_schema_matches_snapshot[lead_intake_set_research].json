@@ -1,0 +1,36 @@
+{
+  "description": [
+    "Store at most five short lines on what the lead's company does, and end the",
+    "research step. Daimon adds them to the lead's thread when it delivers the lead.",
+    "",
+    "Only in a lead intake workflow's research step, after lead_intake_research_subject:",
+    "give `step`, `lead` and `lines`. Links, mentions and formatting are removed."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "lead": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "lines": {
+        "items": {
+          "maxLength": 400,
+          "type": "string"
+        },
+        "maxItems": 5,
+        "type": "array"
+      },
+      "step": {
+        "format": "uuid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "step",
+      "lead",
+      "lines"
+    ],
+    "type": "object"
+  }
+}

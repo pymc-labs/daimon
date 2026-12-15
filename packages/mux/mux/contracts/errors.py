@@ -101,6 +101,15 @@ class ContinuityLost(MuxError):
         self.evidence = evidence
 
 
+class HistoryNotFound(ContinuityLost):
+    """The provider no longer has the conversation it was asked to continue.
+
+    Its key now belongs to another project, or the provider deleted it. The host's
+    own transcript of the thread is untouched, so a host may start a fresh session
+    from it instead of ending the thread.
+    """
+
+
 class BindingConflict(MuxError):
     """A compare-and-swap on a thread binding lost to another writer."""
 
@@ -240,6 +249,7 @@ __all__ = [
     "BindingConflict",
     "ContinuityLost",
     "ExtensionVersionError",
+    "HistoryNotFound",
     "InvalidConfig",
     "MigrationUnsupported",
     "MuxError",

@@ -21,6 +21,7 @@ import discord
 import pytest
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import BillingSettings, DiscordSettings, McpSettings, ThreadNamingSettings
+from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
@@ -368,7 +369,9 @@ class TestInflightCapRejection:
         await bot.on_message(message)
 
         message.channel.send.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        sent_text: str = message.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         assert "too many chats at once" in sent_text, (
             f"over-cap reply must contain 'too many chats at once'; got: {sent_text!r}"
         )
@@ -518,7 +521,9 @@ class TestInflightIsolation:
         await bot.on_message(message_a)
 
         message_a.channel.send.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        sent_a: str = message_a.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        sent_a: str = "\n".join(
+            component_text(message_a.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         assert "too many chats at once" in sent_a, (
             f"guild A (saturated) should be rejected; got: {sent_a!r}"
         )
@@ -761,12 +766,12 @@ def _make_sweep_guild(guild_id: int) -> MagicMock:
     # Everything a reader saw, in order: each post, then each edit of it.
     sys_ch.shown = []
 
-    async def send(*, embed: discord.Embed) -> MagicMock:
-        sys_ch.shown.append(embed)
+    async def send(*, view: discord.ui.LayoutView) -> MagicMock:
+        sys_ch.shown.append("\n".join(component_text(view.to_components())))
         message = MagicMock(spec=discord.Message)
 
-        async def edit(*, embed: discord.Embed) -> None:
-            sys_ch.shown.append(embed)
+        async def edit(*, view: discord.ui.LayoutView, **_cleared: object) -> None:
+            sys_ch.shown.append("\n".join(component_text(view.to_components())))
 
         message.edit = AsyncMock(side_effect=edit)
         return message
@@ -935,13 +940,13 @@ class TestOnReadySweepProvisioning:
             "sweep-provisioned guild must receive at least the welcome embed + terminal embed"
         )
         first_embed = sys_ch.shown[0]  # pyright: ignore[reportUnknownMemberType]
-        first_text = (first_embed.title or "") + (first_embed.description or "")
+        first_text = first_embed
         assert "setting up" in first_text.lower(), (
             "#144-3: sweep provision must post the welcome 'setting up' embed first, "
             f"before the terminal embed; got: {first_text!r}"
         )
         last_embed = sys_ch.shown[-1]  # pyright: ignore[reportUnknownMemberType]
-        last_text = (last_embed.title or "") + (last_embed.description or "")
+        last_text = last_embed
         assert "ready" in last_text.lower() or "snag" in last_text.lower(), (
             "final embed must be the terminal ready/snag embed"
         )
@@ -1364,8 +1369,10 @@ class TestReadyEmbedSuppression:
         )
 
         guild.system_channel.send.assert_awaited_once()  # pyright: ignore[reportUnknownMemberType]
-        embed = guild.system_channel.send.await_args.kwargs["embed"]  # pyright: ignore[reportUnknownMemberType]
-        assert "ready" in (embed.title or "").lower(), (
+        embed = "\n".join(
+            component_text(guild.system_channel.send.await_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType]
+        assert "ready" in embed.lower(), (
             "a first-run/recovery seed (was_ready=False) must not be suppressed "
             "even on an all-skipped report"
         )
@@ -1471,10 +1478,10 @@ class TestReadyEmbedSuppression:
         )
 
         guild.system_channel.send.assert_awaited_once()  # pyright: ignore[reportUnknownMemberType]
-        embed = guild.system_channel.send.await_args.kwargs["embed"]  # pyright: ignore[reportUnknownMemberType]
-        assert "snag" in (embed.title or "").lower(), (
-            "a not-previously-ready failure must announce itself"
-        )
+        embed = "\n".join(
+            component_text(guild.system_channel.send.await_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType]
+        assert "snag" in embed.lower(), "a not-previously-ready failure must announce itself"
 
 
 class TestReconcileFailureReasonPersistence:
@@ -2662,7 +2669,9 @@ async def test_replay_does_not_repeat_a_provisioning_notice(
     await bot.on_message(message)
     await bot.on_message(message, startup_replay=True)
     message.channel.send.assert_awaited_once()
-    assert "setting up" in message.channel.send.await_args.kwargs["embed"].description
+    assert "setting up" in "\n".join(
+        component_text(message.channel.send.await_args.kwargs["view"].to_components())
+    )
 
 
 async def test_queue_keeps_original_messages_with_identical_text() -> None:

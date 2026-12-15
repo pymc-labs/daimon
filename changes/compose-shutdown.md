@@ -1,0 +1,1 @@
+- **Give replies time to finish during Compose restarts.** Discord, Slack, Teams and the scheduler get 90 seconds to stop so they can finish active work and clean up before Docker forces them to exit.

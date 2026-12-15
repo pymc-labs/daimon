@@ -11,6 +11,7 @@ from daimon.adapters.cli.commands.routines import run_create_channel_routine
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
+from daimon.core.features.service import set_workspace_feature
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.routine_service import ROLES_REQUIRED_REFUSAL, Placement, RoutineRefused
 from daimon.core.stores.access_policy import set_access_policy
@@ -301,6 +302,18 @@ async def test_defer_bot_access_refuses_what_it_cannot_defer(
 ):
     """Only a numeric channel id, with the feature on, may be saved unchecked."""
     tenant, rt = await _setup(db_session_factory)
+    if message == "bot_access_wait":
+        async with db_session_factory.begin() as session:
+            await set_workspace_feature(
+                session,
+                None,
+                tenant_id=tenant.id,
+                platform="discord",
+                key="bot_access_wait",
+                value="off",
+                account_id=None,
+                surface="cli",
+            )
     resolver = _resolver(Placement(channel_id="555"))
 
     with pytest.raises(UserFacingError, match=message):

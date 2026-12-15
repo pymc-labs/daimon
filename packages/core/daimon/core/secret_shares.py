@@ -16,7 +16,6 @@ MAX_LABEL: Final = 100
 MAX_VALUE: Final = 1700
 MAX_LIVE_PER_SENDER: Final = 10
 
-CARD_COLOR: Final = 0x5865F2  # the neutral notice colour
 _UUID: Final = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 CUSTOM_ID_TEMPLATE: Final[str] = rf"sss:(?P<tenant_id>{_UUID}):(?P<share_id>{_UUID})"
 CONFIRM_ID_TEMPLATE: Final[str] = rf"ssc:(?P<tenant_id>{_UUID}):(?P<share_id>{_UUID})"

@@ -1394,8 +1394,11 @@ async def test_dm_watch_reports_to_its_owner_and_polls_without_a_thread_session(
 
 async def test_dm_delivery_refused_when_daimon_cannot_dm_the_owner(attended_owner):
     from daimon.adapters.mcp.tools.watches import create_watch_impl
+    from daimon.core.stores.direct_messages import set_dm_enabled
 
     runtime, watch, auth, origin = attended_owner
+    async with runtime.session_factory.begin() as db:
+        await set_dm_enabled(db, tenant_id=watch.tenant_id, enabled=False)
     with pytest.raises(ToolError, match="cannot DM you"):
         await create_watch_impl(
             runtime,

@@ -724,6 +724,11 @@ class OpenAITurnIO(HostedTurnIO):
         self._baseline_loader = baseline_loader
         self._spend_guard = spend_guard
 
+    async def retained_usage(self) -> tuple[UsageObservation, ...]:
+        if self._root is None or not isinstance(self._backend.usage, OpenAIUsage):
+            return ()
+        return await self._backend.usage.retained_turn(self._scope, self._session, self._root)
+
     async def _history(self) -> list[Event]:
         return await self._paged_history(None, bound=_PAGE_BOUND, limit=_HISTORY_PAGE)
 

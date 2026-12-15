@@ -1,0 +1,1 @@
+- **Slack answers name other people instead of showing their id.** An answer that tags the person who asked showed every other person as a raw id, such as `<@U07ABC123>`, and every channel the same way. It shows each other person as a plain name, `@Ana Reyes`, which notifies nobody, and each channel as a link. The answer still notifies only the person who asked.

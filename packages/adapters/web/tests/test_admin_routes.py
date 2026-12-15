@@ -451,7 +451,7 @@ async def test_turning_web_chat_off_hides_the_agent_from_members(
         "groups": [],
         "fixed_to": None,
         "fixed_name": None,
-        "dm": {"on": False, "who": "members", "users": [], "groups": []},
+        "dm": {"on": True, "who": "members", "users": [], "groups": []},
     }, "an agent nobody configured is on for everyone"
     assert changed.json()["web"] is False, changed.text
     assert agents == [], "a member no longer sees it"

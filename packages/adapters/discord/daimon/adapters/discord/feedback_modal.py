@@ -34,7 +34,7 @@ import uuid
 from typing import cast
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.support_escalation import answer_place
 from daimon.adapters.discord.support_post import post_to_support_channel
@@ -85,7 +85,7 @@ class FeedbackModal(discord.ui.Modal, title="What went wrong?"):
         raw_text = str(self.text_input.value or "")
 
         if not raw_text.strip():
-            await interaction.followup.send(embed=build_notice_embed(_EMPTY_TEXT), ephemeral=True)
+            await interaction.followup.send(view=notice_card(_EMPTY_TEXT), ephemeral=True)
             return
 
         async with self._runtime.sessionmaker() as session, session.begin():
@@ -98,9 +98,7 @@ class FeedbackModal(discord.ui.Modal, title="What went wrong?"):
 
         if updated_row is None:
             _log.info("feedback_modal.no_longer_available", feedback_id=str(self._feedback_id))
-            await interaction.followup.send(
-                embed=build_notice_embed(_NO_LONGER_AVAILABLE), ephemeral=True
-            )
+            await interaction.followup.send(view=notice_card(_NO_LONGER_AVAILABLE), ephemeral=True)
             return
 
         _log.info("feedback_modal.submit", feedback_id=str(self._feedback_id))
@@ -131,9 +129,7 @@ class FeedbackModal(discord.ui.Modal, title="What went wrong?"):
                 feedback_id=str(self._feedback_id),
                 delivered=delivered,
             )
-        await interaction.followup.send(
-            embed=build_notice_embed(_THANKS, neutral=True), ephemeral=True
-        )
+        await interaction.followup.send(view=notice_card(_THANKS), ephemeral=True)
 
     async def _support_post(self, interaction: discord.Interaction, row: MessageFeedbackRow) -> str:
         """Who, a link to the answer, the agent, and the text. Not the answer itself."""
@@ -170,12 +166,10 @@ class FeedbackModal(discord.ui.Modal, title="What went wrong?"):
         """
         _log.exception("feedback_modal.on_error", err_type=type(error).__name__)
         if interaction.response.is_done():
-            await interaction.followup.send(
-                embed=build_notice_embed(_SUBMIT_FAILED), ephemeral=True
-            )
+            await interaction.followup.send(view=notice_card(_SUBMIT_FAILED), ephemeral=True)
         else:
             await interaction.response.send_message(
-                embed=build_notice_embed(_SUBMIT_FAILED), ephemeral=True
+                view=notice_card(_SUBMIT_FAILED), ephemeral=True
             )
 
 

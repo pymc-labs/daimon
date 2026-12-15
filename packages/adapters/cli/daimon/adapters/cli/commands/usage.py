@@ -15,8 +15,9 @@ from daimon.core.config import load_settings
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.context_prompt import DEFAULT_FRAGMENTS
 from daimon.core.db import build_engine, build_session_factory
+from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.stores.accounting_outbox import list_pending_usage
-from daimon.core.stores.turn_usage import list_turn_usage, usage_by_channel
+from daimon.core.stores.turn_usage import WORKFLOW, list_turn_usage, usage_by_channel
 from daimon.core.usage_sweep import settle_backlog
 from rich.console import Console
 
@@ -28,14 +29,16 @@ def usage_turns_command(
     tenant_id: UUID,
     days: Annotated[int, typer.Option(min=1, max=3650)] = 7,
     channel: Annotated[str | None, typer.Option(help="Filter by channel ID.")] = None,
-    origin: Annotated[str | None, typer.Option(help="chat, routine, relay or handoff")] = None,
+    origin: Annotated[
+        str | None, typer.Option(help="chat, routine, relay, handoff, helper or workflow")
+    ] = None,
     limit: Annotated[int, typer.Option(min=1, max=1000)] = 100,
     summary: Annotated[bool, typer.Option(help="Group by platform, channel and origin.")] = False,
     as_json: Annotated[bool, JSON_OPTION] = False,
 ) -> None:
     """Query one tenant's recent outcomes and usage, or aggregate by channel."""
-    if origin is not None and origin not in DEFAULT_FRAGMENTS:
-        raise typer.BadParameter("origin must be chat, routine, relay or handoff")
+    if origin is not None and origin not in (*DEFAULT_FRAGMENTS, WORKFLOW):
+        raise typer.BadParameter("origin must be chat, routine, relay, handoff, helper or workflow")
     settings = load_settings()
     console = Console(highlight=False)
 
@@ -142,11 +145,14 @@ def usage_settle_backlog_command(
             pool_timeout=settings.database.pool_timeout,
         )
         try:
-            async with AsyncAnthropic(
-                api_key=settings.anthropic.resolved_api_key(),
-                base_url=str(settings.anthropic.base_url),
-                max_retries=MA_MAX_RETRIES,
-            ) as client:
+            async with (
+                AsyncAnthropic(
+                    api_key=settings.anthropic.resolved_api_key(),
+                    base_url=str(settings.anthropic.base_url),
+                    max_retries=MA_MAX_RETRIES,
+                ) as client,
+                open_legacy_client(settings.anthropic) as legacy_anthropic,
+            ):
                 receipt = await settle_backlog(
                     client,
                     build_session_factory(engine),
@@ -154,6 +160,7 @@ def usage_settle_backlog_command(
                     markup=settings.billing.markup,
                     session_ids=session or (),
                     apply=apply,
+                    legacy_anthropic=legacy_anthropic,
                 )
         finally:
             await engine.dispose()

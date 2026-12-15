@@ -17,7 +17,7 @@ from qa.live.types import Check, DeploymentEvidence, Message, Pending, Turn, utc
 
 
 class RollingBackend(FakeBackend):
-    def __init__(self, *, changed: bool = False, restart: bool = False) -> None:
+    def __init__(self, *, changed: bool = False, restart: str | None = None) -> None:
         super().__init__()
         self.probes = 0
         self.changed = changed
@@ -29,24 +29,26 @@ class RollingBackend(FakeBackend):
 
     def collect(self, turn: Turn, timeout: float) -> None:
         super().collect(turn, timeout)
-        if self.restart:
+        title = "Daimon restarted before this request finished."
+        if self.restart == "embed":
+            turn.messages = [{"id": "card", "embeds": [{"title": title, "color": 15158332}]}]
+            turn.verdicts = ["other_embed"]
+        if self.restart == "v2":
+            # Since the cards lost their stripe: a V2 card, title as a "### " heading.
+            display = {"type": 10, "content": f"### {title}\n@mention Daimon to try again."}
             turn.messages = [
                 {
                     "id": "card",
-                    "embeds": [
-                        {
-                            "title": "Daimon restarted before this request finished.",
-                            "color": 15158332,
-                        }
-                    ],
+                    "flags": 1 << 15,
+                    "components": [{"type": 17, "components": [display]}],
                 }
             ]
-            turn.verdicts = ["other_embed"]
+            turn.verdicts = ["error"]
 
 
-@pytest.mark.parametrize("changed,restart", [(True, False), (True, True)])
+@pytest.mark.parametrize("changed,restart", [(True, None), (True, "embed"), (True, "v2")])
 def test_changed_image_or_restart_preserves_checks_but_never_product_fails(
-    changed: bool, restart: bool, scenario: Scenario, ledger: Ledger, pricing: Pricing
+    changed: bool, restart: str | None, scenario: Scenario, ledger: Ledger, pricing: Pricing
 ) -> None:
     backend = RollingBackend(changed=changed, restart=restart)
     backend.verdict = "error"
@@ -287,14 +289,14 @@ def test_restart_logs_are_scoped_to_turn_and_active_window(monkeypatch: pytest.M
 
 @pytest.mark.parametrize("budget", [True, False])
 @pytest.mark.parametrize("probe_pending", [True, False])
-@pytest.mark.parametrize("restart", [True, False])
+@pytest.mark.parametrize("restart", ["embed", "v2", None])
 def test_same_image_probe_recovery_restores_alertable_failure_without_retry(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     budget: bool,
     probe_pending: bool,
-    restart: bool,
+    restart: str | None,
     scenario: Scenario,
     ledger: Ledger,
     pricing: Pricing,

@@ -11,7 +11,8 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal, cast
 
-from daimon.adapters.discord.theme import COLOR_GREEN, COLOR_IN_PROGRESS, COLOR_RED
+from daimon.adapters.discord.embed import is_working_content
+from daimon.core.discord_card import component_text
 from daimon.testing.discord_surface import DiscordSurfaceCapture
 from daimon.testing.outcome_oracle import (
     CardExpectation,
@@ -61,7 +62,13 @@ def _copy_surface(surface: Surface) -> Surface:
 
 
 def _delivered_state(payload_json: str, phase: Phase, deleted: bool) -> str | None:
-    """Discord status colours are the adapter's phase encoding, not model words."""
+    """The turn card's phase, read from its shape, never from model words.
+
+    The turn card is a card whose first text is a working headline while the
+    turn runs (`is_working_content`), then the finished card; the answer under
+    it is plain text. A plain-text working card from before cards became boxes
+    reads the same. A message with embeds is not a turn card.
+    """
     value: object = json.loads(payload_json)
     if not isinstance(value, dict):
         raise ValueError("card payload is not an accepted Discord message")
@@ -73,16 +80,17 @@ def _delivered_state(payload_json: str, phase: Phase, deleted: bool) -> str | No
         not isinstance(e, dict) for e in cast(list[object], embeds)
     ):
         raise ValueError("card embeds have an unknown wire shape")
-    colours = [e.get("color") for e in cast(list[dict[str, Any]], embeds)]
-    if COLOR_IN_PROGRESS in colours:
-        return "progress"
-    if phase != "terminal":
+    content = payload.get("content")
+    text = content if isinstance(content, str) else ""
+    if not text.strip():
+        components: object = payload.get("components")
+        blocks = component_text(cast(list[Any], components) if isinstance(components, list) else [])
+        text = blocks[0] if blocks else ""
+    if embeds or not text.strip():
         return None
-    if colours and all(c in {COLOR_GREEN, COLOR_RED} for c in colours):
-        return "finalized"
-    if not colours and isinstance(payload.get("content"), str) and payload["content"].strip():
-        return "finalized"
-    return None
+    if is_working_content(text):
+        return "progress"
+    return "finalized" if phase == "terminal" else None
 
 
 class CardObserver:

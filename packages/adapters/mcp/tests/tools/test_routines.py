@@ -1107,6 +1107,8 @@ async def test_create_routine_refuses_a_channel_in_a_protected_category(
         ({}, "thread", "C0123ABC", "invalid destination_id"),
         ({"is_member": False}, "channel", "C0123ABC", "Invite it"),
         ({"info_error": "channel_not_found"}, "channel", "C0123ABC", "could not find"),
+        ({"info_error": "missing_scope"}, "channel", "C0123ABC", "couldn't check"),
+        ({"info_error": "token_revoked"}, "channel", "C0123ABC", "couldn't check"),
         ({"thread_found": False}, "thread", "C0123ABC:1717.5", "no thread"),
     ],
 )

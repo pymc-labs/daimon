@@ -81,6 +81,7 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
+    McpSettings,
     OutboundSettings,
     Settings,
     SlackSettings,
@@ -347,6 +348,7 @@ class SlackDriver:
         *,
         fernet_key: str,
         billing_config: object | None = None,
+        mcp: McpSettings | None = None,
     ) -> SlackRuntime:
         settings = mock_settings()
         settings.outbound = OutboundSettings()
@@ -360,6 +362,8 @@ class SlackDriver:
         settings.mcp.public_url = None
         settings.mcp.app_root_url = None
         settings.mcp.jwt_secret = None
+        if mcp is not None:
+            settings.mcp = mcp
         settings.defaults_root = MagicMock()
         settings.billing.markup = Decimal("1.0")
         anthropic = build_fake_anthropic(router.dispatch)
@@ -415,6 +419,7 @@ class SlackDriver:
         user_id: str,
         text: str,
         billing_config: object | None = None,
+        mcp: McpSettings | None = None,
         thread_ts: str | None = None,
     ) -> list[str]:
         """`thread_ts`, when given, targets an existing thread (e.g. a
@@ -437,7 +442,7 @@ class SlackDriver:
 
         await self.set_no_request_channel(sessionmaker, tenant_id)
         runtime = self._make_runtime(
-            sessionmaker, router, fernet_key=fernet_key, billing_config=billing_config
+            sessionmaker, router, fernet_key=fernet_key, billing_config=billing_config, mcp=mcp
         )
         app = SlackApp(runtime=runtime)
 

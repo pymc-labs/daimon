@@ -24,7 +24,15 @@ from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, confirmation_gated_tools
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    DELETE_APPROVAL_TOOLS,
+    OPERATOR_DENIAL_REASON,
+    ToolCall,
+    confirmation_gated_tools,
+    operator_denied_key,
+    operator_refusal,
+)
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, MiddlewareContext
 from fastmcp.tools import ToolResult
@@ -116,6 +124,17 @@ class HostCallGate:
                 await revoke_mcp_token(session, jti=identity.token_jti, now=now)
         if row is None:
             raise _refuse("confirmed_mismatch", MISMATCH_TEXT)
+        denied_key = operator_denied_key(
+            self._runtime.settings.tool_safety,
+            server_name=DAIMON_SERVER_NAME,
+            tool_name=name,
+            arguments=args,
+            own=True,
+        )
+        if denied_key is not None:
+            # Denied since the press: the approval does not outlive the operator's list.
+            await self._finish(row.id, "failed", host_calls.TURNED_OFF_TEXT)
+            raise _refuse(OPERATOR_DENIAL_REASON, operator_refusal(denied_key))
         token = host_confirmed_call.set(row.id)
         try:
             result = await call_next(context)
@@ -148,16 +167,15 @@ class HostCallGate:
         does a call that only an agent tool rule sent here, where the rule allows it."""
         from daimon.adapters.mcp.tools._own_card import post_own_card
         from daimon.core.confirmation import reach_title
+        from daimon.core.routine_approval import approval_for
         from daimon.core.turn.approvals import (
-            agent_rule_lookup,
-            channel_for_tool_rules,
+            origin_rule_lookup,
             read_error_verdict,
             refusal_message,
             rule_for,
             tool_call_verdict,
         )
         from daimon.core.turn.unattended_capabilities import protected_tools
-        from daimon.core.turn_origin import origin_place
 
         name, args = _call_of(context)
         settings = self._runtime.settings
@@ -215,30 +233,34 @@ class HostCallGate:
         rule, read_error = await rule_for(
             policy,
             call,
-            agent_rule_lookup(
+            origin_rule_lookup(
+                self._runtime.session_factory,
+                origin,
+                {DAIMON_SERVER_NAME: self._server},
+                also_urls={DAIMON_SERVER_NAME: self._server},
+            ),
+        )
+        # A routine's fire signed this credential: its approved writes run unattended.
+        routine_approved = (
+            not origin.attended
+            and identity.routine_id is not None
+            and identity.execution_id is not None
+            and await approval_for(
                 self._runtime.session_factory,
                 tenant_id=identity.tenant_id,
-                agent_id=origin.responder_ma_agent_id,
-                server_urls={DAIMON_SERVER_NAME: self._server},
-                also_urls={DAIMON_SERVER_NAME: self._server},
-                # Never a DM's channel, and a Slack thread's parent channel.
-                channel_id=None
-                if origin_place(origin) == "dm"
-                else channel_for_tool_rules(
-                    platform=origin.platform,
-                    channel_id=origin.parent_channel_id,
-                    private_dm_id=None,
-                ),
-            ),
+                routine_id=identity.routine_id,
+                execution_id=identity.execution_id,
+            )(call)
         )
         verdict = await tool_call_verdict(
             policy,
             call,
             attended=origin.attended,
             trusted_servers=frozenset({DAIMON_SERVER_NAME}),
-            # As a chat turn's (`confirmed_tools_for_turn`): a reach always asks.
-            confirmed_tools=protected_tools(policy) | {"approve_reach"},
+            # As a chat turn's (`confirmed_tools_for_turn`): a reach and a delete always ask.
+            confirmed_tools=protected_tools(policy) | {"approve_reach"} | DELETE_APPROVAL_TOOLS,
             agent_rule=rule,
+            routine_approved=routine_approved,
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=origin.attended)

@@ -44,11 +44,15 @@ organisation a Teams deployment serves), Daimon stores:
   ask it in direct messages, web chat and MCP, and its answers. Over MCP also
   the name, time and outcome of each other tool a person calls on that agent,
   never what the call sent or returned. Only workspace owners and admins read
-  them, not an agent's owner. People are told in the conversation or their
-  first tool result, and the privacy panel says so.
+  them, not an agent's owner. The privacy panel in Discord, Slack and Teams
+  says so.
 - **Credentials.** Bound external credentials, such as a GitHub token,
   encrypted at rest. A secret one person shares with another is kept
   encrypted until it is revealed or expires; a record of the share stays.
+- **Delivered files.** For each file an answer delivers: its name, size, where
+  it landed and who asked. With Newest copy only on, a Discord file replaced by a
+  newer version is kept so its button can hand it back, until the workspace is
+  deleted.
 - **Feedback and support notes**, and **uploads** you attach to a chat.
 - **Hosted artifacts.** Reports and notebooks an agent publishes. Blogs are
   public pages that stay until someone deletes them. Charts in an
@@ -80,7 +84,7 @@ workspace retired.
 
 | Records | Kept | Setting |
 | --- | --- | --- |
-| Security audit, secret share records and agent posts | 90 days | [`DAIMON_RETENTION__SECURITY_AUDIT_DAYS`](docs/configuration.md#daimon_retention__security_audit_days) |
+| Security audit, secret share records, agent posts and delivered file records | 90 days | [`DAIMON_RETENTION__SECURITY_AUDIT_DAYS`](docs/configuration.md#daimon_retention__security_audit_days) |
 | Web audit and channel changes | 90 days | [`DAIMON_RETENTION__ADMIN_HISTORY_DAYS`](docs/configuration.md#daimon_retention__admin_history_days) |
 | Finished jobs, compute and routine output | 90 days | [`DAIMON_RETENTION__JOB_OUTPUT_DAYS`](docs/configuration.md#daimon_retention__job_output_days) |
 | Resolved credential and GitHub access requests | 90 days | [`DAIMON_RETENTION__ACCESS_REQUESTS_DAYS`](docs/configuration.md#daimon_retention__access_requests_days) |
@@ -169,6 +173,16 @@ personal memory with `/memory mine` and clear it with `/memory forget-mine`.
 - **Feedback and help requests** from a workspace not linked to your account.
   Ask the operator to remove them.
 - **Security logs.** The remaining detail expires under the retention above.
+- **Server membership.** Who the chat platform lists as a member of a server or
+  workspace: your platform user ID, whether you are an admin there and, on
+  Discord, your role IDs. Deleting your account leaves it, because the platform
+  would list you again at the next reload. It is removed when the platform
+  reports that you left, or when the whole workspace is retired.
+- **Access policy history.** Daimon keeps a numbered record of each change to
+  who can use what. It can hold who made the change, a note they typed and who
+  they say approved it. Deleting your account removes your link to changes you
+  made and the notes you typed. A note another admin typed may name you; it
+  stays until the whole workspace is retired.
 
 Operators include audit records in an export with
 `daimon audit list TENANT_UUID --account ACCOUNT_UUID --json`, paging with

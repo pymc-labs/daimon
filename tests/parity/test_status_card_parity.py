@@ -5,12 +5,12 @@ headline, tool lines, draft and elapsed time are the same words and only the mar
 Teams draws the tool lines as a monospace block and the draft as subtle text,
 since an Adaptive Card TextBlock renders no code fence or quote. Under the
 headline every card reads the latest draft lines, then the plan, then the tool
-lines (`CARD_SECTIONS`). One deliberate asymmetry: a Discord embed has a bar
-color and the others have none.
+lines (`CARD_SECTIONS`). No card has a bar color.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 from daimon.adapters.discord import embed as discord_embed
@@ -133,10 +133,11 @@ def test_every_card_reads_the_updates_then_the_plan_then_the_tool_lines() -> Non
     assert cards == dict.fromkeys(cards, expected), "headline, updates, plan, then tool lines"
 
 
-def test_only_discord_has_a_bar_color() -> None:
+def test_no_platform_has_a_bar_color() -> None:
     data = discord_embed.to_embed_data(
         discord_embed.update_activity(discord_embed.EmbedState(), _TURN)
     )
-    assert data.color, "a running Discord card has a bar color"
+    names = {field.name for field in dataclasses.fields(data)}
+    assert not names & {"color", "colour"}, "the Discord card is message text, with no bar"
     blocks = blockkit.to_blocks(blockkit.update_activity(blockkit.State(), _TURN), now=None)
     assert all("color" not in block for block in blocks), "Block Kit has no bar color"

@@ -13,9 +13,9 @@ from typing import cast
 
 import anthropic
 import structlog
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import member_role_ids, require_registered_guild
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.channel_audience import requester_standing
@@ -210,9 +210,7 @@ class MemoryCog(commands.Cog):
             if request.kind not in ("shared_list", "shared_show"):
                 agent = await _resolve_agent(runtime, interaction)
                 if agent is None:
-                    await interaction.followup.send(
-                        embed=build_notice_embed(_EMPTY, neutral=True), ephemeral=True
-                    )
+                    await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
                     return
                 reply = await personal_memory_reply(
                     runtime.anthropic,
@@ -232,16 +230,14 @@ class MemoryCog(commands.Cog):
                     )
                 else:
                     await interaction.followup.send(
-                        embed=build_notice_embed(text, neutral=not reply.error),
+                        view=notice_card(text),
                         ephemeral=True,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 return
             resolved = await _resolve_store(runtime, interaction)
             if resolved is None:
-                await interaction.followup.send(
-                    embed=build_notice_embed(_EMPTY, neutral=True), ephemeral=True
-                )
+                await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
                 return
             agent_name, store_id = resolved
             scope = resource_scope(
@@ -258,9 +254,7 @@ class MemoryCog(commands.Cog):
                     if item.type == "memory":
                         paths.append(item.path)
                 if not paths:
-                    await interaction.followup.send(
-                        embed=build_notice_embed(_EMPTY, neutral=True), ephemeral=True
-                    )
+                    await interaction.followup.send(view=notice_card(_EMPTY), ephemeral=True)
                     return
                 body = "\n".join(f"- `{p}`" for p in sorted(paths))
                 await interaction.followup.send(
@@ -279,7 +273,7 @@ class MemoryCog(commands.Cog):
                     break
             if mem_id is None:
                 await interaction.followup.send(
-                    embed=build_notice_embed(
+                    view=notice_card(
                         f"No memory file called `{path}`.\n\nRun `/memory` to see them all."
                     ),
                     ephemeral=True,
@@ -297,7 +291,7 @@ class MemoryCog(commands.Cog):
                 "memory.handler.failed", rid=rid, error=str(exc), causes=backend_refusal_causes(exc)
             )
             await interaction.followup.send(
-                embed=build_notice_embed(render_error(exc, request_id=rid)),
+                view=notice_card(render_error(exc, request_id=rid)),
                 ephemeral=True,
             )
 

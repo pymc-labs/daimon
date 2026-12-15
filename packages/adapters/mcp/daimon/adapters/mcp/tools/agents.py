@@ -70,6 +70,7 @@ from daimon.core.authz import Surface
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.confirmation import agent_loss_word
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME, get_reserved_mcp_rejection
 from daimon.core.defaults.metadata import (
@@ -1008,9 +1009,14 @@ async def _discard_created(runtime: McpRuntime, auth: AuthIdentity, ma_agent_id:
 def _reject_reserved_servers(
     runtime: McpRuntime, mcp_servers: list[BetaManagedAgentsURLMCPServerParams]
 ) -> None:
-    """The same reserved-name guard `attach_mcp_server` applies, for `update_agent`."""
+    """The same reserved-name guard `attach_mcp_server` applies, for `update_agent`. The
+    name reserved for Daimon actions is judged where every edit writes, against the fresh
+    agent (`agent_editing.write_agent_patch`): a connection it has stays, a new one does not."""
     for server in mcp_servers:
-        if (rejection := get_mcp_server_name_rejection(str(server.get("name") or ""))) is not None:
+        name = str(server.get("name") or "")
+        if name == DAIMON_ACTIONS_SERVER:
+            continue
+        if (rejection := get_mcp_server_name_rejection(name)) is not None:
             raise ToolError(f"update_agent: {rejection} Nothing was saved.")
     rejection = agent_editing.reserved_server_rejection(mcp_servers, _edit_deps(runtime).public_url)
     if rejection is not None:
@@ -1112,6 +1118,15 @@ async def _update_agent_impl(
     _reject_system_agent(agent)
     if mcp_servers is not None:
         await _require_connection_editor(runtime, auth, agent)
+        # Before anything is written: a new connection may not take the name reserved for
+        # Daimon actions; one the agent has stays. The write checks the fresh agent again.
+        held = {str(server.name) for server in agent.mcp_servers or []}
+        for server in mcp_servers:
+            server_name = str(server.get("name") or "")
+            if server_name == DAIMON_ACTIONS_SERVER and server_name not in held:
+                rejection = get_mcp_server_name_rejection(server_name)
+                raise ToolError(f"update_agent: {rejection} Nothing was saved.")
+
     await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None)
 
     touched_fields = {field_name for field_name, value in scalars.items() if value is not None}

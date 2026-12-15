@@ -32,8 +32,8 @@ async def staged_uploads(
             upload = await get_upload(session, tenant_id=tenant_id, handle_id=name)
         if upload is None:
             raise ToolError(
-                f"file handle {name!r} not found — mint one with create_file_upload_url, "
-                f"or check the handle id"
+                f"file handle {name!r} not found — stage the file again and pass the handle "
+                f"id that returns, or check the handle id"
             )
         if upload.content is None:
             raise ToolError(

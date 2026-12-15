@@ -17,6 +17,7 @@ import pytest
 from anthropic._models import construct_type  # pyright: ignore[reportPrivateImportUsage]
 from anthropic.types.beta import BetaManagedAgentsSession
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
+from daimon.core.features.model_input import builtin_enabled
 from daimon.core.mux_backend import platform_scope
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
@@ -32,6 +33,7 @@ from daimon.core.turn.posture import BillingExempt, PolicyApproval, ToolConfirma
 from daimon.core.turn.unattended import gate_session_snapshot, session_gate, unattended_posture
 from daimon.core.turn.unattended_capabilities import (
     ENTRY_POINT_POLICY,
+    SKILL_READER,
     ServerTool,
     UnattendedEntryPoint,
     capability_posture,
@@ -489,6 +491,20 @@ async def test_attended_chat_posture_is_unchanged() -> None:
             id="builtin_config_foreign_type",
         ),
         pytest.param(
+            lambda: _mutated(
+                lambda s: s["agent"]["tools"][0]["configs"][0].update(url_sources={"type": "any"})
+            ),
+            id="url_sources_off_a_url_tool",
+        ),
+        pytest.param(
+            lambda: _mutated(
+                lambda s: s["agent"]["tools"][0]["configs"].append(
+                    {"name": "web_fetch", **ALLOW, "url_sources": {"type": "rules", "x": 1}}
+                )
+            ),
+            id="url_sources_unknown_shape",
+        ),
+        pytest.param(
             lambda: _mutated(lambda s: s["agent"]["tools"][1]["configs"][0].update(scope="*")),
             id="mcp_config_field",
         ),
@@ -577,10 +593,60 @@ async def test_skills_follow_the_entry_point_policy(
     if ENTRY_POINT_POLICY[entry_point].allow_skills:
         await gate
         update.assert_awaited_once()
+        # Skills need read; Managed Agents refuses an update that removes it from them.
+        sent = update.await_args.kwargs["agent"]["tools"]
+        assert builtin_enabled(sent, SKILL_READER) is True, sent
+        assert builtin_enabled(sent, "bash") is False, "the other built-ins stay off"
     else:
         with pytest.raises(AdmissionDenied, match="backend_unsupported"):
             await gate
         update.assert_not_awaited()
+
+
+_SKILL = {"type": "custom", "skill_id": "skill_x", "version": "1"}
+ASK = {"enabled": True, "permission_policy": {"type": "always_ask"}}
+
+
+async def test_a_session_with_skills_keeps_read_as_set_and_is_restored_with_it() -> None:
+    """Read stays on with its own policy; a session stripped before is restored with read."""
+    stripped = _tools()
+    stripped[0] = {**stripped[0], "configs": [{"name": "read", **ALLOW, "enabled": False}]}
+    constrained = await _constrain_capabilities(
+        _root_session(tools=stripped, skills=[_SKILL]),
+        ToolSafetyPolicy(enabled=True),
+        allow_skills=True,
+    )
+    assert builtin_enabled(constrained.original.tools, SKILL_READER) is True, "restore keeps read"
+    assert builtin_enabled(constrained.send.tools, SKILL_READER) is True
+
+    # Already in the unattended shape but for read: read alone is still sent.
+    gated = _root_session(tools=constrained.send.tools, skills=[_SKILL])
+    stripped_send = deepcopy(constrained.send.tools)
+    stripped_send[0]["configs"] = [
+        {**c, "enabled": c["name"] != SKILL_READER and c["enabled"]}
+        for c in stripped_send[0]["configs"]
+    ]
+    legacy = _root_session(tools=stripped_send, skills=[_SKILL])
+    assert gated != legacy
+    again = await _constrain_capabilities(legacy, ToolSafetyPolicy(enabled=True), allow_skills=True)
+    assert again.changed, "a session lacking only read is updated"
+    assert builtin_enabled(again.send.tools, SKILL_READER) is True
+
+    asking = _tools()
+    asking[0] = {**asking[0], "configs": [{"name": "read", **ASK}]}
+    constrained = await _constrain_capabilities(
+        _root_session(tools=asking, skills=[_SKILL]),
+        ToolSafetyPolicy(enabled=True),
+        allow_skills=True,
+    )
+    (read,) = [c for c in constrained.send.tools[0]["configs"] if c["name"] == SKILL_READER]
+    assert read == {"name": "read", **ASK}, "an asking read keeps asking"
+    # Nobody can answer it unattended: the posture refuses it like any built-in.
+    posture = capability_posture(PolicyApproval(decide=AsyncMock()))
+    refused = await posture.decide(
+        ToolCall(tool_use_id="tu_read", server_name=None, tool_name=SKILL_READER)
+    )
+    assert not refused.allow
 
 
 async def test_allowlist_keeps_only_named_tools_and_asks() -> None:
@@ -896,6 +962,35 @@ async def test_restore_finishes_through_repeated_cancellation(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert restored.is_set()
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [{"type": "any"}, ["https://example.com"], {"allowed": [], "blocked": None}],
+    ids=["any", "list", "empty_lists"],
+)
+@pytest.mark.parametrize("tool", ["web_fetch", "web_search"])
+def test_a_url_tool_passes_with_its_echoed_sources(tool: str, sources: object) -> None:
+    session = _mutated(
+        lambda s: s["agent"]["tools"][0]["configs"].append(
+            {"name": tool, **ALLOW, "url_sources": sources}
+        )
+    )
+    require_allowed_capabilities(session, allow_skills=True)
+
+
+class _AnySources(BaseModel):
+    type: str
+    allowed: list[str] | None = None
+    blocked: list[str] | None = None
+
+
+def test_a_later_sdk_url_sources_model_is_read_like_its_dict() -> None:
+    """A model-typed echo of any URL passes; a model with a rule is still refused."""
+    assert caps._url_sources(_AnySources(type="any"), "p") is None  # pyright: ignore[reportPrivateUsage]
+    assert caps._url_sources(_AnySources(type="rules"), "p") is not None, "other types refused"  # pyright: ignore[reportPrivateUsage]
+    split = _AnySources(type="any", allowed=["https://example.com"])
+    assert caps._url_sources(split, "p") is not None, "a model with a list is not any"  # pyright: ignore[reportPrivateUsage]
 
 
 def test_a_reviewed_session_with_every_known_capability_passes() -> None:
@@ -1615,6 +1710,44 @@ async def test_job_completion_posture_allows_only_get_long_job():
             ToolCall(tool_use_id="call", server_name=server, tool_name=tool)
         )
         assert result.allow is expected
+
+
+def test_a_daimon_tool_counts_as_offered_only_when_every_entry_for_it_is_on():
+    def daimon(default: bool, *configs: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "mcp_toolset",
+            "mcp_server_name": "daimon-mcp",
+            "default_config": {"enabled": default},
+            "configs": list(configs),
+        }
+
+    on, off = {"name": "x", "enabled": True}, {"name": "x", "enabled": False}
+    assert caps.daimon_offers([daimon(False, on)], "x")
+    assert caps.daimon_offers([daimon(True)], "x")
+    assert not caps.daimon_offers([daimon(False)], "x")
+    assert not caps.daimon_offers([daimon(True, off)], "x")
+    assert not caps.daimon_offers([daimon(False, on, off)], "x"), "a repeat that turns it off"
+    assert not caps.daimon_offers([daimon(False, on), daimon(True, off)], "x")
+    assert not caps.daimon_offers([], "x"), "no Daimon toolset offers nothing"
+
+
+def test_a_step_keeps_its_own_daimon_tools_and_the_offered_ones_it_lists():
+    """The one rule the session gate enables and Daimon's server lists by."""
+
+    def listing(*names: str, own: frozenset[str] = frozenset()) -> caps.StepTools:
+        keys = frozenset(ServerTool(*name.split("/", 1)) for name in names)
+        return caps.StepTools(tool_allowlist=keys, own_tools=own)
+
+    offered = caps.recorded_offers(frozenset({"a"}))
+    carded = next(iter(CARDED_TOOLS))
+    step = listing("daimon-mcp/a", "daimon-mcp/b", "crm/c", f"daimon-mcp/{carded}")
+    assert caps.step_daimon_names(step, offered) == {"a"}, "listed, offered, not carded"
+    assert caps.step_daimon_names(listing(own=frozenset({"done"})), offered) == {"done"}
+    assert caps.step_daimon_names(listing("daimon-mcp/get_long_job"), offered) == {
+        "get_long_job"
+    }, "the long job read, wherever it is listed"
+    assert caps.step_daimon_names(caps.StepTools(own_tools=frozenset({"done"})), offered) is None
+    assert caps.recorded_offers(None)("anything"), "a default-on toolset offers every tool"
 
 
 async def test_completion_allowlist_keeps_verified_daimon_reader_only():

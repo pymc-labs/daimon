@@ -33,7 +33,7 @@ from mux.contracts.config import (
     ConfigRevision,
     resolve_default,
 )
-from mux.contracts.events import TextPart
+from mux.contracts.events import TextPart, VideoPart
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ChannelRef, ModelRef, PageRequest, ResourceRef, Revision, Scope
 from mux.contracts.ports import (
@@ -647,6 +647,19 @@ async def _gemini_output_limit(rig: Rig) -> object:
         return request
 
 
+async def _gemini_video(rig: Rig) -> object:
+    """A clip goes out as an Interactions `video` input block."""
+    clip = VideoPart(media_type="video/mp4", data_base64="AAAAGGZ0eXBpc29t")
+    await _gemini_send(rig, UserMessage(content=(TextPart(text="watch"), clip)))
+    request = rig.harness.requests[0]
+    assert request["input"][1] == {
+        "type": "video",
+        "data": "AAAAGGZ0eXBpc29t",
+        "mime_type": "video/mp4",
+    }
+    return request
+
+
 GEMINI_PROBES: dict[Capability, Probe] = {
     "neutral_catalog": lambda r: r.driver.agents.create(
         r.scope,
@@ -663,6 +676,7 @@ GEMINI_PROBES: dict[Capability, Probe] = {
     "artifacts": lambda r: r.driver.artifacts.list(r.scope, r.session, page=PAGE),
     "reconcile": lambda r: r.driver.events.reconcile(r.scope, r.session),
     "event_previews": lambda r: r.driver.events.open_stream(r.scope, r.session, previews=True),
+    "video_input": _gemini_video,
 }
 
 
