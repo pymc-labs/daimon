@@ -67,6 +67,7 @@ async def test_the_requester_closes_the_card_and_it_shows_the_outcome(
             "approve",
             "approved",
             marks=pytest.mark.xfail(
+                raises=AssertionError,
                 strict=True,
                 reason=(
                     "a second press of an approved card shows it denied: `press_host_call` "
