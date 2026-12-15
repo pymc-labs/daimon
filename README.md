@@ -25,17 +25,15 @@ Two teams can ask the same question in different channels. Both can run the same
 
 **Execution.** Put the calculation behind a [tool](docs/mcp-servers.md) and call it from a fixed [workflow step](docs/workflows.md). That step runs the code your team selected. In a free-form conversation, the agent can choose whether to call the tool.
 
-**Approval.** A team can automate report preparation and reserve publication for a reviewer. Add an [approval step](docs/workflows.md#asks-in-chat) before publication. For live runs, leave self-approval disabled so the person who started the run cannot approve that step. Route rejection and timeout to a stop.
+**Approval.** Put an [approval step](docs/workflows.md#asks-in-chat) before publication. With self-approval disabled, the person who starts a live run cannot approve it, even if they’re a listed reviewer. Each reviewer counts once.
 
 A workflow Action uses the agent’s credentials. Limit those credentials to the records its audience may see. For interactive calls, a [signed request](docs/mcp-servers.md#let-a-server-verify-who-is-calling) lets a compatible server verify who asked.
 
 ## Verify a workflow before rollout
 
-Use synthetic records and an isolated destination. Publish a [numbered workflow version](docs/workflows.md) and run it in live mode there. Test mode sends every approval to the tester and skips real writes. Repeat these checks after changes.
+Run the same calculation from two channels using synthetic records. Check that each audience sees only the records it may access.
 
-1. Run the same calculation from two channels. Verify that each result includes only records its audience may see.
-2. With self-approval disabled, try to approve your own run. Confirm that Daimon refuses. Have the designated reviewer reject it and check that nothing was published.
-3. Start a fresh run and have the reviewer approve it. Confirm that the destination received exactly the change you reviewed.
+[Test a two-person approval](docs/how-daimon-works.md#test-a-two-person-approval) in live mode against an isolated destination. Test mode sends every approval to the tester and skips real writes.
 
 Use [`daimon workflows verify`](docs/workflows.md#cli) to check the integrity of the run record. Check the publishing service’s own records to confirm what changed there.
 
