@@ -122,7 +122,7 @@ def test_web_adapter_change_runs_only_its_suites() -> None:
     assert legs["pytest-light"] == [{"suite": "door", "paths": "packages/door"}]
 
 
-def test_a_workflow_change_runs_only_the_repo_tests() -> None:
+def test_a_workflow_change_runs_the_repo_tests_and_the_door() -> None:
     suites, jobs = _tests([".github/workflows/deploy.yml", "tests/test_ci_plan.py"])
     assert suites == {"core", "lint", "shard-check", "door"}
     assert jobs == {"lint", "pytest-db", "pytest-light", "shard-check"}

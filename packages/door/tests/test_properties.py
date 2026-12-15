@@ -647,6 +647,7 @@ def test_any_signed_text_as_the_document_reads_or_is_refused_never_another_error
         text_of(document()).replace('"policy_rev":7', '"policy_rev":NaN'),
         text_of(document()).replace('"policy_rev":7', '"policy_rev":Infinity'),
     ],
+    ids=["repeated-key", "nan", "infinity"],
 )
 def test_a_signed_document_with_a_repeated_key_or_no_single_number_is_never_read(
     text: str,
@@ -1106,6 +1107,7 @@ def test_a_call_that_is_no_call_is_refused(params: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     "text",
     ['{"a":1,"a":2}', '{"n":NaN}', '{"n":Infinity}', "[1]", "1", "not json", "[" * 5000, "\ud800"],
+    ids=["repeated-key", "nan", "infinity", "list", "number", "not-json", "nested", "surrogate"],
 )
 def test_a_signed_arguments_string_that_is_not_one_plain_object_never_runs(text: str) -> None:
     try:

@@ -156,6 +156,8 @@ SUITES: dict[str, tuple[str, ...]] = {
         "report-host",
         "notebook-host",
         "compute-session",
+        # Every pytest run loads daimon.testing.pytest_plugin (a pytest11 entry point).
+        "door",
     ),
     # The compute-session tests drive the server with core's own caller and task scripts.
     "core": (*_HOSTS, "mux", "compute-session"),
@@ -179,8 +181,9 @@ SUITES: dict[str, tuple[str, ...]] = {
     # The package, its frozen contract and the example servers built on it.
     "door": ("door", "mcp", "lint"),
 }
-#: Suites every change runs, whatever its paths: the door is a contract with servers outside
-#: this repository, and its tests take seconds.
+#: Suites every change runs, whatever its paths. Servers outside this repository are built against
+#: the door's frozen contract and recorded examples, so their hash test and replay run on every
+#: pull request and no route to changing them goes unseen. They take seconds.
 ALWAYS = ("door",)
 
 Leg = dict[str, str | int]
