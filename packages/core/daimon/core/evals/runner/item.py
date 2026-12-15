@@ -112,6 +112,8 @@ class TurnRequest:
     meter: ItemMeter
     files: tuple[PodFile, ...] = ()
     """The arm's context profile, placed under `/workspace` (CLI arms)."""
+    time_left: timedelta | None = None
+    """The item's time left when the turn starts; its watcher stops it there."""
 
 
 class TurnPort(Protocol):
@@ -510,6 +512,8 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
                 item_id=item.id, tenant_id=item.tenant_id, case=case, arm=arm, text=text,
                 follow_up=follow_up, world_token=loaded.token, surface=surface, cancel=cancel,
                 meter=running.meter, files=files,
+                time_left=deps.time_limit - (deps.clock() - (running.meter.started_at
+                                                             or deps.clock())),
             ))  # fmt: skip
             _transcript(transcript, turn, text, surface)
             await surface.end_turn()

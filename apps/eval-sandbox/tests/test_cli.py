@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,12 +22,19 @@ print(json.dumps({{"argv": sys.argv[1:], "stdin": sys.stdin.read(),
 """
 
 
-@pytest.fixture
-def server_url(tmp_path: Path) -> Iterator[str]:
+SLOW_CLI = """#!{python}
+import time
+print('{{"type":"system"}}', flush=True)
+time.sleep(60)
+"""
+
+
+@pytest.fixture(params=[FAKE_CLI])
+def server_url(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "claude"
-    fake.write_text(FAKE_CLI.format(python=sys.executable))
+    fake.write_text(str(request.param).format(python=sys.executable))
     fake.chmod(0o755)
     env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CLI_TOKEN": "tok", "CLI_KIND": "claude_code",
            "CLI_MODEL": "m", "CLI_TARGETS": "records", "ANTHROPIC_API_KEY": "placeholder"}  # fmt: skip
@@ -45,6 +53,7 @@ def test_turn_when_posted_with_the_token_then_the_cli_runs_on_the_prompt(server_
     assert ran["argv"][-2:] == ["--resume", "s-1"], "a follow-up resumes the CLI's session"
     assert ran["token"] is None and ran["key"] == "placeholder", "the CLI never gets the token"
     assert ran["as"] == "exec", "each CLI runs behind the drop prefix"
+    assert "--max-turns" in ran["argv"], "a looping turn ends on its own"
     servers = json.loads(ran["argv"][ran["argv"].index("--mcp-config") + 1])["mcpServers"]
     assert servers == {"records": {"type": "http", "url": "http://records.target.invalid/mcp"}}
 
@@ -59,3 +68,24 @@ def test_codex_argv_when_resumed_then_flags_precede_resume_and_prompt_is_stdin()
     assert argv[:3] == ["codex", "exec", "--json"], "JSONL output"
     assert 'mcp_servers.records.url="http://records.target.invalid/mcp"' in argv, "target set"
     assert argv[-3:] == ["resume", "thread-1", "-"], "resumes the thread, prompt on stdin"
+
+
+@pytest.mark.parametrize("server_url", [SLOW_CLI], indirect=True)
+def test_stop_when_a_turn_runs_then_the_cli_ends_and_its_output_so_far_returns(
+    server_url: str,
+) -> None:
+    auth = {"authorization": "Bearer tok"}
+    replies: list[httpx.Response] = []
+    turn = threading.Thread(target=lambda: replies.append(
+        httpx.post(server_url, json={"prompt": "hi"}, headers=auth, timeout=30)
+    ))  # fmt: skip
+    turn.start()
+    base = server_url.removesuffix("/turn")
+    for _ in range(100):
+        if httpx.get(f"{base}/partial", headers=auth).json()["stdout"]:
+            break
+        time.sleep(0.05)
+    stopped = httpx.post(f"{base}/stop", headers=auth, timeout=30).json()
+    turn.join(timeout=30)
+    assert stopped["stdout"] == '{"type":"system"}\n', "the output so far comes back"
+    assert replies[0].json()["exit_code"] != 0, "the turn ends without waiting for the CLI"

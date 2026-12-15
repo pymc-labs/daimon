@@ -1168,3 +1168,35 @@ async def test_cli_arm_when_item_runs_then_pod_turn_transcript_and_metered_usage
         )  # fmt: skip
     assert item.usage and item.usage.cache_write_tokens == 2000, "the CLI's tokens are the item's"
     assert billed > 0 and item.usage.cost_usd == pytest.approx(billed), "metered once, same cost"
+
+
+async def test_cli_arm_when_stopped_mid_turn_then_its_output_so_far_is_metered(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    live = LiveArm(backend="claude_code", model=DEFAULT_MODEL_ID)
+    await _start(db_session, db_session_factory, repeats=1, live=live)
+    so_far = json.dumps({"type": "assistant", "message": {
+        "id": "msg_1", "model": DEFAULT_MODEL_ID, "content": [{"type": "text", "text": "x"}],
+        "usage": {"input_tokens": 1000, "output_tokens": 50}}})  # fmt: skip
+    paths: list[str] = []
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/turn":
+            await asyncio.Event().wait()  # the CLI runs on until it is stopped
+        return httpx.Response(200, json={"stdout": so_far})
+
+    world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods(address="10.0.0.5")
+    settings = PodSettings(runtime=pods, image="cli@sha256:0", ca=fixture_ca(),
+                           world_url="http://world", environment_id="unused")  # fmt: skip
+    turns = CliTurns(db_session_factory, world, settings, {"ANTHROPIC_API_KEY": "sk"},
+                     lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+                     poll_s=0.01)  # fmt: skip
+    deps = ItemDeps(db_session_factory, ArmTurns(turns, cli=turns), world, poll_s=0.2,
+                    time_limit=timedelta(0))  # fmt: skip
+    item = await run_next(deps)
+    assert item and not isinstance(item, bool) and item.error, item
+    assert item.error.kind == "timeout" and paths[-1] == "/stop", "the time limit stops the CLI"
+    assert "/partial" in paths, "the cap watcher sees the running turn's spend"
+    assert item.usage and item.usage.input_tokens == 1000, "what it used so far is the item's"
+    assert item.usage.cost_usd and item.usage.cost_usd > 0, "and metered"

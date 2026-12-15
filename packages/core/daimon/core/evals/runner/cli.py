@@ -26,6 +26,7 @@ from daimon.core.evals.runner.turns import PodSettings, start_pod
 from daimon.core.evals.sandbox.runtime import PodHandle, SandboxError
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.evals.world.http_app import TARGET_SUFFIX
+from daimon.core.pricing import UsageTokens, cost_of_bucket, side_call_rates
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
 from daimon.core.usage_recording import record_auxiliary_usage
 from mux.contracts.ids import Provider
@@ -46,6 +47,8 @@ PLACEHOLDER_KEY: Final = "set-by-the-eval-gateway"
 _HOST_LABEL: Final = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 _CONNECT_TRIES: Final = 60
 """Seconds the pod's turn server may take to listen once the pod is ready."""
+_GRACE_S: Final = 60
+"""How long past the item's time limit a turn's request waits, while its watcher stops it."""
 
 
 class CliError(RuntimeError):
@@ -106,10 +109,6 @@ class _ClaudeBlock(BaseModel):
     is_error: bool = False
 
 
-class _ClaudeMessage(BaseModel):
-    content: str | list[_ClaudeBlock] = ""
-
-
 class _ClaudeTokens(BaseModel):
     """Totals in `usage` (snake case) or per model in `modelUsage` (camel case)."""
 
@@ -122,6 +121,13 @@ class _ClaudeTokens(BaseModel):
     def use(self, model: str) -> ModelUse:
         return ModelUse(model, self.input_tokens, self.output_tokens,
                         self.cache_read_input_tokens, self.cache_creation_input_tokens)  # fmt: skip
+
+
+class _ClaudeMessage(BaseModel):
+    id: str = ""
+    model: str = ""
+    content: str | list[_ClaudeBlock] = ""
+    usage: _ClaudeTokens | None = None
 
 
 class _ClaudeEvent(BaseModel):
@@ -137,10 +143,12 @@ class _ClaudeEvent(BaseModel):
 
 def parse_claude_code(stdout: str, model: str) -> CliTurn:
     """`claude -p --output-format stream-json`: assistant text and tool uses, the tool results
-    that follow, and the final `result` with the session id and usage by model. MCP tools are
-    `mcp__<server>__<tool>`; built-in tools keep their name and input."""
+    that follow, and the final `result` with the session id and usage by model; without one
+    (a stopped turn), the usage its messages reported. MCP tools are `mcp__<server>__<tool>`;
+    built-in tools keep their name and input."""
     content: list[ContentBlock] = []
     at: dict[str, int] = {}
+    reported: dict[str, ModelUse] = {}
     session: str | None = None
     final: _ClaudeEvent | None = None
     for line in stdout.splitlines():
@@ -150,6 +158,9 @@ def parse_claude_code(stdout: str, model: str) -> CliTurn:
             continue
         session = event.session_id or session
         blocks = event.message.content if event.message else ""
+        if event.type == "assistant" and event.message and event.message.usage:
+            # Each block of a message repeats its usage, so the latest one per message counts.
+            reported[event.message.id] = event.message.usage.use(event.message.model or model)
         for block in blocks if isinstance(blocks, list) else ():
             if event.type == "assistant" and block.type == "text" and block.text:
                 content.append(TextBlock("text", block.text))
@@ -166,7 +177,8 @@ def parse_claude_code(stdout: str, model: str) -> CliTurn:
         if event.type == "result":
             final = event
     if final is None:
-        return CliTurn(TurnState(content=content), session, [], "the CLI ended without a result")
+        error = "the CLI ended without a result"
+        return CliTurn(TurnState(content=content), session, list(reported.values()), error)
     if final.model_usage:
         usage = [t.use(m) for m, t in final.model_usage.items()]
     else:
@@ -272,10 +284,33 @@ PARSERS: Final[Mapping[str, Callable[[str, str], CliTurn]]] = {
 }  # fmt: skip
 
 
-class _Ran(BaseModel):
-    exit_code: int
+class _SoFar(BaseModel):
     stdout: str
+
+
+class _Ran(_SoFar):
+    exit_code: int
     stderr: str = ""
+
+
+def live_usage(uses: list[ModelUse]) -> Usage:
+    """What a running turn used so far, at base rates; no cost while a model has no price."""
+    costs: list[float | None] = []
+    for use in uses:
+        try:
+            rates = side_call_rates(use.model)
+        except KeyError:
+            rates = None
+        tokens = UsageTokens(use.input_tokens, use.output_tokens, use.cache_write_tokens,
+                             use.cache_read_tokens)  # fmt: skip
+        costs.append(cost_of_bucket(tokens, rates, long_prompt=False))
+    return Usage(
+        input_tokens=sum(u.input_tokens for u in uses) or None,
+        output_tokens=sum(u.output_tokens for u in uses) or None,
+        cache_read_tokens=sum(u.cache_read_tokens for u in uses) or None,
+        cache_write_tokens=sum(u.cache_write_tokens for u in uses) or None,
+        cost_usd=None if None in costs else sum(c for c in costs if c is not None),
+    )
 
 
 @dataclass
@@ -292,28 +327,44 @@ class CliTurns:
     def __init__(
         self, sessions: async_sessionmaker[AsyncSession], world: FakeWorld, pods: PodSettings,
         config: Mapping[str, str], client: Callable[[], httpx.AsyncClient] = httpx.AsyncClient,
+        poll_s: float = 5.0,
     ) -> None:  # fmt: skip
         self._sessions, self._world, self._pods, self._config = sessions, world, pods, config
-        self._client = client
+        self._client, self._poll_s = client, poll_s
         self._items: dict[uuid.UUID, _Item] = {}
 
     async def turn(self, request: TurnRequest) -> None:
         live = request.arm.live
         assert live is not None and live.backend in PARSERS, "a CLI arm"
+        parse, provider = PARSERS[live.backend], PROVIDERS[live.backend]
         item = self._items.get(request.item_id) or await self._open(request)
-        post = asyncio.create_task(self._post(item, request.text))
+        limit = request.time_left.total_seconds() + _GRACE_S if request.time_left else None
+        post = asyncio.create_task(self._post(item, request.text, limit))
         stop = asyncio.create_task(request.cancel.wait())
-        await asyncio.wait({post, stop}, return_when=asyncio.FIRST_COMPLETED)
-        stop.cancel()
-        if not post.done():
-            # Stopped mid-turn: closing the item stops the CLI with its pod.
+        follow = asyncio.create_task(
+            self._follow(item, request, lambda out: parse(out, live.model))
+        )
+        try:
+            await asyncio.wait({post, stop}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop.cancel()
+            follow.cancel()
+            request.meter.live = None
+        failed = post.done() and post.exception() is not None
+        if not post.done() or failed:
+            # Stopped (cancel, time limit, cap) or lost: what the CLI printed so far is metered.
             post.cancel()
             await asyncio.gather(post, return_exceptions=True)
+            used = parse(await self._call(item, "POST", "stop"), live.model).usage
+            await self._meter(request, provider, used)
+            request.meter.unpriced |= not used
+            if failed:
+                post.result()
             return
         ran = post.result()
-        parsed = PARSERS[live.backend](ran.stdout, live.model)
+        parsed = parse(ran.stdout, live.model)
         item.session = parsed.session or item.session
-        await self._meter(request, PROVIDERS[live.backend], parsed.usage)
+        await self._meter(request, provider, parsed.usage)
         if parsed.error is None and ran.exit_code == 0:
             await request.surface.on_terminal_success(parsed.state)
             return
@@ -321,6 +372,31 @@ class CliTurns:
                     exit_code=ran.exit_code, stderr=ran.stderr[-500:])  # fmt: skip
         error = CliError(parsed.error or f"the CLI exited with {ran.exit_code}")
         await request.surface.on_terminal_failure(parsed.state, error)
+
+    async def _follow(
+        self, item: _Item, request: TurnRequest, parse: Callable[[str], CliTurn]
+    ) -> None:
+        """The running turn's spend, from its output so far, for the item's cap watcher."""
+        latest = [Usage()]
+        request.meter.live = lambda: latest[0]
+        while True:
+            await asyncio.sleep(self._poll_s)
+            latest[0] = live_usage(parse(await self._call(item, "GET", "partial")).usage)
+
+    async def _call(self, item: _Item, method: str, path: str) -> str:
+        """The running turn's output so far (`partial`), or after ending it (`stop`)."""
+        assert item.pod is not None
+        try:
+            async with self._client() as client:
+                reply = await client.request(
+                    method, f"http://{item.pod.address}:{PORT}/{path}", timeout=60,
+                    headers={"authorization": f"Bearer {item.token}"},
+                )  # fmt: skip
+                reply.raise_for_status()
+                return _SoFar.model_validate_json(reply.content).stdout
+        except (httpx.HTTPError, ValidationError) as error:
+            log.warning("eval_cli.call_failed", path=path, error=type(error).__name__)
+            return ""
 
     async def close(self, item_id: uuid.UUID) -> None:
         item = self._items.pop(item_id, None)
@@ -349,7 +425,7 @@ class CliTurns:
             raise SandboxError(f"eval pod {item.pod.id} has no address for its turn server")
         return item
 
-    async def _post(self, item: _Item, text: str) -> _Ran:
+    async def _post(self, item: _Item, text: str, limit: float | None) -> _Ran:
         assert item.pod is not None
         url = f"http://{item.pod.address}:{PORT}/turn"
         headers = {"authorization": f"Bearer {item.token}"}
@@ -357,7 +433,7 @@ class CliTurns:
             for _ in range(_CONNECT_TRIES):
                 try:
                     reply = await client.post(url, json={"prompt": text, "session": item.session},
-                                              headers=headers, timeout=None)  # fmt: skip
+                                              headers=headers, timeout=limit)  # fmt: skip
                 except httpx.ConnectError:
                     await asyncio.sleep(1)
                     continue
