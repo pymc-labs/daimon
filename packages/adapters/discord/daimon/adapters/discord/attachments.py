@@ -20,6 +20,7 @@ from daimon.adapters.discord.vision import (
     is_vision_image_attachment,
 )
 from daimon.core.media.attachments import AttachedFile, attachment_lines
+from daimon.core.media.video import VideoAttachment, looks_like_video
 
 import discord
 
@@ -49,8 +50,8 @@ def build_attachment_url_prefix(attachments: list[discord.Attachment]) -> str:
             size=attachment.size,
             expires="about 24 hours",
             hint=(
-                "To use it in a notebook you publish, upload it via the "
-                "create_attachment_upload_url tool."
+                "To use it in a notebook you publish, upload it via publish "
+                '(what="attachment") or the create_attachment_upload_url tool.'
             ),
         )
         for attachment in attachments
@@ -82,3 +83,21 @@ async def prepare_attachments(
         if part
     )
     return prefix, blocks or None
+
+
+def video_attachments(attachments: Sequence[discord.Attachment]) -> tuple[VideoAttachment, ...]:
+    """The attachments that may be videos, read only if the turn's backend watches them.
+
+    Their URL lines stay in the prefix either way (`build_attachment_url_prefix`).
+    """
+    return tuple(
+        VideoAttachment(
+            name=attachment.filename,
+            size=attachment.size,
+            media_type=attachment.content_type,
+            read=attachment.read,
+        )
+        for attachment in attachments
+        if not is_vision_image_attachment(attachment)
+        and looks_like_video(attachment.filename, attachment.content_type)
+    )

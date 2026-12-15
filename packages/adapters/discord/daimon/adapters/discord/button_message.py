@@ -28,7 +28,9 @@ class ButtonMessage(discord.Message):
         self.author = author
         self.content = text
         self.attachments = []
+        # The notice's card (a V2 container, or an older embed) is not the clicker's words.
         self.embeds = []
+        self.components = []
         self.mentions = []
         self.role_mentions = []
         self.reference = None

@@ -6,6 +6,7 @@ import json
 
 import httpx
 import pytest
+from daimon.core.discord_card import card_message_body
 from daimon.core.discord_membership import open_discord_dm, send_discord_error_dm
 
 
@@ -26,9 +27,10 @@ async def test_send_opens_a_channel_then_posts_one_card_without_mentions() -> No
     assert calls[0][1] == {"recipient_id": "42"}, "the DM channel is opened for the user"
     assert calls[1][0].endswith("/channels/77/messages"), "the message goes to that channel"
     assert calls[1][1] == {
-        "embeds": [{"title": "hi", "description": "do this", "color": 0xE74C3C}],
+        **card_message_body("do this", title="hi"),
         "allowed_mentions": {"parse": []},
     }, "one error card, no pings"
+    assert calls[1][1]["embeds"] == [], "a card, not an embed: no stripe"
 
 
 async def test_send_raises_when_discord_refuses_or_the_id_is_bad() -> None:

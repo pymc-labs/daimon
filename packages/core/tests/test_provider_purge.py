@@ -35,10 +35,12 @@ async def test_each_session_is_deleted_with_its_own_key_and_project(
 ) -> None:
     tenant = uuid.uuid4()
     own = _Upstream()
-    asked: list[tuple[str, str, str]] = []
+    asked: list[tuple[str, str, str, str | None]] = []
 
-    def resolve(tenant_id: str, profile: str, account_scope_id: str) -> _Upstream | None:
-        asked.append((tenant_id, profile, account_scope_id))
+    def resolve(
+        tenant_id: str, profile: str, account_scope_id: str, *, openai_project: str | None
+    ) -> _Upstream | None:
+        asked.append((tenant_id, profile, account_scope_id, openai_project))
         return own if account_scope_id == "proj-own" else None
 
     monkeypatch.setattr(openai_deployment, "usage_transport", resolve)
@@ -55,11 +57,15 @@ async def test_each_session_is_deleted_with_its_own_key_and_project(
         ProviderSession(tenant, "gemini", "s-3", "g", "gemini.interactions"),
     ]
 
-    assert await provider_purge.delete_provider_sessions(sessions) == 1
+    deleted = await provider_purge.delete_provider_sessions(sessions, openai_project="proj-new")
+    assert deleted == 1
     assert asked == [
-        (str(tenant), "openai.persistent_workspace", "proj-own"),
-        (str(tenant), "openai.conversation_only", "default"),
-    ], "each OpenAI session resolves its own operator row, never the bare default key"
+        (str(tenant), "openai.persistent_workspace", "proj-own", "proj-new"),
+        (str(tenant), "openai.conversation_only", "default", "proj-new"),
+    ], (
+        "each OpenAI session resolves its own operator row, never the bare default key; "
+        "the deployment's named project goes with it"
+    )
     assert own.calls == [
         ("GET", "/agents/sessions/s-1"),
         ("DELETE", "/agents/sessions/s-1"),

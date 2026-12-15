@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
-from daimon.adapters.discord.agent_setup.github_card_ui import github_embed
-from daimon.adapters.discord.agent_setup.github_home import GitHubLinkView, connect_button_view
+from daimon.adapters.discord.agent_setup.github_card_ui import github_card
+from daimon.adapters.discord.agent_setup.github_home import connect_controls
+from daimon.adapters.discord.card import card_edit, card_rows, card_view, notice_card
 from daimon.adapters.discord.checks import is_member_guild_admin, is_platform_admin
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.github_notice_visibility import new_repo_notice_copy, visible_new_repo_names
@@ -44,7 +45,7 @@ async def handle_dm_notice(interaction: discord.Interaction, runtime: DiscordRun
         tenant_id = uuid.UUID(parts[1])
     except ValueError:
         await interaction.response.send_message(
-            embed=build_notice_embed("This card is unavailable."), ephemeral=True
+            view=notice_card("This card is unavailable."), ephemeral=True
         )
         return True
     await interaction.response.defer(ephemeral=True, thinking=True)
@@ -53,13 +54,13 @@ async def handle_dm_notice(interaction: discord.Interaction, runtime: DiscordRun
         group = await notices_for_day(session, tenant_id=tenant_id, day=parts[2])
     if tenant is None or group is None:
         await interaction.followup.send(
-            embed=build_notice_embed("This card is unavailable."), ephemeral=True
+            view=notice_card("This card is unavailable."), ephemeral=True
         )
         return True
     guild = interaction.client.get_guild(int(tenant.external_id))
     if guild is None:
         await interaction.followup.send(
-            embed=build_notice_embed("This card is unavailable."), ephemeral=True
+            view=notice_card("This card is unavailable."), ephemeral=True
         )
         return True
     try:
@@ -70,7 +71,7 @@ async def handle_dm_notice(interaction: discord.Interaction, runtime: DiscordRun
         member = None
     if member is None or not is_member_guild_admin(member, guild_owner_id=guild.owner_id):
         await interaction.followup.send(
-            embed=build_notice_embed("Only a server admin can connect repos."), ephemeral=True
+            view=notice_card("Only a server admin can connect repos."), ephemeral=True
         )
         return True
     async with runtime.sessionmaker.begin() as session:
@@ -114,9 +115,7 @@ async def handle_dm_notice(interaction: discord.Interaction, runtime: DiscordRun
                         now=datetime.now(UTC),
                     )
         await interaction.followup.send(
-            embed=build_notice_embed(
-                "Connect later: /github home → Connect more repos.", neutral=True
-            ),
+            view=notice_card("Connect later: /github home → Connect more repos."),
             ephemeral=True,
         )
         return True
@@ -148,11 +147,9 @@ async def handle_dm_notice(interaction: discord.Interaction, runtime: DiscordRun
                 origin_followup_expires_at=datetime.now(UTC) + timedelta(minutes=15),
             )
     except ValueError as error:
-        await interaction.followup.send(
-            embed=build_notice_embed(safe_github_error(error)), ephemeral=True
-        )
+        await interaction.followup.send(view=notice_card(safe_github_error(error)), ephemeral=True)
         return True
-    from daimon.adapters.discord.agent_setup.github_connect_card import connect_embed
+    from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
     from daimon.core.github_connect_cards import resolve_connect_card
 
     card = await resolve_connect_card(
@@ -163,17 +160,17 @@ async def handle_dm_notice(interaction: discord.Interaction, runtime: DiscordRun
         workspace_id=str(interaction.guild_id),
         agent_name=None,
     )
-    view = connect_button_view(url)
     await interaction.followup.send(
-        embed=connect_embed(card),
-        view=view,
+        view=connect_card(card, controls=connect_controls(url)),
         ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none(),
     )
     return True
 
 
-class NewRepoCard(discord.ui.View):
+class NewRepoCard(discord.ui.LayoutView):
+    """The new-repository card: its text, then its buttons inside the same card."""
+
     def __init__(
         self,
         runtime: DiscordRuntime,
@@ -188,27 +185,26 @@ class NewRepoCard(discord.ui.View):
         self.user_id = user_id
         self.visible_names = visible_names
         copy = new_repo_notice_copy(visible_names)
-        connect: discord.ui.Button[NewRepoCard] = discord.ui.Button(
+        connect: discord.ui.Button[Any] = discord.ui.Button(
             label=copy.connect_label, style=discord.ButtonStyle.primary
         )
         connect.callback = self.connect  # type: ignore[method-assign]
-        self.add_item(connect)
+        buttons: list[discord.ui.Button[Any]] = [connect]
         if copy.dismiss_label is not None:
-            dismiss: discord.ui.Button[NewRepoCard] = discord.ui.Button(
+            dismiss: discord.ui.Button[Any] = discord.ui.Button(
                 label=copy.dismiss_label, style=discord.ButtonStyle.secondary
             )
             dismiss.callback = self.dismiss  # type: ignore[method-assign]
-            self.add_item(dismiss)
-        back: discord.ui.Button[NewRepoCard] = discord.ui.Button(
+            buttons.append(dismiss)
+        back: discord.ui.Button[Any] = discord.ui.Button(
             label="Back", style=discord.ButtonStyle.secondary
         )
         back.callback = self.back  # type: ignore[method-assign]
-        self.add_item(back)
+        buttons.append(back)
+        card_view(copy.text, controls=card_rows(buttons), view=self)
 
     async def back(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(
-            content="Back to GitHub setup.", embed=None, view=None
-        )
+        await interaction.response.edit_message(**card_edit(card_view("Back to GitHub setup.")))
         self.stop()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -220,9 +216,7 @@ class NewRepoCard(discord.ui.View):
             or not is_platform_admin(interaction)  # pyright: ignore[reportArgumentType]
         ):
             await interaction.response.send_message(
-                embed=build_notice_embed(
-                    "Only the server admin who received this card can use it."
-                ),
+                view=notice_card("Only the server admin who received this card can use it."),
                 ephemeral=True,
             )
             return False
@@ -255,10 +249,10 @@ class NewRepoCard(discord.ui.View):
                 )
         except ValueError:
             await interaction.followup.send(
-                embed=build_notice_embed("GitHub connection is unavailable."), ephemeral=True
+                view=notice_card("GitHub connection is unavailable."), ephemeral=True
             )
             return
-        from daimon.adapters.discord.agent_setup.github_connect_card import connect_embed
+        from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
         from daimon.core.github_connect_cards import resolve_connect_card
 
         card = await resolve_connect_card(
@@ -270,9 +264,7 @@ class NewRepoCard(discord.ui.View):
             agent_name=None,
         )
         await interaction.edit_original_response(
-            content=None,
-            embed=connect_embed(card),
-            view=GitHubLinkView(url),
+            **card_edit(connect_card(card, controls=connect_controls(url))),
             allowed_mentions=discord.AllowedMentions.none(),
         )
         self.stop()
@@ -308,14 +300,12 @@ class NewRepoCard(discord.ui.View):
                 )
         except ValueError:
             await interaction.response.send_message(
-                embed=build_notice_embed("Only a server admin can dismiss this card."),
+                view=notice_card("Only a server admin can dismiss this card."),
                 ephemeral=True,
             )
             return
         await interaction.response.edit_message(
-            content=None,
-            embed=github_embed("Connect later: /github home → Connect more repos."),
-            view=None,
+            **card_edit(github_card("Connect later: /github home → Connect more repos."))
         )
         self.stop()
 
@@ -359,10 +349,8 @@ async def send_pending_notice(
                         fernet=fernet,
                         http_client=client,
                     )
-    copy = new_repo_notice_copy(visible_names)
     try:
         await interaction.followup.send(
-            embed=build_notice_embed(copy.text, neutral=True),
             view=NewRepoCard(runtime, group, interaction.user.id, visible_names=visible_names),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),

@@ -629,13 +629,13 @@ fragments or malformed authority. A closed native tool/transport shape refuses
 headers, authentication and undeclared credential carriers before resolution.
 Every MCP tool copied into an authenticated session override must match its own
 scoped resolver binding exactly; mixed bound/anonymous MCP definitions refuse
-before agent creation. Authenticated sessions accept exactly one resolver-bound MCP server. Non-MCP
-entries have exact type and key allowlists: `web_search`, `tool_search` and
-`programmatic_tool_calling` carry only `type`; `function` permits only `type`,
-`name`, `description`, `parameters` and boolean `strict`. Unknown types (including
-MCP spelling variants), extra fields and multiple bindings refuse before any
-resolver or session write. The override rebuilds these admitted tools and the
-bound MCP connection; it never copies a saved tool object verbatim. Multiple
+before agent creation. Authenticated sessions accept exactly one
+resolver-bound MCP server. The override rebuilds the bound MCP connection and
+each supported tool. `web_search`, `tool_search` and `programmatic_tool_calling`
+carry only `type`. A `function` tool can carry `type`, `name`, `description`,
+`parameters` and the boolean flags `strict`, `defer_loading` and `async`.
+Unknown types (including MCP spelling variants), extra fields and multiple
+bindings refuse before any resolver or session write. Multiple
 bound servers are deferred under RULES 24.
 
 Final table rendering belongs to the platform adapter. The host's existing

@@ -119,7 +119,7 @@ on that machine; a chat message alone does not reset it.
 
 Google can restart a machine at any time. A restart clears its files and ends
 running commands. Each is reported as stopped, with the last output Daimon
-saved, and is never rerun.
+saved. Daimon does not run it again; the agent decides what to do next.
 
 ## Use it from agent chat
 

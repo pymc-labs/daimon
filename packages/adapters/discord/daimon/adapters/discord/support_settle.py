@@ -15,7 +15,7 @@ from typing import Any, Final, Literal, Self, cast
 
 import structlog
 from daimon.adapters.discord.bot import DaimonBot, requester_role
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.support_post import settled_content, status_line
 from daimon.core.ma_identity import derive_tenant_uuid
@@ -77,10 +77,8 @@ def _parent_id(interaction: discord.Interaction[Any]) -> str | None:
     return None if parent is None else str(parent)
 
 
-async def _notice(
-    interaction: discord.Interaction[Any], text: str, *, neutral: bool = False
-) -> None:
-    await interaction.followup.send(embed=build_notice_embed(text, neutral=neutral), ephemeral=True)
+async def _notice(interaction: discord.Interaction[Any], text: str) -> None:
+    await interaction.followup.send(view=notice_card(text), ephemeral=True)
 
 
 async def _close_post(
@@ -134,7 +132,7 @@ async def _finish(
     else:
         by = _settler(after.settled_by)
         text = already_settled_text(status=after.status, charge=after.charge, by=by)
-    await _notice(interaction, text, neutral=True)
+    await _notice(interaction, text)
 
 
 async def _settle(
@@ -177,9 +175,9 @@ async def _settle(
 
 async def _report_failure(interaction: discord.Interaction[Any]) -> None:
     if interaction.response.is_done():
-        await interaction.followup.send(embed=build_notice_embed(_FAILED), ephemeral=True)
+        await interaction.followup.send(view=notice_card(_FAILED), ephemeral=True)
     else:
-        await interaction.response.send_message(embed=build_notice_embed(_FAILED), ephemeral=True)
+        await interaction.response.send_message(view=notice_card(_FAILED), ephemeral=True)
 
 
 class SettleModal(discord.ui.Modal, title=SET_CHARGE):
@@ -268,11 +266,11 @@ class SupportSettleButton(
                 )
             if row is None:
                 await interaction.response.send_message(
-                    embed=build_notice_embed(REQUEST_GONE), ephemeral=True
+                    view=notice_card(REQUEST_GONE), ephemeral=True
                 )
             elif not here:
                 await interaction.response.send_message(
-                    embed=build_notice_embed(SETTLE_ELSEWHERE), ephemeral=True
+                    view=notice_card(SETTLE_ELSEWHERE), ephemeral=True
                 )
             elif row.status != "pending":
                 await interaction.response.defer()

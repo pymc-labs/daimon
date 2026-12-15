@@ -11,6 +11,9 @@ from unittest.mock import MagicMock
 import anthropic
 import httpx
 import pytest
+from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
+    BetaManagedAgentsTextBlock,
+)
 from daimon.core import routine_delivery as routine_delivery_module
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_identity import AgentIdentity
@@ -49,6 +52,7 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.web_links import panel_links
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_tenant
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _NOW = datetime(2026, 9, 28, 12, 0, tzinfo=UTC)
@@ -229,6 +233,35 @@ def test_a_post_through_call_tool_counts() -> None:
     )
 
 
+def _new_post_block(
+    answer: dict[str, object], *, to: str = "#general", is_error: bool = False
+) -> ToolUseBlock:
+    """A `post` call: it takes a place by name, so where it landed is in its answer."""
+    return ToolUseBlock(
+        kind="tool_use",
+        id="tu-post",
+        type="agent.mcp_tool_use",
+        name="post",
+        input={"to": to, "text": "done"},
+        mcp_server_name="daimon-mcp",
+        status="complete",
+        is_error=is_error,
+        result_content=[BetaManagedAgentsTextBlock(type="text", text=json.dumps(answer))],
+    )
+
+
+def test_a_post_counts_where_its_answer_says_it_landed() -> None:
+    row = _row()
+    assert agent_posted_to(TurnState(content=[_new_post_block({"place": "C1"})]), row)
+    assert not agent_posted_to(TurnState(content=[_new_post_block({"place": "C9"})]), row)
+    # A new thread counts as a thread opened under its parent, as `create_thread` does.
+    thread = _new_post_block({"place": "C1:1717.1", "parent": "C1"})
+    assert agent_posted_to(TurnState(content=[thread]), row)
+    # A post that failed, partway or not, counts as `send_message` failing does: not at all.
+    failed = _new_post_block({"place": "C1"}, is_error=True)
+    assert not agent_posted_to(TurnState(content=[failed]), row)
+
+
 def test_a_thread_the_agent_opened_under_the_channel_counts() -> None:
     row = _row()
     opened = partial(_post_block, tool="create_thread")
@@ -327,7 +360,7 @@ def test_every_destination_says_how_a_quiet_run_ends(
     )
     assert "must be one line: NO_POST: and a short reason" in text
     assert "Whatever your instructions ask you to report" in text, "a report is never dropped"
-    assert "say what stopped you" in text, "a failed check is never silent"
+    assert "Never use NO_POST" not in text, "the routine's own instructions decide a blocked run"
 
 
 @pytest.mark.parametrize(
@@ -659,6 +692,24 @@ async def test_a_pending_post_is_claimed_once_and_settled_by_its_owner(
     after = await get_routine(db_session, row.id, tenant_id=row.tenant_id)
     assert after is not None and after.delivery_status == "delivered"
     assert after.delivered_at == _NOW
+
+
+@pytest.mark.fresh_schema
+async def test_routine_delivery_claim_leaves_the_next_post_pending(
+    db_session: AsyncSession,
+) -> None:
+    async def queue() -> uuid.UUID:
+        row = await _routine(db_session)
+        await record_result(db_session, row.id, tail="t", error=None, delivery="pending")
+        return row.id
+
+    first = await queue()
+    await db_session.execute(text("ANALYZE routines, tenants"))
+    second = await queue()
+
+    [a] = await _claim_routine_deliveries(db_session, owner="a", limit=1)
+    [b] = await _claim_routine_deliveries(db_session, owner="b", limit=1)
+    assert {a.id, b.id} == {first, second}
 
 
 async def test_an_expired_claim_is_never_reposted(db_session: AsyncSession) -> None:

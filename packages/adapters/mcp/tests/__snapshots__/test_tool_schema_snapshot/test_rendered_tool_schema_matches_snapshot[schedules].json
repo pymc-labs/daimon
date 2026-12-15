@@ -1,0 +1,90 @@
+{
+  "description": [
+    "See and manage what is scheduled: routines (repeat), reminders (once) and watches (on change), in one list. `action`: list (yours; `scope: all` for admins), show, change, pause, resume, run (now, once), remove.",
+    "Name a routine or a reminder by `id` from the list, or by a few words of what it does (\"the Cedar digest\"): one match is used and named, none or several answer with the candidates and nothing is changed. Name a watch by its `id`.",
+    "- change (a routine): give `set` with only the fields to change, flat and by name: `do`, `every`, `timezone`, `deliver`. Example: {\"every\": \"0 10 * * 1\", \"timezone\": \"Europe/Berlin\"}. Fields you leave out stay as they are. The answer shows old and new.",
+    "- pause and resume (a routine) keep everything else as it is. A paused one never runs. A watch can be paused here; changing or resuming a watch asks the person, so use update_watch or resume_watch for those.",
+    "- remove (a routine or a reminder): it stops now. The answer gives everything needed to make it again with `schedule`; its approvals and history do not come back. To remove a watch use delete_watch.",
+    "A reminder can only be shown or removed."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "description": "What to do.",
+        "enum": [
+          "list",
+          "show",
+          "change",
+          "pause",
+          "resume",
+          "run",
+          "remove"
+        ],
+        "type": "string"
+      },
+      "id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Id from the list, or a few words of what it does."
+      },
+      "kind": {
+        "anyOf": [
+          {
+            "enum": [
+              "routine",
+              "reminder",
+              "watch"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "For list: only one kind."
+      },
+      "scope": {
+        "anyOf": [
+          {
+            "enum": [
+              "mine",
+              "all"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "For list."
+      },
+      "set": {
+        "anyOf": [
+          {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "For change: only the fields to change, flat, e.g. {\"every\": \"0 10 * * 1\", \"timezone\": \"Europe/Berlin\"}."
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  }
+}

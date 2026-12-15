@@ -21,6 +21,7 @@ from daimon.adapters.slack.gating import is_slack_connect_external
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime, admission_refusal_message
 from daimon.adapters.slack.user_groups import user_group_lookup
+from daimon.adapters.slack.workflow_asks import claim_event
 from daimon.core.agent_identity import (
     AgentIdentity,
     agent_display_name,
@@ -57,7 +58,6 @@ from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
-from daimon.core.monitoring import MonitoringNotice
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled, get_conversation
 from daimon.core.stores.domain import Role
@@ -390,6 +390,9 @@ async def handle_direct_message(
     message_id = str(event.get("ts") or "")
     if not channel_id or not message_id:
         return
+    # A reply in the thread under a workflow's ask answers it, before any turn.
+    if await claim_event(runtime, event, team_id=team_id):
+        return
     key = (team_id, channel_id, user_id)
     bursts = runtime.dm_bursts
     # No await before this: a message sent meanwhile joins the burst instead of racing it.
@@ -567,11 +570,6 @@ def _answerer(
                 causes=backend_refusal_causes(exc),
             )
 
-    async def tell(notice: MonitoringNotice) -> None:
-        await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
-            channel=channel_id, **notice_fields(notice.text, neutral=True), **thread
-        )
-
     async def answer(group: list[dict[str, Any]]) -> None:
         content = "\n\n".join(t for e in group if (t := str(e.get("text") or "")).strip())
         if not content:
@@ -591,7 +589,6 @@ def _answerer(
                 text=content,
                 role=role,
                 on_agent=on_agent,
-                tell=tell,
                 groups=groups,
             )
             if said is not None:

@@ -590,4 +590,9 @@ def _replacement_send_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         send_kwargs.pop("view", None)
     if send_kwargs.get("embed") is None:
         send_kwargs.pop("embed", None)
+    # An edit clears content and embeds (`card.card_edit`); a new card sends neither.
+    if send_kwargs.get("embeds") == []:
+        send_kwargs.pop("embeds")
+    if "content" in send_kwargs and send_kwargs["content"] is None:
+        send_kwargs.pop("content")
     return send_kwargs

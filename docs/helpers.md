@@ -17,6 +17,8 @@ agent calls three tools, which work on every model provider:
 | `wait_for_helpers` | Waits for replies, for about a minute at a time. |
 
 Admins set a roster from chat with `set_agent_helpers`, behind a Confirm card.
+When a person names a helper the agent lacks, `list_helpers` tells the agent to add it
+with `set_agent_helpers` before it starts, or to say in its first reply that it can't.
 
 <!-- knowledge: web -->
 An admin can also pick helpers on the agent's canvas in the web app.
@@ -38,6 +40,7 @@ that expire after an hour.
 Limits keep a turn bounded:
 
 - Three helpers run at once, and one turn makes at most 20 asks.
+- A helper other than `self` runs one ask at a time; more asks to it wait their turn.
 - Helpers stop when the asking turn ends, so the agent waits before it answers.
 - A helper asks no helpers of its own.
 - Copies of self share a $10 budget per turn.

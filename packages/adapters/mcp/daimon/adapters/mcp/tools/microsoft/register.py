@@ -97,7 +97,7 @@ def register_microsoft_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Change the person's files or notes through Microsoft Graph, as them.
 
         - Upload or replace a file: PUT /me/drive/root:/Folder/name.docx:/content
-          (or .../items/{id}/content) with file_handle from create_file_upload_url.
+          (or .../items/{id}/content) with file_handle from attach (or create_file_upload_url).
         - Excel: POST or PATCH .../items/{id}/workbook/... with a JSON body, e.g.
           PATCH .../workbook/worksheets/Sheet1/range(address='A1:B2') {"values": ...}.
         - OneNote, 1:1 chat only: POST /me/onenote/sections/{id}/pages with the

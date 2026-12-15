@@ -8,6 +8,8 @@ from typing import Any, Literal, cast
 
 from cryptography.fernet import MultiFernet
 from daimon.core._models import Account, AccountGitHubLink, GitHubUserLink, PlatformPrincipal
+from daimon.core.stores.external_ids import GITHUB, remove_github_ties
+from daimon.core.stores.external_ids import unlink as unlink_tie
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.engine import CursorResult
@@ -229,14 +231,19 @@ async def get_account_link(session: AsyncSession, *, account_id: uuid.UUID) -> A
 
 
 async def unlink_account(session: AsyncSession, *, account_id: uuid.UUID) -> int | None:
-    """Remove an account link and invalidate tokens minted from the user's old generation."""
+    """Remove an account link and invalidate tokens minted from the user's old generation;
+    the GitHub account's number, or None when nothing was linked. With no sign-in, its
+    `github` tie alone is removed: an imported one (`external_ids.IMPORTED`), a number
+    without tokens, which `copy_github_links` would otherwise keep."""
     row = await session.get(AccountGitHubLink, account_id, with_for_update=True)
     if row is None:
-        return None
+        imported = await unlink_tie(session, account_id=account_id, kind=GITHUB)
+        return int(imported) if imported is not None and imported.isdigit() else None
     user_id = row.github_user_id
     await bump_link_generation(session, github_user_id=user_id)
     await session.delete(row)
     await session.flush()
+    await remove_github_ties(session, account_ids=[account_id])
     await delete_unlinked_user(session, github_user_id=user_id)
     return user_id
 

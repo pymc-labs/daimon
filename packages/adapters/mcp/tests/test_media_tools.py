@@ -191,6 +191,9 @@ async def test_create_file_upload_url_returns_a_put_url_and_a_handle(
     assert "/mnt/session/outputs" in text and "never the thread you were invoked from" in text, (
         "a file for the chat the agent was invoked from goes out with its reply"
     )
+    assert "unless it is on a cloud computer" in text, (
+        "a cloud computer's file cannot reach the outputs folder, so it is posted here"
+    )
 
 
 async def test_create_file_upload_url_takes_no_data_argument(
@@ -220,6 +223,11 @@ async def test_create_file_upload_url_takes_no_data_argument(
     params = tools["create_file_upload_url"].parameters.get("properties", {})
     assert "data" not in params, "no argument may carry file bytes"
     assert {"title", "mime_type"} <= set(params), "mint takes only a title and a mime type"
+    for name in ("create_file_upload_url", "send_message", "attach", "post"):
+        if name in tools:
+            assert "cloud computer" in (tools[name].description or ""), (
+                f"{name} must say a cloud computer's file is posted in the conversation"
+            )
 
 
 async def test_upload_tool_registers_without_an_image_generation_key(

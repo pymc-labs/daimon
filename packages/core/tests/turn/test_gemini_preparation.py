@@ -992,10 +992,40 @@ async def test_a_last_interaction_read_that_hangs_is_bounded_then_replaced(
     assert not second.reused and second.continuity.applied == ("history_unreadable",)
 
 
+async def test_a_last_interaction_google_no_longer_has_continues_from_the_transcript(
+    host: Host,
+) -> None:
+    """The deployment's key moved to another Google project, which answers 404 for the
+    old project's interactions. The thread carries on in a fresh session that starts
+    from Daimon's stored transcript, instead of telling the person to start over."""
+    host.transport.responses.extend(
+        [interaction("one", text="first answer"), interaction("two", text="second answer")]
+    )
+    first = await prepare(host)
+    await _turn(host, first, "1")
+    host.transport.reads["one"] = [
+        ProviderError("not_found", retryable=False, native_error_code="http_404")
+    ]
+
+    second = await prepare(host)
+
+    assert not second.reused and second.session_ref != first.session_ref
+    assert second.continuity.state == "replaced"
+    assert second.continuity.applied == ("history_unreadable",)
+    assert "question 1" in second.continuity.user_prefix
+    assert "first answer" in second.continuity.user_prefix
+    # The thread only exchanged text, so nothing is reported missing to the person.
+    assert second.continuity.session_state().lost == ()
+    assert not second.continuity.announces_replacement()
+    await _turn(host, second, "2")
+    assert "previous_interaction_id" not in host.transport.requests[-1]
+
+
 async def test_a_refused_last_interaction_read_still_fails_the_turn(
     host: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only a provider that cannot serve the read replaces the session: a 4xx is final."""
+    """Only a provider that cannot serve the read, or no longer has the interaction,
+    replaces the session: any other 4xx is final."""
     host.transport.responses.append(interaction("one"))
     first = await prepare(host)
     await _turn(host, first, "1")

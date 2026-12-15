@@ -6,11 +6,13 @@ from decimal import Decimal
 
 import pytest
 from anthropic.types.beta.sessions import BetaManagedAgentsSpanModelRequestEndEvent
+from daimon.core._models import WorkflowLane
 from daimon.core.stores import tenant_ledger, turn_outcomes, usage_events
 from daimon.core.stores.turn_usage import list_turn_usage, usage_by_channel
 from daimon.core.turn.outcomes import TurnObservation, drain_outcomes
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.workflows import make_world
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -154,3 +156,40 @@ async def test_reads_narrow_to_an_account_priced_turns_and_a_window(
     assert len(anns) == 2, "only the account's turns inside the window"
     assert [r.cost_usd for r in priced] == [Decimal("1")], "unpriced turns are left out"
     assert [(g.turns, g.known_cost_usd) for g in old] == [(1, Decimal("4"))], "`until` ends it"
+
+
+async def test_the_workflow_origin_is_the_turns_of_run_lane_sessions(
+    db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    run = await world.run()
+    db_session.add(
+        WorkflowLane(
+            tenant_id=world.tenant_id,
+            run_id=run.id,
+            lane_key="main",
+            agent_id="agent",
+            session_id="lane",
+        )
+    )
+    await db_session.commit()
+    sm = async_sessionmaker(db_engine)
+    for session_id in ("lane", "elsewhere"):
+        observation = TurnObservation(sm, world.tenant_id, "discord", "channel", None, "routine")
+        observation.session_id = session_id
+        observation.model_by_session[session_id] = "claude-sonnet-4-6"
+        observation.note_usage(span())
+        observation.finish(reason=TerminationReason.COMPLETED)
+    await drain_outcomes()
+    since = datetime.now(UTC) - timedelta(days=1)
+    async with sm() as session:
+        every = await list_turn_usage(session, tenant_id=world.tenant_id, since=since)
+        shown = await list_turn_usage(
+            session, tenant_id=world.tenant_id, since=since, origin="workflow"
+        )
+        groups = await usage_by_channel(
+            session, tenant_id=world.tenant_id, since=since, origin="workflow"
+        )
+    assert [r.origin for r in every] == ["routine", "routine"]
+    assert [r.origin for r in shown] == ["workflow"], "only the lane session's turn"
+    assert [g.turns for g in groups] == [1] and groups[0].origin == "workflow"

@@ -49,10 +49,10 @@ from daimon.adapters.discord.agent_setup.permissions_view import (
 )
 from daimon.adapters.discord.agent_setup.scope_default import resolve_account_display
 from daimon.adapters.discord.agent_setup.state import PanelState
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import refuse_if_not_admin, refuse_if_not_platform_admin
 from daimon.adapters.discord.errors import generate_request_id, render_error
 from daimon.adapters.discord.layout import hairline, header
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.answering_map import AnsweringMap
@@ -473,7 +473,7 @@ class RoutingView(PanelViewBase):
         user_id = str(interaction.user.id)
         if not await may_pick_environment(subject, runtime=self.runtime, state=self.state):
             await interaction.response.send_message(
-                embed=build_notice_embed(REFUSED_MESSAGE), ephemeral=True
+                view=notice_card(REFUSED_MESSAGE), ephemeral=True
             )
             await audit_environment_pick(
                 runtime=self.runtime,
@@ -513,15 +513,12 @@ class RoutingView(PanelViewBase):
                 causes=backend_refusal_causes(error),
             )
             await interaction.followup.send(
-                embed=build_notice_embed(render_error(error, request_id=request_id)), ephemeral=True
+                view=notice_card(render_error(error, request_id=request_id)), ephemeral=True
             )
             return
         await self.swap_to(interaction, routing)
-        # A saved pick, or one awaiting confirmation, names the channel; a refusal does not.
-        channel = self.state.channel_name
-        named = f"<#{self.state.channel_id}>" in note or bool(channel and f"#{channel}" in note)
         await interaction.followup.send(
-            embed=build_notice_embed(note, neutral=named),
+            view=notice_card(note),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )

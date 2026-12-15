@@ -12,7 +12,7 @@ from daimon.core.github_app_auth import group_repository_access
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_snapshot import SessionSnapshot, token_scope_parts
-from daimon.core.stores.domain import ThreadSessionRow
+from daimon.core.stores.domain import SessionPlace, ThreadSessionRow
 from daimon.core.stores.github_access import admissible_grant_rows, list_live_grant_repositories
 from daimon.core.stores.github_installation_coverage import installation_covers_repo_sql
 from daimon.core.stores.github_router_sessions import (
@@ -77,7 +77,10 @@ class LiveAppSession(BaseModel):
     model_config = ConfigDict(frozen=True)
     mapping: ThreadSessionRow
     agent_id: uuid.UUID
+    #: The earliest expiry among the session's current tokens: when it next needs renewing.
     expires_at: datetime | None
+    #: The latest expiry: until then the session holds a usable token.
+    last_expires_at: datetime | None
     has_linked_requester: bool
     permissions_by_repo: dict[int, dict[str, str]]
 
@@ -711,7 +714,9 @@ async def register_app_session_vault(
     account_id: uuid.UUID | None = None,
     repo_urls: tuple[str, ...] = (),
     repo_resource_ids: dict[str, str] | None = None,
+    place: SessionPlace | None = None,
 ) -> None:
+    """Record a session's GitHub App vault; `place` is where the session runs, when known."""
     if is_mcp and (not is_unmapped or agent_id is None or account_id is None):
         raise ValueError("MCP app vault requires an unmapped session, agent and requester")
     session.add(
@@ -725,6 +730,7 @@ async def register_app_session_vault(
             account_id=account_id,
             repo_urls=list(repo_urls) if is_mcp else None,
             repo_resource_ids=repo_resource_ids if is_mcp else None,
+            **(place.columns() if place is not None else {}),
         )
     )
     await session.flush()
@@ -864,6 +870,7 @@ async def list_live_app_sessions(
                 mapping=mapped,
                 agent_id=agent_id,
                 expires_at=token.expires_at if token is not None else None,
+                last_expires_at=token.expires_at if token is not None else None,
                 has_linked_requester=token is not None and token.link_generation is not None,
                 permissions_by_repo=(
                     {repo_id: token.permissions for repo_id in token.repo_ids}
@@ -877,6 +884,11 @@ async def list_live_app_sessions(
                     "expires_at": (
                         min(current.expires_at, token.expires_at)
                         if current.expires_at is not None
+                        else token.expires_at
+                    ),
+                    "last_expires_at": (
+                        max(current.last_expires_at, token.expires_at)
+                        if current.last_expires_at is not None
                         else token.expires_at
                     ),
                     "has_linked_requester": current.has_linked_requester

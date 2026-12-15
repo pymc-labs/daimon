@@ -7,6 +7,9 @@ Teams has edit_message, delete_message and delete_reply only. Rules: ``tools/_ti
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._outbound import render_edit
@@ -31,6 +34,157 @@ from daimon.adapters.mcp.tools.teams._tidy import (
 )
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+
+# Each dispatch below is the whole of a tidy tool after its auth: every front that
+# edits or deletes a post calls the same one, so each runs the same steps in order.
+
+
+async def edit_message_for(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    channel_id: str,
+    message_id: str,
+    content: str,
+    origin_context_id: str | None,
+    read_old: Callable[[str | None], None] | None = None,
+    read_new: Callable[[str], None] | None = None,
+) -> TidyResult:
+    """Render the new text through the edit gate, then edit on the caller's platform.
+
+    `read_old` gets the text before the edit where the platform gives it back; Teams
+    does not, so it is never called there. `read_new` gets the text the edit sent, as
+    rendered: a person who asked never to be tagged is named, not pinged.
+    """
+    content = await render_edit(runtime, auth, content, place=channel_id)
+    if auth.platform == "teams":
+        result = await _teams_edit_message_impl(
+            runtime,
+            auth,
+            channel_id=channel_id,
+            message_id=message_id,
+            content=content,
+            origin_context_id=origin_context_id,
+        )
+    else:
+        impl = _slack_edit_message_impl if auth.platform == "slack" else _edit_message_impl
+        result = await impl(
+            runtime,
+            auth,
+            channel_id=channel_id,
+            message_id=message_id,
+            content=content,
+            origin_context_id=origin_context_id,
+            read_old=read_old,
+        )
+    if read_new is not None:
+        read_new(content)
+    return result
+
+
+async def delete_message_for(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    channel_id: str,
+    message_id: str,
+    origin_context_id: str | None,
+) -> TidyResult:
+    impl = (
+        _teams_delete_message_impl
+        if auth.platform == "teams"
+        else _slack_delete_message_impl
+        if auth.platform == "slack"
+        else _delete_message_impl
+    )
+    return await impl(
+        runtime,
+        auth,
+        channel_id=channel_id,
+        message_id=message_id,
+        origin_context_id=origin_context_id,
+    )
+
+
+async def delete_reply_for(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    channel_id: str,
+    message_id: str,
+    origin_context_id: str | None,
+) -> TidyResult:
+    impl = (
+        _teams_delete_reply_impl
+        if auth.platform == "teams"
+        else _slack_delete_reply_impl
+        if auth.platform == "slack"
+        else _delete_reply_impl
+    )
+    return await impl(
+        runtime,
+        auth,
+        channel_id=channel_id,
+        message_id=message_id,
+        origin_context_id=origin_context_id,
+    )
+
+
+async def archive_thread_for(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    thread_id: str,
+    origin_context_id: str | None,
+    tool_name: str = "archive_thread",
+    archived: bool = True,
+    read_old: Callable[[bool], None] | None = None,
+) -> TidyResult:
+    """Archive, or with `archived=False` reopen, through the same chain."""
+    if auth.platform != "discord":
+        raise ToolError(f"{tool_name} isn't available here")
+    return await _archive_thread_impl(
+        runtime,
+        auth,
+        thread_id=thread_id,
+        origin_context_id=origin_context_id,
+        archived=archived,
+        read_old=read_old,
+    )
+
+
+async def delete_thread_for(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    thread_id: str,
+    origin_context_id: str | None,
+    teams_refusal: str = (
+        "delete_thread isn't available here; delete your own posts with delete_message"
+    ),
+    shared_root_alone: bool = False,
+    check_part: Callable[[str], Awaitable[None]] | None = None,
+) -> TidyResult:
+    """`shared_root_alone`: on Slack, a thread someone else replied in loses just its root,
+    as the message delete takes it, instead of being refused. `check_part` is called with
+    the older tool that will run (`delete_thread`, or `delete_message` for that root),
+    once that is known and before anything is deleted, and refuses by raising."""
+    if auth.platform == "teams":
+        raise ToolError(teams_refusal)
+    if auth.platform == "slack":
+        return await _slack_delete_thread_impl(
+            runtime,
+            auth,
+            thread_id=thread_id,
+            origin_context_id=origin_context_id,
+            shared_root_alone=shared_root_alone,
+            check_part=check_part,
+        )
+    if check_part is not None:
+        await check_part("delete_thread")
+    return await _delete_thread_impl(
+        runtime, auth, thread_id=thread_id, origin_context_id=origin_context_id
+    )
 
 
 def register_tidy_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -59,29 +213,9 @@ def register_tidy_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         in, sealed channels outside their own conversations and the support
         escalation channel.
         """
-        auth = await _auth(ctx)
-        content = await render_edit(runtime, auth, content, place=channel_id)
-        if auth.platform == "teams":
-            return await _teams_edit_message_impl(
-                runtime,
-                auth,
-                channel_id=channel_id,
-                message_id=message_id,
-                content=content,
-                origin_context_id=origin_context_id,
-            )
-        if auth.platform == "slack":
-            return await _slack_edit_message_impl(
-                runtime,
-                auth,
-                channel_id=channel_id,
-                message_id=message_id,
-                content=content,
-                origin_context_id=origin_context_id,
-            )
-        return await _edit_message_impl(
+        return await edit_message_for(
             runtime,
-            auth,
+            await _auth(ctx),
             channel_id=channel_id,
             message_id=message_id,
             content=content,
@@ -103,26 +237,9 @@ def register_tidy_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         as edit_message: only your own posts and replies, pass
         origin_context_id, the same limits and the same refused channels.
         """
-        auth = await _auth(ctx)
-        if auth.platform == "teams":
-            return await _teams_delete_message_impl(
-                runtime,
-                auth,
-                channel_id=channel_id,
-                message_id=message_id,
-                origin_context_id=origin_context_id,
-            )
-        if auth.platform == "slack":
-            return await _slack_delete_message_impl(
-                runtime,
-                auth,
-                channel_id=channel_id,
-                message_id=message_id,
-                origin_context_id=origin_context_id,
-            )
-        return await _delete_message_impl(
+        return await delete_message_for(
             runtime,
-            auth,
+            await _auth(ctx),
             channel_id=channel_id,
             message_id=message_id,
             origin_context_id=origin_context_id,
@@ -145,26 +262,9 @@ def register_tidy_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         first; a limit or failure stops with how many were deleted and how
         many are left. Pass origin_context_id.
         """
-        auth = await _auth(ctx)
-        if auth.platform == "teams":
-            return await _teams_delete_reply_impl(
-                runtime,
-                auth,
-                channel_id=channel_id,
-                message_id=message_id,
-                origin_context_id=origin_context_id,
-            )
-        if auth.platform == "slack":
-            return await _slack_delete_reply_impl(
-                runtime,
-                auth,
-                channel_id=channel_id,
-                message_id=message_id,
-                origin_context_id=origin_context_id,
-            )
-        return await _delete_reply_impl(
+        return await delete_reply_for(
             runtime,
-            auth,
+            await _auth(ctx),
             channel_id=channel_id,
             message_id=message_id,
             origin_context_id=origin_context_id,
@@ -185,11 +285,8 @@ def register_tidy_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         when your turn ends (action "archive_scheduled"), so say it will be
         archived rather than that it is. Pass origin_context_id.
         """
-        auth = await _auth(ctx)
-        if auth.platform != "discord":
-            raise ToolError("archive_thread isn't available here")
-        return await _archive_thread_impl(
-            runtime, auth, thread_id=thread_id, origin_context_id=origin_context_id
+        return await archive_thread_for(
+            runtime, await _auth(ctx), thread_id=thread_id, origin_context_id=origin_context_id
         )
 
     @mcp.tool(tags={"discord", "slack"})  # pyright: ignore[reportArgumentType]
@@ -210,15 +307,6 @@ def register_tidy_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         thread_id is the thread id as turn_controls or create_thread gives it.
         Pass this turn's origin_context_id.
         """
-        auth = await _auth(ctx)
-        if auth.platform == "teams":
-            raise ToolError(
-                "delete_thread isn't available here; delete your own posts with delete_message"
-            )
-        if auth.platform == "slack":
-            return await _slack_delete_thread_impl(
-                runtime, auth, thread_id=thread_id, origin_context_id=origin_context_id
-            )
-        return await _delete_thread_impl(
-            runtime, auth, thread_id=thread_id, origin_context_id=origin_context_id
+        return await delete_thread_for(
+            runtime, await _auth(ctx), thread_id=thread_id, origin_context_id=origin_context_id
         )

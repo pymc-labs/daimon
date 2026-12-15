@@ -7,7 +7,11 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
-from daimon.adapters.discord.attachments import build_attachment_url_prefix, prepare_attachments
+from daimon.adapters.discord.attachments import (
+    build_attachment_url_prefix,
+    prepare_attachments,
+    video_attachments,
+)
 from daimon.core.media.vision import MAX_DOWNSCALE_SOURCE_BYTES
 from daimon.testing import images
 
@@ -86,3 +90,21 @@ async def test_prepare_attachments_falls_back_to_a_url_for_an_oversized_image() 
 
 async def test_prepare_attachments_without_files_adds_nothing() -> None:
     assert await prepare_attachments([]) == ("", None), "no files, no prefix, no blocks"
+
+
+async def test_a_shared_clip_is_offered_as_video_and_keeps_its_url_line() -> None:
+    """A clip stays a URL line for every backend; it is also offered to the turn, which
+    reads it only where the backend watches video (`daimon.core.media.video`)."""
+    clip = MagicMock(
+        filename="clip.mp4", size=4096, url="https://cdn/clip.mp4", content_type="video/mp4"
+    )
+    clip.read = AsyncMock(return_value=b"bytes")
+    data = MagicMock(filename="a.csv", size=1, url="https://cdn/a", content_type="text/csv")
+    shared = [_as_attachment(clip), _as_attachment(data)]
+
+    [offered] = video_attachments(shared)
+
+    assert (offered.name, offered.size, offered.media_type) == ("clip.mp4", 4096, "video/mp4")
+    clip.read.assert_not_called()
+    assert await offered.read() == b"bytes", "read lazily, from Discord's own fetch"
+    assert "https://cdn/clip.mp4" in build_attachment_url_prefix(shared), "the link stays"

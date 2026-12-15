@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from pydantic import BaseModel, ConfigDict, Field
 
 from qa.live.models import ModelPolicy
-from qa.live.types import Message, Pending, Turn, obj, objects
+from qa.live.types import Message, Pending, Turn, footer_texts, obj
 
 
 class Rates(BaseModel):
@@ -150,9 +150,9 @@ def totals(evidence: BillingEvidence) -> tuple[Decimal, Decimal]:
 def footer_cost(turn: Turn) -> tuple[Decimal, bool]:
     matches: list[tuple[str, str]] = []
     for message in turn.messages:
-        # Parse embed footers only: answer text and '$X left' aren't spend.
-        for embed in objects(message.get("embeds")):
-            text = str(obj(embed.get("footer")).get("text") or "")
+        # Parse the summary only (an old embed footer or the answer's last "-# "
+        # line): answer text and '$X left' aren't spend.
+        for text in footer_texts(message):
             matches.extend(re.findall(r"(<?)\$([0-9]+(?:\.[0-9]+)?)\s+used\b", text))
     if len(matches) != 1:
         raise Pending("billing footer spend is missing or ambiguous")

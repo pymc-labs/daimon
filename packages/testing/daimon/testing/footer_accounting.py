@@ -12,8 +12,10 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
-from typing import cast
+from typing import Any, cast
 
+from daimon.adapters.discord.embed import without_summary_line
+from daimon.core.discord_card import component_text
 from daimon.core.pricing import ModelRates, ProviderPrice, cost_of, provider_cost_of
 from daimon.core.stores.domain import TenantLedgerRow
 from daimon.core.stores.turn_usage import read_accounting_revisions
@@ -309,11 +311,9 @@ class FooterAccountingHook:
         )
         footers: list[tuple[str, str]] = []
         for message in capture.messages:
-            payload = json.loads(message.payload_json)
-            for embed in payload.get("embeds", []):
-                footer = embed.get("footer", {}).get("text")
-                if isinstance(footer, str):
-                    footers.append((message.message_id, footer))
+            footer = discord_summary(json.loads(message.payload_json))
+            if footer is not None:
+                footers.append((message.message_id, footer))
         used = [
             match
             for _, footer in footers
@@ -558,6 +558,24 @@ def _capture_matches_binding(
     )
 
 
+def discord_summary(payload: dict[str, Any]) -> str | None:
+    """The words of a Discord answer's or turn card's summary line, without its `-# `.
+
+    The time and money ride as the last line of the message text
+    (`embed.summary_line`), or of a finished turn card's text, which is a card;
+    an answer without one has none.
+    """
+    content = payload.get("content")
+    if not isinstance(content, str) or not content:
+        components: object = payload.get("components")
+        shown = cast("list[Any]", components) if isinstance(components, list) else []
+        content = "\n".join(component_text(shown))
+    if not content:
+        return None
+    line = content[len(without_summary_line(content)) :].lstrip("\n")
+    return line.removeprefix("-# ") or None
+
+
 def _posted_footers(
     capture: DiscordSurfaceCapture | PlatformSurfaceCapture,
 ) -> tuple[str, ...]:
@@ -566,10 +584,8 @@ def _posted_footers(
     for message in capture.messages:
         payload = json.loads(message.payload_json)
         if isinstance(capture, DiscordSurfaceCapture):
-            for embed in payload.get("embeds", []):
-                footer = embed.get("footer", {}).get("text")
-                if isinstance(footer, str):
-                    footers.append(footer)
+            if (footer := discord_summary(payload)) is not None:
+                footers.append(footer)
         elif capture.platform == "slack":
             for block in payload.get("blocks", []):
                 if block.get("type") == "context":

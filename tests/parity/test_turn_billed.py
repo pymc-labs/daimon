@@ -14,6 +14,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import cast
 
+import pytest
 from daimon.core.stores import tenant_ledger, usage_events
 from daimon.core.stores.domain import Platform
 from daimon.testing.factories import make_tenant
@@ -21,6 +22,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .conftest import AGENT_TEXT, build_turn_router
 from .drivers.protocol import PlatformDriver, platform_ids
+
+# The chat defaults moved on; these scenarios pin the older plain card they were written for.
+pytestmark = pytest.mark.usefixtures("plain_cards")
 
 
 async def test_turn_billed_when_unblocked_writes_usage_event_and_ledger_debit(

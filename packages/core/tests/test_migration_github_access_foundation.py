@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from daimon.core._models import TenantGitHubRepo
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -74,21 +73,16 @@ async def test_github_access_migration_round_trips(db_session: AsyncSession) -> 
     assert restored is not None
 
     # Installation cache rows are deletable, so these records keep the ID
-    # without a foreign key to the cache.
-    db_session.add(
-        TenantGitHubRepo(
-            tenant_id=tenant.id,
-            repo_id=101,
-            owner_id=1,
-            installation_id=999999,
-            repo_full_name="example/repo",
-            max_access="read",
-            authorized_by_github_user_id=2,
-            status="active",
-            version=1,
-        )
+    # without a foreign key to the cache. Raw SQL: the model has columns later
+    # revisions add, which this older table does not have.
+    await db_session.execute(
+        text(
+            "INSERT INTO tenant_github_repos (tenant_id, repo_id, owner_id, installation_id,"
+            " repo_full_name, max_access, authorized_by_github_user_id, status, version)"
+            " VALUES (:tenant_id, 101, 1, 999999, 'example/repo', 'read', 2, 'active', 1)"
+        ),
+        {"tenant_id": tenant.id},
     )
-    await db_session.flush()
     # Exercise the 0048 table itself, before 0049 adds github_user_id.
     await db_session.execute(
         text(

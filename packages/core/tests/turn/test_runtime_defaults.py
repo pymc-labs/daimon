@@ -50,9 +50,11 @@ def request(
     *,
     origin: str = "agent",
     environment: str | None = None,
+    openai_project: str | None = None,
 ) -> Any:
     return SimpleNamespace(
         tenant_id=TENANT,
+        deps=SimpleNamespace(openai_project=openai_project),
         admission=SimpleNamespace(
             backend_revision=revision(profile, model),
             backend_revision_origin=origin,
@@ -105,6 +107,42 @@ def test_an_openai_agent_turn_waits_for_its_tenants_environment(
     assert plan.template_capabilities == "mcp", "the agent keeps its Daimon tools (J6)"
 
 
+@pytest.mark.parametrize(
+    ("named", "project", "header"),
+    [(None, DEFAULT_PROJECT, False), ("proj_new", "proj_new", True)],
+    ids=["unset", "named"],
+)
+def test_the_openai_rows_file_under_the_deployments_named_project(
+    monkeypatch: pytest.MonkeyPatch, named: str | None, project: str, header: bool
+) -> None:
+    """Unset: the fixed label and no project header, as before. Named: that project, sent
+    on every call, in the turn's row and capture's template alike; Gemini's stay put."""
+    from daimon.core.turn.runtime_defaults import capture_template_rows
+
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
+    plan = select_runtime_manifest(
+        request(
+            "openai.persistent_workspace",
+            "gpt-6-luna",
+            environment="envtmpl_1",
+            openai_project=named,
+        ),
+        OpenAIDeployment,
+    )
+    templates = {
+        row["profile"]: row for row in capture_template_rows(str(TENANT), openai_project=named)
+    }
+
+    assert (plan.project, plan.project_header) == (project, header), "the turn's row"
+    openai = templates["openai.persistent_workspace"]
+    assert (openai["project"], openai["project_header"]) == (project, header), (
+        "capture's template agrees with the turn's row"
+    )
+    assert templates["gemini.inline_reuse"]["project"] == DEFAULT_PROJECT, (
+        "only the OpenAI rows follow the OpenAI project"
+    )
+
+
 def test_capture_sees_both_agent_templates_before_any_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -117,7 +155,7 @@ def test_capture_sees_both_agent_templates_before_any_environment(
 
     for name in ("DAIMON_CHANNEL_OPENAI_KEY", "DAIMON_CHANNEL_GEMINI_KEY"):
         monkeypatch.delenv(name, raising=False)
-    rows = capture_template_rows(str(TENANT))
+    rows = capture_template_rows(str(TENANT), openai_project=None)
     assert {row["profile"] for row in rows} == {
         "gemini.inline_reuse",
         "openai.persistent_workspace",

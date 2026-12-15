@@ -282,6 +282,9 @@ def test_markdown_block_can_drop_mentions_in_prose() -> None:
     assert escape_markdown_block("<@U1> `<@U1>`", preserve_mentions=False) == (
         "&lt;@U1&gt; `<@U1>`"
     ), "without preserve_mentions only code keeps its brackets"
+    assert escape_markdown_block("<@U1> in <#C1|room>", ping_people=False) == (
+        "&lt;@U1&gt; in <#C1|room>"
+    ), "with ping_people off a channel stays a link and a person's tag is inert"
 
 
 def test_a_stray_backtick_before_a_blank_line_leaves_later_code_alone() -> None:

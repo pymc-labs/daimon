@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
+from typing import Final, Literal
 from uuid import UUID
 
 from daimon.core._models import (
@@ -11,6 +12,7 @@ from daimon.core._models import (
     TurnOutcome,
     UsageEvent,
     UsageObservation,
+    WorkflowLane,
 )
 from daimon.core.context_prompt import TurnContext
 from daimon.core.stores import mux_state, read_persisted_columns
@@ -234,6 +236,12 @@ async def _read_accounting_revisions(
     return UsageAccountingRows(current, tuple(revisions), tuple(outbox), ledger, legacy)
 
 
+#: A workflow step's turn. Its outcome row says `routine` (the framing it runs under), so
+#: the filter finds it by the lane session that a workflow run holds.
+WORKFLOW: Final = "workflow"
+UsageOrigin = TurnContext | Literal["workflow"]
+
+
 class TurnUsageRow(BaseModel):
     model_config = ConfigDict(frozen=True)
     id: UUID
@@ -280,7 +288,7 @@ def _filters(
     tenant_id: UUID,
     since: datetime,
     channel_id: str | None,
-    origin: TurnContext | None,
+    origin: UsageOrigin | None,
     until: datetime | None = None,
     account_id: UUID | None = None,
 ) -> list[ColumnElement[bool]]:
@@ -294,7 +302,12 @@ def _filters(
         filters.append(TurnOutcome.account_id == account_id)
     if channel_id is not None:
         filters.append(TurnOutcome.channel_id == channel_id)
-    if origin is not None:
+    if origin == WORKFLOW:
+        lanes = select(WorkflowLane.session_id).where(
+            WorkflowLane.tenant_id == tenant_id, WorkflowLane.session_id.is_not(None)
+        )
+        filters.append(TurnOutcome.session_id.in_(lanes))
+    elif origin is not None:
         filters.append(TurnOutcome.origin == origin)
     return filters
 
@@ -305,7 +318,7 @@ async def list_turn_usage(
     tenant_id: UUID,
     since: datetime,
     channel_id: str | None = None,
-    origin: TurnContext | None = None,
+    origin: UsageOrigin | None = None,
     limit: int = 100,
     account_id: UUID | None = None,
     priced_only: bool = False,
@@ -322,7 +335,8 @@ async def list_turn_usage(
         .limit(limit)
     )
     rows = (await session.execute(stmt)).mappings()
-    return [TurnUsageRow.model_validate(dict(row)) for row in rows]
+    shown = {"origin": WORKFLOW} if origin == WORKFLOW else {}
+    return [TurnUsageRow.model_validate(dict(row) | shown) for row in rows]
 
 
 async def usage_by_channel(
@@ -331,16 +345,17 @@ async def usage_by_channel(
     tenant_id: UUID,
     since: datetime,
     channel_id: str | None = None,
-    origin: TurnContext | None = None,
+    origin: UsageOrigin | None = None,
     until: datetime | None = None,
 ) -> list[ChannelUsageRow]:
+    # Workflow turns are stored as `routine`: group by channel only and name the origin after.
+    keys = (TurnOutcome.platform, TurnOutcome.channel_id)
+    keys += () if origin == WORKFLOW else (TurnOutcome.origin,)
     known_cost = func.coalesce(func.sum(TurnOutcome.cost_usd), 0)
     unknown_cost = func.count().filter(TurnOutcome.cost_usd.is_(None))
     stmt = (
         select(
-            TurnOutcome.platform,
-            TurnOutcome.channel_id,
-            TurnOutcome.origin,
+            *keys,
             func.count().label("turns"),
             func.count(TurnOutcome.model_calls).label("measured_turns"),
             func.coalesce(func.sum(TurnOutcome.input_tokens), 0).label("input_tokens"),
@@ -357,8 +372,9 @@ async def usage_by_channel(
             func.coalesce(func.sum(TurnOutcome.unpriced_calls), 0).label("unpriced_calls"),
         )
         .where(*_filters(tenant_id, since, channel_id, origin, until=until))
-        .group_by(TurnOutcome.platform, TurnOutcome.channel_id, TurnOutcome.origin)
-        .order_by(TurnOutcome.platform, TurnOutcome.channel_id, TurnOutcome.origin)
+        .group_by(*keys)
+        .order_by(*keys)
     )
     rows = (await session.execute(stmt)).mappings()
-    return [ChannelUsageRow.model_validate(dict(row)) for row in rows]
+    named = {"origin": WORKFLOW} if origin == WORKFLOW else {}
+    return [ChannelUsageRow.model_validate(dict(row) | named) for row in rows]

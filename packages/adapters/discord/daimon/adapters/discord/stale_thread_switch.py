@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any, Final, Self
 
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 
 import discord
 from discord.ext import commands
@@ -43,7 +43,7 @@ class StaleThreadSwitchButton(
         self, interaction: discord.Interaction[commands.Bot]
     ) -> None:
         await interaction.response.send_message(
-            embed=build_notice_embed(ALREADY_RUNS, neutral=True),
+            view=notice_card(ALREADY_RUNS),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )

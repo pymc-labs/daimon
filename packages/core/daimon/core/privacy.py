@@ -28,10 +28,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import fields
 from typing import TYPE_CHECKING, Final, NamedTuple
 
-from daimon.core.erasure import ERASABLE, Subject
+from daimon.core.erasure import ERASABLE, subject_of
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import github_links as github_links_store
-from daimon.core.stores import identity as identity_store
 from daimon.core.stores import mux_erasure as mux_erasure_store
 from daimon.core.stores import watches as watches_store
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
@@ -105,12 +104,21 @@ class PurgePreview(BaseModel):
     agent_post_requesters: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     agent_chat_session_links: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     platform_user_names: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    away_statuses: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     teams_messages: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     microsoft_user_tokens: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    account_external_ids: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    pending_identity_links: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    access_policy_notes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    history: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    github_user_access: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    routine_tool_approvals: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    prompt_rewrite_backups: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_people: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_admin_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     monitored_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    workflows: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     ops_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # Provider-neutral conversation state erased with the account (stores.mux_erasure),
     # one row per PurgeReport mux field.
@@ -162,6 +170,7 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.daimon_admins, "Daimon admin grants"),
         (preview.agent_post_requesters, "post an agent made for you"),
         (preview.platform_user_names, "remembered name"),
+        (preview.away_statuses, "away status"),
         (preview.teams_messages, "message record"),
         (preview.microsoft_user_tokens, "saved Microsoft account"),
         (preview.web_people, "web app profile"),
@@ -170,6 +179,7 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.mux_journal_events, "saved conversation message"),
         (preview.host_call_cards, "approval request"),
         (preview.monitored_events, "record admins can read"),
+        (preview.workflows, "workflow record"),
         (preview.ops_events, "failure record"),
     )
     parts = [
@@ -394,13 +404,8 @@ async def collect_purge_preview(
     plus the hand-written watches, mux state, account row and GitHub user.
     """
     async with sm() as session:
-        cli_list = await identity_store.list_cli_principals_for_account(
-            session, account_id=account_id
-        )
-        pp_list = await identity_store.list_platform_principals_for_account(
-            session, account_id=account_id
-        )
-        subject = Subject(account_id, tuple(cli_list), tuple(pp_list))
+        subject = await subject_of(session, account_id)
+        cli_list, pp_list = list(subject.cli), list(subject.platform)
         rows: dict[str, PurgePreviewRow] = {}
         for entry in ERASABLE:
             if entry.count is None:

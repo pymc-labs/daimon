@@ -21,10 +21,12 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_posts import list_posts_in
 from daimon.core.stores.domain import FeatureTarget, RoutineRow
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.platform_names import KnownName, upsert_user_names
 from daimon.core.stores.routines import record_result
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing.builders import new_routine
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _GUILD = 424242
@@ -211,6 +213,22 @@ async def test_posts_the_tail_with_mentions_disabled(
     assert kwargs["content"].endswith("All green @\u200beveryone.\n-# requested by <@1>")
     mentions = kwargs["allowed_mentions"]
     assert not mentions.everyone and not mentions.users and not mentions.roles
+    # With the creator's name stored, the last line names them in plain text.
+    tenant = await get_tenant(db_session, row.tenant_id)
+    assert tenant is not None
+    account = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="1", tenant=tenant, account=account
+    )
+    await upsert_user_names(
+        db_session, tenant_id=tenant.id, platform="discord", names={"1": KnownName("Ann")}
+    )
+    await record_result(
+        db_session, row.id, tail="All green @everyone.", error=None, delivery="pending"
+    )
+    await db_session.commit()
+    await _poster(db_session_factory, channel)(row)
+    assert channel.send.await_args.kwargs["content"].endswith("\n-# requested by Ann")
 
 
 async def _header_off(sm: async_sessionmaker[AsyncSession], row: RoutineRow) -> None:
@@ -1419,7 +1437,7 @@ class _Audience:
     """The patched `audience_hold` mode and room facts the routine gate reads."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from daimon.core import audience_gate, routine_hold
+        from daimon.core import audience_gate, channel_audience
         from daimon.core.channel_audience import ChannelAudience
 
         self.mode: Any = "on"
@@ -1431,7 +1449,7 @@ class _Audience:
             return self.mode
 
         async def fact(
-            session: object, *, tenant_id: object, platform: str, channel_id: str
+            session: object, *, tenant_id: object, platform: str, channel_id: str, **_: object
         ) -> ChannelAudience:
             return ChannelAudience(
                 contained=channel_id in self.contained,
@@ -1441,8 +1459,8 @@ class _Audience:
             )
 
         monkeypatch.setattr(audience_gate, "audience_mode", mode)
-        monkeypatch.setattr(audience_gate, "channel_has_outsiders", fact)
-        monkeypatch.setattr(routine_hold, "channel_has_outsiders", fact)
+        # The raw read the delivery gate and the routine's hold make through `settled_audience`.
+        monkeypatch.setattr(channel_audience, "channel_has_outsiders", fact)
 
 
 @pytest.fixture

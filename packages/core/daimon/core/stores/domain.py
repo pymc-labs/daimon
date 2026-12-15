@@ -136,6 +136,17 @@ class SkillCopyRow(BaseModel):
     copy_version: str
 
 
+class WorkspaceMoveMapRow(BaseModel):
+    """One resource copied to another Anthropic workspace, old ID to new."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    kind: str
+    old_id: str
+    new_id: str
+    source_version: str | None
+
+
 class ChannelSkillRow(BaseModel):
     """One extra skill a channel's sessions run with, at the version it was added at."""
 
@@ -341,6 +352,8 @@ class RoutineRow(BaseModel):
     handback_next_fire_at: datetime | None = None
     last_finished_claim_at: datetime | None = None
     last_error: str | None
+    #: What the latest finished run reported kept it from its task (`report_routine_problem`).
+    last_problem: str | None = None
     last_result_tail: str | None
     destination_kind: RoutineDestinationKind | None = None
     destination_id: str | None = None
@@ -358,6 +371,26 @@ class RoutineRow(BaseModel):
     source_thread_id: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class SessionPlace:
+    """Where a live session runs, recorded when it is made: the platform, the room (a
+    thread's parent, or a DM), the thread, and whether the platform called the thread
+    public. Work outside a turn reads it to find the session's Space."""
+
+    platform: str
+    channel_id: str | None
+    thread_id: str | None = None
+    public_thread: bool = False
+
+    def columns(self) -> dict[str, object]:
+        return {
+            "origin_platform": self.platform,
+            "origin_channel_id": self.channel_id,
+            "origin_thread_id": self.thread_id,
+            "public_thread": self.public_thread,
+        }
 
 
 class ThreadSessionRow(BaseModel):
@@ -398,6 +431,20 @@ class ThreadSessionRow(BaseModel):
     # replacement it governs. None means unanswered, which reads as the
     # default: capture the changes.
     pending_unsaved_work: UnsavedWorkChoice | None = None
+    # Where the session runs (`SessionPlace`); NULL on sessions made before it was kept.
+    origin_platform: str | None = None
+    origin_channel_id: str | None = None
+    origin_thread_id: str | None = None
+    public_thread: bool = False
+
+    @property
+    def place(self) -> SessionPlace | None:
+        """Where the session runs, or None for a session made before it was recorded."""
+        if self.origin_platform is None:
+            return None
+        return SessionPlace(
+            self.origin_platform, self.origin_channel_id, self.origin_thread_id, self.public_thread
+        )
 
 
 class TurnCardIntentRow(BaseModel):
@@ -1202,6 +1249,8 @@ class McpTokenRow(BaseModel):
     purpose: McpTokenPurpose | None = None
     # The coding tool a coding key was made for, when it was made for one.
     client: str | None = None
+    # The jti of the first token of this operator token's renewal family, when it was renewed.
+    renewal_root: uuid.UUID | None = None
     # The eval item the credential answers for; None outside evals.
     eval_item_id: uuid.UUID | None = None
 
@@ -1856,6 +1905,8 @@ class WebStep(BaseModel):
     detail: str | None = None
     status: Literal["running", "done", "error"]
     ms: int | None = None
+    #: The tool the call named, so the page can tell which edits it made.
+    tool: str | None = None
 
 
 class WebAttachment(BaseModel):
@@ -1948,6 +1999,8 @@ class WebThreadRow(BaseModel):
     agent_id: str
     agent_name: str
     title: str
+    #: What the thread is about, such as `{"kind": "workflow", "id": ...}`; None for a chat.
+    subject: dict[str, Any] | None
     created_at: datetime
     updated_at: datetime
     deleted_at: datetime | None
@@ -1972,11 +2025,13 @@ class WebMessageRow(BaseModel):
 
 
 MonitoredPlatform = Literal["discord", "slack", "teams", "web", "mcp"]
+#: "notice" is only on rows written while Daimon still told people; nothing writes it now.
 MonitoredKind = Literal["question", "answer", "tool", "notice"]
 
 
 class MonitoredEventRow(BaseModel):
-    """A kept question, answer, MCP tool call or shown notice (`stores.monitoring`)."""
+    """A kept question, answer or MCP tool call, or an older shown notice
+    (`stores.monitoring`)."""
 
     model_config = ConfigDict(from_attributes=True, frozen=True)
 
@@ -2048,6 +2103,7 @@ class OpsEventRow(BaseModel):
     subject_key: str | None
     release: str | None
     note: str | None
+    workflow_run_id: uuid.UUID | None = None
 
 
 class OpsIssueStateRow(BaseModel):
