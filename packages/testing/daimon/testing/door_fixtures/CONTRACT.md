@@ -4,8 +4,7 @@ This is the contract between public Daimon and any server attached to it. It is 
 Daimon code it was written against: the door, the one approval card with its plain words and progress,
 the entry's tools block, routines that write alone, the route for a person's own client signed in through the hub,
 and key rotation. It names no company, no vendor and no data. The door and a receiver's side ran between two
-separate programs over real HTTP (an end-to-end test that lives with the receiver's own tests,
-not in the public repository). The recorded examples in section 11 are made by Daimon's own sender code.
+separate programs over real HTTP. The recorded examples in section 11 are made by Daimon's own sender code.
 
 "Daimon" means the relay inside the Daimon MCP service, and the chat apps that draw its cards.
 "Server" means the attached MCP server.
@@ -838,20 +837,20 @@ closed or refuse the call; section 3 says which).
 
 ## 11. The recorded examples
 
-The examples are files in `daimon/testing/door_fixtures/` (the card, which is no request, in its `card/` folder) (the public ones, for a made-up server
+The examples are files in `daimon/testing/door_fixtures/` (the card, which is no request, in its `card/` folder) (for a made-up server
 `acme-records` with the tools `records_search`, `records_add` and `records_publish`). Daimon's own sender code makes
 every one of them from fixed inputs (one signing key, one clock, one token id each), and a test
 makes each again and compares it with the recorded file byte for byte. Each file holds how to
 replay it (`public_key_pem`, `issuer`, `audience`, `server_name`, `verify_at`, `path`, `token`,
 `claims`, `document`, `request_body`) and what the receiver must do (`expected`). The tests of
-`daimon-door` replay every request example through the package and hold it to each expectation. A refusal's `expected` also records WHERE it happens (`stage`: `door` is the HTTP 401 before any tool, `document` the refusal of the signed document, `approval` the write gate), `vendor_calls: 0` (a refused call reaches no vendor), and, in a set made for one server, the exact sentence it says (`reason`). A receiver needs no table of its own.
+`daimon-door` replay every request example through the package and hold it to each expectation. A refusal's `expected` also records WHERE it happens (`stage`: `door` is the HTTP 401 before any tool, `document` the refusal of the signed document, `approval` the write gate), `vendor_calls: 0` (a refused call reaches no vendor), and, where an example records it, a part of the sentence it says (`why`, or `refusal`). A receiver needs no table of its own.
 
 `room-search`, `dm-search`, `dm-search-slack` (carries `private`), `closed-switch-off`, `agent-chat` (reads); `write-card`, `write-none`,
 `gate-off-operator`, `gate-off-without-by`, `routine-write-alone`, `wake-write-alone` (a wake's continuation in a chat thread: `entry` `turn`, `attended` false; accepted),
 `routine-held-for-a-person` (a routine's write of a tool the receiver marks as needing a person: refused), `operator-held-for-a-person` (the same tool with `gate_off` by `operator` in an unattended place: refused, whatever `by` says); `tampered-document`,
 `document-as-object`, `write-card-other-arguments`, `write-card-arguments-member-differs`,
 `another-server-name`, `unknown-version`, `wrong-key-id`; `erasure-preview`, `erasure-erase`;
-`confirmation-card`. Four more are no request to the receiver and live in `card/`: `confirmation-card` (the card, the line-endings rule and what draws none), `result-link` (how each kind of answer is judged and when a link is shown, under and outside the prefixes), `personal-write-refused` (the plain body a person's own client gets) and `dropped-read` (the retryable refusal of a read whose answer was dropped: HTTP 503, `retry-after: 1`, JSON-RPC `-32003`, `data.code` `answer_changed`). A replayed token id is the same token sent twice: any example's token, sent a
+`replayed-token-id` (the same request sent twice: the second is refused, its token id spent). Four more are no request to the receiver and live in `card/`: `confirmation-card` (the card, the line-endings rule and what draws none), `result-link` (how each kind of answer is judged and when a link is shown, under and outside the prefixes), `personal-write-refused` (the plain body a person's own client gets) and `dropped-read` (the retryable refusal of a read whose answer was dropped: HTTP 503, `retry-after: 1`, JSON-RPC `-32003`, `data.code` `answer_changed`). A replayed token id is the same token sent twice: any example's token, sent a
 second time, is refused.
 
 A test (`test_door_contract_fields.py`) fails when the fields this contract lists (the document
@@ -932,12 +931,7 @@ in the same change as the code.
 - **Versions of the package.** `daimon-door` is released on its own version, apart from
   Daimon's, and each release names the contract versions it reads. The wire's version (the
   document's `v`, this contract's) is independent of the package's: a package release that
-  changes no wire field keeps `v`. The private repository pins an exact release, or before a
-  release one immutable commit, never a branch or a range. Before that pin moves, both
-  repositories' contract checks run against the release candidate as an installed wheel: Daimon's
-  replay of the recorded examples through the package, and the data server's
-  (`tests/test_contract_fixtures.py`). This is the rule; the release steps that run it are not
-  built yet.
+  changes no wire field keeps `v`. A server pins an exact release, or before a release one immutable commit, never a branch or a range. Before it moves the pin, it replays the recorded examples through the release candidate, installed as a wheel, and through its own server.
 - **The example server.** `docs/examples/signed_server.py` in the Daimon repository is a runnable
   server built on `daimon-door`, which makes every check of sections 4, 5 and 10. What it holds
   itself is what a server writes: its tools, each carrying `readOnlyHint`, the writes that need a
