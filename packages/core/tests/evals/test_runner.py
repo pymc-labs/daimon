@@ -1157,6 +1157,7 @@ async def test_cli_arm_when_item_runs_then_pod_turn_transcript_and_metered_usage
     assert spec.executor_config["ANTHROPIC_API_KEY"] == PLACEHOLDER_KEY, "no key in the CLI's env"
     assert "CODEX_API_KEY" not in spec.executor_config, "only the arm's own provider"
     assert spec.exec_headers == {"x-api-key": "sk"}, "the gateway sets the arm's own key"
+    assert spec.exec_header_hosts == frozenset({"api.anthropic.com"}), "only on its own hosts"
     assert pods.stopped == ["pod-1"] and posted[0]["session"] is None, "one fresh session"
     tools = [(e.tool.name, e.tool.server) for e in (item.transcript and item.transcript.events)
              or [] if e.tool]  # fmt: skip

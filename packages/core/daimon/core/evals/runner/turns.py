@@ -666,6 +666,7 @@ async def start_pod(
     pods: PodSettings, world: FakeWorld, request: TurnRequest, executor: Executor,
     config: Mapping[str, str], *, control_plane: frozenset[str],
     targets: frozenset[str] = frozenset(), exec_headers: Mapping[str, str] | None = None,
+    exec_header_hosts: frozenset[str] = frozenset(),
 ) -> PodHandle:  # fmt: skip
     """The item's pod, ready: the case's workspace files and the arm's context profile, the
     case's environment and clock, and the executor with `config`."""
@@ -684,7 +685,7 @@ async def start_pod(
         control_plane=control_plane, passthrough=pods.passthrough, registries=pods.registries,
         clock=case.clock.now, limits=pods.limits,
         shared_environment=pods.environment_id if executor == _SHARED else None, targets=targets,
-        exec_headers=exec_headers or {},
+        exec_headers=exec_headers or {}, exec_header_hosts=exec_header_hosts,
     )  # fmt: skip
     pod = await pods.runtime.start(spec)
     await wait_ready(pods.runtime, pod)

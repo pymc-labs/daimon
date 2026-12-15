@@ -101,13 +101,24 @@ def test_control_plane_sni_passes_through_only_for_the_executor(port: int, tunne
 
 async def test_provider_key_when_exec_headers_then_set_on_control_plane_calls_only() -> None:
     seen: list[httpx.Request] = []
-    gateway = Gateway(replace(CONFIG, exec_headers={"x-api-key": "sk"}), _world(seen, {}))
+    config = replace(
+        CONFIG, exec_headers={"x-api-key": "sk"}, exec_header_hosts=frozenset({"api.anthropic.com"}),
+        control_plane=CONFIG.control_plane | {"ops.example"},
+    )  # fmt: skip
+    gateway = Gateway(config, _world(seen, {}))
     client = tflow.tclient_conn()
     client.sockname = ("127.0.0.1", EXEC_PORT)
-    sni = SimpleNamespace(sni="api.anthropic.com")
-    hello = tls.ClientHelloData(Context(client, options.Options()), sni)  # type: ignore[arg-type]
+
+    def hello_for(name: str) -> tls.ClientHelloData:
+        context = Context(client, options.Options())
+        return tls.ClientHelloData(context, SimpleNamespace(sni=name))  # type: ignore[arg-type]
+
+    hello = hello_for("api.anthropic.com")
     gateway.tls_clienthello(hello)
     assert not hello.ignore_connection, "the gateway opens provider TLS to set the key"
+    passthrough = hello_for("ops.example")
+    gateway.tls_clienthello(passthrough)
+    assert passthrough.ignore_connection, "an operator passthrough host stays tunnelled"
     flow, other = _flow(EXEC_PORT, host="api.anthropic.com"), _flow(EXEC_PORT)
     with taddons.context(gateway):
         await gateway.request(flow)

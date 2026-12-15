@@ -418,6 +418,7 @@ class CliTurns:
         item.pod = await start_pod(
             self._pods, self._world, request, "cli", config,
             control_plane=CONTROL_PLANE_HOSTS[PROVIDERS[live.backend]],
+            exec_header_hosts=CONTROL_PLANE_HOSTS[PROVIDERS[live.backend]],
             targets=frozenset(f"{n}{TARGET_SUFFIX}" for n in names),
             exec_headers={header: value.format(self._config[variable])},
         )  # fmt: skip

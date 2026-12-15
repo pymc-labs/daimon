@@ -2,8 +2,8 @@
 
 The gateway dials out in two cases only, both checked in `server_connect`, which every
 upstream connection passes (raw TCP, failed hooks and tunnels included): TLS to a
-control-plane host on the executor's port, tunnelled untouched (with `exec_headers`, opened so
-the gateway sets a CLI arm's provider key, which only its uid reads), and package-registry reads
+control-plane host on the executor's port, tunnelled untouched (a CLI arm's provider host, in
+`exec_header_hosts`, is opened so the gateway sets its key, which only its uid reads), and package-registry reads
 when the `eval_package_registries` feature allows them. Every other dial is refused. The
 executor's requests to live MCP targets (`targets`, a CLI arm's) go to the world, which relays
 them.
@@ -52,6 +52,8 @@ class GatewayConfig:
     registries: Literal["passthrough", "deny"] = "deny"
     targets: frozenset[str] = frozenset()
     exec_headers: Mapping[str, str] = field(default_factory=dict[str, str])
+    #: The provider's own hosts, the only ones `exec_headers` go to; other hosts stay tunnelled.
+    exec_header_hosts: frozenset[str] = frozenset()
 
     @classmethod
     def load(cls, path: Path) -> GatewayConfig:
@@ -65,6 +67,7 @@ class GatewayConfig:
             control_plane=frozenset(str(h).lower() for h in raw.get("control_plane", [])),
             targets=frozenset(str(h).lower() for h in raw.get("targets", [])),
             exec_headers={str(k): str(v) for k, v in raw.get("exec_headers", {}).items()},
+            exec_header_hosts=frozenset(str(h).lower() for h in raw.get("exec_header_hosts", [])),
         )  # fmt: skip
 
 
@@ -105,7 +108,7 @@ class Gateway:
         if (
             data.context.client.sockname[1] == EXEC_PORT
             and sni in self.config.control_plane
-            and not self.config.exec_headers
+            and not (self.config.exec_headers and sni in self.config.exec_header_hosts)
         ):
             data.ignore_connection = True
             data.context.server.address = (sni, 443)
@@ -116,8 +119,9 @@ class Gateway:
         host = flow.request.pretty_host.lower()
         https = flow.request.scheme == "https"
         if port == EXEC_PORT and host in self.config.control_plane and https:
-            for name, value in self.config.exec_headers.items():
-                flow.request.headers[name] = value
+            if host in self.config.exec_header_hosts:
+                for name, value in self.config.exec_headers.items():
+                    flow.request.headers[name] = value
             flow.request.host = host
             _log("gateway.provider_call", host=host, path=flow.request.path)
             return
