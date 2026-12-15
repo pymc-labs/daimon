@@ -601,19 +601,6 @@ class Audience:
         """A person's own narrower things (one shared with them) may show."""
         return self.place == "private"
 
-    def shut(self, thread: str) -> bool:
-        """Whether the room rule leaves this thread (a key) out here."""
-        if self.open_threads is not None:
-            return thread not in self.open_threads
-        return thread in self.closed_threads
-
-    def threads_arg(self) -> list[str]:
-        """The thread rule as one list: the closed threads, or `*` and the threads let
-        through when every other thread is closed."""
-        if self.open_threads is None:
-            return list(self.closed_threads)
-        return ["*", *self.open_threads]
-
 
 # ---- Discord's facts and its read rule ------------------------------------------------------
 

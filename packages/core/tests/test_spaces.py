@@ -823,10 +823,6 @@ def test_the_oracle_catches_each_broken_rule(mutant: str, monkeypatch: pytest.Mo
 
 def test_every_place_kind_is_one_the_decision_knows() -> None:
     assert {row.kind for row in PATHS.values()} == {"private", "facts", "outside", "unknown"}
-    assert replace(Audience("private", (), (), (), ""), open_threads=("t",)).threads_arg() == [
-        "*",
-        "t",
-    ]
 
 
 # ---- Old settings: carried, written back, opening nothing -------------------------------------

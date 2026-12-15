@@ -64,7 +64,6 @@ from daimon.core.stores import support_escalation as escalations
 from daimon.core.stores import teams_message_admissions as teams_messages
 from daimon.core.stores.account_records import AccountTable
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
-from daimon.core.stores.external_ids import ExternalId
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Principal = CliPrincipalRow | PlatformPrincipalRow
@@ -73,24 +72,11 @@ Principal = CliPrincipalRow | PlatformPrincipalRow
 @dataclass(frozen=True)
 class Subject:
     """An account and its principals, as erasure sees them, read before anything goes: a
-    late entry still knows the chat user ids and accounts elsewhere that earlier entries
-    removed."""
+    late entry still knows the principals that earlier entries removed."""
 
     account_id: uuid.UUID
     cli: tuple[CliPrincipalRow, ...] = ()
     platform: tuple[PlatformPrincipalRow, ...] = ()
-    external: tuple[ExternalId, ...] = ()
-    """The account's ties to accounts elsewhere (a company email, a GitHub account)."""
-
-    @property
-    def chat_users(self) -> tuple[tuple[uuid.UUID, str, str], ...]:
-        """(tenant, chat app, user id) of each chat account."""
-        return tuple((pp.tenant_id, pp.platform, pp.external_id) for pp in self.platform)
-
-    @property
-    def external_values(self) -> tuple[tuple[str, str], ...]:
-        """(kind, value) of each tie elsewhere."""
-        return tuple((e.kind, e.value) for e in self.external)
 
     @property
     def principals(self) -> tuple[Principal, ...]:
@@ -112,7 +98,6 @@ async def subject_of(session: AsyncSession, account_id: uuid.UUID) -> Subject:
         account_id,
         tuple(await identity.list_cli_principals_for_account(session, account_id=account_id)),
         tuple(await identity.list_platform_principals_for_account(session, account_id=account_id)),
-        tuple(await external_ids.list_for_account(session, account_id=account_id)),
     )
 
 

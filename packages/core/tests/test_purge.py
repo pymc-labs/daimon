@@ -13,7 +13,6 @@ the import-linter ORM contract.
 from __future__ import annotations
 
 import uuid
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -36,7 +35,6 @@ from daimon.core._models import (
     UserConfig,
 )
 from daimon.core.credential_requests import mint_request_token
-from daimon.core.erasure import ERASABLE, Subject
 from daimon.core.purge import (
     AccountPurgeResult,
     PrincipalPurgeResult,
@@ -339,7 +337,6 @@ async def test_purge_account_keeps_a_conversations_model_choice_and_consent(
 async def test_purge_account_with_linked_principals(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -359,34 +356,11 @@ async def test_purge_account_with_linked_principals(
         tie=external_ids_store.ExternalId("email", "ana@example.com", "admin"),
     )
     await db_session.commit()
-    # An entry that runs after the principals and the ties are gone still gets the whole
-    # subject, read before anything went.
-    seen: list[Subject] = []
-    (late,) = [e for e in ERASABLE if e.key == "routine_tool_approvals"]
-    assert late.account is not None
-    late_account = late.account
-
-    async def spy(session: AsyncSession, subject: Subject) -> int:
-        assert await external_ids_store.count_for_account(session, account_id=account.id) == 0
-        seen.append(subject)
-        return await late_account(session, subject)
-
-    monkeypatch.setattr(
-        purge_module,
-        "ERASABLE",
-        tuple(replace(e, account=spy) if e is late else e for e in ERASABLE),
-    )
 
     report = await purge_account(sm=db_session_factory, account_id=account.id)
 
-    assert [(s.account_id, s.chat_users, s.external_values) for s in seen] == [
-        (
-            account.id,
-            ((tenant.id, "discord", "user-l"),),
-            (("email", "ana@example.com"),),
-        )
-    ]
-
+    assert report.db.account_external_ids == 1, "the tie to an account elsewhere is erased"
+    assert await external_ids_store.count_for_account(db_session, account_id=account.id) == 0
     assert report.db.principal_links >= 1, "link row deleted as part of account purge"
     assert report.db.cli_principals == 1, "cli principal deleted"
     assert report.db.platform_principals == 1, "platform principal deleted"
