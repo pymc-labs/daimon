@@ -8,25 +8,34 @@ sets its own. The checks themselves are `daimon_door`'s and are tested with it
 (`packages/door/tests`); this file holds each example's wiring to them: a refused token is a 401
 and no data, a refused document an error result and no data (CONTRACT section 4), a read answers
 only from the Spaces the signed document opens, and a write runs exactly when the recorded
-example accepts it, once, on the signed arguments string, and answers with a receipt.
+example accepts it, once, on the signed arguments string, and answers with a receipt. Each
+example's own tools, unchanged, are then called as Daimon signs a call for them: the read runs,
+and the write runs only on its approval.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import sys
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import httpx
+import jwt
 import pytest
-from daimon_door import MemorySpentIds, write_result
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from daimon_door import MemorySpentIds, key_id, write_result
+from fastmcp import FastMCP
 from fastmcp.tools import Tool
 from mcp.types import ToolAnnotations
 
@@ -133,29 +142,44 @@ def _replay_fastmcp(fixture: dict[str, Any], times: int) -> Answer:
         issuer=fixture["issuer"],
         clock=_clock(fixture),
     )
-    app = server.http_app(path="/mcp", stateless_http=True, json_response=True)
-    headers = {
-        "authorization": f"Bearer {fixture['token']}",
-        "accept": "application/json, text/event-stream",
-        "content-type": "application/json",
-    }
+    request = (fixture["token"], fixture["request_body"])
+    status, body = _post(server, [request] * times)[-1]
+    return status, body, ran
 
-    async def send() -> httpx.Response:
+
+def _post(server: FastMCP, requests: list[tuple[str, str]]) -> list[tuple[int, Any]]:
+    """Each (token, body) posted in turn to the server's real HTTP app: status and answer. Of a
+    tool's result only `content` and `isError` are kept: the contract reads text, and FastMCP adds
+    structured content to a plain read."""
+    app = server.http_app(path="/mcp", stateless_http=True, json_response=True)
+
+    async def send() -> list[httpx.Response]:
         async with (
             app.router.lifespan_context(app),
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://tools"
             ) as client,
         ):
-            for _ in range(times - 1):
-                await client.post("/mcp", content=fixture["request_body"], headers=headers)
-            return await client.post("/mcp", content=fixture["request_body"], headers=headers)
+            return [
+                await client.post(
+                    "/mcp",
+                    content=body,
+                    headers={
+                        "authorization": f"Bearer {token}",
+                        "accept": "application/json, text/event-stream",
+                        "content-type": "application/json",
+                    },
+                )
+                for token, body in requests
+            ]
 
-    response = asyncio.run(send())
-    body = response.json() if response.status_code == 200 else None
-    if body is not None:  # FastMCP adds structured content to a plain read; the contract reads text
-        body["result"] = {key: body["result"][key] for key in ("content", "isError")}
-    return response.status_code, body, ran
+    answers: list[tuple[int, Any]] = []
+    for response in asyncio.run(send()):
+        body = response.json() if response.status_code == 200 else None
+        if body is not None and "result" in body:
+            body["result"] = {key: body["result"][key] for key in ("content", "isError")}
+        answers.append((response.status_code, body))
+    return answers
 
 
 @pytest.mark.parametrize("replay", [_replay_plain, _replay_fastmcp], ids=["plain", "fastmcp"])
@@ -196,14 +220,104 @@ def test_every_recorded_request_gets_the_answer_the_contract_gives(
         assert result == {"content": [{"type": "text", "text": NOT_APPROVED}], "isError": True}
 
 
-def test_the_plain_example_says_what_each_tool_does_and_asks_daimon_for_nothing_else() -> None:
-    module, _ = _plain(json.loads((FOLDER / "room-search.json").read_text()))
-    hints = {tool["name"]: tool["annotations"] for tool in module.tools()}
-    assert hints == {
-        "records_search": {"readOnlyHint": True},
-        "records_add": {"readOnlyHint": False, "destructiveHint": False},
-        "records_publish": {"readOnlyHint": False, "destructiveHint": False},
-    }
+KEY = Ed25519PrivateKey.generate()
+PUBLIC_KEY = KEY.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+NOW = 1_800_000_000
+OWN_NAME = "tools"
+"""The name each example's own tools are served under here."""
+
+
+def _digest(text: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).decode().rstrip("=")
+
+
+def _own_call(tool: str, arguments: dict[str, Any], *, approved: bool) -> tuple[str, str]:
+    """A token and a `tools/call` body for one of an example's own tools, signed as Daimon signs
+    one (CONTRACT sections 2 to 5) for a person in the Space `support`: approved on a card for
+    exactly these arguments, or with proof `none`."""
+    text = json.dumps(arguments, separators=(",", ":"))
+    proof: dict[str, str] = {"kind": "none"}
+    if approved:
+        proof = {"kind": "card", "id": "p-1", "op": _digest(f"{OWN_NAME}\n{tool}\n{text}")}
+    document = {
+        "v": 1, "server": OWN_NAME, "place": "space", "entry": "turn", "attended": True,
+        "person": {"sub": "chat:1"}, "spaces": [{"name": "support", "standing": "member",
+        "settings": {}}], "chat_rooms": [], "readers": [], "closed_threads": [],
+        "open_threads": None, "unlisted_threads": "open", "room": "room-1", "thread": None,
+        "policy_rev": 1, "facts_generation": 1, "proof": proof, "reason": "room",
+    }  # fmt: skip
+    signed = json.dumps(document, sort_keys=True, separators=(",", ":"))
+    claims = {
+        "iss": "daimon", "aud": OWN_NAME, "iat": NOW, "exp": NOW + 120, "jti": uuid.uuid4().hex,
+        "sub": "chat:1", "aud_sha": _digest(signed), "spaces": ["support"], "policy_rev": 1,
+    }  # fmt: skip
+    token = jwt.encode(claims, KEY, algorithm="EdDSA", headers={"kid": key_id(KEY.public_key())})
+    meta = {"daimon/audience": signed, "daimon/arguments": text}
+    params = {"name": tool, "arguments": arguments, "_meta": meta}
+    return token, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+
+
+OWN_CALLS = [
+    ("search_notes", {}, False),
+    ("add_note", {"space": "support", "text": "Call back on Monday."}, False),
+    ("add_note", {"space": "support", "text": "Call back on Monday."}, True),
+    ("add_note", {"space": "support"}, True),
+]
+"""A read, a write with no approval, the same write approved, and an approved write without
+its text."""
+
+
+def _own_plain(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict[str, Any]], list[Any]]:
+    monkeypatch.setenv("SERVER_NAME", OWN_NAME)
+    module = _load("signed_server")
+    door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
+    answers = [
+        asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))[1]["result"]
+        for token, body in (_own_call(*call[:2], approved=call[2]) for call in OWN_CALLS)
+    ]
+    return answers, module.NOTES
+
+
+def _own_fastmcp(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict[str, Any]], list[Any]]:
+    module = _load("fastmcp_server")
+    server = module.behind_the_door(
+        OWN_NAME, PUBLIC_KEY, MemorySpentIds(lambda: NOW), module.TOOLS, clock=lambda: NOW
+    )
+    calls = [_own_call(*call[:2], approved=call[2]) for call in OWN_CALLS]
+    return [body["result"] for _, body in _post(server, calls)], module.NOTES
+
+
+@pytest.mark.parametrize("serve", [_own_plain, _own_fastmcp], ids=["plain", "fastmcp"])
+def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
+    serve: Callable[[pytest.MonkeyPatch], tuple[list[dict[str, Any]], list[Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The examples unchanged: `add_note` is a write because the example marks it as one, so it
+    runs only on its approval, and only with its text."""
+    (read, unapproved, approved, no_text), notes = serve(monkeypatch)
+    assert read["isError"] is False, "the read runs with proof none"
+    assert "Refunds over 100" in read["content"][0]["text"], "on the Space the document opens"
+    assert unapproved == {"content": [{"type": "text", "text": NOT_APPROVED}], "isError": True}, (
+        "the write with no approval does not run"
+    )
+    assert approved == {"content": [{"type": "text", "text": "Added note 3."}], "isError": False}, (
+        "the approved write runs, and answers with a receipt"
+    )
+    assert no_text["isError"] is True, "a note without its text is refused"
+    assert [note["text"] for note in notes][2:] == ["Call back on Monday."], "one note added"
+
+
+def test_the_plain_example_lists_its_tools_and_asks_daimon_for_nothing_else(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SERVER_NAME", "acme-records")
+    module = _load("signed_server")
+    listed = {tool["name"]: tool for tool in module.tools()}
+    assert {name: tool["annotations"] for name, tool in listed.items()} == {
+        "search_notes": {"readOnlyHint": True},
+        "add_note": {"readOnlyHint": False, "destructiveHint": False},
+    }, "each tool says whether it only reads: Daimon sorts them by that"
+    assert listed["add_note"]["inputSchema"]["required"] == ["space", "text"], "both arguments"
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
         module.request(["--url", "https://records.example/mcp", "--workspace", "discord:1"])
@@ -214,22 +328,10 @@ def test_the_plain_example_says_what_each_tool_does_and_asks_daimon_for_nothing_
     }, "what a person types: no tools block, no checksum"
 
 
-def test_the_fastmcp_example_reads_its_writes_from_read_only_hint() -> None:
-    module = _load("fastmcp_server")
-    assert {tool.name: tool.annotations.readOnlyHint for tool in module.TOOLS} == {
-        "search_notes": True,
-        "add_note": False,
-    }
-    keys = json.loads((FOLDER / "room-search.json").read_text())["public_key_pem"]
-    server = module.behind_the_door("tools", keys, MemorySpentIds(), module.TOOLS)
-    assert server.auth.door.writes == {"add_note"}
-
-
 def test_the_plain_example_will_not_start_without_the_one_name_the_entry_carries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("SERVER_NAME", raising=False)
     monkeypatch.setattr("sys.argv", ["signed_server.py", "request"])
-    module, _ = _plain(json.loads((FOLDER / "room-search.json").read_text()))
-    vars(module)["NAME"] = ""
     with pytest.raises(SystemExit, match="SERVER_NAME"):
-        module.main()
+        _load("signed_server").main()

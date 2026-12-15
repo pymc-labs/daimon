@@ -1,4 +1,4 @@
-"""A small MCP server behind Daimon's door, on the standard library and `daimon-door` only.
+"""A small demo MCP server behind Daimon's door, on the standard library and `daimon-door` only.
 
 Install:  pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subdirectory=packages/door"
 Name:     export SERVER_NAME=tools      # the one name; `request` and `serve` both read it
@@ -12,11 +12,12 @@ Request:  python signed_server.py request --url https://tools.example.com/mcp
 (`Door.call`), after which a write runs on exactly the arguments that were approved. What is left
 here is the server's own: its tools, whether each only reads (`readOnlyHint`, which Daimon sorts
 them by), which writes need a person, and which notes a Space opens. `request` prints what
-Daimon's operator gives `daimon mcp identity-entry`. `serve` listens on PORT (default 8080).
+Daimon's operator gives `daimon mcp identity-entry`.
 
-It keeps spent token ids in memory, which is for a demonstration only: a real server keeps them
-in one table every process shares (`daimon_door.SpentIds`). Replace NOTES and the two tools with
-your own data and tools.
+It is a demo. `serve` listens on HOST and PORT (default 127.0.0.1:8080) over plain HTTP: a real
+server is reached over HTTPS. It keeps spent token ids in memory: a real server keeps them in one
+table every process shares (`daimon_door.SpentIds`). Replace NOTES and the two tools with your
+own data and tools.
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ from daimon_door import (
 )
 
 NAME = os.environ.get("SERVER_NAME", "")
+MAX_BODY = 1_000_000
+"""The largest request body read, in bytes: a demo's guard against a body without end."""
 NOT_OPEN = "Nothing changed: that Space is not open to you here."
 NOTES = [
     {"space": "support", "text": "Refunds over 100 need a second person."},
@@ -68,16 +71,26 @@ def add_note(audience: Audience, arguments: dict[str, JsonValue]) -> Result:
     space, text = arguments.get("space"), arguments.get("text")
     if not isinstance(space, str) or space not in {s.name for s in audience.open_spaces}:
         return write_result(NOT_OPEN, outcome="failed")
-    NOTES.append({"space": space, "text": str(text)})
+    if not isinstance(text, str):
+        return write_result("Nothing changed: a note needs its text.", outcome="failed")
+    NOTES.append({"space": space, "text": text})
     # A receipt, never data. When a write's outcome cannot be known (a service's answer was
     # lost), answer write_result(..., outcome="unconfirmed").
     return write_result(f"Added note {len(NOTES)}.")
 
 
 TOOLS: dict[str, tuple[Tool, bool, dict[str, JsonValue]]] = {
-    # name: (what it runs, whether it only reads, the arguments it takes)
-    "search_notes": (search_notes, True, {}),
-    "add_note": (add_note, False, {"space": {"type": "string"}, "text": {"type": "string"}}),
+    # name: (what it runs, whether it only reads, the JSON Schema of its arguments)
+    "search_notes": (search_notes, True, {"type": "object", "properties": {}}),
+    "add_note": (
+        add_note,
+        False,
+        {
+            "type": "object",
+            "properties": {"space": {"type": "string"}, "text": {"type": "string"}},
+            "required": ["space", "text"],
+        },
+    ),
 }
 NEEDS_A_PERSON: set[str] = set()  # writes that run only on a person's press of a card
 
@@ -107,9 +120,9 @@ def tools() -> list[JsonValue]:
             "annotations": {"readOnlyHint": True}
             if read_only
             else {"readOnlyHint": False, "destructiveHint": False},
-            "inputSchema": {"type": "object", "properties": properties},
+            "inputSchema": schema,
         }
-        for name, (run, read_only, properties) in TOOLS.items()
+        for name, (run, read_only, schema) in TOOLS.items()
     ]
 
 
@@ -163,8 +176,13 @@ class Handler(BaseHTTPRequestHandler):
     door: Door
 
     def do_POST(self) -> None:
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        status, reply = asyncio.run(respond(self.door, self.headers.get("Authorization", ""), body))
+        length = self.headers.get("Content-Length", "0")
+        if not length.isdigit() or int(length) > MAX_BODY:
+            status, reply = 413, {"error": f"A request body is at most {MAX_BODY} bytes."}
+        else:
+            body = self.rfile.read(int(length))
+            authorization = self.headers.get("Authorization", "")
+            status, reply = asyncio.run(respond(self.door, authorization, body))
         raw = json.dumps(reply or {}).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -190,9 +208,9 @@ def main() -> None:
     if sys.argv[1:2] == ["request"]:
         return request(sys.argv[2:])
     Handler.door = make_door(os.environ["SIGNED_SERVER_PUBLIC_KEY"], MemorySpentIds())
-    port = int(os.environ.get("PORT", "8080"))
-    print(f"Listening on {port}")
-    HTTPServer(("", port), Handler).serve_forever()
+    host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8080"))
+    print(f"Demo listening on http://{host}:{port}")
+    HTTPServer((host, port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

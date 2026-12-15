@@ -4,6 +4,9 @@
 identity. It makes every check that is the same for every such server. Your server keeps only its
 own tools and its own rule for what each Space opens. Its one dependency is PyJWT.
 
+Daimon itself does not sign a key id or send the audience document. So test a server built on
+the package with the contract's recorded examples, as [Test your server](#test-your-server) says.
+
 The rules it checks are Daimon's
 [door contract](https://github.com/pymc-labs/daimon/blob/main/packages/testing/daimon/testing/door_fixtures/CONTRACT.md).
 Install the package from the Daimon repository, at one commit you choose:
@@ -74,15 +77,14 @@ wires the same two calls into FastMCP. Copy its `behind_the_door` and replace it
 Everything the package returns is frozen, except a Space's `settings` and a call's `arguments`.
 Those are plain JSON objects from that one call, so you can store a copy as it is.
 
-A document missing `entry`, `attended`, `closed_threads` or `open_threads` is refused. So is a
-Space without `name` or `standing`. Every other field may be left out, and then reads as the
-choice that opens less.
+A version 1 document must carry every field the contract does not mark optional, or it is
+refused. Only `own` and `private` may be left out.
 
 ## Keep spent token ids
 
 Each token is good once. `door.token` hands each token id to `spent` with `retain_until`, the
-last second the door could still accept that token. Keep the id at least that long. After it,
-the token is refused as expired anyway.
+first whole second at or after the last moment the door accepts that token. Keep the id at least that long.
+After it, the token is refused as expired anyway.
 
 Keep the ids in one table that every process of your server shares. `SpentIds` has one method,
 `spend`, which is one insert that reports whether it inserted:
@@ -92,8 +94,9 @@ INSERT INTO spent_token_ids (id, retain_until) VALUES (:id, :retain_until)
   ON CONFLICT (id) DO NOTHING RETURNING id
 ```
 
-A returned row is the first use. Delete rows whose `retain_until` has passed in small batches,
-on a timer of your own, never inside a request.
+A returned row is the first use. Delete rows in small batches, on a timer of your own, never
+inside a request. Delete only rows whose `retain_until` passed a margin ago, such as a minute:
+the timer's clock may run ahead of the door's.
 
 `MemorySpentIds` is for tests and demonstrations. It forgets every id when the process stops, so
 a token could be used again after a restart.
@@ -119,21 +122,15 @@ The package checks what Daimon sends. Your company still builds and runs the res
 
 ## Versions
 
-`daimon-door` has its own version, apart from Daimon's. Each release names the contract versions
-it reads. The contract's version is the document's `v`, which changes only with the wire.
+`daimon-door` has its own version, apart from Daimon's. `daimon-door` 0.4.0 reads audience
+document version 1. The document's `v` changes only with the wire.
 
-Pin one commit of the Daimon repository:
-
-```bash
-pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subdirectory=packages/door"
-```
-
-Before you move the pin, replay the recorded examples against your server on the commit you
-move to.
+Pin one commit of the Daimon repository, with the install command above. Before you move the
+pin, replay the recorded examples against your server on the commit you move to.
 
 ## Test your server
 
 The contract's recorded examples are its test cases. Each is a real request, with what a receiver
 must do with it. They sit beside the contract in
 [`door_fixtures`](https://github.com/pymc-labs/daimon/tree/main/packages/testing/daimon/testing/door_fixtures).
-The package passes every one. Replay them against your own server too.
+Replay them against your own server.
