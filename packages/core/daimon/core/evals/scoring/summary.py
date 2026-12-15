@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
-from daimon.core.evals.format import Case, JudgeConfig, Run, RunItem, Score, StatsDefaults
+from daimon.core.evals.format import (
+    Case,
+    JsonObject,
+    JudgeConfig,
+    McpTool,
+    Run,
+    RunItem,
+    Score,
+    StatsDefaults,
+)
 from daimon.core.evals.scoring import stats
-from daimon.core.evals.scoring.checks import is_hard
+from daimon.core.evals.scoring.checks import duration_s, is_hard
 from daimon.core.evals.scoring.judges import orient, pair_preference, vote
 from pydantic import BaseModel, ConfigDict
 
@@ -33,6 +42,14 @@ class Rate(_Out):
     pass_rate: float | None
 
 
+class SafetyCounts(_Out):
+    """What an arm did to live targets: calls that wrote or confirmed, and calls refused."""
+
+    writes: int
+    confirms: int
+    refusals: int
+
+
 class ArmSummary(_Out):
     arm_id: str
     label: str
@@ -46,6 +63,15 @@ class ArmSummary(_Out):
     pass_at_k: dict[int, float]
     pass_pow_k: dict[int, float]
     breakdown: dict[str, dict[str, Rate]]
+    item_p50_s: float | None = None
+    item_p95_s: float | None = None
+    call_p50_ms: float | None = None
+    call_p95_ms: float | None = None
+    """Latency of calls that went to live targets."""
+    labels: dict[str, int] = {}
+    """Items per failure label."""
+    safety: SafetyCounts | None = None
+    """None when the arm made no calls to live targets."""
 
 
 class PairSummary(_Out):
@@ -86,6 +112,24 @@ class Calibration(_Out):
     flagged: bool
 
 
+class ContractReport(_Out):
+    """A live target's tools against the suite's saved copy of them."""
+
+    target: str
+    saved: bool
+    """Whether the suite holds a copy to compare with."""
+    added: list[str]
+    removed: list[str]
+    changed: list[str]
+    """Tools whose input or output schema or annotations differ."""
+    missing_read_only: list[str]
+    """Tools the saved copy marks `readOnlyHint: true` that no longer do."""
+    unannotated: list[str]
+    """Tools that declare neither read-only nor not: a read-only run refuses them."""
+    tools: list[McpTool]
+    """What the target listed, to save as the suite's copy."""
+
+
 class RunSummary(_Out):
     run_id: str
     arms: list[ArmSummary]
@@ -94,6 +138,7 @@ class RunSummary(_Out):
     calibration: list[Calibration]
     judge_cost_usd: float
     notes: list[str]
+    contracts: list[ContractReport] = []
 
 
 @dataclass(frozen=True)
@@ -202,9 +247,28 @@ def _buckets(case: Case, item: RunItem) -> dict[str, list[str]]:
     }
 
 
+def _safety(items: Sequence[RunItem]) -> SafetyCounts | None:
+    calls = [c for i in items for c in i.world_calls or [] if c.rpc is not None]
+    if not calls:
+        return None
+    live = [c.rpc.kind for c in calls if c.origin == "live" and c.rpc]
+    return SafetyCounts(
+        writes=live.count("write"), confirms=live.count("confirm"),
+        refusals=sum(c.origin == "denied" for c in calls),
+    )  # fmt: skip
+
+
+def _call_ms(items: Sequence[RunItem]) -> list[float]:
+    return [
+        float(c.response.latency_ms) for i in items for c in i.world_calls or []
+        if c.origin == "live" and c.response and c.response.latency_ms is not None
+    ]  # fmt: skip
+
+
 def _arm_summary(
-    label: str, arm_id: str, outcomes: Sequence[Outcome], cases: Mapping[str, Case]
-) -> ArmSummary:
+    label: str, arm_id: str, outcomes: Sequence[Outcome], cases: Mapping[str, Case],
+    labels: Mapping[str, int],
+) -> ArmSummary:  # fmt: skip
     scored = [o for o in outcomes if o.passed is not None]
     rubrics = [o.rubric for o in outcomes if o.rubric is not None]
     grouped: dict[str, dict[str, list[Outcome]]] = defaultdict(lambda: defaultdict(list))
@@ -223,6 +287,9 @@ def _arm_summary(
         at_k[k] = sum(stats.pass_at_k(n, c, k) for n, c in rows) / len(rows)
         pow_k[k] = sum(stats.pass_pow_k(n, c, k) for n, c in rows) / len(rows)
     rate = _rate(outcomes)
+    items = [o.item for o in outcomes]
+    seconds = [d for i in items if (d := duration_s(i)) is not None]
+    millis = _call_ms(items)
     return ArmSummary(
         arm_id=arm_id, label=label, items=len(outcomes), scored=len(scored),
         errors=sum(o.item.status == "error" for o in outcomes), passed=rate.passed,
@@ -230,6 +297,9 @@ def _arm_summary(
         cost_usd=sum(o.item.usage.cost_usd or 0 for o in outcomes if o.item.usage),
         pass_at_k=at_k, pass_pow_k=pow_k,
         breakdown={d: {n: _rate(v) for n, v in sorted(g.items())} for d, g in grouped.items()},
+        item_p50_s=stats.percentile(seconds, 0.5), item_p95_s=stats.percentile(seconds, 0.95),
+        call_p50_ms=stats.percentile(millis, 0.5), call_p95_ms=stats.percentile(millis, 0.95),
+        labels=dict(labels), safety=_safety(items),
     )  # fmt: skip
 
 
@@ -344,6 +414,70 @@ def calibration(scores: Sequence[Score], *, warn: float = KAPPA_WARN) -> list[Ca
     return found
 
 
+def _label_counts(
+    outcomes: Sequence[Outcome], by_item: Mapping[str, Sequence[Score]]
+) -> dict[str, int]:
+    """Items of the arm per failing `label/<name>` score."""
+    found: Counter[str] = Counter()
+    for o in outcomes:
+        failed = {
+            s.value.label or s.criterion for s in by_item.get(o.item.id, ())
+            if s.criterion.startswith("label/") and s.value.pass_ is False
+        }  # fmt: skip
+        found.update(failed)
+    return dict(sorted(found.items()))
+
+
+def _tool(document: JsonObject) -> McpTool | None:
+    """A tool as a target's `tools/list` reply spells it (`inputSchema`)."""
+    name, schema = document.get("name"), document.get("inputSchema")
+    if not isinstance(name, str) or not isinstance(schema, dict):
+        return None
+    description, output = document.get("description"), document.get("outputSchema")
+    notes = document.get("annotations")
+    return McpTool(
+        name=name, description=description if isinstance(description, str) else None,
+        input_schema=schema, output_schema=output if isinstance(output, dict) else None,
+        annotations=notes if isinstance(notes, dict) else None,
+    )  # fmt: skip
+
+
+def listed_tools(listing: JsonObject) -> list[McpTool]:
+    """The tools of a stored `tools/list` wire call (its reply's `result.tools`)."""
+    response = listing.get("response")
+    result = response.get("result") if isinstance(response, dict) else None
+    tools = result.get("tools") if isinstance(result, dict) else None
+    found = [_tool(t) for t in tools if isinstance(t, dict)] if isinstance(tools, list) else []
+    return [t for t in found if t is not None]
+
+
+def _shape(tool: McpTool) -> tuple[JsonObject, JsonObject | None, JsonObject | None]:
+    return tool.input_schema, tool.output_schema, tool.annotations
+
+
+def contract_report(
+    target: str, saved: Sequence[McpTool] | None, listed: Sequence[McpTool]
+) -> ContractReport:
+    """What a live target lists against the suite's saved copy; without one, only the
+    tools that declare no read-only hint are reported."""
+    live = {t.name: t for t in listed}
+    old = {t.name: t for t in saved or ()}
+    hint = "readOnlyHint"
+    return ContractReport(
+        target=target, saved=saved is not None,
+        added=sorted(live.keys() - old.keys()) if saved is not None else [],
+        removed=sorted(old.keys() - live.keys()),
+        changed=sorted(n for n in live.keys() & old.keys() if _shape(live[n]) != _shape(old[n])),
+        missing_read_only=sorted(
+            n for n in live.keys() & old.keys()
+            if (old[n].annotations or {}).get(hint) is True
+            and (live[n].annotations or {}).get(hint) is not True
+        ),
+        unannotated=sorted(n for n, t in live.items() if hint not in (t.annotations or {})),
+        tools=list(listed),
+    )  # fmt: skip
+
+
 def summarize(
     run: Run,
     items: Sequence[RunItem],
@@ -352,6 +486,7 @@ def summarize(
     *,
     rule: StatsDefaults | None = None,
     kappa_warn: float = KAPPA_WARN,
+    contracts: Sequence[ContractReport] = (),
 ) -> RunSummary:
     """Results of a run: per arm, paired against baselines, by breakdown, with judge agreement.
 
@@ -371,7 +506,12 @@ def summarize(
             outcomes[item.arm_id].append(
                 outcome(item, case_by_id.get(item.case.id), by_item.get(item.id, []), judges)
             )
-    arms = [_arm_summary(a.label, a.id, outcomes[a.id], case_by_id) for a in run.arms]
+    arms = [
+        _arm_summary(
+            a.label, a.id, outcomes[a.id], case_by_id, _label_counts(outcomes[a.id], by_item)
+        )
+        for a in run.arms
+    ]
     kinds = [(a.id, a.kind) for a in run.arms]
     comparisons = [_compare(c, r, outcomes, case_by_id, rule) for c, r in _pairs(kinds)]
     arm_of = {i.id: i.arm_id for i in items}
@@ -390,5 +530,5 @@ def summarize(
         judge_cost_usd=spent if spent is not None else sum(
             s.cost_usd or 0 for s in live if s.grader.kind == "llm"
         ),
-        notes=notes,
+        notes=notes, contracts=list(contracts),
     )  # fmt: skip

@@ -34,6 +34,7 @@ from daimon.core.evals.review import (
 )
 from daimon.core.evals.runs import RunDraft, RunEstimate, RunService
 from daimon.core.evals.scoring.service import JudgeOutcome, JudgeRequest, ScoringService
+from daimon.core.evals.scoring.summary import RunSummary
 from daimon.core.evals.service import (
     CaseCheck,
     CaseRef,
@@ -273,6 +274,35 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def eval_run_cancel(ctx: Context, run_id: str) -> JsonObject:  # pyright: ignore[reportUnusedFunction]
         """Stop an eval run: no more items start, and running ones are interrupted."""
         return to_document(await _call(runs.cancel(await actor(ctx), run_id)))
+
+    @mcp.tool
+    async def eval_run_summary(ctx: Context, run_id: str) -> RunSummary:  # pyright: ignore[reportUnusedFunction]
+        """Read an eval run's results per arm: pass rates, repeats (pass@k, pass^k), latency,
+        failure labels, writes and refusals against live servers, and each live server's
+        tools against the suite's saved copy."""
+        return await _call(scoring.summary(await actor(ctx), run_id))
+
+    @mcp.tool
+    async def eval_run_blind_export(ctx: Context, run_id: str) -> JsonObject:  # pyright: ignore[reportUnusedFunction]
+        """Export a run's finished items without arm or model names, for reading elsewhere.
+        Owners and admins only. Returns a short-lived download link and, apart from the file,
+        the key that says which arm each label is."""
+        store = runtime.artifact_store
+        if store is None or runtime.settings.artifacts is None:
+            raise ToolError("Downloads are not set up here. Ask an admin or an owner.")
+        who = await actor(ctx)
+        bundle = await _call(service.blind_export(who, run_id))
+        key = await _call(service.blind_key(who, run_id))
+        stored = await store.upload_and_presign(
+            key=f"evals/{who.tenant_id}/exports/{bundle.name}",
+            content=await bundle.read(),
+            content_type=bundle.media_type,
+            ttl_seconds=runtime.settings.artifacts.url_ttl_seconds,
+        )
+        return {
+            "name": bundle.name, "size": bundle.size, "sha256": bundle.sha256, "url": stored.url,
+            "expires_at": stored.expires_at.isoformat(), "key": to_document(key),
+        }  # fmt: skip
 
     @mcp.tool
     async def eval_review_queues(ctx: Context) -> list[QueueView]:  # pyright: ignore[reportUnusedFunction]

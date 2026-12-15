@@ -151,6 +151,33 @@ class _Out(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+class BlindKeyItem(_Out):
+    item: str
+    arm_id: str
+    case_id: str
+    repeat: int
+
+
+class BlindKey(_Out):
+    """What a blind export withholds: which arm each label is, and which item each opaque id."""
+
+    run: str
+    arms: dict[str, str]
+    """Neutral label to arm id."""
+    items: dict[str, BlindKeyItem]
+
+
+@dataclass(frozen=True)
+class _BlindSet:
+    run: store.RunRow
+    document: Run
+    secret: str
+    pool: list[store.ItemIndexRow]
+    """The items of the export, in the order the exported file lists them."""
+    ids: dict[str, str]
+    """Opaque id by item key."""
+
+
 class SuiteSummary(_Out):
     id: str
     name: str
@@ -1040,6 +1067,92 @@ class EvalService:
         if content is None:
             raise EvalNotFound("No such file here.")
         return rows[blob.sha256], content
+
+    # ---------- blind export ----------
+
+    async def _blind_set(self, actor: Subject, run_id: str) -> _BlindSet:
+        """A run's blind pool: owners and admins only, since the key un-blinds every arm."""
+        await self._check_on(actor)
+        async with self._sessions() as session, session.begin():
+            row, role = await self.run_access(session, actor, run_id, "export")
+            if role != "owner":
+                raise EvalForbidden("Only the owner or an admin can export a run blind.")
+            secret = await store.instance_secret(session, tenant_id=actor.tenant_id)
+            run = Run.model_validate(row.document)
+            index = await store.item_index(session, run_id=row.id)
+        pool = blind_pool(index, {a.id for a in run.arms})
+        ids = {i.key: opaque_id(secret, row.key, "export", i.key) for i in pool}
+        return _BlindSet(row, run, secret, sorted(pool, key=lambda i: ids[i.key]), ids)
+
+    async def blind_key(self, actor: Subject, run_id: str) -> BlindKey:
+        """The key to `blind_export`, recomputed from the workspace secret: nothing is stored."""
+        found = await self._blind_set(actor, run_id)
+        labels = arm_labels(found.document, found.secret)
+        return BlindKey(
+            run=run_handle(found.secret, found.run.key),
+            arms={label: arm for arm, label in labels.items()},
+            items={
+                found.ids[i.key]: BlindKeyItem(
+                    item=i.key, arm_id=i.arm_key, case_id=i.case_key, repeat=i.repeat
+                )
+                for i in found.pool
+            },
+        )  # fmt: skip
+
+    async def blind_export(self, actor: Subject, run_id: str) -> BundleFile:
+        """A run's finished items stripped as a blind reader sees them (`blind_item_view`) under
+        opaque ids and neutral arm labels, with the cases' reader views and the files the
+        items hold: `items.jsonl`, `cases.jsonl` and `files/<id>~<name>`. The key is
+        `blind_key`, kept apart."""
+        found = await self._blind_set(actor, run_id)
+        labels = arm_labels(found.document, found.secret)
+        names = arm_names(found.document)
+        run = found.run
+        wanted = {i.case_key for i in found.pool}
+        spool = tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES)  # noqa: SIM115
+        try:
+            async with self._sessions() as session:
+                cases = await store.version_cases(
+                    session, suite_id=run.suite_id, version=run.suite_version
+                )
+                rows = await store.items_by_key(
+                    session, run_id=run.id, keys=[i.key for i in found.pool]
+                )
+                with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as archive:
+                    lines: list[str] = []
+                    for entry in found.pool:
+                        item = RunItem.model_validate(rows[entry.key].document)
+                        item = await with_transcript(
+                            item, lambda sha: self.blob_bytes(actor.tenant_id, sha)
+                        )
+                        item_id = found.ids[entry.key]
+                        view = blind_item_view(
+                            item, item_id=item_id, label=labels[entry.arm_key], names=names
+                        )
+                        lines.append(json.dumps(view, separators=(",", ":")))
+                        for name, blob in blind_blobs(item).items():
+                            data = await self._read_blob(session, actor.tenant_id, blob.sha256)
+                            if data is None:
+                                raise EvalRefused("Some files of this run are missing.", [name])
+                            path = f"files/{item_id}{ID_SEP}{name}"
+                            await asyncio.to_thread(bundles.zip_add, archive, path, data)
+                    views = [
+                        to_document(case_view(c, names))
+                        for c in (Case.model_validate(r.document) for r in cases)
+                        if c.id in wanted
+                    ]
+                    cases_text = [json.dumps(v, separators=(",", ":")) for v in views]
+                    for path, text in (("items.jsonl", lines), ("cases.jsonl", cases_text)):
+                        body = "".join(f"{line}\n" for line in text).encode()
+                        await asyncio.to_thread(bundles.zip_add, archive, path, body)
+        except BaseException:
+            spool.close()
+            raise
+        size, sha = await asyncio.to_thread(_measure, spool)
+        name = f"blind-{run_handle(found.secret, run.key)}.zip"
+        return BundleFile(
+            name=name, media_type="application/zip", size=size, sha256=sha, file=spool
+        )
 
     # ---------- bundles ----------
 

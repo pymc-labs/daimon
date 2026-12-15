@@ -716,6 +716,26 @@ def _phones(text: str) -> Iterator[tuple[int, int]]:
                 break
 
 
+def _secret_hits(text: str) -> Iterator[Hit]:
+    for p in _SECRETS:
+        yield from (Hit(m.start(), m.end(), SECRET, _P_SECRET) for m in p.finditer(text))
+    for p in _SECRET_VALUES:
+        yield from (_group(m, SECRET, _P_SECRET) for m in p.finditer(text))
+    for m in _BASIC.finditer(text):
+        if _basic(m.group("v")):
+            yield _group(m, SECRET, _P_SECRET)
+    for url in _URL.finditer(text):
+        for p in (_URL_USERINFO, _URL_SECRET_PARAM):
+            for m in p.finditer(url.group()):
+                yield _group(m, SECRET, _P_SECRET, url.start())
+
+
+def has_secret(text: str) -> bool:
+    """Whether `text` holds a secret (a key, token, password or credentialed URL). Pattern
+    based only, so it needs neither the name models nor the `evals` extra."""
+    return any(True for _ in _secret_hits(fold(text).text))
+
+
 class Detector:
     """`keep` names are no hit: a hit made only of them and joiners is dropped. A name the
     model finds is cut to what it adds to them, or dropped if that is only everyday words."""
@@ -820,20 +840,10 @@ class Detector:
         return self._terms.get(normalize(text))
 
     def _patterns(self, text: str) -> Iterator[Hit]:
-        for p in _SECRETS:
-            yield from (Hit(m.start(), m.end(), SECRET, _P_SECRET) for m in p.finditer(text))
-        for p in _SECRET_VALUES:
-            yield from (_group(m, SECRET, _P_SECRET) for m in p.finditer(text))
-        for m in _BASIC.finditer(text):
-            if _basic(m.group("v")):
-                yield _group(m, SECRET, _P_SECRET)
+        yield from _secret_hits(text)
         for m in _HOME.finditer(text):
             if m.group("v").casefold() not in _GENERIC_LOGINS:
                 yield _group(m, "handle", _P_ID)
-        for url in _URL.finditer(text):
-            for p in (_URL_USERINFO, _URL_SECRET_PARAM):
-                for m in p.finditer(url.group()):
-                    yield _group(m, SECRET, _P_SECRET, url.start())
         for m in _EMAIL.finditer(text):
             term = self._terms.get(normalize(m.group()))
             yield Hit(m.start(), m.end(), "email", _P_EMAIL, term.of if term else None)
