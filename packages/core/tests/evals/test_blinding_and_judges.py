@@ -249,10 +249,18 @@ def test_blind_item_view_when_world_calls_and_content_carry_arm_signals_then_the
         "response": {"latency_ms": 731, "content": [block],
                      "http": {"status": 200, "headers": {"server": "arm-edge-9"}}},
     }  # fmt: skip
-    item = _item("cand-live", transcript={"events": events}, world_calls=[call])
+    hello = {"seq": 2, "surface": "mcp", "server": "records", "tool": "initialize",
+             "origin": "live", "request": {"args": {"clientInfo": {"name": "arm-cli"}}},
+             "rpc": {"method": "initialize"}}  # fmt: skip
+    used = {"seq": 3, "surface": "mcp", "server": "records", "tool": "list_records",
+            "origin": "live", "request": {"args": {}}, "rpc": {"method": "tools/call"}}  # fmt: skip
+    item = _item("cand-live", transcript={"events": events}, world_calls=[call, hello, used])
     view = blind_item_view(item, item_id="r~items~x", label="Arm 1", names=set())
     text = json.dumps(view)
+    assert "list_records" in text, "a live target's tool calls stay"
     for word in (
+        "arm-cli",
+        "initialize",
         "731",
         "latency",
         "req-live-1",
