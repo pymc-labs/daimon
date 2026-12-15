@@ -364,7 +364,7 @@ class CliTurns:
                     input_tokens=use.input_tokens, output_tokens=use.output_tokens,
                     cache_read_input_tokens=use.cache_read_tokens,
                     cache_write_input_tokens=use.cache_write_tokens,
-                    managed_session_id=f"eval-cli:{request.item_id}",
+                    managed_session_id=f"eval-cli:{request.item_id}", summed=True,
                 )  # fmt: skip
             except KeyError:
                 # No price: the item's agent cost counts at least its hold (`ItemMeter`).

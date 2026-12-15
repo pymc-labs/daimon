@@ -18,7 +18,7 @@ swallowed. A DB failure here IS a turn failure.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Literal
@@ -587,10 +587,14 @@ async def record_auxiliary_usage(
     channel_id: str | None = None,
     agent_id: str | None = None,
     cache_write_input_tokens: int = 0,
+    summed: bool = False,
 ) -> float | None:
     """A side call on any provider, billed to the message's author at a required price;
-    returns its cost. KeyError when no price covers the model."""
+    returns its cost. KeyError when no price covers the model. `summed` usage adds up
+    several calls, so it takes the base tier: no single prompt reached the long one."""
     reason, prefix = _AUXILIARY_PURPOSES[purpose]
+    prompt = 0 if summed else input_tokens + cache_read_input_tokens + cache_write_input_tokens
+    pricing = side_call_rates(model_id, prompt)
     return await _record_tool_model_usage(
         sessionmaker=sessionmaker,
         tenant_id=tenant_id,
@@ -602,9 +606,7 @@ async def record_auxiliary_usage(
         managed_session_id=managed_session_id,
         event_id=event_id,
         markup=markup,
-        pricing=side_call_rates(
-            model_id, input_tokens + cache_read_input_tokens + cache_write_input_tokens
-        ),
+        pricing=replace(pricing, long_context=None) if summed else pricing,
         reason=reason,
         session_prefix=prefix,
         idempotency_prefix=prefix,
