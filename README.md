@@ -17,14 +17,6 @@ Define which tools agents can use, require independent approval for changes and 
 
 </div>
 
-## What Daimon refuses
-
-Your team requires two independent approvals to publish a report. You’re a reviewer, but this time you started the live run. With self-approval disabled, Daimon refuses your approval.
-
-> You started this run, so someone else must approve it.
-
-One reviewer clicking twice still counts as one approval. [Test the rule](docs/how-daimon-works.md#test-a-two-person-approval) before you roll it out.
-
 ## One workflow across teams
 
 Two teams can ask the same question in different channels. Both can run the same reviewed calculation, even when they have access to different records.
@@ -33,13 +25,15 @@ Two teams can ask the same question in different channels. Both can run the same
 
 **Execution.** Put the calculation behind a [tool](docs/mcp-servers.md) and call it from a fixed [workflow step](docs/workflows.md). That step runs the code your team selected. In a free-form conversation, the agent can choose whether to call the tool.
 
-**Approval.** Put an [approval step](docs/workflows.md#asks-in-chat) before publication. Only the approved path should lead to the publishing tool. Route rejection and timeout to a stop.
+**Approval.** Put an [approval step](docs/workflows.md#asks-in-chat) before publication. With self-approval disabled, the person who starts a live run cannot approve it, even if they’re a listed reviewer. Each reviewer counts once.
 
 A workflow Action uses the agent’s credentials. Limit those credentials to the records its audience may see. For interactive calls, a [signed request](docs/mcp-servers.md#let-a-server-verify-who-is-calling) lets a compatible server verify who asked.
 
 ## Verify a workflow before rollout
 
-Run the same calculation from two channels using synthetic records. Check that each audience sees only the records it may access. Repeat the check after changing permissions.
+Run the same calculation from two channels using synthetic records. Check that each audience sees only the records it may access.
+
+[Test a two-person approval](docs/how-daimon-works.md#test-a-two-person-approval) in live mode against an isolated destination. Test mode sends every approval to the tester and skips real writes.
 
 Use [`daimon workflows verify`](docs/workflows.md#cli) to check the integrity of the run record. Check the publishing service’s own records to confirm what changed there.
 
