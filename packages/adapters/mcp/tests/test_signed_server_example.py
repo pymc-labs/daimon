@@ -307,6 +307,20 @@ def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
     assert [note["text"] for note in notes][2:] == ["Call back on Monday."], "one note added"
 
 
+def test_the_plain_example_answers_an_unreadable_request_with_400_never_another_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The JSON-RPC envelope is not signed: one that is not JSON, or is nested too deep to read,
+    is a bad request, whoever holds the token."""
+    monkeypatch.setenv("SERVER_NAME", OWN_NAME)
+    module = _load("signed_server")
+    door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
+    for body in ("{", "[" * 100_000 + "]" * 100_000, '{"a":' * 100_000 + "1" + "}" * 100_000):
+        token, _ = _own_call("search_notes", {}, approved=False)
+        status, _ = asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
+        assert status == 400, body[:8]
+
+
 def test_the_plain_example_lists_its_tools_and_asks_daimon_for_nothing_else(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
