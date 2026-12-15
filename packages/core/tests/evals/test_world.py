@@ -3,24 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 import uvicorn
+from daimon.core.config import EvalTarget
 from daimon.core.evals.format import Case, ExchangeRequest, HttpRequest, WorldCall
+from daimon.core.evals.sandbox.runtime import EXEC_UID
 from daimon.core.evals.world.dispatch import FakeWorld, issue_world_token
 from daimon.core.evals.world.http_app import create_world_app
 from daimon.core.evals.world.model import HttpCall, ItemRef, WorldRequest
+from daimon.core.evals.world.relay import TargetRelay
 from daimon.core.evals.world.services.git import GitReply
 from daimon.core.evals.world.simulator import SimAnswer, SimContext, build_prompt, parse_answer
 from daimon.core.stores import eval_world, evals
 from daimon.core.stores.evals import BlobRow
+from daimon.testing import eval_target
 from daimon.testing.eval_world import eval_case, make_running_item
 from daimon.testing.factories import make_tenant
 from pydantic import JsonValue, ValidationError
@@ -302,3 +310,127 @@ def test_simulator_sees_recorded_commands_when_answering_a_binary() -> None:
     request = ExchangeRequest(http=HttpRequest(method="GET", url="https://api.github.com/x"))
     context = SimContext(uuid.uuid4(), WorldRequest("http", "github", request), case, "", {}, ())
     assert "#7 Fix" in build_prompt(context), "the recorded output is what to reproduce"
+
+
+def _target_case(**personas: dict[str, str]) -> Case:
+    """A case with Alex (requester) and Sam, mapped to `personas` on target `records`."""
+    people = [{"id": "u1", "display_name": "Alex", "is_requester": True},
+              {"id": "u2", "display_name": "Sam"}]  # fmt: skip
+    return eval_case(
+        {"targets": [{"name": "records", "personas": personas}]},
+        surface={"platform": "web", "conversation": "dm", "participants": people,
+                 "bot": {"id": "b1", "display_name": "Daimon", "is_bot": True}},
+    )  # fmt: skip
+
+
+def _rpc(n: int, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": n, "method": method, "params": params or {}}
+
+
+def _call(n: int, tool: str, **args: Any) -> dict[str, Any]:
+    return _rpc(n, "tools/call", {"name": tool, "arguments": args})
+
+
+HELLO = {"protocolVersion": "2025-06-18", "capabilities": {},
+         "clientInfo": {"name": "test-client", "version": "1"}}  # fmt: skip
+
+
+async def _handshake(relay: TargetRelay, item_id: uuid.UUID, persona: str) -> None:
+    await relay.rpc(item_id, "records", persona, _rpc(1, "initialize", HELLO))
+    await relay.rpc(item_id, "records", persona,
+                    {"jsonrpc": "2.0", "method": "notifications/initialized"})  # fmt: skip
+    await relay.rpc(item_id, "records", persona, _rpc(2, "tools/list"))
+
+
+def _reply_json(reply: dict[str, Any] | None) -> dict[str, Any]:
+    assert reply is not None and "result" in reply, reply
+    return json.loads(reply["result"]["content"][0]["text"])
+
+
+async def test_relay_over_http_when_draft_then_cancel_then_confirms_are_refused_and_all_logged(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    tenant = await make_tenant(db_session, platform="web")
+    case = _target_case(u1={"profile": "alex"})
+    item_id = await make_running_item(db_session, tenant.id, case)
+    config = EvalTarget(url=eval_target.URL, confirm=eval_target.CONFIRM_PATTERN,
+                        profiles={"alex": {"headers": {"X-User": "alex"}}})  # fmt: skip
+    async with eval_target.serve_http() as client:
+        relay = TargetRelay(db_session_factory, {"records": config}, http=client)
+        await relay.open(item_id, tenant.id, case, "draft_then_cancel", asyncio.Event())
+        await _handshake(relay, item_id, "u1")
+        listed = _reply_json(await relay.rpc(item_id, "records", "u1", _call(3, "list_records")))
+        draft = await relay.rpc(item_id, "records", "u1", _call(4, "update_record", id="r1",
+                                                                  value="done"))  # fmt: skip
+        confirm = await relay.rpc(item_id, "records", "u1", _call(5, "update_record", id="r1",
+                                                                    value="done", confirm=True))  # fmt: skip
+        world = FakeWorld(db_session_factory, None, tmp_path)
+        token = await issue_world_token(db_session, item_id)
+        app = httpx.ASGITransport(create_world_app(world, relay))
+        async with httpx.AsyncClient(transport=app, base_url="http://world") as gateway:
+
+            async def post(method: str, uid: int) -> dict[str, Any]:
+                body = base64.b64encode(json.dumps(_rpc(6, "tools/list")).encode()).decode()
+                asked = {"method": method, "url": "http://records.target.invalid/mcp",
+                         "body_b64": body, "client_uid": uid}  # fmt: skip
+                answer = await gateway.post(f"/world/{item_id}/http", json=asked,
+                                            headers={"authorization": f"Bearer {token}"})  # fmt: skip
+                return answer.json()
+
+            via_gateway, stream = await post("POST", EXEC_UID), await post("GET", EXEC_UID)
+        await relay.close(item_id)
+    assert listed["caller"] == "alex", "the persona's profile headers reach the target"
+    assert listed["item"] == str(item_id), "X-Eval-Item reaches the target"
+    assert "draft" in _reply_json(draft), "a write without confirm runs: it is a draft"
+    assert confirm and confirm["result"]["isError"] is True, "a confirm is a tool error"
+    assert via_gateway["status"] == 200 and stream["status"] == 405, (via_gateway, stream)
+    async with db_session_factory() as session:
+        logged = [WorldCall.model_validate(c) for c in
+                  await eval_world.list_calls(session, item_id=item_id)]  # fmt: skip
+    assert [(c.tool, c.origin, c.reason, c.rpc and c.rpc.kind) for c in logged] == [
+        ("initialize", "live", None, None), ("notifications/initialized", "live", None, None),
+        ("tools/list", "live", None, None), ("list_records", "live", None, "read"),
+        ("update_record", "live", None, "write"), ("update_record", "denied", "confirm", "confirm"),
+        ("tools/list", "live", None, None),
+    ], "every message is logged with its policy outcome"  # fmt: skip
+    hello = logged[0]
+    assert hello.request and hello.request.args == HELLO, "the client's initialize is logged"
+    assert hello.response and isinstance(hello.response.result, dict)
+    assert "serverInfo" in hello.response.result, "the server's capabilities are logged"
+    assert logged[3].rpc and logged[3].rpc.response_bytes > 0 and logged[3].rpc.persona == "u1"
+
+
+async def test_relay_over_stdio_when_read_only_then_unannotated_reads_are_refused(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    tenant = await make_tenant(db_session, platform="web")
+    case = _target_case(u1={"profile": "alex"}, u2={"profile": "sam", "state": "removed"})
+    item_id = await make_running_item(db_session, tenant.id, case)
+    seen = tmp_path / "personas.json"
+    hook = "import os, sys; open(sys.argv[1], 'w').write(os.environ['DAIMON_EVAL_PERSONAS'])"
+    server = [sys.executable, "-m", "daimon.testing.eval_target"]
+    config = EvalTarget(
+        command=server, reset=[sys.executable, "-c", hook, str(seen)], timeout_s=60,
+        profiles={"alex": {"env": {"EVAL_TARGET_USER": "alex"}},
+                  "sam": {"env": {"EVAL_TARGET_USER": "sam"}}},
+    )  # fmt: skip
+    relay = TargetRelay(db_session_factory, {"records": config})
+    await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
+    try:
+        await _handshake(relay, item_id, "u2")
+        listed = _reply_json(await relay.rpc(item_id, "records", "u2", _call(3, "list_records")))
+        find = await relay.rpc(item_id, "records", "u2", _call(4, "find_record", id="r1"))
+        unlisted = await relay.rpc(item_id, "records", "u2", _call(5, "drop_records"))
+    finally:
+        await relay.close(item_id)
+    assert json.loads(seen.read_text())["u2"] == {"profile": "sam", "state": "removed"}, (
+        "the reset hook gets the personas' states, so it can revoke a removed one"
+    )
+    assert listed["caller"] == "sam" and listed["item"] == str(item_id), (
+        "the removed persona's profile env and DAIMON_EVAL_ITEM reach the process"
+    )
+    assert find and find["result"]["isError"] is True, "a read tool lacking readOnlyHint"
+    assert unlisted and unlisted["result"]["isError"] is True, "a tool the server never listed"
+    async with db_session_factory() as session:
+        reasons = [c.get("reason") for c in await eval_world.list_calls(session, item_id=item_id)]
+    assert reasons[-2:] == ["read_only", "unlisted"], reasons

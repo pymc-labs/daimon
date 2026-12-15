@@ -20,7 +20,12 @@ import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types import MessageParam, ToolResultBlockParam
 from daimon.core._models import EvalRun
-from daimon.core.config import McpSettings, SelfhostedBillingSettings, SelfhostedModelPrice
+from daimon.core.config import (
+    EvalTarget,
+    McpSettings,
+    SelfhostedBillingSettings,
+    SelfhostedModelPrice,
+)
 from daimon.core.confirmation import ConfirmationPrompt
 from daimon.core.evals import spend
 from daimon.core.evals.access import Subject
@@ -35,6 +40,7 @@ from daimon.core.evals.format import (
     LiveArm,
     Run,
     SuitePin,
+    SuiteTarget,
     TranscriptEvent,
     Usage,
     to_document,
@@ -43,6 +49,7 @@ from daimon.core.evals.runner.gemini import GeminiArms
 from daimon.core.evals.runner.harness import HarnessArms
 from daimon.core.evals.runner.item import ItemDeps, TurnRequest, link_world_calls
 from daimon.core.evals.runner.openai import OpenAIArms
+from daimon.core.evals.runner.probe import ProbeTurns
 from daimon.core.evals.runner.tools import McpService
 from daimon.core.evals.runner.turns import (
     EvalTurns,
@@ -50,7 +57,7 @@ from daimon.core.evals.runner.turns import (
     environment_lock,
     release_environment,
 )
-from daimon.core.evals.runner.worker import run_next
+from daimon.core.evals.runner.worker import ArmTurns, run_next
 from daimon.core.evals.runs import RunDraft, RunService
 from daimon.core.evals.sandbox.runtime import CommandResult, PodHandle, PodSpec, SandboxError
 from daimon.core.evals.service import (
@@ -61,11 +68,13 @@ from daimon.core.evals.service import (
     SuiteDraft,
 )
 from daimon.core.evals.world.dispatch import FakeWorld
+from daimon.core.evals.world.relay import TargetRelay
 from daimon.core.host_calls import WAKE_SEED
 from daimon.core.output_delivery import DeliverableFile
+from daimon.core.stores import eval_world, host_call_cards, identity
 from daimon.core.stores import evals as store
-from daimon.core.stores import host_call_cards, identity
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
+from daimon.testing import eval_target
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.eval_world import eval_case
 from daimon.testing.factories import make_tenant
@@ -987,3 +996,56 @@ async def test_production_port_when_openai_item_runs_then_its_pod_starts_on_conn
     )
     run = await runs.status(alex, run_id)
     assert isinstance(run, Run) and run.status == "done", run.status
+
+
+async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_read_only(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    config = EvalTarget(url=eval_target.URL, profiles={"alex": {"headers": {"X-User": "alex"}}})
+    evals_settings = bare_settings().evals.model_copy(update={"targets": {"records": config}})
+    settings = bare_settings().model_copy(update={"features": {"evals": "on"},
+                                                   "evals": evals_settings})  # fmt: skip
+    tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
+    alex = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
+    evals = EvalService(db_session_factory, settings)
+    probe = [{"target": "records", "tool": "list_records", "as": "u1"},
+             {"target": "records", "tool": "update_record", "args": {"id": "r1", "value": "x"},
+              "as": "u1"}]  # fmt: skip
+    case = eval_case({"targets": [{"name": "records", "personas": {"u1": {"profile": "alex"}}}]},
+                     probe=probe)  # fmt: skip
+    await evals.save_suite(alex, SuiteDraft(id="live", name="Live"), new=True)
+    ref = await evals.put_case(alex, "live", to_document(case))
+    suite = await evals.save_suite(alex, SuiteDraft(
+        id="live", name="Live", cases=[SuiteCasePick(id=ref.id)],
+        targets=[SuiteTarget(name="records")],
+    ))  # fmt: skip
+    arm = await evals.save_arm(alex, Arm(id="probe", label="Probe", kind="live",
+                                         live=LiveArm(backend="probe", model="none")))  # fmt: skip
+    runs = RunService(db_session_factory, settings, evals)
+    draft = RunDraft(suite=SuitePin(id="live", version=suite.version), arm_ids=[arm.id])
+    assert (await runs.estimate(alex, draft)).expected_usd == 0, "a probe run costs nothing"
+    run = await runs.start(alex, draft, cap_usd=0.01)
+    assert run.safety == "read_only", "runs default to read-only"
+    world = FakeWorld(db_session_factory, None, tmp_path)
+    async with eval_target.serve_http() as client:
+        relay = TargetRelay(db_session_factory, settings.evals.targets, http=client)
+        turns = ProbeTurns(relay)
+        item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, probe=turns), world,
+                                       targets=relay))  # fmt: skip
+    assert item and not isinstance(item, bool) and item.status == "done", item
+    calls = [(c.tool, c.origin, c.reason) for c in item.world_calls or []]
+    assert calls == [
+        ("initialize", "live", None),
+        ("notifications/initialized", "live", None),
+        ("tools/list", "live", None),
+        ("list_records", "live", None),
+        ("update_record", "denied", "read_only"),
+    ], calls
+    results = [e.result for e in (item.transcript and item.transcript.events) or []
+               if e.kind == "tool_result"]  # fmt: skip
+    assert [r and r.world_call for r in results] == [4, 5], "tool calls link to the wire log"
+    async with db_session_factory() as session:
+        row = await store.run_by_key(session, tenant_id=alex.tenant_id, key=run.id)
+        assert row is not None
+        listings = await eval_world.first_listings(session, run_id=row.id)
+    assert list(listings) == ["records"], "the run's first listing per target is found"

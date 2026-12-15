@@ -7,13 +7,18 @@ eval item (`X-Eval-Item` header or `DAIMON_EVAL_ITEM`) so tests see what reached
 from __future__ import annotations
 
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
+import httpx
+from daimon.testing.asgi import asgi_lifespan
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 
 CONFIRM_PATTERN = r'"confirm":\s*true'
+URL = "http://target.example/mcp"
 
 
 def build_server() -> FastMCP:
@@ -50,6 +55,14 @@ def build_server() -> FastMCP:
 
 def http_app() -> Starlette:
     return build_server().http_app(path="/mcp")
+
+
+@asynccontextmanager
+async def serve_http() -> AsyncIterator[httpx.AsyncClient]:
+    """A client that reaches a fresh server at `URL`, in process."""
+    app = http_app()
+    async with asgi_lifespan(app), httpx.AsyncClient(transport=httpx.ASGITransport(app)) as client:
+        yield client
 
 
 if __name__ == "__main__":
