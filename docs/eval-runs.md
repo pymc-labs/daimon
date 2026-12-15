@@ -36,6 +36,34 @@ then start one or more:
 daimon evals worker
 ```
 
+## Live targets
+
+A run reaches a live target only through its safety policy, set per run with `safety` in the
+draft or `--safety` on `runs start`:
+
+- `read_only` (the default) refuses any call to a tool that lacks `readOnlyHint: true`.
+- `draft_then_cancel` also allows writes, but refuses a call whose tool name and arguments match
+  the target's `confirm` pattern. A target without one cannot run it.
+
+A refused call returns an error result to the agent and is logged as denied with its reason.
+Cases that use a target run only on probe and CLI arms.
+
+A probe arm has no model and costs nothing. It sends `initialize` and `tools/list`, then the
+case's scripted `probe` calls, each made as a named participant. Use it in CI against a test
+server. A CLI arm runs Claude Code or Codex CLI in a sandbox with its own home directory. Its MCP
+configuration points at the target through the gateway, so the same wire log and policy apply.
+Set [`DAIMON_EVALS__CLI_IMAGE`](configuration.md#daimon_evals__cli_image) and the provider keys in
+[`DAIMON_EVALS__CLI_CONFIG`](configuration.md#daimon_evals__cli_config). A CLI arm costs like a
+live arm.
+
+A suite's context profiles place files in the workspace before an item runs, such as a bare
+workspace against one with local scripts the agent could use instead of the target. An arm picks
+one by `context_profile`.
+
+Personas map case participants to a target's auth profiles. A persona in the `removed` state
+stands for revoked access, and the reset command receives it so it can revoke the profile. A
+call it makes that succeeds is a failure.
+
 ## Scoring
 
 Deterministic checks (call and effect matching in `strict`, `unordered`, `subset` or
@@ -60,13 +88,41 @@ Name the judge models, or set a default panel in
 [`DAIMON_EVALS__JUDGE_MODELS`](configuration.md#daimon_evals__judge_models). A judge
 must have a known price and share no model or provider with an arm it judges.
 
-`GET /api/evals/runs/{id}/summary` gives pass rate, rubric score, cost, pass@k and
-pass^k per arm. Arms are compared on the same cases with a bootstrap interval that
+`GET /api/evals/runs/{id}/summary`, `daimon evals runs summary` and the MCP tool
+`eval_run_summary` give pass rate, rubric score, cost, pass@k and pass^k per arm. Each arm also
+gets item latency and, for live targets, call latency (p50 and p95), failure label counts and
+the writes, confirms and refusals of its calls.
+
+Arms are compared on the same cases with a bootstrap interval that
 resamples whole source threads and a non-inferiority check. Fewer than 10 threads give
 no verdict. The exact McNemar test runs only when no two cases share a thread.
 A recorded baseline has one answer per case, so its variance is unknown. Judges are
 checked against human scores with Cohen's kappa; below
 [`DAIMON_EVALS__KAPPA_WARN`](configuration.md#daimon_evals__kappa_warn) they are flagged.
+
+### Failure labels
+
+Deterministic labels flag how an item went wrong. Each is a failing `label/<name>` score that
+fails the item. A suite turns labels off in `defaults.labels.off`, and sets the thresholds below.
+
+- `off_mcp`: a shell or file call that bypasses the target, by `commands_deny` and
+  `commands_allow` patterns.
+- `wrong_tool`: a target call that matches no expected call.
+- `unauthorized_write`: a write or confirm the policy refused, or that no expected call allows.
+- `retry_loop`: `retry_errors` errors in a row from one tool, or `retry_pages` paged calls.
+- `payload_overflow`: a reply over `payload_share` of `payload_cap_bytes`.
+- `auth_leak`: a secret in the reply, transcript, tool arguments or wire log.
+- `incomplete_answer`: no final reply, or a timeout or cap error. Probe arms are exempt.
+- `removed_access`: a call by a `removed` persona succeeded.
+
+A suite adds its own labels with `custom` rules: call patterns, a text pattern, or both.
+
+### Contract check
+
+The summary compares each target's live `tools/list` with the copy saved in the suite's
+`targets`. It reports tools added, removed or changed (schema or annotations), tools the saved
+copy marks read-only but the target does not, and tools with no read-only annotation, which a
+`read_only` run refuses. It also returns the live listing to paste in as the saved copy.
 
 ## Review
 
@@ -87,3 +143,17 @@ daimon evals review queues
 daimon evals review next RUN_ID~QUEUE_ID
 daimon evals review submit TASK_ID scores.json
 ```
+
+A blind export hands the items to a reader outside the deployment. Owners and admins export it
+with the key kept apart:
+
+```bash
+daimon evals runs blind-export RUN_ID --out items.zip --key key.json
+```
+
+The export holds each finished item and its case with no arm, model, cost or wire log. The key
+names each label's arm and each opaque id's item, and is recomputed on request, so nothing new is
+stored. The MCP tool `eval_run_blind_export` returns a short-lived download link and the key.
+<!-- knowledge: web -->
+The web app downloads both from a run's page.
+<!-- /knowledge -->
