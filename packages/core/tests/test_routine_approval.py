@@ -274,7 +274,7 @@ async def test_an_edit_in_flight_when_the_lookup_starts_is_waited_for_and_counts
                 await _edit(editor, routine.id)
                 editor_pid = await editor.scalar(text("SELECT pg_backend_pid()"))
                 asking = asyncio.ensure_future(ask(_call()))
-                await _until_waiting_on(sessions, editor_pid)
+                await _until_waiting_on(sessions, editor_pid, asking)
                 await editor.commit()
             assert await asking is False
     finally:
@@ -306,20 +306,25 @@ async def _while_the_lookup_holds_the_routine(
     return found
 
 
-async def _until_waiting_on(sessions: async_sessionmaker[AsyncSession], pid: object) -> None:
-    """Return once another backend waits for `pid`'s lock (no fixed wait: it polls)."""
-    async with sessions() as watcher:
-        for _ in range(500):
+async def _until_waiting_on(
+    sessions: async_sessionmaker[AsyncSession], pid: object, asking: asyncio.Future[bool]
+) -> None:
+    """Return once another backend waits for `pid`'s lock. Each look is a transaction of its
+    own: Postgres keeps one picture of `pg_stat_activity` for a whole transaction, so a
+    lookup whose connection opened after the first look would never show in it. No count of
+    tries: it looks until the lookup ends, and a lookup that ends first did not wait."""
+    while not asking.done():
+        async with sessions() as watcher:
             waiting = await watcher.scalar(
                 text(
                     "SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"
                 ),
                 {"pid": pid},
             )
-            if waiting:
-                return
-            await asyncio.sleep(0.005)
-    raise AssertionError("the lookup never waited for the edit")
+        if waiting:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError(f"the lookup ended without waiting for the edit: {asking.result()!r}")
 
 
 async def test_a_fire_keeps_the_claimed_routine_s_revision_on_its_grant(
