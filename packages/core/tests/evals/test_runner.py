@@ -45,6 +45,7 @@ from daimon.core.evals.format import (
     Usage,
     to_document,
 )
+from daimon.core.evals.runner.cli import CliTurns, parse_claude_code, parse_codex
 from daimon.core.evals.runner.gemini import GeminiArms
 from daimon.core.evals.runner.harness import HarnessArms
 from daimon.core.evals.runner.item import ItemDeps, TurnRequest, link_world_calls
@@ -67,7 +68,7 @@ from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.evals.world.relay import TargetRelay
 from daimon.core.host_calls import WAKE_SEED
 from daimon.core.output_delivery import DeliverableFile
-from daimon.core.stores import eval_world, host_call_cards, identity
+from daimon.core.stores import eval_world, host_call_cards, identity, usage_events
 from daimon.core.stores import evals as store
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
 from daimon.testing import eval_target
@@ -1045,3 +1046,115 @@ async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_rea
         assert row is not None
         listings = await eval_world.first_listings(session, run_id=row.id)
     assert list(listings) == ["records"], "the run's first listing per target is found"
+
+
+#: Recorded shapes of `claude -p --output-format stream-json --verbose` (pinned version).
+CLAUDE_JSONL = "\n".join(json.dumps(e) for e in [
+    {"type": "system", "subtype": "init", "session_id": "sess-1", "model": DEFAULT_MODEL_ID,
+     "mcp_servers": [{"name": "records", "status": "connected"}]},
+    {"type": "assistant", "session_id": "sess-1", "message": {"id": "msg_1", "content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "mcp__records__list_records", "input": {}}]}},
+    {"type": "user", "session_id": "sess-1", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1",
+         "content": [{"type": "text", "text": "r1: draft"}]}]}},
+    {"type": "assistant", "session_id": "sess-1", "message": {"id": "msg_2", "content": [
+        {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "ls x"}}]}},
+    {"type": "user", "session_id": "sess-1", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "toolu_2", "content": "ls: x: no such file",
+         "is_error": True}]}},
+    {"type": "assistant", "session_id": "sess-1", "message": {"id": "msg_3", "content": [
+        {"type": "text", "text": "Record r1 is a draft."}]}},
+    {"type": "result", "subtype": "success", "is_error": False, "result": "Record r1 is a draft.",
+     "session_id": "sess-1", "usage": {"input_tokens": 30, "output_tokens": 60},
+     "modelUsage": {DEFAULT_MODEL_ID: {"inputTokens": 30, "outputTokens": 60,
+                                       "cacheReadInputTokens": 4000,
+                                       "cacheCreationInputTokens": 2000, "costUSD": 0.01}}},
+])  # fmt: skip
+#: Recorded shapes of `codex exec --json` (the image's codex).
+CODEX_JSONL = "\n".join(json.dumps(e) for e in [
+    {"type": "thread.started", "thread_id": "thread-1"},
+    {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "item_0", "type": "reasoning", "text": "Listing"}},
+    {"type": "item.started", "item": {"id": "item_1", "type": "mcp_tool_call", "server": "records",
+                                      "tool": "list_records", "arguments": {},
+                                      "status": "in_progress"}},
+    {"type": "item.completed", "item": {
+        "id": "item_1", "type": "mcp_tool_call", "server": "records", "tool": "list_records",
+        "arguments": {}, "result": {"content": [{"type": "text", "text": "r1: draft"}],
+                                    "structured_content": None},
+        "error": None, "status": "completed"}},
+    {"type": "item.completed", "item": {
+        "id": "item_2", "type": "command_execution", "command": "bash -lc 'cat notes.txt'",
+        "aggregated_output": "", "exit_code": 1, "status": "failed"}},
+    {"type": "item.completed", "item": {"id": "item_3", "type": "agent_message",
+                                        "text": "Record r1 is a draft."}},
+    {"type": "turn.completed", "usage": {"input_tokens": 5000, "cached_input_tokens": 4000,
+                                         "output_tokens": 70}},
+])  # fmt: skip
+
+
+def _calls(state: TurnState) -> list[tuple[str, str | None, str, bool]]:
+    return [(b.name, b.mcp_server_name, b.status, b.is_error) for b in state.content
+            if isinstance(b, ToolUseBlock)]  # fmt: skip
+
+
+def test_cli_claude_code_jsonl_when_parsed_then_tools_session_and_usage_by_model() -> None:
+    turn = parse_claude_code(CLAUDE_JSONL, "unused")
+    assert turn.error is None and turn.session == "sess-1", "a finished turn and its session"
+    assert _calls(turn.state) == [
+        ("list_records", "records", "complete", False),
+        ("Bash", None, "failed", True),
+    ], "mcp and builtin tools"
+    assert turn.state.content[-1] == TextBlock("text", "Record r1 is a draft."), "the reply"
+    (use,) = turn.usage
+    assert (use.model, use.input_tokens, use.cache_read_tokens, use.cache_write_tokens) == (
+        DEFAULT_MODEL_ID, 30, 4000, 2000), "usage by the model that used it"  # fmt: skip
+    assert parse_claude_code(CLAUDE_JSONL.rsplit("\n", 1)[0], "m").error, "no result: failed"
+
+
+def test_cli_codex_jsonl_when_parsed_then_tools_thread_and_uncached_usage() -> None:
+    turn = parse_codex(CODEX_JSONL, "codex-model")
+    assert turn.error is None and turn.session == "thread-1", "a finished turn and its thread"
+    assert _calls(turn.state) == [
+        ("list_records", "records", "complete", False),
+        ("shell", None, "failed", True),
+    ], "mcp and shell calls"
+    (use,) = turn.usage
+    assert (use.model, use.input_tokens, use.cache_read_tokens) == ("codex-model", 1000, 4000)
+    failed = parse_codex('{"type":"turn.failed","error":{"message":"quota"}}', "m")
+    assert failed.error == "quota", "a failed turn names its error"
+
+
+async def test_cli_arm_when_item_runs_then_pod_turn_transcript_and_metered_usage(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    live = LiveArm(backend="claude_code", model=DEFAULT_MODEL_ID)
+    await _start(db_session, db_session_factory, repeats=1, live=live)
+    posted: list[JsonObject] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"].startswith("Bearer "), "the item's token"
+        posted.append(json.loads(request.content))
+        return httpx.Response(200, json={"exit_code": 0, "stdout": CLAUDE_JSONL})
+
+    world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods(address="10.0.0.5")
+    settings = PodSettings(runtime=pods, image="cli@sha256:0", ca=fixture_ca(),
+                           world_url="http://world", environment_id="unused")  # fmt: skip
+    turns = CliTurns(db_session_factory, world, settings, {"ANTHROPIC_API_KEY": "sk"},
+                     lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)))  # fmt: skip
+    item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, cli=turns), world))
+    assert item and not isinstance(item, bool) and item.status == "done", item
+    (spec,) = pods.started
+    assert (spec.executor, spec.control_plane) == ("cli", frozenset({"api.anthropic.com"}))
+    assert spec.executor_config["ANTHROPIC_API_KEY"] == "sk", "the CLI's key, in its env only"
+    assert pods.stopped == ["pod-1"] and posted[0]["session"] is None, "one fresh session"
+    tools = [(e.tool.name, e.tool.server) for e in (item.transcript and item.transcript.events)
+             or [] if e.tool]  # fmt: skip
+    assert tools == [("list_records", "records"), ("Bash", None)], tools
+    async with db_session_factory() as session:
+        billed = await usage_events.cost_for_session(
+            session, tenant_id=await eval_tenant(db_session_factory),
+            session_id=f"eval-cli:{spec.item.id}",
+        )  # fmt: skip
+    assert item.usage and item.usage.cache_write_tokens == 2000, "the CLI's tokens are the item's"
+    assert billed > 0 and item.usage.cost_usd == pytest.approx(billed), "metered once, same cost"
