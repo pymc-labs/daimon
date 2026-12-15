@@ -884,6 +884,7 @@ gemini = [
 [package.dev-dependencies]
 dev = [
     { name = "aioresponses" },
+    { name = "daimon-door" },
     { name = "daimon-testing" },
     { name = "fastmcp" },
     { name = "google-api-core" },
@@ -927,6 +928,7 @@ provides-extras = ["billing", "gemini"]
 [package.metadata.requires-dev]
 dev = [
     { name = "aioresponses", specifier = ">=0.7.9" },
+    { name = "daimon-door", editable = "packages/door" },
     { name = "daimon-testing", editable = "packages/testing" },
     { name = "fastmcp", specifier = ">=3.2.4" },
     { name = "google-api-core", specifier = "<2.30" },
@@ -1312,7 +1314,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pyjwt", extras = ["crypto"], specifier = ">=2.10" }]
+requires-dist = [{ name = "pyjwt", extras = ["crypto"], specifier = ">=2.10.1" }]
 
 [[package]]
 name = "daimon-harness"
@@ -1410,7 +1412,6 @@ dependencies = [
     { name = "anthropic" },
     { name = "asyncpg" },
     { name = "daimon-core" },
-    { name = "daimon-door" },
     { name = "httpx" },
     { name = "hypothesis" },
     { name = "pytest" },
@@ -1424,7 +1425,6 @@ requires-dist = [
     { name = "anthropic", specifier = ">=0.117" },
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "daimon-core", editable = "packages/core" },
-    { name = "daimon-door", editable = "packages/door" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "hypothesis", specifier = ">=6.150,<7" },
     { name = "pytest", specifier = ">=8.0" },

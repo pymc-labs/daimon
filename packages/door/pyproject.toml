@@ -6,8 +6,8 @@ requires-python = ">=3.12"
 license = "MIT"
 authors = [{ name = "PyMC Labs" }]
 # The token library with the Ed25519 support it needs, and nothing else: a company's own server
-# installs this. 2.10 is the first release that checks `sub` and `jti` are strings.
-dependencies = ["pyjwt[crypto]>=2.10"]
+# installs this. 2.10.1 compares the issuer whole (2.10.0 accepted a substring, CVE-2024-53861).
+dependencies = ["pyjwt[crypto]>=2.10.1"]
 
 [project.urls]
 Repository = "https://github.com/pymc-labs/daimon"
