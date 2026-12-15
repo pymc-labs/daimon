@@ -17,6 +17,7 @@ import discord
 from daimon.adapters.discord.billing_panel.panel import BillingPanelView
 from daimon.adapters.discord.commands.billing import BillingCog
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -157,7 +158,6 @@ async def test_billing_command_answers_after_a_database_read_error(
     interaction.response.defer.assert_awaited_once()
     # The deferred "thinking" reply gets an answer instead of hanging.
     interaction.followup.send.assert_awaited_once()
-    assert (
-        "Something went wrong on our side."
-        in interaction.followup.send.await_args.kwargs["embed"].description
+    assert "Something went wrong on our side." in "\n".join(
+        component_text(interaction.followup.send.await_args.kwargs["view"].to_components())
     )

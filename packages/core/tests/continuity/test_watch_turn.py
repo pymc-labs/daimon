@@ -836,6 +836,7 @@ async def test_dm_watch_turn_runs_under_watch_posture_not_routine_posture(
     assert (done.text, done.session_id) == (answer, "sess_dm"), (
         "the turn should return its reply and session"
     )
+    assert done.state is run.return_value.state, "and its tool calls"
     kwargs = run.await_args.kwargs
     assert kwargs["watch_row"] is row and kwargs["attended"] is False
 

@@ -25,9 +25,17 @@ from daimon.core.defaults.metadata import (
     strip_tenant_prefix,
     tenant_scoped_display_title,
 )
+from daimon.core.reader_agent import refuse_reader_name
 from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from_upload
 from daimon.core.skills.latest_versions import LATEST_VERSIONS
-from daimon.core.skills.service import AddedSkill, StoredSkillUpload, UploadedSkill, add_skill
+from daimon.core.skills.service import (
+    AddedSkill,
+    SkillHolder,
+    StoredSkillUpload,
+    UploadedSkill,
+    add_skill,
+    refuse_shared_skill,
+)
 from daimon.core.stores.neutral_catalog import (
     AgentRevision,
     CatalogConflict,
@@ -343,6 +351,13 @@ class NeutralResourceHost:
         await recheck(source.agent)
         if await self.find(new_name) is not None:
             raise SkillIngestError(f"An agent named {new_name} already exists. Pick another name.")
+        refuse_reader_name(
+            new_name,
+            (
+                (row.agent.spec.metadata or {}).get(MA_METADATA_KEY_NAME, row.agent.spec.name)
+                for row in await self.agents()
+            ),
+        )
         metadata = build_metadata(
             tenant_id=uuid.UUID(self.scope.tenant_id),
             account_id=uuid.UUID(self.scope.account_id),
@@ -567,15 +582,21 @@ class _NeutralSkillAddHost:
         await self._recheck(agent)
 
     async def refuse_shared(self, agent: Agent, name: str, skill_id: str) -> None:
-        if any(
-            other.catalog_id != self.catalog_id
-            and any(pin.id == skill_id for pin in other.agent.spec.skills or ())
-            for other in await self.host.agents()
-        ):
-            raise SkillIngestError(
-                f"'{name}' on {self.agent_name} is also attached to another agent. "
-                "Add this under a new name."
-            )
+        await refuse_shared_skill(
+            agent=SkillHolder(agent.ref.id, agent.spec.name, agent.spec.metadata or {}),
+            agent_name=self.agent_name,
+            name=name,
+            others=[
+                SkillHolder(
+                    other.agent.ref.id, other.agent.spec.name, other.agent.spec.metadata or {}
+                )
+                for other in await self.host.agents()
+                if other.catalog_id != self.catalog_id
+                and any(pin.id == skill_id for pin in other.agent.spec.skills or ())
+            ],
+            # Report readers are made on Managed Agents only, so no holder here is one.
+            readers=None,
+        )
 
     async def create_skill(self, bundle: SkillBundle) -> UploadedSkill:
         native = await self.host.backend.skills.create(

@@ -112,6 +112,17 @@ class AnthropicSettings(BaseModel):
             "'Run on OpenAI'), in which case leave it unset."
         ),
     )
+    legacy_api_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "API key of the Anthropic workspace this deployment used before moving to the "
+            "current one. Sessions stay in the workspace that created them, so after a move "
+            "the current key cannot find older sessions. When set, this key is used only for "
+            "a session or session file the current key cannot find: to read its conversation "
+            "for a successor session, settle its usage, and delete it. Unset after the old "
+            "sessions are gone."
+        ),
+    )
     base_url: HttpUrl = Field(
         default=HttpUrl("https://api.anthropic.com"),
         description=(
@@ -560,7 +571,7 @@ class ProgressPlansSettings(BaseModel):
     """
 
     mode: CascadeMode = Field(
-        default=CascadeMode.OFF,
+        default=CascadeMode.ON,
         description=(
             "Deprecated: use DAIMON_FEATURES__PROGRESS_PLANS. "
             'Deployment default for progress plans on the "Working on it…" card (Discord, '
@@ -1067,13 +1078,22 @@ def origin_of(url: str) -> str:
 
 WebProvider = Literal["discord", "slack", "microsoft"]
 WebModuleKey = Literal[
-    "chat", "agents", "channels", "routines", "credits", "integrations", "admin", "evals"
+    "chat",
+    "agents",
+    "channels",
+    "routines",
+    "workflows",
+    "credits",
+    "integrations",
+    "admin",
+    "evals",
 ]
 _WEB_MODULES: tuple[WebModuleKey, ...] = (
     "chat",
     "agents",
     "channels",
     "routines",
+    "workflows",
     "credits",
     "integrations",
     "admin",
@@ -1171,8 +1191,8 @@ class WebSettings(BaseModel):
         default=_WEB_MODULES,
         description=(
             "Sections of the web app that are on, comma-separated: "
-            "chat, agents, channels, routines, credits, integrations, admin. Add evals to "
-            "offer the evals pages."
+            "chat, agents, channels, routines, workflows, credits, integrations, admin. "
+            "Add evals to offer the evals pages."
         ),
     )
     nodes: WebNodesSettings = Field(
@@ -2373,6 +2393,12 @@ class SignedIdentityServer(BaseModel):
     # server then reads for the owner with nobody watching, from a stored prompt the
     # model or an admin may have written. Off by default; needs routine_claims.
     dm_routine_claims: bool = False
+    # Sign an agent-chat turn a person drives signed in to the hub with that person and
+    # `chat: agent`, with no channel or message, only on a session with no channel stamp
+    # (`daimon.adapters.mcp.identity_relay`). The server then reads as that person on
+    # Daimon's word, with no message to check. Off by default: a server that does not know
+    # the claim reads such a call as an unverified person's.
+    agent_chat_claims: bool = False
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2384,6 +2410,8 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("routine_claims needs a signed server")
         if self.wake_claims and self.auth != "signed":
             raise ValueError("wake_claims needs a signed server")
+        if self.agent_chat_claims and self.auth != "signed":
+            raise ValueError("agent_chat_claims needs a signed server")
         if self.dm_routine_claims and not self.routine_claims:
             raise ValueError("dm_routine_claims needs routine_claims")
         return self
@@ -2469,6 +2497,10 @@ class McpIdentitySettings(BaseModel):
             'requester_kind "agent_chat": a turn a person started through the MCP hub, '
             "signed in with their platform login, then names that person with no place. "
             "Turns started with an agent, coding or CLI key name nobody. "
+            "Set agent_chat_claims to true for a signed server that accepts the chat claim: "
+            'such a turn is then signed with that person and chat "agent", with no channel '
+            "or message, unless its conversation carries a channel. The server reads as that "
+            "person on Daimon's sign-in alone. "
             "Set routine_claims to true for a signed server that accepts the routine claim: "
             "a routine run that posts to a Discord room then names its routine, that room "
             "and the room's kind, and no person. "
@@ -2573,9 +2605,23 @@ class McpIdentitySettings(BaseModel):
         return any(server.dm_routine_claims for server in self.servers)
 
     @property
+    def names_dm_watch_report(self) -> bool:
+        """Whether any server is sent a DM watch report's claims: one with both
+        `dm_routine_claims` and `wake_claims`."""
+        return any(server.dm_routine_claims and server.wake_claims for server in self.servers)
+
+    @property
     def names_agent_chat_requester(self) -> bool:
-        """Whether any server is sent the person behind an agent-chat turn."""
-        return any(server.agent_chat_requester for server in self.servers)
+        """Whether any server is sent the person behind an agent-chat turn, stamped
+        (`agent_chat_requester`) or signed (`agent_chat_claims`)."""
+        return any(
+            server.agent_chat_requester or server.agent_chat_claims for server in self.servers
+        )
+
+    @property
+    def signs_agent_chats(self) -> bool:
+        """Whether any server is signed the person behind an agent-chat turn."""
+        return any(server.agent_chat_claims for server in self.servers)
 
     @property
     def needs_signing_key(self) -> bool:
@@ -3170,6 +3216,46 @@ class LongJobsSettings(BaseModel):
     )
 
 
+class WorkflowsSettings(BaseModel):
+    """Operator ceilings for workflows; a workflow's spec and the workspace only lower them."""
+
+    max_concurrent_steps: int = Field(
+        default=20, gt=0, description="Most workflow steps running at once on this deployment."
+    )
+    per_tenant_agent_steps: int = Field(
+        default=5, gt=0, description="Most agent steps running at once in one workspace."
+    )
+    per_owner_agent_steps: int = Field(
+        default=3, gt=0, description="Most agent steps running at once for one run-as person."
+    )
+    max_active_runs: int = Field(
+        default=10, gt=0, description="Most runs of one workflow active at once; others queue."
+    )
+    max_deadline_days: int = Field(
+        default=90, gt=0, description="Longest deadline a workflow run may set, in days."
+    )
+    max_steps: int = Field(default=500, gt=0, description="Most steps one workflow run may take.")
+    max_items: int = Field(default=200, gt=0, description="Most items one For each step may take.")
+    max_run_budget_usd: Decimal = Field(
+        default=Decimal("50"),
+        gt=0,
+        allow_inf_nan=False,
+        description="Most one workflow run may spend in USD, even with an admin's approval.",
+    )
+    webhook_per_minute: int = Field(
+        default=60, gt=0, description="Webhook calls one workflow trigger accepts a minute."
+    )
+    webhook_tenant_per_minute: int = Field(
+        default=600, gt=0, description="Webhook calls one workspace's workflows accept a minute."
+    )
+    webhook_max_body_bytes: int = Field(
+        default=1 << 20, gt=0, description="Largest webhook body a workflow trigger accepts."
+    )
+    payload_retention_days: int = Field(
+        default=7, ge=1, description="Days a workflow trigger's received payloads are kept."
+    )
+
+
 class MonitoringSettings(BaseModel):
     retention_days: int = Field(
         default=90,
@@ -3292,8 +3378,10 @@ class RetentionSettings(BaseModel):
         default=90,
         ge=0,
         description=(
-            "Days to keep security audit events, secret share records past their expiry and "
-            "the record of messages the agent posted. "
+            "Days to keep security audit events, secret share records past their expiry, "
+            "the record of messages the agent posted and the record of files it delivered. "
+            "An older file version kept for its Get version button stays until the tenant "
+            "is deleted. "
             "The scheduler deletes older ones; `daimon audit prune` does the same for one "
             "tenant's audit events. Privacy erasure and tenant deletion still apply when this is 0."
         ),
@@ -3344,13 +3432,70 @@ class RetentionSettings(BaseModel):
     )
 
 
+class HistorySyncSettings(BaseModel):
+    """The history copy worker (`python -m daimon.adapters.history_sync`). It copies a
+    workspace's chat into Daimon's own history store while `spaces` or `history_search` is
+    Report only or On, and copies nothing otherwise."""
+
+    database_url: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Postgres connection string for the worker's own login (`sync_writer`), which may "
+            "run only the history store's write functions. Unset, the worker copies nothing "
+            "and logs `history_sync.off` once."
+        ),
+    )
+    pass_interval_s: float = Field(
+        default=600.0,
+        gt=0,
+        description=(
+            "Seconds between the end of one copy pass and the start of the next. Keep it well "
+            "under two hours: a room's copy is hidden when its last complete pass is older."
+        ),
+    )
+    room_pages_per_pass: int = Field(
+        default=20,
+        ge=1,
+        description=(
+            "Most pages of 100 messages one pass reads from one room or thread. The rest waits "
+            "for the next pass, and the room's pass is recorded as incomplete."
+        ),
+    )
+    workspace_pages_per_pass: int = Field(
+        default=200,
+        ge=1,
+        description=(
+            "Most pages of 100 messages one pass reads from one workspace, so a large backfill "
+            "never holds up the others. The next pass starts where this one stopped."
+        ),
+    )
+    health_port: int = Field(
+        default=8084, description="Port of the worker's liveness responder (`/healthz`)."
+    )
+
+    @field_validator("database_url")
+    @classmethod
+    def _postgres_url(cls, value: SecretStr | None) -> SecretStr | None:
+        """A Postgres URL, checked without the value in the error: it holds a password."""
+        if value is not None and not value.get_secret_value().startswith(
+            ("postgresql://", "postgresql+asyncpg://", "postgres://")
+        ):
+            raise ValueError("must be a postgresql:// or postgresql+asyncpg:// URL")
+        return value
+
+
 class Settings(BaseSettings):
     compute: ComputeSettings = Field(default_factory=ComputeSettings)
     evals: EvalsSettings = Field(default_factory=EvalsSettings)
     long_jobs: LongJobsSettings = Field(default_factory=LongJobsSettings)
+    workflows: WorkflowsSettings = Field(
+        default_factory=WorkflowsSettings,
+        description="Workflow ceilings and webhook limits. See WorkflowsSettings.",
+    )
     monitoring: MonitoringSettings = Field(default_factory=MonitoringSettings)
     ops_events: OpsEventsSettings = Field(default_factory=OpsEventsSettings)
     retention: RetentionSettings = Field(default_factory=RetentionSettings)
+    history_sync: HistorySyncSettings = Field(default_factory=HistorySyncSettings)
     security_audit_retention_days: int | None = Field(
         default=None,
         ge=0,
@@ -3369,7 +3514,7 @@ class Settings(BaseSettings):
             "mentioning only the requester "
             "on Discord and Slack. On Teams it closes the status card and posts the answer "
             "fresh, mentioning the requester in channels (Teams bots cannot react). "
-            "Missing/false preserves in-place delivery. "
+            "Missing/true pings; false preserves in-place delivery. "
             "Configure DAIMON_COMPLETION_PINGS as a JSON object."
         ),
     )
@@ -3465,6 +3610,18 @@ class Settings(BaseSettings):
     credentials: CredentialsSettings = Field(default_factory=CredentialsSettings)
     selfhosted: SelfHostedSettings = Field(default_factory=SelfHostedSettings)
     gemini: GeminiSettings = Field(default_factory=GeminiSettings)
+    channel_openai_project: str | None = Field(
+        default=None,
+        pattern=r"^\S+$",
+        description=(
+            "OpenAI project id (proj_...) that DAIMON_CHANNEL_OPENAI_KEY belongs to. When set, "
+            "side calls and the GPT turns of workspaces without a runtime-file row name this "
+            "project (the OpenAI-Project header), so a key from another project is refused; "
+            "those workspaces get their GPT environment in it, and their open GPT threads "
+            "continue in a fresh session there. Runtime-file rows keep their own project. "
+            "Unset, calls go to the key's default project, as before."
+        ),
+    )
     notebook: NotebookSettings = Field(default_factory=NotebookSettings)
     report_host: ReportHostSettings = Field(default_factory=ReportHostSettings)
     sentry: SentrySettings = Field(default_factory=SentrySettings)
@@ -3551,6 +3708,12 @@ class Settings(BaseSettings):
     @classmethod
     def _features_are_registered(cls, value: dict[str, str]) -> dict[str, str]:
         return _registered_features(value)
+
+    @field_validator("channel_openai_project", mode="before")
+    @classmethod
+    def _blank_openai_project_is_unset(cls, value: object) -> object:
+        # An empty value is how compose passes an unset variable: unset, not a project.
+        return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="before")
     @classmethod

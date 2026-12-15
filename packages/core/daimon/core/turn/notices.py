@@ -252,6 +252,11 @@ _REFUSALS: dict[AdmissionDenialReason, _Copy] = {
         "It resets at midnight UTC; use another provider until then.",
     ),
 }
+# A failed preparation shown without a reference never asks the person to give one.
+_PREPARATION_FAILED_UNREFERENCED = _Copy(
+    "Daimon couldn't get {agent_mid} ready on {provider}.",
+    "Try again; if it keeps happening, tell {who}.",
+)
 # A provider refusal names its real cause and the chat words that fix it.
 _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
     "channel_pin": _Copy(
@@ -272,13 +277,13 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
     ),
     # Nothing is missing (a blip, or a change mid-read): the same message works shortly.
     "preparation_busy": _Copy(
-        "Daimon couldn't get {agent} ready on {provider} just now.",
+        "Daimon couldn't get {agent_mid} ready on {provider} just now.",
         "Try again in a minute.",
     ),
     # The cause is unknown, so never claim the provider isn't set up.
     "preparation_failed": _Copy(
-        "Daimon couldn't get {agent} ready on {provider}.",
-        "Try again; if it keeps happening, give {who} the reference.",
+        "Daimon couldn't get {agent_mid} ready on {provider}.",
+        "Try again; if it keeps happening, give {who} the reference below.",
     ),
     "channel_row_missing": _Copy(
         "This channel is pinned to {provider}, which isn't set up for it yet.",
@@ -406,19 +411,24 @@ def admission_refusal_text(
     in_dm: bool = False,
     cause: BackendRefusalCause | None = None,
     provider: str | None = None,
+    request_id: str | None = None,
 ) -> str:
-    """Two approved lines for an admission refusal, as one text."""
-    return "\n\n".join(
-        admission_refusal_lines(
-            reason,
-            nouns,
-            bot_name=bot_name,
-            agent_name=agent_name,
-            in_dm=in_dm,
-            cause=cause,
-            provider=provider,
-        )
+    """Two approved lines for an admission refusal, as one text.
+
+    `request_id` adds a `Ref` line (its last six characters) that a person can quote
+    to an admin, who finds the refusal's log lines by it."""
+    lines = admission_refusal_lines(
+        reason,
+        nouns,
+        bot_name=bot_name,
+        agent_name=agent_name,
+        in_dm=in_dm,
+        cause=cause,
+        provider=provider,
+        referenced=request_id is not None,
     )
+    ref = (f"Ref {short_ref(request_id)}",) if request_id is not None else ()
+    return "\n\n".join((*lines, *ref))
 
 
 def admission_refusal_lines(
@@ -430,16 +440,21 @@ def admission_refusal_lines(
     in_dm: bool = False,
     cause: BackendRefusalCause | None = None,
     provider: str | None = None,
+    referenced: bool = False,
 ) -> tuple[str, str]:
     """The two approved lines for an admission refusal: what happened, what to do.
 
     `bot_name` remains accepted for adapter callers; a pinned agent's name
     must come from `agent_name`, not the deployment bot's display name.
     A `backend_unsupported` refusal with a `cause` names it and its fix.
+    `referenced` says a `Ref` line is shown with these lines; without one, no
+    line asks the person to pass a reference on.
     """
     copy = (_DM_REFUSALS.get(reason) if in_dm else None) or _REFUSALS[reason]
     if reason == "backend_unsupported" and cause is not None:
         copy = _BACKEND_REFUSALS[cause]
+        if cause == "preparation_failed" and not referenced:
+            copy = _PREPARATION_FAILED_UNREFERENCED
     elif reason == "balance_depleted" and cause == "no_credit_yet":
         copy = _NO_CREDIT_YET
     agent = agent_name or "This agent"

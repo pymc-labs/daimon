@@ -404,8 +404,8 @@ async def test_the_admin_card_names_top_spenders_and_channels(
         await platform_names.settle()
 
     assert "1. Maya \\\\*Chen\\\\*  $" in admin, "a roster name, its markdown escaped"
-    assert "2. Priya N.  $" in admin, "someone who left shows the name stored for them"
-    assert "3. Name unavailable  $" in admin, "someone never named to us"
+    assert "2. Priya N.  <$0.01" in admin, "someone who left shows the name stored for them"
+    assert "3. Name unavailable  <$0.01" in admin, "someone never named to us"
     assert "User " not in admin
     assert "<at>" not in admin and '"mention"' not in admin, "a name is never a mention"
     for label in ("General  $", "Research  $", "Old  $"):

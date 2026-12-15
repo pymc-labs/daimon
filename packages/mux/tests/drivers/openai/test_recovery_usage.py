@@ -653,6 +653,24 @@ async def test_reconcile_turn_when_the_terminal_has_no_top_level_usage_then_take
 
 
 @pytest.mark.asyncio
+async def test_retained_turn_leaves_unknown_usage_for_reread_and_preserves_a_final_meter(
+    driver: OpenAIDriver, transport: FakeTransport
+) -> None:
+    (pending,) = await driver.usage.retained_turn(SCOPE, REF, "root")
+    assert pending.completeness == "unknown" and not pending.final
+    assert pending.input_tokens is None and not transport.calls
+
+    transport.responses["GET", _ROOT] = {**turn(), "usage": _usage()}
+    transport.responses["GET", _ROOT + "/items"] = page(_search("a"))
+    (final,) = await driver.usage.reconcile_turn(SCOPE, REF, "root")
+    assert final.revision == pending.revision + 1 and final.final
+    assert final.web_searches == 1
+    (retained,) = await driver.usage.retained_turn(SCOPE, REF, "root")
+    assert retained == final.model_copy(update={"observed_at": retained.observed_at})
+    assert _root_reads(transport) == 1
+
+
+@pytest.mark.asyncio
 async def test_reconcile_turn_when_an_ended_turn_lacks_usage_then_reads_it_once(
     driver: OpenAIDriver, transport: FakeTransport
 ) -> None:

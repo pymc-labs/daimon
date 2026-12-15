@@ -6,14 +6,36 @@ from dataclasses import dataclass
 from email import policy
 from email.message import Message
 from email.parser import BytesParser
-from email.utils import getaddresses
+from email.utils import getaddresses, parseaddr
 from typing import cast
+
+#: Senders of the mail provider's own notices about the mailbox's account: security alerts,
+#: recovery and sign-in changes. A person must see such mail, whatever the model decides.
+_PROVIDER_ACCOUNT_DOMAINS = frozenset({"accounts.google.com"})
+_PROVIDER_ACCOUNT_SENDERS = frozenset(
+    {"google-workspace-alerts-noreply@google.com", "workspace-noreply@google.com"}
+)
 
 
 @dataclass(frozen=True)
 class EmailEvidence:
     text: str
     recipients: frozenset[str]
+    #: The outer From display name and address, and the Subject, as the headers say.
+    sender_name: str = ""
+    sender_address: str = ""
+    subject: str = ""
+
+
+def is_provider_account_notice(sender_address: str) -> bool:
+    """Whether mail from `sender_address` is the provider's notice about the account itself.
+
+    A narrow sender rule, not a spam filter. A forged sender only sends the mail to a person.
+    """
+    address = sender_address.strip().casefold()
+    return address in _PROVIDER_ACCOUNT_SENDERS or (
+        address.rpartition("@")[2] in _PROVIDER_ACCOUNT_DOMAINS
+    )
 
 
 def decode_email(raw: str) -> EmailEvidence:
@@ -44,9 +66,11 @@ def decode_email(raw: str) -> EmailEvidence:
         if part.get_content_type() in ("text/plain", "text/html"):
             payload = part.get_payload(decode=True)
             if isinstance(payload, bytes):
-                parts.append(
-                    payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-                )
+                try:
+                    text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                except LookupError:  # a charset Python does not know: read it as UTF-8
+                    text = payload.decode("utf-8", errors="replace")
+                parts.append(text)
 
     collect(message)
     recipients = frozenset(
@@ -59,7 +83,14 @@ def decode_email(raw: str) -> EmailEvidence:
             ]
         )
     )
-    return EmailEvidence(text=headers + "\n\n" + "\n\n".join(parts), recipients=recipients)
+    sender_name, sender_address = parseaddr(str(message.get("From", "")))
+    return EmailEvidence(
+        text=headers + "\n\n" + "\n\n".join(parts),
+        recipients=recipients,
+        sender_name=" ".join(sender_name.split()),
+        sender_address=sender_address.casefold(),
+        subject=" ".join(str(message.get("Subject", "")).split()),
+    )
 
 
 def has_registration_request(content: str) -> bool:

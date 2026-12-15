@@ -73,6 +73,11 @@ class Wire:
         self.lose_post = False
         self.sparse_ack = False
         self.omit_empty_lists = False
+        # Ids whose next GET answers not found although Google holds them (a
+        # concurrent turn made the agent between this read and its create).
+        self.unseen_once: set[str] = set()
+        # A status every GET answers with instead of the agent, when set.
+        self.get_status: int | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -81,6 +86,9 @@ class Wire:
             id_ = body["id"]
             if not isinstance(id_, str):
                 raise ValueError("missing authored native identity")
+            if id_ in self.agents:
+                # Google holds one agent per id in a project (measured 2026-12-02).
+                return httpx.Response(409, json={"error": {"message": "already exists"}})
             self.agents[id_] = deepcopy(body)
             if self.lose_post:
                 self.lose_post = False
@@ -91,8 +99,11 @@ class Wire:
             return httpx.Response(200, json=response)
         if request.method == "GET" and request.url.path.startswith("/v1beta/agents/"):
             id_ = request.url.path.rsplit("/", 1)[-1]
+            if self.get_status is not None:
+                return httpx.Response(self.get_status, json={"error": {"message": "refused"}})
             body = self.agents.get(id_)
-            if body is None:
+            if body is None or id_ in self.unseen_once:
+                self.unseen_once.discard(id_)
                 return httpx.Response(404, json={"error": {"message": "not found"}})
             readback = {**deepcopy(body), **self.get_changes}
             if self.omit_empty_lists:

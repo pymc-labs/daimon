@@ -124,7 +124,7 @@ export type MonitoredConversation = {
   first_at: string
   last_at: string
 }
-/** One kept line: a question, the answer, a tool call with how it ended, or when the person was told. */
+/** One kept line: a question, the answer or a tool call with how it ended. `notice` comes only from rows kept while Daimon still told people. */
 export type MonitoredEvent = {
   id: string
   at: string

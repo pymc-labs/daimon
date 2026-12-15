@@ -1,0 +1,1 @@
+- **Upgrade and troubleshoot a Compose installation.** The operations guide explains how to keep the existing database, check migration results, read service health and find one service's logs.

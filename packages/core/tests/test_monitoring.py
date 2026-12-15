@@ -19,14 +19,12 @@ from daimon.core.features.service import FeatureActor, may_change
 from daimon.core.features.snapshot import CACHE
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.monitoring import (
-    MCP_NOTICE,
     capture_answer,
     capture_question,
     capture_tool_call,
     may_monitor,
-    mcp_notice_due,
     monitoring_state,
-    record_notice,
+    monitors_any,
 )
 from daimon.core.monitoring_sweep import sweep_monitored_events
 from daimon.core.privacy import collect_purge_preview
@@ -80,7 +78,6 @@ async def _ask(
     platform: MonitoredPlatform = "discord",
     conversation: str = "dm-1",
     turn_ref: str = "t1",
-    told: bool = False,
 ) -> bool:
     kept = await capture_question(
         sessions,
@@ -93,15 +90,7 @@ async def _ask(
         turn_ref=turn_ref,
         content=f"question {turn_ref}",
     )
-    if told and kept is not None and kept.notice is not None:
-        assert await record_notice(sessions, kept.subject, kept.notice, turn_ref=turn_ref)
     return kept is not None
-
-
-async def _tell_over_mcp(sessions: Sessions, tenant_id: uuid.UUID, account_id: uuid.UUID) -> None:
-    agent = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agt_a")
-    subject = store.MonitoredSubject(tenant_id, agent, "mcp", account_id, None)
-    assert await record_notice(sessions, subject, MCP_NOTICE)
 
 
 async def _tool(
@@ -199,7 +188,7 @@ async def test_back_on_at_the_workspace_starts_a_new_since(
     db_session: AsyncSession, db_session_factory: Sessions
 ) -> None:
     """Off at the workspace, then on again there: the agent row decides once more, but
-    `since` is the workspace's change, so people are told again."""
+    `since` is the workspace's change, so queued work carries on no question from before."""
     tenant = await make_tenant(db_session)
     agent_row = await _switch(db_session, tenant.id, "monitor_direct_messages", agent="agt_a")
 
@@ -273,10 +262,9 @@ async def test_a_tool_call_keeps_its_name_time_and_outcome_only(
     account = await make_account(db_session, tenant=tenant)
     await _switch(db_session, tenant.id, "monitor_mcp", agent="agt_a")
     at = datetime(2026, 11, 1, 9, 30, tzinfo=UTC)
-    await _tell_over_mcp(db_session_factory, tenant.id, account.id)
 
-    assert await _tool(db_session_factory, tenant.id, account.id, at=at), "kept once told"
-    [row] = [row for row in await _rows(db_session_factory, tenant.id) if row.kind == "tool"]
+    assert await _tool(db_session_factory, tenant.id, account.id, at=at), "the first call is kept"
+    [row] = await _rows(db_session_factory, tenant.id)
     assert (row.kind, row.tool_name, row.outcome, row.created_at) == (
         "tool",
         "notion_search",
@@ -315,23 +303,40 @@ async def test_may_monitor_holds_its_answer_until_a_feature_changes(
     )
 
 
-async def test_a_tool_call_is_kept_only_once_the_person_was_told(
+async def test_a_tool_call_is_kept_only_while_monitor_mcp_is_on(
     db_session: AsyncSession, db_session_factory: Sessions
 ) -> None:
-    """Until a notice row since the switch on, the call's result must carry the notice."""
+    """From the person's first call after the switch on to the switch off, never around it;
+    a direct-message switch keeps no tool call."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
+    await _switch(db_session, tenant.id, "monitor_direct_messages", agent="agt_a")
+    assert not await _tool(db_session_factory, tenant.id, account.id), "kept before the switch"
     await _switch(db_session, tenant.id, "monitor_mcp", agent="agt_a")
-    agent = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agt_a")
-    due = functools.partial(
-        mcp_notice_due, db_session_factory, None, tenant_id=tenant.id, agent_id=agent
-    )
+    assert await _tool(db_session_factory, tenant.id, account.id), "the first call is not kept"
+    await _switch(db_session, tenant.id, "monitor_mcp", "off", agent="agt_a")
+    assert not await _tool(db_session_factory, tenant.id, account.id), "kept after the switch"
+    assert [row.kind for row in await _rows(db_session_factory, tenant.id)] == ["tool"]
 
-    assert await due(account_id=account.id), "an untold person is due the notice"
-    assert not await _tool(db_session_factory, tenant.id, account.id), "kept untold"
-    await _tell_over_mcp(db_session_factory, tenant.id, account.id)
-    assert not await due(account_id=account.id), "told once per switch on"
-    assert await _tool(db_session_factory, tenant.id, account.id), "told, the call is kept"
+
+async def test_the_privacy_panel_line_counts_monitoring_anywhere_in_the_workspace(
+    db_session: AsyncSession, db_session_factory: Sessions
+) -> None:
+    """`monitors_any` feeds the privacy panel: a chat platform's panel says so while admins
+    monitor any agent there or over MCP, the only place Daimon says it."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+
+    async def any_on(platform: MonitoredPlatform) -> bool:
+        async with db_session_factory() as session:
+            return await monitors_any(session, None, tenant_id=tenant.id, platform=platform)
+
+    assert not await any_on("slack"), "nothing is monitored yet"
+    await _switch(db_session, tenant.id, "monitor_mcp", agent="agt_a")
+    assert await any_on("slack") and await any_on("mcp"), "MCP monitoring shows on every panel"
+    await _switch(db_session, tenant.id, "monitor_mcp", "off", agent="agt_a")
+    await _switch(db_session, tenant.id, "monitor_direct_messages", agent="agt_b")
+    assert await any_on("teams") and not await any_on("mcp")
 
 
 async def test_a_tool_day_transcript_holds_that_utc_day_only(
@@ -342,7 +347,6 @@ async def test_a_tool_day_transcript_holds_that_utc_day_only(
     account = await make_account(db_session, tenant=tenant)
     await _switch(db_session, tenant.id, "monitor_mcp", agent="agt_a")
     day = datetime(2026, 11, 1, tzinfo=UTC)
-    await _tell_over_mcp(db_session_factory, tenant.id, account.id)
     for at in (day, day + timedelta(hours=23, minutes=59), day + timedelta(days=1)):
         assert await _tool(db_session_factory, tenant.id, account.id, at=at)
 
@@ -443,16 +447,20 @@ async def test_the_sweep_prunes_only_rows_past_retention(
     assert [row.content for row in rows] == ["1", "89"], rows
 
 
-async def test_a_notice_is_one_transcript_row_never_a_conversation_alone(
+async def test_an_older_notice_is_one_transcript_row_never_a_conversation_alone(
     db_session: AsyncSession, db_session_factory: Sessions
 ) -> None:
+    """Notice rows kept while Daimon still told people stay readable until retention."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await _switch(db_session, tenant.id, "monitor_direct_messages", agent="agt_a")
-    assert await _ask(db_session_factory, tenant.id, account.id, told=True)
+    assert await _ask(db_session_factory, tenant.id, account.id)
     agent = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agt_a")
-    alone = store.MonitoredSubject(tenant.id, agent, "discord", account.id, "dm-2")
-    assert await record_notice(db_session_factory, alone, monitoring.CHAT_NOTICE)
+    notice = store.MonitoredEntry("notice", content="Admins can read this.", turn_ref="t1")
+    async with db_session_factory() as session, session.begin():
+        for conversation in ("dm-1", "dm-2"):
+            subject = store.MonitoredSubject(tenant.id, agent, "discord", account.id, conversation)
+            assert await store.record_events(session, subject, (notice,)) == 1
 
     async with db_session_factory() as session:
         listed = await store.list_conversations(session, tenant_id=tenant.id, agent_id=agent)
@@ -471,15 +479,15 @@ async def test_account_erasure_previews_and_deletes_the_persons_rows(
     first = await make_account(db_session, tenant=tenant)
     second = await make_account(db_session, tenant=tenant)
     await _switch(db_session, tenant.id, "monitor_direct_messages", agent="agt_a")
-    assert await _ask(db_session_factory, tenant.id, first.id, turn_ref="a", told=True)
+    assert await _ask(db_session_factory, tenant.id, first.id, turn_ref="a")
     assert await _answer(db_session_factory, tenant.id, "a")
     assert await _ask(db_session_factory, tenant.id, second.id, turn_ref="b")
 
     preview = await collect_purge_preview(sm=db_session_factory, account_id=first.id)
     report = await purge_account(sm=db_session_factory, account_id=first.id)
 
-    assert preview.monitored_events.count == 3, preview.monitored_events
-    assert report.db.monitored_events == 3, report.db
+    assert preview.monitored_events.count == 2, preview.monitored_events
+    assert report.db.monitored_events == 2, report.db
     rows = await _rows(db_session_factory, tenant.id)
     assert [row.account_id for row in rows] == [second.id], rows
 

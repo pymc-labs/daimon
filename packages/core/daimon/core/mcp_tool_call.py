@@ -76,11 +76,13 @@ Resolver = Callable[[str, int], Awaitable[str]]
 
 
 class McpCallError(Exception):
-    """A poll's MCP request failed. `kind` is the only detail ever kept."""
+    """A poll's MCP request failed. `kind` is the only detail ever kept, plus the HTTP status of
+    a `refused` answer, so a caller can tell a sign-in refusal from an outage."""
 
-    def __init__(self, kind: CallFailure) -> None:
+    def __init__(self, kind: CallFailure, *, status: int | None = None) -> None:
         super().__init__(kind)
         self.kind: CallFailure = kind
+        self.status = status
 
 
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
@@ -302,7 +304,7 @@ class McpToolSession:
             {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
         )
         if status != 200:
-            raise McpCallError("refused")
+            raise McpCallError("refused", status=status)
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
@@ -336,7 +338,7 @@ class McpToolSession:
         )
         status, _, _ = await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         if status not in (200, 202, 204):
-            raise McpCallError("refused")
+            raise McpCallError("refused", status=status)
 
     async def list_tools(self) -> tuple[dict[str, JsonValue], ...]:
         """Every tool the server lists, as sent; at most `MAX_CATALOGUE_PAGES` pages."""

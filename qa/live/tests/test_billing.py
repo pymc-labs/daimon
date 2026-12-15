@@ -122,6 +122,21 @@ def test_declared_tolerances_and_footer_are_independent() -> None:
     turn.messages = [{"content": "$0.003 used", "embeds": [{"footer": {"text": "$130 left"}}]}]
     with pytest.raises(Pending):
         footer_matches(turn, Decimal("0.003"), 0.001)
+    # Since the cards lost their stripe the summary is the answer's last "-# " line;
+    # spend quoted in the answer, a link preview and '$X left' still don't count.
+    gap = "\u2003\u2003"
+    turn.messages = [
+        {
+            "content": f"The run used $99 used.\n-# Ada{gap}12s{gap}$0.003 used{gap}$130 left",
+            "embeds": [{"type": "article", "footer": {"text": "Pricing: $9 used"}}],
+        }
+    ]
+    assert footer_matches(turn, Decimal("0.002934"), 0.001)
+    turn.messages = [{"content": f"Done.\n-# 3s{gap}<$0.001 used{gap}$9 left"}]
+    assert footer_matches(turn, Decimal("0.000999"), 0)
+    turn.messages = [{"content": f"391\n-# Ada{gap}12s{gap}$130 left"}]
+    with pytest.raises(Pending):
+        footer_matches(turn, Decimal("0.003"), 0.001)
 
 
 @pytest.mark.parametrize("kind", ["footer_cost_matches_ledger", "ledger_matches_usage"])

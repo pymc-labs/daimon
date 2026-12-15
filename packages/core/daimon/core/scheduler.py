@@ -5,26 +5,42 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import Final
 
 import structlog
-from daimon.core.features.snapshot import FeaturePlace, place_feature_or_none
+from daimon.core.config import Settings
+from daimon.core.fire.failure import record_fire_error, report_failure
+from daimon.core.fire.run import Dispatch
+from daimon.core.fire.run import fire as fire_guarded
+from daimon.core.fire.store import SLOT_GIVEN_BACK, Fence, FireResult, FireStatus
+from daimon.core.fire.subject import routine_subject
 from daimon.core.ids import generate_request_id
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.ops_events import OpsEvent, report_ops_event
-from daimon.core.routine_delivery import record_routine_failure
+from daimon.core.routine_delivery import (
+    lapsed_role_card,
+    record_routine_failure,
+    routine_agent_name,
+)
+from daimon.core.routine_owner_notice import problem_of, problem_reason
+from daimon.core.routine_sandbox import RoutineSandbox, routine_sandbox
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.lead_intake import configured_routines, routine_execution
 from daimon.core.stores.routines import (
+    INTERRUPTED_ERROR,
     advance_stale,
     claim_due_fireable,
+    pause_for_lapsed_role,
+    record_cut_unless_given_back,
     record_result,
     release_claimed_slot,
     skip_slots_during_fire,
+    update_routine_agent_id,
 )
-from daimon.core.turn.outcomes import TurnObservation
-from daimon.core.turn.termination import TerminationReason, termination_reason
+from daimon.core.turn.termination import TerminationReason
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
@@ -39,6 +55,26 @@ OwnerNotifier = Callable[[RoutineRow, str, bool], Awaitable[None]]
 
 
 _NOTICES: set[asyncio.Task[None]] = set()
+#: How long a shutdown waits to give a slot back, then to record the run as cut short
+#: (`_record_cut_unless_given_back`). Past both, two log lines are what is left.
+SLOT_RELEASE_TIMEOUT_S: Final = 1.0
+CUT_RECORD_TIMEOUT_S: Final = 1.0
+#: How long a fire waits to read its routine's revision before it fires with none
+#: (`RoutineFireStore._claimed_revision`): one lookup by key, outside the turn's own bound.
+REVISION_READ_S: Final = 1.0
+
+
+def starts_streak(row: RoutineRow, reason: str) -> bool:
+    """Whether its owner hears of this failure: nothing failed before it, or only an update
+    cut the last run short. A cut starts no streak, so the next real failure is still told,
+    and a cut in a failing streak, or after another cut, is not. A problem the run reported
+    (`problem_reason`) has its own streak, so neither kind mutes the other. Its run's own
+    write starts it (`record_result`), not `row` as claimed: a streak may end mid-run."""
+    if problem_of(reason) is not None:
+        return True
+    if row.last_error is None:
+        return True
+    return row.last_error == INTERRUPTED_ERROR and reason != TerminationReason.INTERRUPTED
 
 
 def tell_owner(
@@ -50,12 +86,12 @@ def tell_owner(
 ) -> None:
     """Tell the owner of a failed run, once per failing streak, as the channel notice is.
 
-    `row` is the routine as claimed, so a clear `last_error` means this failure starts the
-    streak. `reason` None (a deploy cutting the run short) tells nobody. The notice runs as
-    its own task, in a fresh context: never inside the fire's slot, timeout, grant or
-    observation, so a slow notice stalls no routine. `drain_owner_notices` ends them.
+    `row` is the routine as claimed, so `starts_streak` reads its last error. `reason` None
+    (a fire that did not run on purpose) tells nobody. The notice runs as its own task, in
+    a fresh context: never inside the fire's slot, timeout, grant or observation, so a slow
+    notice stalls no routine. `drain_owner_notices` ends them.
     """
-    if notify is None or reason is None or row.last_error is not None:
+    if notify is None or reason is None or not starts_streak(row, reason):
         return
     task = asyncio.create_task(
         _notify(notify, row, reason, channel_told),
@@ -143,60 +179,6 @@ class RoutineDispatcher:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-# Fires that did not run on purpose: logged as `routine.fire_skipped` (info), never as a failure.
-_BENIGN_FIRE_REASONS = frozenset(
-    {"routines_turned_off", "lead_intake_turned_off", "scheduler_shutdown"}
-)
-
-
-async def _record_fire_error(
-    sm: async_sessionmaker[AsyncSession],
-    row: RoutineRow,
-    msg: str,
-    reason: TerminationReason | None,
-    *,
-    error_class: str | None = None,
-    notify_owner: OwnerNotifier | None = None,
-) -> None:
-    """Record a failure on a FRESH session (never reuse fire's session), then tell the owner.
-
-    The log line carries only a fixed reason and the exception class, never `msg`,
-    which may hold exception text."""
-    fixed = reason.value if reason is not None else msg
-    log_fire, event = (
-        (log.info, "routine.fire_skipped")
-        if fixed in _BENIGN_FIRE_REASONS
-        else (log.warning, "routine.fire_failed")
-    )
-    log_fire(
-        event,
-        tenant_id=str(row.tenant_id),
-        routine_id=str(row.id),
-        agent_id=row.agent_id,
-        reason=fixed,
-        error_class=error_class,
-    )
-    if event == "routine.fire_failed":
-        report_ops_event(
-            sm,
-            OpsEvent(
-                event,
-                row.tenant_id,
-                reason=error_class or fixed,
-                routine_id=row.id,
-                agent_id=row.agent_id,
-            ),
-            logged=False,
-        )
-    try:
-        async with asyncio.timeout(1), sm() as s, s.begin():
-            told = await record_routine_failure(s, row, error=msg, reason=reason)
-    except Exception:
-        log.exception("record_result(error) failed", routine_id=str(row.id))
-        return
-    tell_owner(notify_owner, row, reason, channel_told=told)
-
-
 async def record_refusal(
     s: AsyncSession,
     sm: async_sessionmaker[AsyncSession],
@@ -253,13 +235,207 @@ async def record_refusal(
     event.listen(s.sync_session, "after_commit", told_after_commit, once=True)
 
 
-async def _release_slot(sm: async_sessionmaker[AsyncSession], row: RoutineRow) -> None:
-    """Give the claimed slot back, so the next tick fires it (within the catch-up window)."""
+class RoutineFireStore:
+    """`FireStore` over a claimed routine row: every write fenced on the row as claimed."""
+
+    def __init__(
+        self,
+        sm: async_sessionmaker[AsyncSession],
+        row: RoutineRow,
+        notify_owner: OwnerNotifier | None = None,
+        *,
+        record: Callable[..., Awaitable[bool]] = record_result,
+        heal: Callable[..., Awaitable[bool]] = update_routine_agent_id,
+    ) -> None:
+        self._sm, self._row, self._notify = sm, row, notify_owner
+        self._record, self._heal = record, heal
+
+    def execution(self, lifetime_s: float) -> AbstractAsyncContextManager[None]:
+        return self._execution(lifetime_s)
+
+    @asynccontextmanager
+    async def _execution(self, lifetime_s: float) -> AsyncIterator[None]:
+        """The fire's grant, holding the routine's revision as claimed: its tool calls are
+        placed and approved only while the routine still has it."""
+        async with routine_execution(
+            self._sm,
+            self._row.tenant_id,
+            self._row.id,
+            lifetime_s=lifetime_s,
+            revision=await self._claimed_revision(),
+        ):
+            yield
+
+    async def _claimed_revision(self) -> str | None:
+        """The claimed row's revision, read within `REVISION_READ_S`. It only adds what a
+        fire's tool calls may do, so a read that fails or is slow fires as before with none:
+        that fire is then placed nowhere and uses no approval."""
+        from daimon.core.routine_approval import revision_now
+
+        async def read() -> str:
+            async with self._sm() as session:
+                return await revision_now(session, self._row)
+
+        try:
+            return await asyncio.wait_for(read(), timeout=REVISION_READ_S)
+        except Exception:
+            log.warning(
+                "routine.revision_unread",
+                tenant_id=str(self._row.tenant_id),
+                routine_id=str(self._row.id),
+                exc_info=True,
+            )
+            return None
+
+    async def refuse(
+        self,
+        session: AsyncSession,
+        reason: str,
+        *,
+        error: str | None = None,
+        fault: bool = False,
+        tell: bool = True,
+        fence: Fence = "claim",
+    ) -> None:
+        row = self._row
+        destination = (row.destination_kind, row.destination_id)
+        await record_refusal(
+            session,
+            self._sm,
+            row,
+            reason,
+            error=error,
+            fault=fault,
+            notify_owner=self._notify if tell else None,
+            expected_destination=None if fence == "private" else destination,
+            expected_private=row if row.destination_kind == "dm" or fence != "claim" else None,
+            expected_row=row if fence == "claim" else None,
+        )
+
+    async def fail(
+        self, session: AsyncSession, *, error: str, reason: TerminationReason | None
+    ) -> bool:
+        return await record_routine_failure(session, self._row, error=error, reason=reason)
+
+    def tell_owner(self, reason: str | None, *, channel_told: bool) -> None:
+        tell_owner(self._notify, self._row, reason, channel_told=channel_told)
+
+    async def pause_for_lapsed_role(self, session: AsyncSession, *, error: str) -> bool:
+        return await pause_for_lapsed_role(session, self._row, error=error)
+
+    async def lapsed_role_card(self) -> tuple[str, str]:
+        return lapsed_role_card(self._row, await routine_agent_name(self._sm, self._row))
+
+    async def heal_agent_id(self, agent_id: str) -> bool:
+        row = self._row
+        async with self._sm() as s, s.begin():
+            healed = await self._heal(s, row.id, agent_id, expected_updated_at=row.updated_at)
+        if healed:
+            self._row = row.model_copy(update={"agent_id": agent_id})
+        return healed
+
+    async def sandbox(self, settings: Settings, *, platform: str) -> RoutineSandbox | None:
+        return await routine_sandbox(self._sm, settings, self._row, platform=platform)
+
+    async def finish(self, result: FireResult) -> None:
+        """Record the result; a run that reported a problem tells its owner once per streak,
+        when the write that records it starts one (`record_result`): never for a result an
+        edit rejected, nor twice for one streak. Daimon posts nothing about the problem in
+        the room: the result goes as it would."""
+        row = self._row
+        destination = (row.destination_kind, row.destination_id)
+        async with self._sm() as s, s.begin():
+            if row.destination_kind is None:
+                first_problem = await self._record(
+                    s,
+                    row.id,
+                    tail=result.tail,
+                    error=None,
+                    problem=result.problem,
+                    expected_row=row,
+                )
+            elif row.destination_kind == "dm":
+                first_problem = await self._record(
+                    s,
+                    row.id,
+                    tail=result.tail,
+                    delivery_payload=result.payload,
+                    error=None,
+                    problem=result.problem,
+                    delivery="pending",
+                    producing_agent_id=result.producing_agent_id,
+                    expected_destination=destination,
+                    expected_private=row,
+                    expected_row=row,
+                )
+            else:
+                first_problem = await self._record(
+                    s,
+                    row.id,
+                    tail=result.tail,
+                    delivery_payload=result.payload,
+                    delivery_hold=result.hold,
+                    error=None,
+                    problem=result.problem,
+                    delivery=result.delivery,
+                    delivery_note=result.note,
+                    expected_destination=destination,
+                    expected_row=row,
+                )
+        if result.problem is not None and first_problem:
+            self.tell_owner(problem_reason(result.problem), channel_told=False)
+
+
+async def _record_fire_error(
+    sm: async_sessionmaker[AsyncSession],
+    row: RoutineRow,
+    msg: str,
+    reason: TerminationReason | None,
+    *,
+    error_class: str | None = None,
+    notify_owner: OwnerNotifier | None = None,
+) -> None:
+    """Record a failure of `row`'s fire and tell its owner (`record_fire_error`)."""
+    store = RoutineFireStore(sm, row, notify_owner)
+    await record_fire_error(sm, routine_subject(row), store, msg, reason, error_class=error_class)
+
+
+async def _release_slot(sm: async_sessionmaker[AsyncSession], row: RoutineRow) -> bool:
+    """Give the claimed slot back, so the next tick fires it (within the catch-up window).
+
+    False when the database did not answer within `SLOT_RELEASE_TIMEOUT_S`, or failed: the
+    slot may or may not be back. A routine changed since its claim keeps that change
+    (`release_claimed_slot`), which is no loss."""
     try:
-        async with asyncio.timeout(1), sm() as s, s.begin():
+        async with asyncio.timeout(SLOT_RELEASE_TIMEOUT_S), sm() as s, s.begin():
             await release_claimed_slot(s, row)
     except Exception:
         log.exception("release_claimed_slot failed", routine_id=str(row.id))
+        return False
+    return True
+
+
+async def _record_cut_unless_given_back(
+    sm: async_sessionmaker[AsyncSession], row: RoutineRow, notify_owner: OwnerNotifier | None
+) -> None:
+    """After a give-back whose outcome is unknown: record the run as cut short and tell its
+    owner, only if its slot is still moved on (`record_cut_unless_given_back`). A run is
+    never both run again and reported, and never lost unheard while the database answers."""
+    try:
+        async with asyncio.timeout(CUT_RECORD_TIMEOUT_S), sm() as s, s.begin():
+            recorded = await record_cut_unless_given_back(s, row)
+    except Exception:
+        log.exception("record_cut_unless_given_back failed", routine_id=str(row.id))
+        return
+    if recorded:
+        report_failure(
+            sm,
+            row.tenant_id,
+            TerminationReason.INTERRUPTED.value,
+            agent_id=row.agent_id,
+            routine_id=row.id,
+        )
+        tell_owner(notify_owner, row, TerminationReason.INTERRUPTED, channel_told=False)
 
 
 async def run_one_tick(
@@ -331,89 +507,10 @@ async def run_one_tick(
         # fire — claim/advance/record-result and the turn body — carries a fresh
         # rid and the row's tenant_id. Unbind in finally so the context is clean
         # even on the error paths.
-        observation = TurnObservation(
-            sm, row.tenant_id, "scheduler", origin="routine", agent_id=row.agent_id
-        )
         rid = generate_request_id()
         structlog.contextvars.bind_contextvars(rid=rid, tenant_id=str(row.tenant_id))
-        unreadable = False
-        started = loop.time()
-        outcome = "ok"
-        skip_reason: str | None = None
-        try:
-            async with sem:
-                try:
-                    place = FeaturePlace(row.tenant_id, "", row.channel_id, agent_id=row.agent_id)
-                    routines = await place_feature_or_none(sm, None, place, "routines")
-                    if routines is None or not routines.on:
-                        # Off here, or unreadable: the schedule does not run this tick.
-                        # Unreadable is not Off: the owner sees why, and the slot is given
-                        # back below so the next tick tries again, as a watch's poll does.
-                        unreadable = routines is None
-                        reason = "feature_read_failed" if unreadable else "routines_turned_off"
-                        outcome, skip_reason = "skipped", reason
-                        await _record_fire_error(sm, row, reason, None)
-                        return
-                    if (row.tenant_id, row.id) in intake_bindings:
-                        intake = await place_feature_or_none(sm, None, place, "lead_intake")
-                        if intake is None or not intake.on:
-                            unreadable = intake is None
-                            reason = (
-                                "feature_read_failed" if unreadable else "lead_intake_turned_off"
-                            )
-                            outcome, skip_reason = "skipped", reason
-                            await _record_fire_error(sm, row, reason, None)
-                            return
-                    with observation.activate():
-                        async with routine_execution(
-                            sm,
-                            row.tenant_id,
-                            row.id,
-                            lifetime_s=dispatch_timeout_s,
-                        ):
-                            await asyncio.wait_for(fire(row), timeout=dispatch_timeout_s)
-                except TimeoutError as err:
-                    outcome = "failed"
-                    observation.finish(error=err, reason=TerminationReason.CEILING)
-                    # Capture to Sentry, then keep the existing swallow —
-                    # sibling tasks continue and record_result still runs.
-                    capture_exception_with_scope(err)
-                    timeout = f"timeout: exceeded {dispatch_timeout_s}s"
-                    await _record_fire_error(
-                        sm, row, timeout, TerminationReason.CEILING, notify_owner=notify_owner
-                    )
-                except Exception as err:
-                    outcome = "failed"
-                    reason = termination_reason(err)
-                    observation.finish(error=err, reason=reason)
-                    capture_exception_with_scope(err)
-                    await _record_fire_error(
-                        sm,
-                        row,
-                        "execution_failed"
-                        if row.destination_kind == "dm"
-                        else f"{type(err).__name__}: {err}"[:500],
-                        reason,
-                        error_class=type(err).__name__,
-                        notify_owner=notify_owner,
-                    )
-        except asyncio.CancelledError as err:
-            outcome = "failed"
-            observation.finish(error=err)
-            # Includes cancellation while waiting for a dispatch slot.
-            await _record_fire_error(sm, row, "scheduler_shutdown", None)
-            raise
-        finally:
-            observation.finish(reason=TerminationReason.UNKNOWN, fallback=True)
-            log.info(
-                "routine.finished",
-                tenant_id=str(row.tenant_id),
-                routine_id=str(row.id),
-                agent_id=row.agent_id,
-                outcome=outcome,
-                skip_reason=skip_reason,
-                duration_ms=int((loop.time() - started) * 1000),
-            )
+
+        async def settle(status: FireStatus) -> None:
             try:
                 async with asyncio.timeout(1), sm() as session, session.begin():
                     await skip_slots_during_fire(
@@ -425,10 +522,26 @@ async def run_one_tick(
             except Exception:
                 log.exception("scheduler.completion_skip_failed", routine_id=str(row.id))
             finally:
-                if unreadable:
-                    # After the skip, which would otherwise pass over the restored slot.
-                    await _release_slot(sm, row)
-                structlog.contextvars.unbind_contextvars("rid", "tenant_id")
+                # After the skip, which would otherwise pass over the restored slot. An
+                # unreadable feature's failure is already recorded.
+                if (
+                    status in SLOT_GIVEN_BACK
+                    and not await _release_slot(sm, row)
+                    and status == "unstarted"
+                ):
+                    await _record_cut_unless_given_back(sm, row, notify_owner)
+
+        try:
+            await fire_guarded(
+                routine_subject(row),
+                RoutineFireStore(sm, row, notify_owner),
+                lambda: fire(row),
+                Dispatch(sm, sem, dispatch_timeout_s, capture=capture_exception_with_scope),
+                intake_bound=(row.tenant_id, row.id) in intake_bindings,
+                settle=settle,
+            )
+        finally:
+            structlog.contextvars.unbind_contextvars("rid", "tenant_id")
 
     # Pitfall 2: spawn each fire as its own task so asyncio.create_task copies the
     # current contextvars context at creation — concurrent fires then bind into

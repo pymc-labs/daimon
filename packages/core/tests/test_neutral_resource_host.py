@@ -24,7 +24,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
     tenant_scoped_display_title,
 )
-from daimon.core.errors import DaimonError
+from daimon.core.errors import AgentNameReserved, DaimonError
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.permissions import channel_rule
 from daimon.core.scope import DeploymentDefault
@@ -696,6 +696,30 @@ async def test_fork_policy_refuses_before_any_native_io(setup: Setup, subject: S
                 default_agent_name=None,
             )
     assert not case.trace.requests
+
+
+@pytest.mark.parametrize("new_name", ["Source-Reader", "copy-reader"])
+async def test_fork_refuses_another_agents_reader_name_before_native_writes(
+    setup: Setup, new_name: str
+) -> None:
+    """`<agent>-reader` is kept for that agent's report reader; any other name gets past."""
+    case = SDKCase(setup)
+    original = spec()
+    await case.seed_agent(original)
+    case.trace.queue(reply("GET", "/agents/original", raw_agent(original, case.scope)))
+    async with case.sdk() as sdk:
+        with pytest.raises(Exception) as stopped:  # a free name stops at the unscripted read
+            await fork_host_agent(
+                case.host(sdk),
+                case.sessions,
+                source_name="source",
+                new_name=new_name,
+                subject=Subject(is_admin=True, operator=True),
+                default_agent_name=None,
+            )
+    reserved = isinstance(stopped.value, AgentNameReserved)
+    assert reserved == (new_name == "Source-Reader"), stopped.value
+    assert all(request.method == "GET" for request in case.trace.requests)
 
 
 async def test_catalog_cas_race_retains_native_replacements_without_a_fenced_unpublished_proof(

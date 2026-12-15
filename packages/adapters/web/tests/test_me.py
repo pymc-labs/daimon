@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 from daimon.adapters.web.cookies import new_session_token, token_sha256
+from daimon.core.config import Settings
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_identities as identities_store
@@ -93,7 +94,7 @@ async def test_me_has_the_shape_the_app_reads(
     }
     assert me["workspaces"] == [me["workspace"]]
     assert (me["role"], me["credit"], me["dev"]) == ("member", None, False)
-    assert me["modules"] == ["chat", "agents", "channels", "routines", "credits"]
+    assert me["modules"] == ["chat", "agents", "channels", "routines", "workflows", "credits"]
     assert me["capabilities"] == sorted(
         [
             "chat.use",
@@ -104,6 +105,8 @@ async def test_me_has_the_shape_the_app_reads(
             "channels.view",
             "routines.view",
             "routines.manage",
+            "workflows.view",
+            "workflows.run",
             "credits.view_own",
         ]
     )
@@ -143,6 +146,7 @@ async def test_roles_are_read_from_grants_held_now(
                 "agents",
                 "channels",
                 "routines",
+                "workflows",
                 "credits",
                 "integrations",
                 "admin",
@@ -152,6 +156,29 @@ async def test_roles_are_read_from_grants_held_now(
             await db.execute(text("delete from workspace_admins"))
         token = await _sign_in_as(db_session_factory, owner)
         assert (await _get_me(client, token)).json()["role"] == "member"
+
+
+async def test_the_evals_pages_follow_the_evals_feature(
+    web_client: WebClientFactory,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A deployment that lists the evals module shows it only where Evals is on."""
+    person = await make_web_person(db_session)
+    await db_session.commit()
+    token = await _sign_in_as(db_session_factory, person)
+    for evals, expected in (("off", ["chat"]), ("on", ["chat", "evals"])):
+        settings = Settings(
+            _env_file=None,  # pyright: ignore[reportCallIssue]
+            database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
+            features={"evals": evals},  # pyright: ignore[reportArgumentType]
+        )
+        web = web_settings(modules=("chat", "evals"))
+        async with web_client(
+            web, sessionmaker=db_session_factory, now=lambda: NOW, settings=settings
+        ) as client:
+            me = (await _get_me(client, token)).json()
+        assert me["modules"] == expected, f"evals {evals}: {me['modules']}"
 
 
 async def test_no_session_is_401_and_a_forged_cookie_is_401(

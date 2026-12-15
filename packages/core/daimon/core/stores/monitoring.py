@@ -1,4 +1,4 @@
-"""Store for monitored agents: the questions, answers, MCP tool calls and notices kept.
+"""Store for monitored agents: the questions, answers and MCP tool calls kept.
 
 Rows are written only through `daimon.core.monitoring`, which decides whether the
 answering agent is monitored. A person's rows go with their account (`delete_for_account`)
@@ -154,27 +154,6 @@ async def question_open_at(
     return ref if answered is None else None
 
 
-async def last_notice_at(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    account_id: uuid.UUID,
-    mcp: bool,
-) -> datetime | None:
-    """When the person was last told this agent is monitored: in any chat (Discord, Slack,
-    Teams, web) or, with `mcp`, on any of their calls to it over MCP."""
-    return await session.scalar(
-        select(func.max(MonitoredEvent.created_at)).where(
-            MonitoredEvent.tenant_id == tenant_id,
-            MonitoredEvent.agent_id == agent_id,
-            MonitoredEvent.account_id == account_id,
-            MonitoredEvent.kind == "notice",
-            MonitoredEvent.platform == "mcp" if mcp else MonitoredEvent.platform != "mcp",
-        )
-    )
-
-
 async def open_question_refs(
     session: AsyncSession, *, tenant_id: uuid.UUID, conversation: str
 ) -> list[str]:
@@ -295,7 +274,7 @@ async def list_conversations(
         stmt = stmt.where(MonitoredEvent.platform.in_(platforms))
     if account_id is not None:
         stmt = stmt.where(MonitoredEvent.account_id == account_id)
-    # A notice alone, its tool call or question not kept, is no conversation.
+    # An older notice row alone, its tool call or question not kept, is no conversation.
     stmt = stmt.having(func.count().filter(MonitoredEvent.kind != "notice") > 0)
     if before is not None:
         stmt = stmt.having(tuple_(last_at, cursor_id) < (before[0], str(before[1])))

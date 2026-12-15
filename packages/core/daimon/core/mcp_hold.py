@@ -15,6 +15,7 @@ from collections.abc import Collection, Mapping
 from types import MappingProxyType
 from typing import Final, cast
 
+from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.turn_hold import TurnHold
 
 #: Signed JWT claim that carries a held turn's hold: `{platform, channel_id, client}`.
@@ -51,12 +52,21 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         "delete_reply": "deletes only messages the agent itself posted, one at a time",
         "archive_thread": "archives only a thread the agent opened",
         "delete_thread": "removes only the agent's own messages from a thread it opened",
+        # The reshaped posting tools run the same internals, so the same policy applies.
+        "post": "posts to a channel or opens a thread through the channel policy",
+        # The reshaped tidy tools run the tidy tools above, each part under its rules.
+        "fix_post": "edits, renames or archives only what the agent posted or opened",
+        "delete_post": "deletes only the agent's own posts, on the requester's card",
         # The conversation itself.
         "where_am_i": "describes the current place; applies the hold to what it lists",
         # Timers resume the same thread, as the person who asked.
         "create_timer": "resumes this same thread once, as the requester",
         "list_timers": "lists the caller's own timers",
         "cancel_timer": "cancels one of the caller's own timers",
+        # The reshaped timer tools: in a held turn each reaches only reminders, and
+        # refuses a routine or a watch itself.
+        "schedule": "sets a reminder in this same thread; a routine is refused",
+        "schedules": "lists, shows and removes the caller's own reminders; nothing else",
         # The caller's own sessions and transcripts, read through the channel policy.
         "list_sessions": "lists the caller's own conversations",
         "get_session": "reads one of the caller's own conversations",
@@ -67,11 +77,29 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         # reader, which copies the agent's prompt and skills and mints an agent token.
         "create_notebook_upload_url": "scratch notebook upload, only after the requester approves",
         "create_attachment_upload_url": "attachment upload, only after the requester approves",
+        # A report is refused inside `publish`, as `publish_report` is held out above.
+        "publish": "a scratch notebook or attachment upload, after the requester approves",
         # Pure utilities.
         "now": "wall-clock time; reads nothing",
         "convert": "time-zone conversion; reads nothing",
+        # A workflow step's own tools (`step_tools.grant`): each acts only on a running
+        # attempt of a run that runs as the caller. `ask_human` stays out: its card can
+        # reach someone outside the channel, so a step that can ask is refused at a held
+        # place (`workflows.place.admit_step`).
+        "complete_step": "records the caller's own running step's result; reaches nothing else",
+        "fail_step": "ends the caller's own running step; reaches nothing else",
+        "finish_early": "ends the caller's own running run early; reaches nothing else",
+        "step_context": "reads the caller's own running step's brief facts; nothing else",
     }
 )
+
+#: The workflow step tools a held step keeps (all but `ask_human`).
+HELD_STEP_TOOLS: Final = WORKFLOW_STEP_TOOLS & HELD_TOOL_ALLOWLIST.keys()
+
+
+def step_tools_for(hold: TurnHold | None) -> frozenset[str]:
+    """The step tools a workflow step's credential lists by name, held or not."""
+    return WORKFLOW_STEP_TOOLS if hold is None else HELD_STEP_TOOLS
 
 
 def held_catalogue(tools: Collection[str]) -> frozenset[str]:

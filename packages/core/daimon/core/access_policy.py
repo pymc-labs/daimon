@@ -11,6 +11,7 @@ object and conversation ids) for the tenant's own platform. Channels are named b
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any, Final, Literal, cast
 
 from mux.contracts.ids import Provider
@@ -127,6 +128,12 @@ def _from_lists(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def tells_people_apart(policy: TenantAccessPolicy, *, spaces_on: bool) -> bool:
+    """Whether the policy can tell the team from everyone else: by its internal roles, or,
+    while the `spaces` switch is On, by the member roles of its Spaces."""
+    return bool(policy.internal_role_ids or (spaces_on and policy.spaces))
+
+
 def is_discord_snowflake(value: str) -> bool:
     """A canonical decimal Discord id between 1 and 2**64 - 1."""
     return (
@@ -150,6 +157,21 @@ class TenantAccessPolicy(BaseModel):
     # The part of `internal_role_ids` that counts as the team: a room that shuts out
     # several of them is narrow. Always a subset of the internal roles.
     team_role_ids: tuple[str, ...] = ()
+    # Discord rooms a server admin marked as team rooms: everyone Discord lets view one
+    # counts as team there, so a person with no internal role does not make it contained.
+    # Left out of the stored policy while empty, so a build before the mark still reads it.
+    team_room_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # The team's Spaces, by name, as `daimon.core.spaces.from_yaml_spaces` compiles them. Kept
+    # as plain JSON: this module stays below `spaces`, which reads it (`spaces_of`), and the
+    # store checks it with `spaces_of` on every read and write.
+    spaces: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    # The order of `spaces`, kept apart because the stored JSON (JSONB) does not keep key
+    # order, and where two Spaces hold a key for one tool server the first one's is used.
+    # Reading a policy puts `spaces` in this order (`_spaces_in_order`). Empty, and not
+    # stored, while no Space is named; a row stored without it keeps the order it is read in.
+    space_order: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # Discord rooms no Space may read from or answer about.
+    excluded_room_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     invoker_admin_bypass: bool = True
     approvals: Approvals = Field(default="inherit", exclude_if=lambda value: value == "inherit")
     approvals_set_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -172,6 +194,9 @@ class TenantAccessPolicy(BaseModel):
     automatic_channel_rules: dict[str, ChannelRule] = Field(
         default_factory=dict, exclude=True, repr=False
     )
+    # Discord public thread id -> its parent channel id, from the same room facts. A public
+    # thread has its parent's audience, so it has no rule above: its parent's rule decides.
+    automatic_public_threads: dict[str, str] = Field(default_factory=dict, exclude=True, repr=False)
     # Whether a Discord room with no entry above is narrow: its facts are unknown.
     automatic_unknown_narrow: bool = Field(default=False, exclude=True, repr=False)
     # Whether the room facts are missing, incomplete or expired: no room is known.
@@ -210,11 +235,38 @@ class TenantAccessPolicy(BaseModel):
             return {**fields, "backends_explicit": True}
         return fields
 
+    @model_validator(mode="before")
+    @classmethod
+    def _spaces_in_order(cls, data: object) -> object:
+        """`spaces` in `space_order`, which names each Space once: the named ones first, in
+        its order, then any it lacks, in the order they came. No Space, no order."""
+        if not isinstance(data, dict):
+            return data
+        fields = cast("dict[str, Any]", data)
+        spaces = fields.get("spaces")
+        if not isinstance(spaces, dict) or not spaces:
+            return {k: v for k, v in fields.items() if k != "space_order"}
+        named = cast("dict[str, Any]", spaces)
+        given: object = fields.get("space_order") or ()
+        if not isinstance(given, list | tuple):
+            raise ValueError("space_order must be a list of Space names")
+        names = cast("list[object] | tuple[object, ...]", given)
+        listed = [n for n in dict.fromkeys(names) if isinstance(n, str) and n in named]
+        order = [*listed, *(n for n in named if n not in listed)]
+        return {**fields, "spaces": {n: named[n] for n in order}, "space_order": order}
+
     @field_validator("invoker_role_ids", "internal_role_ids", "team_role_ids")
     @classmethod
     def _role_snowflakes(cls, ids: tuple[str, ...]) -> tuple[str, ...]:
         if not all(is_discord_snowflake(value) for value in ids):
             raise ValueError("role ids must contain numeric role IDs")
+        return tuple(dict.fromkeys(ids))
+
+    @field_validator("team_room_ids", "excluded_room_ids")
+    @classmethod
+    def _room_snowflakes(cls, ids: tuple[str, ...]) -> tuple[str, ...]:
+        if not all(is_discord_snowflake(value) for value in ids):
+            raise ValueError("rooms must be numeric channel IDs")
         return tuple(dict.fromkeys(ids))
 
     @model_validator(mode="after")
@@ -255,8 +307,44 @@ class TenantAccessPolicy(BaseModel):
 
 
 _AUTOMATIC_KEYS: Final = frozenset(
-    {"automatic_channel_rules", "automatic_unknown_narrow", "automatic_facts_missing"}
+    {
+        "automatic_channel_rules",
+        "automatic_public_threads",
+        "automatic_unknown_narrow",
+        "automatic_facts_missing",
+    }
 )
+
+
+_INSIDE_RULE: Final = ChannelRule(readers="inside")
+
+AutomaticRules = tuple[dict[str, ChannelRule], bool, bool, dict[str, str]]
+"""The rules, whether a room with no fact is narrow, whether the facts are missing, and each
+public thread's parent: the arguments `attach_automatic_rules` takes."""
+
+
+def room_fact_rules(
+    narrow: Mapping[str, bool],
+    *,
+    usable: bool,
+    public_threads: Mapping[str, str] | None = None,
+) -> AutomaticRules:
+    """The automatic narrow-room rule from a Discord server's stored room facts while its
+    audience hold is on: a narrow room reads `inside`, a room known open `OPEN_RULE`, and a
+    room with no fact is narrow. Facts that are not usable know no room.
+
+    `public_threads` maps each public thread to its parent: it has its parent's audience,
+    so it takes no rule of its own. The policy store and `daimon.core.spaces` both call it.
+    """
+    if not usable:
+        return {}, True, True, {}
+    threads = dict(public_threads or {})
+    rules = {
+        room: _INSIDE_RULE if is_narrow else OPEN_RULE
+        for room, is_narrow in narrow.items()
+        if room not in threads
+    }
+    return rules, True, False, threads
 
 
 def attach_automatic_rules(
@@ -265,12 +353,17 @@ def attach_automatic_rules(
     *,
     unknown_narrow: bool,
     facts_missing: bool = False,
+    public_threads: Mapping[str, str] | None = None,
 ) -> TenantAccessPolicy:
     """The policy with computed rules. The one way to set them: they never pass validation,
-    so a stored payload cannot carry them, and a rebuilt policy starts without them."""
+    so a stored payload cannot carry them, and a rebuilt policy starts without them.
+
+    `public_threads` maps each public thread to its parent channel: such a thread takes no
+    rule of its own, since its parent's rule decides who reads it."""
     return policy.model_copy(
         update={
             "automatic_channel_rules": dict(rules),
+            "automatic_public_threads": dict(public_threads or {}),
             "automatic_unknown_narrow": unknown_narrow,
             "automatic_facts_missing": facts_missing,
         }
@@ -282,14 +375,16 @@ def with_public_thread_room(
 ) -> TenantAccessPolicy:
     """The policy with a public thread that has no room fact of its own judged by its parent.
 
-    Only for a thread the platform says is public: the next reconcile writes its parent's
-    rule for it. A parent with no fact leaves the thread unknown, so nothing changes then.
+    Only for a thread the platform says is public, such as a new one or an archived one the
+    room facts do not list. A parent with no fact leaves the thread unknown, so nothing
+    changes then.
     """
     rules = policy.automatic_channel_rules
-    if thread_id is None or thread_id in rules or channel_id not in rules:
+    threads = policy.automatic_public_threads
+    if thread_id is None or thread_id in rules or thread_id in threads or channel_id not in rules:
         return policy
     return policy.model_copy(
-        update={"automatic_channel_rules": {**rules, thread_id: rules[channel_id]}}
+        update={"automatic_public_threads": {**threads, thread_id: channel_id}}
     )
 
 

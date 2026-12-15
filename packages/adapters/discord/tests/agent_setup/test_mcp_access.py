@@ -29,6 +29,7 @@ from daimon.adapters.discord.agent_setup.mcp_access import send_coding_tools_acc
 from daimon.adapters.discord.agent_setup.state import PanelState, RosterEntry
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -363,7 +364,9 @@ async def test_on_coding_tools_refuses_unavailable_card_agent_without_minting(
     )
 
     kwargs = interaction.response.send_message.call_args.kwargs
-    refusal = interaction.response.send_message.call_args.kwargs["embed"].description
+    refusal = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert kwargs["ephemeral"] is True, "unavailable card target errors must remain private"
     assert "no longer available" in refusal, (
         "unavailable exact identity should explain that Details must be reopened"
@@ -585,12 +588,13 @@ async def test_revoke_confirmation_edits_message_content_and_clears_view(
     edit_kwargs = interaction_revoke.response.edit_message.call_args.kwargs
 
     assert edit_kwargs.get("content") is None, "Revoke must clear the config block text"
-    assert "revoked" in edit_kwargs["embed"].description.lower(), (
-        f"Revoke confirmation must edit the message card; got {edit_kwargs['embed'].description!r}"
+    assert "revoked" in "\n".join(component_text(edit_kwargs["view"].to_components())).lower(), (
+        "Revoke confirmation must edit the message into a card"
     )
-    assert edit_kwargs.get("view") is None, (
-        "Revoke confirmation must drop the button by passing view=None"
-    )
+    assert edit_kwargs.get("embeds") == [], "the old embed is cleared"
+    assert not [
+        item for item in edit_kwargs["view"].walk_children() if isinstance(item, discord.ui.Button)
+    ], "Revoke confirmation must drop the button"
 
 
 # ---------------------------------------------------------------------------
@@ -784,7 +788,11 @@ async def test_on_coding_tools_binds_a_token_minted_in_a_sealed_channel(
     )
 
     if not platform_admin:
-        refusal = interaction.response.send_message.call_args.kwargs["embed"].description
+        refusal = "\n".join(
+            component_text(
+                interaction.response.send_message.call_args.kwargs["view"].to_components()
+            )
+        )
         assert refusal == mcp_access_mod.CODING_TOOLS_REFUSAL
         assert await count_tokens_for_account(db_session, account_id=account_id) == 0
         return

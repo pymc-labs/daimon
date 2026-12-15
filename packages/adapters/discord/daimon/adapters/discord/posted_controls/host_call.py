@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.host_calls import (
@@ -73,9 +73,7 @@ class HostCallControl(
         bot = cast("DaimonBot", interaction.client)
         guild = interaction.guild
         if guild is None or interaction.message is None:
-            await interaction.response.send_message(
-                embed=build_notice_embed(UNAVAILABLE), ephemeral=True
-            )
+            await interaction.response.send_message(view=notice_card(UNAVAILABLE), ephemeral=True)
             return
         await interaction.response.defer()
 
@@ -100,15 +98,13 @@ class HostCallControl(
         except Exception:
             # Boundary: a failed press must answer the presser, not leave the click hanging.
             log.exception("host_call.press_failed", card_id=str(self.card_id))
-            await interaction.followup.send(embed=build_notice_embed(UNAVAILABLE), ephemeral=True)
+            await interaction.followup.send(view=notice_card(UNAVAILABLE), ephemeral=True)
             return
         if press is None:
-            await interaction.followup.send(embed=build_notice_embed(NOT_YOURS), ephemeral=True)
+            await interaction.followup.send(view=notice_card(NOT_YOURS), ephemeral=True)
             return
         if not press.closed:
-            await interaction.followup.send(
-                embed=build_notice_embed(press.text, neutral=True), ephemeral=True
-            )
+            await interaction.followup.send(view=notice_card(press.text), ephemeral=True)
             return
         await interaction.message.edit(
             view=build_card_view(answered_call_card(press.text, approved=press.approved)),

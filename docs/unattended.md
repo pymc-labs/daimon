@@ -99,7 +99,8 @@ run goes without them and the opt-in is cleared until the operator runs the
 command again.
 
 Editing the routine's agent, trigger message, destination or budget channel
-also clears it. Changing the schedule, pausing or resuming does not. DM
+also clears it, unless an operator [replaces the prompt](routines.md#who-may-do-what).
+Changing the schedule, pausing or resuming does not. DM
 routines cannot be opted in individually, only through their agent, and
 owning a routine is not enough.
 
@@ -190,14 +191,15 @@ with no new message it can recognise:
 
 | Turn | Signed as | Setting |
 | --- | --- | --- |
-| A routine that posts to a channel or thread | that routine and room | `routine_claims` |
+| A routine that posts to a channel or thread, while its run is live | that routine, its room and its owner | `routine_claims` |
 | A Managed Agents routine that posts to its owner's DM, while its run is live | that routine, the owner and their DM, room `dm` | `routine_claims` and `dm_routine_claims` |
-| A timer, watch report, finished long job, hand-off or resumed form that runs in its own thread | its reason, read as a routine posting there | `wake_claims` |
+| A timer, watch report, finished long job, hand-off or resumed form that runs in its own thread, or a watch report in the new thread it opened | its reason, read as a routine posting there | `wake_claims` |
+| A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` | `wake_claims` and `dm_routine_claims` |
 | A person's turn, on each call while it runs | `wake: turn`, beside the person and message | `wake_claims` |
 
 Other turns sign none of these claims, so the settings do not change what they read.
-These include a routine with no destination or on OpenAI or Gemini, a timer in a DM or
-channel, and a watch report to a DM or a new thread. Watch polls, helpers, agent chat, `daimon run` and checkpoints
+These include a routine with no destination or on OpenAI or Gemini, and a timer in a DM
+or channel. Watch polls, helpers, agent chat, `daimon run` and checkpoints
 are the same.
 
 ### A routine in its owner's DM
@@ -222,6 +224,19 @@ have written that prompt; the answer still goes only to the owner's DM.
 
 Update the server first, then all Daimon processes, then turn `dm_routine_claims` on.
 Turn it off before rolling either back, and let running DM routines finish first.
+
+### An agent chat
+
+On a server with `"agent_chat_claims": true`, an [agent-chat](#agent-chat-sessions) turn
+signs `chat: agent` with the person as `sub`, and no `channel`, `msg` or `room`. Daimon
+signs it only when a person signed in to the hub with their platform login drives the turn,
+on a conversation that carries no channel. A turn an agent, coding or CLI key drives signs
+nobody, as do the cases listed for
+[`agent_chat_requester`](mcp-servers.md#servers-that-attribute-writes-to-the-requester).
+
+The server has no message to check, so it reads as that person on Daimon's sign-in alone.
+A new conversation's first tool listing waits up to 10 s for its driver to be recorded.
+Update the server first, then all Daimon processes together, then turn it on.
 
 ## Origins
 

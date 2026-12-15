@@ -27,6 +27,24 @@ from daimon.core.config import (
 from pydantic import HttpUrl, PostgresDsn, SecretStr, ValidationError
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, None), ("", None), ("  ", None), ("proj_new", "proj_new")],
+    ids=["unset", "empty", "blank", "set"],
+)
+def test_the_openai_project_reads_its_variable_and_blank_is_unset(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, expected: str | None
+) -> None:
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    if value is None:
+        monkeypatch.delenv("DAIMON_CHANNEL_OPENAI_PROJECT", raising=False)
+    else:
+        monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_PROJECT", value)
+    assert load_settings(_env_file=None).channel_openai_project == expected, (
+        "a blank value, as compose passes an unset variable, behaves as unset"
+    )
+
+
 def test_privacy_delete_flag_defaults_on_and_reads_nested_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

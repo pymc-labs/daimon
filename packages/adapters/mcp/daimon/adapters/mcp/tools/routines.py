@@ -1,4 +1,5 @@
-"""Routines tools: create / list / get / update / delete, and an admin's sandbox opt-in.
+"""Legacy routines tools (prefer workflows): create / list / get / update / delete, and an
+admin's sandbox opt-in.
 
 ``register_routines_tools(mcp, runtime)`` wires the ``@mcp.tool`` closures for
 this group; each closure delegates to a module-private ``_*_impl`` function
@@ -66,7 +67,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Subject, authorize, build_subject
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.discord_membership import verify_discord_source
-from daimon.core.errors import StoreError
+from daimon.core.errors import RoutineMoved, StoreError
 from daimon.core.features.service import FeatureActor
 from daimon.core.features.snapshot import FeaturePlace, place_guardrail
 from daimon.core.membership_subject import resolve_subject
@@ -95,6 +96,7 @@ from daimon.core.routine_service import (
 from daimon.core.routines import routine_for_reader
 from daimon.core.scope import ScopeContext
 from daimon.core.security_audit import record_authz_denial, record_policy_decision
+from daimon.core.slack_destination import SLACK_PLACE_GONE
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX, get_conversation_by_scope
@@ -118,11 +120,16 @@ class DeleteResult(BaseModel):
     routine_id: str
 
 
+class PlaceUnchecked(ToolError):
+    """The platform could not be asked about a place just now: a routine save refuses it as
+    any other `ToolError`; a workflow publish only warns."""
+
+
 async def _resolve_discord_destination(
-    runtime: McpRuntime, auth: AuthIdentity, *, kind: str, destination_id: str
+    runtime: McpRuntime, auth: AuthIdentity, *, kind: str | None, destination_id: str
 ) -> tuple[str | None, str | None]:
     """(parent_channel_id, category_id) of a channel or thread in the caller's
-    guild that the CALLER may post in.
+    guild that the CALLER may post in; `kind` None takes either.
 
     A routine posts on its creator's behalf, so the caller must be able to post
     there: `discord_creator_may_post`, the rule delivery applies again when the
@@ -136,13 +143,13 @@ async def _resolve_discord_destination(
             _, member = await _resolve_member(client, guild_id, caller)
             channel = await client.fetch_channel(int(destination_id))
             if isinstance(channel, discord.Thread):
-                if kind != "thread":
+                if kind == "channel":
                     raise ToolError(f"{destination_id} is a thread: use destination_kind=thread")
                 parent = await _ensure_thread_parent_cached(channel)
                 category = getattr(parent, "category_id", None)
                 placement = (str(channel.parent_id), str(category) if category else None)
             elif isinstance(channel, discord.TextChannel):
-                if kind != "channel":
+                if kind == "thread":
                     raise ToolError(f"{destination_id} is a channel: use destination_kind=channel")
                 category = channel.category_id
                 placement = (None, str(category) if category else None)
@@ -196,7 +203,7 @@ async def _discord_caller_may_post(
 
 
 async def _resolve_slack_destination(
-    runtime: McpRuntime, auth: AuthIdentity, *, kind: str, destination_id: str
+    runtime: McpRuntime, auth: AuthIdentity, *, kind: str | None, destination_id: str
 ) -> tuple[str | None, str | None]:
     """Check the channel (and thread) exists in the caller's workspace and may be delivered to.
 
@@ -253,6 +260,11 @@ async def _resolve_slack_destination(
             if not cast("list[object]", replies.get("messages") or []):  # pyright: ignore[reportUnknownMemberType]
                 raise ToolError(f"no thread {thread_ts} in {channel_id}")
     except SlackApiError as err:
+        error = cast("dict[str, object]", err.response.data).get("error")  # pyright: ignore[reportUnknownMemberType]
+        if error not in SLACK_PLACE_GONE:
+            raise PlaceUnchecked(
+                f"Slack couldn't check {destination_id} just now ({error}). Nothing was saved."
+            ) from err
         raise ToolError(
             f"Slack could not find {destination_id} here "
             f"({cast('dict[str, object]', err.response.data).get('error')}). Nothing was saved."  # pyright: ignore[reportUnknownMemberType]
@@ -273,7 +285,7 @@ async def _resolve_teams_destination(
     try:
         is_member = await client.is_member(ref.channel_id, caller)
     except (httpx.HTTPError, ValueError) as err:
-        raise ToolError(
+        raise PlaceUnchecked(
             f"could not confirm you are in {ref.channel_name}. Nothing was saved."
         ) from err
     if not is_member:
@@ -340,35 +352,43 @@ def _caller(auth: AuthIdentity) -> RoutineCaller:
 
 def _destination_resolver(runtime: McpRuntime, auth: AuthIdentity) -> DestinationResolver:
     """Looks a destination up on the caller's platform as the caller (see the resolvers above)."""
-    platform = auth.platform or ""
 
     async def resolve(kind: RoutineDestinationKind, destination_id: str) -> Placement:
-        if platform == "discord":
-            parent_id, category_id = await _resolve_discord_destination(
-                runtime, auth, kind=kind, destination_id=destination_id
-            )
-            return Placement(
-                channel_id=destination_id, parent_channel_id=parent_id, category_id=category_id
-            )
-        if platform == "teams":
-            # Teams has no categories; a thread is checked as itself under its channel.
-            channel_id = await _resolve_teams_destination(
-                runtime, auth, destination_id=destination_id
-            )
-            return Placement(
-                channel_id=destination_id,
-                parent_channel_id=None if kind == "channel" else channel_id,
-            )
-        parent_id, category_id = await _resolve_slack_destination(
+        return await resolve_place(runtime, auth, kind, destination_id)
+
+    return resolve
+
+
+async def resolve_place(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    kind: RoutineDestinationKind | None,
+    destination_id: str,
+) -> Placement:
+    """A destination on the caller's platform, checked as the caller; `kind` None takes a
+    Discord channel or thread, whichever the id is."""
+    if auth.platform == "discord":
+        parent_id, category_id = await _resolve_discord_destination(
             runtime, auth, kind=kind, destination_id=destination_id
         )
         return Placement(
-            channel_id=destination_id.partition(":")[0],
-            parent_channel_id=parent_id,
-            category_id=category_id,
+            channel_id=destination_id, parent_channel_id=parent_id, category_id=category_id
         )
-
-    return resolve
+    if auth.platform == "teams":
+        # Teams has no categories; a thread is checked as itself under its channel.
+        channel_id = await _resolve_teams_destination(runtime, auth, destination_id=destination_id)
+        return Placement(
+            channel_id=destination_id,
+            parent_channel_id=None if kind == "channel" else channel_id,
+        )
+    parent_id, category_id = await _resolve_slack_destination(
+        runtime, auth, kind=kind, destination_id=destination_id
+    )
+    return Placement(
+        channel_id=destination_id.partition(":")[0],
+        parent_channel_id=parent_id,
+        category_id=category_id,
+    )
 
 
 def _channel_agent_name(runtime: McpRuntime, auth: AuthIdentity) -> ChannelAgentName:
@@ -718,6 +738,11 @@ async def _set_routine_sandbox_tools_impl(
     viewer = await load_isolation_view(runtime, auth)
     async with runtime.session_factory() as session:
         row = await routines_store.get_routine(session, routine_id, tenant_id=auth.tenant_id)
+        moved = row is None and bool(
+            await routines_store.migrated_workflows(session, [routine_id], tenant_id=auth.tenant_id)
+        )
+    if moved:
+        raise ToolError(str(RoutineMoved()))
     if row is None or not routine_service.sees_routine(viewer, row):
         raise ToolError(routine_service.NOT_FOUND)
 
@@ -747,12 +772,20 @@ async def _set_routine_sandbox_tools_impl(
     return routine_for_reader(row, user_id=auth.platform_user_id)
 
 
+class MovedTo(BaseModel):
+    """The workflow a routine runs as since an admin moved it: it changes there, not here."""
+
+    workflow_id: str
+    name: str
+
+
 class RoutineView(RoutineRow):
     """A routine as the tools return it: its page on the web when there is one, and whether
     it is opted in to built-in sandbox tools, by its own setting or its agent's."""
 
     web_url: WebUrl = None
     sandbox_tools: bool = False
+    moved_to: MovedTo | None = None
 
 
 async def _views(
@@ -762,11 +795,15 @@ async def _views(
     links = await tenant_links(runtime, auth)
     async with runtime.session_factory() as session:
         sandbox = await opted_in_by_many(session, rows, auth.platform or "")
+        moved = await routines_store.migrated_workflows(session, [row.id for row in rows])
     return [
         RoutineView.model_validate(row, from_attributes=True).model_copy(
             update={
                 "web_url": None if links is None else links.routine(row.id),
                 "sandbox_tools": sandbox[row.id] is not None,
+                "moved_to": MovedTo(workflow_id=str(moved[row.id][0]), name=moved[row.id][1])
+                if row.id in moved
+                else None,
             }
         )
         for row in rows
@@ -793,6 +830,8 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         origin_context_id: str | None = None,
     ) -> RoutineView:
         """Create a recurring routine; owner DMs run as unattended live-DM turns.
+
+        Legacy: prefer the workflow tools (list_workflows, run_workflow).
 
         Owner-DM routines are scheduled live-DM turns, using the owner's normal
         personal/shared memory, credentials and DM tool authority in a fresh private
@@ -865,14 +904,20 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool
     async def list_routines(ctx: Context) -> list[RoutineView]:  # pyright: ignore[reportUnusedFunction]
-        """List the routines you created (an admin sees every routine in the workspace)."""
+        """List the routines you created (an admin sees every routine in the workspace).
+
+        Legacy: prefer the workflow tools (list_workflows, run_workflow).
+        """
         auth = await _auth(ctx)
         return await _views(runtime, auth, await _list_routines_impl(runtime, auth))
 
     @mcp.tool
     async def get_routine(ctx: Context, routine_id: UUID) -> RoutineView:  # pyright: ignore[reportUnusedFunction]
         """Get a routine by id. Raises if not found, cross-tenant, or someone else's and you
-        are not an admin."""
+        are not an admin.
+
+        Legacy: prefer the workflow tools (list_workflows, run_workflow).
+        """
         auth = await _auth(ctx)
         return await _viewed(
             runtime, auth, await _get_routine_impl(runtime, auth, routine_id=routine_id)
@@ -893,6 +938,8 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         clear_destination: bool = False,
     ) -> RoutineView:
         """PATCH-update a routine, including owner-only DM delivery where supported.
+
+        Legacy: prefer the workflow tools (list_workflows, run_workflow).
 
         Only provided fields are changed.
 
@@ -927,7 +974,10 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool
     async def delete_routine(ctx: Context, routine_id: UUID) -> DeleteResult:  # pyright: ignore[reportUnusedFunction]
-        """Delete a routine (hard delete, tenant-scoped)."""
+        """Delete a routine (hard delete, tenant-scoped).
+
+        Legacy: prefer the workflow tools (list_workflows, run_workflow).
+        """
         return await _delete_routine_impl(runtime, await _auth(ctx), routine_id=routine_id)
 
     @mcp.tool(tags={"admin"})
@@ -936,6 +986,8 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> RoutineView:
         """Turn built-in sandbox tools (bash, file reads and edits and the rest) on or off
         for one routine's own scheduled runs. Admin only.
+
+        Legacy: prefer the workflow tools (list_workflows, run_workflow).
 
         They are off for every unattended run by default. The supported way today is the
         operator's ``daimon routines sandbox-tools``. This tool accepts only a live platform
@@ -949,8 +1001,8 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         routine's own value of the ``routine_sandbox_tools`` setting, so a lock above it
         still wins, and the settings history records each change. It takes effect from
         the routine's next run. Setting the value a routine already has changes nothing.
-        ``get_routine`` and ``list_routines`` show whether it is opted in, by its own setting
-        or its agent's, as ``sandbox_tools``. Timers, watches, agent chat,
+        ``schedules`` (or ``get_routine`` and ``list_routines``) shows whether it is opted in,
+        by its own setting or its agent's, as ``sandbox_tools``. Timers, watches, agent chat,
         ``daimon run`` and checkpoints cannot be opted in.
         """
         auth = await _auth(ctx)

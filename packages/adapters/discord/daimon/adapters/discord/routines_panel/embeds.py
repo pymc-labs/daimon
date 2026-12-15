@@ -1,24 +1,21 @@
 """Container builders for the /routines panel — V2 Components format.
 
-Accent rule: ``derive_state`` returns ``(glyph, color_int)``.
-The container carries ``accent_colour=color_int`` ONLY when
-``color_int != theme.COLOR_BLURPLE``. Blurple-pending ("never run")
-gets *no* accent per the F5 design-language "default = no accent" rule.
-Non-default states — paused (yellow), errored (red), success (green) —
-carry their color as the left-edge bar.
+No accent colour: a Daimon card has no stripe, so the state glyph and its
+label ("Paused", "Error recorded", ...) in the header say the routine's state.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from daimon.adapters.discord import layout, theme
+from daimon.adapters.discord import layout
 from daimon.adapters.discord.routines_panel.state import (
     Glyph,
     RoutinesPanelState,
     state_label,
 )
 from daimon.core.cron_words import schedule_words
+from daimon.core.routines import LEGACY_USE_WORKFLOWS, MOVED_TO_WORKFLOWS
 
 import discord
 
@@ -75,22 +72,18 @@ def build_panel_container(
 
     The header shows status, agent and schedule. The body shows the next run
     and, when present, when the last run started.
-
-    Accent rule (F5 "default = no accent"):
-    ``color_int != theme.COLOR_BLURPLE`` → ``accent_colour=color_int``
-    blurple-pending state → no accent (``accent_colour`` omitted / None).
     """
     if state.selected is None:
         # Empty roster branch: minimal container with a dim hint line.
         return discord.ui.Container(
             layout.header("📜 Routines"),
+            discord.ui.TextDisplay(f"-# {LEGACY_USE_WORKFLOWS}"),
             layout.hairline(),
             discord.ui.TextDisplay(_EMPTY_HINT),
         )
 
     selected = state.selected
     glyph: Glyph = selected.glyph
-    color_int: int = selected.color
     trigger = selected.routine.trigger_message[:40] or selected.routine.id.hex[:8]
 
     subtext = (
@@ -133,12 +126,11 @@ def build_panel_container(
     else:
         timeline_body += "\n\nSandbox tools: off"
 
-    # Accent: only non-blurple states carry the color bar
-    accent: int | None = color_int if color_int != theme.COLOR_BLURPLE else None
+    if selected.workflow_id is not None:
+        timeline_body += f"\n\n{MOVED_TO_WORKFLOWS}"
 
     return discord.ui.Container(
-        discord.ui.TextDisplay(f"## 📜 {trigger}\n\n-# {subtext}"),
+        discord.ui.TextDisplay(f"## 📜 {trigger}\n\n-# {LEGACY_USE_WORKFLOWS}\n\n-# {subtext}"),
         layout.hairline(),
         discord.ui.TextDisplay(timeline_body),
-        accent_colour=accent,
     )

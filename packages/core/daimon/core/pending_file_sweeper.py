@@ -17,17 +17,20 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import functools
 from secrets import token_hex
 
 import anthropic
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.mux_backend import managed_agents, platform_scope, resource_ref
 from daimon.core.mux_compat import legacy_call
 from daimon.core.stores.pending_file_deletes import (
     delete_pending_file_delete,
     list_due_pending_file_deletes,
 )
+from mux.drivers.anthropic import AnthropicManagedAgents
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -38,12 +41,14 @@ async def sweep_pending_file_deletes(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     now: dt.datetime,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> list[str]:
     """Delete due Files-API objects and clear their queue rows.
 
     Returns the file_ids successfully swept (deleted-or-already-gone). A
     non-404 `anthropic.APIError` propagates; the failing row stays queued so
-    the next sweep retries it.
+    the next sweep retries it. A file the current key cannot find is deleted
+    with `legacy_anthropic`, the previous Anthropic workspace's client, when set.
     """
     async with session_factory() as session:
         due = await list_due_pending_file_deletes(session, now=now)
@@ -52,17 +57,25 @@ async def sweep_pending_file_deletes(
     # tenant's disposable Files API uploads, never session creation/turn I/O.
     scope = platform_scope("Files API TTL cleanup spans all queued tenant uploads")
     backend = managed_agents(anthropic_client, scope=scope)
+    legacy_backend = (
+        managed_agents(legacy_anthropic, scope=scope) if legacy_anthropic is not None else None
+    )
+
+    async def delete(files: AnthropicManagedAgents, file_id: str) -> None:
+        await legacy_call(
+            files.artifacts.delete(
+                scope, resource_ref(files, "file", file_id, scope=scope), key=token_hex(16)
+            )
+        )
+
     swept: list[str] = []
     for row in due:
-        # A 404 (object already gone — e.g. MA's server-side TTL beat us) is
-        # treated as success; we still drop the row. Other APIError propagates.
+        # A 404 from both workspaces (object already gone — e.g. MA's
+        # server-side TTL beat us) is treated as success; we still drop the
+        # row. Other APIError propagates.
         with contextlib.suppress(anthropic.NotFoundError):
-            await legacy_call(
-                backend.artifacts.delete(
-                    scope,
-                    resource_ref(backend, "file", row.file_id, scope=scope),
-                    key=token_hex(16),
-                )
+            await with_legacy_fallback(
+                backend, legacy_backend, functools.partial(delete, file_id=row.file_id)
             )
         async with session_factory() as session, session.begin():
             await delete_pending_file_delete(session, file_id=row.file_id)

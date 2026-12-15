@@ -32,7 +32,7 @@ import structlog
 from daimon.core.audience_facts import AudienceChannel, AudienceMember, compute_room_facts
 from daimon.core.channel_visibility import DiscordOverwrite
 from daimon.core.config import Settings
-from daimon.core.stores.audience_facts import StoredRoom
+from daimon.core.stores.audience_facts import StoredRoom, stored_rooms
 from pydantic import SecretStr
 
 log = structlog.get_logger(__name__)
@@ -72,6 +72,9 @@ class GuildSnapshot:
     """The server's channels, then its active threads."""
     members: tuple[AudienceMember, ...]
     member_pages: int
+    timeouts: Mapping[str, datetime] = field(default_factory=dict[str, datetime])
+    """When each timed-out member's time-out ends, as Discord states it (only members with
+    one). The room rule reads only whether it has ended; the raw facts keep the moment."""
 
 
 @dataclass
@@ -181,7 +184,7 @@ class DiscordRestReader:
             pages.append(members)
             if len(members) < MEMBER_PAGE:
                 return pages
-            after = _member_id(members[-1])
+            after = member_id_from_payload(members[-1])
 
     async def _get(
         self,
@@ -308,11 +311,10 @@ def snapshot_from_payloads(
     owner_id = _snowflake(body.get("owner_id"), "owner_id")
     role_permissions: dict[str, int] = {}
     for raw in _list(body.get("roles"), "roles"):
-        role = _dict(raw, "role")
-        role_id = _snowflake(role.get("id"), "role_id")
+        role_id, bits = role_from_payload(raw)
         if role_id in role_permissions:
             raise ReadFailed("role_duplicate")
-        role_permissions[role_id] = _bits(role.get("permissions"), "role_permissions")
+        role_permissions[role_id] = bits
     if guild_id not in role_permissions:
         raise ReadFailed("everyone_role_missing")
 
@@ -321,6 +323,7 @@ def snapshot_from_payloads(
     rooms += [_thread(raw) for raw in _list(thread_body.get("threads"), "threads")]
 
     members: list[AudienceMember] = []
+    timeouts: dict[str, datetime] = {}
     seen: set[str] = set()
     after = 0
     for number, page in enumerate(member_pages):
@@ -336,6 +339,9 @@ def snapshot_from_payloads(
             after = int(member.user_id)
             seen.add(member.user_id)
             members.append(member)
+            until = timeout_from_payload(raw)
+            if until is not None:
+                timeouts[member.user_id] = until
     if not member_pages or len(_list(member_pages[-1], "members")) >= MEMBER_PAGE:
         raise ReadFailed("member_pages_incomplete")
     if owner_id not in seen:
@@ -347,6 +353,7 @@ def snapshot_from_payloads(
         channels=tuple(rooms),
         members=tuple(members),
         member_pages=len(member_pages),
+        timeouts=timeouts,
     )
 
 
@@ -355,6 +362,7 @@ def rooms_from_snapshot(
     *,
     internal_role_ids: tuple[str, ...],
     team_role_ids: tuple[str, ...],
+    team_room_ids: tuple[str, ...] = (),
 ) -> dict[str, StoredRoom]:
     """Each room's and active thread's facts, with a thread's parent. Pure.
 
@@ -367,9 +375,9 @@ def rooms_from_snapshot(
         channels=snapshot.channels,
         internal_role_ids=internal_role_ids,
         team_role_ids=team_role_ids,
+        team_room_ids=team_room_ids,
     )
-    parents = {c.id: c.parent_id for c in snapshot.channels}
-    return {cid: StoredRoom(room, parents.get(cid)) for cid, room in facts.items()}
+    return stored_rooms(facts, snapshot.channels)
 
 
 def channel_from_payload(raw: object) -> AudienceChannel:
@@ -435,17 +443,40 @@ def member_from_payload(
     )
 
 
-def _member_id(raw: object) -> str:
+def member_id_from_payload(raw: object) -> str:
+    """The user id of a member, or of a member removal, from Discord's JSON, or `ReadFailed`."""
     return _snowflake(_dict(_dict(raw, "member").get("user"), "member_user").get("id"), "member_id")
 
 
-def _timed_out(value: object, now: datetime) -> bool:
+def role_from_payload(raw: object) -> tuple[str, int]:
+    """A role's id and permission bits from Discord's JSON, or `ReadFailed`."""
+    role = _dict(raw, "role")
+    return _snowflake(role.get("id"), "role_id"), _bits(role.get("permissions"), "role_permissions")
+
+
+def id_from_payload(value: object, what: str) -> str:
+    """A snowflake field from Discord's JSON, or `ReadFailed` naming `what`."""
+    return _snowflake(value, what)
+
+
+def timeout_from_payload(raw: object) -> datetime | None:
+    """When a member's time-out ends, from Discord's member JSON (None when it has none), or
+    `ReadFailed`."""
+    return _until(_dict(raw, "member").get("communication_disabled_until"))
+
+
+def _until(value: object) -> datetime | None:
     if value is None:
-        return False
+        return None
     try:
-        return datetime.fromisoformat(_str(value, "timeout")) > now
+        return datetime.fromisoformat(_str(value, "timeout"))
     except ValueError:
         raise ReadFailed("timeout") from None
+
+
+def _timed_out(value: object, now: datetime) -> bool:
+    until = _until(value)
+    return until is not None and until > now
 
 
 def _dict(value: object, what: str) -> dict[str, Any]:
@@ -476,11 +507,6 @@ def _snowflake(value: object, what: str) -> str:
     if not isinstance(value, str) or not value.isdigit():
         raise ReadFailed(f"{what}_missing")
     return value
-
-
-def permissions_from_payload(value: object) -> int:
-    """A role's permission bits from Discord's JSON, or `ReadFailed`."""
-    return _bits(value, "role_permissions")
 
 
 def _bits(value: object, what: str) -> int:

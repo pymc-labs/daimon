@@ -13,6 +13,9 @@ if TYPE_CHECKING:
     from daimon.core.channel_audience import ChannelAudience
 
 AUDIENCE_CONTAINED: Final = "audience_contained"
+#: The room's facts stayed unknown past the output gate's wait for an answer's write:
+#: refused like a contained room, but nobody knows outsiders can read it.
+AUDIENCE_UNCONFIRMED: Final = "audience_unconfirmed"
 AudienceRefusal = Literal["audience_contained"]
 
 
@@ -31,4 +34,4 @@ def audience_refusal(
     return AUDIENCE_CONTAINED
 
 
-__all__ = ["AUDIENCE_CONTAINED", "AudienceRefusal", "audience_refusal"]
+__all__ = ["AUDIENCE_CONTAINED", "AUDIENCE_UNCONFIRMED", "AudienceRefusal", "audience_refusal"]

@@ -1290,7 +1290,7 @@ async def test_create_thread_composite_target_refused_before_any_api_call(
     runtime = await _make_runtime(committing_sessionmaker)
     auth = _auth()
     with aioresponses() as m:
-        with pytest.raises(ToolError, match="thread root"):
+        with pytest.raises(ToolError, match="new thread opens in a channel"):
             await _slack_create_thread_impl(
                 runtime,
                 auth,

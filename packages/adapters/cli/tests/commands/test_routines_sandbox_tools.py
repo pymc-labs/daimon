@@ -1,4 +1,6 @@
-"""`daimon routines sandbox-tools`: the operator writes `routine_sandbox_tools` values."""
+"""`daimon routines sandbox-tools`: the operator writes `routine_sandbox_tools` values.
+
+`daimon routines reword` keeps them, so its test sits here too."""
 
 import uuid
 from datetime import UTC, datetime
@@ -11,6 +13,7 @@ import daimon.core.routine_sandbox as routine_sandbox
 import pytest
 from daimon.adapters.cli.commands.routines import (
     run_agent_sandbox_tools,
+    run_reword,
     run_sandbox_tools,
     sandbox_pin_lines,
 )
@@ -24,7 +27,7 @@ from daimon.core.routine_sandbox import PIN_UNAVAILABLE_REFUSAL, own_opt_in, rou
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_changes import WORKSPACE_ID, list_changes
 from daimon.core.stores.domain import AgentSandboxPin, RoutineRow, SandboxPin
-from daimon.core.stores.routines import create_routine
+from daimon.core.stores.routines import create_routine, get_routine, prompt_sha256
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from pydantic import PostgresDsn, SecretStr
@@ -286,6 +289,44 @@ async def test_off_by_a_reused_name_points_at_the_list(
     assert "set off" in text, "the name's agent has no value yet"
     text = await _agent_run(db_session_factory, row.tenant_id, value="off")
     assert "already off" in text and "sandbox-tools-list" in text, "told how to find the holder"
+
+
+async def test_reword_previews_then_applies_keeping_the_owner_and_opt_in(
+    db_session_factory: Any,
+) -> None:
+    """The dry run shows what the operator re-approves; applying its values changes the text only."""
+    [row] = await _routines(
+        db_session_factory, 1, destination_kind="channel", destination_id="c-1", channel_id="c-1"
+    )
+    await _routine_run(db_session_factory, [row])
+
+    async def reword(**kw: Any) -> str:
+        output = StringIO()
+        args: dict[str, Any] = {"expect": None, "reason": "", "dry_run": False, **kw}
+        await run_reword(
+            rt=_rt(db_session_factory), console=Console(file=output, width=300),
+            tenant_id=row.tenant_id, routine_id=row.id, message="routine 0, reworded\n", **args,
+        )  # fmt: skip
+        return output.getvalue()
+
+    preview = await reword()
+    shown = {k: v for k, _, v in (line.partition(": ") for line in preview.splitlines()) if v}
+    assert shown["sha256"] == prompt_sha256("routine 0")
+    assert {k: shown[k] for k in ("owner", "agent", "destination", "sandbox_tools_opt_in")} == {
+        "owner": "1001", "agent": "daimon (ag)", "destination": "channel c-1",
+        "sandbox_tools_opt_in": "routine (kept)",
+    }, "who runs it, where it posts and what the operator re-approves"  # fmt: skip
+    assert shown["apply_blocked"] == "no"
+    assert "-routine 0\n\\ No newline at end of file\n+routine 0, reworded\n" in preview, "diff"
+    assert "Dry run: nothing written." in preview and "--expect-sha256" in preview
+    expect = (shown["sha256"], datetime.fromisoformat(shown["updated_at"]))
+    applied = await reword(expect=expect, reason="old Discord tool")
+    assert "Applied. updated_at: " in applied
+    async with db_session_factory() as session:
+        after = await get_routine(session, row.id, tenant_id=row.tenant_id)
+    assert after is not None and after.trigger_message == "routine 0, reworded\n"
+    assert (after.created_by_user_id, after.destination_id) == ("1001", "c-1")
+    assert await _values(db_session_factory, [after]) == [("on", PIN)], "the opt-in is kept"
 
 
 async def test_the_list_shows_agents_then_routines(

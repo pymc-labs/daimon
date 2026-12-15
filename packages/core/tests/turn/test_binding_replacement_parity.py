@@ -25,7 +25,14 @@ from daimon.core.turn.replace_binding import (
     recorded_facts,
     replace_binding,
 )
-from mux.contracts.events import AgentMessagePayload, TextPart, UserMessagePayload
+from mux.contracts.events import (
+    AgentMessagePayload,
+    ArtifactPart,
+    ImagePart,
+    TextPart,
+    ToolUsePayload,
+    UserMessagePayload,
+)
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import UnsupportedCapability
@@ -78,24 +85,29 @@ def test_host_decides_and_replaces_through_the_core_helper(profile: str) -> None
     assert {"binding_decision", "replace_binding"} <= called, module.__name__
 
 
+TEXT_ONLY: tuple[object, ...] = (
+    AgentMessagePayload(item_id="i", content=(TextPart(text="It is 42."),)),
+    UserMessagePayload(input_id="u", content=(TextPart(text="What is the answer?"),)),
+)
+
+
 @dataclass
 class _Backend:
     """An old session's Events, Sessions and Artifacts ports, counting terminations."""
 
     ended: list[str] = field(default_factory=list[str])
     archive_supported: bool = False
+    payloads: tuple[object, ...] = TEXT_ONLY
+    more_pages: bool = False
 
     def __post_init__(self) -> None:
         self.events = SimpleNamespace(list=self._list)
         self.sessions = SimpleNamespace(archive=self._archive, delete=self._delete)
 
     async def _list(self, scope: Scope, ref: ResourceRef, *, page: object) -> object:
-        payloads = (
-            AgentMessagePayload(item_id="i", content=(TextPart(text="It is 42."),)),
-            UserMessagePayload(input_id="u", content=(TextPart(text="What is the answer?"),)),
-        )
-        events = [SimpleNamespace(typed_payload=lambda p=p: p) for p in payloads]
-        return SimpleNamespace(data=events, has_more=False, next_cursor=None)
+        events = [SimpleNamespace(typed_payload=lambda p=p: p) for p in self.payloads]
+        cursor = "next" if self.more_pages else None
+        return SimpleNamespace(data=events, has_more=self.more_pages, next_cursor=cursor)
 
     async def _archive(self, scope: Scope, ref: ResourceRef, *, key: str) -> None:
         if not self.archive_supported:
@@ -198,6 +210,82 @@ async def test_every_binding_field_change_continues_without_raising(
     assert "What is the answer?" in continuity.user_prefix
     assert "Not carried over" in continuity.user_prefix
     assert "summar" not in continuity.user_prefix.lower()
+    # Only text was exchanged, so the transcript carried all of it.
+    assert continuity.transfer_kind == "full" and continuity.session_state().lost == ()
+    assert "held no files" in continuity.user_prefix
+
+
+def _framing(continuity: object) -> str:
+    prefix = getattr(continuity, "user_prefix", "")
+    blocks = getattr(continuity, "system_blocks", ())
+    return prefix + "".join(block["text"] for block in blocks)
+
+
+_REF = ResourceRef(id="file-1", kind="artifact", provider="openai", account_scope_id="scope-1")
+
+
+@pytest.mark.parametrize(
+    ("payloads", "more_pages"),
+    [
+        pytest.param(
+            (
+                *TEXT_ONLY,
+                ToolUsePayload(call_id="c", tool_name="code_execution", input={}, executor="agent"),
+            ),
+            False,
+            id="a tool ran",
+        ),
+        pytest.param(
+            (UserMessagePayload(input_id="u", content=(ArtifactPart(artifact=_REF),)),),
+            False,
+            id="a person sent a file",
+        ),
+        pytest.param(
+            (
+                AgentMessagePayload(
+                    item_id="i", content=(ImagePart(media_type="image/png", data_base64="AA=="),)
+                ),
+            ),
+            False,
+            id="the agent sent an image",
+        ),
+        pytest.param(TEXT_ONLY, True, id="older pages went unread"),
+    ],
+)
+async def test_an_old_session_that_may_hold_work_says_its_files_did_not_come_across(
+    payloads: tuple[object, ...], more_pages: bool
+) -> None:
+    store = MemoryStateStore()
+    old = _binding(_facts("gemini.inline_reuse"))
+    await store.put_binding(old, expected_generation=0)
+    stored = await store.get_binding(SLOT)
+    assert stored is not None
+
+    async def create(era: str, mounts: object, lease: object) -> ProviderBinding:
+        return stored.model_copy(update={"native_refs": {"session": "new"}})
+
+    replaced = await replace_binding(
+        store=store,
+        slot=SLOT,
+        scope=SCOPE,
+        old=OldSession(
+            binding=stored,
+            ref=ResourceRef(
+                id="old-session", kind="session", provider="gemini", account_scope_id="scope-1"
+            ),
+            backend=_Backend(payloads=payloads, more_pages=more_pages),  # pyright: ignore[reportArgumentType]
+        ),
+        reasons=("history_unreadable",),
+        create=create,
+        now=datetime.now(UTC),
+        model_id="gemini-3.8-flash",
+        agent_name="Daimon",
+    )
+    continuity = replaced.continuity
+    assert continuity.state == "replaced" and continuity.transfer_kind == "transcript"
+    assert continuity.session_state().lost == ("working files",)
+    assert continuity.announces_replacement()
+    assert "files could not be saved" in _framing(continuity)
 
 
 async def test_unreadable_old_session_gets_the_lost_workspace_framing() -> None:

@@ -47,8 +47,7 @@ async def _seed(
 ) -> tuple[uuid.UUID, uuid.UUID]:
     async with sessionmaker.begin() as session:
         tenant = await make_tenant(session, platform="discord", workspace_id=workspace_id)
-        if dm:
-            await set_dm_enabled(session, tenant_id=tenant.id, enabled=True)
+        await set_dm_enabled(session, tenant_id=tenant.id, enabled=dm)
     request = ContinuationRequest(
         tenant_id=tenant.id,
         platform="discord",

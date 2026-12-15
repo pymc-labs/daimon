@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
@@ -23,6 +24,7 @@ from daimon.core import direct_messages as core_direct_messages
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings, TurnQueueSettings
 from daimon.core.direct_messages import cold_dm_text, reply_to_dm, start_dm
+from daimon.core.discord_card import component_text
 from daimon.core.errors import DaimonError
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.handoff_context import TranscriptTurn
@@ -59,6 +61,11 @@ from mux.testing.drivers.anthropic.ma import (
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy import text as sql_text
 from sqlalchemy.ext.asyncio import async_sessionmaker
+
+
+def _card(kwargs: dict[str, Any]) -> str:
+    """The words of a card Daimon sent: every text block of its view."""
+    return "\n".join(component_text(kwargs["view"].to_components()))
 
 
 async def _setup(
@@ -258,9 +265,11 @@ async def _reply(deps, route, *, message_id="1", content="hello", role=Role.USER
     )
 
 
-async def test_dms_are_off_without_an_explicit_tenant_policy(db_session, db_session_factory):
+async def test_dms_are_on_until_a_tenant_turns_them_off(db_session, db_session_factory):
     tenant = await make_tenant(db_session)
-    assert not await dm_enabled(db_session, tenant_id=tenant.id)
+    assert await dm_enabled(db_session, tenant_id=tenant.id), "on by default"
+    await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=False)
+    assert not await dm_enabled(db_session, tenant_id=tenant.id), "off when an admin says so"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack"])
@@ -511,7 +520,7 @@ async def test_discord_answers_an_unselected_dm_once_without_guild_or_model_call
     await cog.on_message(message)
     bot.get_guild.assert_not_called()
     message.channel.send.assert_awaited_once()
-    assert "/dm-me" in message.channel.send.await_args.kwargs["embed"].description
+    assert "/dm-me" in _card(message.channel.send.await_args.kwargs)
 
 
 async def test_discord_refuses_a_departed_member_before_running_a_dm(
@@ -630,7 +639,7 @@ async def test_discord_dm_waits_for_a_global_slot_and_releases_on_success_and_er
             await asyncio.gather(first, second)
     assert replies == ["reply", "reply"]
     assert not any(
-        "embed" in call.kwargs and call.kwargs["embed"].description == GLOBAL_CAP_NOTICE
+        "view" in call.kwargs and _card(call.kwargs) == GLOBAL_CAP_NOTICE
         for call in channel.send.await_args_list
     )
     assert bot.turn_queue.in_flight() == 0
@@ -857,7 +866,7 @@ async def test_discord_move_command_seeds_and_runs_a_real_private_turn(
         return
     assert route is not None
     assert "Continue this task privately" in route.context
-    assert "discord.com/channels/123/100" in dm.send.call_args.kwargs["embed"].description
+    assert "discord.com/channels/123/100" in _card(dm.send.call_args.kwargs)
     message = MagicMock(spec=discord.Message)
     message.author.bot = False
     message.author.id = 42
@@ -866,7 +875,7 @@ async def test_discord_move_command_seeds_and_runs_a_real_private_turn(
     message.content = "Please continue"
     await cog.on_message(message)
     assert streams == ["ses_dm_1"]
-    assert dm.send.await_count == 2
+    assert dm.send.await_count == 3, "the hand-over card, then the turn's card and its answer"
     assert "Please continue" in json.dumps(sent[-1])
 
 
@@ -1870,9 +1879,7 @@ async def test_discord_dm_move_from_thread_under_sealed_parent_refuses_with_real
 
     thread.history.assert_not_called()
     member.create_dm.assert_not_called()
-    assert "Only conversations inside" in (
-        interaction.followup.send.await_args.kwargs["embed"].description
-    )
+    assert "Only conversations inside" in (_card(interaction.followup.send.await_args.kwargs))
 
 
 async def test_slack_dm_move_withholds_a_thread_sealed_on_its_own_with_real_admission(
@@ -2080,6 +2087,4 @@ async def test_discord_generic_guidance_does_not_resolve_guild_or_run_a_model(db
     await DirectMessageCog(bot).on_message(message)
     bot.get_guild.assert_not_called()
     message.channel.send.assert_awaited_once()
-    assert message.channel.send.await_args.kwargs["embed"].description == cold_dm_text(
-        "discord", dms_on=None
-    )
+    assert _card(message.channel.send.await_args.kwargs) == cold_dm_text("discord", dms_on=None)

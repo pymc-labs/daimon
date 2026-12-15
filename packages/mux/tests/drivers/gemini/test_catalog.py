@@ -135,6 +135,54 @@ async def test_unverified_get_keeps_fence_without_fabricating_agent(case: Case) 
         assert records.creations and not records.agents
 
 
+async def test_an_agent_google_no_longer_has_is_made_again_under_its_id(case: Case) -> None:
+    """The key moved to another Google project: the verified definition is posted again."""
+    made = await case.driver.agents.create(SCOPE, spec(), key="moved")
+    adapter = case.driver.catalog_adapter
+    assert adapter is not None
+    posted = case.wire.agents[made.ref.id]
+    case.wire.agents.clear()
+    case.wire.requests.clear()
+
+    # A read never makes it again: absence alone cannot certify an agent.
+    with pytest.raises(ProviderError) as error:
+        await adapter.retrieve(SCOPE, made.ref)
+    assert error.value.category == "not_found"
+    assert await adapter.restore(SCOPE, made.ref) is True
+
+    assert [r.method for r in case.wire.requests] == ["GET", "GET", "POST", "GET"]
+    assert case.wire.agents == {made.ref.id: posted}
+    assert await adapter.retrieve(SCOPE, made.ref) == made
+    case.wire.requests.clear()
+    assert await adapter.restore(SCOPE, made.ref) is False
+    assert [r.method for r in case.wire.requests] == ["GET"]
+
+
+async def test_a_concurrent_remake_of_a_missing_agent_reads_the_winner(case: Case) -> None:
+    made = await case.driver.agents.create(SCOPE, spec(), key="raced")
+    adapter = case.driver.catalog_adapter
+    assert adapter is not None
+    case.wire.unseen_once.add(made.ref.id)
+    case.wire.requests.clear()
+
+    assert await adapter.restore(SCOPE, made.ref) is True
+
+    # The create answered conflict: another call made it first, and the readback checks it.
+    assert [r.method for r in case.wire.requests] == ["GET", "POST", "GET"]
+
+
+async def test_a_refused_agent_read_is_not_taken_as_missing(case: Case) -> None:
+    made = await case.driver.agents.create(SCOPE, spec(), key="refused")
+    adapter = case.driver.catalog_adapter
+    assert adapter is not None
+    case.wire.get_status = 403
+    case.wire.requests.clear()
+    with pytest.raises(ProviderError) as error:
+        await adapter.restore(SCOPE, made.ref)
+    assert error.value.category == "permission"
+    assert [r.method for r in case.wire.requests] == ["GET"]
+
+
 @pytest.mark.parametrize(
     "field",
     [

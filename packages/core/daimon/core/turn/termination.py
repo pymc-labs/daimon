@@ -55,7 +55,8 @@ class TerminationReason(StrEnum):
     COMPLETED = "completed"
     """Terminal idle with an answer (or a degraded one that still answered)."""
     INTERRUPTED = "interrupted"
-    """The user stopped the turn: acked mid-stream, or during a reconnect."""
+    """The user stopped the turn: acked mid-stream, or during a reconnect. A routine run
+    the scheduler's shutdown stopped ends this way too (`daimon.core.fire.run.fire`)."""
     INTERRUPT_TIMEOUT = "interrupt_timeout"
     """A stop was asked for but MA never acknowledged it."""
     CONNECTION_LOST = "connection_lost"

@@ -12,6 +12,7 @@ from daimon.core.turn import driver
 from daimon.core.turn.io import TurnIO
 from daimon.core.turn.posture import BillingExempt
 from daimon.core.turn.state import TurnState
+from daimon.core.usage_billing import ObservationBilled
 from daimon.testing.turn_fakes import RecordingLifecycle
 from mux.contracts.ids import ResourceRef, Scope
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
@@ -69,7 +70,7 @@ def _phased(
     monkeypatch: pytest.MonkeyPatch,
     io: TurnIO,
     progress: Progress,
-    name: Literal["status", "replay"],
+    name: Literal["status", "replay", "replay_usage"],
 ) -> None:
     """Mark the wire reads made inside `io.<name>`, so a script fails the read it
     names and no other. Only the marker is added; the IO's own method runs."""
@@ -96,6 +97,8 @@ async def drive(
     """The real `run_turn` on the mux path, with `io` as the backend's turn IO."""
     _phased(monkeypatch, io, progress, "status")
     _phased(monkeypatch, io, progress, "replay")
+    if progress.script.metered:
+        _phased(monkeypatch, io, progress, "replay_usage")
     monkeypatch.setattr(driver, "turn_io", lambda *args, **kwargs: io)
     transport = ScriptedTransport()
     lifecycle = _Lifecycle(progress)
@@ -108,7 +111,9 @@ async def drive(
                 user_message="question",
                 lifecycle=lifecycle,
                 cancel=asyncio.Event(),
-                billing=BillingExempt(reason="headless-unrecorded"),
+                billing=ObservationBilled(progress.record_usage)
+                if progress.script.metered
+                else BillingExempt(reason="headless-unrecorded"),
                 scope=SCOPE,
                 render_interval_s=3600,
                 interrupt_timeout_s=1.0,

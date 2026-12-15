@@ -29,7 +29,7 @@ from typing import Literal
 import anthropic as anthropic_errors
 from anthropic import AsyncAnthropic
 from daimon.core.agent_pins import agent_pin_names
-from daimon.core.channel_audience import channel_has_outsiders
+from daimon.core.channel_audience import settled_audience
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
@@ -81,15 +81,22 @@ async def held_place(
     (None is no signal) and the channel is not recorded as shared. Anything
     else, an unknown asker included, is held: reading memory fails closed.
     Nothing is recorded here, so an `UNKNOWN` asker marks nothing.
-    `channel_id` is the parent channel.
+    `channel_id` is the parent channel. Every caller's `session` already holds the
+    asker's principal write (`get_or_create_platform_principal`), so the room is judged
+    on its first read, with no wait for a republish of the server's facts: in that gap
+    the place is held.
     """
     client = requester_org is not RequesterOrg.HOST or foreign_home_id is not None
     if (
         client
         or channel_shared is True
         or (
-            await channel_has_outsiders(
-                session, tenant_id=tenant_id, platform=platform, channel_id=channel_id
+            await settled_audience(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                wait=False,
             )
         ).contained
     ):

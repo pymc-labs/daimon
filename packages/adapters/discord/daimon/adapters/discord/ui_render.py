@@ -1,7 +1,8 @@
 """A core `ui.Panel` as one Components V2 container.
 
 The title is a `##` heading over `-#` subtitle rows; each section is one text
-block after a separator; the tone is the accent colour.
+block after a separator. Like Slack and Teams, Discord does not draw the
+tone: a Daimon card has no stripe, so the panel's words carry its state.
 """
 
 from __future__ import annotations
@@ -9,19 +10,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from daimon.adapters.discord import theme
 from daimon.core import ui
 
 import discord
 
 Container = discord.ui.Container[discord.ui.LayoutView]
 Text = discord.ui.TextDisplay[discord.ui.LayoutView]
-
-ACCENT: dict[ui.Tone | None, int | None] = {
-    "alert": theme.COLOR_RED,
-    "warning": theme.COLOR_AMBER,
-    None: None,
-}
 
 
 def gap() -> discord.ui.Separator[discord.ui.LayoutView]:
@@ -51,4 +45,4 @@ def panel_container(
         children += [gap(), Text(section_text(section))]
     if controls:
         children += [gap(), *controls]
-    return discord.ui.Container(*children, accent_colour=ACCENT[panel.tone])
+    return discord.ui.Container(*children)

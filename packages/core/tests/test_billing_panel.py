@@ -91,6 +91,8 @@ def test_fmt_usd_formats_cents_and_thousands() -> None:
     assert fmt_usd(Decimal("1000")) == "$1,000.00", "Decimal gets a thousands separator"
     assert fmt_usd(2500.75) == "$2,500.75", "float gets a thousands separator"
     assert fmt_usd(Decimal("-12.5")) == "-$12.50", "the sign goes before the dollar"
+    assert fmt_usd(Decimal("0.004")) == "<$0.01", "a sub-cent amount never reads $0.00"
+    assert fmt_usd(Decimal("0.005")) == "$0.01", "half a cent rounds up, as the web's usd"
 
 
 def _ends(day: int) -> datetime:

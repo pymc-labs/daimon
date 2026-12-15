@@ -48,7 +48,7 @@ from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_rename import AgentRenameRefused
 from daimon.core.config import Settings
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
-from daimon.core.errors import DaimonError, SpecError, StoreError
+from daimon.core.errors import AgentNameReserved, DaimonError, SpecError, StoreError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -997,6 +997,20 @@ async def test_agents_create_rejects_when_name_exists_in_tenant(
     assert post_calls == [], (
         "create must not POST to /v1/agents when a same-name agent already exists in the tenant"
     )
+
+    # `<agent>-reader` is kept for that agent's report reader; a free name gets to the create.
+    spec_path.write_text("name: New-Agent-Reader\nmodel: claude-sonnet-4-6\n")
+    with pytest.raises(AgentNameReserved, match="Pick another name"):
+        await agents_create(rt=rt, console=console, path=spec_path)
+    assert post_calls == []
+    spec_path.write_text("name: other-reader\nmodel: claude-sonnet-4-6\n")
+    failing = MARouter()
+    failing.add("GET", r"/v1/agents", lambda req, m: list_response([existing_agent]))
+    failing.add("POST", r"/v1/agents", lambda req, m: post_calls.append(req.url.path) or 1 / 0)
+    rt = build_cli_runtime(db_session_factory, router=failing, settings=_FakeSettings())
+    with pytest.raises(Exception) as past:  # the create itself fails here, past the check
+        await agents_create(rt=rt, console=console, path=spec_path)
+    assert not isinstance(past.value, AgentNameReserved) and post_calls, past.value
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,12 @@ from daimon.core.turn.errors import AdmissionDenied
 from .watch_fixtures import WatchDiscordRest, enrolled_page_watch
 
 
+@pytest.fixture(autouse=True)
+def _no_bot_access_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Denial is the subject here; a test that wants the wait turns it on itself."""
+    monkeypatch.setattr(watch_access, "bot_access_wait_on", AsyncMock(return_value=False))
+
+
 class PoisonCache:
     def __getattribute__(self, name):
         raise AssertionError(f"Watch authorization read gateway cache attribute: {name}")
