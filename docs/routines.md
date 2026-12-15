@@ -46,7 +46,7 @@ numbers"), or use a panel:
 The CLI creates routines for an owner (`daimon routines create`), sets
 [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools), checks
 [owners' roles](admins.md#limit-an-agent-to-roles) and
-[moves routines in from another system](routine-migration.md).
+[moves routines in from another system](imports.md#routines).
 
 `--destination dm|channel|thread` (with `--destination-id`) runs the checks
 below; `--dry-run` saves nothing. The operator may name any agent, counted as the
@@ -118,7 +118,7 @@ Each tick, the scheduler:
 
 The scheduler also runs [long jobs](long-jobs.md), cleans up
 [compute sessions](compute.md) and sweeps
-[usage](billing.md#recover-unbilled-usage), each on its own loop.
+[usage](billing.md#balance-usage-and-recovery), each on its own loop.
 
 A dispatcher bounds concurrency, so a slow routine cannot hold up later ticks or
 overlap itself. A crash after a claim can lose that run.
@@ -156,7 +156,7 @@ running. A routine in a
 channel shared with another organisation runs held to that channel, with only
 that channel's memory and no DM fallback.
 
-[Repository memory](repo-memory.md) gives a routine the shared entries for its working
+[Repository memory](context.md#what-it-holds) gives a routine the shared entries for its working
 repository, and its tools refuse routine calls.
 
 Each routine session is stamped like a turn in the channel it fires into, and
@@ -286,7 +286,7 @@ the `scheduler` service they never fire. The process will not boot without `DAIM
 [public URL](configuration.md#daimon_mcp__public_url)).
 
 Four gates apply to every run: the invoker allowlist against the creator, the
-credit balance, the owner's spend [allowance](allowances.md) and a channel routine's
+credit balance, the owner's spend [allowance](billing.md#allowances) and a channel routine's
 channel budget, checked last
 ([billing.md](billing.md#channel-budgets)). A refused run records the reason and fires at its next slot. On Discord each fire, and each delivery,
 checks the creator's live membership, roles and admin permissions. Elsewhere
