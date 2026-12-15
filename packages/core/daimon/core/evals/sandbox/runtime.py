@@ -29,8 +29,9 @@ from daimon.core.output_delivery import DeliverableFile
 from mux.contracts.ids import Provider
 from mux.profiles import CONTROL_PLANE_HOSTS
 
-#: The worker the pod runs: a provider's environment worker, or "probe" (none).
-Executor = Provider | Literal["probe"]
+#: The worker the pod runs: a provider's environment worker, a CLI arm's turn server ("cli"),
+#: or "probe" (none).
+Executor = Provider | Literal["probe", "cli"]
 #: The image's uids (`apps/eval-sandbox/image`).
 EXEC_UID: Final = 10000
 AGENT_UID: Final = 10001
@@ -89,6 +90,8 @@ class PodSpec:
     limits: PodLimits = PodLimits()
     #: The shared provider environment the pod's executor polls, if any (`environment_label`).
     shared_environment: str | None = None
+    #: Live MCP target hosts the executor reaches through the world (a CLI arm's).
+    targets: frozenset[str] = frozenset()
 
 
 def environment_label(environment_id: str) -> str:
@@ -165,18 +168,16 @@ async def read_files(runtime: SandboxRuntime, pod: PodHandle, root: str) -> list
 
 
 def gateway_config(spec: PodSpec) -> bytes:
-    hosts = sorted(
-        spec.control_plane
-        | (frozenset[str]() if spec.executor == "probe" else CONTROL_PLANE_HOSTS[spec.executor])
-        | spec.passthrough
-    )
+    executor = spec.executor
+    own = frozenset[str]() if executor in ("probe", "cli") else CONTROL_PLANE_HOSTS[executor]
     return json.dumps(
         {
             "world_url": spec.world_url,
             "world_token": spec.world_token,
             "item": str(spec.item.id),
-            "control_plane": hosts,
+            "control_plane": sorted(spec.control_plane | own | spec.passthrough),
             "registries": spec.registries,
+            "targets": sorted(spec.targets),
         }
     ).encode()
 

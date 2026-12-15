@@ -62,6 +62,7 @@ from daimon.core.evals.runner.tools import (
 )
 from daimon.core.evals.sandbox.ca import EvalCA
 from daimon.core.evals.sandbox.runtime import (
+    Executor,
     PodFile,
     PodHandle,
     PodLimits,
@@ -576,26 +577,8 @@ class EvalTurns:
 
     async def _pod(self, request: TurnRequest, executor: Provider,
                    config: Mapping[str, str]) -> PodHandle:  # fmt: skip
-        pods, case = self.pods, request.case
-        world_item = await self.world.item(request.item_id)
-        assert world_item is not None, "the item is running"
-        files = [
-            PodFile(f.path, await self.world.blob(world_item, f.blob.sha256),
-                    int(f.mode, 8) if f.mode else 0o644)
-            for f in case.world.files or [] if f.path.startswith("/workspace/")
-        ]  # fmt: skip
-        spec = PodSpec(
-            item=world_item, image=pods.image, executor=executor, world_url=pods.world_url,
-            world_token=request.world_token, ca=pods.ca, executor_config=config, files=files,
-            env=(case.world.env and case.world.env.vars) or {},
-            control_plane=CONTROL_PLANE_HOSTS[executor], passthrough=pods.passthrough,
-            registries=pods.registries,
-            clock=case.clock.now, limits=pods.limits,
-            shared_environment=pods.environment_id if executor == _SHARED else None,
-        )  # fmt: skip
-        pod = await pods.runtime.start(spec)
-        await wait_ready(pods.runtime, pod)
-        return pod
+        return await start_pod(self.pods, self.world, request, executor, config,
+                               control_plane=CONTROL_PLANE_HOSTS[executor])  # fmt: skip
 
     async def _seed_memory(self, item: _Item) -> None:
         memory = (item.case.agent_context and item.case.agent_context.memory) or []
@@ -677,6 +660,34 @@ class EvalTurns:
         sha = hashlib.sha256(file.content).hexdigest()
         await self.world.keep_blob(item.run_tenant_id, sha, file.mime_type, file.content)
         item.surface.file(file.filename, file.mime_type, sha, len(file.content), OUTPUTS_DIR)
+
+
+async def start_pod(
+    pods: PodSettings, world: FakeWorld, request: TurnRequest, executor: Executor,
+    config: Mapping[str, str], *, control_plane: frozenset[str],
+    targets: frozenset[str] = frozenset(),
+) -> PodHandle:  # fmt: skip
+    """The item's pod, ready: the case's workspace files and the arm's context profile, the
+    case's environment and clock, and the executor with `config`."""
+    case = request.case
+    world_item = await world.item(request.item_id)
+    assert world_item is not None, "the item is running"
+    files = [
+        PodFile(f.path, await world.blob(world_item, f.blob.sha256),
+                int(f.mode, 8) if f.mode else 0o644)
+        for f in case.world.files or [] if f.path.startswith("/workspace/")
+    ]  # fmt: skip
+    spec = PodSpec(
+        item=world_item, image=pods.image, executor=executor, world_url=pods.world_url,
+        world_token=request.world_token, ca=pods.ca, executor_config=config,
+        files=[*files, *request.files], env=(case.world.env and case.world.env.vars) or {},
+        control_plane=control_plane, passthrough=pods.passthrough, registries=pods.registries,
+        clock=case.clock.now, limits=pods.limits,
+        shared_environment=pods.environment_id if executor == _SHARED else None, targets=targets,
+    )  # fmt: skip
+    pod = await pods.runtime.start(spec)
+    await wait_ready(pods.runtime, pod)
+    return pod
 
 
 def _usage(request: TurnRequest, billed: Callable[[Decimal], Decimal | None]) -> Usage:
