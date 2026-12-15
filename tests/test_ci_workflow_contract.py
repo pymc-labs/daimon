@@ -33,6 +33,14 @@ _spec = importlib.util.spec_from_file_location("ci_plan", _ROOT / "scripts/ci/pl
 assert _spec and _spec.loader
 _plan = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_plan)
+_runs_spec = importlib.util.spec_from_file_location(
+    "workflow_pytest_runs", _ROOT / "tests/workflow_pytest_runs.py"
+)
+assert _runs_spec and _runs_spec.loader
+_runs = importlib.util.module_from_spec(_runs_spec)
+_runs_spec.loader.exec_module(_runs)
+pytest_runs = _runs.pytest_runs
+pytest_targets = _runs.pytest_targets
 
 
 def _legs(job: dict[str, Any]) -> list[dict[str, Any]]:
@@ -166,40 +174,38 @@ def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
                 assert "--junitxml=" in command
 
 
-#: A pytest run in a step: `uv run [--with X] pytest` or `python -m pytest`, up to the end of
-#: its shell command.
-_PYTEST_RUN = re.compile(r"(?:\buv run(?: --with \S+)* pytest|-m pytest)\b[^&;\n]*")
-
-
-def _pytest_runs(run: str) -> list[str]:
-    """Every pytest run in a step's shell text, its continued lines joined."""
-    return _PYTEST_RUN.findall(run.replace("\\\n", " "))
-
-
 def test_the_pytest_run_scan_finds_each_spelling() -> None:
-    assert _pytest_runs("uv run pytest a -n 2 \\\n  --durations=50 && echo done") == [
+    assert pytest_runs("uv run pytest a -n 2 \\\n  --durations=50 && echo done") == [
         "uv run pytest a -n 2    --durations=50 "
     ]
-    assert _pytest_runs("uv pip install pytest pytest-xdist && exec python -m pytest b") == [
+    assert pytest_runs("uv pip install pytest pytest-xdist && exec python -m pytest b") == [
         "-m pytest b"
     ]
-    assert _pytest_runs("uv run --with playwright==1.63.0 pytest c") != []
-    assert _pytest_runs("uv run python scripts/ci/plan.py") == []
+    assert pytest_runs("uv run --with playwright==1.63.0 pytest c") != []
+    assert pytest_runs("uv run python scripts/ci/plan.py") == []
+    assert pytest_targets(
+        "python -m pytest -c x.ini --rootdir . packages/mux/tests -n 4 --timeout=300 -p no:x t"
+    ) == ["packages/mux/tests", "t"]
 
 
-def test_every_pytest_run_in_ci_lists_its_fifty_slowest_tests() -> None:
-    """So a slow test shows in every job's log, the standalone mux run and the image's own
-    Python included."""
-    runs = {
-        (name, step.get("name", "")): _pytest_runs(step.get("run", ""))
-        for name, job in _workflow("ci.yml")["jobs"].items()
+def test_every_pytest_run_in_every_workflow_lists_its_fifty_slowest_tests() -> None:
+    """So a slow test shows in every log: CI's jobs, the standalone mux run, the image's own
+    Python and the other workflows that run pytest."""
+    runs = [
+        (path.name, name, command)
+        for path in sorted(_WORKFLOWS.glob("*.yml"))
+        for name, job in _workflow(path.name).get("jobs", {}).items()
         for step in job.get("steps", [])
+        for command in pytest_runs(step.get("run", ""))
+    ]
+    assert {workflow for workflow, _, _ in runs} >= {"ci.yml", "azure-infra.yml", "contract.yml"}
+    assert {job for workflow, job, _ in runs if workflow == "ci.yml"} >= {
+        "pytest-db",
+        "mux-standalone",
+        "image-smoke",
     }
-    found = {where: found for where, found in runs.items() if found}
-    assert {name for name, _ in found} >= {"pytest-db", "mux-standalone", "image-smoke"}
-    for where, commands in found.items():
-        for command in commands:
-            assert "--durations=50" in command, (where, command)
+    missing = [run for run in runs if "--durations=50" not in run[2]]
+    assert not missing, missing
 
 
 def test_core_legs_check_out_full_history() -> None:

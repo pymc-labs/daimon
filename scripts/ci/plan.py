@@ -36,6 +36,8 @@ FILES: dict[str, str] = {
     "azure.yaml": "repo",
     "Makefile": "repo",
     "scripts/setup-test-db.sh": "repo",
+    # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
+    "tests/workflow_pytest_runs.py": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
     "scripts/ci/migration_upgrade.py": "migration-check",
     "scripts/ci/image_tls_check.py": "image-check",
@@ -116,8 +118,9 @@ _HOSTS = (*DAIMON, "image-daimon")
 #: Suites (matrix `suite` values, or the job's own key) each area needs.
 #: tests/test_ci_plan.py checks the leaf areas against what the tests import.
 SUITES: dict[str, tuple[str, ...]] = {
-    # tests/test_docs_knowledge.py reads docs/, docker-compose.yml and .env.example.
-    "docs": ("core",),
+    # tests/test_docs_knowledge.py reads docs/, docker-compose.yml and .env.example; some
+    # parity tests read the pages whose claims they hold.
+    "docs": ("core", "parity"),
     "prose": (),
     "generated": ("lint", "core"),
     "tooling": ("lint",),
@@ -154,7 +157,8 @@ SUITES: dict[str, tuple[str, ...]] = {
     "migrations": (*_HOSTS, "mux", "migration-upgrade"),
     # A script, so ruff runs on it as well.
     "migration-check": ("lint", "migration-upgrade"),
-    "image-check": ("lint", "image-daimon"),
+    # tests/test_ci_workflow_contract.py runs the image's TLS check against a fake store.
+    "image-check": ("lint", "image-daimon", "core"),
     "discord": _HOSTS,
     "slack": _HOSTS,
     "teams": _HOSTS,

@@ -1,13 +1,15 @@
 """scripts/ci/plan.py: which CI jobs a change runs and what a staging deploy refreshes."""
 
+import ast
+import functools
 import importlib.util
+import itertools
 import json
 import os
-import re
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -17,6 +19,14 @@ _spec = importlib.util.spec_from_file_location("ci_plan", _ROOT / "scripts/ci/pl
 assert _spec and _spec.loader
 plan = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(plan)
+_runs_spec = importlib.util.spec_from_file_location(
+    "workflow_pytest_runs", _ROOT / "tests/workflow_pytest_runs.py"
+)
+assert _runs_spec and _runs_spec.loader
+_runs = importlib.util.module_from_spec(_runs_spec)
+_runs_spec.loader.exec_module(_runs)
+pytest_runs = _runs.pytest_runs
+pytest_targets = _runs.pytest_targets
 
 
 def _ci() -> dict[str, Any]:
@@ -83,9 +93,11 @@ def test_prose_runs_nothing() -> None:
     assert _tests(["README.md", "CHANGELOG.md"]) == (set(), set())
 
 
-def test_a_docs_page_runs_the_docs_knowledge_tests() -> None:
+def test_a_docs_page_runs_the_tests_that_read_the_docs() -> None:
     suites, jobs = _tests(["docs/self-hosting.md"])
-    assert suites == {"core"} and jobs == {"pytest-db"}, "tests/test_docs_knowledge.py reads docs/"
+    assert suites == {"core", "parity"} and jobs == {"pytest-db"}, (
+        "the docs knowledge and parity tests"
+    )
 
 
 def test_web_adapter_change_runs_only_its_suites() -> None:
@@ -138,7 +150,7 @@ def test_a_migration_runs_the_upgrade_check_and_nothing_else_does() -> None:
     _, jobs = _tests(["tests/simulated/test_discord.py"])
     assert "image-smoke" in jobs
     _, jobs = _tests(["scripts/ci/image_tls_check.py"])
-    assert jobs == {"lint", "docker-build", "image-smoke"}
+    assert jobs == {"lint", "docker-build", "image-smoke", "pytest-db"}, "the check's own test"
 
 
 def test_a_journey_file_runs_the_journeys() -> None:
@@ -181,11 +193,11 @@ def test_planned_matrices_come_from_the_changes_job() -> None:
 # Test files must not import a leaf area's package unless the planner selects their
 # suite for that area, or a change there would skip the tests that cover it.
 _LEAVES = {
-    "web": r"daimon\.adapters\.web\b",
-    "harness": r"\bdaimon_harness\b",
-    "notebook-host": r"\bnotebook_host\b",
-    "report-host": r"\breport_host\b",
-    "compute-session": r"\bcompute_session\b",
+    "web": "daimon.adapters.web",
+    "harness": "daimon_harness",
+    "notebook-host": "notebook_host",
+    "report-host": "report_host",
+    "compute-session": "compute_session",
 }
 
 
@@ -205,39 +217,213 @@ def _suite_files() -> dict[str, set[Path]]:
     return files
 
 
+def _imports(source: str) -> set[str]:
+    """Every absolute module a source imports, anywhere in it: `from a.b import c` imports
+    `a.b` and `a.b.c`, since `c` may be a module."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            found.add(node.module)
+            found.update(f"{node.module}.{alias.name}" for alias in node.names)
+    return found
+
+
+def _within(module: str, package: str) -> bool:
+    return module == package or module.startswith(f"{package}.")
+
+
+def _imports_leaf(path: Path, leaf: str) -> bool:
+    text = path.read_text(encoding="utf-8")
+    if not all(part in text for part in leaf.split(".")):
+        return False  # cannot import it: skip the parse
+    return any(_within(module, leaf) for module in _imports(text))
+
+
 @pytest.mark.parametrize("leaf", sorted(_LEAVES))
 def test_leaf_packages_are_imported_only_by_selected_suites(leaf: str) -> None:
-    pattern = re.compile(rf"^\s*(from|import)\s+{_LEAVES[leaf]}", re.M)
     offenders = sorted(
         f"{suite}: {path.relative_to(_ROOT)}"
         for suite, paths in _suite_files().items()
         if suite not in plan.SUITES[leaf]
         for path in paths
-        if pattern.search(path.read_text(encoding="utf-8"))
+        if _imports_leaf(path, _LEAVES[leaf])
     )
     assert not offenders
 
 
-# Reads through `Path(__file__).parents[N] / "..."`, directly or through a name bound to it.
-_ANCHOR = re.compile(r"^(\w+)\s*=\s*Path\(__file__\)(?:\.resolve\(\))?\.parents\[(\d+)\]\s*$", re.M)
-_READ = re.compile(
-    r"(?:Path\(__file__\)(?:\.resolve\(\))?\.parents\[(\d+)\]|\b(\w+))((?:\s*/\s*f?\"[^\"{]*\"?)+)"
-)
-_PART = re.compile(r"\"([^\"{]*)")
+def test_the_import_scan_finds_every_form_of_import() -> None:
+    source = """
+from daimon.adapters.web.app import create_app
+from daimon.adapters import web
+import daimon_harness.runner as runner
+from . import notebook_host
+
+def later():
+    import report_host
+"""
+    found = _imports(source)
+    assert {"daimon.adapters.web.app", "daimon.adapters.web", "daimon_harness.runner"} <= found
+    assert "report_host" in found, "an import inside a function counts"
+    assert not any(_within(m, "notebook_host") for m in found), "a relative import is local"
+    assert not _within("daimon.adapters.webhooks", "daimon.adapters.web")
 
 
+#: The shared repository root the source scans import, and the module it comes from.
+_SHARED_ROOT = ("daimon.testing.source_scan", "REPO_ROOT")
+
+
+class _PathReads:
+    """The repository paths a source reads through `Path(__file__)` or the shared
+    `REPO_ROOT`: chains of `/` and `.joinpath` over string constants that start at
+    `Path(__file__)` (with `.resolve()`, `.parent` and `.parents[N]` as they come), at the
+    imported `REPO_ROOT` (under any name), or at a name assigned one. An f-string part ends
+    the chain at its first placeholder. Only paths that exist inside the repository
+    count."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.names: dict[str, tuple[Path, bool]] = {}
+
+    def _parts(self, node: ast.expr) -> tuple[str, bool] | None:
+        """A string constant, or an f-string's text before its first placeholder (and that
+        the chain stops there)."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value, False
+        if isinstance(node, ast.JoinedStr):
+            head = itertools.takewhile(lambda v: isinstance(v, ast.Constant), node.values)
+            return "".join(str(cast("ast.Constant", v).value) for v in head), True
+        return None
+
+    def target(self, node: ast.expr) -> tuple[Path, bool] | None:
+        """Where `node` points, and whether its chain stopped at a placeholder."""
+        match node:
+            case ast.Call(func=ast.Name(id="Path"), args=[ast.Name(id="__file__")]):
+                return self.path, False
+            case ast.Name(id=name):
+                return self.names.get(name)
+            case ast.Call(func=ast.Attribute(value=base, attr="resolve"), args=[]):
+                return self.target(base)
+            case ast.Attribute(value=base, attr="parent"):
+                found = self.target(base)
+                return found and (found[0].parent, found[1])
+            case ast.Subscript(
+                value=ast.Attribute(value=base, attr="parents"), slice=ast.Constant(value=int(up))
+            ):
+                found = self.target(base)
+                if found is None or up >= len(found[0].parents):
+                    return None
+                return found[0].parents[up], found[1]
+            case ast.BinOp(left=base, op=ast.Div(), right=part):
+                return self._joined(base, [part])
+            case ast.Call(func=ast.Attribute(value=base, attr="joinpath"), args=parts):
+                return self._joined(base, parts)
+            case _:
+                return None
+
+    def _joined(self, base: ast.expr, parts: list[ast.expr]) -> tuple[Path, bool] | None:
+        found = self.target(base)
+        if found is None:
+            return None
+        at, stopped = found
+        for part in parts:
+            text = None if stopped else self._parts(part)
+            if text is None:
+                return at, True
+            at, stopped = at / text[0], text[1]
+        return at, stopped
+
+    def reads(self, source: str) -> set[str]:
+        tree = ast.parse(source)
+        module, name = _SHARED_ROOT
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == module and not node.level:
+                for alias in node.names:
+                    if alias.name == name:
+                        self.names[alias.asname or name] = (_ROOT, False)
+        assigns = sorted(
+            (n for n in ast.walk(tree) if isinstance(n, ast.Assign | ast.AnnAssign)),
+            key=lambda n: (n.lineno, n.col_offset),
+        )
+        for node in assigns:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            found = node.value and self.target(node.value)
+            for name in (t.id for t in targets if isinstance(t, ast.Name)):
+                if found:
+                    self.names[name] = found
+        inner = {
+            id(child)
+            for node in ast.walk(tree)
+            for child in (
+                [node.left]
+                if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+                else [node.func.value]
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "joinpath"
+                else []
+            )
+        }
+        out: set[str] = set()
+        for node in ast.walk(tree):
+            chain = isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+            chain = chain or (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "joinpath"
+            )
+            if not chain or id(node) in inner or (found := self.target(node)) is None:
+                continue
+            at = found[0].resolve()
+            if at.is_relative_to(_ROOT) and at.exists() and at != _ROOT:
+                out.add(at.relative_to(_ROOT).as_posix() + ("/" if at.is_dir() else ""))
+        return out
+
+
+@functools.cache
 def _reads(path: Path) -> set[str]:
     text = path.read_text(encoding="utf-8")
-    anchors = {name: int(level) for name, level in _ANCHOR.findall(text)}
-    found: set[str] = set()
-    for level, name, chain in _READ.findall(text):
-        up = int(level) if level else anchors.get(name)
-        if up is None or up >= len(path.parents):
-            continue
-        target = (path.parents[up] / "/".join(_PART.findall(chain))).resolve()
-        if target.is_relative_to(_ROOT) and target.exists():
-            found.add(target.relative_to(_ROOT).as_posix() + ("/" if target.is_dir() else ""))
-    return found
+    scanned = "__file__" in text or _SHARED_ROOT[0] in text
+    return _PathReads(path).reads(text) if scanned else set()
+
+
+_SAMPLE = _ROOT / "packages/core/tests/test_sample.py"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ('ROOT = Path(__file__).parents[3]\nROOT / "docs" / "self-hosting.md"', {"docs/self-hosting.md"}),
+        (
+            "REPO = Path(__file__).resolve().parents[3]\n"
+            'def _page():\n    return REPO / "docs" / "self-hosting.md"',
+            {"docs/self-hosting.md"},
+        ),
+        ('Path(__file__).parents[3].joinpath("docs", "self-hosting.md")', {"docs/self-hosting.md"}),
+        ('DOCS = Path(__file__).parents[3] / "docs"\nDOCS / "self-hosting.md"', {"docs/", "docs/self-hosting.md"}),
+        ('Path(__file__).parent.parent.parent.parent / "mkdocs.yml"', {"mkdocs.yml"}),
+        ('Path(__file__).parents[3] / f"docs/{name}.md" / "x"', {"docs/"}),
+        ('Path(__file__).parents[3] / "docs" / "no-such-page.md"', set()),
+        ('Path("elsewhere") / "docs" / "self-hosting.md"', set()),
+        (
+            "from daimon.testing.source_scan import REPO_ROOT\n"
+            'REPO_ROOT / "docs" / "self-hosting.md"',
+            {"docs/self-hosting.md"},
+        ),
+        (
+            "from daimon.testing.source_scan import REPO_ROOT as _REPO\n"
+            'def _page():\n    return _REPO.joinpath("docs", "self-hosting.md")',
+            {"docs/self-hosting.md"},
+        ),
+        ('REPO_ROOT / "docs" / "self-hosting.md"', set()),
+    ],
+    ids=["named", "renamed-in-a-function", "joinpath", "through-a-name", "parent", "f-string",
+         "missing", "not-from-the-file", "shared-root", "shared-root-renamed",
+         "a-root-not-imported"],
+)  # fmt: skip
+def test_the_read_scan_finds_reads_in_sample_source(source: str, expected: set[str]) -> None:
+    assert _PathReads(_SAMPLE).reads(source) == expected
 
 
 def test_files_a_suite_reads_select_it() -> None:
@@ -350,3 +536,80 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
     *notice, script, mode, flag, passed = result.stdout.splitlines()
     assert [script, mode, flag, passed] == ["scripts/ci/plan.py", "deploy", "--base", base]
     assert bool(notice) is not bool(base)
+
+
+#: Test folders no CI job runs, and why. Each folder that holds a test module is found from
+#: the tree: every top `tests` folder under `packages/`, `apps/` and `qa/`, and each folder
+#: of the top `tests`, whose own `test_*.py` files count one by one.
+_NOT_IN_CI: dict[str, str] = {
+    "tests/baselines": (
+        "never given a job; its tests run offline except the SQL check, which needs an owned "
+        "`daimon_test_nc_*` database and refuses CI's shared `daimon_test`"
+    ),
+    "tests/golden": (
+        "never given a job; the recorded goldens are replayed by `tests/parity`, but this "
+        "folder's own offline tests run nowhere, and some fail on main today"
+    ),
+    "tests/judge": (
+        "never given a job; only `test_manual.py` needs the `judge` marker and a login, the "
+        "rest are offline tests, and some fail on main today"
+    ),
+}
+
+
+def _test_units() -> set[str]:
+    """Every test folder and top-level test file a CI job has to run."""
+    units: set[str] = set()
+    for tree in ("packages", "apps", "qa"):
+        for folder in sorted((_ROOT / tree).rglob("tests")):
+            rel = folder.relative_to(_ROOT)
+            if (
+                folder.is_dir()
+                and not {"node_modules", ".venv"} & set(rel.parts)
+                and "tests" not in rel.parts[:-1]
+                and any(folder.rglob("test_*.py"))
+            ):
+                units.add(rel.as_posix())
+    for path in (_ROOT / "tests").iterdir():
+        if (
+            path.is_dir()
+            and any(path.rglob("test_*.py"))
+            or path.is_file()
+            and path.name.startswith("test_")
+            and path.suffix == ".py"
+        ):
+            units.add(path.relative_to(_ROOT).as_posix())
+    return units
+
+
+def _destinations() -> set[str]:
+    """Every path a ci.yml job hands pytest, globs expanded: a planned leg's `paths`, or the
+    paths of a fixed pytest run."""
+    named: set[str] = set()
+    for job in _ci().values():
+        for leg in plan.matrix_legs(job):
+            named.update(str(leg.get("paths", "")).split())
+        for step in job.get("steps", []):
+            for command in pytest_runs(step.get("run", "")):
+                named.update(pytest_targets(command))
+    return {
+        match.relative_to(_ROOT).as_posix()
+        for pattern in named
+        if "${{" not in pattern and not pattern.startswith(("matrix.", "}}"))
+        for match in _ROOT.glob(pattern)
+    }
+
+
+def _run(path: str, destinations: set[str]) -> bool:
+    return any(path == d or path.startswith(f"{d}/") for d in destinations)
+
+
+def test_every_test_folder_has_a_destination() -> None:
+    """A test folder or top-level test file no CI job runs is a suite nobody runs: give it a
+    leg in `plan.MATRICES`, or name it above with its reason."""
+    units, destinations = _test_units(), _destinations()
+    assert {"packages/adapters/web/tests", "tests/parity", "tests/test_ci_plan.py"} <= units
+    unrun = sorted(path for path in units - set(_NOT_IN_CI) if not _run(path, destinations))
+    assert not unrun, f"no CI job runs {unrun}"
+    named = sorted(p for p in _NOT_IN_CI if p not in units or _run(p, destinations))
+    assert not named, f"named as not run, but gone or run: {named}"
