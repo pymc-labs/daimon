@@ -300,12 +300,12 @@ def test_judge_panel_when_unset_or_sharing_an_arm_provider_then_it_is_refused() 
 
 
 def test_code_scores_when_item_is_recorded_then_checks_are_computed() -> None:
-    scores = _code_scores(_CASE, _item("baseline-a"), [])
+    scores = _code_scores(_CASE, _item("baseline-a"), [], None)
     assert scores and all(s.grader.kind == "code" for s in scores)
     assert any(s.value.pass_ is True for s in scores), "the reply check passes"
     blob = BlobRef(sha256="0" * 64, size=1, media_type="application/x-ndjson")
     unread = _item("baseline-a", transcript={"blob": blob.model_dump()})
-    assert _code_scores(_CASE, unread, []) == [], "no verdict on a transcript not read"
+    assert _code_scores(_CASE, unread, [], None) == [], "no verdict on a transcript not read"
 
 
 class _Client:
