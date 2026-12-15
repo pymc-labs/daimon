@@ -99,6 +99,35 @@ def test_removed_field_of_a_lenient_block_starts_with_a_warning_naming_it(
     assert variable in _variables_warned(logs), logs
 
 
+# What the release with the history store accepted and this one does not read. Named here, not
+# taken from the removed lists, so dropping one from those lists fails a case.
+_HISTORY_STORE_VARIABLES = {
+    "DAIMON_FEATURES__HISTORY_SEARCH": "shadow:locked",
+    "DAIMON_FEATURES__BUILTIN_INTEGRATIONS": "off",
+    "DAIMON_HISTORY_SYNC__DATABASE_URL": "postgresql://sync_writer:p@h:5432/d",
+    "DAIMON_HISTORY_SYNC__PASS_INTERVAL_S": "600.0",
+    "DAIMON_HISTORY_SYNC__ROOM_PAGES_PER_PASS": "20",
+    "DAIMON_HISTORY_SYNC__WORKSPACE_PAGES_PER_PASS": "200",
+    "DAIMON_HISTORY_SYNC__HEALTH_PORT": "8084",
+}
+
+
+@pytest.mark.parametrize("source", ["environment", "env file"])
+@pytest.mark.parametrize("variable", sorted(_HISTORY_STORE_VARIABLES))
+def test_a_history_store_variable_starts_with_a_warning_naming_it(
+    variable: str, source: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = tmp_path / ".env"
+    line = f"{variable}={_HISTORY_STORE_VARIABLES[variable]}"
+    env_file.write_text(line + "\n" if source == "env file" else "")
+    if source == "environment":
+        monkeypatch.setenv(variable, _HISTORY_STORE_VARIABLES[variable])
+    with capture_logs() as logs:
+        settings = load_settings(_env_file=str(env_file))
+    assert not {"history_search", "builtin_integrations"} & set(settings.features)
+    assert _variables_warned(logs) == [variable], logs
+
+
 def test_agent_spec_drops_a_removed_feature_with_a_warning() -> None:
     with capture_logs() as logs:
         spec = AgentSpec.model_validate(

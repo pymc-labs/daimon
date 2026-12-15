@@ -24,7 +24,11 @@ from uuid import UUID
 
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.features.registry import FEATURES, deployment_key, parse_deployment
-from daimon.core.features.removed import without_removed_features, without_removed_fields
+from daimon.core.features.removed import (
+    without_removed_blocks,
+    without_removed_features,
+    without_removed_fields,
+)
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
@@ -3609,11 +3613,12 @@ class Settings(BaseSettings):
     @model_validator(mode="before")
     @classmethod
     def _drop_removed_fields(cls, values: object) -> object:
-        """A removed field left in the environment is ignored with a warning, not fatal."""
-        return (
-            without_removed_fields(cast("dict[str, object]", values))
-            if isinstance(values, dict)
-            else values
+        """A removed field or block left in the environment is ignored with a warning, not
+        fatal."""
+        if not isinstance(values, dict):
+            return values
+        return without_removed_blocks(
+            without_removed_fields(cast("dict[str, object]", values)), os.environ
         )
 
     @model_validator(mode="after")
