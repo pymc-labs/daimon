@@ -29,6 +29,7 @@ from daimon.core.evals.scoring.client import MuxJudgeClient
 from daimon.core.evals.scoring.service import JudgeOutcome, JudgeRequest, ScoringService
 from daimon.core.evals.scoring.summary import RunSummary
 from daimon.core.evals.service import (
+    BlindKey,
     CaseCheck,
     CaseRef,
     CaseSummary,
@@ -270,6 +271,20 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
     @router.get("/runs/{run_id}/summary")
     async def run_summary(caller: Caller, run_id: str) -> RunSummary:  # pyright: ignore[reportUnusedFunction]
         return await _call(scoring.summary(await subject(caller), run_id))
+
+    @router.get("/runs/{run_id}/blind-export")
+    async def run_blind_export(caller: Caller, run_id: str) -> StreamingResponse:  # pyright: ignore[reportUnusedFunction]
+        bundle = await _call(service.blind_export(await subject(caller), run_id))
+        headers = {
+            "Content-Disposition": f'attachment; filename="{bundle.name}"',
+            "Content-Length": str(bundle.size),
+            "X-Content-Type-Options": "nosniff",
+        }
+        return StreamingResponse(bundle.chunks(), media_type=bundle.media_type, headers=headers)
+
+    @router.get("/runs/{run_id}/blind-key")
+    async def run_blind_key(caller: Caller, run_id: str) -> BlindKey:  # pyright: ignore[reportUnusedFunction]
+        return await _call(service.blind_key(await subject(caller), run_id))
 
     @router.get("/runs/{run_id}/compare")
     async def run_compare(  # pyright: ignore[reportUnusedFunction]

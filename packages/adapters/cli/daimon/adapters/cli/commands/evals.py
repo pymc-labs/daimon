@@ -434,6 +434,32 @@ def runs_approve(ctx: typer.Context, run_id: str, cap: Annotated[float, _CAP]) -
     _serve(ctx, _runs, lambda s, a: s.approve(a, run_id, cap_usd=cap))
 
 
+@runs_app.command("summary")
+def runs_summary(ctx: typer.Context, run_id: str) -> None:
+    """Show a run's results per arm: pass rates, latency, failure labels and the contract check."""
+    _serve(ctx, _scoring, lambda s, a: s.summary(a, run_id))
+
+
+@runs_app.command("blind-export")
+def runs_blind_export(
+    ctx: typer.Context,
+    run_id: str,
+    out: Annotated[Path, typer.Option("--out", help="Where to write the blind items.")],
+    key: Annotated[Path, typer.Option("--key", help="Where to write the key, kept apart.")],
+) -> None:
+    """Export a run's items without arm or model names, and the key that names them."""
+
+    async def work(s: EvalService, a: Subject) -> JsonObject:
+        bundle = await s.blind_export(a, run_id)
+        with out.open("wb") as target:
+            async for chunk in bundle.chunks():
+                target.write(chunk)
+        key.write_text(json.dumps(to_document(await s.blind_key(a, run_id)), indent=2))
+        return {"name": bundle.name, "size": bundle.size, "sha256": bundle.sha256}
+
+    _run(ctx, work)
+
+
 @runs_app.command("compare")
 def runs_compare(
     ctx: typer.Context,
