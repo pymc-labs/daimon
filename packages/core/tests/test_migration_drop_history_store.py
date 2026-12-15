@@ -11,6 +11,7 @@ the chain case uses `vector` itself where the server has it.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -255,6 +256,15 @@ async def test_a_limit_this_login_may_not_reset_is_left_with_the_statement_to_ru
         f"may not reset lock_timeout on role {roles.reader}, so it is left; an admin of the "
         f"role should run: ALTER ROLE {roles.reader} IN DATABASE"
     ) in caplog.text
+
+
+def test_what_the_removal_leaves_is_logged_where_the_person_running_it_sees_it() -> None:
+    """No logger between its own and the root holds a handler (Alembic's `NullHandler`
+    would swallow it) or stops it, so it reaches what the process set up, or stderr."""
+    logger: logging.Logger | None = DROP._log
+    while logger is not None and logger.parent is not None:
+        assert not logger.handlers and logger.propagate, logger.name
+        logger = logger.parent
 
 
 @pytest.mark.fresh_schema

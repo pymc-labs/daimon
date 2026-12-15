@@ -52,7 +52,10 @@ depends_on: str | None = None
 SCHEMA = "history"
 EXTENSION = "vector"
 
-_log = logging.getLogger("alembic.runtime.migration")
+# Not under `alembic`: Alembic puts a NullHandler there and `env.py` sets up no logging, so a
+# warning there never reaches the person running `alembic upgrade`. Here it goes to whatever
+# the process set up, or else to stderr.
+_log = logging.getLogger("daimon.migrations")
 
 _INSUFFICIENT_PRIVILEGE = "42501"
 _DEPENDENT_OBJECTS_STILL_EXIST = "2BP01"
