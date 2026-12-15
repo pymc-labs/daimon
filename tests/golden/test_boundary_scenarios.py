@@ -6,7 +6,7 @@ import asyncio
 import sys
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any, cast
 
 import pytest
@@ -18,8 +18,18 @@ from daimon.core.turn.termination import TerminationReason
 from daimon.testing.effect_recorder import FakeClock
 from daimon.testing.turn_fakes import BlockForever, FakeAnthropic, RecordingLifecycle
 from http_turn import EventBytes, HttpTurnFixtures
+from turn_scope_plugin import install_turn_scope
 
 NOW = datetime(2026, 10, 9, tzinfo=UTC)
+
+
+class _Frozen(datetime):
+    """The replay's frozen clock, so the mux turn's absolute deadline is NOW's."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
 
 # The goldens record the plain card, reactions and in-place answer the chat defaults left.
 pytestmark = pytest.mark.usefixtures("plain_cards")
@@ -33,7 +43,9 @@ async def test_ceiling_after_http_setup_closes_stream(monkeypatch: pytest.Monkey
     No race against SDK import latency or machine wall-clock scheduling exists.
     """
     if "oracle_plugin" not in sys.modules:
+        # The replay process installs both through its plugins; a plain run does it here.
         HttpTurnFixtures(monkeypatch)
+        install_turn_scope(source=sys.modules[__name__], patch=monkeypatch, clock=_Frozen)
     fake = FakeAnthropic()
     fake.beta.sessions.events.stream_scripts = [[BlockForever()]]
     lifecycle = RecordingLifecycle()
