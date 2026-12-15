@@ -11,7 +11,9 @@ the chain case uses `vector` itself where the server has it.
 
 from __future__ import annotations
 
-import logging
+import os
+import subprocess
+import sys
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -24,7 +26,7 @@ from daimon.testing.migrations import load_migration
 from sqlalchemy import Connection, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from .test_migration_chain import SCRIPTS, _config, migration_database
+from .test_migration_chain import ROOT, SCRIPTS, _config, migration_database
 
 __all__ = ["migration_database"]
 
@@ -90,21 +92,40 @@ def _copied_rows(sync: Connection) -> None:
     )
 
 
+def _alembic_upgrade(engine: AsyncEngine, target: str) -> str:
+    """`alembic upgrade` run as an operator runs it, in a process of its own; its stderr."""
+    env = {k: v for k, v in os.environ.items() if k != "DAIMON_DATABASE_URL"}
+    env["DAIMON_DATABASE__URL"] = engine.url.render_as_string(hide_password=False)
+    done = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", target],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    return done.stderr
+
+
 async def test_the_removal_drops_the_store_and_its_downgrade_builds_it_again_empty(
-    migration_database: AsyncEngine, caplog: pytest.LogCaptureFixture
+    migration_database: AsyncEngine,
 ) -> None:
     """An empty database goes up to `0264` and holds copied rows in two tables; up to `0265`
     drops the store, the rows and an unused `vector`; down one step builds the very store
-    `0264` left, empty; up again drops it. Where the server has pgvector, a table of the
-    database's own then uses `vector`: up again leaves it and the extension, and says so.
-    Slow (about 15 s, most of it dropping the owned database): it runs the whole chain, as
-    the other chain tests do."""
+    `0264` left, empty, with `vector` exactly as it was before the removal; `alembic upgrade`
+    run as an operator runs it drops it again. Where the server has pgvector, a table of the
+    database's own then uses `vector`: that run leaves it and the extension, and says so on
+    its stderr. Slow: it runs the whole chain on a database of its own and drops that
+    database at teardown, which waits on the server, as the other chain tests do."""
     async with migration_database.connect() as connection:
 
         def exercise(sync: Connection) -> None:
             config = _config(SCRIPTS, sync)
             command.upgrade(config, BEFORE)
             built = _shape(sync)
+            had_vector = sync.scalar(text(_HAS_VECTOR))
             assert any(x.startswith("function history.put_message(") for x in built), built
             _copied_rows(sync)
             sync.commit()
@@ -121,20 +142,29 @@ async def test_the_removal_drops_the_store_and_its_downgrade_builds_it_again_emp
             assert not sync.scalar(text("SELECT count(*) FROM history.passes"))
             copied = "SELECT count(*) FROM history.origins WHERE origin = 'copied-room'"
             assert sync.scalar(text(copied)) == 0, "and no copied row comes back"
-            pgvector = sync.scalar(text(_HAS_VECTOR)), "settle() adds it where it can"
-            if pgvector[0]:
+            assert sync.scalar(text(_HAS_VECTOR)) == had_vector, "vector as before the removal"
+            if had_vector:
                 sync.execute(text("CREATE TABLE public.embeddings (v vector(3))"))
             sync.commit()
 
-            caplog.clear()
-            command.upgrade(config, REMOVAL)
-            assert _shape(sync) == []
-            if pgvector[0]:
-                assert sync.scalar(text(_HAS_VECTOR)), "a table of its own still uses it"
-                assert sync.scalar(text("SELECT to_regclass('public.embeddings')")) is not None
-                assert "the vector extension is still used by something else" in caplog.text
-
         await connection.run_sync(exercise)
+
+    said = _alembic_upgrade(migration_database, REMOVAL)
+
+    async with migration_database.connect() as connection:
+
+        def after(sync: Connection) -> None:
+            assert _version(sync) == REMOVAL
+            assert _shape(sync) == []
+            if embeddings := sync.scalar(text("SELECT to_regclass('public.embeddings')")):
+                assert sync.scalar(text(_HAS_VECTOR)), "a table of its own still uses it"
+            leaves = (
+                "history store: the vector extension is still used by something else, so it is"
+                " left; once nothing uses it, its owner may run: DROP EXTENSION vector;"
+            )
+            assert (leaves in said) == bool(embeddings), said[-2000:]
+
+        await connection.run_sync(after)
 
 
 def _in_migration(step: Callable[[], object]) -> Callable[[Connection], object]:
@@ -233,7 +263,10 @@ async def test_the_removal_leaves_an_extension_something_else_uses_and_says_so(
 
     assert await _has(db_session, STAND_IN)
     assert await _one(db_session, "SELECT count(*) FROM kept") == 1
-    assert f"the {STAND_IN} extension is still used by something else, so it is left" in caplog.text
+    assert (
+        f"the {STAND_IN} extension is still used by something else, so it is left; once nothing"
+        f" uses it, its owner may run: DROP EXTENSION {STAND_IN};"
+    ) in caplog.text
 
 
 @pytest.mark.fresh_schema
@@ -256,15 +289,6 @@ async def test_a_limit_this_login_may_not_reset_is_left_with_the_statement_to_ru
         f"may not reset lock_timeout on role {roles.reader}, so it is left; an admin of the "
         f"role should run: ALTER ROLE {roles.reader} IN DATABASE"
     ) in caplog.text
-
-
-def test_what_the_removal_leaves_is_logged_where_the_person_running_it_sees_it() -> None:
-    """No logger between its own and the root holds a handler (Alembic's `NullHandler`
-    would swallow it) or stops it, so it reaches what the process set up, or stderr."""
-    logger: logging.Logger | None = DROP._log
-    while logger is not None and logger.parent is not None:
-        assert not logger.handlers and logger.propagate, logger.name
-        logger = logger.parent
 
 
 @pytest.mark.fresh_schema

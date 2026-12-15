@@ -11,8 +11,10 @@ store and this drops it in the same run. Where the `history` schema exists, what
   `plan_cache_mode`): each is reset only on a role that exists and only where it still holds
   the value `settle()` wrote. Where this login may not reset one, it is logged with the
   statement an admin of the role should run, and left.
-- The `vector` extension, which only the store used. Where something else still uses it, or
-  this login may not drop it, that is logged and the extension is left.
+- The `vector` extension, which the store needed, wherever nothing else uses it: also one
+  installed before `0260_history_store`. Where something else still uses it, or this login
+  may not drop it, the extension is left and that is logged with the statement its owner
+  may run once nothing uses it.
 
 The roles themselves (`definer`, `sync_writer`, `reader`, `replayer`) stay: the
 infrastructure made them, and they belong to the whole database server. A database without
@@ -136,7 +138,8 @@ def reset_limits(roles: Roles = ROLES) -> None:
 
 
 def drop_extension(name: str = EXTENSION) -> None:
-    """Drop the extension the store used, never what depends on it; log why it is left."""
+    """Drop the extension the store used, never what depends on it; log why it is left
+    and the statement that drops it."""
     bind = op.get_bind()
     if not bind.scalar(
         sa.text("SELECT 1 FROM pg_catalog.pg_extension WHERE extname = :name"), {"name": name}
@@ -150,8 +153,10 @@ def drop_extension(name: str = EXTENSION) -> None:
     failed = _attempt(statement)
     if failed == _DEPENDENT_OBJECTS_STILL_EXIST:
         _log.warning(
-            "history store: the %s extension is still used by something else, so it is left",
+            "history store: the %s extension is still used by something else, so it is left; "
+            "once nothing uses it, its owner may run: %s;",
             name,
+            statement,
         )
     elif failed == _INSUFFICIENT_PRIVILEGE:
         _log.warning(
