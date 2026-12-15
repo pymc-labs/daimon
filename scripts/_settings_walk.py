@@ -126,6 +126,8 @@ def is_secret_annotation(annotation: object) -> bool:
     container (`SecretStr | None`, `tuple[SecretStr, ...]`)."""
     if annotation is SecretStr:
         return True
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return any(is_secret_annotation(f.annotation) for f in annotation.model_fields.values())
     return any(is_secret_annotation(arg) for arg in typing.get_args(annotation))
 
 
