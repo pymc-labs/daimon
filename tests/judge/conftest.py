@@ -29,7 +29,7 @@ def gemini_fixture_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 _NO_REPLY = KnownFailure(
     raises=TurnError,
-    match=r"^connection_lost: ",
+    match=r"^connection_lost: Connection error\.$",
     cause=(
         "the replayed Anthropic turn makes a request its recording has no answer for, so the "
         "turn ends `connection_lost`"

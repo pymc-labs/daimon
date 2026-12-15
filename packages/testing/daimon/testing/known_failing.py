@@ -97,15 +97,20 @@ class _UnknownNames(pytest.Item):
 
 def _collected_whole(config: pytest.Config, folder: Path) -> bool:
     """Whether the run collects every test file under `folder`: an argument names the folder
-    or one above it, and no last-failed run skips files."""
-    if config.getoption("lf", False):
+    or one above it, and no shard, `--ignore`, `--ignore-glob` or last-failed run leaves
+    tests out."""
+    if (
+        (config.getoption("ci_shard_count", None) or 1) > 1
+        or config.getoption("ignore", None)
+        or config.getoption("ignore_glob", None)
+        or config.getoption("lf", False)
+    ):
         return False
     for arg in config.args:
         path, node, _ = arg.partition("::")
         if not node and folder.is_relative_to((config.invocation_params.dir / path).resolve()):
             return True
     return False
-
 
 class _MessageCheck:
     """Fails a known failure whose exception is of the named type but says something else."""

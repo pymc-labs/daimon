@@ -62,11 +62,30 @@ def test_a_known_failure_holds_only_while_it_fails_as_named(
     _run(pytester, **change).assert_outcomes(**outcomes)
 
 
+_GONE = '"test_sample.py::test_gone": KnownFailure(raises=ValueError, match="x", cause="gone"),'
+
+
 def test_a_name_no_test_has_fails_a_run_of_the_whole_folder(pytester: pytest.Pytester) -> None:
-    extra = '"test_sample.py::test_gone": KnownFailure(raises=ValueError, match="x", cause="gone"),'
-    whole = _run(pytester, extra=extra)
+    whole = _run(pytester, extra=_GONE)
     whole.assert_outcomes(passed=1, xfailed=1, failed=1)
     whole.stdout.fnmatch_lines(
         ["  test_sample.py::test_gone", "FAILED conftest.py::known failures*"]
     )
-    _run(pytester, "test_sample.py::test_other", extra=extra).assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("test_sample.py::test_other",),
+        ("-p", "daimon.testing.ci_shard", "--ci-shard-index=0", "--ci-shard-count=2"),
+        ("--ignore=test_elsewhere.py",),
+        ("--ignore-glob=*_elsewhere.py",),
+    ],
+    ids=["one-test", "one-shard", "ignore", "ignore-glob"],
+)
+def test_a_run_that_leaves_tests_out_does_not_check_the_names(
+    pytester: pytest.Pytester, args: tuple[str, ...]
+) -> None:
+    result = _run(pytester, *args, extra=_GONE)
+    assert result.ret == pytest.ExitCode.OK
+    assert "known failures" not in result.stdout.str()
