@@ -139,6 +139,8 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
         # Core's compute caller and task scripts against the session server. The image
         # build itself is a docker-build step, which a deploy does not wait for.
         "compute-session",
+        # The door package and its frozen contract: a deploy waits for them like any leg.
+        "door",
     }
     # No status override: GitHub's default needs gate skips after failure/skip.
     assert not any(status in deploy["if"] for status in ("always()", "failure()", "cancelled()"))
