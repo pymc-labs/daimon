@@ -809,17 +809,22 @@ async def test_a_session_bound_without_the_identity_servers_still_proves_its_car
                         "permission_policy": {"type": "always_allow"},
                     },
                 }
-                for n in ("grove", "tools")
+                for n in ("old-records", "tools")
             ),
         ],
         mcp_servers=[
             *AGENT.mcp_servers,
-            {"name": "grove", "type": "url", "url": "https://mcp.example/mcp-identity/grove"},
+            {
+                "name": "old-records",
+                "type": "url",
+                "url": "https://mcp.example/mcp-identity/old-records",
+            },
             {"name": "tools", "type": "url", "url": "https://mcp.example/mcp-identity/tools"},
         ],
     )
     stripped, names = without_identity_relays(agent, public_url="https://mcp.example/mcp")
-    assert names == {"grove", "tools"} and [s.name for s in stripped.mcp_servers] == ["daimon-mcp"]
+    assert names == {"old-records", "tools"}, "both identity servers are stripped"
+    assert [s.name for s in stripped.mcp_servers] == ["daimon-mcp"], "only daimon-mcp is kept"
     monkeypatch.setattr(_session_gate, "retrieve_agent", AsyncMock(return_value=agent))
     monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset()))
 

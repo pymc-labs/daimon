@@ -721,7 +721,7 @@ async def test_routine_session_is_the_owners_live_dm_session(harness: Harness, r
     assert set(stores_a.values()) == {"read_only" if read_only else "read_write"}
 
 
-RELAY = "https://mcp.example/mcp-identity/grove"
+RELAY = "https://mcp.example/mcp-identity/old-records"
 OWNER_DM = "777001"
 #: The relay credential's binding keys a DM turn's session has without this feature.
 RELAY_TODAY = {
@@ -755,13 +755,13 @@ def _sign_dm_routines(
     from pydantic import SecretStr
 
     agent: dict[str, Any] = harness.upstream.state.ma.agents["ag_daimon"]
-    agent["mcp_servers"].append({"type": "url", "name": "grove", "url": RELAY})
-    agent["tools"].append({**SLACK_TOOLSET, "mcp_server_name": "grove"})
+    agent["mcp_servers"].append({"type": "url", "name": "old-records", "url": RELAY})
+    agent["tools"].append({**SLACK_TOOLSET, "mcp_server_name": "old-records"})
     server = SignedIdentityServer(
-        name="grove",
-        url="https://grove.example/mcp",
+        name="old-records",
+        url="https://old-records.example/mcp",
         issuer="daimon",
-        audience="https://grove.example",
+        audience="https://old-records.example",
         channel_scoped=False,
         routine_claims=True,
         dm_routine_claims=on,
@@ -772,7 +772,7 @@ def _sign_dm_routines(
             "mcp_identity": McpIdentitySettings(servers=[server]),
         }
     )
-    harness.deps = replace(harness.deps, relay_unscoped=frozenset({"grove"}))
+    harness.deps = replace(harness.deps, relay_unscoped=frozenset({"old-records"}))
     requests: list[httpx.Request] = []
     answer_open = reply or _opened()
 

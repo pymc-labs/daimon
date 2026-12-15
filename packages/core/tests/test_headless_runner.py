@@ -2094,7 +2094,7 @@ async def test_a_held_fire_mounts_no_identity_server_only_in_mode_on(
         created_at=_NOW,
         mcp_servers=[
             {"type": "url", "name": "daimon-mcp", "url": public_url + "/mcp"},
-            {"type": "url", "name": "grove", "url": public_url + "/mcp-identity/grove"},
+            {"type": "url", "name": "old-records", "url": public_url + "/mcp-identity/old-records"},
         ],
         tools=[
             {
@@ -2103,7 +2103,7 @@ async def test_a_held_fire_mounts_no_identity_server_only_in_mode_on(
                 "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
                 "configs": [],
             }
-            for name in ("daimon-mcp", "grove")
+            for name in ("daimon-mcp", "old-records")
         ],
     )
 
@@ -2139,7 +2139,7 @@ async def test_a_held_fire_mounts_no_identity_server_only_in_mode_on(
             tool_safety=OPEN_TOOL_SAFETY,
         )
     names = {server.name for server in seen["agent"].mcp_servers}
-    assert ("grove" in names) is kept
+    assert ("old-records" in names) is kept
     assert "daimon-mcp" in names
 
 
