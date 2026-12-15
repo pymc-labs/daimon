@@ -10,7 +10,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.web import directory
 from daimon.adapters.web.caller import FILES_OFF, WebCaller, requires
 from daimon.adapters.web.cards import CardChoice
-from daimon.adapters.web.chat_json import agent_json, message_json, notice_json, session_json
+from daimon.adapters.web.chat_json import agent_json, message_json, session_json
 from daimon.adapters.web.chat_model import listed_models, thread_model
 from daimon.adapters.web.chat_switch_back import switch_back
 from daimon.adapters.web.chat_thread_model import (
@@ -29,8 +29,6 @@ from daimon.adapters.web.stream import OTHER_TURN, Event, sse_response
 from daimon.adapters.web.turns import WebTurns
 from daimon.core.cursor import MAX_PAGE
 from daimon.core.host_calls import WAKE_SEED, wake_prefix
-from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.monitoring import dismiss_notice, monitored_notice
 from daimon.core.stores import file_uploads
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
@@ -71,10 +69,17 @@ class PickModel(BaseModel):
     value: str = Field(min_length=1, max_length=200)
 
 
+class MessageContext(BaseModel):
+    """What the person had open when they wrote: a workflow's selected node."""
+
+    selected_node: str | None = Field(default=None, max_length=200)
+
+
 class NewMessage(BaseModel):
     id: uuid.UUID
     content: str = Field(max_length=100_000)
     attachments: list[WebAttachment] = Field(default_factory=list[WebAttachment], max_length=10)
+    context: MessageContext | None = None
 
 
 class CardAnswer(BaseModel):
@@ -117,6 +122,33 @@ def _live_message(reply_id: uuid.UUID, events: list[Event], created_at: str) -> 
     }
 
 
+async def chattable_agents(
+    runtime: WebRuntime, caller: WebCaller, *, only: str | None = None
+) -> list[BetaManagedAgentsAgent]:
+    """The agents this person may chat with on the web, the workspace's default first;
+    with `only`, just that agent if they may."""
+    if runtime.turns is None:
+        raise HTTPException(status_code=503, detail="Chat is not available right now.")
+    deps, tenant_id = runtime.turns.deps, caller.person.tenant_id
+    listed = await runtime.agents.agents(deps.anthropic, tenant_id)
+    if only is not None:
+        listed = [a for a in listed if a.id == only]
+    async with runtime.sessionmaker() as db:
+        principal = await caller.principal(db)
+        allowed = await directory.chattable(
+            db, listed, person=caller.person, role=caller.role, principal=principal
+        )
+        chosen = await workspace_settings.get_settings(db, tenant_id=tenant_id)
+    name = deps.deployment_default.agent_name
+
+    def first(agent: BetaManagedAgentsAgent) -> bool:
+        if chosen.default_agent is not None:
+            return agent.id == chosen.default_agent
+        return agent.name == name
+
+    return sorted(allowed, key=lambda a: (not first(a), a.name.lower()))
+
+
 def chat_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter(prefix="/api/chat")
 
@@ -128,26 +160,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
     async def chattable(
         caller: WebCaller, *, only: str | None = None
     ) -> list[BetaManagedAgentsAgent]:
-        """The agents this person may chat with on the web, the workspace's default first;
-        with `only`, just that agent if they may."""
-        deps, tenant_id = turns().deps, caller.person.tenant_id
-        listed = await runtime.agents.agents(deps.anthropic, tenant_id)
-        if only is not None:
-            listed = [a for a in listed if a.id == only]
-        async with runtime.sessionmaker() as db:
-            principal = await caller.principal(db)
-            allowed = await directory.chattable(
-                db, listed, person=caller.person, role=caller.role, principal=principal
-            )
-            chosen = await workspace_settings.get_settings(db, tenant_id=tenant_id)
-        name = deps.deployment_default.agent_name
-
-        def first(agent: BetaManagedAgentsAgent) -> bool:
-            if chosen.default_agent is not None:
-                return agent.id == chosen.default_agent
-            return agent.name == name
-
-        return sorted(allowed, key=lambda a: (not first(a), a.name.lower()))
+        return await chattable_agents(runtime, caller, only=only)
 
     async def thread_of(db: AsyncSession, caller: WebCaller, session_id: uuid.UUID) -> WebThreadRow:
         thread = await chat_store.get_thread(db, person_id=caller.person.id, thread_id=session_id)
@@ -290,17 +303,6 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             )
             messages[:] = [m for m in messages if m["id"] != reply_id] + [live]
             out["resume_from"] = stream.event_id(stream.last_id)
-        notice = await monitored_notice(
-            runtime.sessionmaker,
-            runtime.settings,
-            tenant_id=thread.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=thread.tenant_id, ma_agent_id=thread.agent_id),
-            platform="web",
-            account_id=caller.person.account_id,
-        )
-        if notice is not None:
-            # Shown until the person is told or dismisses it, once per agent.
-            out["monitoring"] = notice_json(notice)
         agent = agent_of(caller, thread.agent_id)
         out["session"] = session_json(
             thread,
@@ -310,21 +312,6 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             model=await thread_model(runtime, caller, thread, agent),
         )
         return out
-
-    @router.post("/sessions/{session_id}/monitoring/dismiss")
-    async def dismiss_monitoring(session_id: uuid.UUID, caller: Caller) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
-        """The person closed the monitoring notice; it stays gone until monitoring restarts."""
-        async with runtime.sessionmaker() as db:
-            thread = await thread_of(db, caller, session_id)
-        await dismiss_notice(
-            runtime.sessionmaker,
-            runtime.settings,
-            tenant_id=thread.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=thread.tenant_id, ma_agent_id=thread.agent_id),
-            account_id=caller.person.account_id,
-            conversation=thread_key(thread.id),
-        )
-        return {"ok": True}
 
     @router.patch("/sessions/{session_id}")
     async def rename(session_id: uuid.UUID, body: Rename, caller: Caller) -> dict[str, Any]:  # pyright: ignore[reportUnusedFunction]
@@ -414,7 +401,11 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             principal = await caller.principal(db)
         try:
             stream = live.start(
-                person=caller.person, principal=principal, thread=thread, message=message
+                person=caller.person,
+                principal=principal,
+                thread=thread,
+                message=message,
+                selected_node=body.context.selected_node if body.context else None,
             )
         except RuntimeError:
             raise HTTPException(status_code=409, detail="Wait for the answer to finish.") from None

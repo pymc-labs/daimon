@@ -155,7 +155,7 @@ _STATE_WORDS = {
     "succeeded": "finished",
     "failed": "failed",
     "timed_out": "ran out of time",
-    "lost": "stopped unexpectedly (the machine may have restarted)",
+    "lost": "stopped unexpectedly (the machine may have restarted; a restart clears its files)",
     "cancelled": "stopped because its machine was stopped or expired",
 }
 

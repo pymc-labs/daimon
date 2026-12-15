@@ -295,6 +295,12 @@ async def test_turn_posts_use_agent_header_and_record_intent(
         recorded.append(kwargs)
 
     monkeypatch.setattr(lifecycle_module, "record_turn_post", fake_record)
+    relabelled: list[dict[str, object]] = []
+
+    async def fake_relabel(_sessionmaker: object, **kwargs: object) -> None:
+        relabelled.append(kwargs)
+
+    monkeypatch.setattr(lifecycle_module, "relabel_turn_post", fake_relabel)
     intent = uuid.uuid4()
     tenant = uuid.uuid4()
     lc, *_ = _make_lifecycle(
@@ -307,6 +313,12 @@ async def test_turn_posts_use_agent_header_and_record_intent(
     )
     await lc.post_initial()
     await lc.post_notice("continued")
+    # What each post is, so deleting a card never takes the answer with it.
+    assert [row["role"] for row in recorded] == ["status", "notice"]
+    await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text="Done.")]))
+    assert [(row["message_id"], row["role"]) for row in relabelled] == [(lc.status_ts, "answer")], (
+        "the card the answer was written into is recorded as the answer"
+    )
     bodies = [
         call.kwargs["json"] for call in fake_slack_web_client.mock.requests[("POST", _POST_URL)]
     ]
@@ -316,6 +328,36 @@ async def test_turn_posts_use_agent_header_and_record_intent(
     assert all(row["turn_card_intent_id"] == intent for row in recorded)
     assert all(row["channel_id"] == "C_TEST" for row in recorded)
     assert all(row["thread_ts"] == "1700000000.000000" for row in recorded)
+
+
+async def test_a_long_answers_later_chunks_are_recorded_as_the_answer(
+    fake_slack_web_client: Any,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: list[dict[str, object]] = []
+
+    async def fake_record(_sessionmaker: object, **kwargs: object) -> None:
+        recorded.append(kwargs)
+
+    async def fake_relabel(_sessionmaker: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(lifecycle_module, "record_turn_post", fake_record)
+    monkeypatch.setattr(lifecycle_module, "relabel_turn_post", fake_relabel)
+    lc, *_ = _make_lifecycle(
+        fake_slack_web_client,
+        sessionmaker=db_session_factory,
+        tenant_id=uuid.uuid4(),
+        ma_agent_id="agent_ada",
+        intent_id=uuid.uuid4(),
+    )
+    await lc.post_initial()
+    long_answer = "\n\n".join(["word " * 400] * 12)  # over two Slack-sized chunks
+    await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text=long_answer)]))
+
+    card, *later = [row["role"] for row in recorded]
+    assert card == "status" and later and set(later) == {"answer"}, recorded
 
 
 async def test_a_notice_posts_as_a_red_card_and_a_neutral_one_when_asked(
@@ -1950,14 +1992,23 @@ async def test_completion_ping_is_fresh_and_only_mentions_requester(fake_slack_w
     lifecycle, _, _, _ = _make_lifecycle(fake, notify_on_completion=True)
     await lifecycle.post_initial()
     await lifecycle.on_terminal_success(
-        TurnState(content=[TextBlock(kind="text", text="Done <@U_OTHER> <!channel>")])
+        TurnState(
+            content=[
+                TextBlock(kind="text", text="Done <@U0OTHER> in <#C0ROOM> <@B0APP> <!channel>")
+            ]
+        )
     )
     calls = fake.mock.requests[("POST", _POST_URL)]
     assert len(calls) == 2
     body = calls[-1].kwargs["json"]
-    assert "&lt;@U_OTHER&gt;" in body["blocks"][0]["text"]
-    assert "&lt;!channel&gt;" in body["blocks"][0]["text"]
-    assert body["blocks"][0]["text"].startswith("<@")
+    answer = body["blocks"][0]["text"]
+    assert answer.startswith("<@U_AUTHOR>\n"), "the person who asked is the one tag"
+    assert "Done @tester in <#C0ROOM>" in answer, (
+        "another person reads as the name Slack gives, never an id, and a channel stays a link"
+    )
+    assert "&lt;@B0APP&gt;" in answer, "a tag that names no person stays inert"
+    assert "&lt;!channel&gt;" in answer
+    assert "@tester" in body["text"] and "U0OTHER" not in body["text"]
     assert lifecycle.final_ts is not None
 
 

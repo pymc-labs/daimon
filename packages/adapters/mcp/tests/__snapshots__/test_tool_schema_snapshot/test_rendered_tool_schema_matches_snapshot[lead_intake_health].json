@@ -1,8 +1,9 @@
 {
   "description": [
-    "Read tenant lead counts, oldest pending age and mailbox coverage.",
+    "Read tenant lead counts, oldest pending age, mailbox coverage and failed submits.",
     "",
-    "Readers are those of the sales channel configured now."
+    "Shows the oldest mail not yet decided, the failed submits of the last day and the",
+    "reason of the last one. Readers are those of the sales channel configured now."
   ],
   "parameters": {
     "additionalProperties": false,

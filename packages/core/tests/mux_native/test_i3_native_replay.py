@@ -18,6 +18,7 @@ from typing import Literal, NoReturn
 import httpx
 import pytest
 import yaml
+from daimon.adapters.discord.embed import without_summary_line
 from daimon.core.mux_backend import TurnBackendRequest, turn_backend
 from daimon.core.turn.driver import run_turn
 from daimon.core.turn.openai_host import OpenAIHostRuntime
@@ -389,7 +390,11 @@ async def bind_history(
         e for e in surface.events if e.operation != "delete" and e.message.message_id == card_id
     ]
     card = next((m for m in surface.messages if m.message_id == card_id), None)
-    if card is None or not card_events or not any("Done." in t for t in card.embed_texts):
+    if (
+        card is None
+        or not card_events
+        or not any("Done." in t for t in (card.content, *card.embed_texts))
+    ):
         raise ValueError("native I3 lacks the actually accepted finalized card")
     texts = tuple(
         VisibleText(
@@ -782,7 +787,10 @@ async def test_i3_native_tool_only_host_cells(backend: str, tmp_path: Path) -> N
     assert capture.surface.post_capture_complete
     assert any(e.operation == "send" for e in capture.surface.events)
     assert any(e.operation == "edit" for e in capture.surface.events)
-    assert all(not m.content.strip() for m in capture.surface.messages)
+    # The finished card says only "Done." over its summary line: no answer text.
+    assert all(
+        without_summary_line(m.content).strip() in ("", "Done.") for m in capture.surface.messages
+    )
     assert not any(e.type == "agent.message" for e in capture.journal)
     assert capture.outcome.status == "PASS"
     if backend == "openai":

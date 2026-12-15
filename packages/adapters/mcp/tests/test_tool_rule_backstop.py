@@ -11,15 +11,19 @@ import uuid
 from typing import Literal
 
 import pytest
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.auth.verifier import SCOPES_CLAIM, TOKEN_KIND_CLAIM
 from daimon.adapters.mcp.middleware.mcp_identity import (
     IdentityMiddleware,
 )
+from daimon.adapters.mcp.middleware.tool_rule_backstop import needs_host_gate
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.core.authz import Subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.operator_tokens import scope_tag
 from daimon.core.stores import agent_tool_rules as store
+from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
+from daimon.core.stores.domain import Role
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.factories import make_tenant
 from fastmcp import Client, FastMCP
@@ -104,6 +108,13 @@ class _World:
         async def publish_report() -> str:  # pyright: ignore[reportUnusedFunction]
             self.ran.append("publish_report")
             return "published"
+
+        @mcp.tool(tags=tags)
+        async def schedule(  # pyright: ignore[reportUnusedFunction]
+            every: str | None = None, at: str | None = None
+        ) -> str:
+            self.ran.append("schedule")
+            return "scheduled"
 
         mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5))
         return mcp
@@ -527,3 +538,116 @@ def test_the_set_agent_tool_rule_tool_resolves_the_wildcard_key_to_the_agents_da
     assert _server_url(cast("object", agent), "daimon-mcp/*") == ENTRY_URL  # type: ignore[arg-type]
     with pytest.raises(ToolError, match="exactly server/tool"):
         _server_url(cast("object", agent), "daimon-mcp/a/*")  # type: ignore[arg-type]
+
+
+async def _schedule(world: _World, *, proxied: bool, **arguments: str) -> object:
+    async with Client(world.app()) as client:  # type: ignore[arg-type]
+        if proxied:
+            call = {"name": "schedule", "arguments": arguments}
+            return (await client.call_tool("call_tool", call)).data
+        return (await client.call_tool("schedule", arguments)).data
+
+
+@pytest.mark.parametrize("proxied", [False, True])
+async def test_a_deny_on_an_older_tool_refuses_the_new_tool_call_that_stands_for_it(
+    world: _World, monkeypatch: pytest.MonkeyPatch, proxied: bool
+) -> None:
+    await world.rule("agent-a", "deny", tool="create_routine")
+    # An agent with the new set: its toolset is off by default and names `schedule`.
+    toolset = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "daimon-mcp",
+        "default_config": {"enabled": False},
+        "configs": [{"name": n, "enabled": True} for n in ("schedule", "call_tool")],
+    }
+    await record_enabled_daimon_tools(
+        world.sessionmaker,
+        tenant_id=world.tenant_id,
+        agent_id=world.agent_uuid("agent-a"),
+        tools=[toolset],
+    )
+    _chat(monkeypatch, world)
+    with pytest.raises(ToolError, match="tool rule denies create_routine"):
+        await _schedule(world, proxied=proxied, every="0 9 * * 1")
+    assert world.ran == []
+    assert await _schedule(world, proxied=proxied, at="2026-12-01T09:00:00+00:00") == "scheduled"
+
+
+async def test_an_ask_on_an_older_tool_sends_a_provider_turns_new_tool_call_to_the_card(
+    world: _World,
+) -> None:
+    await world.rule("agent-a", "ask", tool="create_routine")
+    identity = AuthIdentity(
+        account_id=uuid.uuid4(),
+        tenant_id=world.tenant_id,
+        role=Role.USER,
+        chat_agent_id=world.agent_uuid("agent-a"),
+    )
+
+    async def gated(**arguments: str) -> bool:
+        return await needs_host_gate(
+            world.sessionmaker,
+            identity=identity,
+            tool_name="schedule",
+            policy=ON,
+            public_url=PUBLIC_URL,
+            arguments=arguments,
+        )
+
+    assert await gated(every="0 9 * * 1"), "a routine goes to the card as create_routine does"
+    assert not await gated(at="2026-12-01T09:00:00+00:00"), "a reminder does not"
+
+
+# --- the operator's deny list (`tool_safety.denied`) ---------------------------------
+
+OPERATOR_REFUSED = "an admin does not allow daimon-mcp/post_update"
+
+
+def _credentials(world: _World) -> dict[str, dict[str, object]]:
+    agent = str(world.agent_uuid("agent-a"))
+    return {
+        "chat": {"chat_agent_id": agent},
+        "operator": {TOKEN_KIND_CLAIM: "operator", SCOPES_CLAIM: ["tenant:read"]},
+        "agent_key": {"agent_id": agent},
+        "person": {},
+    }
+
+
+@pytest.mark.parametrize("who", ["chat", "operator", "agent_key", "person"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["safety_on", "safety_off"])
+@pytest.mark.parametrize("denied", ["daimon-mcp/post_update", "daimon-mcp"])
+async def test_the_operators_deny_refuses_the_tool_for_every_caller(
+    world: _World, monkeypatch: pytest.MonkeyPatch, who: str, enabled: bool, denied: str
+) -> None:
+    """Direct and through the proxy, whoever calls: a chat turn, an operator token, an
+    agent key and a person's own client. Tool safety off does not lift it. An approved
+    card's call is refused by its gate (`test_host_call_gate.py`)."""
+    policy = ToolSafetyPolicy(enabled=enabled, denied=(denied,))
+    _as(monkeypatch, tenant_id=str(world.tenant_id), **_credentials(world)[who])
+    with pytest.raises(ToolError, match=OPERATOR_REFUSED):
+        await _direct(world, policy=policy)
+    # A whole-server deny refuses the proxy itself; a token or a key has no proxy.
+    if denied != "daimon-mcp" and who in ("chat", "person"):
+        with pytest.raises(ToolError, match=OPERATOR_REFUSED):
+            await _proxied(world, policy=policy)
+    assert world.ran == []
+
+
+async def test_the_operators_deny_leaves_other_tools_and_other_servers_names_alone(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = ToolSafetyPolicy(enabled=True, denied=("daimon-mcp/post_update", "hubspot"))
+    _chat(monkeypatch, world)
+    assert await _direct(world, "list_things", policy=policy) == "listed"
+    assert await _proxied(world, "list_things", policy=policy) == "listed"
+
+
+async def test_the_operators_deny_of_an_older_tool_refuses_the_new_tool_that_stands_for_it(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = ToolSafetyPolicy(enabled=True, denied=("daimon-mcp/create_routine",))
+    _chat(monkeypatch, world)
+    async with Client(world.app(policy=policy)) as client:
+        with pytest.raises(ToolError, match="an admin does not allow daimon-mcp/create_routine"):
+            await client.call_tool("schedule", {"every": "day"})
+    assert world.ran == []

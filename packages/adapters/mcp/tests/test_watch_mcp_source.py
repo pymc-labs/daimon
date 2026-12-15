@@ -862,7 +862,7 @@ async def test_a_relay_poll_is_refused_in_a_contained_room_in_audience_mode_on(
         )
 
     monkeypatch.setattr("daimon.adapters.mcp.identity_relay.read_audience_mode", mode)
-    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.channel_has_outsiders", audience)
+    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.settled_audience", audience)
     watch = await get(fx, (await create(fx, server="internal")).watch_id)
     sent = len(fx.transport.requests)
     await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))

@@ -31,6 +31,7 @@ from daimon.core.defaults.loader import (
     parse_deployment_default,
 )
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_tool_listing import McpToolLister
 from daimon.core.node_exchange import node_identity_key
@@ -68,6 +69,8 @@ class WebRuntime:
     fernet: MultiFernet
     # Managed Agents, for the agents pages; None where the process reads no agents.
     anthropic: AsyncAnthropic | None = None
+    # The previous Anthropic workspace's client, for sessions left there; None when unset.
+    legacy_anthropic: AsyncAnthropic | None = None
     # Agent lookups this process caches; an agent edit here clears its entries.
     resolver_cache: ResolverCache | None = None
     # Chat turns; None where the process runs no agents (sign-in only, and tests of it).
@@ -130,6 +133,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
                 base_url=str(settings.anthropic.base_url),
                 max_retries=MA_MAX_RETRIES,
             ) as anthropic,
+            open_legacy_client(settings.anthropic) as legacy_anthropic,
         ):
             billing_config = load_billing_config()
             deployment_default = parse_deployment_default(settings.defaults_root)
@@ -142,6 +146,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
                 deployment_default=deployment_default,
                 resolver_cache=resolver_cache,
                 billing_config=billing_config,
+                legacy_anthropic=legacy_anthropic,
             )
             turns = WebTurns(settings, web, deps)
             listener = asyncio.create_task(NoticeListener(engine, turns.on_notice).run())
@@ -153,6 +158,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
                     http_client=http_client,
                     fernet=build_multifernet(keys),
                     anthropic=anthropic,
+                    legacy_anthropic=legacy_anthropic,
                     resolver_cache=resolver_cache,
                     turns=turns,
                     billing_config=billing_config,

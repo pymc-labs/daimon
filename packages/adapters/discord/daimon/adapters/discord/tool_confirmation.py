@@ -23,9 +23,8 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import card_view, notice_card
 from daimon.adapters.discord.origin import interaction_origin
-from daimon.adapters.discord.theme import COLOR_AMBER, COLOR_GREEN, COLOR_GREYPLE
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Subject
 from daimon.core.confirmation import (
@@ -174,15 +173,8 @@ class _ConfirmationView(discord.ui.LayoutView):
         #: The room-audience check (`audience_hold`), set with the card: its edit on an answer
         #: carries the agent's text again.
         self.audience_check: AudienceCheck | None = None
-        container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
-            accent_colour=discord.Colour(
-                COLOR_AMBER
-                if card.state == "pending"
-                else COLOR_GREEN
-                if card.state == "approved"
-                else COLOR_GREYPLE
-            )
-        )
+        # No accent: the bold headline ("Approved", "Denied") says the state.
+        container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
         for text in _body(card):
             container.add_item(discord.ui.TextDisplay(text))
         # Shown in every state: what was approved stays inspectable on the card.
@@ -246,7 +238,7 @@ class _ConfirmationView(discord.ui.LayoutView):
         clicker = str(interaction.user.id)
         if reference is None or self._rule_factory is None or self._rule_subject is None:
             await interaction.response.send_message(
-                embed=build_notice_embed(NO_LONGER_PENDING_MESSAGE), ephemeral=True
+                view=notice_card(NO_LONGER_PENDING_MESSAGE), ephemeral=True
             )
             return
         await interaction.response.defer()
@@ -264,10 +256,10 @@ class _ConfirmationView(discord.ui.LayoutView):
             message = ONLY_ADMIN_MESSAGE
             if clicker == self._prompt.requester_platform_user_id:
                 message += "\n" + ASK_ADMIN_MESSAGE
-            await interaction.followup.send(embed=build_notice_embed(message), ephemeral=True)
+            await interaction.followup.send(view=notice_card(message), ephemeral=True)
             return
         if refusal := settle_local_admin_confirmation(self._prompt, self._answer):
-            await interaction.followup.send(embed=build_notice_embed(refusal), ephemeral=True)
+            await interaction.followup.send(view=notice_card(refusal), ephemeral=True)
             return
         self.stop()
         self._queue_always_answer(interaction, clicker, "once")
@@ -293,9 +285,7 @@ class _ConfirmationView(discord.ui.LayoutView):
             log.info("tool_confirmation.always_edit_token_expired")
         if result != "saved":
             await interaction.followup.send(
-                embed=build_notice_embed(
-                    STALE_RULE_MESSAGE if result == "stale" else SAVE_FAILED_MESSAGE
-                ),
+                view=notice_card(STALE_RULE_MESSAGE if result == "stale" else SAVE_FAILED_MESSAGE),
                 ephemeral=True,
             )
 
@@ -332,7 +322,7 @@ class _ConfirmationView(discord.ui.LayoutView):
                 lines = await self._lead_details(self._prompt, str(interaction.user.id))
             except LookupError:
                 await interaction.followup.send(
-                    embed=build_notice_embed("This lead is no longer available."),
+                    view=notice_card("This lead is no longer available."),
                     ephemeral=True,
                     allowed_mentions=none,
                 )
@@ -341,28 +331,25 @@ class _ConfirmationView(discord.ui.LayoutView):
                 lines = ()
             if not lines:
                 await interaction.followup.send(
-                    embed=build_notice_embed(LEAD_DETAILS_REFUSED_MESSAGE),
+                    view=notice_card(LEAD_DETAILS_REFUSED_MESSAGE),
                     ephemeral=True,
                     allowed_mentions=none,
                 )
                 return
         pages = details_pages(lines)
         if pages is None:
-            embeds = [build_notice_embed(DETAILS_UNAVAILABLE_MESSAGE)]
+            cards = [notice_card(DETAILS_UNAVAILABLE_MESSAGE)]
         else:
-            embeds = [
-                build_notice_embed(page, neutral=True)
-                for page in (pages or ["No additional details."])
-            ]
+            cards = [notice_card(page) for page in (pages or ["No additional details."])]
         try:
-            for index, embed in enumerate(embeds):
+            for index, card in enumerate(cards):
                 if index == 0 and not deferred:
                     await interaction.response.send_message(
-                        embed=embed, ephemeral=True, allowed_mentions=none
+                        view=card, ephemeral=True, allowed_mentions=none
                     )
                 else:
                     await interaction.followup.send(
-                        embed=embed, ephemeral=True, allowed_mentions=none
+                        view=card, ephemeral=True, allowed_mentions=none
                     )
         except discord.HTTPException:
             log.warning("tool_confirmation.details_failed")
@@ -384,7 +371,7 @@ class _ConfirmationView(discord.ui.LayoutView):
             if refusal == NOT_YOURS_MESSAGE:
                 refusal = refusal.format(requester=f"<@{self._prompt.requester_platform_user_id}>")
             await interaction.response.send_message(
-                embed=build_notice_embed(refusal),
+                view=notice_card(refusal),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -395,7 +382,7 @@ class _ConfirmationView(discord.ui.LayoutView):
             # The room became one outsiders can read: the card keeps what it showed.
             self.answered_edit_done.set()
             await interaction.response.send_message(
-                embed=build_notice_embed(AUDIENCE_CARD_NOTE),
+                view=notice_card(AUDIENCE_CARD_NOTE),
                 ephemeral=True,
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -691,9 +678,9 @@ def discord_confirmation_hook(
                 )
             else:
                 untagged = who
+            # The mention rides in the card's text; allowed_mentions still decides the ping.
             await message.reply(
-                untagged,
-                embed=build_notice_embed(STILL_WAITING_MESSAGE, neutral=True),
+                view=card_view(f"{untagged} {STILL_WAITING_MESSAGE}"),
                 allowed_mentions=discord.AllowedMentions(
                     users=untagged == who, roles=False, everyone=False, replied_user=False
                 ),

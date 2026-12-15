@@ -8,9 +8,9 @@ import anthropic
 import structlog
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.agent_setup.tenant import resolve_tenant_for_panel
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import ADMIN_NOUN
 from daimon.adapters.discord.errors import generate_request_id, render_error
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.errors import DaimonError, UserFacingError
@@ -67,7 +67,7 @@ async def open_setup_conversation(
         channel = channel.parent
     if not isinstance(channel, discord.TextChannel):
         await interaction.followup.send(
-            embed=build_notice_embed(
+            view=notice_card(
                 "Setup conversations need a server text channel. Open `/agent-setup` there."
             ),
             ephemeral=True,
@@ -75,7 +75,7 @@ async def open_setup_conversation(
         return
     if interaction.client.user is None:
         await interaction.followup.send(
-            embed=build_notice_embed("The bot is still connecting. Try again."), ephemeral=True
+            view=notice_card("The bot is still connecting. Try again."), ephemeral=True
         )
         return
     thread: discord.Thread | None = None
@@ -119,7 +119,7 @@ async def open_setup_conversation(
                 )
                 await session.commit()
             await thread.send(
-                embed=build_notice_embed(opener, neutral=True),
+                view=notice_card(opener),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except Exception:
@@ -143,14 +143,14 @@ async def open_setup_conversation(
                     await session.commit()
             raise
         await interaction.followup.send(
-            embed=build_notice_embed(f"[Open the thread]({thread.jump_url})", neutral=True),
+            view=notice_card(f"[Open the thread]({thread.jump_url})"),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
     except discord.Forbidden:
         _log.exception("setup_conversation.permission_denied")
         await interaction.followup.send(
-            embed=build_notice_embed(
+            view=notice_card(
                 "I couldn't create or post in the setup thread here. Ask a server admin to give "
                 "me Create Public Threads, Send Messages in Threads, and Manage Threads in "
                 "this channel, then try again."
@@ -163,5 +163,5 @@ async def open_setup_conversation(
             "setup_conversation.failed", request_id=request_id, causes=backend_refusal_causes(error)
         )
         await interaction.followup.send(
-            embed=build_notice_embed(render_error(error, request_id=request_id)), ephemeral=True
+            view=notice_card(render_error(error, request_id=request_id)), ephemeral=True
         )

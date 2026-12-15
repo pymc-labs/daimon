@@ -29,6 +29,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._authz_facts import mcp_place, mcp_subject
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._session_gate import CardGap, session_card_gap
 from daimon.core.access_policy import (
     OPEN_ACCESS_POLICY,
@@ -51,6 +52,7 @@ from daimon.core.channel_audience import ChannelAudience
 from daimon.core.config import env_admits
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.dm_access import DmGroups, sender_admits
+from daimon.core.executing_agent import executing_agent_ref
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.mux_backend import resource_scope
@@ -68,6 +70,7 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.turn_origins import (
     get_active_origin,
     get_live_origin,
+    get_session_origin,
     list_active_origins,
     mark_reach_read,
 )
@@ -156,7 +159,7 @@ async def load_channel_policy(
         async with runtime.session_factory() as own:
             return await load_access_policy(own, tenant_id=auth.tenant_id)
     except AccessPolicyUnreadable as exc:
-        raise ToolError(_UNREADABLE_MSG) from exc
+        raise ToolFailedForNow(_UNREADABLE_MSG) from exc
 
 
 def hold_place(hold: TurnHold) -> Place:
@@ -219,7 +222,7 @@ async def require_channel_writable(
         )
         if refusal.reason == "reach_latched":
             record_authz_denial(Action.POST, refusal.reason)
-            raise ToolError(_REACH_LATCH_MSG)
+            raise ToolFailedForNow(_REACH_LATCH_MSG)
     # Who can read the destination is read first and is final: a room that outsiders can
     # read takes a post only from a turn held to it, whatever the rules below say. The
     # policy, the mode and the fact share one session; a server with no `audience_hold`
@@ -316,7 +319,7 @@ async def _audience_for_post(
         )
     except Exception as exc:
         _log.warning("audience.unreadable", tenant_id=str(auth.tenant_id), error=type(exc).__name__)
-        raise ToolError(_AUDIENCE_UNREADABLE_MSG) from exc
+        raise ToolFailedForNow(_AUDIENCE_UNREADABLE_MSG) from exc
 
 
 def _origin_at_home(policy: TenantAccessPolicy, origin: Place | None) -> bool:
@@ -347,36 +350,20 @@ def _is_requesters_own_dm(channel_id: str) -> bool:
 async def _executing_agent(
     runtime: McpRuntime, auth: AuthIdentity, policy: TenantAccessPolicy
 ) -> AgentRef:
-    """The agent this call executes as, for its agent rule.
+    """The agent this call executes as, for its agent rule (`executing_agent_ref`).
 
     The executing agent is the turn's (``chat_agent_id``) or the agent key's
-    (``agent_id``); an identity with neither is the operator, which no rule
-    binds. An agent that can't be resolved is `AgentRef.unresolved`, which
-    fails closed while agent rules exist.
+    (``agent_id``); an identity with neither is the operator, which no rule binds.
     """
-    executing = auth.chat_agent_id or auth.agent_id
-    if executing is None or not (any_agent_rules(policy) or any_own_readers(policy)):
-        return AgentRef.none()
-    if auth.anthropic_disabled or anthropic_disabled():
-        record = await SelfHostedAgents(runtime.session_factory).find_by_derived_uuid(
-            resource_scope(tenant_id=str(auth.tenant_id)), executing
-        )
-        if record is None:
-            return AgentRef.unresolved()
-        return build_agent_ref(
-            record.spec.name,
-            {**dict(record.spec.metadata or {}), MA_METADATA_KEY_NAME: record.spec.name},
-        )
-    agent = await find_agent_by_derived_uuid_cached(
+    return await executing_agent_ref(
         runtime.client,
         runtime.resolver_cache,
+        runtime.session_factory,
+        policy,
         tenant_id=auth.tenant_id,
-        agent_id=executing,
-        records=runtime.session_factory,
+        agent_id=auth.chat_agent_id or auth.agent_id,
+        self_hosted=auth.anthropic_disabled,
     )
-    if agent is None:
-        return AgentRef.unresolved()
-    return build_agent_ref(agent.name, agent.metadata)
 
 
 async def require_dm_grant(
@@ -680,7 +667,12 @@ class ChannelReadPolicy:
     reached: set[str] = field(default_factory=set[str], compare=False)
 
     def _decide(
-        self, channel_id: str, parent_channel_id: str | None, *, caller_checked: bool = False
+        self,
+        channel_id: str,
+        parent_channel_id: str | None,
+        *,
+        caller_checked: bool = False,
+        public_thread: bool = False,
     ) -> Decision:
         inside = self.origin_channel_ids
         if self.hold is not None and self.hold.contains(channel_id, parent_channel_id):
@@ -696,7 +688,11 @@ class ChannelReadPolicy:
                 subject=self.subject,
                 action=Action.READ_CHANNEL,
                 agent=self.agent,
-                place=Place(channel_id=channel_id, parent_channel_id=parent_channel_id),
+                place=Place(
+                    channel_id=channel_id,
+                    parent_channel_id=parent_channel_id,
+                    public_thread=public_thread,
+                ),
                 origin_channel_ids=inside,
                 origin=self.origin_place,
                 hold=self.hold,
@@ -747,10 +743,20 @@ class ChannelReadPolicy:
         parent_channel_id: str | None = None,
         *,
         caller_checked: bool = False,
+        public_thread: bool = False,
     ) -> bool:
         """`caller_checked` is the adapter's evidence that it checked the caller's own live
-        View, History and thread membership for exactly this `channel_id` in this call."""
-        return bool(self._decide(channel_id, parent_channel_id, caller_checked=caller_checked))
+        View, History and thread membership for exactly this `channel_id` in this call.
+        `public_thread` is the platform's live word that `channel_id` is a public thread
+        under `parent_channel_id`."""
+        return bool(
+            self._decide(
+                channel_id,
+                parent_channel_id,
+                caller_checked=caller_checked,
+                public_thread=public_thread,
+            )
+        )
 
     def lists(self, channel_id: str, parent_channel_id: str | None = None) -> bool:
         """Whether a channel list may name this channel: a call held to a channel
@@ -767,12 +773,19 @@ class ChannelReadPolicy:
         parent_channel_id: str | None = None,
         *,
         caller_checked: bool = False,
+        public_thread: bool = False,
     ) -> None:
         """Raise ToolError for a target whose readers exclude the calling turn, or
         any target outside the channel the call is held to.
 
-        Call after the platform's caller-permission check. `caller_checked` is as in `allows`."""
-        decision = self._decide(channel_id, parent_channel_id, caller_checked=caller_checked)
+        Call after the platform's caller-permission check. `caller_checked` and
+        `public_thread` are as in `allows`."""
+        decision = self._decide(
+            channel_id,
+            parent_channel_id,
+            caller_checked=caller_checked,
+            public_thread=public_thread,
+        )
         if decision:
             return
         if decision.reason in _HELD_REASONS:
@@ -1058,5 +1071,30 @@ async def get_verified_origin(
         origin.thread_id or origin.parent_channel_id, origin.parent_channel_id
     ):
         # A held credential's named origin can only narrow: one outside its channel is none.
+        return None
+    return origin
+
+
+async def get_session_turn_origin(runtime: McpRuntime, auth: AuthIdentity) -> TurnOriginRow | None:
+    """The chat turn the calling provider session runs, without the model naming it; None
+    outside a chat turn or when the origin belongs to another responder, as the call gate."""
+    if auth.platform is None or auth.chat_agent_id is None or auth.chat_session_id is None:
+        return None
+    async with runtime.session_factory() as session:
+        origin = await get_session_origin(
+            session,
+            tenant_id=auth.tenant_id,
+            account_id=auth.requester_account_id or auth.account_id,
+            platform=auth.platform,
+            chat_session_id=auth.chat_session_id,
+            now=datetime.now(UTC),
+        )
+    if origin is None or auth.chat_agent_id != derive_agent_uuid(
+        tenant_id=origin.tenant_id, ma_agent_id=origin.responder_ma_agent_id
+    ):
+        return None
+    if auth.hold is not None and not auth.hold.contains(
+        origin.thread_id or origin.parent_channel_id, origin.parent_channel_id
+    ):
         return None
     return origin

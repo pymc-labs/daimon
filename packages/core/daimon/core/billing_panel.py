@@ -11,7 +11,7 @@ import dataclasses
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 import httpx
 import structlog
@@ -239,10 +239,12 @@ async def stored_name_labels(
 
 
 def fmt_usd(value: float | Decimal) -> str:
-    """`$1,234.50`; a negative amount reads `-$12.00`."""
-    if value < 0:
-        return f"-${-value:,.2f}"
-    return f"${value:,.2f}"
+    """`$1,234.50`; a negative amount reads `-$12.00`, and one under half a cent `<$0.01`,
+    never `$0.00` (as the web app's `usd`)."""
+    if 0 < value < Decimal("0.005"):
+        return "<$0.01"
+    value = Decimal(str(value)).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    return f"-${-value:,.2f}" if value < 0 else f"${value:,.2f}"
 
 
 def redeemed_text(

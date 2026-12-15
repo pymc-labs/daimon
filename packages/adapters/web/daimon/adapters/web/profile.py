@@ -356,6 +356,8 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             sm=runtime.sessionmaker,
             account_id=caller.person.account_id,
             anthropic=runtime.anthropic,
+            legacy_anthropic=runtime.legacy_anthropic,
+            openai_project=runtime.settings.channel_openai_project,
         )
         clear_cookie(response, runtime.web, name=session_cookie_name(runtime.web))
         return {"ok": True}

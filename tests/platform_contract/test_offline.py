@@ -17,6 +17,7 @@ import pytest
 from .catalogue import CATALOGUE, Built
 from .local_rules import (
     check,
+    discord_cards_draw_no_stripe,
     discord_unique_custom_ids,
     slack_button_urls_are_http,
     slack_input_elements_have_action_id,
@@ -171,7 +172,20 @@ def test_rule_message_with_top_level_text_fires() -> None:
 
 def test_rule_discord_duplicate_custom_id_fires() -> None:
     def mutate(body: Any) -> None:
-        buttons = body["components"][0]["components"]
-        buttons.append(copy.deepcopy(buttons[0]))
+        container = body["components"][0]["components"]
+        row = next(item for item in container if item["type"] == 1)  # the action row
+        row["components"].append(copy.deepcopy(row["components"][0]))
 
     assert discord_unique_custom_ids(broken("discord/stop_button_view", mutate))
+
+
+def test_rule_discord_stripe_fires_on_an_embed_or_an_accent() -> None:
+    def accent(payload: dict[str, Any]) -> None:
+        payload["components"][0]["accent_color"] = 0xED4245
+
+    def embed(payload: dict[str, Any]) -> None:
+        payload["embeds"] = [{"description": "x", "color": 0xED4245}]
+
+    assert discord_cards_draw_no_stripe(build("discord/notice_card_v2")) == []
+    assert discord_cards_draw_no_stripe(broken("discord/notice_card_v2", accent))
+    assert discord_cards_draw_no_stripe(broken("discord/turn_card_done", embed))

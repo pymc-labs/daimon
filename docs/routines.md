@@ -1,13 +1,14 @@
 # Routines
 
-How to create a routine, how the scheduler runs it, where its result goes and
-what happens when a run fails.
+How to create and run a routine, and find its result and failures. Legacy: admins can
+[move routines to workflows](workflows.md#routines-and-workflows), as
+agent steps.
 
 A routine is a recurring [unattended](unattended.md) turn: a cron expression,
 a timezone, an agent and one prompt. The scheduler fires it, the agent runs
-with no human present, and the tail of its final message is saved. An agent in GitHub App mode gets only its baseline repository grants.
+with no human present, and the last 1,000 characters of its final message are saved. An agent in GitHub App mode gets only its baseline repository grants.
 
-A routine runs as the person who last changed its message, agent or target.
+A routine runs as the member who last changed its message, agent or target.
 Such an edit moves the routine to that person and erases its saved output and
 pending delivery. Pausing, resuming and deleting move nothing.
 
@@ -17,17 +18,16 @@ Discord DM. With one, Daimon posts the agent's full final reply and its
 itself. Without one, the result is only recorded, and files stay in the
 workspace.
 
-For a one-off "remind me in two hours", use a timer (`create_timer`,
-[mcp-tools.md](mcp-tools.md#timers)). It fires once, in the conversation it
-was set in, and needs no cleanup.
+A reminder ("remind me in two hours") is `schedule` with `at`, or `create_timer`.
+It fires once, where it was set, and needs no cleanup.
 
 ## Create a routine
 
-Five MCP tools manage routines: `create_routine`, `list_routines`,
-`get_routine`, `update_routine` and `delete_routine`
-([mcp-tools.md](mcp-tools.md#routines)). There is no pause tool: pause with
-`update_routine(enabled=False)`. The last run is in the `last_*` fields that
-`get_routine` returns.
+`schedule` with `every` makes a routine; `schedules` lists, changes, pauses, runs or
+removes it ([mcp-tools.md](mcp-tools.md#schedules)). Its `do`, `deliver` and `catch_up`
+are the trigger, destination and catch-up policy. Older agents use
+`create_routine`, `list_routines`, `get_routine`, `update_routine` (`enabled=False`
+pauses) and `delete_routine`.
 
 Ask the agent in chat ("every weekday at 9am, post the sales
 numbers"), or use a panel:
@@ -52,15 +52,14 @@ The CLI creates routines for an owner (`daimon routines create`), sets
 below; `--dry-run` saves nothing. The operator may name any agent, counted as the
 owner's own.
 
-`create_routine` refuses a caller with no platform identity (a CLI-only
-token), an unknown IANA timezone, an unparseable cron expression and an
-`agent_name` outside the caller's tenant.
+`schedule` and `create_routine` refuse a caller with no platform identity (a CLI-only
+token), a bad timezone or cron expression, and an agent outside the tenant.
 
 ### Set a destination
 
 Set `destination_kind` and `destination_id` together on `create_routine` or
 `update_routine`. Remove them with `update_routine(clear_destination=true)`.
-Changing it drops a result still pending for the old one. Before saving, the
+Changing it drops a result pending for the old one. Before saving, the
 tool checks that:
 
 - the id has the platform's shape: a Slack thread is `<channel>:<ts>` and a
@@ -79,20 +78,20 @@ the owner's personal memory, and needs the server's DMs on and the agent's
 To make a destination mandatory, set
 `DAIMON_MCP__REQUIRE_ROUTINE_DESTINATION=true`
 ([configuration.md](configuration.md#daimon_mcp__require_routine_destination)).
-A `create_routine` call without one then creates nothing and returns a warning.
+A routine without one is then refused with a warning.
 
 ### Choose a catch-up policy
 
 Set `catch_up_policy` on `create_routine` or `update_routine`:
 
 - **`skip`** (default): a slot fires only if it is claimed within the freshness
-  window. Older slots roll forward without firing.
+  window, 15 minutes by default. Older slots roll forward without firing.
 - **`run-once`**: after downtime, an overdue slot fires once whatever its age.
-  Missed slots coalesce into that one run and are never replayed one by one.
+  Missed slots coalesce into that one run.
 
-Slots that pass while the same routine is still running are skipped under both
-policies. `get_routine` and `list_routines` show the latest skipped range and
-reason (`stale` or `in_flight`), not a history.
+Slots that pass while the routine runs are skipped under either
+policy. `get_routine` and `list_routines` show the latest skipped range and
+reason (`stale` or `in_flight`).
 
 On OpenAI or Gemini a routine runs as an unattended reply, a DM routine as
 the owner's private turn. On OpenAI it stops with `backend_unsupported` unless
@@ -105,45 +104,46 @@ again to record the parent.
 ## How the scheduler runs it
 
 The scheduler is a separate process, `daimon-scheduler`. At boot it takes a
-PostgreSQL advisory lock, and a second scheduler with the same key exits
+PostgreSQL advisory lock, and a second scheduler with that key exits
 non-zero. Only the lock holder answers its liveness port, so a standby never
 looks healthy.
 
-Each tick, 30 seconds apart by default, the scheduler:
+Each tick, the scheduler:
 
 1. Rolls forward stale slots and slots that came due while the routine ran.
 2. Claims at most 20 due routines, stamping the run and computing the next
    slot in the same transaction.
 3. Checks the spend allowance, then starts each run as an independent task.
-4. Runs housekeeping, such as [promo credit](billing.md#promo-codes)
-   settlement, then sleeps.
+4. Runs housekeeping, then sleeps.
 
-The scheduler also runs [long jobs](long-jobs.md) and cleans up
-[compute sessions](compute.md), each on its own loop.
+The scheduler also runs [long jobs](long-jobs.md), cleans up
+[compute sessions](compute.md) and sweeps
+[usage](billing.md#recover-unbilled-usage), each on its own loop.
 
-The tick does not wait for the runs. A dispatcher bounds concurrency, so a slow
-routine cannot hold up later ticks or overlap itself. A crash after a claim can
-lose that run.
+A dispatcher bounds concurrency, so a slow routine cannot hold up later ticks or
+overlap itself. A crash after a claim can lose that run.
 
-The usage sweep runs on its own loop
-([billing.md](billing.md#recover-unbilled-usage)). On shutdown the scheduler
-cancels its runs, records `scheduler_shutdown` and then releases the lock.
-`--once` drains its one batch before exiting. A schedule change made during a
-run survives the run's completion.
+A shutdown cancels the scheduler's runs, then releases the lock. A run that had not
+reached its agent runs after the restart: under `skip` within the freshness window, under
+`run-once` at any age. A change to the routine meanwhile, or mid-run, wins.
+`--once` drains its one batch before exiting.
+
+A run that had reached its agent records `last_error=scheduler_shutdown`, and its room is
+not told. Its owner DM and Issues entry are each sent once, best effort. The DM is dropped
+if the owner cannot get DMs then, or the routine was edited, paused or changed owner
+meanwhile. A second cut in a row, or one in a failing streak, sends no DM.
 
 ## What a run does
 
-A run resolves the creator's account, checks the invoker allowlist and the
-balance, and resolves the agent. It then runs a session with chat's turn driver.
-It is not a chat turn: there is no thread binding, continuity, handoff or dead-session
-recovery.
+A run is a session on chat's turn driver, not a chat turn: there is no thread binding,
+continuity, handoff or dead-session recovery.
 
 Nobody can click a confirmation, so tool calls follow the
 [unattended rules](unattended.md#how-tool-calls-are-decided). Built-in sandbox
 tools stay off unless an operator opts in.
 
 A routine with a destination gets a short controls block before its prompt: its
-id, schedule and destination, a line saying nobody is watching, and that Daimon
+id, schedule and destination, that nobody is watching, and that Daimon
 posts the final reply unless the agent does. If the destination is
 `writers: none`, the block tells the agent not to post there. Routine turns also
 get unattended-run framing, which an agent can override with
@@ -156,23 +156,19 @@ running. A routine in a
 channel shared with another organisation runs held to that channel, with only
 that channel's memory and no DM fallback.
 
-Repository memory gives a routine the shared entries for its working
-repository, and its tools refuse routine calls. See
-[repository memory](repo-memory.md).
+[Repository memory](repo-memory.md) gives a routine the shared entries for its working
+repository, and its tools refuse routine calls.
 
 Each routine session is stamped like a turn in the channel it fires into, and
 as private to its owner. A routine of a channel with limited readers is read
 only from inside it, and no server admin reads a routine's transcript from the
 hub.
 
-On success the run saves the last 1,000 characters of the result as
-`last_result_tail`. The full reply goes to the delivery outbox.
-
 ## Delivery
 
 For a routine with a destination, a successful run queues its full result. If
 the agent already posted there, or in a thread under that channel, the result is
-skipped as `agent_posted`. Otherwise the chat adapter for the tenant's platform
+skipped as `agent_posted`. Otherwise the chat adapter
 posts it, in chunks that keep code fences intact. The post reads `Result from
 <agent>'s daily routine at 09:00 UTC:` followed by the result. The Routine
 result header feature turns that line off for a workspace, agent, channel or
@@ -239,18 +235,24 @@ timeout cannot be set below it. Settings are in [configuration.md](configuration
 | delete | admin or the creator | admin or the creator, after a confirmation | admin or the creator |
 | run now | admin or the creator | not offered | not offered |
 
-<!-- knowledge: web -->
-**Run now** is offered on the web app's Routines page.
-<!-- /knowledge -->
-
 Ownerless routines are admin-only, and a refusal reads as "not found".
-Non-admins see only their own routines. A routine runs with its agent's repo, keys and connectors, so a member
+A routine runs with its agent's repo, keys and connectors, so a member
 may schedule only the agent they are talking to. Admins too need a role-gated
 agent's roles.
 
 In a `readers: own` channel, a routine of that channel's own agent is visible
 and editable only from inside it. Each run re-checks the agent's rule at the
 destination and skips a run that would cross the line (`own_agents_only`).
+
+Operators can replace a prompt and keep the owner, destination and
+[sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools) opt-in:
+
+```bash
+daimon routines reword ROUTINE_ID --tenant TENANT_UUID --show > before.txt
+daimon routines reword ROUTINE_ID --tenant TENANT_UUID --message-file after.txt
+daimon routines reword ROUTINE_ID --tenant TENANT_UUID --message-file after.txt \
+  --expect-sha256 SHA256 --expect-updated-at UPDATED_AT --reason "REASON"
+```
 
 ## When a run fails
 
@@ -260,14 +262,14 @@ owner lost a [role its agent needs](admins.md#limit-an-agent-to-roles)
 `last_result_tail`; a success does the reverse. The panels show a failure whenever
 `last_error` is set.
 
-A channel or thread routine announces the first failure after a success, or a first run
-that fails, through the same checks as a result, with the DM fallback. On Discord, Slack
-and Teams the owner also gets a DM written by the routine's own agent, or a plain notice
-when it cannot run; a routine that posts to the owner's DM gets only that DM. Notices say
-what failed in plain words, never the raw error. A routine that keeps failing posts once
-until a run succeeds.
+A channel or thread routine posts a notice of its first failure in a row, checked like a
+result, with the DM fallback; a run cut short by shutdown does not count. On Discord,
+Slack and Teams the owner also gets a DM written by the routine's own agent, or a plain
+notice when it cannot run; a routine that posts to the owner's DM gets only that DM.
+Notices say what failed in plain words, never the raw error.
 
-A run that could not do its task calls `report_routine_problem`; admins see it on Issues.
+A run that could not do its task calls `report_routine_problem`. Admins see it on Issues,
+and its owner gets one best-effort DM until a run reports none.
 
 The `last_error` values are a closed set: `invoker_not_allowed` (the creator was
 removed from the allowlist), `access_policy_unreadable`, `balance_depleted`,

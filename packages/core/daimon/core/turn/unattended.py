@@ -45,9 +45,11 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import (
     RelayCatalogues,
+    RelayToken,
     agent_mcp_token_for,
     mcp_annotation_lookup,
     no_mcp_token,
+    session_relay_token,
     tenant_relay_catalogues,
 )
 from daimon.core.membership_subject import resolve_subject
@@ -68,6 +70,7 @@ from daimon.core.turn.approvals import (
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.unattended_capabilities import (
+    StepTools,
     UnattendedEntryPoint,
     apply_capabilities,
     capability_policy,
@@ -84,6 +87,7 @@ if TYPE_CHECKING:
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.authz import AgentRef, Subject
     from daimon.core.membership import MembershipResolver
+    from daimon.core.routine_approval import ApprovalCheck
     from daimon.core.routine_sandbox import RoutineSandbox
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.turn.admission import Admission
@@ -144,6 +148,20 @@ def without_builtins(spec: AgentSpec) -> AgentSpec:
     return spec.model_copy(update={"tools": tuple(t for t in spec.tools if t.kind != "builtin")})
 
 
+#: Why a provider whose shell is always on can't run unattended without a built-ins grant.
+SHELL_UNATTENDED = "Automatic sandbox or custom tools cannot run without someone watching."
+
+
+def require_explicit_execution(profile_id: str, *, sandbox: bool) -> None:
+    """Refuse a provider whose hosted shell is implicit (OpenAI) unless built-ins are granted.
+
+    Its empty agent.tools readback does not prove execution is off. Preflight reads the same
+    rule, so a workflow step is refused before its run starts.
+    """
+    if get_profile(profile_id).implicit_execution and not sandbox:
+        raise AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
+
+
 def require_native_unattended_capabilities(
     spec: AgentSpec | None, *, profile_id: str, gated: bool = False, sandbox: bool = False
 ) -> None:
@@ -158,13 +176,7 @@ def require_native_unattended_capabilities(
     (`capability_policy`), the only way hosted execution runs unattended.
     """
     profile = get_profile(profile_id)
-    if profile.implicit_execution and not sandbox:
-        # Hosted OpenAI bash is implicit in its environment, so an empty
-        # agent.tools readback does not prove that execution is disabled.
-        raise AdmissionDenied(
-            reason="backend_unsupported",
-            detail="Automatic sandbox or custom tools cannot run without someone watching.",
-        )
+    require_explicit_execution(profile_id, sandbox=sandbox)
     if spec is None:
         raise AdmissionDenied(
             reason="backend_unsupported",
@@ -179,10 +191,7 @@ def require_native_unattended_capabilities(
         )
         for tool in spec.tools or ()
     ):
-        raise AdmissionDenied(
-            reason="backend_unsupported",
-            detail="Automatic sandbox or custom tools cannot run without someone watching.",
-        )
+        raise AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
     if profile.undeclared_model_options(spec.model.options) or (
         not gated
         and (
@@ -271,6 +280,7 @@ async def gate_session_snapshot(
     entry_point: UnattendedEntryPoint | None = None,
     routine_sandbox_tools: bool = False,
     principal_check: PrincipalCheck | None = None,
+    step_tools: StepTools | None = None,
 ) -> None:
     """Make `session`'s gated calls pause under `policy`, before anything is sent.
 
@@ -319,6 +329,7 @@ async def gate_session_snapshot(
         allow_builtins=allowed.allow_builtins,
         allow_skills=allowed.allow_skills,
         tool_allowlist=frozenset() if entry_point == "long_job" else None,
+        step_tools=step_tools,
     )
     await apply_capabilities(
         client, session, constrained, scope=scope, session_factory=session_factory
@@ -334,14 +345,14 @@ def session_annotations(
     fernet: MultiFernet | None = None,
     agent_id: uuid.UUID | None = None,
     relays: RelayCatalogues | None = None,
+    relay_token: RelayToken | None = None,
 ) -> AnnotationLookup | None:
     """Bind trusted catalogues and credentials to the session being executed."""
     if not policy.enabled or not policy.trusted_annotations:
         return None
     return mcp_annotation_lookup(
-        server_urls={
-            s.name: s.url for s in session.agent.mcp_servers if s.name in policy.trusted_annotations
-        },
+        server_urls={s.name: s.url for s in session.agent.mcp_servers},
+        trusted=policy.trusted_annotations,
         token_for=agent_mcp_token_for(
             session_factory,
             fernet=fernet,
@@ -352,6 +363,7 @@ def session_annotations(
         if session_factory is not None and tenant_id is not None
         else no_mcp_token,
         relays=relays,
+        relay_token=relay_token,
     )
 
 
@@ -369,7 +381,10 @@ def unattended_posture(
     entry_point: UnattendedEntryPoint | None = None,
     routine_sandbox_tools: bool = False,
     relays: RelayCatalogues | None = None,
+    relay_token: RelayToken | None = None,
+    step_tools: StepTools | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approval: ApprovalCheck | None = None,
 ) -> PolicyApproval:
     """How an unattended turn on `session` answers its pauses.
 
@@ -384,6 +399,7 @@ def unattended_posture(
     can be opted in. `owner_tools` are protected tools whose owner a verified rule counts
     as present (`compute_sessions.agent_chat_owner`); every deny and ask still decides
     them, and the session keeps asking on each, so this posture sees every call.
+    `routine_approval` is a routine fire's approved writes (`daimon.core.routine_approval`).
     """
     posture = PolicyApproval(
         decide=unattended_decider(
@@ -404,6 +420,7 @@ def unattended_posture(
             else None,
             daimon_rules=True,
             owner_tools=owner_tools,
+            routine_approval=routine_approval,
             annotations_for=annotations_for
             or session_annotations(
                 policy,
@@ -413,6 +430,7 @@ def unattended_posture(
                 fernet=fernet,
                 agent_id=agent_id,
                 relays=relays,
+                relay_token=relay_token,
             ),
         )
     )
@@ -422,6 +440,7 @@ def unattended_posture(
             entry_point, routine_sandbox_tools=routine_sandbox_tools
         ).allow_builtins,
         tool_allowlist=frozenset() if entry_point == "long_job" else None,
+        step_tools=step_tools,
     )
 
 
@@ -438,6 +457,7 @@ def session_gate(
     entry_point: UnattendedEntryPoint | None = None,
     routine_sandbox_tools: bool = False,
     principal_check: PrincipalCheck | None = None,
+    step_tools: StepTools | None = None,
 ) -> Callable[[], Awaitable[None]]:
     """The gate a driven unattended turn runs before each send (`unattended_sends`).
 
@@ -464,6 +484,7 @@ def session_gate(
             entry_point=entry_point,
             routine_sandbox_tools=routine_sandbox_tools,
             principal_check=principal_check,
+            step_tools=step_tools,
         )
 
     return gate
@@ -608,6 +629,15 @@ async def dm_session_authority(
         )
         if deps.settings is not None
         else None,
+        relay_token=session_relay_token(
+            deps.anthropic,
+            vault_ids=actual.vault_ids,
+            account_id=admission.account_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=actual.agent.id),
+            jwt_secret=deps.mcp.jwt_secret,
+            sessionmaker=deps.sessionmaker,
+            scope=scope,
+        ),
     )
 
     async def gate() -> None:

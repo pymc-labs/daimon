@@ -42,12 +42,23 @@ def _only(scope: Scope) -> Callable[[Scope, str, str | None], bool]:
 
 
 def _driver(
-    tenant_id: uuid.UUID, profile: str, account_scope_id: str, session_id: str
+    tenant_id: uuid.UUID,
+    profile: str,
+    account_scope_id: str,
+    session_id: str,
+    *,
+    openai_project: str | None,
 ) -> tuple[Scope, OpenAIDriver, ResourceRef] | None:
-    """An OpenAI driver for the session's own key and project, or None when unresolved."""
+    """An OpenAI driver for the session's own key and project, or None when unresolved.
+
+    `openai_project` is the deployment's (`TurnDeps.openai_project`): its code-default
+    sessions are reached naming that project.
+    """
     from daimon.core.turn.openai_deployment import usage_transport
 
-    transport = usage_transport(str(tenant_id), profile, account_scope_id)
+    transport = usage_transport(
+        str(tenant_id), profile, account_scope_id, openai_project=openai_project
+    )
     if transport is None:
         return None
     scope = Scope(
@@ -75,7 +86,9 @@ def _driver(
     return scope, driver, ref
 
 
-async def delete_released_env_file(tenant_id: uuid.UUID, binding: ProviderBinding) -> None:
+async def delete_released_env_file(
+    tenant_id: uuid.UUID, binding: ProviderBinding, *, openai_project: str | None
+) -> None:
     """Delete the keys file of the OpenAI session a thread release just let go.
 
     The session stays for the next provider to read (`turn.carry_over`), but nothing
@@ -85,7 +98,9 @@ async def delete_released_env_file(tenant_id: uuid.UUID, binding: ProviderBindin
     scope_id, session_id = refs.get("account_scope"), refs.get(SESSION_REF)
     if binding.provider != OPENAI or not scope_id or not session_id or ENV_FILE_REF not in refs:
         return
-    opened = _driver(tenant_id, binding.profile, scope_id, session_id)
+    opened = _driver(
+        tenant_id, binding.profile, scope_id, session_id, openai_project=openai_project
+    )
     if opened is None:
         log.info("release.env_file_kept", tenant_id=str(tenant_id))
         return
@@ -94,8 +109,13 @@ async def delete_released_env_file(tenant_id: uuid.UUID, binding: ProviderBindin
     await delete_env_file(scope, driver, ref, refs, key=key)
 
 
-async def delete_provider_sessions(sessions: Iterable[ProviderSession]) -> int:
-    """Delete each OpenAI session through the driver's Sessions port; log the rest."""
+async def delete_provider_sessions(
+    sessions: Iterable[ProviderSession], *, openai_project: str | None = None
+) -> int:
+    """Delete each OpenAI session through the driver's Sessions port; log the rest.
+
+    `openai_project` is the deployment's, as for `_driver`.
+    """
     deleted = 0
     for item in sessions:
         if item.provider == MANAGED_AGENTS.provider:
@@ -104,7 +124,13 @@ async def delete_provider_sessions(sessions: Iterable[ProviderSession]) -> int:
             log.warning("purge.provider_session_unscoped", tenant_id=str(item.tenant_id))
             continue
         opened = (
-            _driver(item.tenant_id, item.profile, item.account_scope_id, item.session_id)
+            _driver(
+                item.tenant_id,
+                item.profile,
+                item.account_scope_id,
+                item.session_id,
+                openai_project=openai_project,
+            )
             if item.provider == OPENAI and item.account_scope_id is not None
             else None
         )

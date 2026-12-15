@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -15,10 +16,10 @@ DEFAULT_FRAGMENTS: dict[TurnContext, str] = {
         "This is an unattended routine. Do not ask clarifying questions; use available "
         "evidence. Check before claiming nothing happened. Your final reply is this run's "
         "result: daimon delivers it wherever this run's result goes, or keeps it as the "
-        "run's record, so put any blockers there. Use messaging tools only to post what "
-        "your instructions ask you to post. Do not use them to post a run summary or "
-        "status note of your own, and do not copy earlier ones you find in a channel. "
-        "If something kept you from doing the task, also call report_routine_problem once."
+        "run's record. Use messaging tools only to post what your instructions ask you to "
+        "post. Do not use them to post a run summary or status note of your own, and do "
+        "not copy earlier ones you find in a channel. "
+        "If something kept you from doing the task, call report_routine_problem once."
     ),
     "relay": (
         "Draft an answer ready for the requester to forward. Address the intended recipient; "
@@ -83,3 +84,19 @@ def context_prompt(
     if not text:
         return ""
     return f"<turn_context origin={json.dumps(origin)}>\n{text}\n</turn_context>\n\n"
+
+
+_LEADING_TURN_CONTEXT = re.compile(
+    r'\A<turn_context origin="[^"]+">\n.*?\n</turn_context>\n\n',
+    re.DOTALL,
+)
+_TRAILING_TURN_CONTEXT = re.compile(
+    r'(?:\A|\n\n)<turn_context origin="[^"]+">\n.*?\n</turn_context>\Z',
+    re.DOTALL,
+)
+
+
+def strip_turn_context(text: str) -> str:
+    """Remove a leading or trailing ``<turn_context>`` framing block, if present."""
+    text = _LEADING_TURN_CONTEXT.sub("", text, count=1)
+    return _TRAILING_TURN_CONTEXT.sub("", text, count=1)

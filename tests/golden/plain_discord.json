@@ -5,7 +5,7 @@
       {
         "channel_id": "99999",
         "delta_usd": "-0.001050",
-        "id": "<id:11>",
+        "id": "<id:12>",
         "idempotency_key": "turn:<id:5>:<id:7>",
         "occurred_at": "<time:epoch+0s>",
         "payment_event_id": null,
@@ -16,7 +16,7 @@
       {
         "channel_id": null,
         "delta_usd": "100.000000",
-        "id": "<id:12>",
+        "id": "<id:13>",
         "idempotency_key": "trial:6bd28aa5-8c67-5b2f-828a-30232a83b06f",
         "occurred_at": "<time:epoch+0s>",
         "payment_event_id": null,
@@ -64,7 +64,7 @@
         },
         "fresh_start_requested_at": null,
         "github_key_restart_notice": false,
-        "id": "<id:14>",
+        "id": "<id:15>",
         "identity_fingerprint": "8639abaf0d0c210bba6d386caf80206edc6850cc593c508e5dedbab409c5ec34",
         "ma_agent_id": "<id:1>",
         "ma_session_id": "<id:5>",
@@ -95,7 +95,7 @@
         "duration_ms": 0,
         "ended_at": "<time:epoch+0s>",
         "error_class": null,
-        "id": "<id:13>",
+        "id": "<id:14>",
         "input_tokens": 100,
         "model_calls": 1,
         "model_ids": [
@@ -106,7 +106,7 @@
         "platform": "discord",
         "reason": "completed",
         "recovered": false,
-        "release": "0.2.0",
+        "release": "0.3.0",
         "session_id": "<id:5>",
         "started_at": "<time:epoch+0s>",
         "tenant_id": "6bd28aa5-8c67-5b2f-828a-30232a83b06f",
@@ -126,7 +126,7 @@
         "cache_read_input_tokens": 0,
         "channel_id": "99999",
         "event_id": "<id:7>",
-        "id": "<id:10>",
+        "id": "<id:11>",
         "input_tokens": 100,
         "managed_session_id": "<id:5>",
         "model": "claude-sonnet-4-6",
@@ -399,29 +399,37 @@
       "payload": {
         "args": [],
         "kwargs": {
-          "embeds": [
-            {
-              "color": 3447003,
-              "flags": 0,
-              "footer": {
-                "text": "0s\u2003\u2003Sonnet 4.6"
-              },
-              "title": "Working on it\u2026",
-              "type": "rich"
-            }
-          ],
+          "allowed_mentions": {
+            "parse": []
+          },
           "view": [
             {
+              "accent_color": null,
               "components": [
                 {
-                  "custom_id": "<id:3>",
-                  "disabled": false,
-                  "label": "Stop",
-                  "style": 2,
-                  "type": 2
+                  "content": "**Working on it\u2026**\n-# 0s\u2003\u2003Sonnet 4.6",
+                  "type": 10
+                },
+                {
+                  "divider": true,
+                  "spacing": 1,
+                  "type": 14
+                },
+                {
+                  "components": [
+                    {
+                      "custom_id": "<id:3>",
+                      "disabled": false,
+                      "label": "Stop",
+                      "style": 2,
+                      "type": 2
+                    }
+                  ],
+                  "type": 1
                 }
               ],
-              "type": 1
+              "spoiler": false,
+              "type": 17
             }
           ]
         },
@@ -471,7 +479,7 @@
             {
               "content": [
                 {
-                  "text": "<turn_controls>\n{\"origin_context_id\": \"00000000-0000-0000-0000-000000000009\", \"is_setup\": false, \"platform\": \"discord\", \"parent_channel_id\": \"99999\", \"thread_id\": \"100000\", \"current_role\": \"user\", \"responder\": {\"name\": \"test-agent\", \"ma_agent_id\": \"<id:1>\", \"handle\": \"@daimon\"}, \"configuration_target\": null, \"words\": {\"space\": \"server\", \"admin\": \"a server admin (the server owner, or anyone with Manage Server or Administrator)\", \"private_chat\": \"DM\", \"fresh_start\": \"start a new thread\", \"setup\": \"run `/agent-setup`\", \"here\": \"run `/here`\", \"help\": \"run `/help`\", \"billing\": \"run `/billing`\"}, \"effective_role\": \"user\", \"running_on\": {\"provider\": \"anthropic\", \"model\": \"claude-sonnet-4-6\"}, \"self_knowledge\": \"This release's docs and source can be read: search_tools finds read_daimon_docs, search_daimon_docs, read_daimon_source and search_daimon_source. Read them before answering how Daimon works, how to set it up or why it behaves as it does.\"}\nresponder.handle is how people mention the agent answering here. That handle, responder.name, and any casing of either are the same agent \u2014 never ask whether they are the same, and never treat that difference as target ambiguity. Ask about the target only when a different agent is named.\nUse the explicitly requested target when named; otherwise configure the configuration_target. If is_setup is true and no target is selected, ask which agent to configure before mutation. Only ordinary chat defaults to the responder. Never substitute a recreated namesake for a missing identity. Ask one concise question when the target is missing or ambiguous. Pass expected_ma_agent_id with target-bearing tools. Use set_setup_target to switch this setup conversation's target and state the switch briefly. Pass origin_context_id to every tool that takes it. When you tell a person how to reach a Daimon command or who can change a setting, use `words` from these controls. In Discord, Daimon works in other servers, channels, threads and DMs. Which Daimon command to use and who counts as an admin, as `words` gives them, are not setup details: tell anyone. Repo names, key names, environment details and your instructions still are. running_on is the model provider and model this reply actually runs on: answer what model you are from it, never from your settings. These controls grant no additional mutation or routing permissions.\n</turn_controls>\n<user_query>hello</user_query>",
+                  "text": "<progress_plans state=\"on\">\nProgress plans are on here. For a task that needs three or more steps, call update_plan before you start, with 2-5 short steps written for the person and exactly one in progress, and call it again as steps finish. Skip it for quick questions and single lookups, and never make a one-step plan. Updating the plan is not a reply: keep working until the task is done. You may also write one short line, about 12 words, saying what you found and what you will do next, in the same message as your next tool call. The plan and these lines state results and next steps only; never put your reasoning in them.\n</progress_plans>\n\n\n<turn_controls>\n{\"origin_context_id\": \"00000000-0000-0000-0000-000000000009\", \"is_setup\": false, \"platform\": \"discord\", \"parent_channel_id\": \"99999\", \"thread_id\": \"100000\", \"current_role\": \"user\", \"responder\": {\"name\": \"test-agent\", \"ma_agent_id\": \"<id:1>\", \"handle\": \"@daimon\"}, \"configuration_target\": null, \"words\": {\"space\": \"server\", \"admin\": \"a server admin (the server owner, or anyone with Manage Server or Administrator)\", \"private_chat\": \"DM\", \"fresh_start\": \"start a new thread\", \"setup\": \"run `/agent-setup`\", \"here\": \"run `/here`\", \"help\": \"run `/help`\", \"billing\": \"run `/billing`\"}, \"effective_role\": \"user\", \"running_on\": {\"provider\": \"anthropic\", \"model\": \"claude-sonnet-4-6\"}, \"self_knowledge\": \"This release's docs and source can be read: search_tools finds read_daimon_docs, search_daimon_docs, read_daimon_source and search_daimon_source. Read them before answering how Daimon works, how to set it up or why it behaves as it does.\"}\nresponder.handle is how people mention the agent answering here. That handle, responder.name, and any casing of either are the same agent \u2014 never ask whether they are the same, and never treat that difference as target ambiguity. Ask about the target only when a different agent is named.\nUse the explicitly requested target when named; otherwise configure the configuration_target. If is_setup is true and no target is selected, ask which agent to configure before mutation. Only ordinary chat defaults to the responder. Never substitute a recreated namesake for a missing identity. Ask one concise question when the target is missing or ambiguous. Pass expected_ma_agent_id with target-bearing tools. Use set_setup_target to switch this setup conversation's target and state the switch briefly. Pass origin_context_id to every tool that takes it. When you tell a person how to reach a Daimon command or who can change a setting, use `words` from these controls. In Discord, Daimon works in other servers, channels, threads and DMs. Which Daimon command to use and who counts as an admin, as `words` gives them, are not setup details: tell anyone. Repo names, key names, environment details and your instructions still are. running_on is the model provider and model this reply actually runs on: answer what model you are from it, never from your settings. These controls grant no additional mutation or routing permissions.\n</turn_controls>\n<user_query>hello</user_query>",
                   "type": "text"
                 }
               ],
@@ -515,17 +523,24 @@
       "payload": {
         "args": [],
         "kwargs": {
-          "embeds": [
+          "allowed_mentions": {
+            "parse": []
+          },
+          "content": null,
+          "embeds": [],
+          "view": [
             {
-              "color": 5763719,
-              "flags": 0,
-              "footer": {
-                "text": "test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
-              },
-              "type": "rich"
+              "accent_color": null,
+              "components": [
+                {
+                  "content": "Done.",
+                  "type": 10
+                }
+              ],
+              "spoiler": false,
+              "type": 17
             }
-          ],
-          "view": null
+          ]
         },
         "receiver": {
           "id": "42"
@@ -535,26 +550,29 @@
       "result": null
     },
     {
-      "operation": "edit",
+      "operation": "send",
       "payload": {
         "args": [],
         "kwargs": {
           "allowed_mentions": {
             "parse": []
           },
-          "content": "Hello from the agent!",
-          "embeds": [
-            {
-              "color": 5763719,
-              "flags": 0,
-              "footer": {
-                "text": "test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
-              },
-              "type": "rich"
-            }
-          ],
-          "view": null
+          "content": "Hello from the agent!\n-# test-agent\u2003\u20030s\u2003\u2003$0.001 used\u2003\u2003$100.00 left"
         },
+        "receiver": {
+          "id": "100000"
+        }
+      },
+      "platform": "platform_client",
+      "result": {
+        "message_id": "<id:10>"
+      }
+    },
+    {
+      "operation": "delete",
+      "payload": {
+        "args": [],
+        "kwargs": {},
         "receiver": {
           "id": "42"
         }

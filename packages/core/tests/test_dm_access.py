@@ -98,13 +98,11 @@ async def test_decide_dm_with_dms_off_refuses(db_session_factory):
     assert decision.route == DmRefused("no_agent"), "DMs off admit nobody"
 
 
-@pytest.mark.parametrize(
-    ("platform", "on"), [("discord", False), ("slack", False), ("teams", True)]
-)
+@pytest.mark.parametrize(("platform", "on"), [("discord", True), ("slack", True), ("teams", True)])
 async def test_dm_enabled_when_unset_then_the_workspace_platform_default_holds(
     db_session_factory, platform, on
 ):
-    """Every caller gets the workspace's own platform default (Teams starts on)."""
+    """Every caller gets the workspace's own platform default (DMs start on)."""
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform=platform, workspace_id=f"{platform}-1")
     async with db_session_factory() as session:

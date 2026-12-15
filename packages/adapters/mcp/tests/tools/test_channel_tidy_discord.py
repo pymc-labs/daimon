@@ -110,6 +110,8 @@ class _FakeDiscord:
     next_id: int = 1_400_000_000_000_000_000
     thread_archived: bool = False
     thread_deleted: bool = False
+    thread_name: str = "tidy-thread"
+    thread_owner: str = _BOT
     # The caller's permissions, through the @everyone role.
     everyone_perms: int = _ALL_PERMS
     # Test hooks: run when a message is fetched; raise on a message delete or edit.
@@ -151,8 +153,8 @@ class _FakeDiscord:
             return {
                 "id": _THREAD,
                 "parent_id": _CHANNEL,
-                "owner_id": _BOT,
-                "name": "tidy-thread",
+                "owner_id": self.thread_owner,
+                "name": self.thread_name,
                 "type": 11,
                 "guild_id": _GUILD,
                 "message_count": 1,
@@ -228,7 +230,11 @@ class _FakeDiscord:
         if path == "/channels/{channel_id}" and method == "GET":
             return self.channel(str(route.channel_id))
         if path == "/channels/{channel_id}" and method == "PATCH":
-            self.thread_archived = bool(kwargs["json"].get("archived"))
+            body = kwargs["json"]
+            if "archived" in body:
+                self.thread_archived = bool(body["archived"])
+            if "name" in body:
+                self.thread_name = str(body["name"])
             return self.channel(str(route.channel_id))
         if path == "/channels/{channel_id}" and method == "DELETE":
             self.thread_deleted = True
@@ -262,8 +268,10 @@ class _FakeDiscord:
             if self.fail_with is not None:
                 raise self.fail_with
             if method == "PATCH":
-                message["content"] = kwargs["json"]["content"]
-                message["embeds"] = kwargs["json"].get("embeds", message["embeds"])
+                sent = kwargs["json"]
+                for key in ("content", "embeds", "components", "flags"):
+                    if key in sent:
+                        message[key] = sent[key]
                 return message
             if method == "DELETE":
                 del self.messages[tail]
@@ -931,6 +939,26 @@ async def test_an_agent_archives_and_deletes_its_own_thread(
         ("archive_thread", _THREAD),
         ("delete_thread", "1400000000000000001"),
     ], "archive targets the thread; deletions target each message"
+
+
+async def test_a_long_thread_starter_keeps_the_footer_whole_on_the_last_message(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], fake: _FakeDiscord
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, _ = await world.turn()
+    footer = "-# requested by <@42>"
+    await _create_thread_impl(
+        world.runtime,
+        auth,
+        channel_id=_CHANNEL,
+        name="long",
+        content=f"{'word ' * 399}\n{footer}",
+    )
+    sent = [m["content"] for m in fake.messages.values()]
+    assert len(sent) == 2 and all(len(c) <= 2000 for c in sent), "the starter and one more"
+    assert [c.count(footer) for c in sent] == [0, 1] and sent[-1].endswith(footer), (
+        "the footer ends the last message only"
+    )
 
 
 async def test_a_thread_someone_else_wrote_in_is_not_deleted(

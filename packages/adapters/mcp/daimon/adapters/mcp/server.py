@@ -15,6 +15,7 @@ import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -56,6 +57,7 @@ from daimon.adapters.mcp.oauth_slack import build_oauth_slack_routes
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.slack_http import SlackHttpSession
+from daimon.adapters.mcp.staged import mount_staged_routes, register_staged_tools
 from daimon.adapters.mcp.tools import (
     agent_chat,
     agents,
@@ -81,6 +83,7 @@ from daimon.adapters.mcp.tools.agent_removal import register_agent_removal_tools
 from daimon.adapters.mcp.tools.agent_tool_rules import register_agent_tool_rule_tools
 from daimon.adapters.mcp.tools.allowances import register_allowance_tools
 from daimon.adapters.mcp.tools.audit_log import register_audit_log_tools
+from daimon.adapters.mcp.tools.away import register_away_tools
 from daimon.adapters.mcp.tools.channel_budgets import register_channel_budget_tools
 from daimon.adapters.mcp.tools.channel_copies import register_channel_copy_tools
 from daimon.adapters.mcp.tools.channel_environments import register_channel_environment_tools
@@ -107,7 +110,9 @@ from daimon.adapters.mcp.tools.monitored_activity import register_monitored_acti
 from daimon.adapters.mcp.tools.my_data import register_my_data_tools
 from daimon.adapters.mcp.tools.never_tag import register_never_tag_tools
 from daimon.adapters.mcp.tools.notebook import register_notebook_tools
+from daimon.adapters.mcp.tools.operator_token_renew import register_operator_token_renew_tools
 from daimon.adapters.mcp.tools.ops_issues import register_ops_issues_tools
+from daimon.adapters.mcp.tools.own_tidy import register_own_tidy_tools
 from daimon.adapters.mcp.tools.progress_plans import register_progress_plan_tools
 from daimon.adapters.mcp.tools.promo_codes import register_promo_code_tools
 from daimon.adapters.mcp.tools.promo_issuing import register_promo_issuing_tools
@@ -115,6 +120,7 @@ from daimon.adapters.mcp.tools.propagation import register_propagation_tools
 from daimon.adapters.mcp.tools.publish import register_publish_tools
 from daimon.adapters.mcp.tools.repo_memory import register_repo_memory_tools
 from daimon.adapters.mcp.tools.routine_run import register_routine_run_tool
+from daimon.adapters.mcp.tools.schedules import register_schedule_tools
 from daimon.adapters.mcp.tools.scope_settings import register_scope_settings_tools
 from daimon.adapters.mcp.tools.secret_shares import register_secret_share_tools
 from daimon.adapters.mcp.tools.self_knowledge import register_self_knowledge_tools
@@ -136,6 +142,8 @@ from daimon.adapters.mcp.tools.web_workspace_settings import (
     register_web_workspace_settings_tool,
 )
 from daimon.adapters.mcp.tools.wizard import register_wizard_tools
+from daimon.adapters.mcp.tools.workflow_step import register_workflow_step_tools
+from daimon.adapters.mcp.tools.workflows import register_workflow_tools
 from daimon.adapters.mcp.uploads import build_helper_files_route, build_upload_route
 from daimon.adapters.mcp.web_shell import CSS_SHA256, STATIC_DIR, configure_environment_label
 from daimon.adapters.mcp.webhooks import build_github_webhook, build_stripe_webhook
@@ -162,6 +170,7 @@ from daimon.core.ops_events import drain_ops_events
 from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
+from daimon.core.workflows.agent_step import running_step_tools
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import TokenVerifier
 from fastmcp.server.transforms import Visibility
@@ -522,11 +531,18 @@ def create_mcp_app(
     # Deployment-wide promo issuing: only an operator token holding the scope
     # re-enables these (middleware/mcp_identity.py); admins never see them.
     mcp.add_transform(Visibility(False, tags={scope_tag("promo:create")}))
+    # A feed's push: only an operator token holding the scope re-enables it; a chat agent
+    # never replaces people's away statuses.
+    mcp.add_transform(Visibility(False, tags={scope_tag("away:write")}))
+    # A token's own renewal: only an operator token holding the scope re-enables it.
+    mcp.add_transform(Visibility(False, tags={scope_tag("token:renew")}))
     mcp.add_transform(
         AgentChatAwareBM25SearchTransform(
             max_results=5,
             always_visible=["get_long_job", *PINNED_HOST_TOOLS],
             search_result_serializer=serialize_tools_for_output_markdown,
+            # A step's credential lists what its session enables (`step_daimon_names`).
+            running_step=partial(running_step_tools, effective_sessionmaker),
         )
     )
 
@@ -629,11 +645,13 @@ def create_mcp_app(
 
     register_watch_tools(mcp, runtime)
     register_timer_tools(mcp, runtime)  # one-shot timers on the wake queue
+    register_schedule_tools(mcp, runtime)  # schedule and schedules: routines, reminders, watches
     register_cli_token_tool(mcp, runtime)
     if any((effective_settings.discord, effective_settings.slack, effective_settings.teams)):
         register_channel_tools(mcp, runtime)
         if effective_settings.discord is not None or effective_settings.slack is not None:
             register_tidy_tools(mcp, runtime)  # edit/delete the agent's own posts
+            register_own_tidy_tools(mcp, runtime)  # fix_post, delete_post: the same, reshaped
     else:
         log.info("channel tools disabled", reason="no discord, slack or teams settings")
     self_edit.register_self_edit_tools(mcp, runtime)  # agent self-edit tools
@@ -647,6 +665,8 @@ def create_mcp_app(
     register_channel_copy_tools(mcp, runtime)  # archive a closing channel's copy
     register_channel_environment_tools(mcp, runtime)  # which environment a channel runs in
     register_progress_plan_tools(mcp, runtime)  # the plan on the progress card, and its switch
+    register_workflow_step_tools(mcp, runtime)  # finish a workflow step
+    register_workflow_tools(mcp, runtime)  # draft, validate, publish and run workflows
     register_scope_settings_tools(mcp, runtime)  # the Settings group: get_settings, change_setting
     register_agent_coding_key_tools(mcp, runtime)
     register_my_data_tools(mcp, runtime)
@@ -670,6 +690,9 @@ def create_mcp_app(
     register_tenant_summary_tools(mcp, runtime)  # balance + channels in one read
     register_promo_issuing_tools(mcp, runtime)  # operator-token promo issuing
     register_ops_issues_tools(mcp, runtime)  # failures and warnings
+    register_away_tools(mcp, runtime)  # a feed's away statuses
+    register_operator_token_renew_tools(mcp, runtime)  # an operator token renews itself
+    register_staged_tools(mcp, runtime)  # each staged switch's own pack (`staged.PACKS`)
 
     register_upload_tool(mcp, runtime=runtime)
 
@@ -815,6 +838,7 @@ def create_mcp_app(
         app.add_route(prefix + CONNECTOR_ROUTE, relay.handle, methods=["GET", "POST", "DELETE"])
     app.add_route(EVAL_MCP_ROUTE, build_eval_mcp_route(eval_world), methods=["GET", "POST"])
     app.add_route("/readyz", _build_readyz(effective_sessionmaker), methods=["GET"])
+    mount_staged_routes(app, runtime)  # 404 until the switch is On for the request's workspace
     app.add_route(
         "/avatars/{token}/{sha12}.png",
         _build_avatar_route(effective_sessionmaker),

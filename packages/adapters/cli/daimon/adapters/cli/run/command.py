@@ -25,6 +25,7 @@ from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.headless_runner import unattended_ceiling_s
+from daimon.core.mcp_tool_annotations import relay_catalogues
 from daimon.core.mux_backend import platform_scope, resource_scope
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.stores.accounts import get_account
@@ -160,6 +161,16 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
                     channel_id=rules_channel,
                     fernet=build_multifernet(keys) if keys else None,
                     entry_point="cli_run",
+                    # No workspace or session credential here, so no relay entry is read;
+                    # the catalogue still keeps an entry's name from trusting a server
+                    # attached elsewhere.
+                    relays=relay_catalogues(
+                        settings.mcp_identity,
+                        public_url=public_url,
+                        workspace=None,
+                        agent_name=snapshot.agent.name,
+                        own_reads=False,
+                    ),
                 ),
             )
 

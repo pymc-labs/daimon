@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 from daimon.adapters.discord.bot import DaimonBot
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.typed_stop import (
     ALREADY_STOPPING,
     STOPPED,
@@ -17,6 +16,7 @@ from daimon.adapters.discord.typed_stop import (
     is_stop_request,
 )
 from daimon.adapters.discord.views import STOP_NOT_ALLOWED
+from daimon.core.discord_card import component_text
 
 from .test_mention_queue import _make_thread_message  # pyright: ignore[reportPrivateUsage]
 from .test_mention_queue import queued_bot as queued_bot
@@ -105,15 +105,11 @@ async def test_the_requester_typing_stop_stops_the_running_reply(queued_bot: Dai
     stop = _typed("<@999> stop", REQUESTER)
     await queued_bot.on_message(stop)
     assert cancel.is_set()
-    stop.reply.assert_awaited_once_with(
-        embed=build_notice_embed(STOPPED, neutral=True), mention_author=False
-    )  # type: ignore[attr-defined]
+    _assert_reply(stop, STOPPED)  # type: ignore[attr-defined]
     stop.add_reaction.assert_not_called()  # type: ignore[attr-defined]  # not queued
     again = _typed("<@999> cancel that", REQUESTER)
     await queued_bot.on_message(again)
-    again.reply.assert_awaited_once_with(
-        embed=build_notice_embed(ALREADY_STOPPING, neutral=True), mention_author=False
-    )  # type: ignore[attr-defined]
+    _assert_reply(again, ALREADY_STOPPING)  # type: ignore[attr-defined]
     finish.set()
     await task
     assert calls == ["write a long story"], "a stop never becomes a turn of its own"
@@ -125,9 +121,7 @@ async def test_someone_else_typing_stop_is_told_who_can(queued_bot: DaimonBot) -
     stop = _typed("<@999> stop", STRANGER)
     await queued_bot.on_message(stop)
     assert not cancel.is_set()
-    stop.reply.assert_awaited_once_with(
-        embed=build_notice_embed(STOP_NOT_ALLOWED), mention_author=False
-    )  # type: ignore[attr-defined]
+    _assert_reply(stop, STOP_NOT_ALLOWED)  # type: ignore[attr-defined]
     cancel.set()
     finish.set()
     await task
@@ -161,3 +155,11 @@ async def test_a_stop_addressed_to_someone_else_is_an_ordinary_message(
     finish.set()
     await task
     assert len(calls) == 2
+
+
+def _assert_reply(message, text: str) -> None:
+    """The one reply is a card with these words, sent without pinging the author."""
+    message.reply.assert_awaited_once()
+    sent = message.reply.await_args.kwargs
+    assert "\n".join(component_text(sent["view"].to_components())) == text
+    assert sent["mention_author"] is False

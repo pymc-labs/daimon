@@ -21,9 +21,10 @@ from daimon.adapters.discord.billing_panel.panel import (
 )
 from daimon.adapters.discord.billing_panel.read import load_billing_snapshot
 from daimon.adapters.discord.billing_panel.redeem import RedeemCodeModal, redeem_result_text
-from daimon.adapters.discord.bot import _build_ready_embed
+from daimon.adapters.discord.bot import _build_ready_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.billing_panel import BillingPanelState
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.promo_codes import (
     build_promo_code_terms,
@@ -141,10 +142,14 @@ def test_timed_credit_shows_under_the_total_in_both_views() -> None:
     assert "Includes" not in _text(plain), "no timed credit should mean no line"
 
 
-def test_ready_embed_mentions_redemption_only_when_a_code_is_redeemable() -> None:
+def _card_words(card: discord.ui.LayoutView) -> str:
+    return "\n".join(component_text(card.to_components()))
+
+
+def test_ready_card_mentions_redemption_only_when_a_code_is_redeemable() -> None:
     """A deployment without promo codes keeps its ready message unchanged."""
-    assert "promo" not in (_build_ready_embed("daimon").description or ""), "no codes, no mention"
-    with_codes = _build_ready_embed("daimon", promo_codes=True).description or ""
+    assert "promo" not in _card_words(_build_ready_card("daimon")), "no codes, no mention"
+    with_codes = _card_words(_build_ready_card("daimon", promo_codes=True))
     assert "Redeem it in `/billing`" in with_codes, "people are pointed at /billing"
 
 
@@ -215,9 +220,11 @@ async def test_a_member_cannot_redeem_a_server_wide_code(
     modal.code_in._value = "WELCOME-2026"
     interaction = _interaction(admin=False)
     await modal.on_submit(interaction)
-    assert interaction.followup.send.call_args.kwargs["embed"].description == (
-        "🎟️ Only a platform admin can redeem that code."
-    ), "a member should be told who can redeem it"
+    assert "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    ) == ("🎟️ Only a platform admin can redeem that code."), (
+        "a member should be told who can redeem it"
+    )
     rerender.assert_not_awaited()
     assert await tenant_ledger.get_balance(db_session, tenant_id=tenant_id) == Decimal("0")
     assert audit.await_args is not None
@@ -284,9 +291,9 @@ async def test_modal_submit_redeems_rerenders_and_replies(
     interaction.response.defer.assert_awaited_once()
     rerender.assert_awaited_once_with(interaction)
     assert calls == ["reply", "rerender"], "the reply should go out before the panel rerenders"
-    assert "Added **$10.00**" in interaction.followup.send.call_args.kwargs["embed"].description, (
-        "the reply should confirm the credit"
-    )
+    assert "Added **$10.00**" in "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    ), "the reply should confirm the credit"
     assert await tenant_ledger.get_balance(db_session, tenant_id=tenant_id) == Decimal("10"), (
         "the credit should land in the server ledger"
     )
@@ -294,7 +301,7 @@ async def test_modal_submit_redeems_rerenders_and_replies(
     again = _interaction(admin=True)
     await modal.on_submit(again)
     assert (
-        again.followup.send.call_args.kwargs["embed"].description
+        "\n".join(component_text(again.followup.send.call_args.kwargs["view"].to_components()))
         == "🎟️ That code was already redeemed here."
     ), "a second redemption should be refused"
     assert rerender.await_count == 1, "a refused repeat should not rerender the panel"
@@ -353,7 +360,7 @@ async def test_modal_submit_keeps_the_success_reply_when_the_rerender_fails(
 
     rerender.assert_awaited_once_with(interaction)
     [reply] = interaction.followup.send.call_args_list
-    assert "Added **$10.00**" in reply.kwargs["embed"].description, (
+    assert "Added **$10.00**" in "\n".join(component_text(reply.kwargs["view"].to_components())), (
         "the only reply should confirm the credit"
     )
     assert await tenant_ledger.get_balance(db_session, tenant_id=tenant_id) == Decimal("10"), (
@@ -442,9 +449,11 @@ async def test_cli_issued_code_redeems_once_through_the_panel(
 
     first = _submitted(modal, f"  {shown.lower()} ")
     await modal.on_submit(first)
-    assert first.followup.send.call_args.kwargs["embed"].description == (
-        "🎟️ Added **$25.00** of credit.\n\nBalance: **$25.00**"
-    ), "a fresh code, pasted loosely, should credit the server once"
+    assert "\n".join(
+        component_text(first.followup.send.call_args.kwargs["view"].to_components())
+    ) == ("🎟️ Added **$25.00** of credit.\n\nBalance: **$25.00**"), (
+        "a fresh code, pasted loosely, should credit the server once"
+    )
     first.edit_original_response.assert_awaited_once()
     assert await tenant_ledger.get_balance(db_session, tenant_id=tenant_id) == Decimal("25"), (
         "the credit should land in the server ledger"
@@ -453,14 +462,16 @@ async def test_cli_issued_code_redeems_once_through_the_panel(
     again = _submitted(modal, shown)
     await modal.on_submit(again)
     assert (
-        again.followup.send.call_args.kwargs["embed"].description
+        "\n".join(component_text(again.followup.send.call_args.kwargs["view"].to_components()))
         == "🎟️ That code was already redeemed here."
     ), "a second redemption should be refused in words"
     unknown = _submitted(modal, generate_promo_code())
     await modal.on_submit(unknown)
-    assert unknown.followup.send.call_args.kwargs["embed"].description == (
-        "🎟️ That code is not valid. Check it and try again."
-    ), "an unknown code should be refused in words"
+    assert "\n".join(
+        component_text(unknown.followup.send.call_args.kwargs["view"].to_components())
+    ) == ("🎟️ That code is not valid. Check it and try again."), (
+        "an unknown code should be refused in words"
+    )
     assert await tenant_ledger.get_balance(db_session, tenant_id=tenant_id) == Decimal("25"), (
         "refusals should not move the balance"
     )
@@ -524,13 +535,13 @@ async def test_a_platform_admin_redeems_a_channel_code_into_this_channel_through
     again = _submitted(modal, shown, admin=True)
     await modal.on_submit(again)
 
-    assert first.followup.send.call_args.kwargs["embed"].description == (
-        f"🎟️ Added **$5.00** to <#{CHANNEL_ID}>'s budget.\n\nIts limit is now **$10.00**."
-    )
+    assert "\n".join(
+        component_text(first.followup.send.call_args.kwargs["view"].to_components())
+    ) == (f"🎟️ Added **$5.00** to <#{CHANNEL_ID}>'s budget.\n\nIts limit is now **$10.00**.")
     first.edit_original_response.assert_awaited_once()
-    assert again.followup.send.call_args.kwargs["embed"].description == (
-        "🎟️ You already redeemed that code in this channel."
-    )
+    assert "\n".join(
+        component_text(again.followup.send.call_args.kwargs["view"].to_components())
+    ) == ("🎟️ You already redeemed that code in this channel.")
     db_session.expire_all()
     limits = [
         budget.limit_usd

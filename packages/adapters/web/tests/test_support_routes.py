@@ -679,7 +679,7 @@ async def test_a_channel_daimon_cannot_post_in_is_refused_with_the_fix_and_not_s
 
     assert refused.status_code == 422, refused.text
     assert _locs(refused) == [["channel_id"]], "on the field"
-    assert "Give Daimon Send Messages and Embed Links in #general." in refused.text, refused.text
+    assert "Give Daimon Send Messages in #general." in refused.text, refused.text
     assert page["value"] is None, "nothing was saved"
 
 

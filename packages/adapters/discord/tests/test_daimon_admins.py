@@ -10,6 +10,7 @@ import pytest
 from daimon.adapters.discord.agent_setup.admins_view import AdminGrantModal
 from daimon.adapters.discord.checks import is_guild_admin, is_platform_admin, refuse_if_not_admin
 from daimon.core.admin_actions import DelegatedAction
+from daimon.core.discord_card import component_text
 from daimon.core.stores.daimon_admins import change_grant, list_admins
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -302,8 +303,11 @@ async def test_delegate_github_connect_button_refuses_at_adapter(
     await button._reveal(click)  # pyright: ignore[reportPrivateUsage]
     bind.assert_not_awaited()
     kwargs = click.followup.send.await_args.kwargs
-    assert kwargs["embed"].description == "Ask whoever manages ResearchBot to add repos."
-    assert "view" not in kwargs
+    assert (
+        "\n".join(component_text(kwargs["view"].to_components()))
+        == "Ask whoever manages ResearchBot to add repos."
+    )
+    assert "embed" not in kwargs
 
 
 async def test_delegate_cannot_open_operator_token_panel(
@@ -321,5 +325,7 @@ async def test_delegate_cannot_open_operator_token_panel(
     panel.swap_to = AsyncMock()
     await RoutingView._on_operator_tokens(panel, click)  # pyright: ignore[reportPrivateUsage]
     click.response.send_message.assert_awaited_once()
-    assert "platform admin" in click.response.send_message.call_args.kwargs["embed"].description
+    assert "platform admin" in "\n".join(
+        component_text(click.response.send_message.call_args.kwargs["view"].to_components())
+    )
     panel.swap_to.assert_not_awaited()

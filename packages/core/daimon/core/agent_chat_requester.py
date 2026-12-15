@@ -136,10 +136,17 @@ async def record_driver(
 
 
 async def driver_signed_in(
-    sessionmaker: async_sessionmaker[AsyncSession], *, managed_session_id: str
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    managed_session_id: str,
+    unplaced: bool = False,
 ) -> bool:
-    """Whether the latest recorded driver of the session is a signed-in person."""
+    """Whether the latest recorded driver of the session is a signed-in person.
+
+    `unplaced` also needs the session to carry no channel stamp: a server admin may read
+    another account's session that carries one (`daimon.core.authz`), so only a session
+    without one is read by its own account alone, as a signed claim says."""
     async with sessionmaker() as db:
         return await session_settle_state.is_agent_chat_signed_in(
-            db, managed_session_id=managed_session_id
+            db, managed_session_id=managed_session_id, unplaced=unplaced
         )

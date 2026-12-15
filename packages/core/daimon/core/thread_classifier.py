@@ -64,6 +64,7 @@ async def classify(
     recent: list[ClassifierMessage],
     candidates: list[ClassifierMessage],
     provider: Provider | None = None,
+    openai_project: str | None = None,
 ) -> ClassifierOutcome:
     require_anthropic_allowed()
     prompt = build_classifier_prompt(recent, candidates, bot_display_name=bot_display_name)
@@ -71,6 +72,7 @@ async def classify(
         done = await auxiliary_complete(
             anthropic,
             provider=provider,
+            openai_project=openai_project,
             purpose="classifier",
             system=classifier_system_prompt(bot_display_name),
             prompt=prompt,

@@ -36,8 +36,8 @@ from daimon.core.handoff_context import TranscriptTurn, render_previous_session
 from daimon.core.ma import interrupt_orphaned_session
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.mcp_identity import DmRoutineRelay
+from daimon.core.media.video import VideoAttachment
 from daimon.core.membership_subject import resolve_subject
-from daimon.core.monitoring import MonitoringNotice
 from daimon.core.mux_backend import resource_scope
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_runtime import OutputRuntime
@@ -814,20 +814,7 @@ async def start_cold_dm(
 DmTurnCard = Callable[[Admission, asyncio.Event], TurnLifecycle]
 
 
-#: Shows the monitoring notice on a DM path that renders no card (`card_for`).
-TellMonitored = Callable[[MonitoringNotice], Awaitable[None]]
-
-
 class _CollectReply(TurnLifecycle):
-    def __init__(self, tell: TellMonitored | None = None) -> None:
-        self._tell = tell
-
-    async def on_monitoring_notice(self, notice: MonitoringNotice) -> bool:
-        if self._tell is None:
-            return False
-        await self._tell(notice)
-        return True
-
     async def on_render(self, state: TurnState) -> None:
         pass
 
@@ -882,6 +869,8 @@ class _DmTurn:
     session_id: str
     mapping_id: uuid.UUID | None
     outputs: OutputRuntime | None
+    #: The finished turn, its tool calls included.
+    state: TurnState | None = None
 
 
 async def _run_admitted_dm_turn(
@@ -906,8 +895,8 @@ async def _run_admitted_dm_turn(
     request_ref: str | None = None,
     platform_channel_id: str | None = None,
     platform_message_id: str | None = None,
-    tell: TellMonitored | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
+    video_attachments: Sequence[VideoAttachment] = (),
     reseed_prompt: Callable[[], Awaitable[str]] | None = None,
     own_dm_reach: bool = False,
     may_end_empty: bool = False,
@@ -963,7 +952,7 @@ async def _run_admitted_dm_turn(
 
         cancel = asyncio.Event()
         lifecycle = (
-            card_for(prepared.admission, cancel) if card_for is not None else _CollectReply(tell)
+            card_for(prepared.admission, cancel) if card_for is not None else _CollectReply()
         )
         try:
             outcome = await run_prepared_turn(
@@ -978,6 +967,7 @@ async def _run_admitted_dm_turn(
                 request_ref=request_ref,
                 continues=watch_row,
                 image_blocks=image_blocks,
+                video_attachments=video_attachments,
                 lifecycle=lifecycle,
                 cancel=cancel,
                 reseed_user_message=reseed,
@@ -1003,7 +993,9 @@ async def _run_admitted_dm_turn(
     answer = extract_final_response(outcome.state.content)
     if not answer and not may_end_empty:
         answer = "The reply finished without text."
-    return _DmTurn(answer, outcome.ma_session_id, outcome.mapping_id, outcome.outputs)
+    return _DmTurn(
+        answer, outcome.ma_session_id, outcome.mapping_id, outcome.outputs, outcome.state
+    )
 
 
 async def reply_to_dm(
@@ -1021,7 +1013,6 @@ async def reply_to_dm(
     verified_membership: bool | None = None,
     on_agent: Callable[[str], Awaitable[None]] | None = None,
     platform_channel_id: str | None = None,
-    tell: TellMonitored | None = None,
     groups: frozenset[str] | None = None,
     requester_org: RequesterOrg = RequesterOrg.HOST,
 ) -> str | None:
@@ -1041,7 +1032,6 @@ async def reply_to_dm(
         verified_membership=verified_membership,
         on_agent=on_agent,
         platform_channel_id=platform_channel_id,
-        tell=tell,
         groups=groups,
     )
     return reply.text if reply is not None else None
@@ -1062,13 +1052,13 @@ async def reply_to_dm_result(
     prefix: str = "",
     reseed_prefix: Callable[[], Awaitable[str]] | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
+    video_attachments: Sequence[VideoAttachment] = (),
     history_notes: Sequence[str] = (),
     verified_membership: bool | None = None,
     on_agent: Callable[[str], Awaitable[None]] | None = None,
     confirmation_for: Callable[[Admission], ConfirmationHook] | None = None,
     card_for: Callable[[DirectMessageRow], DmTurnCard] | None = None,
     platform_channel_id: str | None = None,
-    tell: TellMonitored | None = None,
     groups: frozenset[str] | None = None,
     requester_org: RequesterOrg = RequesterOrg.HOST,
 ) -> DirectMessageReply | None:
@@ -1096,8 +1086,6 @@ async def reply_to_dm_result(
     sending the answer. A turn whose fence drops raises `DirectMessageClaimLost`.
     Off Discord, the bound agent's DM grant and locks are rechecked here with
     `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`.
-    Without a card, `tell` shows the monitoring notice
-    (`daimon.core.monitoring.must_tell`).
     """
     async with owner_dm_turn(deps, platform=platform, owner=external_user_id, wait=True) as fence:
         now = datetime.now(UTC)
@@ -1246,13 +1234,13 @@ async def reply_to_dm_result(
                 confirm_write=(
                     confirmation_for(prepared.admission) if confirmation_for is not None else None
                 ),
-                tell=tell,
                 card_for=card_for(conversation) if card_for is not None else None,
                 request_text=text,
                 request_ref=message_id,
                 platform_channel_id=platform_channel_id,
                 platform_message_id=message_id if platform_channel_id is not None else None,
                 image_blocks=image_blocks,
+                video_attachments=video_attachments,
                 reseed_prompt=(
                     reseed_whole
                     if reseed_prefix is None
@@ -1313,6 +1301,8 @@ class DmRoutineReply:
     on_managed_agents: bool = True
     #: That other provider's session outputs, staged for delivery while it is live.
     outputs: OutputRuntime | None = None
+    #: The finished turn, its tool calls included (`routine_delivery.reported_problem`).
+    state: TurnState | None = None
 
 
 #: Recorded on a watch whose agent runs on another provider, or a fire on the
@@ -1375,6 +1365,7 @@ async def run_dm_watch(
     source: DmSource | None,
     budget_channel_id: str | None,
     requester_org: RequesterOrg = RequesterOrg.HOST,
+    open_dm: Callable[[], Awaitable[str]] | None = None,
 ) -> DmRoutineReply:
     """Run a DM watch's fire as a fresh private DM turn of its owner, under watch posture.
 
@@ -1386,6 +1377,10 @@ async def run_dm_watch(
     DM; nothing is posted there. While the
     owner has a DM turn running, which may be waiting on an approval card, it
     raises `SessionBusyError` so the report is offered again later.
+
+    With `open_dm` (a server signs DM watch reports), the owner's DM is opened after
+    admission, sending nothing, and bound into the turn's relay credential, so the relay
+    can sign the report's `wake` with that DM (`DmRoutineRelay.watch_report`).
     """
     if row.reason != "watch_report" or row.requester_external_user_id != owner_user_id:
         raise DirectMessageAccessRevoked("invoker_not_allowed", message="Watch owner changed.")
@@ -1400,6 +1395,8 @@ async def run_dm_watch(
             source=source,
             budget_channel_id=budget_channel_id,
             watch_row=row,
+            relay=None if open_dm is None else DmRoutineRelay.watch_report(owner_user_id),
+            open_dm=open_dm,
         )
     except DirectMessageAccessRevoked as error:
         if error.reason != "owner_busy":
@@ -1727,7 +1724,7 @@ async def _with_owner_dm(
         )
         _log.warning(
             "routine.dm_open_failed",
-            routine_id=str(relay.routine_id),
+            routine_id=str(relay.routine_id) if relay.routine_id else None,
             tenant_id=str(tenant_id),
             reason=reason,
         )
@@ -1807,6 +1804,7 @@ async def _run_unattended_turn(
         producing_agent_id=prepared.admission.agent.id,
         on_managed_agents=prepared.backend is None,
         outputs=None if prepared.backend is None else done.outputs,
+        state=done.state,
     )
 
 

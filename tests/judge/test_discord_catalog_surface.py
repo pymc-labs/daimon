@@ -68,7 +68,7 @@ async def test_long_answer_binds_all_actual_chunks_and_excludes_retired_draft(
     assert [t.message_id for t in turn.texts] == [m.message_id for m in capture.messages]
     assert turn.text_capture_complete
     assert [c.status for c in result.catalog_outcome.checks[:2]] == ["PASS", "PASS"]
-    assert "Working on it" in " ".join(capture.events[0].message.embed_texts)
+    assert "Working on it" in capture.events[0].message.content, "the turn card is message text"
     assert "Working on it" not in " ".join(t.text for t in turn.texts)
     assert not turn.card_capture_complete and not turn.tool_capture_complete
 

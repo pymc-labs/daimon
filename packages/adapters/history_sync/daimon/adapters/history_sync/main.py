@@ -1,0 +1,118 @@
+"""The worker process: settings, logs, health, then one pass after another until stopped.
+
+It needs two logins. Daimon's own (`DAIMON_DATABASE__URL`) reads which workspaces to copy;
+the worker's own (`DAIMON_HISTORY_SYNC__DATABASE_URL`, the `sync_writer` login) writes the
+history store. Without the second, or without a Discord bot token, it copies nothing, says
+so in one log line, and waits to be stopped, so a deployment that has not set it up runs
+as before.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import signal
+import sys
+
+import structlog
+from daimon.adapters.history_sync.discord_source import DiscordReader
+from daimon.adapters.history_sync.store import writer_engine
+from daimon.adapters.history_sync.worker import HistorySync
+from daimon.core.config import Settings, load_settings
+from daimon.core.db import build_engine, build_session_factory
+from daimon.core.health import start_liveness_responder
+from daimon.core.logging_setup import configure_logging
+from daimon.core.observability import init_sentry
+from daimon.core.runtime_health import log_runtime_started, runtime_health
+from sentry_sdk.integrations.asyncio import AsyncioIntegration
+
+log = structlog.get_logger(__name__)
+
+PROCESS = "history_sync"
+
+
+def _stop_on_signals(stop: asyncio.Event) -> None:
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, stop.set)
+
+
+async def run(*, settings: Settings | None = None, stop: asyncio.Event | None = None) -> int:
+    """The process. Returns its exit code."""
+    settings = settings or load_settings()
+    configure_logging(settings.log.level)
+    init_sentry(
+        dsn=settings.sentry.dsn.get_secret_value() if settings.sentry.dsn else None,
+        environment=settings.sentry.environment,
+        process=PROCESS,
+        release=None,
+        traces_sample_rate=settings.sentry.traces_sample_rate,
+        integrations=[AsyncioIntegration()],
+    )
+    if stop is None:
+        stop = asyncio.Event()
+        _stop_on_signals(stop)
+    # As the scheduler's: the shared responder on all interfaces, for the container's probe.
+    server = await start_liveness_responder(settings.history_sync.health_port)
+    try:
+        why = _off(settings)
+        if why is not None:
+            log_runtime_started(PROCESS)
+            log.warning("history_sync.off", why=why)
+            await stop.wait()
+            return 0
+        return await _serve(settings, stop)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def _off(settings: Settings) -> str | None:
+    """Why the worker copies nothing, in an operator's words; None when it copies."""
+    if settings.history_sync.database_url is None:
+        return "DAIMON_HISTORY_SYNC__DATABASE_URL is unset"
+    if settings.discord is None:
+        return "no Discord bot token (DAIMON_DISCORD__BOT_TOKEN)"
+    return None
+
+
+async def _serve(settings: Settings, stop: asyncio.Event) -> int:
+    sync = settings.history_sync
+    assert sync.database_url is not None and settings.discord is not None
+    # Daimon's own login reads workspaces, switches and policies, one session at a time; the
+    # shared builder hides bound values in errors and wants room for its session fences.
+    engine = build_engine(
+        str(settings.database.url),
+        pool_size=2,
+        max_overflow=2,
+        pool_timeout=settings.database.pool_timeout,
+    )
+    writer = writer_engine(sync.database_url.get_secret_value())
+    discord = DiscordReader(settings.discord.bot_token.get_secret_value(), stop=stop)
+    sessions = build_session_factory(
+        engine,
+        crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
+        allow_plaintext=settings.crypto.allow_plaintext,
+    )
+    worker = HistorySync(
+        sessions,
+        writer,
+        discord,
+        stop=stop,
+        room_pages=sync.room_pages_per_pass,
+        workspace_pages=sync.workspace_pages_per_pass,
+    )
+    try:
+        async with runtime_health(PROCESS, engine, settings.observability.health_interval_s):
+            await worker.run(interval_s=sync.pass_interval_s)
+    finally:
+        await discord.aclose()
+        await writer.dispose()
+        await engine.dispose()
+    return 0
+
+
+def run_sync() -> None:
+    """`python -m daimon.adapters.history_sync`."""
+    sys.exit(asyncio.run(run()))

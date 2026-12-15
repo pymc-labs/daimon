@@ -32,6 +32,8 @@ def test_expired_view_names_the_command_and_carries_no_controls() -> None:
 
     text = "\n".join(c.content for c in children if isinstance(c, discord.ui.TextDisplay))
     assert "expired" in text.lower(), "the copy must say the panel expired"
+    (container,) = view.to_components()
+    assert container.get("accent_color") is None, "a Daimon card draws no stripe"
     assert "/agent-setup" in text, "the copy must tell the user to re-run /agent-setup"
 
 
@@ -49,6 +51,10 @@ async def test_edit_expired_message_swallows_not_found(mock_interaction: MagicMo
     await edit_expired_message(build_expired_view(), interaction=mock_interaction)
 
     mock_interaction.edit_original_response.assert_called_once()
+    kwargs = mock_interaction.edit_original_response.call_args.kwargs
+    assert kwargs["content"] is None and kwargs["embeds"] == [], (
+        "the expiry turns any older classic panel into a card"
+    )
 
 
 @pytest.mark.asyncio
@@ -83,11 +89,12 @@ def _is_exempt_none(value: ast.expr) -> bool:
 
 
 def _is_exempt_static_view(value: ast.expr) -> bool:
-    return (
-        isinstance(value, ast.Call)
-        and isinstance(value.func, ast.Attribute)
-        and value.func.attr == "static_view"
-    )
+    """A controls-less render: `static_view(...)`, or a `notice_card(...)` sent on its own."""
+    if not isinstance(value, ast.Call):
+        return False
+    func = value.func
+    name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+    return name in {"static_view", "notice_card"}
 
 
 def _is_bound(value: ast.expr) -> bool:
@@ -99,12 +106,15 @@ def _is_bound(value: ast.expr) -> bool:
 
 
 def test_every_view_render_site_binds_the_render_interaction() -> None:
-    """AST guard: every `view=` keyword is bound, `None`, or a static_view() call.
+    """AST guard: every `view=` keyword is bound, `None`, or a controls-less static view.
+
+    A notice is a card too (`notice_card`): a fresh message with no controls, so
+    nothing on it expires, exactly like a `static_view`.
 
     This is the invariant this design depends on to make the AST guard's own
     scope enforceable: a render site that forgets to bind is invisible to
     pyright, so this test is the only thing standing in for that discipline.
-    Do NOT narrow this guard's module list or add exemptions beyond the two
+    Do NOT narrow this guard's module list or add exemptions beyond those
     named above to make a task pass — bind the missing site instead.
     """
     import importlib

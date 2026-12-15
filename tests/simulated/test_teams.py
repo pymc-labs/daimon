@@ -104,7 +104,10 @@ async def test_a_fresh_install_answers_on_gemini(
         shown, ids = bot.texts(), [i for i, _ in bot.activities]
         card = [t for i, t in zip(ids, shown, strict=True) if i == ids[0]]
         assert card[0].startswith("**Working on it"), f"the turn shows progress first: {shown}"
-        assert card[-1] == "Found the launch notes.", f"the reply replaces the card: {shown}"
+        assert card[-1] == "Done.", f"the card closes: {shown}"
+        assert "<at>you</at>\n\nFound the launch notes." in shown, (
+            f"the answer is a new message that mentions the asker: {shown}"
+        )
         assert "used" in shown[-1] and "gemini" in shown[-1], f"the footer shows cost: {shown}"
         metered, billed = await metering(w, tenant_id, "gemini")
         assert metered == billed and w.gemini.reported, f"metered on Gemini: {metered} != {billed}"
