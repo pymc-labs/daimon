@@ -34,15 +34,17 @@ _PROOF_KINDS: Final[tuple[ProofKind, ...]] = get_args(ProofKind)
 
 REQUIRED: Final = (
     "v", "server", "place", "entry", "attended", "person", "spaces", "chat_rooms", "readers",
-    "closed_threads", "open_threads", "unlisted_threads", "room", "thread", "policy_rev",
-    "facts_generation", "proof", "reason",
+    "closed_threads", "open_threads", "room", "thread", "policy_rev", "facts_generation", "proof",
+    "reason",
 )  # fmt: skip
 """The fields every version 1 document carries (some may be null): all but `own` and `private`,
-which the table of section 3 marks optional."""
+which the table of section 3 marks optional, and `unlisted_threads`, whose absence section 3
+gives a meaning ("keeps the strict rule"): it reads as None."""
 SPACE_REQUIRED: Final = ("name", "standing", "settings")
 """A Space is `{name, standing, settings}`; `settings` is null when it does not attach here."""
-OWN_REQUIRED: Final = ("spaces", "chat_rooms", "closed_threads", "open_threads", "unlisted_threads")
-"""`own` carries the place-dependent fields of the top level, built the same way."""
+OWN_REQUIRED: Final = ("spaces", "chat_rooms", "closed_threads", "open_threads")
+"""`own` carries the place-dependent fields of the top level, built the same way, so its
+`unlisted_threads` may be absent too."""
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,8 @@ class Audience:
     closed_threads: tuple[str, ...] = ()
     open_threads: tuple[str, ...] | None = None
     unlisted_threads: Unlisted | None = None
+    """None when the document sends none, which keeps the strict rule (section 3, "Threads"): an
+    allow-list shuts every thread it does not name. The same holds inside `own`."""
     room: str | None = None
     thread: str | None = None
     policy_rev: int | None = None

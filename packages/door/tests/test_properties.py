@@ -231,6 +231,17 @@ def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(t
         (lambda: sign(exp=NOW - 10, iat=NOW - 130), "expired"),
         (lambda: sign(iat=NOW + 60, exp=NOW + 180), "expired"),
         (lambda: sign(iat=NOW + LEEWAY + 1, exp=NOW + 126), "expired"),
+        (lambda: sign(nbf=NOW + 60), "expired"),
+        (lambda: sign(nbf=NOW + LEEWAY + 1), "expired"),
+        # Times a JSON number can carry: any size of integer, and through Python's JSON reader
+        # `NaN` and `Infinity` (which `1e400` also reads as).
+        (lambda: sign(exp=10**400), "lives_too_long"),
+        (lambda: sign(iat=10**400), "expired"),
+        (lambda: sign(nbf=10**400), "expired"),
+        (lambda: sign(exp=float("inf")), "bad_token"),
+        (lambda: sign(exp=float("nan")), "bad_token"),
+        (lambda: sign(iat=float("-inf")), "bad_token"),
+        (lambda: sign(nbf=float("nan")), "bad_token"),
         (lambda: sign(exp=NOW + 400), "lives_too_long"),
         (lambda: sign(purpose="erasure"), "other_route"),
     ],
@@ -445,7 +456,12 @@ READ_BACK: dict[str, Callable[[Audience], object]] = {
     "spaces.0.settings": lambda a: a.spaces[0].settings,
 }
 """Where a nested field is read back; a top-level field is the attribute of its name."""
-ABSENT_NESTED = {"person.sub": None, "person.account": None, "proof.by": None}
+ABSENT_NESTED = {
+    "person.sub": None,
+    "person.account": None,
+    "proof.by": None,
+    "unlisted_threads": None,
+}
 """A nested field that may be left out, and what it reads as: `person` is "empty when nobody
 asked", and "a missing `by` is read as `none`". A Space is `{name, standing, settings}`, and only
 `kind` says what a proof is: each of those is required."""
@@ -654,13 +670,19 @@ def test_every_field_of_version_1_is_typed_strictly(bad: dict[str, Any]) -> None
     )
 
 
+ABSENCE_MEANS = {"v", "unlisted_threads"}
+"""Fields the table types as present but whose absence section 3's prose gives a meaning: no `v`
+is "anything but the integer 1" (closed), and "a document with no `unlisted_threads` keeps the
+strict rule"."""
+
+
 def test_a_document_without_a_field_section_3_does_not_mark_optional_is_refused() -> None:
     assert {"own", "private"} == OPTIONAL, "section 3 marks these two optional"
     assert set(document()) == SECTION_3_FIELDS - OPTIONAL, "this test's document has the rest"
     no_version = document()
     del no_version["v"]
     assert not Audience.read(no_version).placed, "no `v` is not the integer 1: closed"
-    for field in SECTION_3_FIELDS - OPTIONAL - {"v"}:
+    for field in SECTION_3_FIELDS - OPTIONAL - ABSENCE_MEANS:
         doc = document()
         del doc[field]
         assert refusal(lambda doc=doc: Audience.read(doc)) == ("document", "document_unreadable"), (
@@ -668,6 +690,49 @@ def test_a_document_without_a_field_section_3_does_not_mark_optional_is_refused(
         )
     for field in OPTIONAL:
         assert getattr(Audience.read(document()), field) is None, f"no {field}: none read"
+
+
+OWN = {
+    "spaces": [{"name": "gamma", "standing": "member", "settings": {"k": 1}}],
+    "chat_rooms": {"chat:w:": ["r1"]},
+    "closed_threads": [],
+    "open_threads": None,
+    "unlisted_threads": "open",
+}
+
+
+def test_a_document_without_unlisted_threads_reads_as_none_at_the_top_and_in_own() -> None:
+    doc = document(own={key: value for key, value in OWN.items() if key != "unlisted_threads"})
+    del doc["unlisted_threads"]
+    audience = audience_of(doc)
+    assert audience.unlisted_threads is None and audience.own is not None, "read, not refused"
+    assert audience.own.unlisted_threads is None, (
+        "None, which keeps the strict rule: an allow-list shuts every thread it does not name"
+    )
+
+
+OWN_CARRIES = sorted(OWN.keys() - {"unlisted_threads"})
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        *({"own": {k: v for k, v in OWN.items() if k != gone}} for gone in OWN_CARRIES),
+        {"private": {"history": "no_chat"}},
+        {"private": {"elsewhere": None}},
+    ],
+    ids=[
+        *(f"own without {gone}" for gone in OWN_CARRIES),
+        "private without elsewhere",
+        "private without history",
+    ],
+)
+def test_own_and_private_without_a_field_they_carry_are_refused(part: dict[str, Any]) -> None:
+    """`own` is built like the top-level fields, and `private` is `{"history": ...,
+    "elsewhere": ...}`: a part without one of its fields does not fit version 1."""
+    assert refusal(lambda: audience_of(document(**part))) == ("document", "document_unreadable"), (
+        "refused as malformed"
+    )
 
 
 @pytest.mark.parametrize(

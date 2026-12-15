@@ -310,9 +310,10 @@ class Door:
             # PyJWT checks the signature, the algorithm, the issuer (equal, never a substring:
             # 2.10.1 and later), the audience (`strict_aud`: one string, equal) and that the
             # claims are present. Its time checks are switched off (`verify_exp`, `verify_iat`
-            # and `verify_nbf` False) because it reads only this machine's clock: `exp` and `iat`
-            # are checked below on the door's clock, the one that also decides how long the
-            # token's id is kept. Daimon sends no `nbf`, and the contract checks none.
+            # and `verify_nbf` False) because it reads only this machine's clock: `exp`, `iat`
+            # and `nbf` are checked below on the door's clock, the one that also decides how long
+            # the token's id is kept. Daimon signs no `nbf`; one that a token carries is honoured
+            # (RFC 7519, which the contract's "Standard" claims follow), with `iat`'s leeway.
             claims = jwt.decode(
                 raw,
                 key,
@@ -330,15 +331,15 @@ class Door:
         except jwt.PyJWTError:
             raise Refused("bad_token") from None
         expires_at, issued_at, token_id = claims["exp"], claims["iat"], claims["jti"]
-        sub = claims.get("sub")
-        if not (_seconds(expires_at) and _seconds(issued_at)):
+        not_before, sub = claims.get("nbf", issued_at), claims.get("sub")
+        if not (_seconds(expires_at) and _seconds(issued_at) and _seconds(not_before)):
             raise Refused("bad_token", "the token's times are not numbers")
         if not isinstance(token_id, str) or not token_id:
             raise Refused("bad_token", "the token has no id")
         if not (sub is None or isinstance(sub, str)):
             raise Refused("bad_token")
         now = self._clock()
-        if expires_at + LEEWAY_S < now or issued_at - LEEWAY_S > now:
+        if expires_at + LEEWAY_S < now or max(issued_at, not_before) - LEEWAY_S > now:
             raise Refused("expired")
         if expires_at - issued_at > MAX_LIFETIME_S:
             raise Refused("lives_too_long")
@@ -434,8 +435,12 @@ def _chat_user(user: JsonValue) -> Mapping[str, str]:
 
 
 def _seconds(value: object) -> bool:
-    """A JWT time: a finite number of seconds (RFC 7519's NumericDate), never a boolean."""
-    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+    """A JWT time: a finite number of seconds (RFC 7519's NumericDate), never a boolean. An
+    integer of any size is finite (and compares exactly); a float may be NaN or infinite, which
+    Python's JSON reads from `NaN`, `Infinity` or `1e400`."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
 def _signs(digest: object, text: str) -> bool:

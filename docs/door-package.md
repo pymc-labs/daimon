@@ -78,7 +78,8 @@ Everything the package returns is frozen, except a Space's `settings` and a call
 Those are plain JSON objects from that one call, so you can store a copy as it is.
 
 A version 1 document must carry every field the contract does not mark optional, or it is
-refused. Only `own` and `private` may be left out.
+refused. Only `own`, `private` and `unlisted_threads` may be left out. Without
+`unlisted_threads`, read the strict rule: shut every thread the document does not name.
 
 ## Keep spent token ids
 
