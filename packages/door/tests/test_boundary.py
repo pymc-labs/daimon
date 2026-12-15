@@ -59,7 +59,11 @@ def test_every_module_imports_only_the_standard_library_and_the_declared_depende
 
 def test_the_scan_flags_daimon_and_passes_the_token_library() -> None:
     allowed = {"jwt", "cryptography", "daimon_door"}
-    assert outside("import daimon.core.config\n", allowed) == {"daimon"}
-    assert outside("from mux.contracts import x\n", allowed) == {"mux"}
-    assert outside("import jwt\nfrom cryptography.x import y\nimport json\n", allowed) == set()
-    assert outside("from . import _door\nfrom ._audience import Space\n", allowed) == set()
+    assert outside("import daimon.core.config\n", allowed) == {"daimon"}, "Daimon is flagged"
+    assert outside("from mux.contracts import x\n", allowed) == {"mux"}, "so is mux"
+    assert outside("import jwt\nfrom cryptography.x import y\nimport json\n", allowed) == set(), (
+        "the token library and the standard library pass"
+    )
+    assert outside("from . import _door\nfrom ._audience import Space\n", allowed) == set(), (
+        "the package's own modules pass"
+    )

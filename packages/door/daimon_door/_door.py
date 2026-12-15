@@ -13,6 +13,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -45,16 +46,16 @@ read without its token (`Audience.read`) is a plain `Audience`, which `Door.writ
 class SpentIds(Protocol):
     """Where spent token ids are kept: in production, one table every server process shares.
 
-    `Door` gives each id with `retain_until`, the last second (Unix time) at which its token could
-    still be accepted, the door's leeway included. Keep the id at least until then; after it the
-    token is refused as expired anyway, so the row may go. `spend` is one atomic insert that says
-    whether it inserted (a row back: the first use):
+    `Door` gives each id with `retain_until`, the first whole second (Unix time) at or after the
+    last moment its token could still be accepted, the door's leeway included. Keep the id at
+    least until then; after it the token is refused as expired anyway, so the row may go. `spend`
+    is one atomic insert that says whether it inserted (a row back: the first use):
 
         INSERT INTO spent_token_ids (id, retain_until) VALUES (:id, :retain_until)
             ON CONFLICT (id) DO NOTHING RETURNING id
 
-    Remove rows with `retain_until < now` in bounded batches on a timer of your own, never inside
-    a request."""
+    Remove rows whose `retain_until` passed a margin ago (say a minute: the timer's clock may run
+    ahead of the door's), in bounded batches on a timer of your own, never inside a request."""
 
     async def spend(self, token_id: str, retain_until: int) -> bool:
         """Record `token_id` until `retain_until`; True only the first time."""
@@ -89,7 +90,7 @@ class Identity:
     token_id: str
     issuer: str
     sub: str | None
-    expires_at: int
+    expires_at: float
     claims: Mapping[str, JsonValue]
 
 
@@ -167,6 +168,9 @@ class Door:
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
     ) -> None:
+        for given, named in ((writes, "writes"), (needs_a_person, "needs_a_person")):
+            if isinstance(given, str | bytes):
+                raise TypeError(f"{named} takes a collection of tool names, not one string")
         held = _public_keys(keys) if isinstance(keys, str) else list(keys)
         if not name or not held:
             raise ValueError("a door needs the server's name and at least one of Daimon's keys")
@@ -192,37 +196,40 @@ class Door:
         signed document and, for a tool in `writes`, the approval; a write then runs on exactly
         the approved arguments. `Refused` at stage `document` or `approval` otherwise."""
         tool, meta = params.get("name"), params.get("_meta")
-        try:
-            given = json_value(params.get("arguments"), "the call's arguments")
-        except Refused:
-            raise Refused("bad_call") from None
-        arguments = {} if given is None else given
-        if not isinstance(tool, str) or not isinstance(arguments, dict):
-            raise Refused("bad_call")
+        if not isinstance(tool, str):
+            raise Refused("bad_call", "the call names no tool")
         if not (meta is None or isinstance(meta, Mapping)):
             raise Refused("bad_call", "the call's _meta is not an object")
         meta = cast("Mapping[str, object] | None", meta)
         audience = self.audience(identity, meta)
         if tool in self.writes:
+            # A write never reads `params.arguments`: the signed string replaces it (section 5).
             return Call(tool, audience, self.write(tool, audience, meta), writes=True)
+        try:
+            given = json_value(params.get("arguments"), "the call's arguments")
+        except Refused:
+            raise Refused("bad_call") from None
+        arguments = {} if given is None else given
+        if not isinstance(arguments, dict):  # MCP's `arguments` is an object
+            raise Refused("bad_call")
         return Call(tool, audience, arguments, writes=False)
 
     def audience(self, identity: Identity, meta: Mapping[str, object] | None) -> VerifiedAudience:
         """The `Audience` of a `tools/call`, from its `params._meta` (the first half of `call`):
         `Refused` at stage `document` unless the document is exactly the string the token signed,
-        for this server, naming the token's person, Spaces and policy revision. No document and no
-        `aud_sha` is the agent alone, the closed audience; so is a version this server does not
-        know."""
+        for this server, naming the token's person, Spaces and policy revision. A token without
+        `aud_sha` is the agent alone, the closed audience, whatever the call sends; so is a
+        version this server does not know."""
         claims = identity.claims
         text = (meta or {}).get(AUDIENCE_KEY)
         signed = claims.get("aud_sha")
-        if text is None and signed is None:
+        if signed is None:
             return VerifiedAudience(CLOSED)
         if not isinstance(text, str):
             raise Refused("document_not_string")
         # The string as received is the one thing hashed: it is never parsed first, and never
         # serialised again.
-        if not isinstance(signed, str) or not hmac.compare_digest(signed, _digest(text)):
+        if not _signs(signed, text):
             raise Refused("document_not_signed")
         try:
             document = _strict_json(text)
@@ -230,6 +237,11 @@ class Door:
             raise Refused("document_unreadable", "the audience document is not JSON") from None
         if not isinstance(document, dict):
             raise Refused("document_unreadable", "the audience document is not an object")
+        version = document.get("v")
+        if type(version) is not int or version != 1:
+            # Section 3: a version this reader does not know is closed; it does not guess where
+            # that version keeps the fields the checks below compare.
+            return VerifiedAudience(CLOSED)
         signed_for = _SignedFor.of(document)
         if signed_for.server != self.name:
             raise Refused("other_server")
@@ -263,9 +275,7 @@ class Door:
         if refused is not None:
             raise refused
         text = (meta or {}).get(ARGUMENTS_KEY)
-        if not isinstance(text, str) or proof.op is None:
-            raise Refused("different_call")
-        if not hmac.compare_digest(proof.op, _digest(f"{self.name}\n{tool}\n{text}")):
+        if not isinstance(text, str) or not _signs(proof.op, f"{self.name}\n{tool}\n{text}"):
             raise Refused("different_call")
         try:
             arguments = _strict_json(text)
@@ -280,10 +290,7 @@ class Door:
         401) unless its token is for erasure, signs exactly these body bytes and names the same
         operation, and the body is a version 1 request with a `request_id`."""
         claims = (await self._verified(credential, purpose="erasure")).claims
-        signed = claims.get("body_sha")
-        if not isinstance(signed, str) or not hmac.compare_digest(
-            signed, _b64(hashlib.sha256(body).digest())
-        ):
+        if not _same(claims.get("body_sha"), _b64(hashlib.sha256(body).digest())):
             raise Refused("erasure_body_differs")
         request = _erasure_request(body)
         if claims.get("op") != request.op:
@@ -293,14 +300,19 @@ class Door:
     async def _verified(self, credential: str, *, purpose: Literal["erasure"] | None) -> Identity:
         scheme, _, rest = credential.strip().partition(" ")
         raw = rest.strip() if scheme.lower() == "bearer" else credential.strip()
+        if not raw.isascii():  # a JWT is base64url and dots; PyJWT cannot encode a lone surrogate
+            raise Refused("bad_token")
         try:
             kid = jwt.get_unverified_header(raw).get("kid")
             key = self._keys.get(kid) if isinstance(kid, str) else None
             if key is None:
                 raise Refused("unknown_key")
-            # PyJWT checks the signature, the algorithm, issuer, audience and the required
-            # claims. It reads time only from this machine's clock, so `exp`, `iat` and `nbf`
-            # are checked below on the door's clock, which also decides how long the id is kept.
+            # PyJWT checks the signature, the algorithm, the issuer (equal, never a substring:
+            # 2.10.1 and later), the audience (`strict_aud`: one string, equal) and that the
+            # claims are present. Its time checks are switched off (`verify_exp`, `verify_iat`
+            # and `verify_nbf` False) because it reads only this machine's clock: `exp` and `iat`
+            # are checked below on the door's clock, the one that also decides how long the
+            # token's id is kept. Daimon sends no `nbf`, and the contract checks none.
             claims = jwt.decode(
                 raw,
                 key,
@@ -318,22 +330,23 @@ class Door:
         except jwt.PyJWTError:
             raise Refused("bad_token") from None
         expires_at, issued_at, token_id = claims["exp"], claims["iat"], claims["jti"]
-        not_before, sub = claims.get("nbf", issued_at), claims.get("sub")
-        if not all(type(second) is int for second in (expires_at, issued_at, not_before)):
-            raise Refused("bad_token", "the token's times are not whole seconds")
+        sub = claims.get("sub")
+        if not (_seconds(expires_at) and _seconds(issued_at)):
+            raise Refused("bad_token", "the token's times are not numbers")
         if not isinstance(token_id, str) or not token_id:
             raise Refused("bad_token", "the token has no id")
         if not (sub is None or isinstance(sub, str)):
             raise Refused("bad_token")
         now = self._clock()
-        if expires_at + LEEWAY_S < now or max(issued_at, not_before) - LEEWAY_S > now:
+        if expires_at + LEEWAY_S < now or issued_at - LEEWAY_S > now:
             raise Refused("expired")
         if expires_at - issued_at > MAX_LIFETIME_S:
             raise Refused("lives_too_long")
         if claims.get("purpose") != purpose:
             raise Refused("other_route")
-        # The last second the check above still accepts this token: its id is kept until then.
-        if not await self._spent.spend(token_id, expires_at + LEEWAY_S):
+        # The check above accepts this token until `exp` and the leeway: its id is kept until the
+        # first whole second at or after that.
+        if not await self._spent.spend(token_id, math.ceil(expires_at + LEEWAY_S)):
             raise Refused("already_used")
         # PyJWT parsed the claims from JSON, so every value is a JSON value.
         signed = cast("dict[str, JsonValue]", claims)
@@ -342,8 +355,9 @@ class Door:
 
 @dataclass(frozen=True)
 class _SignedFor:
-    """What a document says it was made for, read before its version is known: the token must
-    name the same. A field of the wrong shape reads as nothing, so the comparison refuses it."""
+    """What a version 1 document says it was made for, read before its fields' types are checked:
+    the token must name the same. A field of the wrong shape reads as nothing, so the comparison
+    refuses it."""
 
     server: object
     sub: object
@@ -417,6 +431,26 @@ def _chat_user(user: JsonValue) -> Mapping[str, str]:
     if not all(isinstance(value, str) for value in found.values()):
         raise Refused("erasure_malformed", "a chat user's ids must be strings")
     return MappingProxyType(cast("dict[str, str]", found))
+
+
+def _seconds(value: object) -> bool:
+    """A JWT time: a finite number of seconds (RFC 7519's NumericDate), never a boolean."""
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _signs(digest: object, text: str) -> bool:
+    """Whether `digest` is the `_digest` of `text`. A text with a lone surrogate has no UTF-8
+    bytes, so nothing signed it."""
+    try:
+        expected = _digest(text)
+    except UnicodeEncodeError:
+        return False
+    return _same(digest, expected)
+
+
+def _same(digest: object, expected: str) -> bool:
+    """`digest` is the string `expected`, compared in constant time (which takes ASCII only)."""
+    return isinstance(digest, str) and digest.isascii() and hmac.compare_digest(digest, expected)
 
 
 def _strict_json(text: str) -> JsonValue:

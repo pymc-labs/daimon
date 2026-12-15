@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import itertools
 import json
 import re
-import sqlite3
 import uuid
 from collections.abc import Callable
-from typing import Any, get_args, get_type_hints
+from typing import Any, get_args
 
 import jwt
 import pytest
@@ -25,7 +25,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from daimon_door import (
     Audience,
-    Call,
     Code,
     Door,
     Erasure,
@@ -34,6 +33,7 @@ from daimon_door import (
     ProofKind,
     Refused,
     SpentIds,
+    Stage,
     VerifiedAudience,
     accepts,
     key_id,
@@ -48,6 +48,8 @@ NAME = "acme-records"
 KEY = Ed25519PrivateKey.generate()
 OTHER = Ed25519PrivateKey.generate()
 NOW = 1_800_000_000
+LEEWAY = 5
+"""The seconds of leeway the door documents (section 4 step 1: "a few seconds")."""
 WRITES = {"records_add", "records_publish"}
 HELD = "records_publish"
 """The write this server keeps for a person (`needs_a_person`)."""
@@ -136,7 +138,8 @@ def sign(
         payload |= {"sub": doc["person"].get("sub"), "policy_rev": doc["policy_rev"]}
     payload = {k: v for k, v in (payload | claims).items() if v is not None and k not in drop}
     header = {k: v for k, v in ({"kid": key_id(key.public_key())} | (headers or {})).items() if v}
-    return jwt.encode(payload, key, algorithm="EdDSA", headers=header)
+    # Signed over the claims' JSON as given, so a claim PyJWT would not make can be signed too.
+    return jwt.PyJWS().encode(json.dumps(payload).encode(), key, algorithm="EdDSA", headers=header)
 
 
 def identity_of(token: str, *, now: int = NOW) -> Identity:
@@ -168,10 +171,33 @@ def test_a_token_changed_in_any_byte_is_never_accepted(data: st.DataObject) -> N
     assert refusal(lambda: identity_of(".".join(parts)))[0] == "door"
 
 
-@given(st.text(max_size=300))
+ANY_CHARACTER = st.characters(exclude_categories=()) | st.characters(categories=["Cs"])
+"""Every code point, lone surrogates included and drawn often: Hypothesis's default text has
+none, and a lone surrogate is a string Python cannot encode as UTF-8."""
+
+
+@given(
+    st.text(ANY_CHARACTER, max_size=300)
+    | st.builds(
+        lambda head, tail: head + tail,
+        st.sampled_from(["Bearer ", "bearer "]),
+        st.text(ANY_CHARACTER),
+    )
+    | st.builds(
+        lambda at, c: (lambda t: t[: at % len(t)] + c + t[at % len(t) + 1 :])(sign()),
+        st.integers(0),
+        ANY_CHARACTER,
+    )
+)
 def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(text: str) -> None:
-    """Oracle: CONTRACT section 4 step 1 answers a bad token with a refusal at the door."""
-    assert refusal(lambda: identity_of(text))[0] == "door"
+    """Oracle: CONTRACT section 4 step 1 answers a bad token with a refusal at the door. The text
+    is any string, a bearer header with any string, or a real token with one character replaced.
+    A replaced last character of a base64url part can decode to the same bytes, so that token is
+    still the one Daimon signed: it may verify, and its id is then spent as any other."""
+    try:
+        identity_of(text)
+    except Refused as refused:
+        assert refused.stage == "door", refused.code
 
 
 @pytest.mark.parametrize(
@@ -180,13 +206,19 @@ def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(t
         (lambda: sign(key=OTHER), "unknown_key"),
         (lambda: sign(headers={"kid": None}), "unknown_key"),
         (lambda: sign(iss="someone"), "bad_token"),
+        # The issuer is compared whole (PyJWT 2.10.0 matched a substring, CVE-2024-53861).
+        (lambda: sign(iss="dai"), "bad_token"),
+        (lambda: sign(iss="mon"), "bad_token"),
+        (lambda: sign(iss=""), "bad_token"),
+        (lambda: sign(iss=["daimon"]), "bad_token"),
         (lambda: sign(aud="another-server"), "bad_token"),
         (lambda: sign(aud=[NAME]), "bad_token"),
         (lambda: sign(drop=("jti",)), "bad_token"),
         (lambda: sign(drop=("exp",)), "bad_token"),
         (lambda: sign(jti=""), "bad_token"),
         (lambda: sign(sub=7), "bad_token"),
-        (lambda: sign(exp=NOW + 120.5), "bad_token"),
+        (lambda: sign(exp="soon"), "bad_token"),
+        (lambda: sign(iat=True), "bad_token"),
         (
             lambda: jwt.encode(
                 {"iss": "daimon", "aud": NAME},
@@ -198,7 +230,7 @@ def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(t
         ),
         (lambda: sign(exp=NOW - 10, iat=NOW - 130), "expired"),
         (lambda: sign(iat=NOW + 60, exp=NOW + 180), "expired"),
-        (lambda: sign(nbf=NOW + 60), "expired"),
+        (lambda: sign(iat=NOW + LEEWAY + 1, exp=NOW + 126), "expired"),
         (lambda: sign(exp=NOW + 400), "lives_too_long"),
         (lambda: sign(purpose="erasure"), "other_route"),
     ],
@@ -206,25 +238,27 @@ def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(t
 def test_a_token_that_breaks_one_rule_is_refused_at_the_door_with_its_code(
     token: Callable[[], str], code: Code
 ) -> None:
-    assert refusal(lambda: identity_of(token())) == ("door", code)
+    assert refusal(lambda: identity_of(token())) == ("door", code), "refused at the door"
 
 
 def test_a_verified_token_is_a_typed_identity_with_every_claim_read_only() -> None:
     identity = identity_of(f"bearer {sign(document(), jti='call-1')}")
-    assert (identity.token_id, identity.issuer, identity.sub) == ("call-1", "daimon", "chat:1")
-    assert identity.expires_at == NOW + 120 and identity.claims["aud"] == NAME
+    assert (identity.token_id, identity.issuer, identity.sub) == ("call-1", "daimon", "chat:1"), (
+        "the identity carries the token's id, issuer and person"
+    )
+    assert identity.expires_at == NOW + 120 and identity.claims["aud"] == NAME, "and its claims"
     with pytest.raises(TypeError):
         identity.claims["sub"] = "chat:2"  # type: ignore[index]
 
 
 def test_a_rotation_holds_both_keys_and_dropping_the_old_one_refuses_its_tokens() -> None:
     both = [KEY.public_key(), OTHER.public_key()]
-    assert asyncio.run(door(keys=both).token(sign(key=OTHER))).issuer == "daimon"
+    assert asyncio.run(door(keys=both).token(sign(key=OTHER))).issuer == "daimon", "both held"
     token = sign(key=OTHER)
     assert refusal(lambda: asyncio.run(door(keys=[KEY.public_key()]).token(token))) == (
         "door",
         "unknown_key",
-    )
+    ), "the dropped key's tokens are refused"
 
 
 def test_the_keys_are_read_as_daimon_prints_them_pem_or_jwk() -> None:
@@ -236,53 +270,42 @@ def test_the_keys_are_read_as_daimon_prints_them_pem_or_jwk() -> None:
     jwk = {"kty": "OKP", "crv": "Ed25519", "x": b64(raw), "kid": key_id(KEY.public_key())}
     for keys in (pem, json.dumps(jwk), json.dumps([jwk])):
         held = Door(NAME, keys, spent=MemorySpentIds(lambda: NOW), writes=(), clock=lambda: NOW)
-        assert asyncio.run(held.token(sign())).claims["aud"] == NAME
+        assert asyncio.run(held.token(sign())).claims["aud"] == NAME, keys
     with pytest.raises(ValueError, match="not a PEM public key or a JWK"):
         Door(NAME, "not a key", spent=MemorySpentIds(), writes=())
     with pytest.raises(ValueError, match="needs_a_person must name writes"):
         Door(NAME, pem, spent=MemorySpentIds(), writes=("a",), needs_a_person=("b",))
 
 
+@pytest.mark.parametrize(
+    "lists",
+    [
+        {"writes": "records_add"},
+        {"writes": b"records_add"},
+        {"writes": ("records_add",), "needs_a_person": "records_add"},
+    ],
+)
+def test_one_string_for_the_tools_is_a_type_error_never_a_set_of_letters(
+    lists: dict[str, Any],
+) -> None:
+    """A string is a collection of its letters: taken as the writes, every real write would run
+    as a read, with no approval checked."""
+    with pytest.raises(TypeError, match="collection of tool names"):
+        Door(NAME, [KEY.public_key()], spent=MemorySpentIds(), **lists)
+
+
 # --- a token id is spent once, and kept as long as its token could be accepted -----------------
 
 
-class SqliteSpentIds:
-    """The documented production shape (`SpentIds`): one atomic insert in a shared database, on a
-    connection of its own (another process would hold another). `name` is a database in memory
-    that every connection opened with that name shares."""
-
-    def __init__(self, name: str) -> None:
-        uri = f"file:{name}?mode=memory&cache=shared"
-        self._db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5)
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS spent_token_ids (id TEXT PRIMARY KEY, retain_until INTEGER)"
-        )
-
-    async def spend(self, token_id: str, retain_until: int) -> bool:
-        row = self._db.execute(
-            "INSERT INTO spent_token_ids (id, retain_until) VALUES (?, ?)"
-            " ON CONFLICT (id) DO NOTHING RETURNING id",
-            (token_id, retain_until),
-        ).fetchone()
-        return row is not None
-
-
-@given(
-    st.lists(st.tuples(st.integers(0, 3), st.integers(0, 1)), min_size=1, max_size=12),
-    st.booleans(),
-)
+@given(st.lists(st.tuples(st.integers(0, 3), st.integers(0, 1)), min_size=1, max_size=12))
 def test_a_token_id_is_accepted_once_across_two_doors_on_one_store(
-    sends: list[tuple[int, int]], database: bool
+    sends: list[tuple[int, int]],
 ) -> None:
-    """Oracle: each distinct token is accepted exactly once, whichever of two doors (two server
-    processes) sharing one store sees it first, in any order. The cheap ordering check; a race of
-    real overlapping transactions belongs to a server's own database test."""
-    if database:
-        name = uuid.uuid4().hex
-        doors = [door(SqliteSpentIds(name)), door(SqliteSpentIds(name))]
-    else:
-        shared = MemorySpentIds(lambda: NOW)
-        doors = [door(shared), door(shared)]
+    """Oracle: each distinct token is accepted exactly once, whichever of two doors sharing one
+    store sees it first, in any order. A race of real overlapping transactions belongs to the
+    test of the server that owns the shared table."""
+    shared = MemorySpentIds(lambda: NOW)
+    doors = [door(shared), door(shared)]
     tokens = [sign() for _ in range(4)]
 
     async def send(token: int, via: int) -> int | None:
@@ -296,7 +319,7 @@ def test_a_token_id_is_accepted_once_across_two_doors_on_one_store(
         return list(await asyncio.gather(*(send(token, via) for token, via in sends)))
 
     accepted = [token for token in asyncio.run(every_send()) if token is not None]
-    assert sorted(accepted) == sorted({token for token, _ in sends})
+    assert sorted(accepted) == sorted({token for token, _ in sends}), "each token once"
 
 
 class Kept:
@@ -310,33 +333,48 @@ class Kept:
         return True
 
 
-@given(lifetime=st.integers(1, 300), at=st.integers(-5, 400))
+@given(lifetime=st.integers(1, 300), at=st.integers(-2 * LEEWAY, 400))
 def test_a_spent_id_is_kept_until_the_last_second_its_token_is_accepted_and_no_longer(
     lifetime: int, at: int
 ) -> None:
-    """Oracle: `retain_until` is the last second the door accepts the token. The token is accepted
-    at that second (so its id must still be held) and refused as expired one second later (so the
-    row may go); a token refused as expired was presented after its `exp`."""
+    """Oracle: section 4 step 1 with the door's leeway. A token is accepted from `LEEWAY` seconds
+    before its `iat` to `LEEWAY` seconds after its `exp`, and refused as expired outside. Its id is
+    kept until exactly the last second it is accepted: accepted then, refused one second later."""
     token = sign(iat=NOW, exp=NOW + lifetime, jti="t")
     kept = Kept()
     try:
         asyncio.run(door(kept, now=NOW + at).token(token))
     except Refused as refused:
-        assert refused.code == "expired" and at > lifetime
+        assert refused.code == "expired", refused.code
+        assert not -LEEWAY <= at <= lifetime + LEEWAY, "refused only outside its time"
         return
+    assert -LEEWAY <= at <= lifetime + LEEWAY, "accepted only inside its time"
     ((_, retain_until),) = kept.asked
-    assert NOW + max(at, lifetime) <= retain_until
+    assert retain_until == NOW + lifetime + LEEWAY, "kept until the last second it is accepted"
     assert asyncio.run(door(Kept(), now=retain_until).token(token)).token_id == "t"
     assert refusal(lambda: asyncio.run(door(Kept(), now=retain_until + 1).token(token))) == (
         "door",
         "expired",
-    )
+    ), "one second later it is expired, so the id may go"
+
+
+def test_a_time_in_fractions_of_a_second_is_kept_to_the_next_whole_second() -> None:
+    """RFC 7519's times may have fractions (the contract calls `exp` and `iat` standard)."""
+    kept = Kept()
+    asyncio.run(door(kept, now=NOW + 125).token(sign(exp=NOW + 120.5, jti="t")))
+    assert kept.asked == [("t", NOW + 126)], "kept past the last accepted moment, 125.5"
+    token = sign(exp=NOW + 120.5)
+    assert refusal(lambda: asyncio.run(door(Kept(), now=NOW + 126).token(token))) == (
+        "door",
+        "expired",
+    ), "and refused by then"
 
 
 def test_the_memory_store_forgets_an_id_only_after_its_retain_until() -> None:
     clock = [float(NOW)]
     spent = MemorySpentIds(lambda: clock[0])
-    assert asyncio.run(spent.spend("a", NOW + 125)) and not asyncio.run(spent.spend("a", NOW + 125))
+    assert asyncio.run(spent.spend("a", NOW + 125)), "the first use"
+    assert not asyncio.run(spent.spend("a", NOW + 125)), "the second is refused"
     clock[0] = NOW + 125
     assert not asyncio.run(spent.spend("a", NOW + 125)), "held through its last second"
     clock[0] = NOW + 126
@@ -350,33 +388,19 @@ def _section(number: int) -> str:
     return CONTRACT.read_text(encoding="utf-8").split(f"\n## {number}.")[1].split("\n## ")[0]
 
 
-SECTION_3_FIELDS = {
-    name
-    for cell in re.findall(r"^\| ([^|]+) \|", _section(3).split("### Versions")[0], re.M)
-    for name in re.findall(r"`(\w+)`", cell)
+SECTION_3_TABLE = {
+    name: kind
+    for names, kind in re.findall(
+        r"^\| ([^|]+) \| ([^|]+) \|", _section(3).split("### Versions")[0], re.M
+    )
+    for name in re.findall(r"`(\w+)`", names)
 }
-"""The fields of the document, as the frozen contract's table in section 3 names them."""
-REQUIRED = {"entry", "attended", "closed_threads", "open_threads"}
-"""Fields a document must carry: `entry` and `attended` (section 3, "ALWAYS present"), and the
-two thread lists, whose absence would read threads the document leaves out."""
-ABSENT_READS_AS: dict[str, Callable[[Audience], bool]] = {
-    "place": lambda a: a.place == "unknown" and not a.placed,
-    "server": lambda a: a.server == "",
-    "person": lambda a: a.person.sub is None and a.person.account is None,
-    "spaces": lambda a: a.spaces == (),
-    "chat_rooms": lambda a: a.chat_rooms == (),
-    "readers": lambda a: a.readers == (),
-    "unlisted_threads": lambda a: a.unlisted_threads is None,
-    "room": lambda a: a.room is None,
-    "thread": lambda a: a.thread is None,
-    "policy_rev": lambda a: a.policy_rev is None,
-    "facts_generation": lambda a: a.facts_generation is None,
-    "proof": lambda a: a.proof.kind == "none",
-    "reason": lambda a: a.reason == "",
-    "own": lambda a: a.own is None,
-    "private": lambda a: a.private is None,
-}
-"""Every other field, and what its absence reads as: always the reading that opens less."""
+"""Each field of the document, with its type as the frozen contract's table in section 3 says."""
+SECTION_3_FIELDS = set(SECTION_3_TABLE)
+OPTIONAL = {name for name, kind in SECTION_3_TABLE.items() if "(optional)" in kind}
+"""The fields the table marks optional (`own`, `private`). Every other field is in every
+document: section 3 reads with a strict model, and "a document that does not fit its own version
+is refused as malformed"."""
 
 
 def _texts(value: object) -> bool:
@@ -421,14 +445,10 @@ READ_BACK: dict[str, Callable[[Audience], object]] = {
     "spaces.0.settings": lambda a: a.spaces[0].settings,
 }
 """Where a nested field is read back; a top-level field is the attribute of its name."""
-ABSENT_NESTED = {
-    "person.sub": None,
-    "person.account": None,
-    "proof.kind": "none",
-    "proof.by": None,
-    "spaces.0.settings": None,
-}
-"""A nested field left out, and what it reads as; `name` and `standing` of a Space are required."""
+ABSENT_NESTED = {"person.sub": None, "person.account": None, "proof.by": None}
+"""A nested field that may be left out, and what it reads as: `person` is "empty when nobody
+asked", and "a missing `by` is read as `none`". A Space is `{name, standing, settings}`, and only
+`kind` says what a proof is: each of those is required."""
 
 NAMES = st.text(st.characters(categories=("L", "N")), min_size=1, max_size=6)
 IDS = st.lists(NAMES, max_size=3)
@@ -485,15 +505,15 @@ def test_a_valid_document_reads_whole_and_one_field_changed_reads_only_if_it_sti
     """Oracle: the table of section 3. A generated valid document reads as it says, and opens
     only its Spaces with settings, and only when it names a place. Then one field is given another
     value or removed: a value the field's type admits reads back exactly, never coerced, and any
-    other is refused; a required field removed is refused, and any other reads as less."""
+    other is refused; a field removed is refused unless it may be left out."""
     read = Audience.read(doc)
     assert (read.place, read.entry, read.attended) == (doc["place"], doc["entry"], doc["attended"])
     assert [(s.name, s.standing, s.settings) for s in read.spaces] == [
         (s["name"], s["standing"], s["settings"]) for s in doc["spaces"]
-    ]
+    ], "the Spaces read as sent"
     placed = doc["place"] != "unknown" and doc["entry"] != "unknown"
     opened = [s["name"] for s in doc["spaces"] if s["settings"] is not None] if placed else []
-    assert [space.name for space in read.open_spaces] == opened
+    assert [space.name for space in read.open_spaces] == opened, "only a placed call opens Spaces"
 
     changed = json.loads(json.dumps(doc))
     *parents, field = path.split(".")
@@ -502,12 +522,10 @@ def test_a_valid_document_reads_whole_and_one_field_changed_reads_only_if_it_sti
         where = where[int(part)] if part.isdigit() else where[part]
     if remove:
         where.pop(field, None)
-        if field in REQUIRED or path in ("spaces.0.name", "spaces.0.standing"):
-            assert refusal(lambda: Audience.read(changed)) == ("document", "document_unreadable")
-        elif path in ABSENT_NESTED:
-            assert _read_back(Audience.read(changed), path) == ABSENT_NESTED[path]
+        if path in ABSENT_NESTED:
+            assert _read_back(Audience.read(changed), path) == ABSENT_NESTED[path], path
         else:
-            assert ABSENT_READS_AS[path](Audience.read(changed)), path
+            assert refusal(lambda: Audience.read(changed)) == ("document", "document_unreadable")
         return
     where[field] = value
     if FITS[path](value):
@@ -523,22 +541,64 @@ def test_a_document_changed_in_any_character_is_never_read(data: st.DataObject) 
     identity = identity_of(sign(doc))
     text = text_of(doc)
     at = data.draw(st.integers(0, len(text) - 1))
-    other = data.draw(st.characters(codec="utf-8").filter(lambda c: c != text[at]))
+    other = data.draw(ANY_CHARACTER.filter(lambda c: c != text[at]))
     changed = {"daimon/audience": text[:at] + other + text[at + 1 :]}
     assert refusal(lambda: door().audience(identity, changed)) == (
         "document",
         "document_not_signed",
-    )
+    ), repr(other)
 
 
-@given(st.one_of(st.text(max_size=40), JSON.map(lambda v: json.dumps(v))))
+def test_the_document_is_hashed_exactly_as_sent_never_as_parsed() -> None:
+    """Section 4 step 2: the same JSON with spaces is another string, so it was not signed."""
+    doc = document()
+    identity = identity_of(sign(doc))
+    spaced = {"daimon/audience": json.dumps(doc, sort_keys=True)}
+    assert refusal(lambda: door().audience(identity, spaced)) == ("document", "document_not_signed")
+
+
+def _deep(depth: int) -> str:
+    """A version 1 document whose first Space's settings are nested `depth` lists deep."""
+    return text_of(document()).replace('"folders":["a"]', '"k":' + "[" * depth + "]" * depth)
+
+
+@given(
+    st.text(ANY_CHARACTER, max_size=40)
+    | JSON.map(lambda v: json.dumps(v))
+    | st.sampled_from(["[" * 1500 + "]" * 1500, _deep(1500), _deep(50)])
+)
 def test_any_signed_text_as_the_document_reads_or_is_refused_never_another_error(text: str) -> None:
-    """Oracle: CONTRACT section 4 refuses a document that does not fit at the document stage."""
-    identity = identity_of(sign(aud_sha=digest(text)))
+    """Oracle: CONTRACT section 4 refuses a document that does not fit at the document stage,
+    one nested too deep to read included."""
+    try:
+        signed = digest(text)
+    except UnicodeEncodeError:  # a lone surrogate: no UTF-8 bytes, so nothing signed it
+        signed = digest("")
+    identity = identity_of(sign(aud_sha=signed))
     try:
         door().audience(identity, {"daimon/audience": text})
     except Refused as refused:
-        assert refused.stage == "document"
+        assert refused.stage == "document", refused.code
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        text_of(document()).replace('"v":1', '"v":1,"v":1'),
+        text_of(document()).replace('"policy_rev":7', '"policy_rev":NaN'),
+        text_of(document()).replace('"policy_rev":7', '"policy_rev":Infinity'),
+    ],
+)
+def test_a_signed_document_with_a_repeated_key_or_no_single_number_is_never_read(
+    text: str,
+) -> None:
+    """Section 3: Daimon serialises with no repeated key and `allow_nan=false`, so such a text has
+    two meanings and is refused even though its hash is signed."""
+    identity = identity_of(sign(aud_sha=digest(text), spaces=["alpha", "beta"], policy_rev=7))
+    assert refusal(lambda: door().audience(identity, {"daimon/audience": text})) == (
+        "document",
+        "document_unreadable",
+    )
 
 
 @given(
@@ -551,8 +611,11 @@ def test_any_signed_text_as_the_document_reads_or_is_refused_never_another_error
     )
 )
 def test_a_version_this_server_does_not_know_reads_as_closed(version: object) -> None:
-    audience = audience_of(document(v=version))
-    assert not audience.placed and audience.open_spaces == () and audience.person.sub is None
+    """Section 3: an unknown `v` is closed, and the receiver does not guess where that version
+    keeps its fields: one that names the server some other way is still read as closed."""
+    for doc in (document(v=version), document(v=version, server={"named": NAME})):
+        audience = audience_of(doc)
+        assert audience == Audience(entry="unknown", attended=False), doc["server"]
 
 
 @given(
@@ -561,7 +624,7 @@ def test_a_version_this_server_does_not_know_reads_as_closed(version: object) ->
     )
 )
 def test_under_version_1_a_field_it_does_not_know_is_ignored(extra: dict[str, Any]) -> None:
-    assert audience_of(document(**extra)) == audience_of(document())
+    assert audience_of(document(**extra)) == audience_of(document()), "read as without it"
 
 
 @pytest.mark.parametrize(
@@ -586,21 +649,25 @@ def test_under_version_1_a_field_it_does_not_know_is_ignored(extra: dict[str, An
     ],
 )
 def test_every_field_of_version_1_is_typed_strictly(bad: dict[str, Any]) -> None:
-    assert refusal(lambda: audience_of(document(**bad))) == ("document", "document_unreadable")
+    assert refusal(lambda: audience_of(document(**bad))) == ("document", "document_unreadable"), (
+        "a field of the wrong type is refused, never coerced"
+    )
 
 
-def test_every_field_of_section_3_is_required_or_reads_as_less_when_absent() -> None:
-    """The contract's field list and this test's two tables cover each other exactly, and each
-    field behaves as its table says."""
-    assert {"v", *REQUIRED, *ABSENT_READS_AS} == SECTION_3_FIELDS
-    for field in REQUIRED:
+def test_a_document_without_a_field_section_3_does_not_mark_optional_is_refused() -> None:
+    assert {"own", "private"} == OPTIONAL, "section 3 marks these two optional"
+    assert set(document()) == SECTION_3_FIELDS - OPTIONAL, "this test's document has the rest"
+    no_version = document()
+    del no_version["v"]
+    assert not Audience.read(no_version).placed, "no `v` is not the integer 1: closed"
+    for field in SECTION_3_FIELDS - OPTIONAL - {"v"}:
         doc = document()
         del doc[field]
-        assert refusal(lambda doc=doc: Audience.read(doc)) == ("document", "document_unreadable")
-    for field, reads_less in ABSENT_READS_AS.items():
-        doc = document()
-        doc.pop(field, None)
-        assert reads_less(Audience.read(doc)), field
+        assert refusal(lambda doc=doc: Audience.read(doc)) == ("document", "document_unreadable"), (
+            field
+        )
+    for field in OPTIONAL:
+        assert getattr(Audience.read(document()), field) is None, f"no {field}: none read"
 
 
 @pytest.mark.parametrize(
@@ -610,16 +677,28 @@ def test_every_field_of_section_3_is_required_or_reads_as_less_when_absent() -> 
         ({"spaces": ["alpha"]}, "other_spaces"),
         ({"spaces": ["beta", "alpha"]}, "other_spaces"),
         ({"policy_rev": 8}, "other_policy_rev"),
+        ({"drop": ("policy_rev",)}, "other_policy_rev"),
         ({"aud_sha": digest("{}")}, "document_not_signed"),
     ],
 )
 def test_the_token_and_the_document_must_agree(claim: dict[str, Any], code: Code) -> None:
+    """Section 4 steps 2 and 4; a claim that is absent reads as null."""
     doc = document()
     identity = identity_of(sign(doc, **claim))
     assert refusal(lambda: door().audience(identity, {"daimon/audience": text_of(doc)})) == (
         "document",
         code,
-    )
+    ), claim
+
+
+def test_a_token_that_names_a_person_needs_a_document_that_names_them() -> None:
+    """Section 4 step 4: the token's `sub`, when it has one, is `document.person.sub`."""
+    doc = document(person={})
+    identity = identity_of(sign(doc, sub="chat:1"))
+    assert refusal(lambda: door().audience(identity, {"daimon/audience": text_of(doc)})) == (
+        "document",
+        "other_person",
+    ), "a person named in the token, nobody in the document"
 
 
 def test_a_document_for_another_server_or_not_one_string_is_refused() -> None:
@@ -628,13 +707,13 @@ def test_a_document_for_another_server_or_not_one_string_is_refused() -> None:
     assert refusal(lambda: door().audience(identity, {"daimon/audience": text_of(other)})) == (
         "document",
         "other_server",
-    )
+    ), "section 4 step 3"
     doc = document()
     identity = identity_of(sign(doc))
     assert refusal(lambda: door().audience(identity, {"daimon/audience": doc})) == (
         "document",
         "document_not_string",
-    )
+    ), "the document travels as one string"
 
 
 def test_the_audience_reads_every_field_and_rebuilds_own_rooms() -> None:
@@ -658,35 +737,41 @@ def test_the_audience_reads_every_field_and_rebuilds_own_rooms() -> None:
         open_threads=["t1"],
     )
     audience = audience_of(doc)
-    assert audience.person.email_how == "imported" and audience.person.github_id == "9"
+    assert audience.person.email_how == "imported" and audience.person.github_id == "9", "person"
     assert [s.name for s in audience.open_spaces] == ["alpha"], (
         "a Space with null settings opens nothing"
     )
-    assert audience.own is not None
-    assert sorted(audience.own.chat_rooms) == ["chat:w:r1", "chat:w:r2", "solo"]
-    assert [s.name for s in audience.own.spaces] == ["gamma"]
-    assert audience.private is not None and audience.private.elsewhere == "discord_dm"
-    assert (audience.unlisted_threads, audience.open_threads) == ("public_only", ("t1",))
+    assert audience.own is not None, "own read"
+    assert sorted(audience.own.chat_rooms) == ["chat:w:r1", "chat:w:r2", "solo"], "rooms rebuilt"
+    assert [s.name for s in audience.own.spaces] == ["gamma"], "own Spaces"
+    assert audience.private is not None and audience.private.elsewhere == "discord_dm", "private"
+    assert (audience.unlisted_threads, audience.open_threads) == ("public_only", ("t1",)), (
+        "the thread lists"
+    )
 
 
-def test_no_document_and_no_hash_is_the_agent_alone() -> None:
-    audience = door().audience(identity_of(sign()), {})
-    assert audience == Audience(entry="unknown", attended=False) and not audience.placed
+def test_a_token_without_a_hash_is_the_agent_alone_whatever_the_call_sends() -> None:
+    """Section 4: a call with no `aud_sha` gets nothing that depends on a place."""
+    closed = Audience(entry="unknown", attended=False)
+    identity = identity_of(sign())
+    assert door().audience(identity, {}) == closed, "no document"
+    assert door().audience(identity, {"daimon/audience": text_of(document())}) == closed, (
+        "a document no token signed is not read"
+    )
+
+
+def test_a_hash_without_its_document_is_refused_never_read_as_closed() -> None:
+    """Section 4 step 2: with `aud_sha` in the token, the call must carry the string it signed."""
+    identity = identity_of(sign(document()))
+    assert refusal(lambda: door().audience(identity, {})) == ("document", "document_not_string")
 
 
 def test_a_document_read_without_its_token_follows_the_same_types() -> None:
-    assert Audience.read(document()) == audience_of(document())
+    assert Audience.read(document()) == audience_of(document()), "the same reading"
     assert not Audience.read({"v": 2, "place": "space"}).placed, "an unknown version is closed"
-    assert refusal(lambda: Audience.read({"v": 1, "place": "space"}))[1] == "document_unreadable"
-
-
-def test_only_an_audience_read_from_its_signed_document_reaches_a_write() -> None:
-    """The typed interface: a document read without its token is a plain `Audience`, and the
-    write check, like the verified call, takes only the `VerifiedAudience` `Door.audience` gives."""
-    assert get_type_hints(Audience.read)["return"] is Audience
-    assert get_type_hints(Door.audience)["return"] is VerifiedAudience
-    assert get_type_hints(Door.write)["audience"] is VerifiedAudience
-    assert get_type_hints(Call)["audience"] is VerifiedAudience
+    assert refusal(lambda: Audience.read({"v": 1, "place": "space"}))[1] == "document_unreadable", (
+        "version 1 must fit"
+    )
 
 
 # --- the proof table is the contract's -------------------------------------------------------
@@ -710,7 +795,7 @@ SECTION_10 = [
 """The rows of the frozen contract's section 10, which `section_10` below says in code."""
 APPROVERS = ("operator", "rule", "admin", "admin:u-7")
 """Row 2's `by` values; `admin:<id>` is any non-empty id."""
-OTHER_BY = (None, "", "someone", "admin:", "adminx", "ROUTINE", "Operator", "routine ")
+OTHER_BY = (None, "", "someone", "admin:", "adminx", "ROUTINE", "Operator", "routine ", " rule")
 """Row 4's: a missing `by`, and any other value."""
 BYS = (*APPROVERS, "routine", *OTHER_BY)
 KINDS: tuple[ProofKind, ...] = get_args(ProofKind)
@@ -750,6 +835,34 @@ def test_the_proof_table_is_the_contracts_section_10_for_every_combination() -> 
         refused = Refused.of_proof(kind, by, attended=attended, placed=placed, needs_a_person=needs)
         assert (refused is None) == want, case
         assert refused is None or refused.stage == "approval", case
+    assert not accepts("gold", "operator", attended=False, placed=True, needs_a_person=False), (  # type: ignore[arg-type]
+        "a kind the table does not name is refused, by its last row"
+    )
+
+
+def test_the_write_decision_at_the_call_is_the_contracts_section_10_for_every_combination() -> None:
+    """The same table, exhaustively, through `Door.call` on a signed document: every kind, every
+    kind of `by`, attended or not, placed or not, a tool that needs a person or not."""
+    text = '{"n":1}'
+    for kind, by, attended, placed, tool in itertools.product(
+        KINDS, BYS, (True, False), (True, False), sorted(WRITES)
+    ):
+        needs = tool == HELD
+        op = digest(f"{NAME}\n{tool}\n{text}")
+        proof = {"kind": kind, "id": "p-1", "op": op, **({} if by is None else {"by": by})}
+        place = "space" if placed else "unknown"
+        doc = document(proof=proof, attended=attended, place=place)
+        params = {
+            "name": tool,
+            "_meta": {"daimon/audience": text_of(doc), "daimon/arguments": text},
+        }
+        case = (kind, by, attended, placed, needs)
+        if section_10(kind, by, attended=attended, placed=placed, needs=needs):
+            assert door().call(identity_of(sign(doc)), params).arguments == {"n": 1}, case
+        else:
+            identity = identity_of(sign(doc))
+            call = functools.partial(door().call, identity, params)
+            assert refusal(call)[0] == "approval", case
 
 
 # --- a write, at the call ----------------------------------------------------------------------
@@ -791,22 +904,35 @@ def test_a_write_runs_only_on_a_proof_section_10_accepts_and_only_on_the_signed_
     runs = own_call and section_10(kind, by, attended=attended, placed=placed, needs=tool == HELD)
     identity = identity_of(sign(doc))
     if not runs:
-        assert refusal(lambda: door().call(identity, params))[0] == "approval"
+        assert refusal(lambda: door().call(identity, params))[0] == "approval", "refused"
         return
     call = door().call(identity, params)
     assert call.writes and call.arguments == approved, "it runs on the signed string, always"
 
 
-@given(st.dictionaries(st.sampled_from(["name", "arguments", "_meta", "other"]), JSON))
+def _nested(depth: int) -> object:
+    value: object = None
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@given(
+    st.dictionaries(
+        st.sampled_from(["name", "arguments", "_meta", "other"]),
+        JSON | st.just({"deep": _nested(1500)}),
+    )
+)
 def test_any_call_params_are_checked_or_refused_never_another_error(params: dict[str, Any]) -> None:
-    """Oracle: CONTRACT section 4 answers a call that does not fit with a refusal of the call."""
+    """Oracle: CONTRACT section 4 answers a call that does not fit with a refusal of the call,
+    arguments nested too deep to read included."""
     identity = identity_of(sign())
     try:
         call = door().call(identity, params)
     except Refused as refused:
-        assert refused.stage in ("document", "approval")
+        assert refused.stage in ("document", "approval"), refused.code
         return
-    assert call.tool == params["name"] and not call.audience.placed
+    assert call.tool == params["name"] and not call.audience.placed, "a closed call"
 
 
 def test_a_read_runs_on_its_own_arguments() -> None:
@@ -814,8 +940,10 @@ def test_a_read_runs_on_its_own_arguments() -> None:
     meta = {"daimon/audience": text_of(doc)}
     params = {"name": "records_search", "arguments": {"q": "x"}, "_meta": meta}
     read = door().call(identity_of(sign(doc)), params)
-    assert (read.tool, read.writes, read.arguments) == ("records_search", False, {"q": "x"})
-    assert read.audience == audience_of(doc)
+    assert (read.tool, read.writes, read.arguments) == ("records_search", False, {"q": "x"}), (
+        "section 5: a read runs on params.arguments"
+    )
+    assert read.audience == audience_of(doc), "with the signed audience"
 
 
 @pytest.mark.parametrize(
@@ -824,27 +952,35 @@ def test_a_read_runs_on_its_own_arguments() -> None:
         {"arguments": {}},
         {"name": "records_search", "arguments": [1]},
         {"name": "records_search", "_meta": "x"},
+        {"name": "records_search", "arguments": {"deep": _nested(1500)}},
     ],
 )
 def test_a_call_that_is_no_call_is_refused(params: dict[str, Any]) -> None:
     doc = document()
     identity = identity_of(sign(doc))
     call = {"_meta": {"daimon/audience": text_of(doc)}, **params}
-    assert refusal(lambda: door().call(identity, call)) == ("document", "bad_call")
+    assert refusal(lambda: door().call(identity, call)) == ("document", "bad_call"), (
+        "MCP's tools/call is a tool name and an arguments object"
+    )
 
 
 @pytest.mark.parametrize(
-    "text", ['{"a":1,"a":2}', '{"n":NaN}', '{"n":Infinity}', "[1]", "1", "not json", "[" * 5000]
+    "text",
+    ['{"a":1,"a":2}', '{"n":NaN}', '{"n":Infinity}', "[1]", "1", "not json", "[" * 5000, "\ud800"],
 )
 def test_a_signed_arguments_string_that_is_not_one_plain_object_never_runs(text: str) -> None:
-    proof = {"kind": "card", "id": "p", "op": digest(f"{NAME}\nrecords_add\n{text}")}
+    try:
+        op = digest(f"{NAME}\nrecords_add\n{text}")
+    except UnicodeEncodeError:  # a lone surrogate: no UTF-8 bytes, so nothing signed it
+        op = digest(f"{NAME}\nrecords_add\n")
+    proof = {"kind": "card", "id": "p", "op": op}
     doc = document(proof=proof)
     meta = {"daimon/audience": text_of(doc), "daimon/arguments": text}
     identity = identity_of(sign(doc))
     assert refusal(lambda: door().call(identity, {"name": "records_add", "_meta": meta})) == (
         "approval",
         "different_call",
-    )
+    ), "section 5: the string is one JSON object, or the write does not run"
 
 
 @pytest.mark.parametrize(
@@ -866,7 +1002,7 @@ def test_the_refusal_says_a_person_is_needed_only_to_a_run_that_tried_to_write_a
     assert refusal(lambda: door().call(identity, {"name": tool, "_meta": meta})) == (
         "approval",
         code,
-    )
+    ), proof
 
 
 # --- the erasure request -----------------------------------------------------------------------
@@ -892,20 +1028,47 @@ def test_an_erasure_is_read_only_when_its_token_signs_this_body_and_operation() 
         }
     ).encode()
     erasure = asyncio.run(door().erasure(_erasure_token(body), body))
-    assert (erasure.op, erasure.request_id, erasure.account_id) == ("erase", "r-1", "acc")
-    assert erasure.chat_users == ({"platform": "chat", "user_id": "u"},)
-    assert (erasure.emails, erasure.github_ids) == (("a@b.c",), ("9",))
+    assert (erasure.op, erasure.request_id, erasure.account_id) == ("erase", "r-1", "acc"), "read"
+    assert erasure.chat_users == ({"platform": "chat", "user_id": "u"},), "its chat users"
+    assert (erasure.emails, erasure.github_ids) == (("a@b.c",), ("9",)), "its other ids"
     for token, sent, code in [
         (_erasure_token(body), body + b" ", "erasure_body_differs"),
         (_erasure_token(body, op="preview"), body, "erasure_malformed"),
         (sign(), body, "other_route"),
     ]:
-        assert refusal(lambda t=token, s=sent: asyncio.run(door().erasure(t, s))) == ("door", code)
+        assert refusal(lambda t=token, s=sent: asyncio.run(door().erasure(t, s))) == (
+            "door",
+            code,
+        ), code
+
+
+@pytest.mark.parametrize(
+    "person",
+    [
+        {"chat_users": [{"user_id": "u"}]},
+        {"chat_users": [{"platform": "chat"}]},
+        {"chat_users": [{"platform": "chat", "user_id": 7}]},
+        {"emails": [7]},
+        {"emails": "a@b.c"},
+        {"github_ids": [None]},
+        {"account_id": 7},
+    ],
+)
+def test_an_erasure_request_that_does_not_fit_section_8_is_refused(person: dict[str, Any]) -> None:
+    """Section 8: each chat user is a `platform` and a `user_id`, and every id is a string."""
+    body = json.dumps({"v": 1, "op": "erase", "request_id": "r-1", "person": person}).encode()
+    assert refusal(lambda: asyncio.run(door().erasure(_erasure_token(body), body))) == (
+        "door",
+        "erasure_malformed",
+    ), person
+
+
+def test_an_erasure_request_without_its_id_is_refused() -> None:
     no_id = json.dumps({"v": 1, "op": "erase", "request_id": " ", "person": {}}).encode()
     assert refusal(lambda: asyncio.run(door().erasure(_erasure_token(no_id), no_id))) == (
         "door",
         "erasure_malformed",
-    )
+    ), "a retry is answered by its request id, so there must be one"
 
 
 @given(st.one_of(st.binary(max_size=60), JSON.map(lambda v: json.dumps(v).encode())))
@@ -914,18 +1077,47 @@ def test_any_signed_erasure_body_reads_or_is_refused_never_another_error(body: b
     try:
         erasure = asyncio.run(door().erasure(_erasure_token(body), body))
     except Refused as refused:
-        assert refused.code == "erasure_malformed"
+        assert refused.code == "erasure_malformed", refused.code
         return
-    assert isinstance(erasure, Erasure) and erasure.op == "erase" and erasure.request_id.strip()
+    assert isinstance(erasure, Erasure) and erasure.op == "erase", "an erase, as signed"
+    assert erasure.request_id.strip(), "with its request id"
 
 
 # --- what a server answers ---------------------------------------------------------------------
 
 
-def test_every_refusal_has_one_stage_and_a_sentence() -> None:
-    for code in get_args(Code):
+STAGES: dict[Code, Stage] = {
+    # Section 4 step 1 (the token) and section 8 (the erasure request): HTTP 401.
+    "unknown_key": "door",
+    "bad_token": "door",
+    "expired": "door",
+    "lives_too_long": "door",
+    "other_route": "door",
+    "already_used": "door",
+    "erasure_body_differs": "door",
+    "erasure_malformed": "door",
+    # Section 4 steps 2 to 4 (the call and its document): an error result.
+    "bad_call": "document",
+    "document_not_string": "document",
+    "document_not_signed": "document",
+    "document_unreadable": "document",
+    "other_server": "document",
+    "other_person": "document",
+    "other_spaces": "document",
+    "other_policy_rev": "document",
+    # Section 4 step 5 and section 10 (a write's proof): an error result that says nothing changed.
+    "needs_a_card": "approval",
+    "needs_a_person": "approval",
+    "different_call": "approval",
+}
+"""Where each refusal happens, and so how a server answers it, from the steps of section 4."""
+
+
+def test_every_refusal_is_answered_at_its_step_of_section_4() -> None:
+    assert set(STAGES) == set(get_args(Code)), "every code is placed in the table, and no other"
+    for code, stage in STAGES.items():
         refused = Refused(code)
-        assert refused.stage in ("door", "document", "approval") and refused.reason, code
+        assert (refused.stage, bool(refused.reason)) == (stage, True), code
     assert Refused("document_unreadable", "room must be a string").reason == "room must be a string"
 
 
@@ -933,12 +1125,11 @@ def test_a_write_result_carries_only_what_its_outcome_allows() -> None:
     assert write_result("Added 7.") == {
         "content": [{"type": "text", "text": "Added 7."}],
         "isError": False,
-    }
+    }, "a done write"
     unconfirmed = write_result("Sent.", outcome="unconfirmed")
-    assert unconfirmed["isError"] is True and unconfirmed["_meta"] == {
-        "daimon/outcome": "unconfirmed"
-    }
-    assert write_result("Added.", link="https://x.example/7")["_meta"] == {
-        "daimon/link": "https://x.example/7"
-    }
-    assert "_meta" not in write_result("No.", outcome="failed", link="https://x.example/7")
+    assert unconfirmed["isError"] is True, "an unconfirmed write is an error result"
+    assert unconfirmed["_meta"] == {"daimon/outcome": "unconfirmed"}, "that says so"
+    linked = write_result("Added.", link="https://x.example/7")
+    assert linked["_meta"] == {"daimon/link": "https://x.example/7"}, "a done write's link"
+    failed = write_result("No.", outcome="failed", link="https://x.example/7")
+    assert "_meta" not in failed, "a failed write shows no link"

@@ -18,6 +18,8 @@ def _listed() -> dict[str, str]:
     lines = SUMS.read_text(encoding="utf-8").splitlines()
     pairs = [line.split("  ", 1) for line in lines]
     assert all(len(pair) == 2 for pair in pairs), "every line is `<sha256>  <path>`"
+    paths = [path for _, path in pairs]
+    assert len(paths) == len(set(paths)), "each path is listed once"
     return {path: digest for digest, path in pairs}
 
 

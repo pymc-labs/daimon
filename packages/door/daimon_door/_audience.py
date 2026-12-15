@@ -1,12 +1,9 @@
 """The audience document (CONTRACT section 3), read under strict types into a read-only result.
 
 Version 1 only: a `v` that is not the integer 1 reads as the closed document. Under version 1 a
-field this reader does not know is ignored, and a known field of the wrong type is refused, never
-coerced (`"1"` is not `1`, `true` is not `1`).
-
-Which fields must be present is one rule: a field whose absence could widen what a call reads is
-required (`REQUIRED`, `SPACE_REQUIRED`). Every other field may be left out, and then reads as the
-choice that opens less. Daimon sends every field but `own` and `private`.
+field this reader does not know is ignored, and a document that does not fit the version is
+refused: a known field missing (every field the table of section 3 does not mark optional), or of
+the wrong type, never coerced (`"1"` is not `1`, `true` is not `1`).
 """
 
 from __future__ import annotations
@@ -35,12 +32,17 @@ _HISTORIES: Final[tuple[History, ...]] = get_args(History)
 _ELSEWHERE: Final[tuple[Elsewhere, ...]] = get_args(Elsewhere)
 _PROOF_KINDS: Final[tuple[ProofKind, ...]] = get_args(ProofKind)
 
-REQUIRED: Final = ("entry", "attended", "closed_threads", "open_threads")
-"""Fields of version 1 that must be present (`open_threads` may be null). Without the thread lists
-a reader would read threads the document leaves out; without `entry` and `attended` it could not
-check a write's proof."""
-SPACE_REQUIRED: Final = ("name", "standing")
-"""A Space's fields that must be present: `standing` decides what a member may read."""
+REQUIRED: Final = (
+    "v", "server", "place", "entry", "attended", "person", "spaces", "chat_rooms", "readers",
+    "closed_threads", "open_threads", "unlisted_threads", "room", "thread", "policy_rev",
+    "facts_generation", "proof", "reason",
+)  # fmt: skip
+"""The fields every version 1 document carries (some may be null): all but `own` and `private`,
+which the table of section 3 marks optional."""
+SPACE_REQUIRED: Final = ("name", "standing", "settings")
+"""A Space is `{name, standing, settings}`; `settings` is null when it does not attach here."""
+OWN_REQUIRED: Final = ("spaces", "chat_rooms", "closed_threads", "open_threads", "unlisted_threads")
+"""`own` carries the place-dependent fields of the top level, built the same way."""
 
 
 @dataclass(frozen=True)
@@ -142,14 +144,12 @@ class Audience:
         if type(version) is not int or version != 1:
             return CLOSED
         fields.require(REQUIRED)
-        person = fields.inner("person")
-        proof = fields.inner("proof")
         return cls(
             entry=fields.choice("entry", _ENTRIES),
             attended=fields.flag("attended"),
-            place=fields.choice("place", _PLACES, default="unknown"),
-            server=fields.text("server", default=""),
-            person=Person() if person is None else _person(person),
+            place=fields.choice("place", _PLACES),
+            server=fields.text("server"),
+            person=_person(fields.object("person")),
             spaces=_spaces(fields),
             chat_rooms=fields.texts("chat_rooms"),
             readers=fields.texts("readers"),
@@ -160,8 +160,8 @@ class Audience:
             thread=fields.optional_text("thread"),
             policy_rev=fields.optional_int("policy_rev"),
             facts_generation=fields.optional_int("facts_generation"),
-            proof=Proof() if proof is None else _proof(proof),
-            reason=fields.text("reason", default=""),
+            proof=_proof(fields.object("proof")),
+            reason=fields.text("reason"),
             own=_own(fields.inner("own")),
             private=_private(fields.inner("private")),
         )
@@ -186,19 +186,27 @@ CLOSED: Final = Audience(entry="unknown", attended=False)
 
 
 def json_value(value: object, where: str) -> JsonValue:
-    """`value` as JSON, or `Refused` (`document_unreadable`) naming `where` when it is not."""
+    """`value` as JSON, or `Refused` (`document_unreadable`) naming `where` when it is not,
+    nested too deep to read included."""
+    try:
+        return _json_value(value, where)
+    except RecursionError:
+        raise _unreadable(f"{where} is nested too deep") from None
+
+
+def _json_value(value: object, where: str) -> JsonValue:
     match value:
         case None | bool() | int() | float() | str():
             return value
         case list():
             items = cast("list[object]", value)
-            return [json_value(item, f"{where}[{at}]") for at, item in enumerate(items)]
+            return [_json_value(item, f"{where}[{at}]") for at, item in enumerate(items)]
         case dict():
             members = cast("dict[object, object]", value)
             if not all(isinstance(key, str) for key in members):
                 raise _unreadable(f"{where} must have text keys")
             named = cast("dict[str, object]", members)
-            return {key: json_value(item, f"{where}.{key}") for key, item in named.items()}
+            return {key: _json_value(item, f"{where}.{key}") for key, item in named.items()}
         case _:
             raise _unreadable(f"{where} is not JSON")
 
@@ -232,8 +240,12 @@ class _Fields:
         value = self._raw.get(key)
         return None if value is None else _Fields(value, self.path(key))
 
-    def text(self, key: str, *, default: str) -> str:
-        value = self._raw.get(key, default)
+    def object(self, key: str) -> _Fields:
+        """The object under `key`, which must be one."""
+        return _Fields(self._raw.get(key), self.path(key))
+
+    def text(self, key: str) -> str:
+        value = self._raw.get(key)
         if not isinstance(value, str):
             raise _unreadable(f"{self.path(key)} must be a string")
         return value
@@ -256,8 +268,8 @@ class _Fields:
             raise _unreadable(f"{self.path(key)} must be an integer or null")
         return value
 
-    def choice[T: str](self, key: str, kinds: tuple[T, ...], *, default: T | None = None) -> T:
-        value = self._raw.get(key, default)
+    def choice[T: str](self, key: str, kinds: tuple[T, ...]) -> T:
+        value = self._raw.get(key)
         for kind in kinds:
             if isinstance(value, str) and value == kind:
                 return kind
@@ -267,7 +279,7 @@ class _Fields:
         return None if self._raw.get(key) is None else self.choice(key, kinds)
 
     def items(self, key: str) -> list[object]:
-        value = self._raw.get(key, [])
+        value = self._raw.get(key)
         if not isinstance(value, list):
             raise _unreadable(f"{self.path(key)} must be a list")
         return cast("list[object]", value)
@@ -292,9 +304,7 @@ class _Fields:
 
     def grouped_rooms(self, key: str) -> tuple[str, ...]:
         """`own.chat_rooms`: room ids grouped by their prefix, joined back into the plain list."""
-        groups = self.inner(key)
-        if groups is None:
-            return ()
+        groups = self.object(key)
         rooms: list[str] = []
         for prefix in groups._raw:
             rooms += [prefix + room for room in groups.texts(prefix)]
@@ -312,8 +322,9 @@ def _person(fields: _Fields) -> Person:
 
 
 def _proof(fields: _Fields) -> Proof:
+    fields.require(("kind",))
     return Proof(
-        kind=fields.choice("kind", _PROOF_KINDS, default="none"),
+        kind=fields.choice("kind", _PROOF_KINDS),
         id=fields.optional_text("id"),
         by=fields.optional_text("by"),
         op=fields.optional_text("op"),
@@ -327,7 +338,7 @@ def _spaces(fields: _Fields) -> tuple[Space, ...]:
         space.require(SPACE_REQUIRED)
         spaces.append(
             Space(
-                name=space.text("name", default=""),
+                name=space.text("name"),
                 standing=space.choice("standing", _STANDINGS),
                 settings=space.settings("settings"),
             )
@@ -338,6 +349,7 @@ def _spaces(fields: _Fields) -> tuple[Space, ...]:
 def _own(fields: _Fields | None) -> Own | None:
     if fields is None:
         return None
+    fields.require(OWN_REQUIRED)
     return Own(
         spaces=_spaces(fields),
         chat_rooms=fields.grouped_rooms("chat_rooms"),
@@ -350,7 +362,7 @@ def _own(fields: _Fields | None) -> Own | None:
 def _private(fields: _Fields | None) -> Private | None:
     if fields is None:
         return None
-    fields.require(("history",))
+    fields.require(("history", "elsewhere"))
     return Private(
         history=fields.choice("history", _HISTORIES),
         elsewhere=fields.optional_choice("elsewhere", _ELSEWHERE),

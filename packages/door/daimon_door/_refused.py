@@ -94,12 +94,11 @@ def accepts(
 
     `card` always. `gate_off` never for a tool that needs a person; otherwise by `operator`,
     `rule`, `admin` or `admin:<id>`, or by `routine` only with nobody there (`attended` false) in
-    a place the document names. Any other `by`, a missing one, and `none` never."""
+    a place the document names. Any other `by`, a missing one, `none` and any other kind never:
+    a caller without a type checker may pass any string, and the table's last row refuses it."""
     match kind:
         case "card":
             return True
-        case "none":
-            return False
         case "gate_off":
             if needs_a_person or by is None:
                 return False
@@ -107,7 +106,7 @@ def accepts(
                 return placed and not attended
             return by in _APPROVERS or (by.startswith("admin:") and by != "admin:")
         case _:
-            assert_never(kind)
+            return False
 
 
 class Refused(Exception):

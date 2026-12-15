@@ -88,19 +88,22 @@ def test_every_recorded_request_ends_where_the_example_says(path: Path) -> None:
     if path.stem in REFUSED:
         with pytest.raises(Refused) as refused:
             asyncio.run(_replay(example, _door(example), times=times))
-        assert (refused.value.stage, refused.value.code) == (expected["stage"], REFUSED[path.stem])
+        assert (refused.value.stage, refused.value.code) == (
+            expected["stage"],
+            REFUSED[path.stem],
+        ), "refused at the example's stage, with its code"
         return
     got = asyncio.run(_replay(example, _door(example), times=times))
     if isinstance(got, Erasure):
         body = json.loads(example["request_body"])
-        assert (got.op, got.request_id) == (expected["op"], body["request_id"])
+        assert (got.op, got.request_id) == (expected["op"], body["request_id"]), "the operation"
         assert got.account_id == body["person"]["account_id"], "the one id to find the person by"
-        assert got.emails == tuple(body["person"]["emails"])
+        assert got.emails == tuple(body["person"]["emails"]), "and the emails"
         return
     audience = got.audience
-    assert audience.place == expected["place"]
-    assert [space.name for space in audience.spaces] == expected["spaces"]
-    assert audience.proof.kind == expected["proof"]
+    assert audience.place == expected["place"], "the place the example reads"
+    assert [space.name for space in audience.spaces] == expected["spaces"], "its Spaces"
+    assert audience.proof.kind == expected["proof"], "its proof"
     if "private" in expected:
         assert audience.private is not None, "a private search that left something out says so"
         assert {"history": audience.private.history, "elsewhere": audience.private.elsewhere} == (
@@ -128,12 +131,12 @@ def test_any_accepted_token_sent_a_second_time_is_refused(path: Path) -> None:
     asyncio.run(_replay(example, door, times=1))
     with pytest.raises(Refused) as refused:
         asyncio.run(_replay(example, door, times=1))
-    assert (refused.value.stage, refused.value.code) == ("door", "already_used")
+    assert (refused.value.stage, refused.value.code) == ("door", "already_used"), "used once"
 
 
 @pytest.mark.parametrize("name", ["closed-switch-off", "agent-chat", "unknown-version"])
 def test_a_closed_call_opens_no_space_whatever_the_document_lists(name: str) -> None:
     example = _load(FOLDER / f"{name}.json")
     call = asyncio.run(_replay(example, _door(example), times=1))
-    assert isinstance(call, Call)
-    assert not call.audience.placed and call.audience.open_spaces == ()
+    assert isinstance(call, Call), "a tool call"
+    assert not call.audience.placed and call.audience.open_spaces == (), "that opens nothing"
