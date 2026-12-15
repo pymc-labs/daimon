@@ -26,6 +26,7 @@ members = [
     "daimon-adapter-web",
     "daimon-compute-session",
     "daimon-core",
+    "daimon-door",
     "daimon-harness",
     "daimon-mux",
     "daimon-testing",
@@ -1303,6 +1304,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "daimon-door"
+version = "0.4.0"
+source = { editable = "packages/door" }
+dependencies = [
+    { name = "pyjwt", extra = ["crypto"] },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pyjwt", extras = ["crypto"], specifier = ">=2.10" }]
+
+[[package]]
 name = "daimon-harness"
 version = "0.3.0"
 source = { editable = "apps/harness" }
@@ -1398,6 +1410,7 @@ dependencies = [
     { name = "anthropic" },
     { name = "asyncpg" },
     { name = "daimon-core" },
+    { name = "daimon-door" },
     { name = "httpx" },
     { name = "hypothesis" },
     { name = "pytest" },
@@ -1411,6 +1424,7 @@ requires-dist = [
     { name = "anthropic", specifier = ">=0.117" },
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "daimon-core", editable = "packages/core" },
+    { name = "daimon-door", editable = "packages/door" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "hypothesis", specifier = ">=6.150,<7" },
     { name = "pytest", specifier = ">=8.0" },

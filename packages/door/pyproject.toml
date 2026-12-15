@@ -1,0 +1,21 @@
+[project]
+name = "daimon-door"
+version = "0.4.0"
+description = "The receiving side of Daimon's door: the checks every server Daimon calls with a signed identity makes"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [{ name = "PyMC Labs" }]
+# The token library with the Ed25519 support it needs, and nothing else: a company's own server
+# installs this. 2.10 is the first release that checks `sub` and `jti` are strings.
+dependencies = ["pyjwt[crypto]>=2.10"]
+
+[project.urls]
+Repository = "https://github.com/pymc-labs/daimon"
+Documentation = "https://github.com/pymc-labs/daimon/blob/main/docs/door-package.md"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["daimon_door"]
