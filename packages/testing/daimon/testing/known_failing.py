@@ -112,6 +112,7 @@ def _collected_whole(config: pytest.Config, folder: Path) -> bool:
             return True
     return False
 
+
 class _MessageCheck:
     """Fails a known failure whose exception is of the named type but says something else."""
 
