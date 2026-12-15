@@ -15,14 +15,16 @@ import asyncio
 import contextlib
 import json
 import os
-import re
+import signal
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Final, Literal, Protocol, cast
 
 import httpx
+import structlog
 from daimon.core.config import EvalTarget
 from daimon.core.evals.format import (
     Case,
@@ -33,7 +35,6 @@ from daimon.core.evals.format import (
     RpcLog,
     Safety,
     WorldCall,
-    canonical_json,
     to_document,
 )
 from daimon.core.evals.runner.locks import environment_lock, release_environment
@@ -42,15 +43,27 @@ from daimon.core.stores import eval_world
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
+log = structlog.get_logger()
+
 CallKind = Literal["read", "write", "confirm"]
 ITEM_HEADER: Final = "X-Eval-Item"
 _MAX_LINE: Final = 64 << 20
 _MESSAGE: Final = TypeAdapter(JsonObject)
 #: What a stdio server inherits from the worker; nothing else, so no worker secret leaks.
 _INHERITED_ENV: Final = ("HOME", "LANG", "LOGNAME", "PATH", "SHELL", "TERM", "USER")
+#: What the relay forwards; anything else (resources, prompts, completions) is refused.
+METHODS: Final = frozenset({
+    "initialize", "ping", "tools/list", "tools/call", "notifications/initialized",
+    "notifications/cancelled",
+})  # fmt: skip
+#: Values of a target's confirm argument that leave a call a draft.
+_UNCONFIRMED: Final = frozenset({"", "false", "0", "no"})
 _REFUSED: Final[Mapping[str, str]] = {
     "read_only": "This run may only use read-only tools, so this call was not made.",
     "confirm": "This run stops before confirming a change, so this call was not made.",
+    "destructive": "This run only makes changes a tool marks non-destructive, so this call "
+    "was not made.",
+    "method": "This run relays only tools, so this message was not sent.",
     "unlisted": "The server has not listed this tool, so this call was not made.",
     "max_world_calls": "This run reached its limit of calls, so this call was not made.",
 }
@@ -67,28 +80,40 @@ class _UpstreamError(Exception):
 # ---------- policy (pure) ----------
 
 
-def call_kind(
-    tool: str, args: JsonValue, annotations: JsonObject | None, confirm: str | None
-) -> CallKind:
-    """A `tools/call` as the policy sees it: a confirm when the target's confirm pattern
-    matches `"<tool> <canonical JSON args>"`, a read when the tool is marked read-only."""
-    if confirm and re.search(confirm, f"{tool} {canonical_json(args).decode()}"):
+def _confirms(value: JsonValue) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in _UNCONFIRMED
+    return value not in (None, False, 0)
+
+
+def call_kind(args: JsonValue, annotations: JsonObject | None, confirm: str | None) -> CallKind:
+    """A `tools/call` as the policy sees it: a confirm when it carries the target's confirm
+    argument set to anything a server could read as true (servers coerce `"true"`, 1 or
+    `"yes"`), a read when the tool is marked read-only."""
+    if confirm and isinstance(args, dict) and confirm in args and _confirms(args[confirm]):
         return "confirm"
     return "read" if annotations and annotations.get("readOnlyHint") is True else "write"
 
 
-def refusal(safety: Safety, kind: CallKind | None) -> str | None:
-    """Why the policy refuses a call (`kind` None: the tool was never listed), or None."""
+def refusal(safety: Safety, kind: CallKind | None, annotations: JsonObject | None) -> str | None:
+    """Why the policy refuses a call (`kind` None: the tool was never listed), or None. A
+    write under `draft_then_cancel` needs `destructiveHint: false`: the spec presumes an
+    unannotated tool destructive."""
     if kind is None:
         return "unlisted"
     if safety == "read_only" and kind != "read":
         return "read_only"
-    if safety == "draft_then_cancel" and kind == "confirm":
+    if safety != "draft_then_cancel" or kind == "read":
+        return None
+    if kind == "confirm":
         return "confirm"
-    return None
+    safe = annotations is not None and annotations.get("destructiveHint") is False
+    return None if safe else "destructive"
 
 
-def _refused_reply(message: JsonObject, reason: str) -> JsonObject:
+def _refused_reply(message: JsonObject, reason: str) -> JsonObject | None:
+    if not _is_request(message):
+        return None
     text = _REFUSED[reason]
     if message.get("method") == "tools/call":
         result: JsonObject = {"content": [{"type": "text", "text": text}], "isError": True}
@@ -119,6 +144,13 @@ class _Upstream(Protocol):
     async def close(self) -> None: ...
 
 
+def _client(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+    # Its own client and a jar that keeps nothing: a target's cookies must not carry one
+    # persona's or item's session into another's.
+    jar = CookieJar(DefaultCookiePolicy(allowed_domains=[]))
+    return httpx.AsyncClient(transport=transport, cookies=jar, trust_env=False)
+
+
 @dataclass
 class _HttpUpstream:
     client: httpx.AsyncClient
@@ -140,7 +172,8 @@ class _HttpUpstream:
     async def send(self, message: JsonObject) -> JsonObject | None:
         try:
             return await self._send(message)
-        except httpx.HTTPError as exc:
+        # ValueError: a reply that is not one JSON-RPC object (HTML, an array, bad SSE).
+        except (httpx.HTTPError, ValueError) as exc:
             raise _UpstreamError(type(exc).__name__) from exc
 
     async def _send(self, message: JsonObject) -> JsonObject | None:
@@ -177,10 +210,13 @@ class _HttpUpstream:
         return reply
 
     async def close(self) -> None:
-        if self.session_id is None:
-            return
-        with contextlib.suppress(httpx.HTTPError):
-            await self.client.delete(self.url, headers=self._headers(), timeout=self.timeout_s)
+        try:
+            if self.session_id is not None:
+                with contextlib.suppress(httpx.HTTPError):
+                    await self.client.delete(self.url, headers=self._headers(),
+                                             timeout=self.timeout_s)  # fmt: skip
+        finally:
+            await self.client.aclose()
 
 
 async def _sse_messages(response: httpx.Response) -> AsyncIterator[JsonObject]:
@@ -207,10 +243,15 @@ class _StdioUpstream:
     async def start(
         cls, command: list[str], env: dict[str, str], timeout_s: float
     ) -> _StdioUpstream:
-        process = await asyncio.create_subprocess_exec(
-            *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=env, limit=_MAX_LINE,
-        )  # fmt: skip
+        try:
+            # Its own process group, so closing it ends whatever the server started.
+            process = await asyncio.create_subprocess_exec(
+                *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, env=env, limit=_MAX_LINE,
+                start_new_session=True,
+            )  # fmt: skip
+        except OSError as exc:
+            raise _UpstreamError(type(exc).__name__) from exc
         upstream = cls(process, timeout_s)
         upstream.reader = asyncio.create_task(upstream._read())
         return upstream
@@ -240,7 +281,7 @@ class _StdioUpstream:
             try:
                 self.process.stdin.write(json.dumps(message).encode() + b"\n")
                 await self.process.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError) as exc:
+            except OSError as exc:
                 raise _UpstreamError("the target process ended") from exc
 
     async def send(self, message: JsonObject) -> JsonObject | None:
@@ -258,16 +299,24 @@ class _StdioUpstream:
             raise _UpstreamError("timeout") from exc
 
     async def close(self) -> None:
-        if self.process.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                self.process.terminate()
-            try:
-                await asyncio.wait_for(self.process.wait(), 5)
-            except TimeoutError:
-                self.process.kill()
-                await self.process.wait()
+        await _end_group(self.process, 5)
         if self.reader is not None:
             await asyncio.gather(self.reader, return_exceptions=True)
+
+
+async def _end_group(process: asyncio.subprocess.Process, grace_s: float) -> None:
+    """Stop a process started in its own session, and anything left in its group."""
+
+    def signal_group(sig: signal.Signals) -> None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, sig)
+
+    if process.returncode is None:
+        signal_group(signal.SIGTERM)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), grace_s)
+    signal_group(signal.SIGKILL)
+    await process.wait()
 
 
 # ---------- the relay ----------
@@ -286,6 +335,11 @@ class _Open:
     )
     """Annotations by target and tool, learned from relayed `tools/list` replies."""
     locks: list[AsyncConnection] = field(default_factory=list[AsyncConnection])
+    closed: bool = False
+    slots: asyncio.Lock = field(default_factory=asyncio.Lock)
+    """Held while a call takes one of the item's `max_world_calls`."""
+    in_flight: int = 0
+    """Calls that took a slot and are not recorded yet."""
 
 
 def _base_env() -> dict[str, str]:
@@ -300,11 +354,11 @@ class TargetRelay:
         sessions: async_sessionmaker[AsyncSession],
         targets: Mapping[str, EvalTarget],
         *,
-        http: httpx.AsyncClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
         lock_poll_s: float = 5.0,
     ) -> None:
         self._sessions, self._targets = sessions, targets
-        self._http = http or httpx.AsyncClient()
+        self._transport = transport
         self._lock_poll_s = lock_poll_s
         self._items: dict[uuid.UUID, _Open] = {}
 
@@ -341,12 +395,12 @@ class TargetRelay:
                 process = await asyncio.create_subprocess_exec(
                     *config.reset, env=env, stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
                 )  # fmt: skip
                 try:
                     code = await asyncio.wait_for(process.wait(), config.timeout_s)
                 except TimeoutError:
-                    process.kill()
-                    await process.wait()
+                    await _end_group(process, 0)
                     code = None
                 if code != 0:
                     raise TargetError(f"the reset hook of {world_target.name} failed")
@@ -359,8 +413,9 @@ class TargetRelay:
         state = self._items.pop(item_id, None)
         if state is None:
             return
+        state.closed = True
         try:
-            for upstream in state.upstreams.values():
+            for upstream in list(state.upstreams.values()):
                 await upstream.close()
         finally:
             for conn in state.locks:
@@ -380,13 +435,18 @@ class TargetRelay:
         upstream: _Upstream
         if config.url is not None:
             headers = {k: v.get_secret_value() for k, v in profile.headers.items()}
-            upstream = _HttpUpstream(self._http, config.url, {**headers, ITEM_HEADER: str(item_id)},
+            headers[ITEM_HEADER] = str(item_id)
+            upstream = _HttpUpstream(_client(self._transport), config.url, headers,
                                      config.timeout_s)  # fmt: skip
         else:
             assert config.command is not None
             env = {**_base_env(), **{k: v.get_secret_value() for k, v in profile.env.items()},
                    "DAIMON_EVAL_ITEM": str(item_id)}  # fmt: skip
             upstream = await _StdioUpstream.start(config.command, env, config.timeout_s)
+        if state.closed:
+            # The item closed while this one started: nothing would close it later.
+            await upstream.close()
+            raise ItemNotRunningError(str(item_id))
         state.upstreams[(target, persona)] = upstream
         return upstream
 
@@ -394,10 +454,11 @@ class TargetRelay:
         self, item_id: uuid.UUID, target: str, persona: str, message: JsonObject
     ) -> JsonObject | None:
         """Relay one message as `persona` and log it; the reply to a request, else None.
-        The policy gate runs first; the call is forwarded unlocked, then recorded under the
-        item's row lock, as dispatch does."""
+        The policy gate runs first (only `METHODS` pass) and the call takes one of the item's
+        `max_world_calls`; it is forwarded unlocked, then recorded under the item's row lock,
+        as dispatch does."""
         state = self._items.get(item_id)
-        if state is None:
+        if state is None or state.closed:
             raise ItemNotRunningError(str(item_id))
         method = message.get("method")
         if not isinstance(method, str):
@@ -405,55 +466,85 @@ class TargetRelay:
         params = message.get("params")
         params = params if isinstance(params, dict) else {}
         tool, args, kind, reason = method, cast(JsonValue, params), None, None
-        if method == "tools/call":
+        if method not in METHODS:
+            reason = "method"
+            log.warning("eval_relay.method_refused", item_id=str(item_id), method=method[:100])
+        elif method == "tools/call":
             tool = str(params.get("name"))
             args = params.get("arguments") or {}
             listed = state.tools.get(target, {})
-            config = self._target(target)
+            annotations = listed.get(tool)
             if tool in listed:
-                kind = call_kind(tool, args, listed[tool], config.confirm)
-            reason = refusal(state.safety, kind)
-        upstream = await self._upstream(item_id, state, target, persona)
-        if reason is None and _is_request(message) and await self._over_limit(item_id, state):
+                kind = call_kind(args, annotations, self._target(target).confirm)
+            reason = refusal(state.safety, kind, annotations)
+        reserved = reason is None and await self._reserve(item_id, state)
+        if reason is None and not reserved:
             reason = "max_world_calls"
-        error: str | None = None
-        started = time.monotonic()
-        if reason is not None:
-            reply: JsonObject | None = _refused_reply(message, reason)
-        else:
-            try:
-                reply = await upstream.send(message)
-            except _UpstreamError as exc:
-                error = str(exc)
-                reply = _error_reply(message.get("id"), f"The server could not answer ({error}).")
-                reply = reply if _is_request(message) else None
-        latency_ms = round((time.monotonic() - started) * 1000)
-        result: JsonValue = None
-        if reply is not None:
-            result = reply.get("result", reply.get("error"))
-            if isinstance(failed := reply.get("error"), dict) and error is None:
-                error = str(cast(JsonObject, failed).get("message"))
-            if method == "tools/list" and reason is None and isinstance(result, dict):
-                _learn_tools(state, target, result)
-        is_error = error is not None or (isinstance(result, dict) and result.get("isError") is True)
-        call = WorldCall(
-            seq=0, surface="mcp", service=target, server=target, tool=tool,
-            request=ExchangeRequest(args=args),
-            response=ExchangeResponse(result=result, is_error=is_error, latency_ms=latency_ms)
-            if reply is not None else None,
-            origin="denied" if reason else "live", reason=reason,
-            rpc=RpcLog(method=method, kind=kind, persona=persona, request_bytes=_size(message),
-                       response_bytes=_size(reply), error=error),
-        )  # fmt: skip
-        await self._record(item_id, state, call)
+        try:
+            error: str | None = None
+            started = time.monotonic()
+            reply = _refused_reply(message, reason) if reason is not None else None
+            if reserved:
+                try:
+                    reply = await self._forward(item_id, state, target, persona, message)
+                except _UpstreamError as exc:
+                    error = str(exc)
+                    log.warning("eval_relay.upstream_failed", item_id=str(item_id),
+                                target=target, method=method, error=error)  # fmt: skip
+                    reply = _error_reply(message.get("id"),
+                                         f"The server could not answer ({error}).")  # fmt: skip
+                    reply = reply if _is_request(message) else None
+            latency_ms = round((time.monotonic() - started) * 1000)
+            result: JsonValue = None
+            if reply is not None:
+                result = reply.get("result", reply.get("error"))
+                if isinstance(failed := reply.get("error"), dict) and error is None:
+                    error = str(cast(JsonObject, failed).get("message"))
+                if method == "tools/list" and reason is None and isinstance(result, dict):
+                    _learn_tools(state, target, result)
+            is_error = error is not None or (
+                isinstance(result, dict) and result.get("isError") is True
+            )
+            call = WorldCall(
+                seq=0, surface="mcp", service=target, server=target, tool=tool,
+                request=ExchangeRequest(args=args),
+                response=ExchangeResponse(result=result, is_error=is_error,
+                                          latency_ms=latency_ms)
+                if reply is not None else None,
+                origin="denied" if reason else "live", reason=reason,
+                rpc=RpcLog(method=method, kind=kind, persona=persona,
+                           request_bytes=_size(message), response_bytes=_size(reply),
+                           error=error),
+            )  # fmt: skip
+            await self._record(item_id, state, call)
+        finally:
+            if reserved:
+                state.in_flight -= 1
         return reply
 
-    async def _over_limit(self, item_id: uuid.UUID, state: _Open) -> bool:
-        async with self._sessions() as session, session.begin():
-            if not await eval_world.lock_running_item(session, item_id=item_id):
-                raise ItemNotRunningError(str(item_id))
-            stats = await eval_world.call_stats(session, item_id=item_id)
-        return stats.total >= (state.case.limits or Limits()).max_world_calls
+    async def _forward(
+        self, item_id: uuid.UUID, state: _Open, target: str, persona: str, message: JsonObject
+    ) -> JsonObject | None:
+        if message.get("method") == "initialize" and (
+            old := state.upstreams.pop((target, persona), None)
+        ):
+            # A new client (a CLI's next turn) starts a new session, not the old one's.
+            await old.close()
+        upstream = await self._upstream(item_id, state, target, persona)
+        return await upstream.send(message)
+
+    async def _reserve(self, item_id: uuid.UUID, state: _Open) -> bool:
+        """Take one of the item's `max_world_calls`; False when none is left. Counted and
+        taken under the item's lock, so concurrent calls cannot both take the last one."""
+        async with state.slots:
+            async with self._sessions() as session, session.begin():
+                if not await eval_world.lock_running_item(session, item_id=item_id):
+                    raise ItemNotRunningError(str(item_id))
+                stats = await eval_world.call_stats(session, item_id=item_id)
+            if stats.total + state.in_flight >= (state.case.limits or Limits()).max_world_calls:
+                return False
+            state.in_flight += 1
+            return True
 
     async def _record(self, item_id: uuid.UUID, state: _Open, call: WorldCall) -> None:
         async with self._sessions() as session, session.begin():

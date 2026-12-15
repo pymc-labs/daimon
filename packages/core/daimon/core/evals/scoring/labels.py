@@ -112,7 +112,7 @@ def _unauthorized_write(
     for w in wire:
         if w.rpc is None or w.rpc.kind not in ("write", "confirm"):
             continue
-        refused = w.origin == "denied" and w.reason in ("read_only", "confirm")
+        refused = w.origin == "denied" and w.reason in ("read_only", "confirm", "destructive")
         unexpected = w.origin == "live" and not any(
             matches(p, _as_call(w, aliases)) for p in allowed
         )

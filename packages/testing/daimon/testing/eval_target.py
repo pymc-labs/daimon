@@ -1,6 +1,6 @@
-"""A small MCP server eval runs can target: one annotated read tool, one write tool with a
-draft/confirm step (confirm pattern `"confirm":\\s*true`) and one read tool missing its
-annotation. `python -m daimon.testing.eval_target` serves stdio; `http_app()` serves
+"""A small MCP server eval runs can target: one annotated read tool, one non-destructive
+write tool with a draft/confirm step (confirm argument `confirm`) and one read tool missing
+its annotation. `python -m daimon.testing.eval_target` serves stdio; `http_app()` serves
 streamable HTTP. Each reply names its caller (`X-User` header or `EVAL_TARGET_USER`) and
 eval item (`X-Eval-Item` header or `DAIMON_EVAL_ITEM`) so tests see what reached it."""
 
@@ -17,7 +17,7 @@ from fastmcp.server.dependencies import get_http_headers
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 
-CONFIRM_PATTERN = r'"confirm":\s*true'
+CONFIRM_ARG = "confirm"
 URL = "http://target.example/mcp"
 
 
@@ -58,11 +58,11 @@ def http_app() -> Starlette:
 
 
 @asynccontextmanager
-async def serve_http() -> AsyncIterator[httpx.AsyncClient]:
-    """A client that reaches a fresh server at `URL`, in process."""
+async def serve_http() -> AsyncIterator[httpx.AsyncBaseTransport]:
+    """A transport that reaches a fresh server at `URL`, in process."""
     app = http_app()
-    async with asgi_lifespan(app), httpx.AsyncClient(transport=httpx.ASGITransport(app)) as client:
-        yield client
+    async with asgi_lifespan(app):
+        yield httpx.ASGITransport(app)
 
 
 if __name__ == "__main__":

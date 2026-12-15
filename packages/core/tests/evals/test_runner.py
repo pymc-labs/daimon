@@ -1024,8 +1024,8 @@ async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_rea
     run = await runs.start(alex, draft, cap_usd=0.01)
     assert run.safety == "read_only", "runs default to read-only"
     world = FakeWorld(db_session_factory, None, tmp_path)
-    async with eval_target.serve_http() as client:
-        relay = TargetRelay(db_session_factory, settings.evals.targets, http=client)
+    async with eval_target.serve_http() as transport:
+        relay = TargetRelay(db_session_factory, settings.evals.targets, transport=transport)
         turns = ProbeTurns(relay)
         item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, probe=turns), world,
                                        targets=relay))  # fmt: skip

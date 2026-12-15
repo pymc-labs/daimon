@@ -3124,8 +3124,9 @@ class EvalTarget(BaseModel):
     confirm: str | None = Field(
         default=None,
         description=(
-            'Regex over "<tool> <canonical JSON args>" that marks a call as a confirm. '
-            "Unset: draft_then_cancel runs cannot use the target."
+            "The argument that confirms a change: a call carrying it set to anything but "
+            'false, null, 0, "", "false", "0" or "no" is a confirm. Unset: draft_then_cancel '
+            "runs cannot use the target."
         ),
     )
     reset: list[str] | None = Field(

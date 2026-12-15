@@ -18,12 +18,12 @@ import httpx
 import pytest
 import uvicorn
 from daimon.core.config import EvalTarget
-from daimon.core.evals.format import Case, ExchangeRequest, HttpRequest, WorldCall
+from daimon.core.evals.format import Case, ExchangeRequest, HttpRequest, Limits, WorldCall
 from daimon.core.evals.sandbox.runtime import EXEC_UID
-from daimon.core.evals.world.dispatch import FakeWorld, issue_world_token
+from daimon.core.evals.world.dispatch import FakeWorld, ItemNotRunningError, issue_world_token
 from daimon.core.evals.world.http_app import create_world_app
 from daimon.core.evals.world.model import HttpCall, ItemRef, WorldRequest
-from daimon.core.evals.world.relay import TargetRelay
+from daimon.core.evals.world.relay import TargetRelay, call_kind, refusal
 from daimon.core.evals.world.services.git import GitReply
 from daimon.core.evals.world.simulator import SimAnswer, SimContext, build_prompt, parse_answer
 from daimon.core.stores import eval_world, evals
@@ -32,7 +32,7 @@ from daimon.testing import eval_target
 from daimon.testing.eval_world import eval_case, make_running_item
 from daimon.testing.factories import make_tenant
 from pydantic import JsonValue, ValidationError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 class ScriptedSimulator:
@@ -353,10 +353,10 @@ async def test_relay_over_http_when_draft_then_cancel_then_confirms_are_refused_
     tenant = await make_tenant(db_session, platform="web")
     case = _target_case(u1={"profile": "alex"})
     item_id = await make_running_item(db_session, tenant.id, case)
-    config = EvalTarget(url=eval_target.URL, confirm=eval_target.CONFIRM_PATTERN,
+    config = EvalTarget(url=eval_target.URL, confirm=eval_target.CONFIRM_ARG,
                         profiles={"alex": {"headers": {"X-User": "alex"}}})  # fmt: skip
-    async with eval_target.serve_http() as client:
-        relay = TargetRelay(db_session_factory, {"records": config}, http=client)
+    async with eval_target.serve_http() as transport:
+        relay = TargetRelay(db_session_factory, {"records": config}, transport=transport)
         await relay.open(item_id, tenant.id, case, "draft_then_cancel", asyncio.Event())
         await _handshake(relay, item_id, "u1")
         listed = _reply_json(await relay.rpc(item_id, "records", "u1", _call(3, "list_records")))
@@ -434,3 +434,99 @@ async def test_relay_over_stdio_when_read_only_then_unannotated_reads_are_refuse
     async with db_session_factory() as session:
         reasons = [c.get("reason") for c in await eval_world.list_calls(session, item_id=item_id)]
     assert reasons[-2:] == ["read_only", "unlisted"], reasons
+
+
+def test_relay_policy_when_confirm_is_coerced_or_write_unannotated_then_refused() -> None:
+    safe: dict[str, Any] = {"destructiveHint": False}
+    for value in (True, "true", 1, "yes", "On"):
+        assert call_kind({"confirm": value}, safe, "confirm") == "confirm", value
+    for value in (False, None, 0, "", "false", "0", "No"):
+        assert call_kind({"confirm": value}, safe, "confirm") == "write", value
+    assert refusal("draft_then_cancel", "write", safe) is None, "a non-destructive draft runs"
+    assert refusal("draft_then_cancel", "write", None) == "destructive", "unannotated: destructive"
+    assert refusal("draft_then_cancel", "write", {"destructiveHint": True}) == "destructive"
+
+
+def _fake_target(seen: list[httpx.Request]) -> httpx.MockTransport:
+    """A target that sets a cookie on every reply, a new session per initialize, and answers
+    tools/list with HTML."""
+    sessions = iter(["s1", "s2", "s3"])
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        body = json.loads(request.content)
+        if body.get("method") == "tools/list":
+            return httpx.Response(200, text="<html>oops</html>",
+                                  headers={"content-type": "text/html"})  # fmt: skip
+        await asyncio.sleep(0.05)  # concurrent calls overlap
+        headers = {"set-cookie": "sid=alex; Path=/"}
+        if body.get("method") == "initialize":
+            headers["mcp-session-id"] = next(sessions)
+        reply = {"jsonrpc": "2.0", "id": body.get("id"), "result": {}}
+        return httpx.Response(200, json=reply, headers=headers)
+
+    return httpx.MockTransport(answer)
+
+
+async def test_relay_when_target_misbehaves_then_no_cookie_carries_and_all_is_logged(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="web")
+    case = _target_case(u1={"profile": "alex"}, u2={"profile": "sam"})
+    item_id = await make_running_item(db_session, tenant.id, case)
+    seen: list[httpx.Request] = []
+    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}, "sam": {}})
+    relay = TargetRelay(db_session_factory, {"records": config}, transport=_fake_target(seen))
+    await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
+    try:
+        await relay.rpc(item_id, "records", "u1", _rpc(1, "initialize", HELLO))
+        await relay.rpc(item_id, "records", "u1", _rpc(2, "ping"))
+        await relay.rpc(item_id, "records", "u2", _rpc(1, "initialize", HELLO))
+        listed = await relay.rpc(item_id, "records", "u1", _rpc(3, "tools/list"))
+        read = await relay.rpc(item_id, "records", "u1", _rpc(4, "resources/read", {"uri": "x"}))
+        await relay.rpc(item_id, "records", "u1", _rpc(5, "initialize", HELLO))
+    finally:
+        await relay.close(item_id)
+    assert not any("cookie" in r.headers for r in seen), "a target's cookie is never sent back"
+    assert [(r.method, r.headers.get("mcp-session-id")) for r in seen] == [
+        ("POST", None), ("POST", "s1"), ("POST", None), ("POST", "s1"), ("DELETE", "s1"),
+        ("POST", None), ("DELETE", "s2"), ("DELETE", "s3"),
+    ], "a second initialize ends the old session and starts a fresh one"  # fmt: skip
+    assert listed and "error" in listed and read and "error" in read, (listed, read)
+    with pytest.raises(ItemNotRunningError):
+        await relay.rpc(item_id, "records", "u1", _rpc(6, "ping"))
+    async with db_session_factory() as session:
+        logged = [WorldCall.model_validate(c) for c in
+                  await eval_world.list_calls(session, item_id=item_id)]  # fmt: skip
+    assert [(c.tool, c.reason, c.rpc and c.rpc.error) for c in logged][3:5] == [
+        ("tools/list", None, "ValidationError"),
+        ("resources/read", "method", "This run relays only tools, so this message was not sent."),
+    ], "a malformed reply and a refused method are both logged"  # fmt: skip
+
+
+async def test_relay_when_calls_race_for_the_last_slots_then_the_limit_holds(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    case = _target_case(u1={"profile": "alex"}).model_copy(
+        update={"limits": Limits(max_world_calls=3)}
+    )
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="web")
+        item_id = await make_running_item(session, tenant.id, case)
+    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}})
+    relay = TargetRelay(db_session_factory, {"records": config}, transport=_fake_target([]))
+    await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
+    try:
+        await relay.rpc(item_id, "records", "u1", _rpc(1, "initialize", HELLO))
+        await asyncio.gather(*(relay.rpc(item_id, "records", "u1", _rpc(n, "ping"))
+                               for n in range(2, 6)))  # fmt: skip
+    finally:
+        await relay.close(item_id)
+    async with db_session_factory() as session:
+        reasons = [c.get("reason") for c in await eval_world.list_calls(session, item_id=item_id)]
+    assert sorted(reasons, key=str) == [None, None, None, "max_world_calls", "max_world_calls"], (
+        reasons
+    )
