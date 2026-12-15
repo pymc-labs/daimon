@@ -10,18 +10,20 @@ mark fails CI, and the PR deletes the entry.
 from __future__ import annotations
 
 import time
-from typing import cast
+from typing import Literal, cast
 
 import pytest
 from daimon.core.turn import driver
 from daimon.core.turn import gemini as gemini_turn
 from daimon.core.turn.notices import render_termination_notice
 from daimon.core.turn.termination import TerminationReason
+from mux.contracts.usage import UsageObservation
+from mux.errors import ContinuityLost, HistoryNotFound
 from structlog.testing import capture_logs
 
 from .drive import Result
 from .registry import BACKENDS, Backend
-from .script import EARLIER, Conn, Script
+from .script import EARLIER, Conn, Script, piece
 
 
 @pytest.fixture(autouse=True)
@@ -164,6 +166,57 @@ async def test_status_read_fails_once_after_a_quiet_stream(
     script = Script(connections=[Conn(1, "hold")], status_failures=1)
     result = await completes(backend, monkeypatch, script)
     assert result.facts["status_failed"] == 1
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_a_status_read_denied_access_ends_the_turn(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch, status: Literal[401, 403]
+) -> None:
+    monkeypatch.setattr(gemini_turn.GeminiTurnIO, "idle_check_s", 0.025)
+    script = Script(connections=[Conn(1, "hold")], status_refusal=status, deadline_s=2)
+    result = await backend.run(monkeypatch, script)
+    assert result.state.termination == TerminationReason.UPSTREAM
+    assert result.facts["status_failed"] == 1
+    assert len(result.lifecycle.terminal_failures) == 1
+    assert not result.lifecycle.terminal_success
+    assert result.sends == 1
+
+
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+@pytest.mark.parametrize("status", [401, 403])
+async def test_metered_turn_retains_failure_when_usage_read_is_also_denied(
+    monkeypatch: pytest.MonkeyPatch, provider: str, status: Literal[401, 403]
+) -> None:
+    monkeypatch.setattr(gemini_turn.GeminiTurnIO, "idle_check_s", 0.025)
+    script = Script(
+        connections=[Conn(1, "hold")], status_refusal=status, metered=True, deadline_s=2
+    )
+    with capture_logs() as logs:
+        result = await BACKENDS[provider].run(monkeypatch, script)
+    assert result.state.termination == TerminationReason.UPSTREAM
+    assert len(result.lifecycle.terminal_failures) == 1
+    assert result.facts["status_failed"] == result.facts["usage_failed"] == 1
+    assert any(entry["event"] == "turn.usage_reconciliation_failed" for entry in logs)
+    recorded = cast(list[UsageObservation], result.facts["usage"])
+    assert recorded and not recorded[-1].final
+    if provider == "openai":
+        assert result.text() == piece(0)
+        assert recorded[-1].id == "openai:turn:root"
+        assert recorded[-1].completeness == "unknown"
+    else:
+        assert recorded[-1].input_tokens == 64
+
+
+@pytest.mark.parametrize(
+    "provider, error", [("openai", ContinuityLost), ("gemini", HistoryNotFound)]
+)
+async def test_missing_session_propagates_continuity_loss(
+    monkeypatch: pytest.MonkeyPatch, provider: str, error: type[Exception]
+) -> None:
+    monkeypatch.setattr(gemini_turn.GeminiTurnIO, "idle_check_s", 0.025)
+    script = Script(connections=[Conn(1, "hold")], status_refusal=404, deadline_s=2)
+    with pytest.raises(error):
+        await BACKENDS[provider].run(monkeypatch, script)
 
 
 async def test_replay_fails_once_on_reconnect(

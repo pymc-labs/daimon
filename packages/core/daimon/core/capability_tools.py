@@ -4,6 +4,36 @@ from __future__ import annotations
 
 from typing import Final
 
+from daimon.core.staged_tools.builtin_integrations import BUILTIN_INTEGRATION_TOOLS
+from daimon.core.staged_tools.github_user_access import GITHUB_USER_ACCESS_TOOLS
+from daimon.core.staged_tools.history_search import HISTORY_SEARCH_TOOLS
+from daimon.core.staged_tools.spaces import SPACES_TOOLS
+
+WORKFLOW_AUTHORING_TOOLS: Final = frozenset(
+    {
+        "list_workflows",
+        "get_workflow",
+        "create_workflow",
+        "edit_workflow_draft",
+        "validate_workflow",
+        "publish_workflow",
+        "run_workflow",
+        "list_workflow_runs",
+        "get_workflow_run",
+        "cancel_workflow_run",
+        "retry_workflow_run",
+        "fork_workflow_run",
+        "set_workflow_paused",
+        "clear_workflow_state",
+    }
+)
+"""What a person's chat uses to build and run workflows; a workflow step never calls them."""
+
+WORKFLOW_STEP_TOOLS: Final = frozenset(
+    {"complete_step", "fail_step", "finish_early", "step_context", "ask_human"}
+)
+"""What a running workflow step's agent finishes its step with."""
+
 CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     "evals": frozenset(
         {
@@ -57,6 +87,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "report_routine_problem",
         }
     ),
+    "workflows": WORKFLOW_AUTHORING_TOOLS | WORKFLOW_STEP_TOOLS,
     "long_jobs": frozenset({"start_long_job", "get_long_job", "list_long_jobs", "cancel_long_job"}),
     "compute": frozenset(
         {
@@ -85,6 +116,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     "report_publish": frozenset({"publish_report", "delete_report"}),
     "secret_sharing": frozenset({"share_secret_with"}),
     "media": frozenset({"fetch_youtube_transcript"}),
+    "history_search": HISTORY_SEARCH_TOOLS,
     "microsoft_365": frozenset(
         {
             "connect_microsoft",
@@ -94,6 +126,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "microsoft_send",
         }
     ),
+    "builtin_integrations": BUILTIN_INTEGRATION_TOOLS,
     "github": frozenset(
         {
             "github_connect",
@@ -103,11 +136,16 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "set_working_repo",
         }
     ),
+    "github_user_access": GITHUB_USER_ACCESS_TOOLS,
+    "spaces": SPACES_TOOLS,
     "lead_intake": frozenset(
         {
             "lead_intake_submit",
             "lead_intake_resume",
             "lead_intake_read_source",
+            "lead_intake_decide",
+            "lead_intake_research_subject",
+            "lead_intake_set_research",
             "lead_intake_resolve",
             "lead_intake_get",
             "lead_intake_list",
@@ -116,6 +154,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     ),
 }
 """Feature key to the tools it switches. Every one binds to the session, so a tier's Off takes
-the tools from the next message on; a test keeps these names equal to what the server registers."""
+the tools from the next message on; a test keeps these names equal to what the server registers.
+A staged switch's tools are named in its own module under `daimon.core.staged_tools`."""
 
 CAPABILITY_KEYS: Final[tuple[str, ...]] = tuple(CAPABILITY_TOOLS)

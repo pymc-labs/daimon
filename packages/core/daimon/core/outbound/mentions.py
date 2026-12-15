@@ -25,6 +25,8 @@ _TEAMS_AT = re.compile(r"<at[^>]*>(.*?)</at>", re.IGNORECASE | re.DOTALL)
 # Discord pings these from plain text; the zero-width space keeps the words readable.
 _DISCORD_BROADCAST = re.compile(r"@(everyone|here)\b")
 _LINK = re.compile(r"https?://\S+|<[^>\s]*>")
+# The line `attribution_line` makes.
+_FOOTER = re.compile(r'(?:-# )?(?:requested by [^\n]+|from the (?:routine|workflow) "[^\n]*")')
 
 
 # The people a Discord send may ping, set once a post is rendered: the
@@ -77,23 +79,77 @@ def untag(text: str, platform: Platform, skip: frozenset[str], names: Mapping[st
     return pattern.sub(plain, text)
 
 
+_MARKDOWN_CONTROL_CHARS = "\\*_~`|>#-[]()"
+_ZERO_WIDTH_SPACE = "​"
+
+
+def escape_discord_markup(text: str) -> str:
+    """Backslash-escape Discord markdown control characters and neutralize
+    mass mentions (`@everyone`, `@here`, `<@id>`, `<@&role_id>`) with a
+    zero-width space inserted right after the `@`.
+
+    Mass-mention neutralization runs before markdown escaping so the `<@`
+    prefix `<@&role_id>` also starts with is matched exactly once, regardless
+    of how many of `*_~`|>#-[]()` the surrounding text also contains.
+    """
+    neutralized = text.replace("@everyone", f"@{_ZERO_WIDTH_SPACE}everyone")
+    neutralized = neutralized.replace("@here", f"@{_ZERO_WIDTH_SPACE}here")
+    neutralized = neutralized.replace("<@", f"<@{_ZERO_WIDTH_SPACE}")
+
+    escaped_chars: list[str] = []
+    for char in neutralized:
+        if char in _MARKDOWN_CONTROL_CHARS:
+            escaped_chars.append(f"\\{char}")
+        else:
+            escaped_chars.append(char)
+    return "".join(escaped_chars)
+
+
 def attribution_line(
     platform: Platform,
     *,
     requester_id: str | None = None,
     requester_name: str | None = None,
     routine_name: str | None = None,
+    workflow_name: str | None = None,
 ) -> str | None:
-    """The last line of a tool or routine post: who asked for it, without a ping."""
+    """The last line of a tool, routine or workflow post: who asked for it, without a ping.
+
+    A known name is plain text on every platform, so the line reads the same in every app,
+    bot and stored copy; a mention with no ping carries no name for those to show. Only a
+    Discord requester Daimon has no name for is tagged, which pings nobody either."""
+    if requester_name and platform == "discord":
+        # A name people chose is shown as they wrote it, never as markup or a mention.
+        return f"-# requested by {escape_discord_markup(requester_name)}"
+    if requester_name:
+        return f"requested by {requester_name}"
     if platform == "discord" and requester_id:
         return f"-# requested by <@{requester_id}>"
-    if requester_name:
-        prefix = "-# " if platform == "discord" else ""
-        return f"{prefix}requested by {requester_name}"
     if routine_name:
         prefix = "-# " if platform == "discord" else ""
         return f'{prefix}from the routine "{routine_name}"'
+    if workflow_name:
+        prefix = "-# " if platform == "discord" else ""
+        return f'{prefix}from the workflow "{workflow_name}"'
     return None
+
+
+def peel_footer(text: str) -> tuple[str, str, str] | None:
+    """``(body, separator, footer)`` when ``text`` ends with an attribution line, else None."""
+    head, newline, last = text.rpartition("\n")
+    if not newline or not _FOOTER.fullmatch(last):
+        return None
+    body = head.rstrip("\n")
+    return body, "\n" + head[len(body) :], last
+
+
+def before_footer(text: str, note: str) -> str:
+    """``text`` with ``note`` added to its words, so a footer stays its last line."""
+    peeled = peel_footer(text)
+    if peeled is None:
+        return text + note
+    body, sep, footer = peeled
+    return f"{body}{note}{sep}{footer}"
 
 
 def render_post(

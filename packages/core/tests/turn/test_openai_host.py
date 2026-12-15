@@ -854,7 +854,7 @@ class LateTurn:
         _, self.wire, self.store, self.observations, _ = composed
         self.prepared, self._recorder, self._reads = prepared, recorder, 0
 
-    async def read(self) -> UsageObservation:
+    async def read(self, *, retained: bool = False) -> UsageObservation:
         """The root turn's observation as a turn in progress reads it."""
         self._reads += 1
         binding = await self.store.get_binding(SLOT)
@@ -862,7 +862,8 @@ class LateTurn:
 
         async def reading():
             driver = cast(OpenAIDriver, self.prepared.backend)
-            (value,) = await driver.usage.reconcile_turn(SCOPE, self.prepared.session_ref, "root")
+            read = driver.usage.retained_turn if retained else driver.usage.reconcile_turn
+            (value,) = await read(SCOPE, self.prepared.session_ref, "root")
             return value
 
         with active.activate():
@@ -903,7 +904,8 @@ async def _late_turn(composed, late, *, serve=None, **changes) -> AsyncIterator[
         yield LateTurn(composed, prepared, recorder)
 
 
-async def test_an_unknown_turn_is_reread_after_it_and_recorded_measured(composed):
+@pytest.mark.parametrize("retained", [False, True], ids=["null", "refused"])
+async def test_an_unknown_turn_is_reread_after_it_and_recorded_measured(composed, retained):
     """The recorder never waits on late usage; the deferred re-read records the priced revision."""
     wire = composed[1]
     gate = asyncio.Event()
@@ -914,7 +916,7 @@ async def test_an_unknown_turn_is_reread_after_it_and_recorded_measured(composed
     late = LateUsage(delays_s=(1.0, 2.0), sleep=held)
     async with _late_turn(composed, late) as turn:
         wire.turns = [_root(None)]
-        unknown = await turn.read()
+        unknown = await turn.read(retained=retained)
         assert unknown.completeness == "unknown", unknown
         await turn.record(unknown)
         assert len(turn.observations) == 1, "the recorder returns before any re-read"

@@ -81,6 +81,19 @@ def test_cost_footer_must_be_on_last_answer_not_a_file_only_post() -> None:
         ).status
         == "PASS"
     )
+    # The plain summary line under the last chunk is the footer; one on an earlier
+    # chunk is not, and a "-# " line without a time is not a summary.
+    summary = "\n-# Ada\u2003\u200312s\u2003\u2003$0.012 used\u2003\u2003$9.988 left"
+    plain: list[Message] = [
+        {"id": "1", "content": "First chunk"},
+        {"id": "2", "content": "Last chunk" + summary},
+    ]
+    assert check("footer_on_last_message", plain).status == "PASS"
+    plain[0]["content"] = "First chunk" + summary
+    plain[1]["content"] = "Last chunk"
+    assert check("footer_on_last_message", plain).status == "FAIL"
+    plain[1]["content"] = "Last chunk\n-# $0.012 used"
+    assert check("footer_on_last_message", plain[1:]).status == "FAIL"
 
 
 def test_filtered_attachment_counts_do_not_count_unmatched_files() -> None:

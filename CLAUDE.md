@@ -102,7 +102,8 @@ Errors and notices are never hardcoded text in or beside the agent's reply:
 - A failure while a turn runs goes to the agent (`daimon.core.turn.agent_notices`,
   the turn controls), which decides whether and how to tell the person.
 - A failure that stops or prevents a turn, or happens with no turn running, is
-  the platform's error card (Discord embed, Slack blocks, Teams card), never plain text.
+  the platform's error card (a Discord card, or the stopped turn's own status
+  message; Slack blocks; a Teams card), never plain text beside the reply.
 - Any other message of Daimon's own (a confirmation, information, a pointer) is a
   neutral card. News the agent carries on from, like a hand-over, goes to the agent.
 
@@ -181,6 +182,8 @@ per-feature table, next to its closest sibling, never at the end.
 Anything a user can notice gets a fragment: `changes/<topic>.md` with one
 `- **Bold lead.**` paragraph in the style of `CHANGELOG.md`. Never edit
 `CHANGELOG.md` in a change; `scripts/changelog.py fold` moves fragments into it.
+The one exception is a release cut, the change that sets a new version in
+`pyproject.toml`: it names the section and writes the upgrade notes.
 
 ## Documentation
 
@@ -236,6 +239,7 @@ docstrings and comments; history goes in a changelog fragment and the PR.
 | model backends, OpenAI, Gemini | `docs/providers.md` |
 | self-hosted harness | `docs/self-hosted-harness.md` |
 | upgrades, backups, logs, audit | `docs/operations.md` |
+| operator tokens, their scopes and renewal | `docs/operator-tokens.md` |
 | Slack, Teams, GitHub, MCP servers, plugin | the page under Connect |
 | `defaults/` and seeded agents | `docs/defaults.md`, `defaults/README.md` |
 | scheduler and routines | `docs/routines.md` |

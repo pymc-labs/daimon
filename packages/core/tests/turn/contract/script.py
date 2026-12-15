@@ -53,6 +53,10 @@ class Script:
     stamps: Stamps = "exact"
     status_failures: int = 0
     """Status reads that fail with a transient error before one succeeds."""
+    status_refusal: Literal[401, 403, 404] | None = None
+    """Access denied on a status read after the stream falls quiet."""
+    metered: bool = False
+    """Record native usage. Lost access also refuses the final usage read."""
     replay_failures: int = 0
     """History reads (the reconnect replay) that fail before one succeeds."""
     stuck: bool = False

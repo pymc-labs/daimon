@@ -31,7 +31,11 @@ Then check these:
   [agent identity](agent-identity.md) before enabling
   [`DAIMON_AGENT_IDENTITY__ENABLED`](configuration.md#daimon_agent_identity__enabled).
 
-Postgres backups and upgrades are in [operations](operations.md).
+Check `docker compose ps` after startup. Discord, Slack, Teams and the scheduler
+report healthy when their local HTTP listeners respond. Check the service logs
+for sign-in or connection failures even when the listener is healthy.
+
+See [operations](operations.md) for Postgres backups and upgrades.
 
 ## Run a published image
 
@@ -43,17 +47,17 @@ Compose reads automatically:
 ```yaml
 services:
   init:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   mcp:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   discord:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   slack:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   teams:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   scheduler:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
 ```
 
 <!-- knowledge: web -->
@@ -62,7 +66,7 @@ The `web` service runs the same image:
 ```yaml
 services:
   web:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
 ```
 <!-- /knowledge -->
 
@@ -77,7 +81,7 @@ profile commands. It rebuilds from your working tree under the same tag and
 discards the pulled image.
 
 The image ships code only. `init` seeds `defaults/` from your checkout, so
-check out the matching tag first (`git checkout v0.2.0`). To upgrade, check out
+check out the matching tag first (`git checkout v0.3.0`). To upgrade, check out
 the next tag, edit the override and run the two commands again.
 
 ## Start Slack and Teams
@@ -91,6 +95,48 @@ docker compose --profile teams up -d
 
 Add `--build` to either command only if you build from source. See
 [Slack](slack.md) and [Microsoft Teams](teams.md).
+
+## Copy Discord chat for history search
+
+The `history_sync` service copies Discord chat into Daimon's own history store. It copies a
+server only while Spaces or the history search is Report only or On for it. Nobody can
+search the copy yet.
+
+It copies text and announcement rooms the bot can read, with their active public threads
+and forum posts. It skips private threads, voice rooms and rooms the access policy leaves
+out. Each pass goes on from where the last one stopped.
+
+1. As a database admin, create the store's roles. Each login needs a connection limit:
+
+   ```sql
+   CREATE ROLE definer NOLOGIN NOINHERIT;
+   CREATE ROLE sync_writer LOGIN NOINHERIT CONNECTION LIMIT 5 PASSWORD '<password>';
+   CREATE ROLE reader LOGIN NOINHERIT CONNECTION LIMIT 10 PASSWORD '<password>';
+   CREATE ROLE replayer LOGIN NOINHERIT CONNECTION LIMIT 2 PASSWORD '<password>';
+   ```
+
+2. As the login that runs migrations, hand the store to them. It lists anything it could
+   not set, with the statement to run:
+
+   ```bash
+   docker compose exec postgres psql -U daimon -d daimon -c 'SELECT history.settle();'
+   ```
+
+3. Set [`DAIMON_HISTORY_SYNC__DATABASE_URL`](configuration.md#daimon_history_sync__database_url)
+   in `.env` to the `sync_writer` login, for example
+   `postgresql+asyncpg://sync_writer:<password>@postgres:5432/daimon`.
+4. Start the service:
+
+   ```bash
+   docker compose --profile history up -d
+   ```
+
+Without that setting the service logs `history_sync.off` and copies nothing. The pass
+limits are
+[`DAIMON_HISTORY_SYNC__ROOM_PAGES_PER_PASS`](configuration.md#daimon_history_sync__room_pages_per_pass)
+and
+[`DAIMON_HISTORY_SYNC__WORKSPACE_PAGES_PER_PASS`](configuration.md#daimon_history_sync__workspace_pages_per_pass).
+Without Docker, run `uv run python -m daimon.adapters.history_sync`.
 
 ## Run the processes by hand
 
@@ -134,6 +180,7 @@ Each of these is off until you set it up:
 | Context providers | a binding per tenant and an HTTPS provider | [Context providers](context-providers.md) |
 | Lead intake | `daimon leads configure` and the encryption keys above | [Lead intake](lead-intake.md) |
 | Cold Discord DMs | a DM agent named per server | [Direct messages](direct-messages.md) |
+| Discord history copy | the `history_sync` service and its own database login | [Copy Discord chat](#copy-discord-chat-for-history-search) |
 
 Discord role and membership checks run in the scheduler, MCP service and web
 app as well as the Discord service. Set `DAIMON_DISCORD__BOT_TOKEN` on all four

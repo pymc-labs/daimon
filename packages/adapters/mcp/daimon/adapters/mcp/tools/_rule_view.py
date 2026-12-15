@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.core.access_policy import (
     OPEN_ACCESS_POLICY,
     TenantAccessPolicy,
@@ -137,7 +138,7 @@ async def load_policy_or_refuse(runtime: McpRuntime, tenant_id: uuid.UUID) -> Te
         async with runtime.session_factory() as session:
             return await load_access_policy(session, tenant_id=tenant_id)
     except AccessPolicyUnreadable as exc:
-        raise ToolError(_UNREADABLE_MSG) from exc
+        raise ToolFailedForNow(_UNREADABLE_MSG) from exc
 
 
 async def load_caller_view(

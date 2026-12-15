@@ -12,6 +12,7 @@ from typing import Annotated
 from daimon.adapters.web.cookies import session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.config import WebModuleKey
+from daimon.core.features.snapshot import FeaturePlace, place_feature
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_invites as invites_store
@@ -176,6 +177,20 @@ async def _caller(
             enabled: list[WebModuleKey] = [
                 m for m in runtime.web.modules if m not in chosen.modules_off
             ]
+            # The evals pages follow the Evals feature too, so a listed module stays hidden
+            # while evals is off.
+            if (
+                "evals" in enabled
+                and not (
+                    await place_feature(
+                        runtime.sessionmaker,
+                        runtime.settings,
+                        FeaturePlace(person.tenant_id, "web"),
+                        "evals",
+                    )
+                ).on
+            ):
+                enabled.remove("evals")
             modules = tuple(modules_for(role, enabled))
             return WebCaller(
                 session=live,

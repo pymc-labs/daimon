@@ -14,7 +14,7 @@ from mux.contracts.ids import Provider
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .discord import GUILD, PERSON, Discord
+from .discord import GUILD, PERSON, Discord, answer_of
 from .world import world
 
 MCP = McpSettings(
@@ -53,10 +53,10 @@ async def test_the_seeded_agent_replies_on_a_keyless_install(
             w.script.add(Turn("Hello."))
             w.script.add(Turn("Still here."))
             first = await d.say("hello")
-            assert "Hello." in first[-1], f"the seeded agent replies: {first}"
+            assert "Hello." in answer_of(first), f"the seeded agent replies: {first}"
             thread = d.thread_of_last_reply()
             again = await d.say("are you there?", thread=thread)
-            assert "Still here." in again[-1], f"the next turn replies too: {again}"
+            assert "Still here." in answer_of(again), f"the next turn replies too: {again}"
         fake = w.openai if provider == "openai" else w.gemini
         assert len(fake.reported) == 3, (
             f"the title and both turns ran on {provider}: {fake.reported}"

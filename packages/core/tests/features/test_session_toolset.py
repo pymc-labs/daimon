@@ -20,6 +20,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.errors import StaleChannelValue
+from daimon.core.features import tool_gate
 from daimon.core.features.model_input import (
     DEFAULT_TOOLSET,
     SessionToolset,
@@ -111,7 +112,9 @@ def _dicts(tools: Any) -> list[Any]:
 
 
 #: The capabilities Off until a server admin turns them on, which a web place offers.
-_OFF_BY_DEFAULT = ("compute", "evals", "long_jobs")
+_STAGED = ("history_search", "builtin_integrations", "github_user_access", "spaces")
+"""The staged switches: Off, Report only, On."""
+_OFF_BY_DEFAULT = ("compute", "evals", "long_jobs", *_STAGED)
 
 
 def _snapshot(*, plain: bool = False, **values: str) -> FeatureSnapshot:
@@ -289,6 +292,22 @@ def test_a_capability_off_at_the_deployment_hides_its_tools_too() -> None:
     features = {**base.features, "lead_intake": ResolvedFeature("lead_intake", "off", "deployment")}
     toolset = agent_toolset(FeatureSnapshot(base.place, 1, features), _agent())
     assert toolset.hidden_daimon_tools == CAPABILITY_TOOLS["lead_intake"]
+
+
+def test_a_staged_switch_offers_its_tools_only_at_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Off and Report only hide a staged switch's tools from the session; only On offers them.
+    Later tools join through their switch's own module, so the rule is checked with one added."""
+    staged = tuple(key for key in CAPABILITY_KEYS if "shadow" in FEATURES[key].values)
+    assert staged == _STAGED, "every staged switch is a capability with Report only"
+    for key in staged:
+        assert FEATURES[key].default == "off", f"{key} is Off until a server admin turns it on"
+        monkeypatch.setitem(tool_gate._TOOLS, key, frozenset({f"{key}_tool"}))  # pyright: ignore[reportPrivateUsage]
+    for value, hidden in (("off", True), ("shadow", True), ("on", False)):
+        for key in staged:
+            toolset = agent_toolset(_snapshot(**{key: value}), _agent())
+            assert (f"{key}_tool" in toolset.hidden_daimon_tools) is hidden, (key, value)
+    plain = agent_toolset(_snapshot(plain=True), _agent())
+    assert {f"{key}_tool" for key in staged} <= plain.hidden_daimon_tools, "hidden by default"
 
 
 def test_a_capability_without_setup_is_unavailable_with_a_reason() -> None:

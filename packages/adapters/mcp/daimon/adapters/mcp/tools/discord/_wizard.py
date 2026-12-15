@@ -69,11 +69,6 @@ from fastmcp.exceptions import ToolError
 
 logger = logging.getLogger(__name__)
 
-_ACCENT_COLOURS: dict[str, int] = {
-    "blurple": 0x5865F2,
-    "green": 0x57F287,
-}
-
 _BUTTON_STYLES: dict[str, discord.ButtonStyle] = {
     "primary": discord.ButtonStyle.primary,
     "secondary": discord.ButtonStyle.secondary,
@@ -103,9 +98,8 @@ def build_wizard_view(
     neither resolves -- this is how a later step's already-uploaded image
     rides the first post's attachment set without being displayed on it.
     """
-    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
-        accent_colour=_ACCENT_COLOURS[screen.accent]
-    )
+    # No accent: a Daimon card has no stripe; the head text says "Submitted".
+    container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container()
     container.add_item(discord.ui.TextDisplay(screen.head_text))
     container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 

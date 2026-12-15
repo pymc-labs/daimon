@@ -65,9 +65,8 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("host_call_cards", "executing_agent_id"),
         ("host_call_cards", "executing_ma_agent_id"),
         ("long_job_policy", "agent_id"),
-        # Monitoring follows the agent (feature_values moves), so its kept history and
-        # the "told they are monitored" notices must too, or admins lose the past and
-        # people are told again.
+        # Monitoring follows the agent (feature_values moves), so its kept history must
+        # too, or admins lose the past.
         ("monitored_events", "agent_id"),
         ("ops_events", "agent_id"),
         ("mcp_oauth_flows", "agent_id"),
@@ -76,6 +75,12 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("routines", "agent_id"),
         # A pending reveal rechecks Secret sharing for the share's agent.
         ("secret_shares", "agent_id"),
+        # The agent whose rows a Space took over, and the listing it was prepared from.
+        # Moved first (`_space_tables_first`), so a row the move re-keys finds its Space.
+        ("space_agents", "agent_uuid"),
+        ("space_agents", "ma_agent_id"),
+        ("space_move_agents", "agent_uuid"),
+        ("space_move_agents", "ma_agent_id"),
         ("spend_allowances", "agent_id"),
         ("task_continuations", "target_ma_agent_id"),
         ("tenant_github_repos", "scope_agent_id"),
@@ -96,6 +101,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
 KEPT: Final[dict[tuple[str, str], str]] = {
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",
+    ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",
     ("selfhosted_agent_versions", "agent_id"): "the Daimon record's own history",
     ("agent_drafts", "agent_id"): "drafts were made against the old version",
     ("thread_model_consents", "agent_id"): "consent covered the old revision; dropped at the move",
@@ -103,6 +109,11 @@ KEPT: Final[dict[tuple[str, str], str]] = {
     ("long_job_policy_history", "agent_id"): "history",
     ("long_job", "agent_id"): "history; running jobs block the move",
     ("turn_outcomes", "agent_id"): "history",
+    (
+        "workflow_lanes",
+        "agent_id",
+    ): "the agent a run started on; the run finishes there",
+    ("workflow_versions", "agent_tools"): "keyed by agent name",
     ("security_audit_events", "agent_id"): "audit trail",
     ("neutral_agent_revisions", "agent"): "per-account native catalog, keyed by name",
     ("channel_config_revision", "agent_backend_ref"): "a kept revision re-resolves by name",
@@ -125,6 +136,12 @@ _NOT_ID_COLUMNS: Final = frozenset(
         ("usage_reconcile_progress", "agent_chat_account_id"),
     }
 )
+
+
+def _space_tables_first(column: tuple[str, str]) -> tuple[bool, tuple[str, str]]:
+    """The Space tables move before the rows they key: a Space-keyed table's trigger finds a
+    re-keyed row's Space by its new agent, and finds none if the Space still names the old."""
+    return (not column[0].startswith("space_"), column)
 
 
 def agent_id_columns() -> set[tuple[str, str]]:
@@ -163,7 +180,7 @@ async def rekey_agent(
         spellings=(old_id, str(old_uuid)),
         renamed=lambda agent_id: new_id if agent_id == old_id else str(new_uuid),
     )
-    for table_name, column_name in sorted(REKEYED):
+    for table_name, column_name in sorted(REKEYED, key=_space_tables_first):
         table: Table = Base.metadata.tables[table_name]
         column = table.c[column_name]
         if _is_uuid(column):

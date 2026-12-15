@@ -647,6 +647,29 @@ async def _advance(
         )
 
 
+async def _session_is_gone(deps: TurnDeps, row: ThreadSessionRow) -> bool:
+    """Whether `row`'s session itself is gone, after a refresh of it hit a 404.
+
+    A refresh 404s for a missing vault as well as a missing session. Only a gone
+    session is the turn's dead-session recovery to replace; a live one whose
+    vault went missing keeps the refresh's own error.
+    """
+    try:
+        await retrieve_session_record(
+            deps.anthropic,
+            row.ma_session_id,
+            scope=session_scope(
+                tenant_id=row.tenant_id,
+                account_id=row.account_id,
+                call_site="session_preparation:session_is_gone",
+            ),
+        )
+    except anthropic_pkg.NotFoundError:
+        log.info("session_preparation.session_gone", session_id=row.ma_session_id)
+        return True
+    return False
+
+
 async def prepare_session_for_turn(
     deps: TurnDeps,
     admission: Admission,
@@ -1287,7 +1310,13 @@ async def _prepare_session_for_turn_locked(
             # finished its decision; do not keep a pooled connection checked
             # out for that network round trip on every compatible turn.
             await db.commit()
-            await run_ops()
+            try:
+                await run_ops()
+            except anthropic_pkg.NotFoundError:
+                if not await _session_is_gone(deps, row):
+                    raise
+                # Bound like a row that recorded nothing: the turn's recovery replaces it.
+                return await on_current(CONTINUED, recorded.pricing_id)
             async with deps.sessionmaker() as check:
                 current_row = await ops.read_live_row(
                     check,
@@ -1325,9 +1354,17 @@ async def _prepare_session_for_turn_locked(
             # The old `.env` is gone: record that, so the next bind's decision
             # is an add rather than another delete-then-add.
             await _persist_refresh(deps.sessionmaker, id=row.id, snapshot=error.snapshot)
+            if isinstance(error.__cause__, anthropic_pkg.NotFoundError) and await _session_is_gone(
+                deps, row
+            ):
+                return await on_current(CONTINUED, error.snapshot.pricing_id, error.snapshot)
             log.warning("session_preparation.env_refresh_failed", session_id=row.ma_session_id)
             return PreparationFailure(reasons=decision.reasons, stage="update", retry_after=moment)
         except (anthropic_pkg.APIError, DaimonError) as error:
+            # A session that is gone cannot be updated, and needs no update: the
+            # turn's recovery replaces it with one built from the current configuration.
+            if isinstance(error, anthropic_pkg.NotFoundError) and await _session_is_gone(deps, row):
+                return await on_current(CONTINUED, recorded.pricing_id)
             log.warning(
                 "session_preparation.update_failed",
                 session_id=row.ma_session_id,

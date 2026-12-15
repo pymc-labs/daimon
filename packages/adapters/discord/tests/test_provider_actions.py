@@ -13,6 +13,7 @@ import discord
 import mux.profiles as profiles
 import pytest
 from daimon.adapters.discord import provider_actions as actions
+from daimon.core.discord_card import component_text
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.provider_actions import (
     BrowserAuthentication,
@@ -94,11 +95,11 @@ class Response:
         self.messages: list[str] = []
         self.deferred = 0
 
-    async def send_message(self, *, embed: discord.Embed, **kwargs: object) -> None:
+    async def send_message(self, *, view: discord.ui.LayoutView, **kwargs: object) -> None:
         assert kwargs["ephemeral"] is True
         mentions = cast(discord.AllowedMentions, kwargs["allowed_mentions"])
         assert mentions.to_dict() == {"parse": []}
-        self.messages.append(str(embed.description))
+        self.messages.append("\n".join(component_text(view.to_components())))
 
     async def defer(self) -> None:
         self.deferred += 1

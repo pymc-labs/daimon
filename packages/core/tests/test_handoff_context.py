@@ -522,3 +522,51 @@ def test_lost_workspace_framing_says_so_when_not_even_the_log_could_be_read() ->
     )
     assert "<previous_session>" not in text, "no transcript means no promise of one"
     assert framing.user_prefix == "", "and nothing to prefix the reseeded message with"
+
+
+def test_select_recent_turns_strips_leading_and_trailing_turn_context() -> None:
+    """Stored chat tail contracts and leading non-chat turn_context blocks do not leak
+    into <previous_session> transcripts on replacement or handoff."""
+    chat_user = (
+        "<user_query>Summarize the migration plan.</user_query>\n\n"
+        '<turn_context origin="chat">\n'
+        "<reply_contract>\nLead with the answer.\n</reply_contract>\n"
+        "</turn_context>"
+    )
+    routine_user = (
+        '<turn_context origin="routine">\n'
+        "This is an unattended routine.\n"
+        "</turn_context>\n\n"
+        "<user_query>Run the daily check.</user_query>"
+    )
+    events: list[BetaManagedAgentsSessionEvent] = [
+        BetaManagedAgentsUserMessageEvent(
+            id="evt_u1",
+            type="user.message",
+            content=[BetaManagedAgentsTextBlock(type="text", text=chat_user)],
+            processed_at=PROCESSED_AT,
+        ),
+        BetaManagedAgentsAgentMessageEvent(
+            id="evt_a1",
+            type="agent.message",
+            content=[BetaManagedAgentsTextBlock(type="text", text="Migration runs in two phases.")],
+            processed_at=PROCESSED_AT,
+        ),
+        BetaManagedAgentsUserMessageEvent(
+            id="evt_u2",
+            type="user.message",
+            content=[BetaManagedAgentsTextBlock(type="text", text=routine_user)],
+            processed_at=PROCESSED_AT,
+        ),
+    ]
+
+    turns = select_recent_turns(events)
+    assert [t.text for t in turns] == [
+        "<user_query>Summarize the migration plan.</user_query>",
+        "Migration runs in two phases.",
+        "<user_query>Run the daily check.</user_query>",
+    ]
+    rendered = render_previous_session(turns, from_agent_name="assistant")
+    assert "reply_contract" not in rendered
+    assert "turn_context" not in rendered
+    assert "Summarize the migration plan." in rendered

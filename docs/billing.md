@@ -255,7 +255,7 @@ To list measured turns, without prompts or answers:
 daimon usage turns <tenant-uuid> --days 7 --json
 ```
 
-Add `--channel <channel-id>` or `--origin routine` to filter, or `--summary`
+Add `--channel <channel-id>` or `--origin workflow` to filter, or `--summary`
 to group by platform, channel and origin. It reads the local database and is
 telemetry, not an accounting source. The ledger is authoritative for charges.
 

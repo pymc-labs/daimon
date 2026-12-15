@@ -51,6 +51,7 @@ from daimon.core.stores.host_call_cards import get_card
 from daimon.core.stores.reach_tallies import lock_tally, save_tally
 from daimon.core.stores.routines import get_routine
 from daimon.core.turn_origin import origin_place
+from daimon.core.workflows.place import bound_step
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -228,6 +229,21 @@ async def turn_scope(runtime: McpRuntime, auth: AuthIdentity) -> TurnScope:
             requester_id=routine.created_by_user_id if routine else None,
             routine_name=(routine.name or routine.agent_name) if routine else None,
         )
+    if auth.workflow_run_id is not None:
+        async with runtime.session_factory() as session:
+            step = await bound_step(
+                session,
+                tenant_id=auth.tenant_id,
+                run_id=auth.workflow_run_id,
+                execution_id=auth.execution_id,
+            )
+        return TurnScope(
+            key=f"workflow:{auth.execution_id or auth.workflow_run_id}",
+            kind="unattended",
+            own_places=frozenset(),
+            requester_id=step.subject.created_by_user_id if step else None,
+            routine_name=step.workflow.name if step else None,
+        )
     if auth.chat_session_id is not None:
         running = await list_running_origins(runtime, auth)
         origin = _own_origin(running, auth.chat_session_id)
@@ -294,13 +310,10 @@ async def _slack_user_name(runtime: McpRuntime, team_id: str, user_id: str) -> s
 
 
 async def _requester_name(
-    runtime: McpRuntime, auth: AuthIdentity, place: str, user_id: str
+    runtime: McpRuntime, auth: AuthIdentity, place: str, user_id: str, *, fallback: str | None
 ) -> str | None:
-    """A display name for Slack and Teams, which have no mention that does not ping.
-
-    The live lookup first, then the name Daimon stored, then "someone": the line
-    saying who asked is never dropped.
-    """
+    """The requester's display name: the live lookup on Slack and Teams first, then the
+    name Daimon stored, then `fallback` ("someone" where nothing else would name them)."""
     name: str | None = None
     if auth.platform == "slack" and auth.external_id:
         name = await _slack_user_name(runtime, auth.external_id, user_id)
@@ -323,7 +336,7 @@ async def _requester_name(
     except Exception:  # named boundary: a missing name never stops the post
         log.warning("outbound.requester_name_lookup_failed", exc_info=True)
         stored = {}
-    return stored.get(user_id) or "someone"
+    return stored.get(user_id) or fallback
 
 
 async def _opt_outs(
@@ -447,17 +460,22 @@ async def prepare_posts(
 async def _attribution(
     runtime: McpRuntime, auth: AuthIdentity, scope: TurnScope, place: str, skip: frozenset[str]
 ) -> str | None:
-    """The "requested by" line: a Discord requester is tagged without a ping unless they
-    opted out; everyone else, web and agent chat included, by plain name, never dropped."""
+    """The "requested by" line names the requester as plain text, web and agent chat
+    included, and is never dropped. Only a Discord requester Daimon has no name for, who
+    has not opted out of tags, is tagged instead, which pings nobody."""
     platform = _platform(auth)
     requester = scope.requester_id
-    tag = auth.platform == "discord" and requester is not None and requester not in skip
+    taggable = auth.platform == "discord" and requester is not None and requester not in skip
     requester_name = (
-        await _requester_name(runtime, auth, place, requester) if requester and not tag else None
+        await _requester_name(
+            runtime, auth, place, requester, fallback=None if taggable else "someone"
+        )
+        if requester
+        else None
     )
     return attribution_line(
         platform,
-        requester_id=requester if tag else None,
+        requester_id=requester if taggable else None,
         requester_name=requester_name,
         routine_name=scope.routine_name,
     )

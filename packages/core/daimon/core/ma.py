@@ -29,6 +29,7 @@ from anthropic.types.beta.sessions import (
     BetaManagedAgentsSessionStatusIdleEvent,
 )
 from daimon.core.errors import DaimonError
+from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import (
     delete_skill,
@@ -424,6 +425,7 @@ async def delete_sessions_for_account(
     pending_session_ids: set[str] | None = None,
     on_discovered: Callable[[set[str]], Awaitable[None]] | None = None,
     on_deleted: Callable[[str], Awaitable[None]] | None = None,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> SessionDeletionReport:
     """Hard-delete every MA session tagged for `account_id` under `tenant_id`.
 
@@ -432,48 +434,68 @@ async def delete_sessions_for_account(
     metadata[MA_METADATA_KEY_ACCOUNT] == str(account_id). Best-effort:
     per-session failures are counted, not raised. 404 = already gone
     (idempotent), counted as deleted.
+
+    With `legacy_anthropic`, the key of the deployment's previous Anthropic
+    workspace, that workspace is enumerated too, and a session the current
+    key cannot find is deleted there: only a 404 from both means it is gone.
     """
     # Local imports break the circular dependency:
     # ma.py <-> defaults/__init__ -> apply -> reconcile_skills -> ma.py
     from daimon.core.defaults.ma_index import list_agents_for_privacy_deletion
     from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 
-    agents = await list_agents_for_privacy_deletion(client, tenant_id=tenant_id)
     scope = resource_scope(
         tenant_id=str(tenant_id), account_id=str(account_id), authorization_id="account-purge"
     )
-    backend = managed_agents(
-        client, scope=scope, resources=frozenset(("agent", agent.id) for agent in agents)
-    )
-    port = core_admin_port(backend)
 
-    target_ids: set[str] = set()
-    for agent in agents:
-        async for record in legacy_iter(
-            port.sessions_for_agent(scope, resource_ref(backend, "agent", agent.id, scope=scope))
-        ):
-            session = construct_type_unchecked(value=record, type_=BetaManagedAgentsSession)
-            if session.metadata.get(MA_METADATA_KEY_ACCOUNT) == str(account_id):
-                target_ids.add(session.id)
+    async def discover(reader: AsyncAnthropic) -> set[str]:
+        agents = await list_agents_for_privacy_deletion(reader, tenant_id=tenant_id)
+        backend = managed_agents(
+            reader, scope=scope, resources=frozenset(("agent", agent.id) for agent in agents)
+        )
+        port = core_admin_port(backend)
+        found: set[str] = set()
+        for agent in agents:
+            agent_ref = resource_ref(backend, "agent", agent.id, scope=scope)
+            async for record in legacy_iter(port.sessions_for_agent(scope, agent_ref)):
+                session = construct_type_unchecked(value=record, type_=BetaManagedAgentsSession)
+                if session.metadata.get(MA_METADATA_KEY_ACCOUNT) == str(account_id):
+                    found.add(session.id)
+        return found
+
+    target_ids = await discover(client)
+    if legacy_anthropic is not None:
+        target_ids |= await discover(legacy_anthropic)
 
     if on_discovered is not None and target_ids:
         await on_discovered(target_ids)
     target_ids.update(pending_session_ids or ())
 
-    deleted = 0
-    failed = 0
-    backend = managed_agents(
-        client,
-        scope=scope,
-        resources=frozenset(("session", session_id) for session_id in target_ids),
-    )
-    port = core_admin_port(backend)
-    for session_id in target_ids:
-        try:
+    def deleter(reader: AsyncAnthropic) -> Callable[[str], Awaitable[None]]:
+        backend = managed_agents(
+            reader,
+            scope=scope,
+            resources=frozenset(("session", session_id) for session_id in target_ids),
+        )
+        port = core_admin_port(backend)
+
+        async def delete(session_id: str) -> None:
             await legacy_call(
                 port.delete_session(
                     scope, resource_ref(backend, "session", session_id, scope=scope)
                 )
+            )
+
+        return delete
+
+    delete = deleter(client)
+    legacy_delete = deleter(legacy_anthropic) if legacy_anthropic is not None else None
+    deleted = 0
+    failed = 0
+    for session_id in target_ids:
+        try:
+            await with_legacy_fallback(
+                delete, legacy_delete, lambda each, session_id=session_id: each(session_id)
             )
             deleted += 1
             if on_deleted is not None:

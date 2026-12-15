@@ -15,6 +15,7 @@ from daimon.adapters.discord.agent_setup.operator_tokens_view import (
 )
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
@@ -189,7 +190,9 @@ async def test_the_panel_never_mints_the_deployment_promo_scope(
     view = await _view(db_session_factory)
     admin = _interaction(admin=True)
     await _modal(view, ["promo:create"]).on_submit(admin)
-    assert "can't be granted from here" in admin.followup.send.call_args.kwargs["embed"].description
+    assert "can't be granted from here" in "\n".join(
+        component_text(admin.followup.send.call_args.kwargs["view"].to_components())
+    )
     async with db_session_factory() as session:
         assert await list_mcp_tokens(session, now=dt.datetime.now(dt.UTC)) == []
 
@@ -198,7 +201,9 @@ async def test_live_admin_with_user_snapshot_gets_refresh_message_and_no_token(d
     view = await _view(db_session_factory, recorded_admin=False)
     admin = _interaction(admin=True)
     await _modal(view, ["tenant:read"]).on_submit(admin)
-    assert "Send Daimon a message" in admin.followup.send.call_args.kwargs["embed"].description
+    assert "Send Daimon a message" in "\n".join(
+        component_text(admin.followup.send.call_args.kwargs["view"].to_components())
+    )
     async with db_session_factory() as session:
         assert await list_mcp_tokens(session, now=dt.datetime.now(dt.UTC), kind="operator") == []
         identity = await get_account_with_tenant(session, account_id=view.state.account_id)

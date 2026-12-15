@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
 import httpx
 import pytest
 from cryptography.fernet import Fernet
@@ -24,6 +25,7 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.github_connect_cards import build_connect_card
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.scope import DeploymentDefault
@@ -83,13 +85,14 @@ async def test_discord_mention_card_has_no_url_and_slack_mention_is_ephemeral(
     )
     kwargs = thread.send.await_args.kwargs
     assert thread.send.await_args.args == ()
-    assert kwargs["embed"].to_dict()["author"]["name"] == "ResearchBot"
-    assert (
-        kwargs["embed"].description
-        == "Nothing is connected yet.\n\nTap the button and tick the repos for ResearchBot. They stay until you remove them."
-    )
-    assert kwargs["embed"].to_dict()["color"] == 0x0C1F40
-    item = kwargs["view"].children[0]
+    assert "embed" not in kwargs and "content" not in kwargs, "one card, no embed"
+    (container,) = kwargs["view"].to_components()
+    assert container.get("accent_color") is None, "a card draws no stripe"
+    assert component_text([container]) == [
+        "### Connect GitHub\n-# ResearchBot\nNothing is connected yet.\n\nTap the button and "
+        "tick the repos for ResearchBot. They stay until you remove them."
+    ]
+    (item,) = [i for i in kwargs["view"].walk_children() if isinstance(i, discord.ui.Button)]
     assert item.custom_id == f"gh_connect:456:{uuid.UUID(int=1).hex}"
     assert item.emoji.name == "🔗"
     assert item.url is None

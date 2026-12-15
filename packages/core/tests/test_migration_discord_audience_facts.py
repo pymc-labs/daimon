@@ -13,6 +13,8 @@ from sqlalchemy import Connection, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _TABLES = ("discord_audience_state", "discord_channel_audience")
+# Columns later migrations add (0248_team_room_mark, 0253_public_thread_fact); this one predates them.
+_LATER = ("team_by_mark", "public_thread")
 
 
 def migration() -> ModuleType:
@@ -48,9 +50,11 @@ async def test_audience_facts_migration_down_up_matches_the_models(
             inspector = inspect(sync)
             for table in (*_TABLES, "workspace_members"):
                 columns = [c["name"] for c in inspector.get_columns(table, schema=here)]
-                assert columns == list(Base.metadata.tables[table].columns.keys()), table
+                model = Base.metadata.tables[table].columns.keys()
+                assert columns == [c for c in model if c not in _LATER], table
             differences = compare_metadata(MigrationContext.configure(sync), Base.metadata)
             ours = (*_TABLES, "role_ids")
-            assert not [d for d in differences if any(name in str(d) for name in ours)], differences
+            ours_only = [d for d in differences if not any(c in str(d) for c in _LATER)]
+            assert not [d for d in ours_only if any(name in str(d) for name in ours)], differences
 
     await connection.run_sync(cycle)

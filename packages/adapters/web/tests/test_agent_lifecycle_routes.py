@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 import httpx
+import pytest
 from daimon.core.agent_ownership import owns_agent
 from daimon.core.stores import web_audit
 from mux.testing.drivers.anthropic.ma import json_body
@@ -44,10 +45,22 @@ def _copying(agents: Agents) -> list[dict[str, Any]]:
     return created
 
 
+# What a report's publish refuses to adopt: a member's agent holding the name of a
+# reader, which an older publish may have stamped as one. The refusal names archiving
+# as the way out, since a rename skips a stamped agent.
+_ADOPTED = {"daimon_reader_of": "h1", "daimon_reader_source": "src", "daimon_isolated": "true"}
+
+
+@pytest.mark.parametrize(
+    "stamps", [{}, _ADOPTED], ids=["an agent", "one an older publish adopted as a reader"]
+)
 async def test_an_admin_archives_an_agent(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    stamps: dict[str, str],
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     agents, owner, other = await agent_people(db_session)
+    agents.agent = agents.agent.model_copy(update={"metadata": {**agents.agent.metadata, **stamps}})
     await make_admin(db_session_factory, other)
     archived = _archiving(agents)
     token = await sign_in_token(db_session_factory, other)
@@ -98,9 +111,13 @@ async def test_an_admin_copies_an_agent_and_owns_the_copy(
     token = await sign_in_token(db_session_factory, other)
     async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
         res = await client.post("/api/agents/ag_w/copy", json={"name": "twin"}, headers=OWN)
+    from daimon.core.agent_guidance import without_credential_guidance
+
     assert res.status_code == 200, res.text
     assert res.json() == {"id": "ag_copy", "name": "twin"}
-    assert [c["name"] for c in created] == ["twin"] and created[0]["system"].endswith("Be brief.")
+    assert [c["name"] for c in created] == ["twin"] and (
+        without_credential_guidance(created[0]["system"]) == "Be brief."
+    )
     async with db_session_factory() as session:
         rows = await web_audit.list_recent(session, tenant_id=owner.tenant_id)
         owned = await owns_agent(

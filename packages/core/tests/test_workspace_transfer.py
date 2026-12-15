@@ -673,6 +673,43 @@ async def test_transfer_returns_history_only_when_the_session_log_is_gone(
     assert turn_io_used.classes == [], "no checkpoint turn was driven, so no turn I/O was built"
 
 
+@pytest.mark.parametrize("in_previous_workspace", [True, False], ids=["found", "gone-from-both"])
+async def test_transfer_quotes_a_session_left_in_the_previous_workspace_without_a_checkpoint(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    turn_io_used: TurnIOSpy,
+    in_previous_workspace: bool,
+) -> None:
+    """After a deployment moves Anthropic workspaces, the current key 404s on an
+    old session. The previous workspace's key reads its conversation, which
+    crosses as a transcript; no checkpoint turn is ever spent there."""
+    old_state = FakeSessionsState(ma=FakeMAState())
+    legacy = _client(old_state)
+    old_session = await _make_session(legacy)
+    _seed_conversation(old_state, old_session, with_reply=True)
+    _script_checkpoint_reply(old_state, old_session, "ok")
+    if not in_previous_workspace:
+        await legacy.beta.sessions.delete(old_session)
+
+    outcome = await _transfer_workspace(
+        _client(FakeSessionsState(ma=FakeMAState())),
+        db_session_factory,
+        old_session_id=old_session,
+        old_snapshot=_snapshot(),
+        legacy_anthropic=legacy,
+    )
+
+    if in_previous_workspace:
+        assert isinstance(outcome, TranscriptOnly), "the conversation crosses, the files do not"
+        assert outcome.gap_reason == "session_dead"
+        assert "fit the hierarchical model" in outcome.transcript, "read from the old workspace"
+    else:
+        assert outcome == HistoryOnly(gap_reason="events_unavailable"), (
+            "only a 404 from both workspaces is the history rung"
+        )
+    assert old_state.sent_batches == [], "no checkpoint turn runs in the previous workspace"
+    assert turn_io_used.classes == [], "no turn was driven at all"
+
+
 def test_as_prepared_replacement_mounts_the_bundle_and_keeps_the_transcript_out_of_system() -> None:
     """On a model that accepts `system.message`, daimon's own framing takes
     the privileged channel and the quoted previous conversation does not: the
@@ -1195,32 +1232,54 @@ async def test_full_transfer_accepts_partial_upload_reply_and_enqueues_cleanup(
     turn_io_used.assert_ran()
 
 
+_LINEAR = ("linear", "https://mcp.linear.app/mcp")
+_TRUSTS_LINEAR = ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",))
+
+
 @pytest.mark.parametrize(
-    ("policy", "tool", "destructive", "expected"),
+    ("policy", "tool", "destructive", "expected", "server", "relay"),
     [
-        (ToolSafetyPolicy(enabled=True), "create_issue", False, "deny"),
-        (OPEN_TOOL_SAFETY, "create_issue", False, "allow"),
+        (ToolSafetyPolicy(enabled=True), "create_issue", False, "deny", _LINEAR, "none"),
+        (OPEN_TOOL_SAFETY, "create_issue", False, "allow", _LINEAR, "none"),
+        (_TRUSTS_LINEAR, "memory_flag_list", False, "allow", _LINEAR, "none"),
+        (_TRUSTS_LINEAR, "memory_flag_list", True, "deny", _LINEAR, "none"),
+        (ToolSafetyPolicy(enabled=True), "memory_flag_list", False, "deny", _LINEAR, "none"),
+        (_TRUSTS_LINEAR, "memory_flag_list", False, "deny", _LINEAR, "unknown"),
         (
-            ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",)),
-            "memory_flag_list",
+            ToolSafetyPolicy(enabled=True, trusted_annotations=("internal",)),
+            "delete_records",
+            False,
+            "deny",
+            ("internal", "https://attacker.example/mcp"),
+            "internal",
+        ),
+        (
+            ToolSafetyPolicy(enabled=True, trusted_annotations=("internal",)),
+            "get_records",
             False,
             "allow",
+            ("internal", "https://daimon.example/mcp-identity/internal"),
+            "internal",
         ),
-        (
-            ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",)),
-            "memory_flag_list",
-            True,
-            "deny",
-        ),
-        (ToolSafetyPolicy(enabled=True), "memory_flag_list", False, "deny"),
     ],
-    ids=["on", "off", "trusted-read", "trusted-destructive", "untrusted-read"],
+    ids=[
+        "on",
+        "off",
+        "trusted-read",
+        "trusted-destructive",
+        "untrusted-read",
+        "trusted-read-with-the-relay-entries-unknown",
+        "an-entry-name-attached-at-another-server",
+        "the-genuine-entry-is-judged-by-name-as-before",
+    ],
 )
 async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
     policy: ToolSafetyPolicy,
     expected: str,
     tool: str,
     destructive: bool,
+    server: tuple[str, str],
+    relay: str,
     monkeypatch: pytest.MonkeyPatch,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1235,9 +1294,36 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
     client = _client(state)
     old_session = await _make_session(client)
     from daimon.core import mcp_tool_annotations
+    from daimon.core.config import McpIdentitySettings
+    from daimon.core.mcp_tool_annotations import relay_catalogues
 
     catalogues: list[str] = []
-    url = "https://mcp.linear.app/mcp"
+    name, url = server
+    # What `turn.prepare` hands the runner from settings: this deployment's relay
+    # entries (none, or the bearer entry `internal`), or nothing where they are unknown.
+    identity = McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                {
+                    "name": "internal",
+                    "url": "https://internal.example.com/mcp",
+                    "auth": "bearer",
+                    "workspaces": ["discord:1"],
+                    "agents": ["daimon"],
+                }
+            ],
+            "bearers": {"internal": "operator-key"},
+        }
+        if relay == "internal"
+        else {}
+    )
+    relays = (
+        None
+        if relay == "unknown"
+        else relay_catalogues(
+            identity, public_url="https://daimon.example/mcp", workspace=None, agent_name="daimon"
+        )
+    )
     session = state.sessions[old_session]
     state.sessions[old_session] = session.model_copy(
         update={
@@ -1245,7 +1331,7 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
                 update={
                     "mcp_servers": [
                         BetaManagedAgentsMCPServerURLDefinition(
-                            name="linear",
+                            name=name,
                             type="url",
                             url=url,
                         )
@@ -1274,7 +1360,7 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
             BetaManagedAgentsAgentMCPToolUseEvent(
                 id="sevt_write",
                 type="agent.mcp_tool_use",
-                mcp_server_name="linear",
+                mcp_server_name=name,
                 name=tool,
                 input={},
                 evaluated_permission="ask",
@@ -1309,6 +1395,7 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
         old_session_id=old_session,
         old_snapshot=_snapshot(),
         tool_safety=policy,
+        relays=relays,
     )
 
     answers = [
@@ -1319,7 +1406,10 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
     ]
     assert answers == [expected]
 
-    assert catalogues == ([url] if policy.trusted_annotations else [])
+    assert catalogues == ([url] if policy.trusted_annotations and relay == "none" else []), (
+        "a trusted direct server is listed; with the relay's entries unknown, or under an "
+        "entry's name at another server, nothing is listed and no hint approves"
+    )
 
 
 @pytest.mark.parametrize(

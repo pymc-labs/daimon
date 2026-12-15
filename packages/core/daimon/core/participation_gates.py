@@ -72,6 +72,7 @@ class Classify(Protocol):
         bot_display_name: str,
         recent: list[ClassifierMessage],
         candidates: list[ClassifierMessage],
+        openai_project: str | None = None,
     ) -> ClassifierOutcome: ...
 
 
@@ -198,6 +199,9 @@ class ParticipationGates:
             bot_display_name=self._bot_display_name,
             recent=await recent(),
             candidates=list(candidates),
+            openai_project=(
+                self._deployment.channel_openai_project if self._deployment is not None else None
+            ),
         )
         if outcome.usage is not None:
             # No agent_id: the answering agent is resolved only at admission, after this call.

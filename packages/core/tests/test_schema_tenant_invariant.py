@@ -39,6 +39,8 @@ _TENANT_ID_EXEMPT: dict[str, str] = {
     "discord_worker_heartbeats": "process liveness for worker ownership; holds no tenant data",
     "provider_key_cooldowns": "a provider API key's rate-limit wait per model; keyed by key digest, holds no tenant data",
     "discord_gateway_lease": "one row per database: which process holds the Discord gateway; no tenant data",
+    "space_release_seen": "one row per running process and its schema level; holds no tenant data",
+    "space_schema_floor": "one row per database: the lowest schema level a process may run at",
     # Keyed by agent_id, which is uuid5(tenant_id, ma_agent_id) via
     # derive_agent_uuid — tenant-salted, so globally unique per tenant.
     "agent_google_binding": "keyed by tenant-salted agent_id (uuid5)",
@@ -57,6 +59,9 @@ _TENANT_ID_EXEMPT: dict[str, str] = {
     # every tenant the account was linked to, so it lists its tenant ids rather
     # than belonging to one. Only the privacy purge writes it and only the
     # scheduler's erasure sweep reads it; nothing tenant-facing queries it.
+    # Old Anthropic ID to new for a whole deployment moving workspaces; read only by
+    # the operator command that copied the resources and rewrites references.
+    "workspace_move_map": "deployment-wide old-to-new resource IDs; operator command only",
     "privacy_session_deletes": "one erasure job per deleted account; lists every linked tenant in tenant_ids",
     # The account fence for mux writers: a deleted account may have private state in
     # any tenant, and the fence must outlive the tenant the account was created in.

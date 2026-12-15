@@ -64,7 +64,6 @@ from anthropic.types.beta.sessions import (
     BetaManagedAgentsAgentMCPToolResultEvent,
     BetaManagedAgentsAgentToolResultEvent,
     BetaManagedAgentsEventParams,
-    BetaManagedAgentsImageBlockParam,
     BetaManagedAgentsSessionStatusIdleEvent,
     BetaManagedAgentsSpanModelRequestEndEvent,
     BetaManagedAgentsSystemMessageEventParams,
@@ -77,6 +76,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.context_provider import ContextHook, ContextInput
 from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S, SessionEvent, terminal_stop_reason
+from daimon.core.media.video import MediaBlockParam
 from daimon.core.mux_backend import TurnBackendRequest
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.approvals import (
@@ -249,7 +249,9 @@ async def _decide_blocked(
     match tool_confirmation:
         case AutoApprove():
             return build_confirmation_events(fresh)
-        case PolicyApproval(decide=decide):
+        case PolicyApproval(decide=decide, observe=observe):
+            if observe is not None:
+                observe(state)
             calls = tool_calls_for(state, fresh)
 
             async def decide_one(call: ToolCall) -> ToolConfirmationResult:
@@ -828,7 +830,7 @@ async def run_turn(
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     billing: BillingPosture,
     tool_confirmation: ToolConfirmation = _DEFAULT_TOOL_CONFIRMATION,
-    image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
+    image_blocks: Sequence[MediaBlockParam] | None = None,
     system_blocks: Sequence[BetaManagedAgentsSystemContentBlockParam] = (),
     context_hook: ContextHook | None = None,
     deadline: datetime | None = None,
@@ -944,14 +946,15 @@ async def run_turn(
         if provider_system and not privileged:
             context_prefix = provider_system + "\n\n" + context_prefix
         text = f"{context_prefix}\n\n{user_message}" if context_prefix else user_message
-        content: list[BetaManagedAgentsImageBlockParam | BetaManagedAgentsTextBlockParam] = [
+        content: list[MediaBlockParam | BetaManagedAgentsTextBlockParam] = [
             *(image_blocks or []),
             BetaManagedAgentsTextBlockParam(type="text", text=text),
         ]
-        event: BetaManagedAgentsUserMessageEventParams = {
-            "type": "user.message",
-            "content": content,
-        }
+        # A video block is Daimon's own shape: only a `video_input` profile's codec
+        # reads it (`daimon.core.media.video`), and Managed Agents never receives one.
+        event = cast(
+            BetaManagedAgentsUserMessageEventParams, {"type": "user.message", "content": content}
+        )
 
         def _batch(
             framing: Sequence[BetaManagedAgentsSystemContentBlockParam],
@@ -1067,12 +1070,7 @@ async def run_turn(
             try:
                 await _replay_usage(io, billing, [TurnState()], set())
             except Exception as error:
-                log.warning(
-                    "turn.usage_reconciliation_failed",
-                    session_id=session_id,
-                    error_class=type(error).__name__,
-                    causes=backend_refusal_causes(error),
-                )
+                _log_usage_failure(session_id, error)
             raise
         final_cell = [final]
         await _replay_usage(
@@ -1080,6 +1078,9 @@ async def run_turn(
             billing,
             final_cell,
             set(),
+            failed_session_id=session_id
+            if final.termination and final.termination.is_failure
+            else None,
             finalized_rate_limit=(
                 final.termination == TerminationReason.RATE_LIMITED
                 and isinstance(final.error, TurnError)
@@ -1883,12 +1884,30 @@ async def _bill_replayed(
         await _bill_once(billing, event, billed_event_ids)
 
 
+def _access_denied(error: BaseException) -> bool:
+    return (
+        isinstance(error, ProviderError)
+        and not error.retryable
+        and error.category in ("auth", "permission")
+    )
+
+
+def _log_usage_failure(session_id: str, error: Exception) -> None:
+    log.warning(
+        "turn.usage_reconciliation_failed",
+        session_id=session_id,
+        error_class=type(error).__name__,
+        causes=backend_refusal_causes(error),
+    )
+
+
 async def _replay_usage(
     io: TurnIO,
     billing: BillingPosture,
     state_cell: list[TurnState],
     billed_event_ids: set[str],
     *,
+    failed_session_id: str | None = None,
     finalized_rate_limit: bool = False,
 ) -> None:
     """Alternate codecs retain real usage beside their compatibility replay."""
@@ -1897,9 +1916,8 @@ async def _replay_usage(
         if isinstance(billing, ObservationBilled):
             raise ValueError("a billed provider codec must implement replay_usage")
         return
-    # Only the finalized Gemini failure can use retained usage after a native
-    # rate-limit fetch error. Ordinary success/reconnect reconciliation remains
-    # mandatory. The hook handles fetching only; accounting below still raises.
+    # Only a finalized failure can use retained usage. Reconnect and success
+    # still require a fresh read, and accounting errors always propagate.
     if (
         finalized_rate_limit
         and isinstance(session := getattr(io, "session", None), ResourceRef)
@@ -1907,7 +1925,16 @@ async def _replay_usage(
     ):
         replay = getattr(io, "replay_usage_after_rate_limit", replay)
     async with asyncio.timeout(USAGE_RECONCILIATION_TIMEOUT_S):
-        values = await cast(Callable[[], Awaitable[Sequence[UsageObservation]]], replay)()
+        try:
+            values = await cast(Callable[[], Awaitable[Sequence[UsageObservation]]], replay)()
+        except ProviderError as error:
+            if failed_session_id is None or not _access_denied(error):
+                raise
+            _log_usage_failure(failed_session_id, error)
+            retained = getattr(io, "retained_usage", None)
+            if retained is None:
+                return
+            values = await retained()
     for usage in values:
         await _bill_once(billing, usage, billed_event_ids)
         state_cell[0] = apply_usage_observation(state_cell[0], usage)
@@ -2076,9 +2103,10 @@ async def _consume_with_reconnect(
                     ProviderError,
                     TimeoutError,
                 ) as error:
-                    # A lost connection or a 429/5xx on the check is no verdict, so it
-                    # never ends the turn: keep waiting, and the turn's deadline still
-                    # bounds it. A scope violation still propagates.
+                    if _access_denied(error) and not next_task.done():
+                        raise
+                    # A lost connection or a 429/5xx is no verdict on the turn.
+                    # The deadline still bounds the wait for the pending fetch.
                     log.warning(
                         "turn.idle_check_failed",
                         session_id=session_id,

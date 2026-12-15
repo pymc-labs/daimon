@@ -46,6 +46,7 @@ from mux.contracts.events import (
     AgentMessagePayload,
     Event,
     HistoryGapPayload,
+    ImagePart,
     NativePart,
     RequiresActionPayload,
     TextPart,
@@ -54,6 +55,7 @@ from mux.contracts.events import (
     TurnEndedPayload,
     UsageObservedPayload,
     UserMessagePayload,
+    VideoPart,
 )
 from mux.contracts.ids import ModelRef, PageRequest, ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
@@ -490,9 +492,17 @@ class GeminiTurnIO:
         }
         usage: UsageObservation | None = None
         if isinstance(payload, AgentMessagePayload | UserMessagePayload):
-            if any(not isinstance(part, TextPart) for part in payload.content):
+            # A person's images and videos went to Gemini; the host shows them by name.
+            shown = isinstance(payload, UserMessagePayload)
+            content = [
+                TextPart(text=f"[{part.type} {part.media_type}]")
+                if shown and isinstance(part, ImagePart | VideoPart)
+                else part
+                for part in payload.content
+            ]
+            if any(not isinstance(part, TextPart) for part in content):
                 raise UnsupportedCapability(("gemini_native_message_display",), PROFILE)
-            display.update(type=event.type, content=[p.model_dump() for p in payload.content])
+            display.update(type=event.type, content=[p.model_dump() for p in content])
         elif isinstance(payload, ToolUsePayload):
             self._tool_ids[event.turn_id, payload.call_id] = event.id
             if payload.executor == "host":

@@ -139,11 +139,13 @@ def _build_delete_sessions_client(
     agents: list[BetaManagedAgentsAgent],
     sessions_by_agent: dict[str, list[BetaManagedAgentsSession]],
     delete_status_by_session: dict[str, int] | None = None,
+    deleted: list[str] | None = None,
 ) -> Any:
     """Build a transport-level client for delete_sessions_for_account tests.
 
     delete_status_by_session maps session_id -> HTTP status for DELETE responses.
-    Absent entries default to 200 (success).
+    Absent entries default to 200 (success). `deleted` collects the session ids
+    a DELETE succeeded for.
     """
     delete_statuses = delete_status_by_session or {}
 
@@ -161,6 +163,8 @@ def _build_delete_sessions_client(
         session_id = match.group(1)
         status = delete_statuses.get(session_id, 200)
         if status == 200:
+            if deleted is not None:
+                deleted.append(session_id)
             return httpx.Response(200, json={"id": session_id, "type": "session_deleted"})
         return httpx.Response(
             status,
@@ -274,6 +278,47 @@ async def test_delete_sessions_for_account_treats_404_delete_as_deleted_not_fail
 
     assert result.deleted == 2, "404 is treated as already-gone, so both sessions count as deleted"
     assert result.failed == 0, "404 is not a failure"
+
+
+async def test_delete_sessions_for_account_reaches_sessions_left_in_the_previous_workspace() -> (
+    None
+):
+    """After a deployment moves Anthropic workspaces, older sessions exist only in
+    the previous one: they are found there, a 404 from the current key is retried
+    there, and only a 404 from both counts as already gone."""
+    tenant_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    gone_from_both = {"sesn_old": 404, "sesn_pending": 404, "sesn_gone": 404}
+    current_deleted: list[str] = []
+    previous_deleted: list[str] = []
+    current = _build_delete_sessions_client(
+        tenant_id,
+        [_make_agent("agent_new", tenant_id)],
+        {"agent_new": [_make_session("sesn_new", "agent_new", account_id)]},
+        delete_status_by_session=gone_from_both,
+        deleted=current_deleted,
+    )
+    previous = _build_delete_sessions_client(
+        tenant_id,
+        [_make_agent("agent_old", tenant_id)],
+        {"agent_old": [_make_session("sesn_old", "agent_old", account_id)]},
+        delete_status_by_session={"sesn_new": 404, "sesn_gone": 404},
+        deleted=previous_deleted,
+    )
+
+    result = await delete_sessions_for_account(
+        current,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        pending_session_ids={"sesn_pending", "sesn_gone"},
+        legacy_anthropic=previous,
+    )
+
+    assert current_deleted == ["sesn_new"], "a current session is deleted with the current key"
+    assert sorted(previous_deleted) == ["sesn_old", "sesn_pending"], (
+        "a session listed only in, or known only to, the previous workspace is deleted there"
+    )
+    assert (result.deleted, result.failed) == (4, 0), "a 404 from both is already gone"
 
 
 async def test_delete_sessions_for_account_returns_zero_counts_when_no_matching_sessions() -> None:

@@ -97,7 +97,7 @@ async def test_a_released_openai_session_loses_its_keys_file(
                 return {"id": "f-1", "filename": ".env", "bytes": 9, "created_at": 0}
             return {}
 
-    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_: _Upstream())
+    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: _Upstream())
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session)
         account = await make_account(session, tenant=tenant)

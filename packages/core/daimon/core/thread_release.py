@@ -75,6 +75,7 @@ async def apply_thread_release(
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
     now: datetime,
+    openai_project: str | None = None,
 ) -> bool:
     """Apply `slot`'s pending release, if any and still current. True when released.
 
@@ -82,6 +83,7 @@ async def apply_thread_release(
     transaction that takes the account's erasure fence first, so an account erasure
     waits for it whole (or finds it done) and never meets the request row half-held.
     Another store keeps the request and the binding write in separate transactions.
+    `openai_project` is the deployment's, for the released session's keys file.
     """
     from daimon.core.stores import mux_erasure, mux_state
 
@@ -118,7 +120,7 @@ async def apply_thread_release(
             return False
         await _fresh_start(session, slot, tenant_id=tenant_id, account_id=account_id, now=now)
     if not finishing and current is not None:
-        await _drop_keys(tenant_id, current)
+        await _drop_keys(tenant_id, current, openai_project)
     return True
 
 
@@ -131,13 +133,15 @@ async def release_now(
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
     now: datetime,
+    openai_project: str | None = None,
 ) -> bool:
     """Release `slot` now if it is still at `generation`: a conversation following its
     agent's switch (M03), once the message that moves it is admitted.
 
     No request row: nothing is left behind if that message is refused, and a card's
     pending request is never touched. A slot that moved meanwhile (another message,
-    a card, a later switch) is left alone. True when released.
+    a card, a later switch) is left alone. True when released. `openai_project` is
+    as for `apply_thread_release`.
     """
     if slot.account_id is None:
         return False
@@ -150,16 +154,18 @@ async def release_now(
     async with sessionmaker.begin() as session:
         await _fresh_start(session, slot, tenant_id=tenant_id, account_id=account_id, now=now)
     if current is not None:
-        await _drop_keys(tenant_id, current)
+        await _drop_keys(tenant_id, current, openai_project)
     return True
 
 
-async def _drop_keys(tenant_id: uuid.UUID, released: ProviderBinding) -> None:
+async def _drop_keys(
+    tenant_id: uuid.UUID, released: ProviderBinding, openai_project: str | None
+) -> None:
     """The released session's keys file goes once the release commits: no turn mounts it again."""
     from daimon.core.provider_purge import delete_released_env_file
 
     try:
-        await delete_released_env_file(tenant_id, released)
+        await delete_released_env_file(tenant_id, released, openai_project=openai_project)
     except Exception:  # the release is committed; a stray keys file must not fail the turn
         log.warning(
             "thread_release.keys_file_delete_failed",

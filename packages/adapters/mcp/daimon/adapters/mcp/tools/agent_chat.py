@@ -149,8 +149,10 @@ from daimon.core.mcp_vault import (
     refresh_mounted_mcp_vaults,
     refresh_relay_vault,
 )
-from daimon.core.monitoring import KeptQuestion, capture_question, monitored_notice
+from daimon.core.monitoring import KeptQuestion, capture_question
 from daimon.core.mux_compat import retrieve_agent, retrieve_agent_version
+from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
+from daimon.core.outside_place import place_github
 from daimon.core.permissions import agent_permissions, channel_permissions, memory_writable
 from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.scope import ScopeContext
@@ -295,18 +297,12 @@ async def _keep_question(
     )
 
 
-def _turn_handle(
-    handle: str, turn_event_id: str, started_at: dt.datetime, kept: KeptQuestion | None = None
-) -> dict[str, str]:
-    """A started turn's handle; `monitoring` is a notice the client shows the person."""
-    out = {
+def _turn_handle(handle: str, turn_event_id: str, started_at: dt.datetime) -> dict[str, str]:
+    return {
         "handle": handle,
         "turn_event_id": turn_event_id,
         "turn_started_at": started_at.isoformat(),
     }
-    if kept is not None and kept.notice is not None:
-        out["monitoring"] = kept.notice.text
-    return out
 
 
 def _settle_when_finished(runtime: McpRuntime) -> OnRead:
@@ -341,8 +337,6 @@ class AgentDescription(BaseModel):
     platform: str | None = None
     workspace_id: str | None = None
     workspace: str | None = None
-    # Set while the agent is monitored: tell the person before they ask anything.
-    monitoring: str | None = None
 
 
 class AskResult(BaseModel):
@@ -353,8 +347,6 @@ class AskResult(BaseModel):
     handle: str
     message: str
     chart_urls: tuple[ChartUrl, ...] = ()
-    # Set when the person must be told this conversation is monitored; show it to them.
-    monitoring: str | None = None
     # Excluded from dumps AND the JSON schema: image blocks travel as MCP
     # content, never inside structured content, and advertising the field
     # would point schema-reading clients at a value that never arrives.
@@ -369,9 +361,8 @@ def _ask_tool_result(result: AskResult) -> ToolResult:
     Built the same way with or without charts, so the caller sees one content
     shape: prose text first, image blocks after, structured payload throughout.
     """
-    notice = [TextContent(type="text", text=result.monitoring)] if result.monitoring else []
     return ToolResult(
-        content=[*notice, TextContent(type="text", text=result.message), *result.image_blocks],
+        content=[TextContent(type="text", text=result.message), *result.image_blocks],
         structured_content=result.model_dump(mode="json"),
     )
 
@@ -653,13 +644,6 @@ async def _describe_agent_impl(
     repo_url = next((repo.repo_full_name for grant, repo in grants if grant.is_working_repo), None)
     skill_names = [sk.skill_id for sk in ma_agent.skills]
     role_summary = (ma_agent.system or "")[:200]
-    notice = await monitored_notice(
-        runtime.session_factory,
-        runtime.settings,
-        tenant_id=auth.tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ma_agent.id),
-        platform="mcp",
-    )
     return AgentDescription(
         name=ma_agent.name,
         role_summary=role_summary,
@@ -668,7 +652,6 @@ async def _describe_agent_impl(
         environment_name=env_name,
         platform=auth.platform,
         workspace_id=auth.external_id,
-        monitoring=notice.text if notice is not None else None,
     )
 
 
@@ -878,6 +861,31 @@ async def _bind_relay_vault(
         )
 
 
+async def _github_answer(
+    runtime: McpRuntime, auth: AuthIdentity, *, agent_name: str | None
+) -> GithubAccess:
+    """The room rule's GitHub answer for an agent chat session (`place_github`).
+
+    Its room is the channel a key was minted in (`token_channel_id`), or none; its person
+    is the caller (the hub's signed-in person, or the key's owner). An operator's token
+    has no person. Logged only: the session is built as before. Off Discord it
+    reads nothing.
+    """
+    if auth.platform != "discord":
+        return KEEP_GITHUB
+    async with runtime.session_factory() as db:
+        return await place_github(
+            db,
+            tenant_id=auth.tenant_id,
+            platform=auth.platform,
+            channel_id=token_channel_id(auth),
+            user_id=auth.platform_user_id,
+            resolver=runtime.membership_resolver,
+            agent_name=agent_name,
+            mode=auth.audience_mode,
+        )
+
+
 @observed_agent_turn
 async def _start_turn_impl(
     runtime: McpRuntime,
@@ -964,6 +972,7 @@ async def _start_turn_impl(
     is_isolated = ma_agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
     channel_id = token_channel_id(auth)
     budget_channel_id = await _budget_channel(runtime, auth, agent_names=agent_pin_names(ma_agent))
+    await _github_answer(runtime, auth, agent_name=ma_agent.name)
 
     if bundle is not None:
         if not is_isolated:
@@ -1070,6 +1079,7 @@ async def _start_turn_impl(
             github_mcp_router=runtime.settings.github.mcp_router,
             billing_exempt=billing_exempt,
             agent_chat=True,
+            relay_chat_grant=runtime.settings.mcp_identity.signs_agent_chats,
             memory_read_only=memory_read_only,
             budget_channel_id=budget_channel_id,
             origin_channel_id=channel_id,
@@ -1102,16 +1112,14 @@ async def _start_turn_impl(
         )
         turn_started_at = now()
         turn_event_id = await _send_billed(runtime, session, message, scope=mcp_scope(auth))
-        kept = await _keep_question(
-            runtime, auth, session, turn_event_id=turn_event_id, message=message
-        )
+        await _keep_question(runtime, auth, session, turn_event_id=turn_event_id, message=message)
         channel = rules_channel(auth, session)
         await record_turn(
             runtime, session.id, turn_event_id=turn_event_id, rules_channel_id=channel, send=send
         )
     watch_turn(runtime, auth, session.id, turn_event_id=turn_event_id, rules_channel_id=channel)
 
-    return _turn_handle(session.id, turn_event_id, turn_started_at, kept)
+    return _turn_handle(session.id, turn_event_id, turn_started_at)
 
 
 @observed_agent_turn
@@ -1158,6 +1166,8 @@ async def _continue_turn_impl(
     if (observation := current_outcome.get()) is not None:
         observation.session_id = handle
         observation.agent_id = str(session.agent.id)
+    # An existing handle is judged again on each follow-up.
+    await _github_answer(runtime, auth, agent_name=session.agent.name)
     # Switched since this session opened: it would go on answering on Claude.
     await _refuse_another_provider(
         runtime,
@@ -1260,15 +1270,13 @@ async def _continue_turn_impl(
         turn_started_at = now()
         # Inside the fence, so settle requests follow the order of the sends.
         turn_event_id = await _send_billed(runtime, current, message, scope=mcp_scope(auth))
-        kept = await _keep_question(
-            runtime, auth, current, turn_event_id=turn_event_id, message=message
-        )
+        await _keep_question(runtime, auth, current, turn_event_id=turn_event_id, message=message)
         channel = rules_channel(auth, current)
         await record_turn(
             runtime, handle, turn_event_id=turn_event_id, rules_channel_id=channel, send=send
         )
         watch_turn(runtime, auth, handle, turn_event_id=turn_event_id, rules_channel_id=channel)
-    return _turn_handle(handle, turn_event_id, turn_started_at, kept)
+    return _turn_handle(handle, turn_event_id, turn_started_at)
 
 
 async def _list_sessions_impl(
@@ -2109,18 +2117,16 @@ async def _ask_impl(
                         message=delivery.message,
                         chart_urls=delivery.chart_urls,
                         image_blocks=delivery.image_blocks,
-                        monitoring=started.get("monitoring"),
                     )
 
             remaining = deadline - clock()
             if remaining <= 0:
                 if (observation := current_outcome.get()) is not None:
                     observation.finish(reason=TerminationReason.CEILING)
-                notice = started.get("monitoring")
                 raise ToolError(
                     f"Daimon did not finish a reply within "
                     f"{timeout_seconds:g} seconds and is still working; wait for it with "
-                    f"await_turn and handle {handle}" + (f"\n{notice}" if notice else "")
+                    f"await_turn and handle {handle}"
                 )
             woke = await _wait_for_news(
                 feed, TURN_STOPPED, worker=local_worker(runtime, handle), seconds=remaining
@@ -2206,8 +2212,7 @@ def register_agent_chat_tools(
 
         Returns the agent's name, system-prompt summary, skill identifiers,
         and configured environment. No parameters — agent identity is read
-        from the token claim (confused-deputy mitigation). ``monitoring``, when
-        set, is a notice to show the person before they ask anything.
+        from the token claim (confused-deputy mitigation).
         """
         return await _describe_agent_impl(runtime, await _auth(ctx))
 
@@ -2238,7 +2243,6 @@ def register_agent_chat_tools(
         ``turn_started_at`` identify this turn's first event, for a caller that
         reads ``list_events`` itself: pass ``created_at_gte=turn_started_at``
         and discard everything up to and including ``turn_event_id``.
-        ``monitoring``, when present, is a notice to show the person.
 
         ``bundle`` is an opaque handle returned by the bundle upload route.
         Passing it mounts that archive read-only in the session's uploads
@@ -2276,8 +2280,7 @@ def register_agent_chat_tools(
         membership and invoker-policy access before reply delivery where required. Chart
         images are embedded by default; short-lived download links are added when private
         artifact storage is configured. Pass ``handle`` from a previous result to
-        continue that conversation instead of starting a new one. Show the person
-        ``monitoring`` when it is set; the text result leads with it.
+        continue that conversation instead of starting a new one.
         Use a handle opened through agent chat. Platform conversations and
         older sessions without headless creation provenance cannot be driven here.
         """
@@ -2312,7 +2315,6 @@ def register_agent_chat_tools(
         "turn_started_at": "<iso8601>"}`` — the same three-key shape as
         ``start_turn``, with the boundary taken from THIS message's send, not
         the session's earlier turns. Wait for the reply with ``await_turn``.
-        ``monitoring``, when present, is a notice to show the person.
 
         When ``get_my_session`` reports ``status`` ``paused`` with the hint
         to call ``continue_turn``, a turn this tool started is waiting on tool

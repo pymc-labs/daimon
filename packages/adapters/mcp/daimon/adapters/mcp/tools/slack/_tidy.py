@@ -6,7 +6,7 @@ Shared ownership, limits and audit rules live in tools/_tidy.py.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -130,9 +130,12 @@ async def _slack_edit_message_impl(  # pyright: ignore[reportUnusedFunction]
     message_id: str,
     content: str,
     origin_context_id: str | None,
+    read_old: Callable[[str | None], None] | None = None,
 ) -> TidyResult:
+    """`read_old` gets the message's text as Slack holds it before the edit, once every
+    check on it has passed: one more read, made only for a caller that asks."""
     if not content.strip():
-        raise ToolError("content must not be empty; use delete_message to remove a message")
+        raise ToolError("content must not be empty; delete the message to remove it")
     if len(content) > _MAX_CONTENT_CHARS:
         raise ToolError(f"content is over Slack's {_MAX_CONTENT_CHARS:,}-character limit")
     ctx = await resolve_tidy_context(
@@ -151,6 +154,8 @@ async def _slack_edit_message_impl(  # pyright: ignore[reportUnusedFunction]
         message_id=message_id,
     )
     _require_thread_unsealed(ctx, channel_id, post)
+    if read_old is not None:
+        read_old(await _message_text(client, channel_id=channel_id, message_ts=message_id))
 
     async def act() -> None:
         await client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
@@ -177,6 +182,26 @@ async def _slack_edit_message_impl(  # pyright: ignore[reportUnusedFunction]
     return TidyResult(
         platform=_PLATFORM, channel_id=channel_id, message_id=message_id, action="edited"
     )
+
+
+async def _message_text(client: AsyncWebClient, *, channel_id: str, message_ts: str) -> str | None:
+    """One message's text, its markdown block first; None when it can't be read. A reply's
+    ts names only that reply, a root's names the root first."""
+    try:
+        resp = await client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+            channel=channel_id, ts=message_ts, limit=1
+        )
+    except SlackApiError:
+        return None
+    for message in cast(list[dict[str, Any]], resp.get("messages") or []):
+        if message.get("ts") != message_ts:
+            continue
+        for block in cast(list[dict[str, Any]], message.get("blocks") or []):
+            if block.get("type") == "markdown" and isinstance(block.get("text"), str):
+                return cast(str, block["text"])
+        text = message.get("text")
+        return text if isinstance(text, str) else None
+    return None
 
 
 async def _slack_delete_message_impl(  # pyright: ignore[reportUnusedFunction]
@@ -314,6 +339,8 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
     *,
     thread_id: str,
     origin_context_id: str | None,
+    shared_root_alone: bool = False,
+    check_part: Callable[[str], Awaitable[None]] | None = None,
 ) -> TidyResult:
     """Delete a thread whose root and every reply this agent posted.
 
@@ -321,7 +348,10 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
     after the read survives, and Slack keeps it under a "deleted" root.
     Replies go first, then the root, so a failure part-way leaves the root
     and says how many replies were removed. A thread anyone else replied in
-    is refused: delete your own replies with delete_message instead.
+    is refused: delete your own replies with delete_message instead. With
+    `shared_root_alone`, such a thread loses just its root, checked and audited as
+    delete_message deletes it. `check_part` gets the older tool that will run, once the
+    thread is read and before the first deletion.
     """
     channel_id, thread_ts = _split_thread_id(thread_id)
     ctx = await resolve_tidy_context(
@@ -340,7 +370,7 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
         message_id=thread_ts,
     )
     if root.thread_ts not in (None, thread_ts):
-        raise ToolError("that ts is a reply, not a thread root; use delete_message for it")
+        raise ToolError("that ts is a reply, not a thread root; delete it as one message")
     _require_thread_unsealed(ctx, channel_id, root)
     ts_list = await _thread_message_ts(client, channel_id=channel_id, thread_ts=thread_ts)
     async with runtime.session_factory() as session:
@@ -352,10 +382,25 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
             message_ids=ts_list,
         )
     own_by_ts = {p.message_id: p for p in own if p.agent_id == ctx.actor.agent_id}
+    shared = any(ts not in own_by_ts for ts in ts_list)
+    if check_part is not None and (not shared or shared_root_alone):
+        await check_part("delete_message" if shared else "delete_thread")
+    if shared and shared_root_alone:
+        await require_turns_over(
+            runtime, ctx, [root], tool_name="delete_message", operation="message.delete"
+        )
+        await _delete_one(runtime, ctx, auth, client, root, tool="delete_message")
+        return TidyResult(
+            platform=_PLATFORM,
+            channel_id=channel_id,
+            message_id=thread_ts,
+            action="deleted",
+            messages_deleted=1,
+        )
     if any(ts not in own_by_ts for ts in ts_list):
         raise ToolError(
             "this thread has replies that are not yours, so it cannot be deleted. "
-            "Use delete_message on your own replies instead."
+            "Delete your own replies one by one instead."
         )
     replies = [ts for ts in ts_list if ts != thread_ts]
     deleted: list[str] = []

@@ -14,13 +14,14 @@ from weakref import WeakValueDictionary
 import anthropic
 import structlog
 from cachetools import TTLCache
-from daimon.adapters.discord.attachments import prepare_attachments
+from daimon.adapters.discord.attachments import prepare_attachments, video_attachments
 from daimon.adapters.discord.bot import (
     GLOBAL_CAP_NOTICE,
     DaimonBot,
     admission_refusal_message,
     log_anthropic_overload,
 )
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import (
     is_member_daimon_admin,
     is_member_guild_admin,
@@ -34,20 +35,21 @@ from daimon.adapters.discord.context import (
     forwarded_names,
     input_context,
 )
+from daimon.adapters.discord.document_versions import SweepOwner
 from daimon.adapters.discord.feedback_seed import seed_feedback_reactions
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.private_answer import PrivateOffers
 from daimon.adapters.discord.reactions import remove_own_reaction
 from daimon.adapters.discord.tool_confirmation import discord_confirmation_hook
 from daimon.adapters.discord.views import CancelView
+from daimon.adapters.discord.workflow_asks import claim_message
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Subject, authorize
 from daimon.core.channel_audience import (
     audience_mode,
-    channel_has_outsiders,
     log_shadow,
     requester_standing,
+    settled_audience,
 )
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings, env_admits, env_dm_policy
@@ -251,9 +253,7 @@ class DirectMessageCog(commands.Cog):
         """
         if not self._lock(key).locked():
             return False
-        await interaction.response.send_message(
-            embed=build_notice_embed(_BUSY_NOTICE, neutral=True), ephemeral=True
-        )
+        await interaction.response.send_message(view=notice_card(_BUSY_NOTICE), ephemeral=True)
         return True
 
     def _claim_discovery(self, user_id: int) -> bool:
@@ -862,10 +862,9 @@ class DirectMessageCog(commands.Cog):
                 try:
                     # First, so a closed DM makes no conversation.
                     await channel.send(
-                        embed=build_notice_embed(
+                        view=notice_card(
                             f"Private answer from {shown} in "
                             f"{server_name}.\n\nReply here to follow up.",
-                            neutral=True,
                         ),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
@@ -940,7 +939,7 @@ class DirectMessageCog(commands.Cog):
             if live is not None:
                 await request_fresh_start(session, id=live.id, at=datetime.now(UTC))
         await interaction.response.send_message(
-            embed=build_notice_embed(render_fresh_start("the agent"), neutral=True),
+            view=notice_card(render_fresh_start("the agent")),
             ephemeral=True,
         )
         return True
@@ -1005,7 +1004,7 @@ class DirectMessageCog(commands.Cog):
         channel = interaction.channel
         if guild is None or not isinstance(channel, (discord.TextChannel, discord.Thread)):
             await interaction.followup.send(
-                embed=build_notice_embed(
+                view=notice_card(
                     "You can't start a private conversation from here.\n\n"
                     "Run /dm-me in the channel you want to continue from."
                 ),
@@ -1027,7 +1026,7 @@ class DirectMessageCog(commands.Cog):
                 )
                 if not permitted:
                     await interaction.followup.send(
-                        embed=build_notice_embed(
+                        view=notice_card(
                             "Only a platform admin can turn Daimon DMs on or off here."
                         ),
                         ephemeral=True,
@@ -1067,14 +1066,15 @@ class DirectMessageCog(commands.Cog):
                             account_id=principal.account_id,
                         )
                 if action in {"agent", "clear-agent"}:
-                    await interaction.followup.send("DM default agent updated.", ephemeral=True)
+                    await interaction.followup.send(
+                        view=notice_card("DM default agent updated."), ephemeral=True
+                    )
                     return
                 await interaction.followup.send(
-                    embed=build_notice_embed(
+                    view=notice_card(
                         "Daimon DMs are on for this server."
                         if action == "enable"
                         else "Daimon DMs are off for this server.",
-                        neutral=True,
                     ),
                     ephemeral=True,
                 )
@@ -1097,15 +1097,17 @@ class DirectMessageCog(commands.Cog):
                     resolver=runtime.turn_deps.membership_resolver,
                     mode=mode,
                 )
-                # A contained room (an unknown one too) does not move to a DM.
+                # A contained room (an unknown one too) does not move to a DM. Reads only
+                # in this session: the wait for a republish may commit it.
                 room = (
-                    await channel_has_outsiders(
+                    await settled_audience(
                         session,
                         tenant_id=tenant_id,
                         platform="discord",
                         channel_id=source_channel_id,
                         thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
                         mode=mode,
+                        wait=True,
                     )
                     if mode != "off"
                     else None
@@ -1167,16 +1169,13 @@ class DirectMessageCog(commands.Cog):
                 context=context,
             )
             await dm_channel.send(
-                embed=build_notice_embed(
+                view=notice_card(
                     f"Continuing from {source_url}.\n\nSend your next message here. "
                     "To start a new private conversation, run /dm-me in a channel.",
-                    neutral=True,
                 ),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-            await interaction.followup.send(
-                embed=build_notice_embed("Ready in your DMs.", neutral=True), ephemeral=True
-            )
+            await interaction.followup.send(view=notice_card("Ready in your DMs."), ephemeral=True)
         except _DM_FAILURES as exc:
             log.warning(
                 "discord.dm.move_failed",
@@ -1188,7 +1187,7 @@ class DirectMessageCog(commands.Cog):
                 "Couldn't open the conversation. Check that your DMs are open and retry.",
                 settings=self.bot.runtime.settings,
             )
-            await interaction.followup.send(embed=build_notice_embed(message), ephemeral=True)
+            await interaction.followup.send(view=notice_card(message), ephemeral=True)
 
     @commands.Cog.listener()
     async def on_drain(self) -> None:
@@ -1203,6 +1202,13 @@ class DirectMessageCog(commands.Cog):
             or message.author.bot
             or not isinstance(message.channel, discord.DMChannel)
         ):
+            return
+        # A reply to a workflow's ask answers it, before any conversation starts.
+        tenants = tuple(
+            derive_tenant_uuid(platform="discord", workspace_id=str(g.id))
+            for g in message.author.mutual_guilds
+        )
+        if await claim_message(self.bot.runtime, message, tenants):
             return
         key = (message.author.id, message.channel.id)
         if (burst := self._bursts.join(key, message)) is not None:
@@ -1367,7 +1373,7 @@ class DirectMessageCog(commands.Cog):
         )
         with contextlib.suppress(discord.HTTPException):
             await message.channel.send(
-                embed=build_notice_embed(_DROPPED_NOTICE),
+                view=notice_card(_DROPPED_NOTICE),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         if not stopping and reason != "burst_interrupted":
@@ -1392,7 +1398,7 @@ class DirectMessageCog(commands.Cog):
             dm_permission_text("discord") if permission else cold_dm_text("discord", dms_on=dms_on)
         )
         try:
-            await message.channel.send(embed=build_notice_embed(text))
+            await message.channel.send(view=notice_card(text))
         except discord.HTTPException as exc:
             self._cold_dm_notices.forget(person)
             log.warning("discord.dm.cold_notice_failed", error_type=type(exc).__name__)
@@ -1458,7 +1464,7 @@ class DirectMessageCog(commands.Cog):
                 return await sent.edit(**kwargs)
 
             async def delete(sent: discord.Message) -> None:
-                # A pinged answer is posted below its card, which then goes.
+                # The answer is posted below its card, which then goes.
                 await sent.delete()
 
             pings = admission.shown("dm_completion_pings") and admission.shown("completion_pings")
@@ -1466,8 +1472,7 @@ class DirectMessageCog(commands.Cog):
             card = DiscordTurnLifecycle(
                 send=channel.send,
                 edit=edit,
-                # With no delete a late replacement edits the card, as before the toggle.
-                delete=delete if pings else None,
+                delete=delete,
                 agent_name=admission.display_name(admission.agent.name),
                 model_id=shown_model(admission).id,
                 markup=runtime.turn_deps.markup,
@@ -1534,7 +1539,11 @@ class DirectMessageCog(commands.Cog):
             return True
 
         self.bot.schedule_dm_output_sweep(
-            message.channel, outputs, may_post=may_post, lifecycle=card
+            message.channel,
+            outputs,
+            may_post=may_post,
+            lifecycle=card,
+            owner=SweepOwner(reply.conversation.tenant_id, reply.grant.human_invocation),
         )
 
     async def _reply(
@@ -1598,7 +1607,7 @@ class DirectMessageCog(commands.Cog):
             files = [a for held in messages for a in _attachments(held)]
             forwards = forwarded_names(messages)
             if not (text.strip() or files or forwarded_lines(messages)):
-                await message.channel.send(embed=build_notice_embed(_EMPTY_NOTICE))
+                await message.channel.send(view=notice_card(_EMPTY_NOTICE))
                 return
             # A DM has no card: over the cap it waits under the typing
             # indicator. Only the process-wide cap applies, as before; a
@@ -1620,7 +1629,7 @@ class DirectMessageCog(commands.Cog):
                 )
                 try:
                     await message.channel.send(
-                        embed=build_notice_embed(GLOBAL_CAP_NOTICE),
+                        view=notice_card(GLOBAL_CAP_NOTICE),
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
                 finally:
@@ -1639,7 +1648,7 @@ class DirectMessageCog(commands.Cog):
                 async with message.channel.typing():
                     if await ticket.wait(asyncio.Event()) != "started":
                         await message.channel.send(
-                            embed=build_notice_embed(QUEUE_TIMED_OUT_TEXT),
+                            view=notice_card(QUEUE_TIMED_OUT_TEXT),
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                         return
@@ -1693,6 +1702,7 @@ class DirectMessageCog(commands.Cog):
                         prefix="\n".join(part for part in (context, prefix) if part),
                         reseed_prefix=reseed_prefix,
                         image_blocks=image_blocks,
+                        video_attachments=video_attachments(files),
                         history_notes=[
                             *(f"[attachment: {a.filename}]" for a in files),
                             *(f"[attachment: {name}]" for name in forwards),
@@ -1777,7 +1787,7 @@ class DirectMessageCog(commands.Cog):
             )
             with contextlib.suppress(discord.HTTPException):
                 await message.channel.send(
-                    embed=build_notice_embed(error),
+                    view=notice_card(error),
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             await self._report(conversation.tenant_id, "reply", message)

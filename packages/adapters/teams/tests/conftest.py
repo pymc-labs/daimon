@@ -643,6 +643,12 @@ async def provisioned_tenant(db_session_factory: async_sessionmaker[AsyncSession
 
 
 @pytest.fixture(autouse=True)
+def older_card_mode(plain_cards: None) -> None:
+    """Most tests are about the turn, not the card: they run on the plain card and the answer
+    that replaces it. A test of the defaults reads its own settings."""
+
+
+@pytest.fixture(autouse=True)
 def no_boot_provisioning() -> Iterator[AsyncMock]:
     """Boot provisioning reconciles against MA; service tests skip it."""
     with patch(

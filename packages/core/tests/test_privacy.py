@@ -30,6 +30,7 @@ from daimon.core.channel_environments import (
     build_limited_network_confirm,
 )
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.erasure import ERASABLE
 from daimon.core.privacy import (
     DELETE_PAUSED,
     MONITORED_LINE,
@@ -51,6 +52,7 @@ from daimon.core.stores import microsoft_user_tokens as microsoft_tokens_store
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores import slack_turn_contexts as slack_turn_contexts_store
 from daimon.core.stores import slack_user_tokens as slack_user_tokens_store
+from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.testing.factories import (
     link_principals,
@@ -585,6 +587,28 @@ async def test_preview_and_purge_agree_on_connector_tokens(
     assert left == 0, "no connector token may survive the purge"
 
 
+async def test_preview_and_purge_agree_on_workflows(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    spec = {"schema": "daimon.workflow/v1", "name": "Mine", "start": "a", "nodes": {}}
+    await workflows_store.create_workflow(
+        db_session, tenant_id=tenant.id, owner_account_id=account.id, name="Mine", spec=spec
+    )
+    await db_session.commit()
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=account.id)
+    assert preview.workflows.count == 1, "the person's private workflow is counted"
+    assert "1 workflow record" in summary_line(preview), "the privacy card must list it"
+    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    assert report.db.workflows == 1, "purge must erase the workflow it previewed"
+    async with db_session_factory() as session:
+        left = await workflows_store.count_for_account(session, account_id=account.id)
+    assert left == 0, "nothing of the person may survive in workflows"
+
+
 async def test_preview_and_purge_agree_on_web_people_and_their_sessions(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -1051,11 +1075,13 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "agent_post_requesters": "agent_post_requesters",
         "agent_chat_session_links": "agent_chat_session_links",
         "platform_user_names": "platform_user_names",
+        "away_statuses": "away_statuses",
         "teams_messages": "teams_messages",
         "microsoft_user_tokens": "microsoft_user_tokens",
         "web_people": "web_people",
         "web_admin_grants": "web_admin_grants",
         "monitored_events": "monitored_events",
+        "workflows": "workflows",
         "ops_events": "ops_events",
         "mux_slots": "mux_slots",
         "mux_binding_generations": "mux_binding_generations",
@@ -1065,6 +1091,13 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mux_release_requests": "mux_release_requests",
         "mux_operations": "mux_operations",
         "host_call_cards": "host_call_cards",
+        "account_external_ids": "account_external_ids",
+        "pending_identity_links": "pending_identity_links",
+        "access_policy_notes": "access_policy_notes",
+        "history": "history",
+        "github_user_access": "github_user_access",
+        "routine_tool_approvals": "routine_tool_approvals",
+        "prompt_rewrite_backups": "prompt_rewrite_backups",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1131,6 +1164,25 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         # the admin grants of the account.
         "web_people": "account_id FK -> accounts.id",
         "monitored_events": "account_id FK -> accounts.id; monitoring.delete_for_account",
+        # workflows.erase_for_account: private workflows (with runs) deleted, shared ones
+        # needs_owner, access and answers deleted, answer text cleared, runs' triggered_by
+        # tombstoned. Other person columns are attribution only, ON DELETE SET NULL.
+        **dict.fromkeys(
+            (
+                "workflows",
+                "workflow_versions",
+                "workflow_access",
+                "workflow_grants",
+                "workflow_publish_requests",
+                "workflow_trigger_secrets",
+                "workflow_runs",
+                "workflow_waits",
+                "workflow_wait_answers",
+                "workflow_proposals",
+                "workflow_wait_posts",
+            ),
+            "accounts.id FKs; workflows.erase_for_account",
+        ),
         "ops_events": "account_id FK -> accounts.id; ops_events.delete_for_account",
         "gemini_records": "account_id with no FK; gemini.delete_records_for_account",
         "workspace_admins": "account_id FK -> accounts.id",
@@ -1154,6 +1206,10 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         # An agent-chat session's record of where it came from: erasure clears its grant,
         # channel and account (`erasure.ERASABLE`, `agent_chat_session_links`).
         "usage_reconcile_progress": "agent_chat_account_id, no FK; cleared with grant and channel",
+        # A person's accounts elsewhere and the ties held for their chat user ids
+        # (`erasure.ERASABLE`); who made a tie for someone else is ON DELETE SET NULL.
+        "account_external_ids": "account_id FK cascade; external_ids.delete_for_account",
+        "pending_identity_links": "by chat user id; external_ids.delete_pending_for_platform_user",
     }
     # Intentional exclusions, each justified inline.
     allowlist: frozenset[str] = frozenset(
@@ -1307,8 +1363,31 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             "support_menus",
             "support_menu_places",
             "support_channels",
+            # Discord's own statement of who is in a server (a member's user id, role ids
+            # and time-out) and of a channel's overwrites, some naming a member. The next
+            # sync writes them back, and deleting a current member's row could open a room
+            # they cannot see. A member row goes when the person leaves the server
+            # (`discord_raw_facts.drop_members`) or the install ends; a member overwrite
+            # when its channel goes, a whole-set replace no longer lists it, or the
+            # install ends.
+            "discord_member_facts",
+            "discord_overwrite_facts",
+            # The numbers of a workspace's access policy writes. Erasure clears the notes
+            # (`why`, `approved_by`) the person typed on their own writes
+            # (`access_policy_notes`), then who wrote them is ON DELETE SET NULL. A note
+            # another admin typed may name the person; it is the workspace's record and
+            # stays until the workspace is retired.
+            "access_policy_revisions",
+            # An operator's decision before switching Spaces on: `decided_by` is a name
+            # typed by whoever ran the switch, tied to no account or chat user id
+            # (`spaces.record_decision`). It is the workspace's record and goes when the
+            # workspace is retired (tenant_id ON DELETE CASCADE).
+            "space_switch_decisions",
         }
     )
+    assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"
+    # A module that erases its own rows names its tables on its `ERASABLE` entry.
+    purged |= {table: f"erasure entry {e.key}" for e in ERASABLE for table in e.tables}
 
     in_scope: dict[str, str] = {}
     for name, table in Base.metadata.tables.items():

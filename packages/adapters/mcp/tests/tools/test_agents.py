@@ -1479,8 +1479,10 @@ async def test_fork_agent_impl_normalizes_stale_guidance_block(
     assert forked_system.count("<!-- daimon:credential-guidance") == 1, (
         "fork must carry the guidance block exactly once, not stacked"
     )
+    from daimon.core.agent_guidance import without_credential_guidance
+
     assert CREDENTIAL_GUIDANCE_BLOCK in forked_system, "fork must carry the current block"
-    assert forked_system.endswith("SOURCE PROMPT BODY"), (
+    assert without_credential_guidance(forked_system) == "SOURCE PROMPT BODY", (
         "the source's own prompt body must survive the normalization"
     )
 
@@ -5451,6 +5453,7 @@ def _cap_router(
                 ma_agent_payload(
                     id="ag_a",
                     name="a",
+                    mcp_servers=existing_mcp_servers,
                     metadata={
                         "daimon_tenant": str(tenant_id),
                         "daimon_name": "a",
@@ -6043,7 +6046,9 @@ async def test_the_agents_owner_may_change_its_prompt_and_connections(
         skills=None,
         expected_ma_agent_id="ag_scoped",
     )
-    assert captured["system"].endswith("the owner's prompt")
+    from daimon.core.agent_guidance import without_credential_guidance
+
+    assert without_credential_guidance(captured["system"]) == "the owner's prompt"
 
 
 @pytest.mark.parametrize("who", ["member", "agent_key", "client"])
@@ -6486,7 +6491,9 @@ async def test_a_member_who_creates_an_agent_in_chat_lists_gets_and_edits_it(
         skills=None,
         expected_ma_agent_id="ag_draft",
     )
-    assert updates and updates[-1]["system"].endswith("my prompt")
+    from daimon.core.agent_guidance import without_credential_guidance
+
+    assert updates and without_credential_guidance(updates[-1]["system"]) == "my prompt"
 
     # Someone else's draft stays out of sight.
     assert await _list_agents_impl(runtime, them, None) == []
@@ -6537,3 +6544,118 @@ async def test_connection_write_keeps_ownership_without_using_delegation(
         with pytest.raises(ToolError, match="platform admin or this agent's owner"):
             await call
         assert captured == {}
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "already-held"])
+async def test_update_agent_refuses_a_new_daimon_actions_connection_and_keeps_an_old_one(
+    db_session_factory: async_sessionmaker[AsyncSession], existing: bool
+) -> None:
+    tenant_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    update_calls: list[dict[str, Any]] = []
+    taken = {"name": "daimon-actions", "type": "url", "url": "https://x.example.com/mcp"}
+    router = _cap_router(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        existing_skills=[],
+        existing_mcp_servers=[taken] if existing else [],
+        update_calls=update_calls,
+    )
+    client = build_fake_anthropic(router.dispatch)
+    auth = auth_identity(account_id, tenant_id)
+
+    async def update() -> None:
+        await _update_agent_impl(
+            _runtime(client, session_factory=db_session_factory),
+            auth,
+            name="a",
+            model=None,
+            description=None,
+            system=None,
+            tools=None,
+            mcp_servers=[taken],  # type: ignore[list-item]
+            skills=None,
+        )
+
+    if existing:
+        await update()
+        assert len(update_calls) == 1, "a connection the agent already has stays"
+    else:
+        with pytest.raises(ToolError, match="reserved"):
+            await update()
+        assert not update_calls
+
+
+async def test_a_refused_update_moves_to_no_other_provider(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model on another provider with a new reserved-name connection: nothing changes."""
+    from daimon.adapters.mcp.tools import agents as agents_mod
+
+    moved: list[object] = []
+
+    async def change(*args: object) -> None:
+        moved.append(args)
+
+    monkeypatch.setattr(agents_mod, "_move_to_other_provider", lambda _auth, _model: object())
+    monkeypatch.setattr(agents_mod, "_change_agent_model", change)
+    tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
+    update_calls: list[dict[str, Any]] = []
+    router = _cap_router(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        existing_skills=[],
+        existing_mcp_servers=[],
+        update_calls=update_calls,
+    )
+    client = build_fake_anthropic(router.dispatch)
+    with pytest.raises(ToolError, match="reserved"):
+        await _update_agent_impl(
+            _runtime(client, session_factory=db_session_factory),
+            auth_identity(account_id, tenant_id),
+            name="a",
+            model="other-provider-model",
+            description=None,
+            system=None,
+            tools=None,
+            mcp_servers=[{"name": "daimon-actions", "type": "url", "url": "https://x.example/mcp"}],  # type: ignore[list-item]
+            skills=None,
+        )
+    assert moved == [] and update_calls == [], "a refused edit changes nothing"
+
+
+async def test_a_connection_edit_with_a_provider_move_moves_the_named_agent(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent's own name reaches the provider move, never a connection's."""
+    from daimon.adapters.mcp.tools import agents as agents_mod
+
+    moved: list[str] = []
+
+    async def change(_runtime: object, _auth: object, name: str, *_rest: object) -> None:
+        moved.append(name)
+
+    monkeypatch.setattr(agents_mod, "_move_to_other_provider", lambda _auth, _model: object())
+    monkeypatch.setattr(agents_mod, "_change_agent_model", change)
+    tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
+    update_calls: list[dict[str, Any]] = []
+    router = _cap_router(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        existing_skills=[],
+        existing_mcp_servers=[],
+        update_calls=update_calls,
+    )
+    client = build_fake_anthropic(router.dispatch)
+    await _update_agent_impl(
+        _runtime(client, session_factory=db_session_factory),
+        auth_identity(account_id, tenant_id),
+        name="a",
+        model="other-provider-model",
+        description=None,
+        system=None,
+        tools=None,
+        mcp_servers=[{"name": "crm", "type": "url", "url": "https://crm.example/mcp"}],  # type: ignore[list-item]
+        skills=None,
+    )
+    assert moved == ["a"], moved

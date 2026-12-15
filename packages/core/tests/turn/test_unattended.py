@@ -10,6 +10,7 @@ import httpx
 import pytest
 from daimon.core.mux_backend import platform_scope
 from daimon.core.tool_safety import (
+    SessionAnnotationLookup,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
@@ -96,10 +97,102 @@ async def test_posture_reads_annotations_only_through_its_seam(trusted: bool) ->
         public_url=None,
         session_factory=MagicMock(),
         tenant_id=uuid.uuid4(),
-        annotations_for=lookup,
+        annotations_for=SessionAnnotationLookup.by_attached_name(("linear",), lookup),
     )
     assert (await posture.decide(_call("memory_flag_list"))).allow is trusted
     assert seen == (["linear/memory_flag_list"] if trusted else [])
+
+
+async def test_a_dm_session_reads_a_signed_relay_server_with_its_own_relay_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`dm_session_authority` hands the lookup a twin of the relay credential mounted by the
+    session it authorizes, for that session's agent, and `unattended_posture` passes it on."""
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn import unattended
+
+    tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
+    session = _session().model_copy(
+        update={
+            "vault_ids": ["vlt_relay", "vlt_main"],
+            "metadata": {
+                MA_METADATA_KEY_TENANT: str(tenant_id),
+                MA_METADATA_KEY_ACCOUNT: str(account_id),
+            },
+        }
+    )
+    deps = MagicMock()
+    deps.tool_safety = ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",))
+    deps.settings = deps.public_url = deps.fernet = None
+    admission = MagicMock()
+    admission.agent.id, admission.account_id, admission.grant = session.agent.id, account_id, None
+    twin, lookup = MagicMock(), MagicMock()
+    monkeypatch.setattr(unattended, "session_relay_token", twin)
+    monkeypatch.setattr(unattended, "mcp_annotation_lookup", lookup)
+
+    await unattended.dm_session_authority(
+        deps,
+        admission,
+        session.id,
+        tenant_id=tenant_id,
+        read_session=AsyncMock(return_value=session),
+    )
+
+    (made,) = twin.call_args_list
+    assert made.args == (deps.anthropic,)
+    assert {k: v for k, v in made.kwargs.items() if k != "scope"} == {
+        "vault_ids": ["vlt_relay", "vlt_main"],
+        "account_id": account_id,
+        "agent_id": derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
+        "jwt_secret": deps.mcp.jwt_secret,
+        "sessionmaker": deps.sessionmaker,
+    }
+    assert (made.kwargs["scope"].tenant_id, made.kwargs["scope"].account_id) == (
+        str(tenant_id),
+        str(account_id),
+    )
+    assert lookup.call_args.kwargs["relay_token"] is twin.return_value
+
+
+async def test_a_posture_given_no_relay_context_reads_no_hints() -> None:
+    """A caller with no settings cannot know the deployment's relay entries, so a trusted
+    name alone approves nothing; told there are none, the name counts."""
+    from daimon.core import mcp_tool_annotations
+    from daimon.core.mcp_tool_annotations import RelayCatalogues
+
+    reads: list[str] = []
+
+    async def catalogue(url: str, token: str | None) -> list[dict[str, Any]]:
+        reads.append(url)
+        return [{"name": "memory_flag_list", "annotations": {"readOnlyHint": True}}]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(mcp_tool_annotations, "read_mcp_catalogue", catalogue)
+        for relays, allowed in ((None, False), (RelayCatalogues(), True)):
+            posture = unattended_posture(
+                ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",)),
+                session=_session(),
+                public_url=None,
+                session_factory=None,
+                tenant_id=None,
+                relays=relays,
+            )
+            assert (await posture.decide(_call("memory_flag_list"))).allow is allowed
+    assert reads == ["https://linear.example/mcp"], "read only once the entries are known"
+
+    async def plain(call: ToolCall) -> ToolAnnotations | None:
+        raise AssertionError("a lookup that is not a session's is never asked")
+
+    posture = unattended_posture(
+        ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",)),
+        session=_session(),
+        public_url=None,
+        session_factory=None,
+        tenant_id=None,
+        annotations_for=plain,
+    )
+    assert not (await posture.decide(_call("memory_flag_list"))).allow
 
 
 @pytest.mark.parametrize("enabled", [False, True])
