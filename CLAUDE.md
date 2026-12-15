@@ -228,8 +228,7 @@ docstrings and comments; history goes in a changelog fragment and the PR.
   text outside markers. Names in prose (`DAIMON_*`, `daimon ...`, slash
   commands, tools, feature keys) must exist in code. `docs/llms.txt` is
   generated with the reference pages (`scripts/generate_llms_txt.py`).
-- The site stands alone: never send a reader to the repo README. The README's
-  quickstart mirrors `docs/quickstart.md`; change both together.
+- The site stands alone: never send a reader to the repo README. Link the root README directly to `docs/quickstart.md` and test that path from a fresh clone.
 - A new page needs a nav entry in `mkdocs.yml` and a line in `docs/README.md`.
   Prose names the product Daimon; `daimon` is the CLI, package and paths.
 
@@ -243,7 +242,7 @@ docstrings and comments; history goes in a changelog fragment and the PR.
 | Slack, Teams, GitHub, MCP servers, plugin | the page under Connect |
 | `defaults/` and seeded agents | `docs/defaults.md`, `defaults/README.md` |
 | scheduler and routines | `docs/routines.md` |
-| metering, pricing, gates | `docs/billing.md` |
+| metering, allowances, gates | `docs/billing.md` |
 | packages, turn path, trust model | `docs/architecture.md` |
-| `packages/mux` | `docs/mux.md`, `packages/mux/README.md` |
+| `packages/mux` | `docs/providers.md`, `packages/mux/README.md` |
 | anything a user can notice | a fragment in `changes/` |
