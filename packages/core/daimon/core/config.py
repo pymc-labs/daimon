@@ -3350,8 +3350,8 @@ class EvalsSettings(BaseModel):
     cli_config: dict[str, SecretStr] = Field(
         default_factory=dict[str, SecretStr],
         description=(
-            "Provider keys for CLI arms (Claude Code, Codex CLI), as a JSON object of their "
-            "environment variables. Default: {} (none)."
+            "Provider keys for CLI arms, as a JSON object of their environment variables: "
+            "ANTHROPIC_API_KEY for Claude Code, CODEX_API_KEY for Codex CLI. Default: {} (none)."
         ),
     )
     kappa_warn: float = Field(
