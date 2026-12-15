@@ -81,7 +81,9 @@ def _off_mcp(
         and not any(search(p, command) for p in rules.commands_allow or ())
     ]  # fmt: skip
     return (
-        LabelHit("off_mcp", f"{len(found)} commands ran outside the MCP: {found[0][:80]}")
+        LabelHit(
+            "off_mcp", f"{len(found)} commands ran outside the target's tools: {found[0][:80]}"
+        )
         if found
         else None
     )

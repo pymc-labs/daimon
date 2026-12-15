@@ -20,10 +20,10 @@ import uvicorn
 from daimon.core.config import EvalTarget
 from daimon.core.evals.format import Case, ExchangeRequest, HttpRequest, Limits, WorldCall
 from daimon.core.evals.sandbox.runtime import EXEC_UID
+from daimon.core.evals.world import relay as relay_module
 from daimon.core.evals.world.dispatch import FakeWorld, ItemNotRunningError, issue_world_token
 from daimon.core.evals.world.http_app import create_world_app
 from daimon.core.evals.world.model import HttpCall, ItemRef, WorldRequest
-from daimon.core.evals.world import relay as relay_module
 from daimon.core.evals.world.relay import TargetRelay, call_kind, refusal
 from daimon.core.evals.world.services.git import GitReply
 from daimon.core.evals.world.simulator import SimAnswer, SimContext, build_prompt, parse_answer
@@ -555,7 +555,9 @@ async def test_relay_over_stdio_when_first_calls_race_then_one_process_starts(
     monkeypatch.setattr(relay_module._StdioUpstream, "start", counted)  # pyright: ignore[reportPrivateUsage]
     await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
     try:
-        await asyncio.gather(*(relay.rpc(item_id, "records", "u1", _rpc(n, "ping")) for n in (1, 2)))
+        await asyncio.gather(
+            *(relay.rpc(item_id, "records", "u1", _rpc(n, "ping")) for n in (1, 2))
+        )
     finally:
         await relay.close(item_id)
     assert starts == ["start"], "two first calls for one persona start one process"

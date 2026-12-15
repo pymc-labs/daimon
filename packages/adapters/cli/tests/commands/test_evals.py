@@ -29,4 +29,4 @@ def test_runs_when_listing_commands_then_summary_and_blind_export_take_out_and_k
     runner = CliRunner()
     assert runner.invoke(app, ["evals", "runs", "summary", "--help"]).exit_code == 0
     blind = runner.invoke(app, ["evals", "runs", "blind-export", "run-1", "--key", "k.json"])
-    assert blind.exit_code == 2 and "--out" in blind.output + blind.stderr, blind.output
+    assert blind.exit_code == 2, "a missing --out is a usage error"

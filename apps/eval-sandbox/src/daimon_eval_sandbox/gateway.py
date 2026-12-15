@@ -3,10 +3,10 @@
 The gateway dials out in two cases only, both checked in `server_connect`, which every
 upstream connection passes (raw TCP, failed hooks and tunnels included): TLS to a
 control-plane host on the executor's port, tunnelled untouched (a CLI arm's provider host, in
-`exec_header_hosts`, is opened so the gateway sets its key, which only its uid reads), and package-registry reads
-when the `eval_package_registries` feature allows them. Every other dial is refused. The
-executor's requests to live MCP targets (`targets`, a CLI arm's) go to the world, which relays
-them.
+`exec_header_hosts`, is opened so the gateway sets its key, which only its uid reads), and
+package-registry reads when the `eval_package_registries` feature allows them. Every other
+dial is refused. The executor's requests to live MCP targets (`targets`, a CLI arm's) go to
+the world, which relays them.
 """
 
 from __future__ import annotations

@@ -30,13 +30,12 @@ from daimon.core.pricing import UsageTokens, cost_of_bucket, side_call_rates
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
 from daimon.core.usage_recording import record_auxiliary_usage
 from mux.contracts.ids import Provider
-from mux.profiles import CONTROL_PLANE_HOSTS
+from mux.profiles import CLI_PROVIDERS, CONTROL_PLANE_HOSTS
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 
-PROVIDERS: Final[Mapping[str, Provider]] = {"claude_code": "anthropic", "codex_cli": "openai"}
 """Whose models each CLI calls, with the key in `cli_config`."""
 KEYS: Final[Mapping[str, tuple[str, str, str]]] = {
     "claude_code": ("ANTHROPIC_API_KEY", "x-api-key", "{}"),
@@ -259,7 +258,7 @@ def parse_codex(stdout: str, model: str) -> CliTurn:
     content: list[ContentBlock] = []
     session: str | None = None
     usage: list[ModelUse] = []
-    error: str | None = "the CLI ended without finishing its turn"
+    error: str | None = "the CLI stopped before it finished"
     for line in stdout.splitlines():
         try:
             event = _CodexEvent.model_validate_json(line)
@@ -336,7 +335,7 @@ class CliTurns:
     async def turn(self, request: TurnRequest) -> None:
         live = request.arm.live
         assert live is not None and live.backend in PARSERS, "a CLI arm"
-        parse, provider = PARSERS[live.backend], PROVIDERS[live.backend]
+        parse, provider = PARSERS[live.backend], CLI_PROVIDERS[live.backend]
         item = self._items.get(request.item_id) or await self._open(request)
         limit = request.time_left.total_seconds() + _GRACE_S if request.time_left else None
         post = asyncio.create_task(self._post(item, request.text, limit))
@@ -413,12 +412,12 @@ class CliTurns:
         if variable not in self._config:
             raise ValueError(f"CLI arms on {live.backend} need {variable} in cli_config")
         item = self._items[request.item_id] = _Item(secrets.token_urlsafe(32))
+        provider_hosts = CONTROL_PLANE_HOSTS[CLI_PROVIDERS[live.backend]]
         config = {variable: PLACEHOLDER_KEY, "CLI_KIND": live.backend, "CLI_MODEL": live.model,
                   "CLI_TOKEN": item.token, "CLI_TARGETS": ",".join(names)}  # fmt: skip
         item.pod = await start_pod(
             self._pods, self._world, request, "cli", config,
-            control_plane=CONTROL_PLANE_HOSTS[PROVIDERS[live.backend]],
-            exec_header_hosts=CONTROL_PLANE_HOSTS[PROVIDERS[live.backend]],
+            control_plane=provider_hosts, exec_header_hosts=provider_hosts,
             targets=frozenset(f"{n}{TARGET_SUFFIX}" for n in names),
             exec_headers={header: value.format(self._config[variable])},
         )  # fmt: skip
