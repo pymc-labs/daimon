@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from daimon.testing.db import committing_sessionmaker as committing_sessionmaker
 from daimon.testing.db import db_clean as db_clean
+from daimon.testing.db import db_committing_engine as db_committing_engine
+from daimon.testing.db import db_committing_pool as db_committing_pool
 from daimon.testing.db import db_engine as db_engine
 from daimon.testing.db import db_schema as db_schema
 from daimon.testing.db import db_session as db_session
@@ -33,11 +35,13 @@ from daimon.testing.turn_router import (
     build_turn_router,
     turn_events,
 )
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from .drivers.discord_driver import DiscordDriver
 from .drivers.protocol import PlatformDriver
 from .drivers.slack_driver import SlackDriver
 from .drivers.teams_driver import TeamsDriver
+from .drivers.web import WebDriver
 
 if TYPE_CHECKING:
     from daimon.testing.qa_mcp_host import SharedQaHost
@@ -57,6 +61,18 @@ def driver(request: pytest.FixtureRequest) -> PlatformDriver:
     if request.param == "slack":
         return SlackDriver()
     return TeamsDriver()
+
+
+@pytest.fixture
+async def web_driver(
+    db_clean: None,  # the web driver's people and chats start from a wiped schema
+    db_committing_engine: AsyncEngine,  # web turns run on it, so it must outlive the driver
+) -> AsyncIterator[WebDriver]:
+    """The web app's driver, for the parity cases that run on it. Give it a sessionmaker on
+    `db_committing_engine`, as its turns need connections of their own; it ends its running
+    turns when the test ends."""
+    async with WebDriver() as web:
+        yield web
 
 
 @pytest.fixture(autouse=True)
