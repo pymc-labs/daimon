@@ -13,6 +13,7 @@ import signal
 import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -35,6 +36,7 @@ from daimon.core.evals.eval_tenant import eval_tenant
 from daimon.core.evals.format import Arm, JsonObject, Safety, to_document
 from daimon.core.evals.from_thread import ThreadRecord, ThreadSource
 from daimon.core.evals.review import ReviewService, ScoreDraft
+from daimon.core.evals.runner.cli import CliTurns
 from daimon.core.evals.runner.item import ItemDeps
 from daimon.core.evals.runner.probe import ProbeTurns
 from daimon.core.evals.runner.turns import EvalTurns, PodSettings
@@ -704,7 +706,12 @@ async def _work(reap_every_s: float) -> None:
         relay = TargetRelay(rt.sessionmaker, evals.targets)
         rate = float(evals.sandbox_rate_usd_per_hour)
         presses = CredentialPresses(rt.sessionmaker)
-        items = ItemDeps(rt.sessionmaker, ArmTurns(turns, probe=ProbeTurns(relay)), world,
+        cli = CliTurns(
+            rt.sessionmaker, world, replace(pods, image=evals.cli_image),
+            {k: v.get_secret_value() for k, v in evals.cli_config.items()},
+        ) if evals.cli_image else None  # fmt: skip
+        arms = ArmTurns(turns, probe=ProbeTurns(relay), cli=cli)
+        items = ItemDeps(rt.sessionmaker, arms, world,
                          sandbox_rate_usd_per_hour=rate, presses=presses, requester=simulator,
                          targets=relay)  # fmt: skip
         app, port = create_world_app(world, relay), evals.world_port
