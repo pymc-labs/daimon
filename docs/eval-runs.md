@@ -38,23 +38,30 @@ daimon evals worker
 
 ## Live targets
 
-A run reaches a live target only through its safety policy, set per run with `safety` in the
-draft or `--safety` on `runs start`:
+A target is available only in the workspaces its `workspaces` setting lists, and only owners and
+admins start runs whose cases call one. A run reaches a live target only through its safety
+policy, set per run with `safety` in the draft or `--safety` on `runs start`:
 
 - `read_only` (the default) refuses any call to a tool that lacks `readOnlyHint: true`.
-- `draft_then_cancel` also allows writes, but refuses a call whose tool name and arguments match
-  the target's `confirm` pattern. A target without one cannot run it.
+- `draft_then_cancel` also allows writes to tools marked `destructiveHint: false`. It refuses a
+  call that sets the target's `confirm` argument to anything but empty, `false`, `0` or `no`. A
+  target without a `confirm` argument cannot run it, and the person who runs Daimon approves
+  each such run before it starts.
 
 A refused call returns an error result to the agent and is logged as denied with its reason.
+The relay passes only `initialize`, `ping`, `tools/list`, `tools/call` and their notifications.
 Cases that use a target run only on probe and CLI arms.
 
 A probe arm has no model and costs nothing. It sends `initialize` and `tools/list`, then the
 case's scripted `probe` calls, each made as a named participant. Use it in CI against a test
-server. A CLI arm runs Claude Code or Codex CLI in a sandbox with its own home directory. Its MCP
+server.
+
+A CLI arm runs Claude Code or Codex CLI in a sandbox with its own home directory. Its MCP
 configuration points at the target through the gateway, so the same wire log and policy apply.
 Set [`DAIMON_EVALS__CLI_IMAGE`](configuration.md#daimon_evals__cli_image) and the provider keys in
-[`DAIMON_EVALS__CLI_CONFIG`](configuration.md#daimon_evals__cli_config). A CLI arm costs like a
-live arm.
+[`DAIMON_EVALS__CLI_CONFIG`](configuration.md#daimon_evals__cli_config). The gateway adds the
+arm's key to its calls to the provider, so the CLI never holds it. A CLI arm costs like a live
+arm, including a turn stopped by its time limit or the run's cap.
 
 A suite's context profiles place files in the workspace before an item runs, such as a bare
 workspace against one with local scripts the agent could use instead of the target. An arm picks
@@ -151,7 +158,8 @@ with the key kept apart:
 daimon evals runs blind-export RUN_ID --out items.zip --key key.json
 ```
 
-The export holds each finished item and its case with no arm, model, cost or wire log. The key
+The export holds each finished item and its case with no arm, model, cost or wire log. Of a
+target's calls it keeps only tool calls, not the protocol messages around them. The key
 names each label's arm and each opaque id's item, and is recomputed on request, so nothing new is
 stored. The MCP tool `eval_run_blind_export` returns a short-lived download link and the key.
 <!-- knowledge: web -->

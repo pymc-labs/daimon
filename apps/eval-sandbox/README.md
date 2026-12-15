@@ -4,7 +4,7 @@ The image an eval item runs in. One pod per item, three uids:
 
 | uid | runs | network |
 | --- | --- | --- |
-| `exec` (10000; root for the harness) | the executor: Anthropic environment worker, `codex exec-server`, `gemini-api environments connect`, the harness, or a CLI arm's turn server (`cli.py`: Claude Code or Codex CLI, `cli` target only) | control-plane hosts tunnelled untouched; live MCP targets (`<target>.target.invalid`) through the world; nothing else |
+| `exec` (10000; root for the harness and the CLI turn server) | the executor: Anthropic environment worker, `codex exec-server`, `gemini-api environments connect`, the harness, or a CLI arm's turn server (`cli.py`, which runs Claude Code or Codex CLI as 10000, `cli` target only) | control-plane hosts tunnelled untouched (a CLI arm's opened, so the gateway adds its provider key); live MCP targets (`<target>.target.invalid`) through the world; nothing else |
 | `agent` (10001 and up) | every command the agent runs | the eval world only |
 | `gateway` (61000) | mitmproxy with `gateway.py` and a fake resolver | DNS, the world, and public web ports for control-plane and allowed registry hosts |
 

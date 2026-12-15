@@ -3349,14 +3349,15 @@ class EvalsSettings(BaseModel):
         default_factory=dict[str, EvalTarget],
         description=(
             "Live MCP servers eval suites may name, as a JSON object of name to {url or "
-            "command, profiles, confirm, reset, timeout_s}. Default: {} (none)."
+            "command, profiles, confirm, reset, timeout_s, workspaces}. Default: {} (none)."
         ),
     )
     cli_config: dict[str, SecretStr] = Field(
         default_factory=dict[str, SecretStr],
         description=(
             "Provider keys for CLI arms, as a JSON object of their environment variables: "
-            "ANTHROPIC_API_KEY for Claude Code, CODEX_API_KEY for Codex CLI. Default: {} (none)."
+            "ANTHROPIC_API_KEY for Claude Code, CODEX_API_KEY for Codex CLI. The pod's gateway "
+            "adds the arm's key to its provider calls; the CLI never holds it. Default: {} (none)."
         ),
     )
     kappa_warn: float = Field(

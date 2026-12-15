@@ -133,9 +133,9 @@ simulator with [`DAIMON_EVALS__SIMULATOR_MODEL`](configuration.md#daimon_evals__
 
 A suite can name a live MCP server instead of the fake world. The operator registers it in
 [`DAIMON_EVALS__TARGETS`](configuration.md#daimon_evals__targets): a URL or a stdio command,
-an auth profile per persona and an optional reset command that runs before each item. Suites hold
-only the name. A case maps each participant to a profile, or marks it `removed` to assert that
-access is refused. Calls reach the server as the client made them and are logged with their
+an auth profile per persona, an optional reset command run before each item, and the
+workspaces that may use it. Suites hold only the name. A case maps each participant to a profile, or marks it `removed` to assert that
+access is refused. Calls reach the server as the client made them, logged with their
 JSON-RPC messages, sizes and latency. The server gets an `X-Eval-Item` header to match its own
 traces. See [live targets](eval-runs.md#live-targets).
 
