@@ -39,7 +39,7 @@ class MuxJudgeClient:
         factory = next((provider_completions(p) for p in PROVIDERS if p == backend), None)
         if factory is None:
             raise JudgeUnavailable(f"No {backend} key for judge model {model.model}.")
-        return factory()
+        return factory(None)
 
     async def complete(
         self, model: ModelChoice, system: str, prompt: str, max_tokens: int, *, tenant_id: str
