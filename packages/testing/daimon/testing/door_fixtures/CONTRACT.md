@@ -631,9 +631,10 @@ room can say so with `result._meta["daimon/withheld"] = {"count": 2, "kinds": ["
 (`count` a positive integer, up to 8 short `kinds`, each cut to 40 characters). Daimon
 removes the key before the model sees the answer, notes (in Daimon's own `private_answer_notes`
 table) only the room, the asker and the turn (the id of the message that started it), never what,
-and the room then offers the asker a private answer after that turn. The note is made only for a live person's turn in a shared room, and only when the
-gate (section 7) lets the answer through. The server must send the signal on the same call
-that left content out, and must not put the withheld content itself into the answer.
+and the room then offers the asker a private answer after that turn. The note is made only for a
+live person's turn in a shared room, and only when the gate (section 7) lets the answer through.
+The server must send the signal on the same call that left content out, and must not put the
+withheld content itself into the answer.
 
 A tool answer may also carry a small `coverage` field: one outcome per source (searched, still
 copying, not available with a reason, searched with limits). In a shared room it is made only
