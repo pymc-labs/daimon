@@ -17,6 +17,14 @@ Define which tools agents can use, require independent approval for changes and 
 
 </div>
 
+## What Daimon refuses
+
+Your team requires two independent approvals to publish a report. You’re a reviewer, but this time you started the live run. With self-approval disabled, Daimon refuses your approval.
+
+> You started this run, so someone else must approve it.
+
+One reviewer clicking twice still counts as one approval. [Test the rule](docs/how-daimon-works.md#test-a-two-person-approval) before you roll it out.
+
 ## One workflow across teams
 
 Two teams can ask the same question in different channels. Both can run the same reviewed calculation, even when they have access to different records.
@@ -25,17 +33,13 @@ Two teams can ask the same question in different channels. Both can run the same
 
 **Execution.** Put the calculation behind a [tool](docs/mcp-servers.md) and call it from a fixed [workflow step](docs/workflows.md). That step runs the code your team selected. In a free-form conversation, the agent can choose whether to call the tool.
 
-**Approval.** A team can automate report preparation and reserve publication for a reviewer. Add an [approval step](docs/workflows.md#asks-in-chat) before publication. For live runs, leave self-approval disabled so the person who started the run cannot approve that step. Route rejection and timeout to a stop.
+**Approval.** Put an [approval step](docs/workflows.md#asks-in-chat) before publication. Only the approved path should lead to the publishing tool. Route rejection and timeout to a stop.
 
 A workflow Action uses the agent’s credentials. Limit those credentials to the records its audience may see. For interactive calls, a [signed request](docs/mcp-servers.md#let-a-server-verify-who-is-calling) lets a compatible server verify who asked.
 
 ## Verify a workflow before rollout
 
-Use synthetic records and an isolated destination. Publish a [numbered workflow version](docs/workflows.md) and run it in live mode there. Test mode sends every approval to the tester and skips real writes. Repeat these checks after changes.
-
-1. Run the same calculation from two channels. Verify that each result includes only records its audience may see.
-2. With self-approval disabled, try to approve your own run. Confirm that Daimon refuses. Have the designated reviewer reject it and check that nothing was published.
-3. Start a fresh run and have the reviewer approve it. Confirm that the destination received exactly the change you reviewed.
+Run the same calculation from two channels using synthetic records. Check that each audience sees only the records it may access. Repeat the check after changing permissions.
 
 Use [`daimon workflows verify`](docs/workflows.md#cli) to check the integrity of the run record. Check the publishing service’s own records to confirm what changed there.
 

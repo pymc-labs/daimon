@@ -15,8 +15,18 @@ use a [workflow](workflows.md) with an explicit tool step. Restrict other routes
 
 Anyone with a valid Daimon publication link can open it. For restricted reports, use a service that checks each reader when they open the link. A message already posted in a channel can be seen by the channel’s audience.
 
-Test the same question from two channels with different permissions. Check that the server refuses
-records the audience cannot see. Test a tool with an explicit ask rule in chat and in a routine.
+## Test a two-person approval
+
+Use a sample report and an isolated publishing destination. In a [workflow](workflows.md#asks-in-chat), put an Approval step before publication. Name three eligible reviewers, including yourself. Set `min_approvals` to `2` and `allow_self_approval` to `false`. Only the approved path should publish. Stop on rejection or timeout.
+
+Publish the workflow version and start a live run yourself. Test mode sends every question to the tester and skips real writes, so it cannot demonstrate independent approval.
+
+1. Try to approve your own run. Daimon refuses even though you are on the reviewer list.
+2. Have a second reviewer approve. The report stays unpublished. A repeat approval from that person adds no vote.
+3. Have the remaining reviewer reject the request and give a reason. Check that the destination received nothing.
+4. Start a fresh run and have both other reviewers approve. Check that the destination received the report once.
+
+Use [`daimon workflows verify`](workflows.md#cli) to check the run record. The destination’s own records tell you whether publication succeeded.
 
 ## Workspace
 
