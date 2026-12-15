@@ -91,8 +91,8 @@ def _wrong_tool(
     case: Case, wire: Sequence[WorldCall], aliases: Sequence[ToolAlias]
 ) -> LabelHit | None:
     expected = case.expect.tool_calls
-    if expected is None:
-        return None
+    if expected is None or expected.mode == "subset":
+        return None  # subset: the expected calls are a floor, so other calls are fine
     allowed = [e.match for e in expected.calls if e.max != 0]
     bad = [w for w in wire if not any(matches(p, _as_call(w, aliases)) for p in allowed)]
     names = sorted({str(w.tool) for w in bad})

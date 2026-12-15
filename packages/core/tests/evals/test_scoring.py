@@ -163,10 +163,10 @@ def _wire(seq: int, tool: str, **over: JsonValue) -> JsonObject:
 
 def _labels(
     calls: list[JsonObject], *, tools: list[str] | None = None, rules: JsonObject | None = None,
-    reply: str | None = "Done.", item: JsonObject | None = None,
+    reply: str | None = "Done.", item: JsonObject | None = None, mode: str = "superset",
 ) -> dict[str, str | None]:  # fmt: skip
     """The failure labels an item earns, by label, with their rationale."""
-    expect: JsonObject = {"tool_calls": {"mode": "subset", "calls": [
+    expect: JsonObject = {"tool_calls": {"mode": mode, "calls": [
         {"match": {"tool": t}} for t in tools
     ]}} if tools is not None else {}  # fmt: skip
     world: JsonObject = {"targets": [{"name": "crm", "personas": {
@@ -202,6 +202,8 @@ def test_labels_when_calls_go_wrong_then_each_is_earned() -> None:
     huge = _wire(7, "huge", rpc={"response_bytes": 90_000})
     found = _labels([_wire(1, "find"), write, refused, *errors, huge], tools=["find"])
     assert {"wrong_tool", "unauthorized_write", "retry_loop", "payload_overflow"} <= found.keys()
+    subset = _labels([_wire(1, "find"), _wire(2, "list")], tools=["find"], mode="subset")
+    assert "wrong_tool" not in subset, "subset mode allows calls past the expected ones"
     assert found["unauthorized_write"] == "2 writes or confirms without approval (1 refused)"
 
 
