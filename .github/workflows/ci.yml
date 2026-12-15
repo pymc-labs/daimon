@@ -444,9 +444,10 @@ jobs:
           path: ${{ matrix.suite }}.xml
           if-no-files-found: ignore
 
-  # The mux tests against an environment that holds only daimon-mux, its provider
-  # extras and the test tools, so a stray `daimon` import in mux or its tests fails
-  # here. Versions come from uv.lock; nothing is resolved fresh.
+  # The mux tests against an environment that holds only daimon-mux, its extras (the
+  # provider SDKs and `testing`) and the two pytest plugins CI runs with, so a stray
+  # `daimon` import in mux or its tests fails here. Versions come from uv.lock; nothing
+  # is resolved fresh.
   mux-standalone:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'mux-standalone')
@@ -467,7 +468,7 @@ jobs:
           uv build --package daimon-mux --wheel --out-dir "$RUNNER_TEMP/mux-wheel"
           uv pip install --python "$RUNNER_TEMP/mux-venv/bin/python" \
             -r "$RUNNER_TEMP/mux-requirements.txt" -c "$RUNNER_TEMP/lock-pins.txt" \
-            pytest pytest-asyncio pytest-xdist pytest-timeout pyyaml hypothesis
+            pytest-xdist pytest-timeout
           uv pip install --python "$RUNNER_TEMP/mux-venv/bin/python" --no-deps \
             "$RUNNER_TEMP"/mux-wheel/daimon_mux-*.whl
       - name: daimon is not importable and mux is the installed wheel
