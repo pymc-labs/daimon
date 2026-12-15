@@ -66,6 +66,7 @@ SPEND_LEDGER_REASONS: tuple[str, ...] = (
     "owner_notice_debit",
     "eval_draft_debit",
     "eval_simulator_debit",
+    "eval_cli_debit",
 )
 """Every debit reason this module writes: model spend, as opposed to clawbacks
 or promo expiries. Timed promo credit is drawn down by exactly these rows, so a
@@ -383,8 +384,10 @@ async def _record_tool_model_usage(
     channel_id: str | None,
     agent_id: str | None = None,
     provider: Provider | None = None,
-) -> None:
-    """One usage_events row plus one debit ledger row for a model call made outside a turn.
+    cache_write_input_tokens: int = 0,
+) -> float | None:
+    """One usage_events row plus one debit ledger row for a model call made outside a turn;
+    returns its cost.
 
     Takes plain ints: callers resolve token counts from their own SDK response
     first. `managed_session_id`/`event_id` default to fresh synthetic ids
@@ -414,9 +417,9 @@ async def _record_tool_model_usage(
         model=ModelRef(provider=provider, id=model_id),
         grain="model_request",
         basis="increment",
-        input_tokens=input_tokens + cache_read_input_tokens,
+        input_tokens=input_tokens + cache_read_input_tokens + cache_write_input_tokens,
         output_tokens=output_tokens,
-        input_cache_write_tokens=0,
+        input_cache_write_tokens=cache_write_input_tokens,
         input_cached_tokens=cache_read_input_tokens,
         completeness="measured",
         observed_at=datetime.now(UTC),
@@ -445,6 +448,7 @@ async def _record_tool_model_usage(
             idempotency_key=f"{idempotency_prefix}:{managed_session_id}:{event_id}",
             channel_id=channel_id,
         )
+    return cost
 
 
 async def record_media_usage(
@@ -561,6 +565,7 @@ _AUXILIARY_PURPOSES = {
     "classifier": ("classifier_debit", "classifier"),
     "eval_draft": ("eval_draft_debit", "eval-draft"),
     "eval_simulator": ("eval_simulator_debit", "eval-simulator"),
+    "eval_cli": ("eval_cli_debit", "eval-cli"),
     "owner_notice": ("owner_notice_debit", "owner-notice"),
 }
 
@@ -581,10 +586,12 @@ async def record_auxiliary_usage(
     markup: Decimal = Decimal("1.0"),
     channel_id: str | None = None,
     agent_id: str | None = None,
-) -> None:
-    """A side call on any provider, billed to the message's author at a required price."""
+    cache_write_input_tokens: int = 0,
+) -> float | None:
+    """A side call on any provider, billed to the message's author at a required price;
+    returns its cost. KeyError when no price covers the model."""
     reason, prefix = _AUXILIARY_PURPOSES[purpose]
-    await _record_tool_model_usage(
+    return await _record_tool_model_usage(
         sessionmaker=sessionmaker,
         tenant_id=tenant_id,
         platform_user_id=platform_user_id,
@@ -595,11 +602,14 @@ async def record_auxiliary_usage(
         managed_session_id=managed_session_id,
         event_id=event_id,
         markup=markup,
-        pricing=side_call_rates(model_id, input_tokens + cache_read_input_tokens),
+        pricing=side_call_rates(
+            model_id, input_tokens + cache_read_input_tokens + cache_write_input_tokens
+        ),
         reason=reason,
         session_prefix=prefix,
         idempotency_prefix=prefix,
         channel_id=channel_id,
         agent_id=agent_id,
         provider=provider,
+        cache_write_input_tokens=cache_write_input_tokens,
     )

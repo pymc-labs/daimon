@@ -22,7 +22,7 @@ from mux.contracts.ids import Provider, Scope
 from mux.drivers.anthropic import AnthropicCompletions
 
 type AuxiliaryPurpose = Literal[
-    "thread_naming", "classifier", "owner_notice", "eval_draft", "eval_simulator"
+    "thread_naming", "classifier", "owner_notice", "eval_draft", "eval_simulator", "eval_cli"
 ]
 type CompletionsFactory = Callable[[], Completions]
 
