@@ -18,8 +18,8 @@ server](https://daimon.decision.ai/) instead.
   [Compute sessions](compute.md).
 - **Add a platform or tool:** [Slack](slack.md),
   [Microsoft Teams](teams.md), [GitHub](github.md),
-  [MCP servers](mcp-servers.md) and the
-  [Claude Code plugin](plugin.md).
+  [MCP servers](mcp-servers.md), the [door package](door-package.md) for a
+  server Daimon calls, and the [Claude Code plugin](plugin.md).
 <!-- knowledge: web -->
 - **Use it in a browser:** the [web app](web.md).
 <!-- /knowledge -->
