@@ -1,12 +1,8 @@
 # Permissions
 
-What each channel rule, agent rule and tool rule limits, who can change them,
-and which turns are held to one channel. Read it before you restrict a channel,
-pin an agent to one, or let clients into a shared channel.
-
 Two rules say what reaches whom. A **channel rule** says whose turns may read a
 channel and who may write in it. An **agent rule** says where an agent may run.
-Every limit below follows from these two. Who owns what is on
+Who owns what is on
 [isolation.md](isolation.md), and who counts as an admin on
 [admins.md](admins.md).
 
@@ -35,7 +31,7 @@ thread takes the strictest of its own, its channel's and its category's rule.
 On Discord, a direct @mention in a `writers: none` channel gets a lock
 reaction and a DM naming the rule, so "not allowed here" does not look like
 "Daimon is down". It sends at most one per person per channel within
-[the cooldown](configuration.md#daimon_discord__protected_channel_notice_cooldown_min).
+[the cooldown](https://pymc-labs.github.io/daimon/configuration/#daimon_discord__protected_channel_notice_cooldown_min).
 
 ## What a channel rule limits
 
@@ -102,10 +98,9 @@ The MCP tool `set_agent_tool_rule` does the same. The key is exactly
 A server name never contains `/`, and attaching one is refused.
 Changing either makes the rule stop matching. Only a person can edit rules: an
 agent key, or an agent acting for an admin, is refused. Every edit is audited.
-Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
-([configuration.md](configuration.md#daimon_tool_safety__enabled)) and
-`DAIMON_TOOL_SAFETY__AGENT_RULES`
-([configuration.md](configuration.md#daimon_tool_safety__agent_rules)) are true.
+Use [Tool safety](https://pymc-labs.github.io/daimon/features/) and enable
+[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules).
+Tool safety defaults on. Agent rules default off.
 
 - **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
   applies in its channel and its threads. `deny` beats `ask`, which beats
@@ -131,9 +126,9 @@ save, and stored ones are ignored and logged. An agent whose Daimon toolset
 enables tools by name sees exactly those tools, listed under their own names.
 
 A third-party tool is a read or a write by its name, unless
-[`DAIMON_TOOL_SAFETY__EFFECTS`](configuration.md#daimon_tool_safety__effects)
+[`DAIMON_TOOL_SAFETY__EFFECTS`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__effects)
 pins it. For a server listed in
-[`DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS`](configuration.md#daimon_tool_safety__trusted_annotations),
+[`DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__trusted_annotations),
 the server's own read-only and destructive hints decide instead.
 
 A rule on a publish tool makes it ask in every channel and refuse in routines,
@@ -149,14 +144,15 @@ even where the rule does not name the channel.
 Admins choose whether attended chat asks before a third-party MCP write, for the
 workspace, an agent, a channel or a thread. The most specific choice wins, and an
 inherited default asks. [Approvals](approvals.md) covers the values, per-agent
-settings, direct messages and who may change them. They apply while `DAIMON_TOOL_SAFETY__ENABLED` is on.
+settings, direct messages and who may change them. They apply while tool safety is on.
 
 An override relaxes only a third-party write. Deny and `ask` rules still apply,
-and Daimon's own confirmed actions, publishing and permission changes always ask.
+and Daimon's own confirmed actions and permission changes always ask.
+[Publishing](#publishing) still asks in restricted sessions.
 Allow writes covers chat replies only. A DM ignores it unless
 [`dm_approvals`](approvals.md#approvals-in-direct-messages) is on, and routines and
 watches follow the
-[unattended rule](configuration.md#daimon_tool_safety__unattended_writes). An
+[unattended rule](unattended.md#how-tool-calls-are-decided). An
 unreadable setting asks.
 
 > **Warning:** Older builds cannot read a policy with saved overrides and
@@ -302,7 +298,7 @@ are not `own`. If Slack cannot answer, it says **Outsider check skipped**.
 
 Channel and agent rules are admins' calls. Set them from:
 
-- chat: `set_channel_rule` and `set_agent_rule` ([MCP tools](mcp-tools.md));
+- chat: `set_channel_rule` and `set_agent_rule` ([MCP tools](https://pymc-labs.github.io/daimon/mcp-tools/));
 - panels: a channel's **Permissions** screen, from Who answers where in the
   Discord and Slack setup panels, and the Channel settings dialog on Teams;
 - the CLI.
