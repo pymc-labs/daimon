@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import uuid
 import zipfile
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -25,11 +26,12 @@ from daimon.core.evals.format import (
     Run,
     Safety,
     Suite,
+    SuitePin,
     SuiteTarget,
     sha256_hex,
     to_document,
 )
-from daimon.core.evals.runs import target_refusal
+from daimon.core.evals.runs import RunDraft, RunService, target_refusal
 from daimon.core.evals.scoring.service import ScoringService
 from daimon.core.evals.service import (
     BlindRun,
@@ -49,7 +51,7 @@ from daimon.core.stores import evals as store
 from daimon.testing.eval_world import eval_case
 from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import bare_settings
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 EXAMPLE = DirSource(Path(__file__).parent / "example_bundle")
 SUITE, RUN = "support-basics", "baseline-a-2026-01"
@@ -290,16 +292,20 @@ async def test_run_when_a_reviewer_reads_it_then_arms_and_item_ids_are_neutral(
     assert (await service.run(alex, run_id, blind=True)).model_dump()["arms"] == ["Arm 1"]
 
 
+_WORKSPACE = uuid.UUID(int=1)
+
+
 def _target_run(
     *, backend: str = "probe", profile: str = "alex", context: str | None = None,
-    declared: bool = True, confirm: str | None = None,
+    declared: bool = True, confirm: str | None = None, workspace: uuid.UUID = _WORKSPACE,
 ) -> tuple[Suite, list[Case], list[Arm], dict[str, EvalTarget]]:  # fmt: skip
     case = eval_case({"targets": [{"name": "records", "personas": {"u1": {"profile": profile}}}]})
     suite = Suite(id="s", version=1, name="S", cases=[],
                   targets=[SuiteTarget(name="records")] if declared else None)  # fmt: skip
     arm = Arm(id="a", label="A", kind="live",
               live=LiveArm(backend=backend, model="m", context_profile=context))  # fmt: skip
-    config = EvalTarget(url="http://target.example/mcp", profiles={"alex": {}}, confirm=confirm)
+    config = EvalTarget(url="http://target.example/mcp", profiles={"alex": {}}, confirm=confirm,
+                        workspaces=[workspace])  # fmt: skip
     return suite, [case], [arm], {"records": config}
 
 
@@ -308,7 +314,8 @@ def _target_run(
     ({"confirm": "x"}, "draft_then_cancel", None),
     ({}, "draft_then_cancel", "can't tell a confirm"),
     ({"backend": "anthropic"}, "read_only", "only on CLI or probe arms"),
-    ({"profile": "sam"}, "read_only", "has no profile sam"),
+    ({"profile": "sam"}, "read_only", "isn't available here"),
+    ({"workspace": uuid.UUID(int=2)}, "read_only", "isn't available here"),
     ({"context": "bare"}, "read_only", "context profile this suite lacks"),
     ({"declared": False}, "read_only", "not declared in the suite"),
 ])  # fmt: skip
@@ -316,9 +323,50 @@ def test_target_refusal_when_run_cannot_reach_its_target_then_says_why(
     kwargs: dict[str, Any], safety: Safety, refused: str | None
 ) -> None:
     suite, cases, arms, targets = _target_run(**kwargs)
-    reason = target_refusal(suite, cases, arms, safety, targets)
+    reason = target_refusal(suite, cases, arms, safety, targets, _WORKSPACE)
     assert (reason is None) if refused is None else (reason and refused in reason), reason
-    assert target_refusal(suite, cases, arms, safety, {}), "an unconfigured target refuses"
+    unknown = target_refusal(suite, cases, arms, safety, {}, _WORKSPACE)
+    assert unknown and (refused is not None or "isn't available here" in unknown), (
+        "an unknown target refuses like a forbidden one"
+    )
+
+
+async def test_run_start_when_cases_call_a_target_then_admins_start_and_writes_await_operator(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    # Committing sessions: a refused start rolls back only its own transaction.
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="web", workspace_id="team-a")
+    config = EvalTarget(url="http://target.example/mcp", profiles={"alex": {}}, confirm="confirm",
+                        workspaces=[tenant.id])  # fmt: skip
+    settings = bare_settings().model_copy(update={
+        "features": {"evals": "on"},
+        "evals": bare_settings().evals.model_copy(update={"targets": {"records": config}}),
+    })  # fmt: skip
+    admin = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
+    member = Subject(tenant_id=tenant.id, platform="web", key="sam", role="member")
+    evals = EvalService(db_session_factory, settings)
+    case = eval_case({"targets": [{"name": "records", "personas": {"u1": {"profile": "alex"}}}]})
+    await evals.save_suite(member, SuiteDraft(id="live", name="Live"), new=True)
+    ref = await evals.put_case(member, "live", to_document(case))
+    suite = await evals.save_suite(member, SuiteDraft(
+        id="live", name="Live", cases=[SuiteCasePick(id=ref.id)],
+        targets=[SuiteTarget(name="records")],
+    ))  # fmt: skip
+    await evals.save_arm(member, Arm(id="probe", label="Probe", kind="live",
+                                     live=LiveArm(backend="probe", model="none")))  # fmt: skip
+    runs = RunService(db_session_factory, settings, evals)
+    draft = RunDraft(suite=SuitePin(id="live", version=suite.version), arm_ids=["probe"],
+                     safety="draft_then_cancel")  # fmt: skip
+    with pytest.raises(EvalForbidden, match="admin or an owner"):
+        await runs.start(member, draft, cap_usd=1)
+    run = await runs.start(admin, draft, cap_usd=1)
+    assert run.status == "estimated", "writes to a live target wait for the operator"
+    with pytest.raises(EvalForbidden):
+        await runs.approve(admin, run.id, cap_usd=1)
+    operator = Subject(tenant_id=tenant.id, platform="cli", key="op", role="admin", operator=True)
+    assert (await runs.approve(operator, run.id, cap_usd=1)).status == "approved"
 
 
 def test_case_problems_when_target_personas_or_probe_are_unmapped_then_listed() -> None:

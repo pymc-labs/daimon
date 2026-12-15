@@ -3133,6 +3133,10 @@ class EvalTarget(BaseModel):
         default=None, description="Command run before each item; items then run one at a time."
     )
     timeout_s: float = Field(default=30.0, gt=0, description="Timeout of one relayed call.")
+    workspaces: list[uuid.UUID] = Field(
+        default_factory=list[uuid.UUID],
+        description="Workspaces (tenant UUIDs) whose runs may use the target. Empty: none.",
+    )
 
     @model_validator(mode="after")
     def _one_transport(self) -> EvalTarget:

@@ -998,11 +998,12 @@ async def test_production_port_when_openai_item_runs_then_its_pod_starts_on_conn
 async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_read_only(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
-    config = EvalTarget(url=eval_target.URL, profiles={"alex": {"headers": {"X-User": "alex"}}})
+    tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
+    config = EvalTarget(url=eval_target.URL, profiles={"alex": {"headers": {"X-User": "alex"}}},
+                        workspaces=[tenant.id])  # fmt: skip
     evals_settings = bare_settings().evals.model_copy(update={"targets": {"records": config}})
     settings = bare_settings().model_copy(update={"features": {"evals": "on"},
                                                    "evals": evals_settings})  # fmt: skip
-    tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
     alex = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
     evals = EvalService(db_session_factory, settings)
     probe = [{"target": "records", "tool": "list_records", "as": "u1"},
