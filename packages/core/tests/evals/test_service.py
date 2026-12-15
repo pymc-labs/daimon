@@ -408,20 +408,31 @@ async def test_summary_when_run_listed_a_target_then_contract_and_arm_extras_are
 ) -> None:
     service, alex, _ = await _setup(db_session, db_session_factory, "member")
     [run_id] = (await service.import_bundle(alex, _chunks(to_zip(_files())))).runs
-    listing = {"tools": [{"name": "find", "inputSchema": {"type": "object"}}]}
-    call = {"seq": 1, "surface": "mcp", "server": "crm", "tool": "tools/list", "origin": "live",
-            "response": {"result": listing}, "rpc": {"method": "tools/list"}}  # fmt: skip
+
+    def listing(seq: int, tool: str, persona: str, is_error: bool = False) -> JsonObject:
+        tools = [{"name": tool, "inputSchema": {"type": "object"}}]
+        return {"seq": seq, "surface": "mcp", "server": "crm", "tool": "tools/list",
+                "origin": "live", "response": {"result": {"tools": tools}, "is_error": is_error},
+                "rpc": {"method": "tools/list", "persona": persona}}  # fmt: skip
+
+    calls = [listing(1, "broken", "u1", True), listing(2, "hidden", "u9"), listing(3, "find", "u1")]
     async with db_session_factory() as session, session.begin():
         run = await store.run_by_key(session, tenant_id=alex.tenant_id, key=run_id)
         assert run is not None
         [row] = await store.items_of_run(session, run_id=run.id, offset=0, limit=1)
-        await eval_world.record_call(
-            session, item_id=row.id, tenant_id=alex.tenant_id, document=call
-        )  # fmt: skip
+        for call in calls:
+            await eval_world.record_call(
+                session, item_id=row.id, tenant_id=alex.tenant_id, document=call
+            )  # fmt: skip
+        removed = {(row.case_key, "u9")}
+        first = await eval_world.first_listings(session, run_id=run.id, removed=removed)
+    assert first["crm"]["seq"] == 3, "error replies and removed personas' listings are skipped"
     summary = await ScoringService(db_session_factory, service._settings, service).summary(
         alex, run_id
     )  # fmt: skip
     [contract] = summary.contracts
-    assert (contract.target, contract.saved, contract.unannotated) == ("crm", False, ["find"])
+    assert (contract.target, contract.saved, contract.unannotated) == ("crm", False, ["hidden"]), (
+        "the case does not remove u9, so its listing is the run's first good one"
+    )
     [arm] = summary.arms
     assert (arm.labels, arm.safety) == ({}, None), "no failure labels and no live calls counted"

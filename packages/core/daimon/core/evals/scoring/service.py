@@ -207,8 +207,14 @@ class ScoringService:
         if is_blind(found.role):
             raise EvalForbidden("Results stay hidden while you review this run blind.")
         rule = found.suite.defaults.stats if found.suite and found.suite.defaults else None
+        removed = {
+            (c.id, participant) for c in found.cases for t in c.world.targets or ()
+            for participant, persona in t.personas.items() if persona.state == "removed"
+        }  # fmt: skip
         async with self._sessions() as session:
-            listings = await eval_world.first_listings(session, run_id=found.run_row.id)
+            listings = await eval_world.first_listings(
+                session, run_id=found.run_row.id, removed=removed
+            )
         saved = {t.name: t.tools for t in (found.suite.targets if found.suite else None) or ()}
         contracts = [
             contract_report(name, saved.get(name), listed_tools(listing))
