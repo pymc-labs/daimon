@@ -36,8 +36,10 @@ from daimon.core.evals.format import (
     to_document,
 )
 from daimon.core.evals.history import turn_text
+from daimon.core.evals.sandbox.runtime import PodFile
 from daimon.core.evals.scoring.checks import check_item
 from daimon.core.evals.world.dispatch import FakeWorld, issue_world_token
+from daimon.core.evals.world.relay import TargetError, TargetRelay
 from daimon.core.evals.world.simulator import ModelSimulator
 from daimon.core.host_calls import WAKE_SEED
 from daimon.core.stores import eval_runs, eval_world, usage_events
@@ -106,6 +108,8 @@ class TurnRequest:
     surface: EvalSurfaceLifecycle
     cancel: asyncio.Event
     meter: ItemMeter
+    files: tuple[PodFile, ...] = ()
+    """The arm's context profile, placed under `/workspace` (CLI arms)."""
 
 
 class TurnPort(Protocol):
@@ -130,6 +134,8 @@ class ItemDeps:
     max_turns: int = 12
     """Turns an item may take: its first, the script's follow-ups and approved calls' wakes."""
     time_limit: timedelta = timedelta(minutes=30)
+    targets: TargetRelay | None = None
+    """Relays target cases' MCP calls to live servers; none: such cases fail."""
 
 
 @dataclass
@@ -431,6 +437,15 @@ async def _load(deps: ItemDeps, item: store.ItemRow, run: Run) -> _Loaded:
     return _Loaded(run_row, suite_doc, Case.model_validate(revision.document), arm, token)
 
 
+def _context_files(suite: Suite, arm: Arm) -> tuple[PodFile, ...]:
+    wanted = arm.live.context_profile if arm.live else None
+    profile = next((p for p in suite.context_profiles or () if p.id == wanted), None)
+    return tuple(
+        PodFile(f"/workspace/{f.path.lstrip('/')}", f.content.encode(), f.mode)
+        for f in (profile.files if profile else ())
+    )
+
+
 async def run_item(deps: ItemDeps, item: store.ItemRow) -> RunItem | None:
     """Run one claimed item; its stored result, or None when the cap or the run stopped it
     (or its result could not be stored, and it ended in error)."""
@@ -468,7 +483,14 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
     surface = EvalSurfaceLifecycle(chat, script)
     transcript: list[TranscriptEvent] = []
     error: ItemError | None = None
+    files: tuple[PodFile, ...] = ()
     try:
+        files = _context_files(Suite.model_validate(loaded.suite_doc), arm)
+        if case.world.targets:
+            if deps.targets is None:
+                raise TargetError("this worker relays to no live targets")
+            await deps.targets.open(item.id, item.tenant_id, case, run.safety or "read_only",
+                                    cancel)  # fmt: skip
         for message in case.turn.messages:
             chat.add("message", message.author, message_id=message.id, text=message.text,
                      format=message.format)  # fmt: skip
@@ -481,7 +503,7 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
             await deps.turns.turn(TurnRequest(
                 item_id=item.id, tenant_id=item.tenant_id, case=case, arm=arm, text=text,
                 follow_up=follow_up, world_token=loaded.token, surface=surface, cancel=cancel,
-                meter=running.meter,
+                meter=running.meter, files=files,
             ))  # fmt: skip
             _transcript(transcript, turn, text, surface)
             await surface.end_turn()
@@ -518,6 +540,8 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
     except Exception as exc:
         log.warning("eval_item.close_failed", item_id=str(item.id), exc_info=True)
         error = error or ItemError(kind="sandbox", message=type(exc).__name__)
+    if deps.targets is not None:
+        await deps.targets.close(item.id)
     error = running.error or error
     try:
         suite = Suite.model_validate(loaded.suite_doc)
