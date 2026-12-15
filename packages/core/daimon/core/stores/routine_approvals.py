@@ -1,9 +1,10 @@
-"""Store for a routine's approvals to use a built-in integration's tool.
+"""Store for a routine's approvals to make a confirmed write.
 
-A routine runs with nobody present, so a tool that changes something at a vendor needs an
-admin's approval for that routine first. An approval names one routine, one tool and the
-routine's revision (`daimon.core.mcp_identity.routine_revision`): a new prompt, agent, owner
-or destination gives the routine a new revision, and the old approval no longer matches.
+A routine runs with nobody present, so a write that waits for a person's press needs an
+admin's approval for that routine first (`daimon.core.routine_approval`). An approval names
+one routine, one tool and the routine's revision (`daimon.core.mcp_identity.routine_revision`):
+a new prompt, agent, owner or destination gives the routine a new revision, and the old
+approval no longer matches.
 A routine holds at most one live approval per tool (a partial unique index); approving it
 again marks the earlier one removed.
 
