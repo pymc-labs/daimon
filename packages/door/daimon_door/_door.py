@@ -331,8 +331,9 @@ class Door:
                 },
             )
         except (jwt.PyJWTError, RecursionError):
-            # PyJWT parses the header before any signature is checked, and the payload after:
-            # JSON nested too deep raises RecursionError from either, a token's fault all the same.
+            # PyJWT parses the header before any signature is checked, and the payload after.
+            # JSON nested deeper than this machine's reader goes (the depth follows its stack)
+            # raises RecursionError from either; a token whose JSON is read is checked as any other.
             raise Refused("bad_token") from None
         expires_at, issued_at, token_id = claims["exp"], claims["iat"], claims["jti"]
         not_before, sub = claims.get("nbf", issued_at), claims.get("sub")
@@ -438,7 +439,7 @@ def _same(digest: object, expected: str) -> bool:
 
 def _strict_json(text: str) -> JsonValue:
     """`text` as JSON with one meaning in every language: no repeated key, no NaN or Infinity.
-    Raises `ValueError` otherwise (a nesting too deep to read included)."""
+    Raises `ValueError` otherwise, and for a nesting deeper than this machine's reader goes."""
     try:
         return json.loads(text, object_pairs_hook=_no_repeats, parse_constant=_no_constant)
     except RecursionError:

@@ -191,8 +191,8 @@ CLOSED: Final = Audience(entry="unknown", attended=False)
 
 
 def json_value(value: object, where: str) -> JsonValue:
-    """`value` as JSON, or `Refused` (`document_unreadable`) naming `where` when it is not,
-    nested too deep to read included."""
+    """`value` as JSON, or `Refused` (`document_unreadable`) naming `where` when it is not, or is
+    nested deeper than Python's recursion limit lets it be walked."""
     try:
         return _json_value(value, where)
     except RecursionError:

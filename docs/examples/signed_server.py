@@ -148,7 +148,7 @@ async def respond(door: Door, authorization: str, body: bytes) -> tuple[int, Res
         return 401, {"error": "The signed identity was not accepted."}
     try:
         message: JsonValue = json.loads(body)
-    except (ValueError, RecursionError):  # not JSON, or nested too deep to read
+    except (ValueError, RecursionError):  # not JSON, or deeper than this machine's reader goes
         message = None
     if not isinstance(message, dict) or not isinstance(params := message.get("params", {}), dict):
         return 400, {"error": "The request is not JSON-RPC."}

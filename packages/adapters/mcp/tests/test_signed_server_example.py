@@ -26,7 +26,7 @@ import sys
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import httpx
@@ -307,18 +307,55 @@ def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
     assert [note["text"] for note in notes][2:] == ["Call back on Monday."], "one note added"
 
 
-def test_the_plain_example_answers_an_unreadable_request_with_400_never_another_error(
+def test_the_plain_example_answers_an_envelope_it_cannot_read_with_400(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The JSON-RPC envelope is not signed: one that is not JSON, or is nested too deep to read,
-    is a bad request, whoever holds the token."""
+    """The JSON-RPC envelope is not signed: one that is not JSON, or that Python's reader gives up
+    on (`RecursionError`, at a depth that depends on the machine's stack, so forced here), is a
+    bad request, whoever holds the token."""
     monkeypatch.setenv("SERVER_NAME", OWN_NAME)
     module = _load("signed_server")
     door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
-    for body in ("{", "[" * 100_000 + "]" * 100_000, '{"a":' * 100_000 + "1" + "}" * 100_000):
-        token, _ = _own_call("search_notes", {}, approved=False)
-        status, _ = asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
-        assert status == 400, body[:8]
+    token, _ = _own_call("search_notes", {}, approved=False)
+    assert asyncio.run(module.respond(door, f"Bearer {token}", b"{"))[0] == 400, "not JSON"
+
+    def gives_up(_: bytes) -> object:
+        raise RecursionError("forced")
+
+    monkeypatch.setattr(module, "json", SimpleNamespace(loads=gives_up))
+    token, body = _own_call("search_notes", {}, approved=False)
+    status, _ = asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
+    assert status == 400, "the reader gave up"
+
+
+DEEP = 100_000
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[" * DEEP + "]" * DEEP,
+        '{"a":' * DEEP + "1" + "}" * DEEP,
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_note","arguments":'
+        + "[" * DEEP
+        + "]" * DEEP
+        + "}}",
+    ],
+    ids=["array", "object", "arguments"],
+)
+def test_the_plain_example_never_fails_or_writes_on_a_deeply_nested_envelope(
+    body: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whether Python reads JSON nested 100,000 deep depends on the machine's stack. Read or not,
+    the answer is never a server error, and nothing is written without a verified call."""
+    monkeypatch.setenv("SERVER_NAME", OWN_NAME)
+    module = _load("signed_server")
+    door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
+    notes = list(module.NOTES)
+    token, _ = _own_call("search_notes", {}, approved=False)
+    status, _ = asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
+    assert status < 500, "never a server error"
+    assert notes == module.NOTES, "nothing written"
 
 
 def test_the_plain_example_lists_its_tools_and_asks_daimon_for_nothing_else(

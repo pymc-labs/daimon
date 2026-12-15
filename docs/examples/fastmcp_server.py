@@ -11,8 +11,8 @@ Run:      SERVER_NAME=tools SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gav
 error result, and the tool does not run). A tool reads the checked audience from `AUDIENCE`; a
 write gets exactly the arguments Daimon approved and answers with a `receipt`. Which tools write
 is read from each tool's `readOnlyHint`, the same annotation Daimon sorts them by. FastMCP reads
-the JSON-RPC envelope itself, after the token is checked: an envelope nested too deep for Python's
-JSON reader gets its HTTP 500, where the plain example answers 400.
+the JSON-RPC envelope itself, after the token is checked, so the answer to an envelope it cannot
+read is FastMCP's.
 
 It keeps spent token ids in memory, which is for a demonstration only: a real server keeps them
 in one table every process shares (`daimon_door.SpentIds`).

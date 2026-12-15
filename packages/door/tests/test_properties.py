@@ -17,7 +17,8 @@ import json
 import re
 import uuid
 from collections.abc import Callable
-from typing import Any, get_args
+from types import SimpleNamespace
+from typing import Any, NoReturn, get_args
 
 import jwt
 import pytest
@@ -35,6 +36,8 @@ from daimon_door import (
     SpentIds,
     Stage,
     VerifiedAudience,
+    _audience,
+    _door,
     accepts,
     key_id,
     write_result,
@@ -176,7 +179,8 @@ ANY_CHARACTER = st.characters(exclude_categories=()) | st.characters(categories=
 none, and a lone surrogate is a string Python cannot encode as UTF-8."""
 DEEP = 100_000
 NESTED = [("[" * DEEP + "]" * DEEP).encode(), ('{"a":' * DEEP + "1" + "}" * DEEP).encode()]
-"""JSON nested deeper than Python's reader recurses: an array and an object."""
+"""JSON nested 100,000 deep, an array and an object. Whether Python's reader reads it depends on
+the machine's stack; read or not, it must be refused."""
 NESTED_TOKENS = [
     *(f"{b64(nested)}.e30.AA" for nested in NESTED),
     *(
@@ -186,8 +190,8 @@ NESTED_TOKENS = [
         for nested in NESTED
     ),
 ]
-"""A header nested too deep, which is read before any signature is checked, and a signed payload
-nested too deep, which is read after."""
+"""A deeply nested header, which is read before any signature is checked, and a deeply nested
+signed payload, which is read after."""
 
 
 @example(NESTED_TOKENS[0])
@@ -628,7 +632,7 @@ def _deep(depth: int) -> str:
 )
 def test_any_signed_text_as_the_document_reads_or_is_refused_never_another_error(text: str) -> None:
     """Oracle: CONTRACT section 4 refuses a document that does not fit at the document stage,
-    one nested too deep to read included."""
+    deeply nested ones included."""
     try:
         signed = digest(text)
     except UnicodeEncodeError:  # a lone surrogate: no UTF-8 bytes, so nothing signed it
@@ -1065,7 +1069,7 @@ def _nested(depth: int) -> object:
 )
 def test_any_call_params_are_checked_or_refused_never_another_error(params: dict[str, Any]) -> None:
     """Oracle: CONTRACT section 4 answers a call that does not fit with a refusal of the call,
-    arguments nested too deep to read included."""
+    deeply nested arguments included."""
     identity = identity_of(sign())
     try:
         call = door().call(identity, params)
@@ -1092,7 +1096,6 @@ def test_a_read_runs_on_its_own_arguments() -> None:
         {"arguments": {}},
         {"name": "records_search", "arguments": [1]},
         {"name": "records_search", "_meta": "x"},
-        {"name": "records_search", "arguments": {"deep": _nested(1500)}},
     ],
 )
 def test_a_call_that_is_no_call_is_refused(params: dict[str, Any]) -> None:
@@ -1107,7 +1110,7 @@ def test_a_call_that_is_no_call_is_refused(params: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     "text",
     ['{"a":1,"a":2}', '{"n":NaN}', '{"n":Infinity}', "[1]", "1", "not json", "[" * 5000, "\ud800"],
-    ids=["repeated-key", "nan", "infinity", "list", "number", "not-json", "nested", "surrogate"],
+    ids=["repeated-key", "nan", "infinity", "list", "number", "not-json", "unclosed", "surrogate"],
 )
 def test_a_signed_arguments_string_that_is_not_one_plain_object_never_runs(text: str) -> None:
     try:
@@ -1222,6 +1225,71 @@ def test_any_signed_erasure_body_reads_or_is_refused_never_another_error(body: b
         return
     assert isinstance(erasure, Erasure) and erasure.op == "erase", "an erase, as signed"
     assert erasure.request_id.strip(), "with its request id"
+
+
+# --- a JSON reader that gives up ----------------------------------------------------------------
+# Python's reader gives up on deep nesting (`RecursionError`) at a depth that depends on the
+# machine's stack, so these tests force it.
+
+
+def _gives_up(*_: object, **__: object) -> NoReturn:
+    raise RecursionError("forced")
+
+
+@pytest.mark.parametrize("read", ["get_unverified_header", "decode"], ids=["header", "payload"])
+def test_a_token_the_reader_gives_up_on_is_refused_at_the_door(
+    read: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The header is read before any signature is checked, the payload after."""
+    monkeypatch.setattr(jwt, read, _gives_up)
+    assert refusal(lambda: identity_of(sign())) == ("door", "bad_token")
+
+
+def _reader_gives_up_on(text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The package's strict JSON reader gives up on `text` only."""
+    loads = json.loads
+
+    def read(given: str, **options: Any) -> object:
+        return _gives_up() if given == text else loads(given, **options)
+
+    monkeypatch.setattr(_door, "json", SimpleNamespace(loads=read))
+
+
+def test_a_signed_string_the_reader_gives_up_on_is_refused_at_its_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The document, a write's arguments string and the erasure body: each signed, each read
+    after its digest is checked."""
+    doc = document(proof={"kind": "card", "id": "p", "op": digest(f"{NAME}\nrecords_add\n{{}}")})
+    meta = {"daimon/audience": text_of(doc), "daimon/arguments": "{}"}
+    _reader_gives_up_on(text_of(doc), monkeypatch)
+    assert refusal(lambda: door().audience(identity_of(sign(doc)), meta)) == (
+        "document",
+        "document_unreadable",
+    )
+    _reader_gives_up_on("{}", monkeypatch)
+    write = {"name": "records_add", "_meta": meta}
+    assert refusal(lambda: door().call(identity_of(sign(doc)), write)) == (
+        "approval",
+        "different_call",
+    )
+    body = json.dumps({"v": 1, "op": "erase", "request_id": "r-1", "person": {}})
+    _reader_gives_up_on(body, monkeypatch)
+    erasure = _erasure_token(body.encode())
+    assert refusal(lambda: asyncio.run(door().erasure(erasure, body.encode()))) == (
+        "door",
+        "erasure_malformed",
+    )
+
+
+def test_a_value_too_deep_to_walk_is_refused_at_the_document_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read's arguments and a Space's settings are walked as JSON after they are read."""
+    monkeypatch.setattr(_audience, "_json_value", _gives_up)
+    read = {"name": "records_search", "arguments": {"q": "x"}}
+    assert refusal(lambda: door().call(identity_of(sign()), read)) == ("document", "bad_call")
+    assert refusal(lambda: audience_of(document())) == ("document", "document_unreadable")
 
 
 # --- what a server answers ---------------------------------------------------------------------
