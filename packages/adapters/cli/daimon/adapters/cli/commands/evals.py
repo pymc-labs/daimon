@@ -32,12 +32,13 @@ from daimon.core.evals.chat.forms import CredentialPresses
 from daimon.core.evals.cost import default_cap
 from daimon.core.evals.draft import auxiliary_completer
 from daimon.core.evals.eval_tenant import eval_tenant
-from daimon.core.evals.format import Arm, JsonObject, to_document
+from daimon.core.evals.format import Arm, JsonObject, Safety, to_document
 from daimon.core.evals.from_thread import ThreadRecord, ThreadSource
 from daimon.core.evals.review import ReviewService, ScoreDraft
 from daimon.core.evals.runner.item import ItemDeps
+from daimon.core.evals.runner.probe import ProbeTurns
 from daimon.core.evals.runner.turns import EvalTurns, PodSettings
-from daimon.core.evals.runner.worker import work
+from daimon.core.evals.runner.worker import ArmTurns, work
 from daimon.core.evals.runs import RunDraft, RunService
 from daimon.core.evals.sandbox import configured_ca, sandbox_runtime
 from daimon.core.evals.sandbox.runtime import registries
@@ -60,6 +61,7 @@ from daimon.core.evals.validate import InvalidDocument, validate_bundle
 from daimon.core.evals.web_thread import WebChatSource
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.evals.world.http_app import create_world_app
+from daimon.core.evals.world.relay import TargetRelay
 from daimon.core.evals.world.simulator import ModelSimulator
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.stores.tenants import get_tenant
@@ -388,12 +390,18 @@ def runs_start(
     draft: Path,
     cap: Annotated[float | None, _CAP] = None,
     yes: Annotated[bool, typer.Option("--yes", help="Start without asking; needs --cap.")] = False,
+    safety: Annotated[
+        Safety | None,
+        typer.Option("--safety", help="read_only (default) or draft_then_cancel for live targets."),
+    ] = None,
 ) -> None:
     """Estimate a run, then start it with a spending cap: --cap, or the estimate's high end
     with a margin."""
     if yes and cap is None:
         raise typer.BadParameter("--yes needs --cap.")
     body = _draft(draft)
+    if safety is not None:
+        body = body.model_copy(update={"safety": safety})
 
     async def work(runs: RunService, actor: Subject) -> object:
         limit = cap
@@ -693,11 +701,13 @@ async def _work(reap_every_s: float) -> None:
                                deployment_default=rt.deployment_default,
                                resolver_cache=rt.resolver_cache)  # fmt: skip
         turns = EvalTurns(deps, world, pods)
+        relay = TargetRelay(rt.sessionmaker, evals.targets)
         rate = float(evals.sandbox_rate_usd_per_hour)
         presses = CredentialPresses(rt.sessionmaker)
-        items = ItemDeps(rt.sessionmaker, turns, world, sandbox_rate_usd_per_hour=rate,
-                         presses=presses, requester=simulator)  # fmt: skip
-        app, port = create_world_app(world), evals.world_port
+        items = ItemDeps(rt.sessionmaker, ArmTurns(turns, probe=ProbeTurns(relay)), world,
+                         sandbox_rate_usd_per_hour=rate, presses=presses, requester=simulator,
+                         targets=relay)  # fmt: skip
+        app, port = create_world_app(world, relay), evals.world_port
         server = uvicorn.Server(uvicorn.Config(app, host=evals.world_host, port=port,
                                                log_level="warning"))  # fmt: skip
         stop = asyncio.Event()
