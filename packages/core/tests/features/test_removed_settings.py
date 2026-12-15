@@ -105,31 +105,42 @@ def test_removed_field_of_a_lenient_block_starts_with_a_warning_naming_it(
     assert variable in _variables_warned(logs), logs
 
 
-# What the release with the history store accepted and this one does not read. Named here, not
+# What the release with the history store accepted and this one does not read, each with the
+# parts of its made-up value that must never reach a log line or an error. Named here, not
 # taken from the removed lists, so dropping one from those lists fails a case.
-_HISTORY_STORE_VARIABLES = {
-    "DAIMON_FEATURES__HISTORY_SEARCH": "shadow:locked",
-    "DAIMON_FEATURES__BUILTIN_INTEGRATIONS": "off",
-    "DAIMON_HISTORY_SYNC__DATABASE_URL": "postgresql://sync_writer:p@h:5432/d",
-    "DAIMON_HISTORY_SYNC__PASS_INTERVAL_S": "600.0",
-    "DAIMON_HISTORY_SYNC__ROOM_PAGES_PER_PASS": "20",
-    "DAIMON_HISTORY_SYNC__WORKSPACE_PAGES_PER_PASS": "200",
-    "DAIMON_HISTORY_SYNC__HEALTH_PORT": "8084",
+_HISTORY_STORE_VARIABLES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "DAIMON_FEATURES__HISTORY_SEARCH": ("shadow:locked", ("shadow", "locked")),
+    "DAIMON_FEATURES__BUILTIN_INTEGRATIONS": ("shadow", ("shadow",)),
+    "DAIMON_HISTORY_SYNC__DATABASE_URL": (
+        "postgresql://copier-u7:pw-q9z3x@store-host-k4:5432/copies-db-m2",
+        ("copier-u7", "pw-q9z3x", "store-host-k4", "copies-db-m2"),
+    ),
+    "DAIMON_HISTORY_SYNC__PASS_INTERVAL_S": ("613.25", ("613.25",)),
+    "DAIMON_HISTORY_SYNC__ROOM_PAGES_PER_PASS": ("4271", ("4271",)),
+    "DAIMON_HISTORY_SYNC__WORKSPACE_PAGES_PER_PASS": ("5389", ("5389",)),
+    "DAIMON_HISTORY_SYNC__HEALTH_PORT": ("8977", ("8977",)),
 }
 
 
 @pytest.mark.parametrize("source", ["environment", "env file"])
 @pytest.mark.parametrize("variable", sorted(_HISTORY_STORE_VARIABLES))
-def test_a_history_store_variable_starts_with_a_warning_naming_it(
+def test_a_history_store_variable_starts_with_a_warning_naming_it_never_its_value(
     variable: str, source: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    value, parts = _HISTORY_STORE_VARIABLES[variable]
     env_file = tmp_path / ".env"
-    line = f"{variable}={_HISTORY_STORE_VARIABLES[variable]}"
-    env_file.write_text(line + "\n" if source == "env file" else "")
+    env_file.write_text(f"{variable}={value}\n" if source == "env file" else "")
     if source == "environment":
-        monkeypatch.setenv(variable, _HISTORY_STORE_VARIABLES[variable])
+        monkeypatch.setenv(variable, value)
+    failed: Exception | None = None
     with capture_logs() as logs:
-        settings = load_settings(_env_file=str(env_file))
+        try:
+            settings = load_settings(_env_file=str(env_file))
+        except Exception as err:  # its text is checked, then it fails the test
+            failed, settings = err, None
+    said = repr(logs) + ("" if failed is None else f"{failed!s} {failed!r}")
+    assert not [part for part in parts if part in said], "a part of the value was logged"
+    assert failed is None and settings is not None, failed
     assert not {"history_search", "builtin_integrations"} & set(settings.features)
     assert _variables_warned(logs) == [variable], logs
 
