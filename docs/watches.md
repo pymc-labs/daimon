@@ -258,4 +258,4 @@ not messaged; the command output lists them. Run `go-live` only after checking e
 
 Callback entries (`source: "callback"`) carry `token_sha256`, the owner, channel
 and an optional `expires_at`; see
-[Move people in](people-migration.md#watches-and-reminders).
+[Move people in](imports.md#import-watches-and-reminders).
