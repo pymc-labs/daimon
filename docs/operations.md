@@ -1,8 +1,6 @@
 # Operations
 
-Run a Daimon deployment day to day: upgrade it, back it up, deploy without
-dropping turns, and read its logs, audit trail and operator tokens. For
-installation, see [self-hosting](self-hosting.md).
+[Back up](#create-a-backup) before upgrading. For installation, see [Self-hosting](self-hosting.md).
 
 ## Upgrade an installation
 
@@ -357,8 +355,10 @@ without one. An operator token never changes issues.
 
 ## Audit security events
 
-Each authenticated MCP `tools/call` and `tools/list` request writes one
-tenant-scoped audit row: tenant, account, platform user and agent identifiers,
+Daimon queues events for authenticated MCP `tools/call` and `tools/list` requests.
+Queue overflow or a failed write can leave gaps.
+
+The event records tenant, account, platform user and agent identifiers,
 tool name, time, outcome and a reason code. A registered token adds its kind
 and `jti`. Arguments, messages, credentials, response bodies and error text
 are never stored. Refusals from access rules record `authz:<reason>`.
