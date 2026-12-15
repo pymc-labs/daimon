@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
   <img src="assets/daimon-sticker.png" alt="daimon, a small blue creature in a white robe, cheering with both arms up" width="300">
 
 # daimon
@@ -40,7 +40,9 @@ or self-host it from this repo.
 - **Connects to your tools.** Ask it to connect Notion, Linear or any other
   MCP server. Token-based servers are shared per agent; OAuth servers are
   connected per person. GitHub repos connect through the GitHub App: ask it
-  to connect GitHub, or run `/github`.
+  to connect GitHub, or run `/github`. For governed Bayesian marketing mix
+  modeling, connect [Simba MCP](https://github.com/1749-io/simba-mcp) (see
+  [Daimon, PyMC-Marketing, and Simba](https://getsimba.ai/blog/daimon-pymc-marketing-simba/)).
 - **Reachable from Claude Code.** The bundled [plugin](plugin/README.md)
   logs in through Slack or Discord OAuth and exposes every daimon you belong
   to as an MCP server.
