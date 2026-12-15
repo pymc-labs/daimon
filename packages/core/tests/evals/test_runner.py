@@ -1029,8 +1029,10 @@ async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_rea
         relay = TargetRelay(db_session_factory, settings.evals.targets, transport=transport)
         turns = ProbeTurns(relay)
         item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, probe=turns), world,
-                                       targets=relay))  # fmt: skip
+                                       targets=relay, sandbox_rate_usd_per_hour=3600.0))  # fmt: skip
     assert item and not isinstance(item, bool) and item.status == "done", item
+    ended = await runs.status(alex, run.id)
+    assert isinstance(ended, Run) and ended.spend is None, "a probe has no pod to pay for"
     calls = [(c.tool, c.origin, c.reason) for c in item.world_calls or []]
     assert calls == [
         ("initialize", "live", None),

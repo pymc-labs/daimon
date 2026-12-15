@@ -69,7 +69,9 @@ class ItemMeter:
     started_at: datetime | None = None
     """When the item's clock started (its time limit and sandbox cost run from here); the
     port clears it while the item waits for the shared environment and sets it when the pod
-    starts."""
+    starts, and so does the runner while the item waits for a target's reset."""
+    sandboxed: bool = True
+    """The item runs in a pod, which costs sandbox time; a probe arm's runs in none."""
 
     def add(self, usage: Usage) -> None:
         self.unpriced |= _unpriced(usage)
@@ -333,7 +335,7 @@ def to_document_value(value: dict[str, object]) -> JsonObject:
 
 def _sandbox_usd(deps: ItemDeps, running: _Running, now: datetime) -> float:
     started = running.meter.started_at
-    if started is None:
+    if started is None or not running.meter.sandboxed:
         return 0.0
     return (now - started).total_seconds() / 3600 * deps.sandbox_rate_usd_per_hour
 
@@ -474,6 +476,7 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
         await _fail(deps, running, ItemError(kind="other", message=type(exc).__name__))
         return None
     case, arm, cancel = loaded.case, loaded.arm, running.cancel
+    running.meter.sandboxed = arm.live is None or arm.live.backend != "probe"
     chat = ChatLog()
     reply = deps.requester
     script = ScriptPlayer(
@@ -489,8 +492,11 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
         if case.world.targets:
             if deps.targets is None:
                 raise TargetError("this worker relays to no live targets")
+            # Waiting for another item's turn at a target's reset is not this item's time.
+            running.meter.started_at = None
             await deps.targets.open(item.id, item.tenant_id, case, run.safety or "read_only",
                                     cancel)  # fmt: skip
+            running.meter.started_at = deps.clock()
         for message in case.turn.messages:
             chat.add("message", message.author, message_id=message.id, text=message.text,
                      format=message.format)  # fmt: skip
@@ -534,14 +540,15 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
     finally:
         cancel.set()
         running.meter.settle()
-    try:
-        await deps.turns.close(item.id)
-    # The pod may still run: the item fails, and the port keeps what it shares closed.
-    except Exception as exc:
-        log.warning("eval_item.close_failed", item_id=str(item.id), exc_info=True)
-        error = error or ItemError(kind="sandbox", message=type(exc).__name__)
-    if deps.targets is not None:
-        await deps.targets.close(item.id)
+        try:
+            await deps.turns.close(item.id)
+        # The pod may still run: the item fails, and the port keeps what it shares closed.
+        except Exception as exc:
+            log.warning("eval_item.close_failed", item_id=str(item.id), exc_info=True)
+            error = error or ItemError(kind="sandbox", message=type(exc).__name__)
+        finally:
+            if deps.targets is not None:
+                await deps.targets.close(item.id)
     error = running.error or error
     try:
         suite = Suite.model_validate(loaded.suite_doc)
