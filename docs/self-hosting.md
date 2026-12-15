@@ -82,7 +82,8 @@ discards the pulled image.
 
 The image ships code only. `init` seeds `defaults/` from your checkout, so
 check out the matching tag first (`git checkout v0.3.0`). To upgrade, check out
-the next tag, edit the override and run the two commands again.
+the next tag, edit the override and run the two commands again, after the
+[upgrade notes](operations.md#upgrade-an-installation).
 
 ## Start Slack and Teams
 
@@ -161,6 +162,19 @@ Two migrations need every old process stopped first:
 
 Do not reset an uncertain routine DM delivery to pending by hand: delivery is
 at most once.
+
+### Remove the history store
+
+Migration `0265_drop_history_store` drops the `history` schema with any copied chat, and
+the `vector` extension unless something else uses it. Stop the copy worker before you check
+out the release, since the new Compose file does not name it:
+
+```bash
+docker compose --profile history stop history_sync
+```
+
+Or remove it after the upgrade with `docker compose up -d --remove-orphans --timeout 95`.
+Downgrading builds an empty store; copied rows do not come back.
 
 ## Store charts and artifacts
 

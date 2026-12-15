@@ -6,8 +6,8 @@ installation, see [self-hosting](self-hosting.md).
 
 ## Upgrade an installation
 
-[Back up](#create-a-backup), review [routine migrations](self-hosting.md#upgrade-with-private-routine-data)
-and the notes below, then check out the release. Keep your Compose project and
+[Back up](#create-a-backup), review [routine migrations](self-hosting.md#upgrade-with-private-routine-data),
+[the history store's removal](self-hosting.md#remove-the-history-store) and the notes below, then check out the release. Keep your Compose project and
 Postgres volume. `init` migrates the database before workers start.
 
 | Installation | Upgrade |
