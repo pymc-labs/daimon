@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+import yaml
 from daimon.adapters.cli.commands import spaces as spaces_cmd
 from daimon.adapters.cli.commands.spaces import (
     SpacesRefused,
@@ -807,3 +809,148 @@ async def test_a_room_put_in_a_room_set_after_the_check_is_refused_under_the_loc
     with pytest.raises(SpacesRefused, match="pinned to the agent after the check"):
         await _apply(w, path, base, stage_only=True)
     assert await _revision(w) == 0, "the whole write rolled back"
+
+
+# ---- Old settings: kept or removed by a file, never added or changed --------------------------
+
+#: The workspace's Spaces as an earlier release stored them: every Space with the three old
+#: keys, empty where unset.
+OLD_SPACES = {
+    "north": {
+        "rooms": [],
+        "member_roles": [NORTH_ROLE],
+        "guest_roles": [],
+        "meetings": ["m-north"],
+        "drive": {"folders": ["f-north"], "personal_access": True},
+        "integrations": [],
+        "mcp_servers": ["notes"],
+        "repos_read": [],
+        "repos_write": [],
+        "agent": None,
+    },
+    "south": {
+        "rooms": [SOUTH_ROOM],
+        "member_roles": [SOUTH_ROLE],
+        "guest_roles": [],
+        "meetings": [],
+        "drive": {"folders": [], "personal_access": False},
+        "integrations": [],
+        "mcp_servers": [],
+        "repos_read": [],
+        "repos_write": [],
+        "agent": None,
+    },
+}
+#: The keys of a stored Space the earlier release reads; it refuses any other, and an
+#: `mcp_servers` that is not a list, for the whole policy.
+EARLIER_RELEASE_KEYS = frozenset(OLD_SPACES["north"])
+
+
+async def _saved_old_row(w: World) -> None:
+    stored = {"spaces": OLD_SPACES, "space_order": list(OLD_SPACES)}
+    async with w.sessions.begin() as session:
+        await set_access_policy(
+            session, tenant_id=w.tenant, policy=TenantAccessPolicy.model_validate(stored)
+        )
+
+
+async def _stored_spaces(w: World) -> dict[str, dict[str, object]]:
+    async with w.sessions() as session:
+        policy = (await load_access_policy_and_revision(session, tenant_id=w.tenant))[0]
+    return policy.model_dump(mode="json")["spaces"]
+
+
+async def _exported(w: World) -> dict[str, Any]:
+    return yaml.safe_load(await spaces_export(sessions=w.sessions, selector=w.selector))
+
+
+def _file_of(tmp_path: Path, doc: Mapping[str, object]) -> Path:
+    return _file(tmp_path, yaml.safe_dump({"why": "test", "approved_by": "an admin", **doc}))
+
+
+async def test_check_names_the_old_settings_a_file_keeps_and_says_they_open_nothing(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    await _saved_old_row(w)
+    exported = await _exported(w)
+    assert exported["spaces"]["north"]["drive"] == OLD_SPACES["north"]["drive"], "as stored"
+    assert "meetings" not in exported["spaces"]["south"], "an empty old setting is left out"
+
+    report, code = await _checked(w, _file_of(tmp_path, exported))
+
+    assert code == 0, report
+    assert "- Nothing: the Spaces are as stored." in report
+    assert (
+        "Old settings open nothing until `daimon spaces convert` is run. "
+        'Kept as they are: "north" (meetings, drive).'
+    ) in report
+
+
+async def test_a_file_that_removes_an_old_setting_applies_and_the_earlier_release_reads_it(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    await _saved_old_row(w)
+    doc = await _exported(w)
+    del doc["spaces"]["north"]["drive"]
+    path = _file_of(tmp_path, doc)
+
+    report = await _check(w, path)
+    assert 'The Space "north", old settings: removes drive.' in report
+    await _apply(w, path, _base(report), stage_only=True)
+
+    stored = await _stored_spaces(w)
+    assert stored["north"]["meetings"] == ["m-north"] and "drive" not in stored["north"]
+    for name, space in stored.items():
+        assert set(space) <= EARLIER_RELEASE_KEYS, name
+        assert isinstance(space["mcp_servers"], list), name
+
+
+def _north(doc: dict[str, Any], **changes: object) -> dict[str, Any]:
+    doc["spaces"]["north"].update(changes)
+    return doc
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        (
+            lambda doc: doc["spaces"]["south"].update(integrations=["crm-sync"]) or doc,
+            'The Space "south" adds the old setting integrations.',
+        ),
+        (
+            lambda doc: _north(doc, meetings=["m-north", "m-elsewhere"]),
+            'The Space "north" changes the old setting meetings.',
+        ),
+        (
+            lambda doc: _north(doc, drive={"folders": ["f-north"], "personal_access": 1}),
+            'The Space "north" changes the old setting drive.',
+        ),
+        (
+            lambda doc: {**doc, "spaces": {"northern": doc["spaces"]["north"]}},
+            'The Space "northern" adds the old setting meetings.',
+        ),
+    ],
+    ids=["added", "changed", "one-for-true", "renamed"],
+)
+async def test_a_file_that_adds_or_changes_an_old_setting_is_refused_by_check_and_apply(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    change: Callable[[dict[str, Any]], dict[str, Any]],
+    said: str,
+) -> None:
+    w = await _world(schema_sessionmaker)
+    await _saved_old_row(w)
+    path = _file_of(tmp_path, change(await _exported(w)))
+    revision = await _revision(w)
+
+    report, code = await _checked(w, path)
+    assert code == spaces_cmd.REFUSES, report
+    assert f"- {said} A Spaces file may keep or remove an old setting" in report
+    stored = await _base_of(w)
+    base = f"{stored.rev}:{stored.digest[:16]}:{_proposal(report)[:16]}"  # check prints none
+    with pytest.raises(SpacesRefused, match=re.escape(said)):
+        await _apply(w, path, base, stage_only=True)
+    assert await _revision(w) == revision
+    assert await _stored_spaces(w) == OLD_SPACES

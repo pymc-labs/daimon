@@ -56,6 +56,7 @@ from daimon.core.spaces import (
     Call,
     SpaceSpec,
     canonical_policy_sha256,
+    carried_added_or_changed,
     decide,
     load_yaml_spaces_doc,
     spaces_of,
@@ -118,8 +119,11 @@ _LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "mcp_servers": ("tool server", "tool servers"),
     "repos_read": ("repository to read", "repositories to read"),
     "repos_write": ("repository to write", "repositories to write"),
+    "carried_settings": ("old setting", "old settings"),
 }
-_HOLDS: Final = ("mcp_servers", "repos_read", "repos_write")
+_HOLDS: Final = ("mcp_servers", "repos_read", "repos_write", "carried_settings")
+_CONVERT: Final = "`daimon spaces convert`"
+"""The command that places a Space's old settings on a tool server."""
 
 
 class SpacesRefused(DaimonError):
@@ -257,6 +261,10 @@ def _space_changes(
             continue
         for item in dataclasses.fields(SpaceSpec):
             was, now = getattr(old, item.name), getattr(sp, item.name)
+            if item.name == "carried_settings":
+                # Compared by type as well as value, which `==` is not (`True == 1`).
+                lines += _carried_changes(name, old.carried_settings, sp.carried_settings)
+                continue
             if item.name == "name" or was == now:
                 continue
             if item.name == "agent":
@@ -285,6 +293,52 @@ def _space_changes(
             "one tool server, the first one's is used."
         )
     return lines
+
+
+def _carried_changes(
+    name: str, stored: Mapping[str, object], filed: Mapping[str, object]
+) -> list[str]:
+    """The old settings a Space adds, changes or removes; one it keeps is no change."""
+    differ = carried_added_or_changed(stored, filed)
+    said = [f"adds {k}" for k in differ if k not in stored]
+    said += [f"changes {k}" for k in differ if k in stored]
+    said += [f"removes {k}" for k in stored if k not in filed]
+    return [f'The Space "{name}", old settings: {"; ".join(said)}.'] if said else []
+
+
+def _carried_problems(before: Mapping[str, SpaceSpec], after: Mapping[str, SpaceSpec]) -> list[str]:
+    """Old settings a file adds or changes, which apply refuses. A file may keep or remove
+    a stored Space's old settings: each was accepted by the release that stored it, which
+    must still read the Spaces after a rollback. A Space renamed with old settings adds
+    them under its new name."""
+    out: list[str] = []
+    for name, sp in after.items():
+        held = before.get(name)
+        stored: Mapping[str, object] = {} if held is None else held.carried_settings
+        for key in carried_added_or_changed(stored, sp.carried_settings):
+            verb = "changes" if key in stored else "adds"
+            out.append(
+                f'The Space "{name}" {verb} the old setting {key}. A Spaces file may keep or '
+                f"remove an old setting, never add or change one: run {_CONVERT} to place "
+                "old settings on a tool server."
+            )
+    return out
+
+
+def _carried_note(after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec]) -> str | None:
+    """One line on old settings, where the stored Spaces or the file hold any: those the
+    file keeps as stored, by Space."""
+    kept: list[str] = []
+    for name, sp in after.items():
+        held = before.get(name)
+        stored: Mapping[str, object] = {} if held is None else held.carried_settings
+        unkept = carried_added_or_changed(stored, sp.carried_settings)
+        if same := [key for key in sp.carried_settings if key not in unkept]:
+            kept.append(f'"{name}" ({", ".join(same)})')
+    if not any(sp.carried_settings for sp in (*after.values(), *before.values())):
+        return None
+    held = f" Kept as they are: {', '.join(kept)}." if kept else ""
+    return f"Old settings open nothing until {_CONVERT} is run.{held}"
 
 
 def _excluded_changes(was: tuple[str, ...], now: tuple[str, ...], names: _Names) -> list[str]:
@@ -477,6 +531,8 @@ class _Plan:
     rooms: dict[str, tuple[str, ...]]
     """Each named Space's pinned rooms."""
     names: _Names
+    carried_note: str | None
+    """The line on old settings, where the stored Spaces or the file hold any."""
 
     @property
     def proposal(self) -> str:
@@ -547,7 +603,7 @@ async def _plan(
     ] + _repo_problems(doc, after, repos)
     tenant = await get_tenant(session, tenant_id)
     guild = raw.facts.guild_id if raw is not None else tenant.external_id if tenant else None
-    problems += _everyone_problems(after, guild)
+    problems += _everyone_problems(after, guild) + _carried_problems(before, after)
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)
     prepared = status is not None and status.prepared_at is not None
@@ -578,6 +634,7 @@ async def _plan(
         None if status is None else status.stale_reason,
         {name: sp.rooms for name, sp in after.items()},
         names,
+        _carried_note(after, before),
     )
 
 
@@ -996,6 +1053,8 @@ async def spaces_check(
         *(_capped(plan.changes, full) or ["- Nothing: the Spaces are as stored."]),
         "",
     ]
+    if plan.carried_note:
+        lines += [plan.carried_note, ""]
     if plan.drift:
         lines += [
             "Pinned rooms that differ from the stored Spaces:",

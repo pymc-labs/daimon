@@ -12,6 +12,9 @@ Space lists who belongs to it and what it holds:
   every room that is pinned to no Space and whose viewers all hold its roles.
 - what it holds: `mcp_servers`, `repos_read` and `repos_write` (GitHub repository ids,
   opened to rooms only) and `agent`.
+- `meetings`, `drive` and `integrations`, which a Space held in an earlier release: carried
+  under their own names and written back as they are, opening nothing
+  (`SpaceSpec.carried_settings`). `daimon spaces convert` places them on a tool server.
 
 `excluded_rooms` names rooms whose chat is never read. A workspace that names no Space has
 one open Space, `WORKSPACE`, that holds its keys and repositories and attaches nothing else.
@@ -179,6 +182,9 @@ class SpaceSpec:
     repos_read: tuple[str, ...] = ()
     repos_write: tuple[str, ...] = ()
     agent: str | None = None
+    carried_settings: Mapping[str, object] = field(default_factory=dict[str, object], hash=False)
+    """The `CARRIED_KEYS` that say something, as stored: Daimon reads none of them and they
+    open nothing. Kept so that saving the Spaces again writes them back unchanged."""
 
     @property
     def pinned(self) -> bool:
@@ -203,6 +209,7 @@ class SpaceSpec:
             "repos_read": list(self.repos_read),
             "repos_write": list(self.repos_write),
             "agent": self.agent,
+            **self.carried_settings,
         }
 
 
@@ -217,6 +224,8 @@ _SPACE_KEYS: Final = frozenset(
         "agent",
     }
 )
+#: Keys a Space held in an earlier release, which Daimon carries and never reads.
+CARRIED_KEYS: Final = ("meetings", "drive", "integrations")
 _DOC_KEYS: Final = frozenset(
     {"why", "approved_by", "excluded_rooms", "spaces", "resolved_repo_ids"}
 )
@@ -303,6 +312,38 @@ def _repos(
     return tuple(dict.fromkeys(out))
 
 
+def _says_something(value: object) -> bool:
+    """Whether a carried setting holds anything: an earlier release stored all three keys,
+    empty when unset (`[]`, or a `drive` of no folders and `personal_access` false)."""
+    if isinstance(value, Mapping):
+        return any(cast("Mapping[str, object]", value).values())
+    return bool(value)
+
+
+def _carried_form(value: object) -> str:
+    """A carried setting as canonical JSON, to compare two by type as well as value (`true`
+    is not `1`). A mapping's empty entries are left out: the earlier release read a missing
+    `folders` as none and a missing `personal_access` as false."""
+    if isinstance(value, Mapping):
+        entries = cast("Mapping[str, object]", value).items()
+        value = {k: v for k, v in entries if not (v is None or v is False or v == [])}
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def carried_added_or_changed(
+    stored: Mapping[str, object], filed: Mapping[str, object]
+) -> tuple[str, ...]:
+    """The carried settings of a Space in a Spaces file (`filed`) that the stored Space of
+    the same name (`stored`) does not hold as they are. A file may keep or remove a carried
+    setting, never add or change one: each was accepted by the release that stored it, which
+    must still read the Spaces after a rollback."""
+    return tuple(
+        key
+        for key, value in filed.items()
+        if key not in stored or _carried_form(value) != _carried_form(stored[key])
+    )
+
+
 def _space(
     name: str,
     raw: Mapping[str, object],
@@ -311,7 +352,7 @@ def _space(
     repo_ids: Mapping[str, str],
     strict_repo_ids: bool,
 ) -> SpaceSpec:
-    unknown = set(raw) - _SPACE_KEYS
+    unknown = set(raw) - _SPACE_KEYS - set(CARRIED_KEYS)
     if unknown:
         raise ValueError(f"space {name!r} has unknown keys: {sorted(unknown)}")
     at = f"space {name!r}"
@@ -345,6 +386,7 @@ def _space(
             strict=strict_repo_ids,
         ),
         agent=None if agent is None else _text(agent, where=f"{at} agent"),
+        carried_settings={k: raw[k] for k in CARRIED_KEYS if _says_something(raw.get(k))},
     )
 
 
@@ -394,7 +436,7 @@ def from_yaml_spaces(
     """Check a `spaces:` mapping and compile it to the policy's stored form:
     `{"spaces": {name: ...}, "excluded_room_ids": [...]}`.
 
-    Raises `ValueError` on an unknown key, an unknown integration, a room pinned twice or
+    Raises `ValueError` on an unknown key, a room pinned twice or
     both pinned and excluded, a Space with no roles, a Discord id that is not numeric
     (`strict_ids`), and a repository name with no numeric id (`strict_repo_ids`).
     `repo_ids` maps `owner/name` to its numeric GitHub repository id."""

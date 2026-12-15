@@ -8,6 +8,7 @@ against an oracle written without the module, on a small profile by default; set
 from __future__ import annotations
 
 import ast
+import itertools
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
@@ -117,18 +118,23 @@ def compiled(yaml_spaces: Mapping[str, Any], **kw: Any) -> dict[str, Any]:
     return spaces.from_yaml_spaces(yaml_spaces, **kw)
 
 
-# A workspace with one Space for the whole team and two pinned Spaces.
+# A workspace with one Space for the whole team and two pinned Spaces. Two hold old
+# settings, which open nothing: every case below shows only what the others open.
 TEAM_POLICY = compiled(
     {
         "team": {
             "member_roles": [TEAM_A],
             "guest_roles": [GUEST_A],
+            "meetings": ["m-team"],
+            "drive": {"folders": ["f-team"], "personal_access": True},
+            "integrations": ["crm-sync"],
             "repos_write": ["101"],
         },
         "acme": {
             "rooms": [ACME_ROOM],
             "member_roles": [ACME],
             "guest_roles": [TEAM_A],
+            "meetings": ["m-acme"],
             "repos_read": ["201"],
         },
         "globex": {
@@ -503,14 +509,18 @@ def test_compiling_resolves_names_and_reading_the_stored_form_back_changes_nothi
 
 def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> None:
     """A synthetic file shaped like a real one: a team Space without rooms holding every
-    repository, and two pinned Spaces whose guests are the
-    team's members."""
+    repository and old settings, and two pinned Spaces whose guests are the team's members."""
     doc = spaces.load_yaml_spaces_doc(yaml.safe_load(FIXTURE.read_text()))
     assert (doc.why, doc.approved_by) == ("Move the workspace onto Spaces", "an-admin")
     found = spaces.spaces_of(doc.policy)
     assert list(found) == ["team", "acme", "globex"]
     team, acme, globex = found["team"], found["acme"], found["globex"]
     assert team.pinned is False
+    assert team.carried_settings == {
+        "meetings": ["5f0000000000000000000001", "5f0000000000000000000002"],
+        "drive": {"personal_access": True},
+        "integrations": ["crm-sync", "site-figures"],
+    }, "kept as the file holds them, opening nothing (`run` below)"
     assert team.repos_write == (
         "900000001",
         "900000002",
@@ -621,6 +631,8 @@ class Gen:
             yaml_spaces["core"] = {
                 "member_roles": [P_TEAM],
                 "guest_roles": [P_GUEST],
+                "meetings": ["m-core"],
+                "integrations": ["crm-sync"],
                 "repos_write": ["11"],
             }
             if self.lab:
@@ -630,6 +642,7 @@ class Gen:
                     "rooms": list(self.proj_rooms),
                     "member_roles": [P_PROJ],
                     "guest_roles": list(self.proj_guests),
+                    "drive": {"folders": ["f-proj"], "personal_access": True},
                     "repos_read": ["21"],
                 }
         people = {u: ROLES_OF[k] for u, k in self.people.items()}
@@ -815,3 +828,257 @@ def test_every_place_kind_is_one_the_decision_knows() -> None:
         "*",
         "t",
     ]
+
+
+# ---- Old settings: carried, written back, opening nothing -------------------------------------
+
+#: The keys of a stored Space that the release before old settings were carried reads
+#: (`_SPACE_KEYS` in its `core/spaces.py`). That release refuses a Space with any other key,
+#: or with `mcp_servers` that is not a list, and then the whole policy: every DM and routine
+#: of the workspace refuses. Recorded here because both releases cannot run in one suite.
+EARLIER_RELEASE_KEYS = frozenset(
+    {
+        "rooms",
+        "member_roles",
+        "guest_roles",
+        "meetings",
+        "drive",
+        "integrations",
+        "mcp_servers",
+        "repos_read",
+        "repos_write",
+        "agent",
+    }
+)
+_LISTS = EARLIER_RELEASE_KEYS - {"drive", "agent"}
+
+
+def earlier_release_reads(space: Mapping[str, Any]) -> None:
+    """The earlier release's checks of one stored Space's shape, as its reader made them:
+    raises `ValueError` where it refuses. It also refused an integration name outside its
+    own table, which a Spaces file now cannot add (`carried_added_or_changed`)."""
+    if unknown := set(space) - EARLIER_RELEASE_KEYS:
+        raise ValueError(f"unknown keys: {sorted(unknown)}")
+    for key in _LISTS:
+        if not isinstance(space.get(key) or [], list):
+            raise ValueError(f"{key} must be a list")
+    drive = space.get("drive") or {}
+    if not isinstance(drive, dict) or set(drive) - {"folders", "personal_access"}:
+        raise ValueError("drive has unknown keys")
+    if not isinstance(drive.get("personal_access", False), bool):
+        raise ValueError("drive.personal_access must be true or false")
+
+
+def earlier_release_applies(stored: Mapping[str, Any]) -> dict[str, Any]:
+    """What the earlier release stores when the Spaces file it exports from `stored` is
+    applied again: every key, the three old ones empty where unset."""
+    out: dict[str, Any] = {}
+    for name, space in stored["spaces"].items():
+        earlier_release_reads(space)
+        drive = space.get("drive") or {}
+        out[name] = {
+            **{key: list(space.get(key) or []) for key in sorted(_LISTS)},
+            "drive": {
+                "folders": list(drive.get("folders") or []),
+                "personal_access": drive.get("personal_access", False),
+            },
+            "agent": space.get("agent"),
+        }
+    return {**stored, "spaces": out}
+
+
+def applies(stored: Mapping[str, Any]) -> dict[str, Any]:
+    """What this release stores when the Spaces file it exports from `stored` is applied
+    again: each Space's stored form with its empty values left out, compiled again."""
+    file = {
+        name: {k: v for k, v in sp.to_json().items() if v}
+        for name, sp in spaces.spaces_of(stored).items()
+    }
+    return {**stored, **compiled(file, excluded_rooms=stored["excluded_room_ids"])}
+
+
+#: Old settings that say something, as an earlier release stored them.
+OLD = {
+    "meetings": ["m-sales"],
+    "drive": {"folders": ["f-1"], "personal_access": True},
+    "integrations": ["crm-sync"],
+}
+#: The same three keys, empty, as an earlier release stored them for a Space without them.
+EMPTY_OLD = {"meetings": [], "drive": {"folders": [], "personal_access": False}, "integrations": []}
+SAVED_OLD_ROW = {
+    "spaces": {
+        "alpha": {
+            "rooms": [ACME_ROOM],
+            "member_roles": [ACME],
+            "guest_roles": [TEAM_A],
+            **OLD,
+            "mcp_servers": ["notes"],
+            "repos_read": ["201"],
+            "repos_write": [],
+            "agent": "helper",
+        },
+        "beta": {
+            "rooms": [],
+            "member_roles": [TEAM_A],
+            "guest_roles": [],
+            **EMPTY_OLD,
+            "mcp_servers": ["notes", "tickets"],
+            "repos_read": [],
+            "repos_write": ["101"],
+            "agent": None,
+        },
+    },
+    "excluded_room_ids": [EXCLUDED],
+}
+
+
+def _held(policy: Mapping[str, Any]) -> dict[str, dict[str, object]]:
+    return {n: dict(sp.carried_settings) for n, sp in spaces.spaces_of(policy).items()}
+
+
+def test_a_saved_row_with_old_settings_reads_and_keeps_those_that_say_something() -> None:
+    found = spaces.spaces_of(SAVED_OLD_ROW)
+    assert found["alpha"].carried_settings == OLD
+    assert found["beta"].carried_settings == {}, "empty old settings are dropped"
+    assert found["alpha"].to_json() == SAVED_OLD_ROW["spaces"]["alpha"], "written back as read"
+
+
+def _general_only(policy: Mapping[str, Any]) -> dict[str, Any]:
+    plain = {
+        name: {k: v for k, v in space.items() if k not in spaces.CARRIED_KEYS}
+        for name, space in policy["spaces"].items()
+    }
+    return {**policy, "spaces": plain}
+
+
+def test_a_saved_row_with_old_settings_opens_exactly_what_its_general_settings_open() -> None:
+    """On every path, DMs and routines included, for every person and room: the same
+    decision as the same Spaces without their old settings."""
+    with_old = world(PEOPLE, ROOMS, SAVED_OLD_ROW)
+    without = world(PEOPLE, ROOMS, _general_only(SAVED_OLD_ROW))
+    places = [None, *ROOMS]
+    for path, who, room in ((p, w, r) for p in PATHS for w in (*PEOPLE, None) for r in places):
+        call = Call(path, who, room if PATHS[path].kind != "private" else None)
+        assert decide(with_old, call) == decide(without, call), (path, who, room)
+    assert decide(with_old, Call(DM, "alice")).place == "private", "a DM is not refused"
+    routine = ("routine", "discord", "channel")
+    assert decide(with_old, Call(routine, "alice", GENERAL)).spaces == ("beta",)
+
+
+def test_every_order_of_up_to_four_applies_by_either_release_keeps_every_old_setting() -> None:
+    """Applies by the earlier release and this one, in any order, during a rolling deploy or
+    after a rollback: each keeps every old setting, and both releases read the result."""
+    releases = {"earlier": earlier_release_applies, "this": applies}
+    orders = [o for n in range(1, 5) for o in itertools.product(releases, repeat=n)]
+    assert len(orders) == 30
+    for order in orders:
+        stored: dict[str, Any] = SAVED_OLD_ROW
+        for release in order:
+            stored = releases[release](stored)
+        assert _held(stored) == {"alpha": OLD, "beta": {}}, order
+        for space in stored["spaces"].values():
+            earlier_release_reads(space)
+
+
+def test_this_release_stores_only_keys_the_earlier_release_reads() -> None:
+    stored = applies(SAVED_OLD_ROW)
+    for name, space in stored["spaces"].items():
+        assert set(space) <= EARLIER_RELEASE_KEYS, name
+        assert isinstance(space["mcp_servers"], list), name
+
+
+@pytest.mark.parametrize(
+    ("stored", "filed", "refused"),
+    [
+        (OLD, OLD, ()),
+        (OLD, {"meetings": ["m-sales"]}, ()),
+        (OLD, {}, ()),
+        ({}, {"meetings": ["m-sales"]}, ("meetings",)),
+        (OLD, {**OLD, "integrations": ["crm-sync", "notes-app"]}, ("integrations",)),
+        (OLD, {**OLD, "drive": {"folders": ["f-1"], "personal_access": 1}}, ("drive",)),
+        (OLD, {**OLD, "drive": {"folders": ["f-1"], "personal_access": "yes"}}, ("drive",)),
+        (
+            {"drive": {"folders": [], "personal_access": True}},
+            {"drive": {"personal_access": True}},
+            (),
+        ),
+        (
+            {"drive": {"folders": ["f-1"]}},
+            {"drive": {"folders": ["f-1"], "personal_access": False}},
+            (),
+        ),
+        (
+            {"drive": {"folders": ["f-1"]}},
+            {"drive": {"folders": ["f-1"], "personal_access": 0}},
+            ("drive",),
+        ),
+    ],
+    ids=[
+        "kept",
+        "some-removed",
+        "all-removed",
+        "added",
+        "changed",
+        "one-for-true",
+        "text-for-true",
+        "no-folders-written-or-not",
+        "false-written-or-not",
+        "zero-for-false",
+    ],
+)
+def test_a_file_may_keep_or_remove_an_old_setting_never_add_or_change_one(
+    stored: Mapping[str, object], filed: Mapping[str, object], refused: tuple[str, ...]
+) -> None:
+    """Compared by type as well as value: `1` is not `true`, though Python counts them equal.
+    A missing `folders` or `personal_access` is what the earlier release read as none."""
+    assert spaces.carried_added_or_changed(stored, filed) == refused
+
+
+_ids = st.lists(st.text("abcdefgh-", min_size=1, max_size=6), min_size=1, max_size=3)
+_EMPTY = {"meetings": [], "drive": {"folders": [], "personal_access": False}, "integrations": []}
+_SAYS = {
+    "meetings": _ids,
+    "integrations": _ids,
+    "drive": st.one_of(
+        st.fixed_dictionaries({"folders": _ids, "personal_access": st.booleans()}),
+        st.just({"folders": [], "personal_access": True}),
+        st.just({"personal_access": True}),
+    ),
+}
+
+
+@st.composite
+def saved_spaces(draw: st.DrawFn) -> tuple[dict[str, Any], dict[str, dict[str, object]]]:
+    """A saved policy as an earlier release stored it, and the old settings that say
+    something in it, known by how each was drawn."""
+    stored: dict[str, Any] = {}
+    expected: dict[str, dict[str, object]] = {}
+    for n, role in enumerate((TEAM_A, ACME, GLOBEX)[: draw(st.integers(1, 3))]):
+        name = f"space-{n}"
+        space: dict[str, Any] = {"member_roles": [role], "mcp_servers": ["notes"]}
+        expected[name] = {}
+        for key in spaces.CARRIED_KEYS:
+            match draw(st.sampled_from(("absent", "empty", "says"))):
+                case "empty":
+                    space[key] = _EMPTY[key]
+                case "says":
+                    space[key] = expected[name][key] = draw(_SAYS[key])
+                case _:
+                    pass
+        stored[name] = space
+    return {"spaces": stored, "excluded_room_ids": []}, expected
+
+
+@given(drawn=saved_spaces())
+def test_reading_exporting_and_compiling_again_keep_every_old_setting(
+    drawn: tuple[dict[str, Any], dict[str, dict[str, object]]],
+) -> None:
+    """The oracle is how each old setting was drawn: empty ones are dropped, every other one
+    survives the read, the export to a file and the compile of that file, unchanged."""
+    stored, expected = drawn
+    assert _held(stored) == expected
+    again = applies(stored)
+    assert _held(again) == expected
+    assert _held(applies(again)) == expected
+    for space in again["spaces"].values():
+        earlier_release_reads(space)

@@ -2,12 +2,27 @@
 
 from __future__ import annotations
 
+import ast
+import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 import pytest
 from daimon.core._models import DiscordAudienceState
-from daimon.core.access_policy import OPEN_ACCESS_POLICY, TenantAccessPolicy
+from daimon.core.access_policy import (
+    OPEN_ACCESS_POLICY,
+    AgentRule,
+    ChannelRule,
+    TenantAccessPolicy,
+)
+from daimon.core.approval_gate import set_approval_gate
+from daimon.core.authz import Subject
+from daimon.core.channel_changes import ChannelActor
+from daimon.core.channel_rules import set_category_rule
+from daimon.core.channel_settings import clear_thread_override
+from daimon.core.permissions import with_agent_rule, with_channel_rule, without_agent_rules
 from daimon.core.privacy import collect_purge_preview
 from daimon.core.purge import purge_account
 from daimon.core.spaces import from_yaml_spaces
@@ -17,9 +32,13 @@ from daimon.core.stores.access_policy import (
     clear_access_policy,
     load_access_policy,
     load_access_policy_and_revision,
+    lock_access_policy,
     policy_revision,
     set_access_policy,
 )
+from daimon.core.stores.agent_rename import rename_policy_keys
+from daimon.core.team_rooms import TeamRoomTarget, set_team_room
+from daimon.core.workspace_settings import set_invokers
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -425,3 +444,236 @@ async def test_team_roles_roundtrip_are_pruned_when_empty_and_discord_only(
             tenant_id=slack.id,
             policy=policy,
         )
+
+
+# ---- A saved policy with the old Spaces settings ---------------------------------------------
+
+#: A policy's Spaces as an earlier release stored them: every Space with all three old keys,
+#: empty where unset. Ordinary edits must write them back exactly.
+OLD_SPACES = {
+    "team": {
+        "rooms": [],
+        "member_roles": ["710000000000000001"],
+        "guest_roles": [],
+        "meetings": ["m-team"],
+        "drive": {"folders": ["f-team"], "personal_access": True},
+        "integrations": ["crm-sync"],
+        "mcp_servers": ["notes"],
+        "repos_read": [],
+        "repos_write": ["101"],
+        "agent": None,
+    },
+    "quiet": {
+        "rooms": ["720000000000000001"],
+        "member_roles": ["710000000000000002"],
+        "guest_roles": [],
+        "meetings": [],
+        "drive": {"folders": [], "personal_access": False},
+        "integrations": [],
+        "mcp_servers": [],
+        "repos_read": [],
+        "repos_write": [],
+        "agent": None,
+    },
+}
+OLD_POLICY = {"spaces": OLD_SPACES, "excluded_room_ids": [], "space_order": ["team", "quiet"]}
+
+
+async def _old_row(session: AsyncSession) -> uuid.UUID:
+    tenant = await make_tenant(session, platform="discord", workspace_id="700000000000000001")
+    await session.execute(
+        text(
+            "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, CAST(:p AS jsonb))"
+        ),
+        {"t": tenant.id, "p": json.dumps(OLD_POLICY)},
+    )
+    await session.commit()
+    return tenant.id
+
+
+async def test_a_saved_policy_with_old_spaces_settings_reads_and_saves_back_unchanged(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id = await _old_row(db_session)
+    loaded = await load_access_policy(db_session, tenant_id=tenant_id)
+    assert loaded.spaces == OLD_SPACES, "read as stored: the old settings are not refused"
+    await set_access_policy(
+        db_session, tenant_id=tenant_id, policy=loaded.model_copy(update={"invoker_user_ids": ()})
+    )
+    db_session.expire_all()
+    assert (await _stored(db_session, tenant_id))["spaces"] == OLD_SPACES
+
+
+ADMIN = Subject(is_admin=True, operator=True, platform_user_id="700000000000000111")
+Edit = Callable[[async_sessionmaker[AsyncSession], uuid.UUID], Awaitable[object]]
+
+
+async def _approval_gate(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
+    return await set_approval_gate(
+        sm, tenant_id=tenant_id, platform="discord", target="C1", value="off", subject=ADMIN
+    )
+
+
+async def _category_rule(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
+    return await set_category_rule(
+        sm, tenant_id=tenant_id, category_id="900", writers="none", subject=ADMIN
+    )
+
+
+async def _thread_rule(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
+    """`channel_settings`: a thread's own rule, cleared so it follows its channel again."""
+    async with sm.begin() as session:
+        await lock_access_policy(session, tenant_id=tenant_id)
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        thread_rule = with_channel_rule(policy, "C1:171.2", ChannelRule(readers="inside"))
+        await set_access_policy(session, tenant_id=tenant_id, policy=thread_rule)
+    actor = ChannelActor(tenant_id=tenant_id, account_id=None, subject=ADMIN, surface="web")
+    return await clear_thread_override(
+        sm, actor, platform="slack", channel_id="C1", thread_id="C1:171.2", kind="thread_rule"
+    )
+
+
+async def _team_room(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
+    return await set_team_room(
+        sm,
+        tenant_id=tenant_id,
+        platform="discord",
+        channel_id="7001",
+        on=True,
+        subject=ADMIN,
+        target=TeamRoomTarget(channel_type=0, name="team-room"),
+    )
+
+
+async def _invokers(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
+    async with sm.begin() as session:
+        return await set_invokers(
+            session,
+            tenant_id=tenant_id,
+            subject=ADMIN,
+            platform="discord",
+            user_ids=["700000000000000111"],
+        )
+
+
+async def _agent_rules(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
+    """What forgetting an archived agent and archiving a channel's copy write: the loaded
+    policy without the agent's rules (`without_agent_rules`)."""
+    async with sm.begin() as session:
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        ruled = with_agent_rule(policy, "helper", AgentRule(runs_in=("C1",)))
+        await set_access_policy(session, tenant_id=tenant_id, policy=ruled)
+        return await set_access_policy(
+            session, tenant_id=tenant_id, policy=without_agent_rules(ruled, ("helper",))
+        )
+
+
+async def _rename(sm: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> object:
+    """An agent's rename, which moves its rules in the stored row itself."""
+    async with sm.begin() as session:
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        ruled = with_agent_rule(policy, "daimon", AgentRule(runs_in=("C1",)))
+        await set_access_policy(session, tenant_id=tenant_id, policy=ruled)
+        return await rename_policy_keys(session, tenant_id=tenant_id, old="daimon", new="default")
+
+
+#: Every writer of the policy, by the file that writes it (found by `_writers`), and the edit
+#: below that runs it, or why its edit is the same as one that runs. Each builds its change
+#: from the loaded policy and saves it through `set_access_policy`, except the rename, which
+#: rewrites the stored row's agent keys.
+WRITERS: dict[str, str] = {
+    "core/daimon/core/approval_gate.py": "approval_gate",
+    "core/daimon/core/channel_rules.py": "category_rule",
+    "core/daimon/core/channel_settings.py": "thread_rule",
+    "core/daimon/core/team_rooms.py": "team_room",
+    "core/daimon/core/workspace_settings.py": "invokers",
+    "core/daimon/core/agent_lifecycle.py": "agent_rules",
+    "core/daimon/core/channel_copies.py": "agent_rules",
+    "core/daimon/core/stores/agent_rename.py": "rename",
+    "core/daimon/core/channel_backend.py": (
+        "a backend allow-list: `model_validate` of the loaded policy's dump with the new list, "
+        "as `invokers` writes"
+    ),
+    "adapters/cli/daimon/adapters/cli/commands/tenants.py": (
+        "`daimon tenants access-policy set`: `model_validate` of the loaded policy's dump with "
+        "the changes, as `invokers` writes"
+    ),
+    "adapters/cli/daimon/adapters/cli/commands/spaces.py": (
+        "the Spaces file's apply, which writes the Spaces anew by design "
+        "(`adapters/cli/tests/commands/test_spaces.py`)"
+    ),
+    "adapters/discord/daimon/adapters/discord/agent_setup/permissions_view.py": (
+        "the setup roles: `model_copy` of the loaded policy with new role lists, as "
+        "`approval_gate` writes"
+    ),
+}
+EDITS: dict[str, Edit] = {
+    "approval_gate": _approval_gate,
+    "category_rule": _category_rule,
+    "thread_rule": _thread_rule,
+    "team_room": _team_room,
+    "invokers": _invokers,
+    "agent_rules": _agent_rules,
+    "rename": _rename,
+}
+
+
+@pytest.mark.parametrize("edit", list(EDITS))
+async def test_an_ordinary_edit_keeps_the_stored_spaces_exactly(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], edit: str
+) -> None:
+    tenant_id = await _old_row(db_session)
+    before = await policy_revision(db_session, tenant_id=tenant_id)
+
+    await EDITS[edit](db_session_factory, tenant_id)
+
+    db_session.expire_all()
+    assert await policy_revision(db_session, tenant_id=tenant_id) > before, "it wrote"
+    assert (await _stored(db_session, tenant_id))["spaces"] == OLD_SPACES
+
+
+_ROOT = Path(__file__).resolve().parents[4]
+_WRITES = frozenset({"set_access_policy", "TenantAccessPolicyRecord"})
+
+
+def _writes_the_policy(source: str) -> bool:
+    """A call of `set_access_policy`, or an `update(TenantAccessPolicyRecord)`."""
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        callee = node.func.attr if isinstance(node.func, ast.Attribute) else None
+        callee = node.func.id if isinstance(node.func, ast.Name) else callee
+        if callee == "set_access_policy":
+            return True
+        if callee == "update" and any(
+            isinstance(arg, ast.Name) and arg.id == "TenantAccessPolicyRecord" for arg in node.args
+        ):
+            return True
+    return False
+
+
+def _writers() -> set[str]:
+    """Every product file that writes the policy, but the store that defines the write."""
+    found: set[str] = set()
+    for path in (_ROOT / "packages").glob("**/daimon/**/*.py"):
+        rel = path.relative_to(_ROOT / "packages").as_posix()
+        if "/tests/" in rel or rel.startswith(
+            ("testing/", "core/daimon/core/stores/access_policy")
+        ):
+            continue
+        source = path.read_text()
+        if _WRITES & set(re.findall(r"\w+", source)) and _writes_the_policy(source):
+            found.add(rel)
+    return found
+
+
+def test_the_scan_finds_a_writer_by_either_write() -> None:
+    assert _writes_the_policy("await store.set_access_policy(s, tenant_id=t, policy=p)")
+    assert _writes_the_policy("await s.execute(update(TenantAccessPolicyRecord).values(x=1))")
+    assert not _writes_the_policy("await load_access_policy(s, tenant_id=t)")
+
+
+def test_every_writer_of_the_policy_has_an_edit_that_keeps_the_stored_spaces() -> None:
+    assert _writers() == set(WRITERS), "a writer of the policy was added or removed"
+    unknown = {f: c for f, c in WRITERS.items() if " " not in c and c not in EDITS}
+    assert not unknown, unknown
