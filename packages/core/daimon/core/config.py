@@ -3267,6 +3267,13 @@ class EvalsSettings(BaseModel):
             "Eval sandbox image, pinned by digest (registry/daimon-eval-sandbox@sha256:...)."
         ),
     )
+    cli_image: str | None = Field(
+        default=None,
+        description=(
+            "Eval sandbox image built with the CLIs (the Dockerfile's `cli` target), pinned by "
+            "digest. Unset: CLI arms (Claude Code, Codex CLI) cannot run."
+        ),
+    )
     ca_key: SecretStr | None = Field(
         default=None,
         description=(
