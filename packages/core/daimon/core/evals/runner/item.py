@@ -615,7 +615,10 @@ async def _finish(
                                denied_calls=sum(c.origin == "denied" for c in world_calls)),
     })  # fmt: skip
     world = {(o.service, o.resource_key): o.data for o in overlay}
-    scores = check_item(case, result, suite.tool_aliases or [], world=world, at=finished_at)
+    labels = suite.defaults.labels if suite.defaults else None
+    scores = check_item(
+        case, result, suite.tool_aliases or [], world=world, at=finished_at, labels=labels
+    )
     async with deps.sessions.begin() as session:
         saved = await eval_runs.save_item(session, item_id=item.id, document=to_document(result),
                                           attempt=item.attempts)  # fmt: skip

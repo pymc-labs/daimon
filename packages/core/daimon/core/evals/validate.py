@@ -30,7 +30,7 @@ from daimon.core.evals.format import (
     case_hash,
     sha256_hex,
 )
-from daimon.core.evals.scoring.checks import regex_problems
+from daimon.core.evals.scoring.checks import pattern_problem, regex_problems
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import JsonValue
 
@@ -127,6 +127,11 @@ def suite_problems(suite: Suite, cases: Iterable[Case], where: str = "suite") ->
     declared = [t.name for t in suite.targets or ()]
     problems = _duplicates(where, "target", declared)
     problems += _duplicates(where, "context profile", [p.id for p in suite.context_profiles or ()])
+    rules = suite.defaults.labels if suite.defaults else None
+    patterns = [*(rules.commands_deny or ()), *(rules.commands_allow or ()),
+                *(r.text for r in rules.custom or () if r.text)] if rules else []  # fmt: skip
+    problems += [f"{where}: label pattern {p!r} {why}" for p in patterns
+                 if (why := pattern_problem(p))]  # fmt: skip
     used = {t.name for c in cases for t in c.world.targets or ()}
     return problems + [f"{where}: target {n} is not declared in the suite"
                        for n in sorted(used - set(declared))]  # fmt: skip

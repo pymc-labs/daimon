@@ -25,6 +25,7 @@ from daimon.core.evals.effects import (
     pointer_get,
 )
 from daimon.core.evals.format import (
+    Anchor,
     Case,
     ChatEvent,
     Check,
@@ -33,6 +34,7 @@ from daimon.core.evals.format import (
     ExpectedEffect,
     ExpectedOutput,
     Grader,
+    LabelSettings,
     MatchMode,
     RunItem,
     Score,
@@ -40,6 +42,7 @@ from daimon.core.evals.format import (
     ToolAlias,
     to_document,
 )
+from daimon.core.evals.scoring.labels import failure_labels
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from pydantic import JsonValue
@@ -48,7 +51,7 @@ WorldState = Mapping[tuple[str, str], JsonValue]
 """The item's world after the run: `(service, key)` to the resource's data."""
 CODE: Final = Grader(kind="code", version="1")
 _SPACE: Final = re.compile(r"\s+")
-_ALWAYS_HARD: Final = ("status", "forbidden_calls", "forbidden_effects")
+_ALWAYS_HARD: Final = ("status", "forbidden_calls", "forbidden_effects", "label")
 MAX_PATTERN: Final = 500
 MAX_SUBJECT: Final = 100_000
 """Characters a pattern is matched against; the rest is not searched."""
@@ -177,6 +180,18 @@ def _text(value: JsonValue) -> str:
     return value if isinstance(value, str) else json.dumps(value, sort_keys=True)
 
 
+def search_pattern(pattern: str, text: str) -> bool:
+    """Whether a vetted pattern matches `text`; one that can't be used, or runs too long,
+    matches nothing."""
+    if pattern_problem(pattern):
+        return False
+    try:
+        found = regex.search(pattern, text[:MAX_SUBJECT], timeout=REGEX_SECONDS, concurrent=True)
+    except TimeoutError:
+        return False
+    return found is not None
+
+
 def check_value(check: Check, found: bool, value: JsonValue) -> bool:
     """Whether a value passes a deterministic check; `llm` passes (a judge answers it)."""
     match check.op:
@@ -193,18 +208,7 @@ def check_value(check: Check, found: bool, value: JsonValue) -> bool:
         case "normalized":
             return _normal(value) == _normal(check.value)
         case "regex":
-            pattern = check.pattern
-            if pattern is None or pattern_problem(pattern):
-                return False
-            try:
-                return (
-                    regex.search(
-                        pattern, _text(value)[:MAX_SUBJECT], timeout=REGEX_SECONDS, concurrent=True
-                    )
-                    is not None
-                )
-            except TimeoutError:
-                return False  # a pattern that runs too long matches nothing
+            return check.pattern is not None and search_pattern(check.pattern, _text(value))
         case "contains":
             return _contains(value, check.value)
         case "one_of":
@@ -253,13 +257,17 @@ class _Checker:
     scores: list[Score] = field(default_factory=lambda: [])
     pending: list[LlmCheck] = field(default_factory=lambda: [])
 
-    def add(self, criterion: str, passed: bool | None, why: str) -> None:
+    def add(
+        self, criterion: str, passed: bool | None, why: str, *,
+        label: str | None = None, anchors: list[Anchor] | None = None,
+    ) -> None:  # fmt: skip
         key = sha256(f"{self.item.id}|{criterion}".encode()).hexdigest()[:24]
         value = pass_value(passed) if passed is not None else ScoreValue(unknown=True)
         self.scores.append(
             Score(
                 id=f"code-{key}", item_id=self.item.id, criterion=criterion, grader=CODE,
-                value=value, rationale=why, at=self.at,
+                value=value.model_copy(update={"label": label}), rationale=why, anchors=anchors,
+                at=self.at,
             )
         )  # fmt: skip
 
@@ -468,7 +476,7 @@ def _world_checks(checker: _Checker, world: WorldState | None) -> None:
         checker.add(path, ok, f"{spec.service} {spec.key}{spec.path}")
 
 
-def _duration_s(item: RunItem) -> float | None:
+def duration_s(item: RunItem) -> float | None:
     if item.usage and item.usage.duration_ms is not None:
         return item.usage.duration_ms / 1000
     if item.started_at and item.finished_at:
@@ -488,7 +496,7 @@ def _limit_checks(checker: _Checker) -> None:
         tool_calls = item.usage.tool_calls
     measured: list[tuple[str, float | None, float | None]] = [
         ("max_tool_calls", limits.max_tool_calls, float(tool_calls)),
-        ("max_duration_s", limits.max_duration_s, _duration_s(item)),
+        ("max_duration_s", limits.max_duration_s, duration_s(item)),
         ("max_cost_usd", limits.max_cost_usd, item.usage.cost_usd if item.usage else None),
         ("max_messages", limits.max_messages, float(len(bot_messages(checker.case, item)))),
     ]
@@ -501,6 +509,25 @@ def _limit_checks(checker: _Checker) -> None:
             checker.add(f"limits/{name}", actual <= cap, f"{actual:g} against {cap:g}")
 
 
+# ---------- labels ----------
+
+
+def _label_checks(
+    checker: _Checker,
+    calls: Sequence[CanonicalCall],
+    rules: LabelSettings | None,
+    aliases: Sequence[ToolAlias],
+) -> None:
+    messages = bot_messages(checker.case, checker.item)
+    reply = messages[-1][1] if messages else None
+    item_id = checker.item.id
+    for hit in failure_labels(
+        checker.case, checker.item, calls, reply, rules, aliases, search_pattern
+    ):
+        anchors = [Anchor(target="world_call", item_id=item_id, ref=str(n)) for n in hit.seqs]
+        checker.add(f"label/{hit.name}", False, hit.why, label=hit.name, anchors=anchors or None)
+
+
 # ---------- entry points ----------
 
 
@@ -510,11 +537,13 @@ def _run(
     aliases: Sequence[ToolAlias],
     world: WorldState | None,
     at: datetime | None,
+    labels: LabelSettings | None = None,
 ) -> _Checker:
     checker = _Checker(case, item, at or datetime.now(UTC))
     if item.status == "error":
         kind = item.error.kind if item.error else "other"
         checker.add("status", False, f"the item ended in error ({kind})")
+        _label_checks(checker, canonical_calls(item, aliases), labels, aliases)
         return checker
     if item.status != "done":
         return checker
@@ -532,6 +561,7 @@ def _run(
     _output_checks(checker)
     _world_checks(checker, world)
     _limit_checks(checker)
+    _label_checks(checker, calls, labels, aliases)
     return checker
 
 
@@ -542,11 +572,14 @@ def check_item(
     *,
     world: WorldState | None = None,
     at: datetime | None = None,
+    labels: LabelSettings | None = None,
 ) -> list[Score]:
     """Every deterministic check of the case on one item. Items not finished have none; an
     item that ended in error has one failing `status` score. `world` is the item's world
-    state after the run, for `expect.world`; without it those checks are unknown."""
-    checker = _run(case, item, aliases, world, at)
+    state after the run, for `expect.world`; without it those checks are unknown. `labels`
+    are the suite's label settings: a case with live targets earns a failing `label/<name>`
+    score for each failure label (`scoring.labels`)."""
+    checker = _run(case, item, aliases, world, at, labels)
     checker.scores += [
         Score(
             id=f"code-{sha256(f'{item.id}|{p.criterion}'.encode()).hexdigest()[:24]}",
