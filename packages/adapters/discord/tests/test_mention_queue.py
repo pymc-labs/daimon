@@ -24,12 +24,14 @@ from daimon.adapters.discord.context import compose_queued_content
 from daimon.adapters.discord.reactions import QUEUED
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import McpSettings
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
 from daimon.core.turn.slots import wait_for_slot
 from daimon.testing.builders import provision_workspace
+from daimon.testing.settings_mock import mock_settings
 from daimon.testing.turn_fakes import deps_for
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -42,7 +44,7 @@ def _make_runtime(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> DiscordRuntime:
     _ = tenant_id  # runtime no longer carries tenant_id
-    settings = MagicMock()
+    settings = mock_settings(status_reactions="off")  # the ⌛ marker is the older mode
     settings.mcp = McpSettings()
     discord_settings = MagicMock()
     discord_settings.max_concurrent_turns_per_tenant = 100  # effectively uncapped in tests
@@ -255,7 +257,9 @@ async def test_a_full_tenant_queue_refuses_with_the_plain_notice(queued_bot: Dai
     await queued_bot.on_message(message)
 
     message.channel.send.assert_awaited_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-    assert message.channel.send.await_args.kwargs["embed"].description == (  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+    assert "\n".join(
+        component_text(message.channel.send.await_args.kwargs["view"].to_components())
+    ) == (  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         "This server has too many chats at once right now — try again in a moment."
     ), "the full queue refuses on the error card"
 
@@ -313,7 +317,10 @@ async def test_a_full_queue_at_the_global_cap_refuses_with_the_global_notice(
     await queued_bot.on_message(message)
 
     message.channel.send.assert_awaited_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-    assert message.channel.send.await_args.kwargs["embed"].description == GLOBAL_CAP_NOTICE, (  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+    assert (
+        "\n".join(component_text(message.channel.send.await_args.kwargs["view"].to_components()))
+        == GLOBAL_CAP_NOTICE
+    ), (  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         "the global cap refuses on the error card"
     )
 
@@ -613,7 +620,9 @@ async def test_handle_mention_catches_sqlalchemy_error_from_orchestrate(
     await bot._handle_mention(message, "123456", tenant_id)  # pyright: ignore[reportPrivateUsage]
 
     message.channel.send.assert_called_once()  # type: ignore[attr-defined]
-    error_text: str = message.channel.send.call_args.kwargs["embed"].description  # type: ignore[attr-defined]
+    error_text: str = "\n".join(
+        component_text(message.channel.send.call_args.kwargs["view"].to_components())
+    )  # type: ignore[attr-defined]
     assert "rid:" not in error_text, "trace ids stay in logs"
 
 
@@ -642,7 +651,9 @@ async def test_handle_mention_catches_unexpected_exception_from_orchestrate(
     await bot._handle_mention(message, "123456", tenant_id)  # pyright: ignore[reportPrivateUsage]
 
     message.channel.send.assert_called_once()  # type: ignore[attr-defined]
-    error_text: str = message.channel.send.call_args.kwargs["embed"].description  # type: ignore[attr-defined]
+    error_text: str = "\n".join(
+        component_text(message.channel.send.call_args.kwargs["view"].to_components())
+    )  # type: ignore[attr-defined]
     assert "rid:" not in error_text, "trace ids stay in logs"
 
 
@@ -675,7 +686,9 @@ async def test_handle_mention_renders_a_neutral_provider_error_as_a_provider_car
     events = [entry["event"] for entry in logs]
     assert "turn.failed" in events and "turn.failed.unexpected" not in events
     message.channel.send.assert_called_once()  # type: ignore[attr-defined]
-    error_text: str = message.channel.send.call_args.kwargs["embed"].description  # type: ignore[attr-defined]
+    error_text: str = "\n".join(
+        component_text(message.channel.send.call_args.kwargs["view"].to_components())
+    )  # type: ignore[attr-defined]
     assert error_text.startswith("Daimon's AI service couldn't accept the request.")
     assert "gcs_token_echo" not in error_text
 
@@ -704,7 +717,9 @@ async def test_on_message_prologue_failure_never_escapes_and_sends_error(
     await bot.on_message(message)  # must not raise
 
     message.channel.send.assert_called_once()  # type: ignore[attr-defined]
-    error_text: str = message.channel.send.call_args.kwargs["embed"].description  # type: ignore[attr-defined]
+    error_text: str = "\n".join(
+        component_text(message.channel.send.call_args.kwargs["view"].to_components())
+    )  # type: ignore[attr-defined]
     assert "rid:" not in error_text, "trace ids stay in logs"
 
 
@@ -993,6 +1008,7 @@ async def test_drain_merges_attachments_from_all_of_authors_queued_messages(
     q1 = _make_thread_message(content="A", author_id=42, display_name="Alice")
     q2 = _make_thread_message(content="B", author_id=42, display_name="Alice")
     attachment = MagicMock(spec=discord.Attachment)
+    attachment.size = 3  # the workflow-ask check sizes every attachment
     q2.attachments = [attachment]
 
     task = asyncio.create_task(queued_bot.on_message(m1))

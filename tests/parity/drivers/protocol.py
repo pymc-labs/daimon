@@ -30,6 +30,7 @@ import uuid
 from typing import Literal, Protocol
 
 from anthropic import AsyncAnthropic
+from daimon.core.config import McpSettings
 from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.posted_controls import CardKind
 from daimon.core.purge import AccountPurgeResult
@@ -127,6 +128,7 @@ class PlatformDriver(Protocol):
         user_id: str,
         text: str,
         billing_config: object | None = None,
+        mcp: McpSettings | None = None,
     ) -> list[str]:
         """Drive one turn through the real platform entry point.
 
@@ -135,6 +137,9 @@ class PlatformDriver(Protocol):
         body posted back (blocked-copy or final agent reply), in dispatch
         order, so scenario tests can assert on it without touching
         platform-specific rendering (SUITE-04's job, not this one).
+
+        `mcp` runs the turn with Daimon's own MCP server configured; by default
+        a turn runs without it.
         """
         ...
 

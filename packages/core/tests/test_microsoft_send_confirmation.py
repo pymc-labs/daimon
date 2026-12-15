@@ -32,6 +32,7 @@ _TRUSTED = frozenset({DAIMON_SERVER_NAME})
 _STANDING = frozenset(
     {
         "approve_reach",
+        "delete_post",
         "create_watch",
         "resume_watch",
         "rotate_watch_key",

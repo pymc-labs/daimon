@@ -14,6 +14,7 @@ import pytest
 from daimon.adapters.discord.commands import share_secret as cmd
 from daimon.core import secret_share_flow as flow
 from daimon.core import secret_shares as words
+from daimon.core.discord_card import component_text
 from daimon.core.stores import secret_shares as store
 from daimon.core.stores.secret_shares import Reveal, ShareView
 
@@ -87,8 +88,15 @@ async def test_the_card_names_the_secret_but_never_holds_it(
     recipient = NS(id=2, send=AsyncMock(return_value=NS(id=8, channel=NS(id=9))))
     text, ok = await _share(_Tx(), recipient)
     assert ok and text == words.shared_text(recipient="2", label="Prod DB")
-    embed = recipient.send.await_args.kwargs["embed"]
-    assert "Prod DB" in embed.description and "s3cret" not in str(embed.to_dict())
+    card = recipient.send.await_args.kwargs["view"]
+    (container,) = card.to_components()
+    assert "accent_color" not in container or container["accent_color"] is None
+    words_on_card = "\n".join(component_text([container]))
+    assert "Prod DB" in words_on_card and "s3cret" not in str(container)
+    (row,) = (c for c in container["components"] if c["type"] == 1)
+    (button,) = row["components"]
+    assert button["label"] == "Reveal"
+    assert button["custom_id"].endswith(f":{SHARE.id}"), "the button names this share"
     assert set_card.await_args is not None and set_card.await_args.args[1] == SHARE.id
     assert set_card.await_args.kwargs == {"channel_id": "9", "message_id": "8"}
 
@@ -128,10 +136,16 @@ async def test_reveal_shows_the_value_privately_and_leaves_only_the_record(
     interaction = _click(2)
     await cmd.reveal(interaction, TENANT, SHARE.id)
     reply = _reply(interaction)
-    assert reply["ephemeral"] is True and "s3cret" in reply["embed"].description
+    assert reply["ephemeral"] is True and "s3cret" in "\n".join(
+        component_text(reply["view"].to_components())
+    )
     card = interaction.message.edit.await_args.kwargs
-    assert card["view"] is None and "s3cret" not in card["embed"].description
-    assert "was revealed by <@2>" in card["embed"].description
+    assert card["content"] is None and card["embeds"] == [], "the edit clears the old message"
+    assert "s3cret" not in "\n".join(component_text(card["view"].to_components()))
+    assert not [c for c in card["view"].to_components()[0]["components"] if c["type"] == 1], (
+        "the record has no button"
+    )
+    assert "was revealed by <@2>" in "\n".join(component_text(card["view"].to_components()))
 
 
 @pytest.mark.usefixtures("on", "found")
@@ -140,7 +154,10 @@ async def test_anyone_else_is_refused_and_the_card_is_kept(monkeypatch: pytest.M
     monkeypatch.setattr(store, "reveal_share", AsyncMock(return_value=refused))
     interaction = _click(3)
     await cmd.reveal(interaction, TENANT, SHARE.id)
-    assert _reply(interaction)["embed"].description == words.REVEAL_REFUSALS["not_recipient"]
+    assert (
+        "\n".join(component_text(_reply(interaction)["view"].to_components()))
+        == words.REVEAL_REFUSALS["not_recipient"]
+    )
     interaction.message.edit.assert_not_awaited()
 
 
@@ -151,7 +168,7 @@ async def test_a_reveal_rechecks_the_switch(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(store, "reveal_share", reveal)
     interaction = _click(2)
     await cmd.reveal(interaction, TENANT, SHARE.id)
-    assert _reply(interaction)["embed"].description == words.DMS_OFF
+    assert "\n".join(component_text(_reply(interaction)["view"].to_components())) == words.DMS_OFF
     reveal.assert_not_awaited()
 
 
@@ -178,13 +195,16 @@ async def test_only_the_sender_sends_a_held_share(monkeypatch: pytest.MonkeyPatc
     await cmd.confirm(interaction, TENANT, SHARE.id)
     assert confirm.await_args is not None and confirm.await_args.kwargs["sender"] == "1"
     post.assert_awaited_once()
-    assert "<@2>" in _reply(interaction)["embed"].description
+    assert "<@2>" in "\n".join(component_text(_reply(interaction)["view"].to_components()))
 
     confirm.return_value = Reveal(SHARE, refusal="not_sender")
     post.reset_mock()
     other = _click(3)
     await cmd.confirm(other, TENANT, SHARE.id)
-    assert _reply(other)["embed"].description == words.REVEAL_REFUSALS["not_sender"]
+    assert (
+        "\n".join(component_text(_reply(other)["view"].to_components()))
+        == words.REVEAL_REFUSALS["not_sender"]
+    )
     post.assert_not_awaited()
 
 

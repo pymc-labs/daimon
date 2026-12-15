@@ -25,7 +25,7 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from .drive import SCOPE, Result, drive
 from .openai_fake import Persistence
 from .script import EARLIER, Clock, End, Script, piece
-from .wire import Progress, unavailable
+from .wire import Progress
 
 PROFILE = "selfhosted.loop"
 
@@ -137,8 +137,8 @@ class HarnessWire:
                 if drop == "read_error":
                     raise httpx.ReadError("connection reset mid-turn", request=request)
                 raise httpx.RemoteProtocolError("peer closed mid-chunk", request=request)
-            if self.progress.read_fails():
-                return unavailable(request)
+            if (failure := self.progress.read_failure()) is not None:
+                return failure
             # Each poll after the send is one script step.
             conn, _ = self.progress.connect()
             if conn.end in ("read_error", "protocol_error"):

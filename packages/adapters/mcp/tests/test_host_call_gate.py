@@ -26,7 +26,7 @@ from daimon.adapters.mcp.middleware.host_call_gate import (
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._outbound import TurnScope, approve
-from daimon.core import host_calls
+from daimon.core import host_calls, routine_approval, tool_safety
 from daimon.core.authz import Subject
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.confirmation import (
@@ -585,6 +585,56 @@ async def test_a_rule_on_an_ungated_tool_is_decided_as_on_claude(
     assert actual == expected, f"{rule} in {channel} ({gate}): the gate and Claude's differ"
 
 
+@pytest.mark.parametrize("approved", [True, False])
+async def test_a_routine_s_approved_integration_write_runs_with_nobody_watching(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, approved: bool
+) -> None:
+    """A routine's fire signed the credential: an integration's confirmed write runs under
+    the routine's approval (`daimon.core.routine_approval`), and without one is refused."""
+    tool = "crm_update"
+    monkeypatch.setattr(tool_safety, "CONFIRMED_INTEGRATION_TOOLS", {tool: "action"})
+    monkeypatch.setitem(cast(dict[str, str], CONFIRMED_DAIMON_TOOLS), tool, "action")
+    routine = uuid.uuid4()
+    asked: list[tuple[uuid.UUID, uuid.UUID, str]] = []
+
+    def approval_for(
+        _sessions: object, *, tenant_id: uuid.UUID, routine_id: uuid.UUID, execution_id: uuid.UUID
+    ) -> Any:
+        async def ask(call: ToolCall) -> bool:
+            asked.append((routine_id, execution_id, call.tool_name))
+            return approved
+
+        return ask
+
+    monkeypatch.setattr(routine_approval, "approval_for", approval_for)
+    rig.extra = (tool,)
+    _attach(rig)
+    grant = f"grant-{uuid.uuid4()}"
+    now = dt.datetime.now(dt.UTC)
+    async with rig.sessions.begin() as session:
+        await create_origin(
+            session, tenant_id=rig.tenant_id, account_id=rig.account_id,
+            platform="discord", parent_channel_id=_CHANNEL, thread_id=_THREAD,
+            responder_ma_agent_id=_MA_AGENT, responder_name="Researcher",
+            configuration_target_ma_agent_id=None, configuration_target_name=None,
+            role=Role.USER, expires_at=now + dt.timedelta(hours=1), now=now,
+            sender_foreign=False, shared_channel=False, chat_session_id=grant,
+            attended=False,
+        )  # fmt: skip
+    fire = uuid.uuid4()
+    identity = rig.identity(chat_session_id=grant, routine_id=routine, execution_id=fire)
+
+    try:
+        await _call(rig, identity, tool, {"action": "x"})
+        outcome = "ran" if rig.ran else "asked"
+    except ToolError:
+        outcome = "refused"
+
+    assert outcome == ("ran" if approved else "refused")
+    assert asked == [(routine, fire, tool)], "asked for this fire of the routine"
+    assert await _cards(rig) == []
+
+
 @pytest.mark.parametrize("name", sorted(COMPUTE_APPROVAL_TOOLS))
 async def test_compute_skip_still_cards_launch_and_extend_where_daimon_posts_the_card(
     rig: Rig, name: str
@@ -727,6 +777,35 @@ async def test_confirmed_credential_runs_its_call_once_and_is_revoked(rig: Rig) 
     with pytest.raises(ToolError, match=MISMATCH_TEXT):
         await _call(rig, identity, "delete_allowance", _ARGS)
     assert len(rig.ran) == 1, "a second use of the credential runs nothing"
+
+
+@pytest.mark.parametrize(
+    "denied", [f"{DAIMON_SERVER_NAME}/delete_allowance", DAIMON_SERVER_NAME], ids=["tool", "server"]
+)
+@pytest.mark.parametrize("enabled", [True, False], ids=["safety_on", "safety_off"])
+async def test_an_approved_card_does_not_run_after_the_operator_denied_the_tool(
+    rig: Rig, denied: str, enabled: bool
+) -> None:
+    """The approval does not outlive the operator's deny list: nothing runs, the card
+    closes saying so, and a new ask is refused instead of carded."""
+    card_id = await _approved(rig)
+    settings = _settings()
+    settings.tool_safety = ToolSafetyPolicy(enabled=enabled, denied=(denied,))
+    runtime = SimpleNamespace(session_factory=rig.sessions, settings=settings)
+    rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
+    identity = await _credential(rig, card_id)
+    refusal = "an admin does not allow daimon-mcp/delete_allowance"
+
+    with pytest.raises(ToolError, match=refusal):
+        await _call(rig, identity, "delete_allowance", _ARGS)
+
+    card = await _card(rig)
+    assert rig.ran == [], "nothing ran"
+    assert (card.status, card.outcome) == ("failed", host_calls.TURNED_OFF_TEXT)
+    assert await _revoked(rig, identity), "the credential is spent"
+    with pytest.raises(ToolError, match=refusal):
+        await _call(rig, rig.identity(), "delete_allowance", {"allowance_id": "a2"})
+    assert len(await _cards(rig)) == 1, "a new ask under the deny is refused, not carded"
 
 
 @pytest.mark.parametrize(

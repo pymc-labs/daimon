@@ -30,7 +30,6 @@ from daimon.adapters.discord.agent_setup.routing_view import (
     build_routing_view,
 )
 from daimon.adapters.discord.agent_setup.state import PanelState
-from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.answering_map import AnsweringMap, ChannelEnvironment, SetupThreadRef
@@ -39,6 +38,7 @@ from daimon.core.channel_environments import (
     NOT_OFFERED_NOTE,
     EnvironmentPicker,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.roster import RosterAgent
@@ -310,9 +310,8 @@ async def test_picking_saves_this_channel_and_clearing_removes_the_row(
     rerendered = interaction.edit_original_response.call_args.kwargs["view"]
     assert isinstance(rerendered, RoutingView), "the pick redraws the routing screen"
     assert f"<#{CHANNEL_ID}> → **science**" in _text(rerendered), "the screen shows the pick"
-    assert (
-        "now runs in the science environment"
-        in interaction.followup.send.call_args.kwargs["embed"].description
+    assert "now runs in the science environment" in "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
     ), "the reader is told what changed"
 
     cleared = _select(rerendered)
@@ -346,9 +345,10 @@ async def test_a_pick_is_refused_when_the_caller_is_no_longer_allowed(
 
     await select.callback(interaction)
 
-    interaction.response.send_message.assert_awaited_once_with(
-        embed=build_notice_embed(REFUSED_MESSAGE), ephemeral=True
-    )
+    interaction.response.send_message.assert_awaited_once()
+    sent = interaction.response.send_message.await_args.kwargs
+    assert sent["ephemeral"] is True
+    assert "\n".join(component_text(sent["view"].to_components())) == REFUSED_MESSAGE
     assert (
         await get_scope(
             db_session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=str(CHANNEL_ID))
@@ -378,9 +378,9 @@ async def test_an_environment_gone_since_render_writes_nothing(
 
     await select.callback(interaction)
 
-    assert "no longer exists" in interaction.followup.send.call_args.kwargs["embed"].description, (
-        "the reader is told the environment is gone"
-    )
+    assert "no longer exists" in "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    ), "the reader is told the environment is gone"
     assert (
         await get_scope(
             db_session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=str(CHANNEL_ID))
@@ -409,9 +409,12 @@ async def test_a_forged_value_is_answered_and_writes_nothing(
 
     await select.callback(interaction)
 
-    assert interaction.followup.send.call_args.kwargs["embed"].description == NOT_OFFERED_NOTE, (
-        "the deferred click gets an answer instead of hanging"
-    )
+    assert (
+        "\n".join(
+            component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+        )
+        == NOT_OFFERED_NOTE
+    ), "the deferred click gets an answer instead of hanging"
     assert (
         await get_scope(
             db_session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=str(CHANNEL_ID))
@@ -443,9 +446,9 @@ async def test_a_server_admin_is_sent_to_chat_to_confirm_an_open_network_in_a_se
     select._values = ["env:science"]  # pyright: ignore[reportPrivateUsage]  # a real dispatch sets this
     await select.callback(interaction)
 
-    assert interaction.followup.send.call_args.kwargs["embed"].description.endswith(
-        "\n\nAsk me in chat to make this change for #growth, then confirm when I ask."
-    )
+    assert "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    ).endswith("\n\nAsk me in chat to make this change for #growth, then confirm when I ask.")
     assert (
         await get_scope(
             db_session, scope=ChannelScopeRef(tenant_id=tenant_id, channel_id=str(CHANNEL_ID))

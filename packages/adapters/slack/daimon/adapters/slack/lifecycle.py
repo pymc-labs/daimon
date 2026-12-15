@@ -65,15 +65,15 @@ from daimon.adapters.slack.blockkit import (
 )
 from daimon.adapters.slack.errors import bound_request_id
 from daimon.adapters.slack.feedback import build_feedback_actions_block
+from daimon.adapters.slack.names import look_up_user_names
 from daimon.adapters.slack.split import split_for_slack_safe
 from daimon.adapters.slack.support_escalation import build_ask_human_button
 from daimon.adapters.slack.tables import render_slack_tables
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.anthropic_spend import spend_limit_error
 from daimon.core.channel_budget import balance_footer
-from daimon.core.channel_tidy import record_turn_post
+from daimon.core.channel_tidy import record_turn_post, relabel_turn_post
 from daimon.core.cost_footer import cost_footer_shown
-from daimon.core.monitoring import MonitoringNotice
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.ops_alerts import alert_ops
 from daimon.core.ops_events import OpsEvent, report_ops_event
@@ -82,10 +82,8 @@ from daimon.core.outbound.opt_out import opt_out_names, tag_opt_outs
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE, turn_tally_key
 from daimon.core.pricing import MODEL_PRICING, cost_of_totals, format_cost
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
-from daimon.core.slack_mrkdwn import (
-    markdown_block_fallback,
-    seal_markdown_block,
-)
+from daimon.core.slack_mrkdwn import notification_text, prose_mentions, seal_markdown_block
+from daimon.core.stores.agent_posts import PostRole
 from daimon.core.stores.reach_tallies import approved_people
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.turn.card_state import CardState as State
@@ -125,23 +123,6 @@ _SEALED_RESPONSE_MIN_CHARS = 500  # Same substantive-answer threshold as Discord
 # catch or suppress around a send must cover all three or the transport case
 # escapes.
 _SLACK_SEND_ERRORS = (SlackApiError, aiohttp.ClientError, asyncio.TimeoutError)
-
-# Ceiling for the `text` notification fallback that accompanies `blocks`.
-# The rendered content lives in the blocks (a markdown block holds 11 800
-# safely); `text` only feeds notifications and previews. chat.update rejects
-# a message whose `text` is block-sized with msg_too_long even though
-# chat.postMessage accepts the identical payload — probed live 2026-08-24:
-# update with text=11 800 fails, text=4 000 passes, and the block length is
-# irrelevant to the error. Stay well under the observed pass point.
-_NOTIFICATION_TEXT_MAX = 3000
-
-
-def _notification_text(chunk: str) -> str:
-    """Escape code and bound a markdown block's text for the mrkdwn `text` fallback."""
-    chunk = markdown_block_fallback(chunk)
-    if len(chunk) <= _NOTIFICATION_TEXT_MAX:
-        return chunk
-    return chunk[: _NOTIFICATION_TEXT_MAX - 1] + "…"
 
 
 def _map_sse_event(event: RawMessageStreamEvent) -> EmbedEvent | None:
@@ -289,10 +270,6 @@ class SlackTurnLifecycle(OutputGate):
             name="white_check_mark",
         )
 
-    async def on_monitoring_notice(self, notice: MonitoringNotice) -> None:
-        """Tell the person, in a card apart from the reply, that admins can read this."""
-        await self.post_notice(notice.text, neutral=True)
-
     async def _clear_acknowledgment(self) -> None:
         if self._trigger_ts is None:
             return
@@ -318,7 +295,9 @@ class SlackTurnLifecycle(OutputGate):
         """Whether the adopted status card carries an agent header."""
         return self._state.header_customized
 
-    async def record_post(self, ts: str) -> None:
+    async def record_post(self, ts: str, role: PostRole | None = None) -> None:
+        """Record one message of the turn; `role` says what it is. Unlabelled, the tidy
+        tools treat it as one message, never as its whole reply."""
         if (
             self._sessionmaker is not None
             and self._tenant_id is not None
@@ -336,6 +315,20 @@ class SlackTurnLifecycle(OutputGate):
                 source="turn",
                 turn_card_intent_id=self._intent_id,
                 thread_ts=self._thread_ts,
+                role=role,
+            )
+
+    async def _label_answer(self, ts: str) -> None:
+        """The status card now holds the answer, so its record says so: deleting it with
+        the tidy tools then takes the whole reply, as any other answer message does."""
+        if self._sessionmaker is not None and self._tenant_id is not None:
+            await relabel_turn_post(
+                self._sessionmaker,
+                tenant_id=self._tenant_id,
+                platform="slack",
+                channel_id=self._channel,
+                message_id=ts,
+                role="answer",
             )
 
     def _set_header_customized(self, customized: bool) -> None:
@@ -363,7 +356,7 @@ class SlackTurnLifecycle(OutputGate):
                 kwargs["blocks"] = blocks
         resp = await self._post_as_agent(self._client, self._identity, **kwargs)
         ts = cast(str, resp["ts"])
-        await self.record_post(ts)
+        await self.record_post(ts, "notice")
         return ts
 
     async def post_initial(self) -> None:
@@ -462,7 +455,7 @@ class SlackTurnLifecycle(OutputGate):
             if self._pending_registered and self._deregister_pending is not None:
                 self._deregister_pending(self._cancel_key)
                 self._pending_registered = False
-            await self.record_post(self._status_ts)
+            await self.record_post(self._status_ts, "status")
             self._last_flush = now
         else:
             # Debounce elapsed — update the status message in place.
@@ -516,7 +509,7 @@ class SlackTurnLifecycle(OutputGate):
             )
             self._status_ts = cast(str, resp["ts"])  # pyright: ignore[reportUnknownVariableType]
             self._register(self._status_ts, self._cancel, self._author_id)
-            await self.record_post(self._status_ts)
+            await self.record_post(self._status_ts, "status")
         else:
             # A rewritten status card no longer carries the summary a late debit edits.
             self._summary_posts = [
@@ -627,6 +620,39 @@ class SlackTurnLifecycle(OutputGate):
             except Exception:  # named boundary: the answer lands, extras named without a lookup
                 log.warning("turn.reply_people_lookup_failed", exc_info=True)
         return untag(text, "slack", frozenset(others[cap:]), names)
+
+    async def _name_people(self, text: str) -> str:
+        """``text`` with every person's mention as a plain name, for an answer that pings.
+
+        That answer is a new message and tags only the person who asked. Slack
+        cannot show a mention without notifying, so the others are named.
+        """
+        people = mentioned_user_ids(text, "slack")
+        if not people:
+            return text
+        names = dict(self._opt_out_names)
+        if self._tenant_id is not None and self._sessionmaker is not None:
+            try:
+                names.update(
+                    await opt_out_names(
+                        self._sessionmaker,
+                        tenant_id=self._tenant_id,
+                        platform="slack",
+                        user_ids=[uid for uid in people if uid not in names],
+                    )
+                )
+            except Exception:  # named boundary: the answer lands, Slack is asked instead
+                log.warning("turn.mention_names_lookup_failed", exc_info=True)
+        if unnamed := [uid for uid in people if uid not in names]:
+            names.update(
+                await look_up_user_names(
+                    self._client,
+                    unnamed,
+                    sessionmaker=self._sessionmaker,
+                    tenant_id=self._tenant_id,
+                )
+            )
+        return untag(text, "slack", frozenset(people), names)
 
     async def _untag_blocks(self, blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The card with opted-out mentions as plain names in every text it carries."""
@@ -824,10 +850,12 @@ class SlackTurnLifecycle(OutputGate):
                 return
 
             repair_notice = "I couldn't send the full answer.\nMention me to try again."
+            if notify_on_completion:
+                final_text = await self._name_people(final_text)
             deliveries = await render_slack_tables(
                 final_text,
                 enabled=self._render_tables,
-                preserve_mentions=not notify_on_completion,
+                ping_people=not notify_on_completion,
             )
             # Rejected tables become Markdown in the same delivery slot, leaving
             # earlier answer chunks intact. The first successful delivery owns
@@ -849,11 +877,15 @@ class SlackTurnLifecycle(OutputGate):
                     and block.get("type") == "markdown"
                     and not first_markdown_prefixed
                 ):
-                    # Re-splitting can move code into prose; only the ping stays live.
+                    # Re-splitting can move code into prose; only the ping and the
+                    # channel links already in prose stay live.
+                    live = frozenset({mention}) | {
+                        token for token in prose_mentions(chunk) if token.startswith("<#")
+                    }
                     deliveries[0:1] = [
                         (plain, {"type": "markdown", "text": plain})
                         for plain in (
-                            seal_markdown_block(part, mentions=frozenset({mention}))
+                            seal_markdown_block(part, mentions=live)
                             for part in split_for_slack_safe(f"{mention}\n{chunk}")
                         )
                     ]
@@ -874,8 +906,10 @@ class SlackTurnLifecycle(OutputGate):
                         blocks.append(controls)
                 try:
                     if index == 0 and not notify_on_completion:
-                        await self._post_or_update(blocks, _notification_text(notification_chunk))
+                        await self._post_or_update(blocks, notification_text(notification_chunk))
                         current_ts = self._status_ts
+                        if current_ts is not None:
+                            await self._label_answer(current_ts)
                     else:
                         resp = await self._post_as_agent(
                             self._client,
@@ -883,11 +917,11 @@ class SlackTurnLifecycle(OutputGate):
                             channel=self._channel,
                             thread_ts=self._thread_ts,
                             blocks=blocks,
-                            text=_notification_text(notification_chunk),
+                            text=notification_text(notification_chunk),
                             link_names=False if notify_on_completion else None,
                         )
                         current_ts = cast(str, resp["ts"])  # pyright: ignore[reportUnknownVariableType]
-                        await self.record_post(current_ts)
+                        await self.record_post(current_ts, "answer")
                     if index == 0:
                         self._answer_ts = current_ts
                         surface_replaced = True
@@ -895,7 +929,7 @@ class SlackTurnLifecycle(OutputGate):
                         self._summary_posts.append(
                             (
                                 current_ts,
-                                _notification_text(notification_chunk),
+                                notification_text(notification_chunk),
                                 blocks,
                                 summary,
                                 summary_at,

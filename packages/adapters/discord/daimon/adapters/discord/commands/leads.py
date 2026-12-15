@@ -58,7 +58,11 @@ class LeadsCog(commands.Cog):
                 if record.progress.discord_thread_id:
                     content += f"\nhttps://discord.com/channels/{config.guild_id}/{record.progress.discord_thread_id}"
                 content += (
-                    "\nAsk Daimon to review this intake; approve exact CRM selections "
+                    "\nAsk Daimon to review this enquiry in its thread."
+                    if record.route and record.progress.discord_thread_id
+                    else "\nAsk Daimon in its channel to review this enquiry."
+                    if record.route
+                    else "\nAsk Daimon to review this intake; approve exact CRM selections "
                     "in the conversation."
                 )
             else:

@@ -53,6 +53,8 @@ def escape_mrkdwn(text: str) -> str:
 # entity/bracket chars, so it stops before the closing "&gt;". Only @ and # prefixes
 # match — "&lt;!channel&gt;" and arbitrary tags are left escaped/literal.
 _ESCAPED_MENTION = re.compile(r"&lt;([@#][A-Z0-9]+(?:\|[^&<>]*)?)&gt;")
+# The channel (#) tokens alone: a channel link notifies nobody.
+_ESCAPED_CHANNEL = re.compile(r"&lt;(#[A-Z0-9]+(?:\|[^&<>]*)?)&gt;")
 
 
 # A bare http(s) URL whose very next characters are 1-3 asterisks followed by
@@ -146,8 +148,10 @@ def linkify_emphasized_urls(text: str) -> str:
     return "".join(parts)
 
 
-def escape_mrkdwn_preserving_mentions(text: str) -> str:
+def escape_mrkdwn_preserving_mentions(text: str, *, people: bool = True) -> str:
     """Escape mrkdwn control chars but keep live ``<@user>`` / ``<#channel>`` links.
+
+    With *people* off only channel links stay live, so the text pings nobody.
 
     Runs :func:`escape_mrkdwn` (so all ``& < >`` become entities and no literal
     text can be interpreted as a link), then restores only well-formed user and
@@ -157,7 +161,8 @@ def escape_mrkdwn_preserving_mentions(text: str) -> str:
     or inject arbitrary Slack entities.
     """
     escaped = escape_mrkdwn(text)
-    return _ESCAPED_MENTION.sub(lambda m: f"<{m.group(1)}>", escaped)
+    pattern = _ESCAPED_MENTION if people else _ESCAPED_CHANNEL
+    return pattern.sub(lambda m: f"<{m.group(1)}>", escaped)
 
 
 # A fence opener at a line start, after spaces and at most one list marker.
@@ -364,16 +369,24 @@ def _map_prose_and_code(text: str, prose: Callable[[str], str], code: Callable[[
     return "".join(parts)
 
 
-def escape_markdown_block(text: str, *, preserve_mentions: bool = True) -> str:
+def escape_markdown_block(
+    text: str, *, preserve_mentions: bool = True, ping_people: bool = True
+) -> str:
     """Escape *text* for a native ``markdown`` block, leaving code as written.
 
     Slack does not decode entities inside code, so escaping there shows
     ``&lt;`` where the answer had ``<``. Prose is escaped as in mrkdwn, keeping
-    user and channel mentions live when *preserve_mentions* is set. Run
-    :func:`seal_markdown_block` on each message actually sent: splitting or
-    prefixing the result can move a code line into prose.
+    user and channel mentions live when *preserve_mentions* is set, or channel
+    links alone with *ping_people* off. Run :func:`seal_markdown_block` on each
+    message actually sent: splitting or prefixing the result can move a code
+    line into prose.
     """
-    escape = escape_mrkdwn_preserving_mentions if preserve_mentions else escape_mrkdwn
+
+    def escape(prose: str) -> str:
+        if not preserve_mentions:
+            return escape_mrkdwn(prose)
+        return escape_mrkdwn_preserving_mentions(prose, people=ping_people)
+
     return _map_prose_and_code(_normalize_line_ends(text), escape, lambda code: code)
 
 
@@ -435,17 +448,34 @@ def markdown_block_fallback(block_text: str) -> str:
     )
 
 
-def answer_chunks(
-    text: str, *, preserve_mentions: bool = True, limit: int = SLACK_LIMIT
-) -> list[str]:
+def answer_chunks(text: str, *, ping_people: bool = True, limit: int = SLACK_LIMIT) -> list[str]:
     """An answer as the ``markdown`` block texts Slack gets: links normalized, entities
     escaped outside code, split on fences, each message sealed as sent (a split can leave
-    code lines outside their fence). Only mentions that were already prose stay live."""
+    code lines outside their fence). Only mentions that were already prose stay live, and
+    with *ping_people* off only channel links."""
     # Linkify before escaping: it reads the raw markdown, and escaping adds no URLs or
     # asterisks. Table cells are raw_text and keep their URLs as is.
     escaped = escape_markdown_block(
         linkify_emphasized_urls(normalize_slack_url_links(text)),
-        preserve_mentions=preserve_mentions,
+        ping_people=ping_people,
     )
     mentions = prose_mentions(escaped)
     return [seal_markdown_block(c, mentions=mentions) for c in split_fenced(escaped, limit)]
+
+
+# Ceiling for the `text` notification fallback that accompanies `blocks`.
+# The rendered content lives in the blocks (a markdown block holds 11 800
+# safely); `text` only feeds notifications and previews. chat.update rejects
+# a message whose `text` is block-sized with msg_too_long even though
+# chat.postMessage accepts the identical payload — probed live 2026-08-24:
+# update with text=11 800 fails, text=4 000 passes, and the block length is
+# irrelevant to the error. Stay well under the observed pass point.
+NOTIFICATION_TEXT_MAX = 3000
+
+
+def notification_text(chunk: str) -> str:
+    """Escape code and bound a markdown block's text for the mrkdwn `text` fallback."""
+    chunk = markdown_block_fallback(chunk)
+    if len(chunk) <= NOTIFICATION_TEXT_MAX:
+        return chunk
+    return chunk[: NOTIFICATION_TEXT_MAX - 1] + "…"

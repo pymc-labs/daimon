@@ -142,10 +142,9 @@ Every turn runs through the neutral ports of [mux](mux.md).
   and the tool lines. A tool line names the tool and nothing it was called
   with, except a search query, a fetched host name or a file's base name. A
   command or URL path never reaches the card.
-- **Reconnection.** The stream closes cleanly about every ten minutes. After a
-  silent end the driver asks the provider whether the session is still
-  running, so silence is never read as a truncated success. A dropped
-  connection gets a bounded two-attempt retry.
+- **Reconnection.** Silence is never read as a truncated success. The driver
+  checks status after a silent close and during quiet OpenAI and Gemini streams.
+  Losing access ends the turn. Dropped connections get two attempts.
 - **Billing posture.** Every call declares `Billed`, which meters each model
   request, or `BillingExempt`, which meters nothing and logs why.
 - **Tool confirmation.** Every call declares what happens when the provider
@@ -308,6 +307,7 @@ creation and driver.
   adapter polls for due wakes and dispatches them through the three stages,
   so every gate applies. A wake interrupted mid-run is never run twice.
 - **Watch polls** run in the `watch-executor` service and start no turn.
+- **The [away reaction](away.md)** is a Discord listener that starts no turn.
 
 Every entry point but a person's own message runs
 [unattended](unattended.md). A new entry point should reuse `admit()`, not
@@ -338,6 +338,7 @@ HTTP with capability tokens.
 | Why a turn ended | `turn/termination.py`, `turn/notices.py` |
 | Access decisions | `core/authz.py` |
 | Config cascade | `core/stores/scoped_config_read.py`, `core/scope.py` |
+| Away status and its reaction | `core/away.py`, `discord/away_reaction.py` |
 | Per-place settings: `/settings` and `get_settings`/`change_setting` read and write here | `core/features/service.py`, `core/settings_panel.py` |
 
 <!-- knowledge: web -->

@@ -211,9 +211,15 @@ def path_segment(value: str) -> str:
 
 
 def app_token(
-    http: httpx.AsyncClient, *, tenant_id: str, client_id: str, client_secret: str
+    http: httpx.AsyncClient,
+    *,
+    tenant_id: str,
+    client_id: str,
+    client_secret: str,
+    scope: str = GRAPH_SCOPE,
 ) -> GraphToken:
-    """An app-only Graph token by the client-credentials flow, fetched once per lookup.
+    """An app-only token (Graph's, or `scope`'s) by the client-credentials flow, fetched once
+    per lookup.
 
     For a short-lived reader (an admin page); long-running processes cache per scope.
     """
@@ -227,7 +233,7 @@ def app_token(
                     "client_id": client_id,
                     "client_secret": client_secret,
                     "grant_type": "client_credentials",
-                    "scope": GRAPH_SCOPE,
+                    "scope": scope,
                 },
                 timeout=GRAPH_TIMEOUT_S,
             )

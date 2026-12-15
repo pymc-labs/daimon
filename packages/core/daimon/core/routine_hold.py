@@ -18,33 +18,146 @@ logic, and `on` counts it as unheld.
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from daimon.core.audience_gate import audience_fact, log_shadow_refusal, read_audience_mode
-from daimon.core.channel_audience import AudienceMode, ChannelAudience, channel_has_outsiders
+from daimon.core.channel_audience import (
+    AudienceMode,
+    ChannelAudience,
+    requester_standing,
+    settled_audience,
+)
+from daimon.core.fire.subject import RoutineFacts
+from daimon.core.membership import MembershipResolver
+from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
+from daimon.core.outside_place import place_github
 from daimon.core.rule_views import routine_destination_channel
-from daimon.core.stores.domain import RoutineRow
-from daimon.core.turn_hold import TurnHold
+from daimon.core.turn_hold import RequesterOrg, TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+if TYPE_CHECKING:
+    from daimon.core.fire.delivery import DeliveryFacts
 
-async def routine_hold(session: AsyncSession, row: RoutineRow, *, platform: str) -> TurnHold | None:
-    """The hold this routine's fire runs under, None when its destination is not shared."""
+
+async def routine_hold(
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    owner_user_id: str | None = None,
+    resolver: MembershipResolver | None = None,
+) -> TurnHold | None:
+    """The hold this routine's fire runs under, None when its destination is not shared.
+
+    A team room (`daimon.core.team_rooms`) is not shared for its internal people only. A
+    fire names its owner with `owner_user_id`: an owner with no internal role now is held
+    there, as their own turn in the room is.
+
+    The room's audience is read once a republish of the server's facts is over
+    (`settled_audience`): the wait commits `session`, which must hold only reads.
+    """
     channel_id = routine_destination_channel(row)
     if channel_id is None:
         return None
-    audience = await channel_has_outsiders(
-        session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id
+    audience = await settled_audience(
+        session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id, wait=True
     )
+    return await _fire_hold(
+        session,
+        row,
+        platform=platform,
+        channel_id=channel_id,
+        audience=audience,
+        owner_user_id=owner_user_id,
+        resolver=resolver,
+    )
+
+
+async def routine_place(
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    owner_user_id: str | None = None,
+    resolver: MembershipResolver | None = None,
+    agent_name: str | None = None,
+) -> tuple[TurnHold | None, GithubAccess]:
+    """`routine_hold`, and the room rule's GitHub answer for the fire
+    (`daimon.core.outside_access`): its destination and its owner, logged when it is not
+    "keep". A routine with no destination channel is judged on its owner alone. As in
+    `routine_hold`, the wait for settled facts commits `session`, which must hold only reads."""
+    channel_id = routine_destination_channel(row)
+    audience = (
+        None
+        if channel_id is None
+        else await settled_audience(
+            session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id, wait=True
+        )
+    )
+    github = (
+        KEEP_GITHUB
+        if owner_user_id is None
+        else await place_github(
+            session,
+            tenant_id=row.tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=owner_user_id,
+            resolver=resolver,
+            audience=audience,
+            agent_name=agent_name,
+        )
+    )
+    if channel_id is None or audience is None:
+        return None, github
+    return (
+        await _fire_hold(
+            session,
+            row,
+            platform=platform,
+            channel_id=channel_id,
+            audience=audience,
+            owner_user_id=owner_user_id,
+            resolver=resolver,
+        ),
+        github,
+    )
+
+
+async def _fire_hold(
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    channel_id: str,
+    audience: ChannelAudience,
+    owner_user_id: str | None,
+    resolver: MembershipResolver | None,
+) -> TurnHold | None:
     if audience.contained:
+        return TurnHold(platform, channel_id, client=False)
+    if (
+        audience.team_by_mark
+        and owner_user_id is not None
+        and await requester_standing(
+            session,
+            tenant_id=row.tenant_id,
+            user_id=owner_user_id,
+            channel_id=channel_id,
+            resolver=resolver,
+            mode="on",
+        )
+        is not RequesterOrg.HOST
+    ):
         return TurnHold(platform, channel_id, client=False)
     return None
 
 
 async def result_is_held(
     sessionmaker: async_sessionmaker[AsyncSession],
-    row: RoutineRow,
+    row: RoutineFacts,
     *,
     platform: str,
     parent_channel_id: str | None = None,
@@ -63,8 +176,12 @@ async def result_is_held(
             return True
         if parent_channel_id is None:
             return False
-        parent = await channel_has_outsiders(
-            session, tenant_id=row.tenant_id, platform=platform, channel_id=parent_channel_id
+        parent = await settled_audience(
+            session,
+            tenant_id=row.tenant_id,
+            platform=platform,
+            channel_id=parent_channel_id,
+            wait=True,
         )
         return parent.contained
 
@@ -84,7 +201,7 @@ class StoredHold:
     hold: TurnHold | None = None
 
 
-def stored_delivery_hold(row: RoutineRow, *, platform: str) -> StoredHold:
+def stored_delivery_hold(row: DeliveryFacts, *, platform: str) -> StoredHold:
     """The hold the fire of `row`'s pending result ran under.
 
     A value that cannot be read is an unheld result: a contained destination refuses it.
@@ -108,7 +225,7 @@ def stored_delivery_hold(row: RoutineRow, *, platform: str) -> StoredHold:
 
 @dataclass(frozen=True)
 class DeliveryGate:
-    """How `audience_hold` shapes the delivery of one routine result.
+    """How `audience_hold` shapes the delivery of one routine result or workflow post.
 
     `off`: nothing changes. `shadow`: what `on` would refuse is logged. `on`: a result is
     held to its destination when its fire was, and a contained destination takes only a
@@ -117,7 +234,9 @@ class DeliveryGate:
     """
 
     sessionmaker: async_sessionmaker[AsyncSession]
-    row: RoutineRow
+    tenant_id: uuid.UUID
+    agent: str
+    routine_id: uuid.UUID | None
     platform: str
     mode: AudienceMode
     stored: StoredHold
@@ -137,9 +256,9 @@ class DeliveryGate:
             return False
         if self.mode == "shadow" and not held_today:
             log_shadow_refusal(
-                tenant_id=self.row.tenant_id,
+                tenant_id=self.tenant_id,
                 channel_id=self.stored.hold.channel_id,
-                agent=self.row.agent_name,
+                agent=self.agent,
                 reason="held_result_no_direct_message",
                 kind="dm_refused",
             )
@@ -154,19 +273,19 @@ class DeliveryGate:
             return None
         return await audience_fact(
             self.sessionmaker,
-            tenant_id=self.row.tenant_id,
+            tenant_id=self.tenant_id,
             platform=self.platform,
             channel_id=channel_id,
             parent_id=parent_id,
             hold=self.stored.hold,
-            agent=self.row.agent_name,
-            routine_id=self.row.id,
+            agent=self.agent,
+            routine_id=self.routine_id,
             mode=self.mode,
         )
 
 
 async def delivery_gate(
-    sessionmaker: async_sessionmaker[AsyncSession], row: RoutineRow, *, platform: str
+    sessionmaker: async_sessionmaker[AsyncSession], row: DeliveryFacts, *, platform: str
 ) -> DeliveryGate:
     """The gate for delivering `row`'s pending result. A failed mode read raises."""
     destination = routine_destination_channel(row)
@@ -187,5 +306,38 @@ async def delivery_gate(
         # as unheld, so a contained or unknown destination refuses it.
         stored = StoredHold(recorded=True)
     return DeliveryGate(
-        sessionmaker=sessionmaker, row=row, platform=platform, mode=mode, stored=stored
+        sessionmaker=sessionmaker,
+        tenant_id=row.tenant_id,
+        agent=row.agent_name,
+        routine_id=row.id,
+        platform=platform,
+        mode=mode,
+        stored=stored,
+    )
+
+
+async def workflow_delivery_gate(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    agent: str,
+) -> DeliveryGate:
+    """The gate for a workflow post into `channel_id`. A failed mode read raises.
+
+    Workflow steps run unheld, so the post is recorded unheld: with `audience_hold` on, a
+    channel shared with another organisation refuses it.
+    """
+    mode = await read_audience_mode(
+        sessionmaker, tenant_id=tenant_id, platform=platform, channel_id=channel_id
+    )
+    return DeliveryGate(
+        sessionmaker=sessionmaker,
+        tenant_id=tenant_id,
+        agent=agent,
+        routine_id=None,
+        platform=platform,
+        mode=mode,
+        stored=StoredHold(recorded=True),
     )

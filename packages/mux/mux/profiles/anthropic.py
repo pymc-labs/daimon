@@ -22,6 +22,8 @@ SESSION_WALK_NAMESPACE: Final = "anthropic.session_walk"
 VAULTS_NAMESPACE: Final = "anthropic.vaults"
 ARTIFACTS_NAMESPACE: Final = "anthropic.artifacts"
 MEMORY_STORES_NAMESPACE: Final = "anthropic.memory_stores"
+#: Operator copy of a deployment's resources into another workspace.
+WORKSPACE_COPY_NAMESPACE: Final = "anthropic.workspace_copy"
 
 #: The `SkillRef.source` of a skill the provider ships, and the skill type it is sent as.
 BUILTIN_SKILL_SOURCE: Final = "anthropic"
@@ -49,6 +51,7 @@ MANAGED_AGENTS = Profile(
         # Unsupported by this driver: it refuses steering input and a stream cursor,
         # and has no environment-fork or schedule port.
         "steer": "unsupported",
+        "video_input": "unsupported",
         "tool_confirmation": "native",
         "native_event_replay": "unsupported",
         "event_previews": "native",
@@ -63,7 +66,11 @@ MANAGED_AGENTS = Profile(
         "session_spend_control": "native",
         "workspace_export_import": "native",
     },
-    extensions=(*ANTHROPIC_EXTENSIONS, ExtensionRef(namespace=MODEL_CONFIG_NAMESPACE, version=1)),
+    extensions=(
+        *ANTHROPIC_EXTENSIONS,
+        ExtensionRef(namespace=MODEL_CONFIG_NAMESPACE, version=1),
+        ExtensionRef(namespace=WORKSPACE_COPY_NAMESPACE, version=1),
+    ),
 )
 
 

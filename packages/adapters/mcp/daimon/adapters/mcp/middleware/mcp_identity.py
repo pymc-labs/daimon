@@ -22,7 +22,6 @@ Tool handlers always read via `await ctx.get_state("auth")`.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import functools
 import re
 import uuid
@@ -41,7 +40,16 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_KIND_CLAIM,
     TOKEN_LABEL_CLAIM,
 )
-from daimon.adapters.mcp.middleware.held_tools import held_tool_refusal, narrow_to_held_tools
+from daimon.adapters.mcp.middleware.held_tools import (
+    held_tool_refusal,
+    narrow_to_held_tools,
+    report_held_refusal,
+)
+from daimon.adapters.mcp.middleware.own_tool_set import DENIAL_REASON as OWN_TOOL_SET_DENIAL
+from daimon.adapters.mcp.middleware.own_tool_set import (
+    narrow_to_own_tool_set,
+    own_tool_set_refusal,
+)
 from daimon.adapters.mcp.middleware.tool_rule_backstop import (
     DENIAL_REASON,
     needs_host_gate,
@@ -56,31 +64,32 @@ from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
 from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.monitoring import (
-    MCP_NOTICE,
     capture_tool_call,
     may_monitor,
-    mcp_notice_due,
-    record_notice,
 )
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.operator_tokens import scope_tag
+from daimon.core.own_tools import has_new_own_tools
 from daimon.core.security_audit import capture_decision, record_denial
 from daimon.core.session_seal import SEAL_CLAIM, parse_seal_claim
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
 from daimon.core.stores.domain import McpTokenKind, Role
-from daimon.core.stores.monitoring import MonitoredSubject
 from daimon.core.stores.security_audit import SecurityAuditEntry, append_event
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    OPERATOR_DENIAL_REASON,
+    PROXY_TOOL_NAME,
+    ToolSafetyPolicy,
+    operator_denied_key,
+    operator_refusal,
+)
 from daimon.core.turn_hold import TurnHold
 from fastmcp.exceptions import AuthorizationError, NotFoundError, ToolError
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms.visibility import disable_components, enable_components
-from fastmcp.tools import ToolResult
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
-
-from mcp.types import CallToolResult, TextContent
 
 if TYPE_CHECKING:
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
@@ -258,20 +267,6 @@ class IdentityMiddleware(Middleware):
                     "policy_allow",
                 }:
                     decision.reason = "tool_error"
-                elif (
-                    monitored_agent is not None
-                    and account_id is not None
-                    and tool_name in MONITORED_QUESTION_TOOLS
-                ):
-                    self._note_shown_notice(
-                        MonitoredSubject(tenant_id, monitored_agent, "mcp", account_id, None),
-                        result,
-                    )
-                elif monitored_agent is not None and account_id is not None:
-                    result = await self._tell_on_first_call(
-                        MonitoredSubject(tenant_id, monitored_agent, "mcp", account_id, None),
-                        result,
-                    )
                 return result
             except BaseException as exc:
                 if isinstance(exc, (AuthorizationError, NotFoundError)):
@@ -338,61 +333,6 @@ class IdentityMiddleware(Middleware):
                             at=started_at,
                         ),
                     )
-
-    async def _tell_on_first_call(self, subject: MonitoredSubject, result: object) -> object:
-        """Add the notice to the person's first call result since monitoring was switched
-        on, as one more text block, and note it once that result is built. Their calls are
-        kept only from then on, so a refused call before it is not."""
-        if not isinstance(result, ToolResult | CallToolResult):
-            return result
-        try:
-            async with asyncio.timeout(self._audit_timeout):
-                if not await mcp_notice_due(
-                    self._audit_sessionmaker,
-                    self._settings,
-                    tenant_id=subject.tenant_id,
-                    agent_id=subject.agent_id,
-                    account_id=subject.account_id,
-                ):
-                    return result
-        except TimeoutError:
-            structlog.get_logger(__name__).warning(
-                "monitoring.capture_failed", kind="notice", error_type="TimeoutError"
-            )
-            return result
-        told = result.model_copy(
-            update={"content": [*result.content, TextContent(type="text", text=MCP_NOTICE.text)]}
-        )
-        try:
-            # Noted before it goes back, so the person's next call sees it.
-            async with asyncio.timeout(self._audit_timeout):
-                await record_notice(self._audit_sessionmaker, subject, MCP_NOTICE)
-        except TimeoutError:
-            structlog.get_logger(__name__).warning(
-                "monitoring.capture_failed", kind="notice", error_type="TimeoutError"
-            )
-        return told
-
-    def _note_shown_notice(self, subject: MonitoredSubject, result: object) -> None:
-        """Note the notice an agent-chat result carries as `monitoring` (its handle and
-        turn place it), now that the person gets it."""
-        structured = getattr(result, "structured_content", None)
-        if not isinstance(structured, dict):
-            return
-        fields = cast("Mapping[str, object]", structured)
-        handle, turn = fields.get("handle"), fields.get("turn_event_id")
-        if not fields.get("monitoring") or not isinstance(handle, str):
-            return
-        self._queue_monitoring(
-            "notice",
-            functools.partial(
-                record_notice,
-                self._audit_sessionmaker,
-                dataclasses.replace(subject, conversation=handle),
-                MCP_NOTICE,
-                turn_ref=turn if isinstance(turn, str) else None,
-            ),
-        )
 
     async def _monitored_agent(
         self, tenant_id: uuid.UUID, agent_id: uuid.UUID | None
@@ -521,6 +461,7 @@ class IdentityMiddleware(Middleware):
             for binding in (
                 "chat_agent_id",
                 "routine_id",
+                "workflow_run_id",
                 "execution_id",
                 "slack_turn_context_id",
                 "confirmed_call",
@@ -602,14 +543,23 @@ class IdentityMiddleware(Middleware):
         )
         raw_bound_channel = _token.claims.get("bound_channel_id") if _token else None
         daimon_tools: frozenset[str] | None = None
-        if chat_agent_id is not None and agent_id is None and context.method in _TOOL_METHODS:
+        new_own_tools = False
+        # The agent a chat or agent credential acts for decides its set of Daimon's own
+        # tools; a credential naming no agent (CLI, panel, an older token) has the older set.
+        known_agent = agent_id if agent_id is not None else chat_agent_id
+        if known_agent is not None and context.method in _TOOL_METHODS:
             async with self._sessionmaker() as session:
-                daimon_tools = await get_enabled_daimon_tools(
-                    session, tenant_id=tenant_id, agent_id=chat_agent_id
+                enabled = await get_enabled_daimon_tools(
+                    session, tenant_id=tenant_id, agent_id=known_agent
                 )
+            new_own_tools = has_new_own_tools(enabled)
+            if agent_id is None:
+                # Only a chat credential lists its toolset's names (`search_transform`).
+                daimon_tools = enabled
 
         identity = AuthIdentity(
             routine_id=signed_uuid("routine_id"),
+            workflow_run_id=signed_uuid("workflow_run_id"),
             execution_id=signed_uuid("execution_id"),
             account_id=account_id,
             tenant_id=tenant_id,
@@ -666,22 +616,49 @@ class IdentityMiddleware(Middleware):
                 else None
             ),
             daimon_tools=daimon_tools,
+            new_own_tools=new_own_tools,
             **_token_fields(_token.claims if _token else {}),
         )
         await fastmcp_ctx.set_state("auth", identity, serializable=False)
         if context.method == "tools/call":
             # A proxied `call_tool` re-enters this middleware with the inner
             # tool's name, so this one check covers direct and proxied calls.
+            # The operator's deny list, for every caller. An approved card's call is
+            # refused by its gate instead, which also closes the card.
+            denied_key = (
+                operator_denied_key(
+                    self._tool_safety,
+                    server_name=DAIMON_SERVER_NAME,
+                    tool_name=str(getattr(context.message, "name", "")),
+                    arguments=_call_arguments(context.message),
+                    own=True,
+                )
+                if self._tool_safety is not None and identity.confirmed_call_id is None
+                else None
+            )
+            if denied_key is not None:
+                record_denial(OPERATOR_DENIAL_REASON)
+                raise ToolError(operator_refusal(denied_key))
             rule_refusal = await tool_rule_refusal(
                 self._sessionmaker,
                 identity=identity,
                 tool_name=str(getattr(context.message, "name", "")),
                 policy=self._tool_safety,
                 public_url=self._public_url,
+                arguments=_call_arguments(context.message),
             )
             if rule_refusal is not None:
                 record_denial(DENIAL_REASON)
                 raise ToolError(rule_refusal)
+            called, proxied = _called_tool(context.message)
+            set_refusal = own_tool_set_refusal(identity, called, proxied=proxied)
+            if set_refusal is not None:
+                text, own_denial = set_refusal
+                if not own_denial:
+                    # As the server answers and audits any tool it does not have.
+                    raise NotFoundError(text)
+                record_denial(OWN_TOOL_SET_DENIAL)
+                raise ToolError(text)
         # Each enable appends a rule to session state, which must be this
         # request's alone: StripSessionIdMiddleware (server.py) sees to it.
         if identity.hold is not None or identity.foreign_home_id is not None:
@@ -709,6 +686,10 @@ class IdentityMiddleware(Middleware):
         if agent_id is not None:
             await disable_components(fastmcp_ctx, match_all=True)
             await enable_components(fastmcp_ctx, tags={"agent-chat"})
+        # Last, after every enable: the other set's tools stay hidden whatever tags allow.
+        # Only tool requests load the agent's set, so only they are narrowed by it.
+        if context.method in _TOOL_METHODS:
+            await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await self._dispatch_for_backend(context, call_next, identity)
 
     async def _dispatch_for_backend(
@@ -733,6 +714,7 @@ class IdentityMiddleware(Middleware):
                 tool_name=name,
                 policy=self._tool_safety,
                 public_url=self._public_url,
+                arguments=_call_arguments(context.message),
             ):
                 return await self._require_host_call_gate().ask(
                     context,
@@ -786,13 +768,17 @@ class IdentityMiddleware(Middleware):
         fastmcp_ctx = context.fastmcp_context
         assert fastmcp_ctx is not None  # checked by _resolve_request
         if context.method == "tools/call":
-            refusal = held_tool_refusal(str(getattr(context.message, "name", "")))
+            tool_name = str(getattr(context.message, "name", ""))
+            refusal = held_tool_refusal(tool_name)
             if refusal is not None:
                 record_denial(HELD_DENIAL_REASON)
+                await report_held_refusal(self._sessionmaker, identity, tool_name)
                 raise ToolError(refusal)
         await narrow_to_held_tools(fastmcp_ctx)
         if not _host_memory_visible(identity):
             await disable_components(fastmcp_ctx, names=set(HOST_MEMORY_TOOLS))
+        if context.method in _TOOL_METHODS:
+            await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await self._dispatch_for_backend(context, call_next, identity)
 
     async def _resolve_operator(
@@ -816,7 +802,33 @@ class IdentityMiddleware(Middleware):
         await disable_components(fastmcp_ctx, match_all=True)
         if identity.scopes:
             await enable_components(fastmcp_ctx, tags={scope_tag(s) for s in identity.scopes})
+        if context.method in _TOOL_METHODS:
+            await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await call_next(context)
+
+
+def _call_arguments(message: object) -> Mapping[str, object] | None:
+    """A call's arguments, which tell which older tool a new own tool's call stands for."""
+    arguments: object = getattr(message, "arguments", None)
+    return cast("Mapping[str, object]", arguments) if isinstance(arguments, Mapping) else None
+
+
+def _called_tool(message: object) -> tuple[str, bool]:
+    """The tool a call runs, and whether through the `call_tool` proxy, which names it.
+
+    The proxy refuses an approval tool before it re-enters this middleware, so a tool
+    of the other set is judged here by its own name, ahead of that refusal.
+    """
+    name = str(getattr(message, "name", ""))
+    if name != PROXY_TOOL_NAME:
+        return name, False
+    arguments: object = getattr(message, "arguments", None)
+    inner = (
+        cast("Mapping[str, object]", arguments).get("name")
+        if isinstance(arguments, Mapping)
+        else None
+    )
+    return (inner, True) if isinstance(inner, str) else (name, False)
 
 
 def _host_memory_visible(identity: AuthIdentity) -> bool:
@@ -874,7 +886,8 @@ def _person_agent(agent_id: uuid.UUID | None, claims: Mapping[str, object]) -> u
     if agent_id is None or claims.get(TOKEN_KIND_CLAIM) != "agent":
         return None
     if claims.get(CHAT_EXECUTION_CLAIM) is True or any(
-        claims.get(key) is not None for key in ("chat_agent_id", "routine_id", "execution_id")
+        claims.get(key) is not None
+        for key in ("chat_agent_id", "routine_id", "workflow_run_id", "execution_id")
     ):
         return None
     return agent_id

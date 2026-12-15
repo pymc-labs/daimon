@@ -1,12 +1,12 @@
 """Post-delete and deleted-state container builders. No views attached.
 
-Post-delete green (theme.COLOR_GREEN), deleted-state greyple
-(theme.COLOR_GREYPLE). Both are controls-less by construction (no ActionRows).
+No accent colour: the titles ("Account deleted", "Deletion incomplete") say
+the state. Both are controls-less by construction (no ActionRows).
 """
 
 from __future__ import annotations
 
-from daimon.adapters.discord import layout, theme
+from daimon.adapters.discord import layout
 from daimon.core.purge import AccountPurgeResult
 
 import discord
@@ -15,7 +15,7 @@ import discord
 def build_post_delete_container(
     result: AccountPurgeResult, *, bot_display_name: str = "daimon"
 ) -> discord.ui.Container[discord.ui.LayoutView]:
-    """Green-accent V2 container shown after a successful purge. Controls-less."""
+    """V2 container shown after a successful purge. Controls-less."""
     rows: list[str] = []
     principals_total = result.db.platform_principals + result.db.cli_principals
     if principals_total > 0:
@@ -76,7 +76,6 @@ def build_post_delete_container(
         ),
         layout.hairline(),
         discord.ui.TextDisplay(checklist),
-        accent_colour=theme.COLOR_GREEN,
     )
     return container
 
@@ -84,7 +83,7 @@ def build_post_delete_container(
 def build_deleted_state_container(
     user_name: str, *, bot_display_name: str = "daimon"
 ) -> discord.ui.Container[discord.ui.LayoutView]:
-    """Grey-accent V2 container shown when /privacy is re-run after delete or no data."""
+    """V2 container shown when /privacy is re-run after delete or no data."""
     container: discord.ui.Container[discord.ui.LayoutView] = discord.ui.Container(
         layout.header(
             "🔒 Privacy",
@@ -92,6 +91,5 @@ def build_deleted_state_container(
         ),
         layout.hairline(),
         discord.ui.TextDisplay(f"You have no {bot_display_name} account."),
-        accent_colour=theme.COLOR_GREYPLE,
     )
     return container

@@ -36,7 +36,7 @@ from mux.contracts.actions import (
     UserToolResult,
 )
 from mux.contracts.config import ConfigRevision
-from mux.contracts.events import ContentPart, Event, ImagePart, TextPart
+from mux.contracts.events import ContentPart, Event, ImagePart, TextPart, VideoPart
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
@@ -183,12 +183,13 @@ def _content(raw: JsonValue) -> tuple[ContentPart, ...]:
             raise ValueError("message content must contain objects")
         if block.get("type") == "text":
             parts.append(TextPart.model_validate(block))
-        elif block.get("type") == "image":
+        elif block.get("type") in ("image", "video"):
             source = block.get("source")
             if not isinstance(source, dict) or source.get("type") != "base64":
                 raise UnsupportedCapability(("artifact_input",), "daimon.turn")
+            media = ImagePart if block.get("type") == "image" else VideoPart
             parts.append(
-                ImagePart.model_validate(
+                media.model_validate(
                     {"media_type": source.get("media_type"), "data_base64": source.get("data")}
                 )
             )

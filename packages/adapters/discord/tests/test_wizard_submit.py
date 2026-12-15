@@ -23,6 +23,7 @@ import pytest
 from daimon.adapters.discord import wizard as wizard_module
 from daimon.adapters.discord import wizard_submit as wizard_submit_module
 from daimon.adapters.discord.wizard_submit import WizardSubmitButton
+from daimon.core.discord_card import component_text
 from daimon.core.stores.domain import WizardSessionRow
 from daimon.core.stores.wizard_session import get_wizard_session, update_wizard_state
 from daimon.core.wizard.spec import Option, Step, StepKind, WizardSpec
@@ -138,9 +139,10 @@ async def test_submit_lookup_defers_then_replies_on_timeout(
     interaction.response.defer.assert_awaited_once()
     interaction.followup.send.assert_awaited_once()
     sent = interaction.followup.send.await_args.kwargs
-    assert sent["embed"].description == "That took too long. Try the button again.", (
-        "the timeout is the error card"
-    )
+    assert (
+        "\n".join(component_text(sent["view"].to_components()))
+        == "That took too long. Try the button again."
+    ), "the timeout is the error card"
     assert sent["ephemeral"] is True, "only the tapper sees it"
     interaction.response.send_message.assert_not_awaited()
 
@@ -342,7 +344,9 @@ async def test_a_submit_during_drain_claims_nothing_and_leaves_the_form_tappable
 
     assert bot.spawned == [], "no turn may start while the process is draining"
     interaction.edit_original_response.assert_not_awaited()
-    message = interaction.followup.send.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "restarting" in message, "the refusal must say the bot is restarting"
 
 
@@ -361,7 +365,9 @@ async def test_submit_by_a_non_requester_is_rejected_writes_nothing_spawns_nothi
     allowed = await item.interaction_check(interaction)
 
     assert allowed is False, "a non-requester submit tap must be rejected"
-    message = interaction.followup.send.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "someone else" in message
 
     async with db_session_factory() as session:
@@ -387,7 +393,9 @@ async def test_submit_from_a_different_message_is_rejected_and_claims_nothing(
     allowed = await item.interaction_check(interaction)
 
     assert allowed is False, "a submit that did not come from the form's own message is rejected"
-    message = interaction.followup.send.call_args.kwargs["embed"].description
+    message = "\n".join(
+        component_text(interaction.followup.send.call_args.kwargs["view"].to_components())
+    )
     assert "no longer available" in message
 
     async with db_session_factory() as session:

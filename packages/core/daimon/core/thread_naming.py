@@ -192,6 +192,7 @@ async def suggest_thread_name(
     max_input_chars: int,
     provider: Provider | None = None,
     style: TitleStyle = "sentence",
+    openai_project: str | None = None,
 ) -> ThreadNameSuggestion:
     """One small-model call over the (truncated) opening message.
 
@@ -205,6 +206,7 @@ async def suggest_thread_name(
     done = await auxiliary_complete(
         anthropic,
         provider=provider,
+        openai_project=openai_project,
         purpose="thread_naming",
         system=system_prompt(style),
         prompt=_USER_TURN.format(text=message_text[:max_input_chars]),

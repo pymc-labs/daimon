@@ -4,6 +4,7 @@ import asyncio
 from unittest.mock import MagicMock
 
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.core.discord_card import component_text
 from discord.ui.view import ViewStore
 
 
@@ -56,7 +57,10 @@ async def test_unload_stops_pending_selectors_and_tells_the_held_text_was_not_se
     assert view.is_finished() and view._expiry.cancelled()
     assert not cog._pending
     reply.assert_not_awaited()
-    assert msg.channel.send.await_args.kwargs["embed"].description == module._DROPPED_NOTICE
+    assert (
+        "\n".join(component_text(msg.channel.send.await_args.kwargs["view"].to_components()))
+        == module._DROPPED_NOTICE
+    )
 
 
 async def test_an_inflight_reply_cannot_register_a_new_switch_after_unload():

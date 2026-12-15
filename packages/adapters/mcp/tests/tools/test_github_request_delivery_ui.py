@@ -6,20 +6,34 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
+import discord
 import pytest
 from daimon.adapters.mcp.tools import github_request_delivery as delivery_module
 from daimon.adapters.mcp.tools import github_requests as requests_module
 from daimon.adapters.mcp.tools.github_request_delivery import (
-    _discord_view,
+    _discord_card,
     _slack_blocks,
 )
+from daimon.core.discord_card import component_text
 from daimon.core.github_request_cards import RequestCard
 from daimon.core.stores.github_access_requests import request_access
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+def _card_words(kwargs: dict[str, Any]) -> str:
+    """What a sent card shows: its words and its components; never an embed."""
+    assert "embed" not in kwargs and "content" not in kwargs
+    components = kwargs["view"].to_components()
+    return "\n".join(component_text(components)) + str(components)
+
+
+def _buttons(view: discord.ui.LayoutView) -> list[discord.ui.Button[Any]]:
+    return [item for item in view.walk_children() if isinstance(item, discord.ui.Button)]
 
 
 def test_request_card_has_state_edge_fields_and_separate_actions() -> None:
@@ -28,8 +42,10 @@ def test_request_card_has_state_edge_fields_and_separate_actions() -> None:
         "Connect and add",
         ("Decline", "Hide for me"),
     )
-    view = _discord_view(card, request_id=uuid.uuid4(), link_url=None)
-    assert len(view.to_components()) == 1
+    view = _discord_card(card, request_id=uuid.uuid4(), link_url=None)
+    (container,) = view.to_components()
+    assert container.get("accent_color") is None, "a card draws no stripe"
+    assert [b.label for b in _buttons(view)] == ["Connect and add", "Decline", "Hide for me"]
 
     blocks = _slack_blocks(card, request_id=uuid.uuid4(), link_url=None)
     assert [block["type"] for block in blocks] == [
@@ -45,8 +61,8 @@ def test_request_card_has_state_edge_fields_and_separate_actions() -> None:
 def test_personal_link_is_private_on_discord_and_keeps_its_label() -> None:
     request_id = uuid.uuid4()
     card = RequestCard("Your GitHub link expired.", "Get a new link", ())
-    view = _discord_view(card, request_id=request_id, link_url="https://private.example/link")
-    button = view.children[0]
+    view = _discord_card(card, request_id=request_id, link_url="https://private.example/link")
+    button = _buttons(view)[0]
     assert button.label == "Get a new link"
     assert button.url is None
     assert button.custom_id == f"github_request:{request_id}:link"
@@ -158,7 +174,7 @@ async def test_request_card_stays_at_origin_without_dm(
     )
     if platform == "discord":
         client.fetch_user.assert_not_awaited()
-        assert "private/repo" not in str(Thread.send.await_args.kwargs)
+        assert "private/repo" not in _card_words(Thread.send.await_args.kwargs)
     else:
         client.chat_postEphemeral.assert_awaited_once()
         client.conversations_open.assert_not_awaited()
@@ -228,9 +244,10 @@ async def test_discord_requester_status_only_neutralizes_repo_names(
         platform_user_id="person",
         card=RequestCard(card_text, None, names_repos=names_repos),
     )
-    assert expected in Thread.send.await_args.kwargs["embed"].title
+    words = _card_words(Thread.send.await_args.kwargs)
+    assert f"### {expected}" in words, "the card's title"
     if names_repos:
-        assert "private/repo" not in str(Thread.send.await_args.kwargs)
+        assert "private/repo" not in words
 
 
 @pytest.mark.asyncio
@@ -299,9 +316,13 @@ async def test_shared_admin_card_is_neutral_and_updates_once(
     assert await delivery_module.deliver_shared_admin_card(runtime, **kwargs)  # type: ignore[arg-type]
     if platform == "discord":
         thread.send.assert_awaited_once()
-        assert "private/secret" not in str(thread.send.await_args.kwargs)
-        assert "Review" in str(thread.send.await_args.kwargs["view"].children[0].label)
+        sent = thread.send.await_args.kwargs
+        assert "private/secret" not in _card_words(sent)
+        assert "<@123>" in _card_words(sent), "the admin's mention rides in the card"
+        assert [b.label for b in _buttons(sent["view"])] == ["Review"]
         thread.edit.assert_awaited_once()
+        edited = thread.edit.await_args.kwargs
+        assert edited["content"] is None and edited["embeds"] == [], "edited as a card"
     else:
         client.chat_postMessage.assert_awaited_once()
         assert "private/secret" not in str(client.chat_postMessage.await_args.kwargs)

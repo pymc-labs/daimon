@@ -2,18 +2,18 @@
 
 `monitor_direct_messages` covers direct messages (Discord, Slack, Teams) and web chat;
 `monitor_mcp` covers MCP agent chat and the person's other MCP tool calls on that agent,
-by name, time and outcome only, from the call whose result told them. Both are keyed on
-the agent that answers and read when a question is asked, so a conversation begun earlier
-is kept from the switch on, never before it, and an answer is kept only when its question
-was. `must_tell` decides when the person is told, once per person and agent from each
-switch on and with the same words on every path, and `record_notice` notes it once shown.
+by name, time and outcome only. Both are keyed on the agent that answers and read when a
+question is asked, so a conversation begun earlier is kept from the switch on, never before
+it, and an answer is kept only when its question was. Daimon does not tell the person in
+the conversation: the privacy panel says that admins monitor agents (`monitors_any`), and
+telling people is the admin's job (`tests/test_monitoring_paths.py` holds every path to it).
 """
 
 from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -48,45 +48,10 @@ class MonitoringState:
 
 
 @dataclass(frozen=True)
-class MonitoringNotice:
-    """What a monitored person is told: what is happening, then who can help."""
-
-    line: str
-    help: str
-
-    @property
-    def text(self) -> str:
-        return f"{self.line}\n\n{self.help}"
-
-
-_HELP = "Ask an admin if you have questions."
-CHAT_NOTICE = MonitoringNotice("Admins can read what you and this agent say here.", _HELP)
-MCP_NOTICE = MonitoringNotice(
-    "Admins can read what you and this agent say, and see which of its tools you use.", _HELP
-)
-
-
-def notice_for(platform: MonitoredPlatform) -> MonitoringNotice:
-    return MCP_NOTICE if platform == "mcp" else CHAT_NOTICE
-
-
-@dataclass(frozen=True)
 class KeptQuestion:
-    """A kept question; `notice` is what the person must be told now, if anything."""
+    """A kept question, under the ref its answer is kept with."""
 
     turn_ref: str
-    notice: MonitoringNotice | None
-    subject: store.MonitoredSubject | None = None
-
-
-def must_tell(state: MonitoringState, told_at: datetime | None) -> bool:
-    """The one rule: tell the person when the turn is monitored and they were not told
-    since monitoring was last switched on. `told_at` is their newest notice row for the
-    agent: in any chat, or over MCP (`stores.monitoring.last_notice_at`), so once per
-    person and agent, not per conversation."""
-    if not state.on:
-        return False
-    return told_at is None or (state.since is not None and told_at < state.since)
 
 
 def monitoring_spec(platform: MonitoredPlatform) -> FeatureSpec:
@@ -105,26 +70,6 @@ async def monitoring_state(
     spec = monitoring_spec(platform)
     rows = await list_feature_values(session, tenant_id=tenant_id, keys=(spec.key,))
     return _state(spec, settings, rows, tenant_id=tenant_id, agent_id=agent_id, platform=platform)
-
-
-async def monitored_agents(
-    session: AsyncSession,
-    settings: Settings | None,
-    *,
-    tenant_id: uuid.UUID,
-    agent_ids: Iterable[uuid.UUID],
-    platform: MonitoredPlatform,
-) -> set[uuid.UUID]:
-    """Which of `agent_ids` are monitored, from one read of the workspace's settings."""
-    spec = monitoring_spec(platform)
-    rows = await list_feature_values(session, tenant_id=tenant_id, keys=(spec.key,))
-    return {
-        agent_id
-        for agent_id in agent_ids
-        if _state(
-            spec, settings, rows, tenant_id=tenant_id, agent_id=agent_id, platform=platform
-        ).on
-    }
 
 
 async def monitors_any(
@@ -227,8 +172,8 @@ async def capture_question(
     turn_ref: str,
     content: str,
 ) -> KeptQuestion | None:
-    """Keep the person's question when the agent is monitored now, saying whether they
-    must be told (`must_tell`); None when nothing was kept."""
+    """Keep the person's question when the agent is monitored now; None when nothing
+    was kept."""
     if account_id is None:
         return None
     try:
@@ -240,13 +185,6 @@ async def capture_question(
             )
             if not state.on:
                 return None
-            told_at = await _told_at(
-                session,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                platform=platform,
-                account_id=account_id,
-            )
             subject = store.MonitoredSubject(
                 tenant_id, agent_id, platform, account_id, conversation
             )
@@ -260,108 +198,11 @@ async def capture_question(
                 is None
             ):
                 return None
-            tell = must_tell(state, told_at)
-            return KeptQuestion(turn_ref, notice_for(platform) if tell else None, subject)
+            return KeptQuestion(turn_ref)
     # Keeping a copy for admins never fails the person's turn; the gap is logged.
     except Exception:
         log.warning("monitoring.capture_failed", kind="question", platform=platform, exc_info=True)
         return None
-
-
-async def _told_at(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    platform: MonitoredPlatform,
-    account_id: uuid.UUID,
-) -> datetime | None:
-    """The person's newest notice for this agent, once per person and agent: in any chat,
-    or over MCP."""
-    return await store.last_notice_at(
-        session,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        account_id=account_id,
-        mcp=platform == "mcp",
-    )
-
-
-async def record_notice(
-    sessions: async_sessionmaker[AsyncSession],
-    subject: store.MonitoredSubject | None,
-    notice: MonitoringNotice,
-    *,
-    turn_ref: str | None = None,
-) -> bool:
-    """Note that `subject`'s person was shown `notice`, once it reached them; `must_tell`
-    reads the newest. True when kept."""
-    if subject is None:
-        return False
-    try:
-        async with sessions() as session, session.begin():
-            entry = store.MonitoredEntry("notice", content=notice.text, turn_ref=turn_ref)
-            return await store.record_events(session, subject, (entry,)) == 1
-    # Unnoted, the person is simply told again next time; it never fails their turn.
-    except Exception:
-        log.warning(
-            "monitoring.capture_failed", kind="notice", platform=subject.platform, exc_info=True
-        )
-        return False
-
-
-async def monitored_notice(
-    sessions: async_sessionmaker[AsyncSession],
-    settings: Settings | None,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    platform: MonitoredPlatform,
-    account_id: uuid.UUID | None = None,
-) -> MonitoringNotice | None:
-    """The notice a place shown before any question carries while the agent is
-    monitored (web chat, `describe_agent`, the MCP briefing); None when it is not. With
-    `account_id`, only until that person was told or dismissed it (`must_tell`)."""
-    if not await may_monitor(sessions, settings, tenant_id=tenant_id, platform=platform):
-        return None
-    async with sessions() as session:
-        state = await monitoring_state(
-            session, settings, tenant_id=tenant_id, agent_id=agent_id, platform=platform
-        )
-        if account_id is not None:
-            told_at = await _told_at(
-                session,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                platform=platform,
-                account_id=account_id,
-            )
-            return notice_for(platform) if must_tell(state, told_at) else None
-    return notice_for(platform) if state.on else None
-
-
-async def dismiss_notice(
-    sessions: async_sessionmaker[AsyncSession],
-    settings: Settings | None,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    account_id: uuid.UUID,
-    conversation: str,
-) -> bool:
-    """Note that a web chat person dismissed the notice above the composer, which counts as
-    told until monitoring is switched on again. True when noted; a repeat is a no-op."""
-    async with sessions() as session:
-        state = await monitoring_state(
-            session, settings, tenant_id=tenant_id, agent_id=agent_id, platform="web"
-        )
-        told_at = await _told_at(
-            session, tenant_id=tenant_id, agent_id=agent_id, platform="web", account_id=account_id
-        )
-    if not must_tell(state, told_at):
-        return False
-    subject = store.MonitoredSubject(tenant_id, agent_id, "web", account_id, conversation)
-    return await record_notice(sessions, subject, CHAT_NOTICE)
 
 
 async def capture_answer(
@@ -466,52 +307,6 @@ async def open_questions(
     return frozenset(refs)
 
 
-async def mcp_notice_due(
-    sessions: async_sessionmaker[AsyncSession],
-    settings: Settings | None,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    account_id: uuid.UUID,
-) -> bool:
-    """Whether a person's MCP tool call on the agent must carry the notice: monitored, and
-    they were not told since it was switched on. Until then their calls are not kept."""
-    try:
-        async with sessions() as session:
-            untold = await _untold(
-                session, settings, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
-            )
-        return untold is True
-    # Unknown, the result goes back as it is; its call is kept only once they are told.
-    except Exception:
-        log.warning("monitoring.capture_failed", kind="notice", platform="mcp", exc_info=True)
-        return False
-
-
-async def _untold(
-    session: AsyncSession,
-    settings: Settings | None,
-    *,
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    account_id: uuid.UUID,
-) -> bool | None:
-    """None when the agent is not monitored over MCP, else whether the person must be told."""
-    state = await monitoring_state(
-        session, settings, tenant_id=tenant_id, agent_id=agent_id, platform="mcp"
-    )
-    if not state.on:
-        return None
-    told_at = await _told_at(
-        session,
-        tenant_id=tenant_id,
-        agent_id=agent_id,
-        platform="mcp",
-        account_id=account_id,
-    )
-    return must_tell(state, told_at)
-
-
 async def capture_tool_call(
     sessions: async_sessionmaker[AsyncSession],
     settings: Settings | None,
@@ -524,15 +319,15 @@ async def capture_tool_call(
     at: datetime | None = None,
 ) -> bool:
     """Keep an MCP tool call's name, time (`at`, when it began) and outcome, never its
-    arguments or result, once the person was told (`mcp_notice_due`)."""
+    arguments or result, while the agent is monitored over MCP."""
     if account_id is None:
         return False
     try:
         async with sessions() as session, session.begin():
-            untold = await _untold(
-                session, settings, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
+            state = await monitoring_state(
+                session, settings, tenant_id=tenant_id, agent_id=agent_id, platform="mcp"
             )
-            if untold is not False:
+            if not state.on:
                 return False
             subject = store.MonitoredSubject(tenant_id, agent_id, "mcp", account_id, None)
             entry = store.MonitoredEntry(

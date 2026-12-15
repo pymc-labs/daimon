@@ -5,7 +5,7 @@ from __future__ import annotations
 from daimon.testing.sim.script import Turn
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .discord import CHANNEL, PERSON, Discord
+from .discord import CHANNEL, PERSON, Discord, answer_of
 from .world import enable_backend, pick_model, world
 
 
@@ -23,7 +23,7 @@ async def test_a_thread_picks_openai_and_keeps_replying(
         await enable_backend(w, d.tenant_id, "openai")
         w.script.add(Turn("Hello from Claude."))
         first = await d.say("hello")
-        assert "Hello from Claude." in first[-1], f"the thread starts on Claude: {first}"
+        assert "Hello from Claude." in answer_of(first), f"the thread starts on Claude: {first}"
         thread = d.thread_of_last_reply()
 
         picked = await pick_model(
@@ -39,9 +39,11 @@ async def test_a_thread_picks_openai_and_keeps_replying(
         w.script.add(Turn("Picked and replying."))
         w.script.add(Turn("Still on the pick."))
         reply = await d.say("are you there?", thread=thread)
-        assert "Picked and replying." in reply[-1], f"the turn after the pick replies: {reply}"
+        assert "Picked and replying." in answer_of(reply), (
+            f"the turn after the pick replies: {reply}"
+        )
         again = await d.say("and now?", thread=thread)
-        assert "Still on the pick." in again[-1], f"the next turn replies too: {again}"
+        assert "Still on the pick." in answer_of(again), f"the next turn replies too: {again}"
         assert len(w.openai.reported) == 2, f"both turns ran on OpenAI: {w.openai.reported}"
         assert not d.bot.errors, f"the bot raised: {d.bot.errors}"
         w.network.assert_clean()

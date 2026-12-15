@@ -144,7 +144,7 @@ def admission_for(tenant, account_id: uuid.UUID, agent_id: str) -> Admission:
 def patch_world(monkeypatch, admission: Admission):
     admit = AsyncMock(return_value=admission)
     bind = AsyncMock(return_value=SimpleNamespace(admission=admission, backend=None))
-    run = AsyncMock(return_value=SimpleNamespace(text="done", session_id="sesn_ch"))
+    run = AsyncMock(return_value=SimpleNamespace(text="done", session_id="sesn_ch", state=None))
     monkeypatch.setattr(direct_messages, "admit", admit)
     monkeypatch.setattr(direct_messages, "bind_session", bind)
     monkeypatch.setattr(direct_messages, "_run_admitted_dm_turn", run)
@@ -202,7 +202,7 @@ async def test_a_channel_timer_on_another_provider_runs_as_a_routine_with_no_opt
     )
     _admit, bind, run = patch_world(monkeypatch, admission)
     bind.return_value = SimpleNamespace(admission=admission, backend=object())
-    run.return_value = SimpleNamespace(text="done", session_id="sesn_ch", outputs=None)
+    run.return_value = SimpleNamespace(text="done", session_id="sesn_ch", outputs=None, state=None)
     deps = deps_for(None, db_session_factory)
 
     if not runs:

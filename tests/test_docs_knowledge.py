@@ -10,6 +10,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+import yaml
 from daimon.core.features.registry import FEATURES
 from daimon.core.self_knowledge import sections
 
@@ -79,6 +80,27 @@ def _unmarked(text: str) -> str:
         if not hiding:
             out.append(line)
     return "\n".join(out)
+
+
+def test_compose_upgrade_and_diagnostics_match_the_stack() -> None:
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    commands = [
+        line.split()[2:]
+        for block in FENCE.findall(_text("operations.md"))
+        for line in block.splitlines()
+        if line.startswith("docker compose ")
+    ]
+    assert any(cmd[0] == "up" and "--build" in cmd for cmd in commands)
+    assert any(cmd[0] == "ps" and "--all" in cmd for cmd in commands)
+    logged = {cmd[-1] for cmd in commands if cmd[0] == "logs"}
+    assert "init" in logged and logged <= services.keys()
+    assert "alembic upgrade head" in services["init"]["command"][0]
+    workers = logged - {"init"}
+    assert workers
+    for worker in workers:
+        assert (
+            services[worker]["depends_on"]["init"]["condition"] == "service_completed_successfully"
+        )
 
 
 def test_every_feature_names_a_real_page_and_anchor() -> None:

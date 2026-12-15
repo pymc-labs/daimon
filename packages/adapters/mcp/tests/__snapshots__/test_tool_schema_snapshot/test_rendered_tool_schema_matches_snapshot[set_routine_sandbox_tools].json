@@ -3,6 +3,8 @@
     "Turn built-in sandbox tools (bash, file reads and edits and the rest) on or off",
     "for one routine's own scheduled runs. Admin only.",
     "",
+    "Legacy: prefer the workflow tools (list_workflows, run_workflow).",
+    "",
     "They are off for every unattended run by default. The supported way today is the",
     "operator's ``daimon routines sandbox-tools``. This tool accepts only a live platform",
     "admin's own token, re-checked against the server on each call; no Daimon",
@@ -15,8 +17,8 @@
     "routine's own value of the ``routine_sandbox_tools`` setting, so a lock above it",
     "still wins, and the settings history records each change. It takes effect from",
     "the routine's next run. Setting the value a routine already has changes nothing.",
-    "``get_routine`` and ``list_routines`` show whether it is opted in, by its own setting",
-    "or its agent's, as ``sandbox_tools``. Timers, watches, agent chat,",
+    "``schedules`` (or ``get_routine`` and ``list_routines``) shows whether it is opted in,",
+    "by its own setting or its agent's, as ``sandbox_tools``. Timers, watches, agent chat,",
     "``daimon run`` and checkpoints cannot be opted in."
   ],
   "parameters": {

@@ -19,6 +19,7 @@ from daimon.core.agent_post_identity import (
     is_our_discord_webhook,
     select_discord_webhook_id,
 )
+from daimon.core.message_split import split_fenced
 
 _locks: dict[int, asyncio.Lock] = {}
 _lookup_unavailable_until: dict[int, float] = {}
@@ -81,7 +82,7 @@ def _fresh_files(files: list[discord.File]) -> list[discord.File]:
 
 
 def split_message_content(content: str) -> list[str]:
-    return [content[i : i + 2000] for i in range(0, len(content), 2000)] or [""]
+    return split_fenced(content, 2000, word_boundary=True)
 
 
 async def own_webhooks(
@@ -321,8 +322,14 @@ async def edit_own_message(
     message: discord.Message,
     extra_messages: list[discord.Message] | None = None,
     identity_enabled: bool = False,
+    replacement_content: str | None = None,
     **kwargs: Any,  # noqa: ANN401
 ) -> discord.Message | None:
+    """Edit Daimon's own ``message``; one whose webhook is gone is posted anew.
+
+    The new post is plain text: ``replacement_content``, else the edit's
+    ``content``. An edit of a card sends no content, so it names the text here.
+    """
     await ensure_application_id(client)
     hook = (
         await own_webhook(client, channel, create=False, webhook_id=message.webhook_id)
@@ -344,7 +351,7 @@ async def edit_own_message(
                 if exc.code != 10015:  # Unknown Webhook
                     raise
     if ours:
-        content = kwargs.get("content")
+        content = replacement_content or kwargs.get("content")
         if not isinstance(content, str):
             raise ValueError("deleted webhook message needs replacement content")
         return await send_agent_message(

@@ -148,7 +148,7 @@ Point `--website-url`, `--privacy-url` and `--terms-url` at pages you serve,
 since Daimon serves none. `--name` is what people see; `--description` and
 `--developer` replace the other shown text. Give a test deployment its own
 Entra app, Azure Bot and package, with a distinct name such as `daimon (test)`.
-`assets/icon.png` resized works for `color.png`.
+`assets/daimon-face.png` resized works for `color.png`.
 
 ### 6. Upload and allow the app
 

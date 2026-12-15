@@ -12,18 +12,15 @@ live view instance, within the panel's ten-minute life.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Final, Self
+from typing import Final, Self
 
 from daimon.adapters.discord.agent_setup.expiry import ExpiringView
 from daimon.adapters.discord.agent_setup.state import PanelState
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import card_edit, notice_card
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.roster import Page
 
 import discord
-
-if TYPE_CHECKING:
-    from daimon.adapters.discord.agent_setup.github_embed_panel import GitHubEmbedPanel
 
 INVOKER_ONLY_MESSAGE: Final = "Only the command invoker can use these buttons."
 STALE_PANEL_MESSAGE: Final = "This panel has moved on. Use the controls currently shown."
@@ -58,68 +55,44 @@ class PanelViewBase(ExpiringView, discord.ui.LayoutView):
         """
         if interaction.user.id != self.allowed_user_id:
             await interaction.response.send_message(
-                embed=build_notice_embed(INVOKER_ONLY_MESSAGE), ephemeral=True
+                view=notice_card(INVOKER_ONLY_MESSAGE), ephemeral=True
             )
             return False
         if self._is_superseded():
             await interaction.response.send_message(
-                embed=build_notice_embed(STALE_PANEL_MESSAGE), ephemeral=True
+                view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
             )
             return False
         return True
 
-    async def swap_to(
-        self, interaction: discord.Interaction, view: PanelViewBase | GitHubEmbedPanel
-    ) -> None:
+    async def swap_to(self, interaction: discord.Interaction, view: PanelViewBase) -> None:
         """Replace what the panel's one message shows with ``view``.
 
         ``interaction.response.edit_message`` is the path for a click that has
         not been acknowledged yet; a callback that had to defer first (because
         it reads MA or the database before it knows what to render) has already
         spent the response, and ``edit_original_response`` reaches the same
-        message afterwards.
+        message afterwards. Every screen, the GitHub ones too, is a card, so
+        the swap is always an edit of the same message (`card_edit`).
         """
         if self._is_superseded():
             if interaction.response.is_done():
                 await interaction.followup.send(
-                    embed=build_notice_embed(STALE_PANEL_MESSAGE), ephemeral=True
+                    view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
                 )
             else:
                 await interaction.response.send_message(
-                    embed=build_notice_embed(STALE_PANEL_MESSAGE), ephemeral=True
+                    view=notice_card(STALE_PANEL_MESSAGE), ephemeral=True
                 )
             return
-        if isinstance(view, discord.ui.View):
-            # Component V2 messages cannot gain embeds. Open the GitHub embed
-            # in a fresh private response when entering it from setup.
-            embed = view.embed
-            if interaction.response.is_done():
-                message = await interaction.followup.send(
-                    embed=embed,
-                    view=view.bind_render_interaction(interaction, panel=self.state),
-                    ephemeral=True,
-                    wait=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                view.attach_message(message)
-            else:
-                await interaction.response.send_message(
-                    embed=embed,
-                    view=view.bind_render_interaction(interaction, panel=self.state),
-                    ephemeral=True,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                view.attach_message(await interaction.original_response())
-            return
+        edit = card_edit(view.bind_render_interaction(interaction, panel=self.state))
         if interaction.response.is_done():
             await interaction.edit_original_response(
-                view=view.bind_render_interaction(interaction, panel=self.state),
-                allowed_mentions=discord.AllowedMentions.none(),
+                **edit, allowed_mentions=discord.AllowedMentions.none()
             )
             return
         await interaction.response.edit_message(
-            view=view.bind_render_interaction(interaction, panel=self.state),
-            allowed_mentions=discord.AllowedMentions.none(),
+            **edit, allowed_mentions=discord.AllowedMentions.none()
         )
 
     async def _on_done(self, interaction: discord.Interaction) -> None:

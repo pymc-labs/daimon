@@ -16,7 +16,12 @@ from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.authz import Subject
 from daimon.core.defaults.ma_index import SkillVersionNotFoundError
-from daimon.core.defaults.metadata import MA_METADATA_KEY_CONVERTED_FROM
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_CONVERTED_FROM,
+    MA_METADATA_KEY_READER_OF,
+    MA_METADATA_KEY_READER_SOURCE,
+)
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import UserFacingError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
@@ -28,10 +33,13 @@ from daimon.core.turn import session_skills
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import SkillRef
+from mux.errors import ProviderError
 from mux.profiles import PERSISTENT_WORKSPACE
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .stores.test_selfhosted_resources import agent_spec
 
 
 @pytest.fixture(autouse=True)
@@ -105,6 +113,78 @@ async def test_convert_is_admin_only(
             tenant_id=tenant.id,
             name="analyst",
             subject=Subject(is_admin=False),
+        )
+
+
+_READER_STAMPS = {MA_METADATA_KEY_READER_OF: "hash", MA_METADATA_KEY_READER_SOURCE: "analyst"}
+
+
+@pytest.mark.parametrize("way", ["away", "back"])
+async def test_an_agent_stamped_as_a_reader_is_never_converted(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    way: str,
+) -> None:
+    """Converting away and back would make a new agent whose first version carries the
+    stamps, which publish reuses and a skill update exempts (`daimon_made_readers`).
+
+    `back` is a record moved before conversion refused readers.
+    """
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    scope = resource_scope(tenant_id=str(tenant.id))
+    adopted = ma_agent(
+        id="agent_ma1", name="analyst-reader", tenant_id=tenant.id, metadata=_READER_STAMPS
+    )
+    writes: list[str] = []
+
+    def archive(_req: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        writes.append(f"archive {match.group(1)}")
+        return httpx.Response(200, json=adopted.model_dump(mode="json"))
+
+    async def create(_client: object, payload: dict[str, Any], **_k: object) -> object:
+        writes.append(f"create {payload['metadata']}")
+        return adopted
+
+    router = MARouter()
+    router.add("POST", r"/v1/agents/([^/]+)/archive", archive)
+    monkeypatch.setattr(agent_convert, "create_agent", create)
+    if way == "away":
+        router.add_agent_list(adopted)
+        convert = convert_agent_to_daimon(
+            build_fake_anthropic(router.dispatch),
+            db_session_factory,
+            tenant_id=tenant.id,
+            name="analyst-reader",
+            subject=Subject(is_admin=True),
+        )
+    else:
+        metadata = dict(adopted.metadata) | {MA_METADATA_KEY_CONVERTED_FROM: adopted.id}
+        await SelfHostedAgents(db_session_factory).create(
+            owned_scope(tenant.id, None),
+            agent_spec("analyst-reader").model_copy(update={"metadata": metadata}),
+            key="convert:agent_ma1",
+        )
+        convert = convert_agent_to_anthropic(
+            build_fake_anthropic(router.dispatch),
+            db_session_factory,
+            tenant_id=tenant.id,
+            name="analyst-reader",
+            subject=Subject(is_admin=True),
+            public_url=None,
+        )
+
+    with pytest.raises(UserFacingError, match="answers another agent's published reports"):
+        await convert
+    assert writes == [], f"nothing is created or archived: {writes}"
+    record = SelfHostedAgents(db_session_factory).resolve(scope, "analyst-reader")
+    if way == "away":
+        with pytest.raises(ProviderError):
+            await record
+    else:
+        assert (await record).spec.metadata.get(MA_METADATA_KEY_READER_OF) == "hash", (
+            "the record stays where it was"
         )
 
 

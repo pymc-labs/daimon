@@ -336,7 +336,7 @@ class MemoryStateStore:
                 session.id,
                 staged.event_sources.get(session.id, frozenset()),
                 len(existing),
-                [_detach(entry) for entry in entries],
+                [journal.storable(entry) for entry in entries],
             )
             appended = tuple(event for _, event in planned)
             projection = _detach(

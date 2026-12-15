@@ -21,16 +21,18 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
+from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn_origin import current_execution_origin_id
 from mux.errors import ScopeViolation
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.stores.domain import BackendAgent
     from daimon.core.turn.admission import Admission
     from daimon.core.turn.prepare import ProviderPreparationRequest
-    from mux.contracts.ids import Scope
+    from mux.contracts.ids import Provider, Scope
     from mux.contracts.resources import AgentSpec
     from pydantic import JsonValue
 
@@ -140,7 +142,7 @@ class TemplateMCPCredential:
             token_jti,
             validate_agent_mcp_token,
         )
-        from daimon.core.mcp_hold import held_catalogue
+        from daimon.core.mcp_hold import held_catalogue, step_tools_for
         from daimon.core.mcp_oauth.discovery import list_mcp_tools
         from daimon.core.stores.accounts import get_account_with_tenant
 
@@ -166,8 +168,13 @@ class TemplateMCPCredential:
             except (OSError, ValueError):
                 await self.finalize()
                 raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
+        step = current_intake_execution.get()
+        step = step if isinstance(step, WorkflowExecution) else None
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
         expected = self.catalogue if admission.hold is None else held_catalogue(self.catalogue)
+        # A step's credential also lists its step tools by name (`search_transform`).
+        if step is not None:
+            expected = expected | step_tools_for(admission.hold)
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         hidden = admission.toolset.hidden_daimon_tools
         now = request.now()
@@ -193,6 +200,8 @@ class TemplateMCPCredential:
                 slack_turn_context_id=admission.slack_turn_context_id,
                 seal_ids=admission.origin_seal_ids,
                 host_builtins=host_builtins_allowed(),
+                # An agent step's run and lane, so its decider and claims apply.
+                workflow_execution=step,
             )
         self._minted = token, token_jti(token)
         try:
@@ -206,7 +215,15 @@ class TemplateMCPCredential:
                 max_ttl_s=ttl_s,
                 chat_execution=True,
             )
-            if await list_mcp_tools(own, token) - hidden != expected - hidden:
+            listed = await list_mcp_tools(own, token) - hidden
+            if listed != expected - hidden:
+                import structlog
+
+                structlog.get_logger(__name__).warning(
+                    "template_mcp.catalogue_mismatched",
+                    extra=sorted(listed - expected),
+                    missing=sorted(expected - hidden - listed),
+                )
                 raise ValueError("target MCP catalogue differs from captured source")
             token = await self._bind(token, agent_id=agent_id)
         except (OSError, ValueError):
@@ -279,3 +296,30 @@ async def _close_github_router(request: ProviderPreparationRequest, jti: UUID) -
         structlog.get_logger(__name__).warning(
             "template_mcp.github_router_close_failed", error_type=type(error).__name__
         )
+
+
+def lost_tools(agent: BetaManagedAgentsAgent, provider: Provider) -> tuple[str, ...]:
+    """The connections of `agent` a turn on `provider` goes without, by name, then its
+    Daimon tools that ask first (a template lane has no card for them), then "its skills"
+    if it loses them: what a switch preview lists before its capture
+    (`compatibility_missing`, `runtime_manifest`'s `unavailable_mcp_tools`)."""
+    from anthropic.types.beta import BetaManagedAgentsMCPToolset
+    from daimon.core.channel_backend import compatibility_missing, spec_compatibility_items
+    from mux.contracts.config import DEFAULT_BACKEND
+    from mux.profiles import backend_selection, get_profile
+
+    profile = get_profile(backend_selection(provider).profile)
+    skills, mcps = spec_compatibility_items(agent)
+    lost = [i.name for i in mcps if compatibility_missing(i, provider, profile)]
+    if provider != DEFAULT_BACKEND:
+        lost += [
+            config.name
+            for tool in agent.tools
+            if isinstance(tool, BetaManagedAgentsMCPToolset)
+            and tool.mcp_server_name == DAIMON_SERVER_NAME
+            for config in tool.configs
+            if config.enabled and config.permission_policy.type == "always_ask"
+        ]
+    if any(compatibility_missing(i, provider, profile) for i in skills):
+        lost.append("its skills")
+    return tuple(dict.fromkeys(lost))

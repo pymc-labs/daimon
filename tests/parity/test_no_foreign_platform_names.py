@@ -212,6 +212,9 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/native_admins.py": frozenset({"discord"}),
     "packages/core/daimon/core/routine_delivery.py": frozenset(_APPS),
     "packages/core/daimon/core/skills/add.py": frozenset({"teams"}),
+    # A platform's destination check words its own refusals.
+    "packages/core/daimon/core/slack_destination.py": frozenset({"slack"}),
+    "packages/core/daimon/core/teams_destination.py": frozenset({"teams"}),
     # A person id is checked, and its refusal worded, by the caller's platform.
     "packages/core/daimon/core/support.py": frozenset(_APPS),
 }
@@ -378,13 +381,17 @@ def test_the_skills_a_teams_agent_is_seeded_with_name_no_other_chat_platform() -
     assert offences == []
 
 
+@pytest.mark.parametrize("new_tools", [False, True])
 @pytest.mark.parametrize("platform", _APPS)
-def test_each_platforms_system_prompt_names_no_other_chat_platform(platform: ChatPlatform) -> None:
+def test_each_platforms_system_prompt_names_no_other_chat_platform(
+    platform: ChatPlatform, new_tools: bool
+) -> None:
     from daimon.core.agent_guidance import apply_credential_guidance
     from daimon.core.platform_system import system_for_platform
 
     spec = yaml.safe_load((_DEFAULTS / "agents" / "default.yaml").read_text())
-    variant = system_for_platform(apply_credential_guidance(spec["system"]), platform)
+    guided = apply_credential_guidance(spec["system"], new_tools=new_tools)
+    variant = system_for_platform(guided, platform)
 
     assert variant is not None
     _assert_only_own(platform, variant)

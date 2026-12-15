@@ -8,9 +8,11 @@ they are read while that runtime is live and staged as `file_uploads` rows.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import anthropic
 import structlog
@@ -22,28 +24,44 @@ from daimon.core.output_delivery import (
     DeliverableFile,
     SkippedFile,
     download_output_file,
+    file_label,
     poll_output_files,
     render_oversize_notice,
 )
 from daimon.core.output_runtime import OutputRuntime
-from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.file_uploads import (
     MAX_UPLOAD_BYTES,
     ROUTINE_OUTPUT_TITLE,
     UploadTooLargeError,
     delete_uploads,
     get_upload,
+    is_staged_output,
     stage_upload,
 )
 from mux.errors import MuxError, UnsupportedCapability
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+if TYPE_CHECKING:
+    from daimon.core.fire.delivery import DeliveryFacts
+
 log = structlog.get_logger(__name__)
 
 PREFIX = "\x1eroutine-files-v1\n"
 MAX_FILES = 10
 OUTBOX_FILES = "generated_files"
+#: A workflow step's files could not be listed or read: the run's warning.
+STEP_FILES_FAILED = "This step's files could not be read, so it went without them."
+
+
+def too_large_to_keep(filename: str, size_bytes: int) -> str:
+    """The run's warning for a file a workflow step made that was too large to keep."""
+    return f"{file_label(filename, size_bytes)} was too large to keep, so the step went without it."
+
+
+def files_cut_note(made: int, kept: int) -> str:
+    """The run's warning for files a workflow step made past the most it keeps."""
+    return f"Kept {kept} of the {made} files this step made, the most a step keeps."
 
 
 class RoutineFile(BaseModel):
@@ -75,7 +93,7 @@ def plain_payload(text: str | None) -> str | None:
     return text
 
 
-def payload_for(row: RoutineRow) -> str | None:
+def payload_for(row: DeliveryFacts) -> str | None:
     """Only host-tagged envelopes may supply file ids; legacy replies stay text."""
     if row.delivery_note == OUTBOX_FILES:
         return row.delivery_payload
@@ -153,27 +171,52 @@ async def stage_routine_files(
     tenant_id: uuid.UUID,
     text: str,
 ) -> str:
-    """Read a provider fire's files while its runtime is live and stage them for delivery.
+    """A provider fire's reply with its staged files (`stage_files`), in the same envelope
+    as `collect_routine_files`."""
+    files, notices = await stage_files(sessions, outputs, tenant_id=tenant_id)
+    return _envelope(text, files, notices)
 
-    The same envelope, cap of ten files and notices as `collect_routine_files`; a file
-    over what a staged row holds stays in the workspace and is named in text.
+
+def file_key(file_id: str) -> str:
+    """A file's key in a workflow step's snapshot of its lane (`LaneFiles`): short, and never
+    its id, which can spell its path."""
+    return hashlib.sha256(file_id.encode()).hexdigest()[:16]
+
+
+async def stage_files(
+    sessions: async_sessionmaker[AsyncSession],
+    outputs: OutputRuntime | None,
+    *,
+    tenant_id: uuid.UUID,
+    title: str = ROUTINE_OUTPUT_TITLE,
+    step: bool = False,
+    earlier: Collection[str] = (),
+) -> tuple[list[RoutineFile], list[str]]:
+    """Read a provider turn's files while its runtime is live and stage them for delivery: a
+    routine fire's, or a workflow step's `steps.<id>.files` (`title` is then the run's),
+    less those whose `file_key` is in `earlier`, which its lane held before the step.
+
+    At most ten files; a file over what a staged row holds stays in the workspace and is
+    named in a notice, a chat line, or with `step` the run's warning.
     """
-    if outputs is None:
-        return plain_payload(text) or ""
     files: list[RoutineFile] = []
     notices: list[str] = []
+    failed = STEP_FILES_FAILED if step else "Generated files could not be attached."
+    more = 0
+    if outputs is None:
+        return files, notices
     try:
-        listed = await outputs.list_outputs()
+        listed = [m for m in await outputs.list_outputs() if file_key(m.id) not in earlier]
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send
-        return plain_payload(text) or ""
+        return files, notices
     except MuxError as error:
-        listed = ()
+        listed = []
         log.exception(
             "routine.files_staging_failed",
             session_id=outputs.session_id,
             causes=backend_refusal_causes(error),
         )
-        notices.append("Generated files could not be attached.")
+        notices.append(failed)
     try:
         for meta in listed:
             if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes == 0:
@@ -183,9 +226,16 @@ async def stage_routine_files(
                 skipped = SkippedFile(
                     file_id=meta.id, filename=meta.filename, size_bytes=meta.size_bytes
                 )
-                notices.append(render_oversize_notice(skipped, max_bytes=limit))
+                notices.append(
+                    too_large_to_keep(meta.filename, meta.size_bytes)
+                    if step
+                    else render_oversize_notice(skipped, max_bytes=limit)
+                )
                 continue
             if len(files) == MAX_FILES:
+                if step:  # counted for the run's warning, never read
+                    more += 1
+                    continue
                 notices.append(
                     "More generated files remain with the agent: "
                     "this delivery can attach at most 10 files."
@@ -198,7 +248,7 @@ async def stage_routine_files(
                 handle = await stage_upload(
                     db,
                     tenant_id=tenant_id,
-                    title=ROUTINE_OUTPUT_TITLE,
+                    title=title,
                     display_filename=meta.filename,
                     content_type=meta.mime_type,
                     content=content,
@@ -220,8 +270,10 @@ async def stage_routine_files(
             session_id=outputs.session_id,
             causes=backend_refusal_causes(error),
         )
-        notices.append("Generated files could not be attached.")
-    return _envelope(text, files, notices)
+        notices.append(failed)
+    if more:
+        notices.append(files_cut_note(len(files) + more, len(files)))
+    return files, notices
 
 
 async def deliver_routine_files(
@@ -234,37 +286,69 @@ async def deliver_routine_files(
     may_post: Callable[[], Awaitable[bool]],
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
+    keep_staged: bool = False,
+    unreadable: Callable[[RoutineFile], str] | None = None,
 ) -> None:
     """Fail on the first uncertain upload; the outbox owns retries and settlement.
 
-    Delivery is never retried, so staged files are deleted once it ends, either way.
+    With `unreadable`, a file that cannot be read (`UNREADABLE`) is named by its line through
+    `notice` and the rest go on, as a workflow post's files do after its message is out.
+
+    Delivery is never retried, so a routine's staged files are deleted once it ends, either
+    way. A workflow's stay: a later post, an approval or the run page reads them again.
     """
     refs = decode_payload(payload).files
     try:
-        await _deliver(client, refs, max_bytes, post, notice, may_post, sessions, tenant_id)
+        await _deliver(
+            client, refs, max_bytes, post, notice, may_post, sessions, tenant_id, unreadable
+        )
     finally:
-        if staged := [ref.file_id for ref in refs if ref.staged]:
+        if not keep_staged and (staged := [ref.file_id for ref in refs if ref.staged]):
             async with sessions.begin() as db:
                 await delete_uploads(
                     db, title=ROUTINE_OUTPUT_TITLE, tenant_id=tenant_id, handle_ids=staged
                 )
 
 
-async def _read(
+#: What `deliverable` raises for a file that cannot go as recorded: its bytes are gone
+#: (`FileGone`) or unreadable here (the Files API refused the download), or no longer the
+#: size recorded.
+UNREADABLE = (RuntimeError, ValueError, anthropic.APIError)
+
+
+class FileGone(RuntimeError):
+    """A staged file's bytes are no longer stored."""
+
+
+async def read_file(
     client: AsyncAnthropic | None,
     ref: RoutineFile,
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
 ) -> bytes:
+    """A generated file's bytes: from the staging table when staged, else the provider's files."""
     if not ref.staged:
         if client is None:
             raise RuntimeError("Generated file delivery is unavailable; it will not be retried.")
         return await download_output_file(client, ref.file_id)
     async with sessions() as db:
         upload = await get_upload(db, tenant_id=tenant_id, handle_id=ref.file_id)
-    if upload is None or upload.content is None or upload.title != ROUTINE_OUTPUT_TITLE:
-        raise RuntimeError("A generated file is gone; delivery stopped.")
+    if upload is None or upload.content is None or not is_staged_output(upload.title):
+        raise FileGone("A generated file is gone; delivery stopped.")
     return upload.content
+
+
+async def deliverable(
+    client: AsyncAnthropic | None,
+    ref: RoutineFile,
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+) -> DeliverableFile:
+    """A generated file with its bytes, which must still be the size its ref says."""
+    content = await read_file(client, ref, sessions, tenant_id)
+    if len(content) != ref.size_bytes:
+        raise ValueError("Generated file size changed; delivery stopped.")
+    return DeliverableFile(**ref.model_dump(exclude={"staged"}), content=content)
 
 
 async def _deliver(
@@ -276,6 +360,7 @@ async def _deliver(
     may_post: Callable[[], Awaitable[bool]],
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
+    unreadable: Callable[[RoutineFile], str] | None = None,
 ) -> None:
     for ref in refs:
         if not await may_post():
@@ -290,12 +375,16 @@ async def _deliver(
                 )
             )
             continue
-        content = await _read(client, ref, sessions, tenant_id)
-        if len(content) != ref.size_bytes:
-            raise ValueError("Generated file size changed; delivery stopped.")
+        try:
+            file = await deliverable(client, ref, sessions, tenant_id)
+        except UNREADABLE:
+            if unreadable is None:
+                raise
+            await notice(unreadable(ref))
+            continue
         if not await may_post():
             raise RuntimeError("The routine destination or owner changed; delivery stopped.")
-        await post(DeliverableFile(**ref.model_dump(exclude={"staged"}), content=content))
+        await post(file)
 
 
 def unsupported_files_note(payload: str | None) -> str:

@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import discord
 import pytest
-from daimon.adapters.discord import continuation_dispatch
+from daimon.adapters.discord import continuation_dispatch, watch_access
 from daimon.adapters.discord.watch_access import require_watch_thread_access
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import watches
@@ -14,6 +14,12 @@ from daimon.core.turn.errors import AdmissionDenied
 
 from .test_watch_access import PoisonCache, gateway_with_stale_owner
 from .watch_fixtures import WatchDiscordRest, enrolled_page_watch
+
+
+@pytest.fixture(autouse=True)
+def _no_bot_access_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Authority is the subject here; the bot's own access wait reads the gateway user."""
+    monkeypatch.setattr(watch_access, "bot_access_wait_on", AsyncMock(return_value=False))
 
 
 @pytest.mark.fresh_schema

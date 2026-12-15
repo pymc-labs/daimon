@@ -640,12 +640,16 @@ def build_openai_runtime(request: ProviderPreparationRequest) -> OpenAIHostRunti
     return runtime
 
 
-def usage_transport(tenant_id: str, profile: str, account_scope_id: str) -> Transport | None:
+def usage_transport(
+    tenant_id: str, profile: str, account_scope_id: str, *, openai_project: str | None
+) -> Transport | None:
     """A transport that reads a tenant's turn usage outside a turn (no I/O yet).
 
     The operator's rows for the session's project name the key and whether the
-    project header is sent; with none, the code-default row's. None when no single
-    key applies or it is not set.
+    project header is sent; with none, the code-default rows': the deployment key,
+    with no header under `DEFAULT_PROJECT`, or naming `openai_project` (the
+    deployment's `DAIMON_CHANNEL_OPENAI_PROJECT`) for sessions made there. None when
+    no single key applies or it is not set.
     """
     from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
 
@@ -654,8 +658,9 @@ def usage_transport(tenant_id: str, profile: str, account_scope_id: str) -> Tran
         for row in authorized_deployments(tenant_id, profile=profile)
         if row.project == account_scope_id
     }
-    if not rows and account_scope_id == DEFAULT_PROJECT:
-        rows = {(DEFAULT_KEY_ENV[get_profile(profile).provider], False)}
+    if not rows and account_scope_id in (DEFAULT_PROJECT, openai_project):
+        key_env = DEFAULT_KEY_ENV[get_profile(profile).provider]
+        rows = {(key_env, account_scope_id == openai_project)}
     if len(rows) != 1:
         return None
     ((key_env, header),) = rows
@@ -667,25 +672,25 @@ def usage_transport(tenant_id: str, profile: str, account_scope_id: str) -> Tran
     return configured_transport(api_key=secret, project=account_scope_id if header else None)
 
 
-def _environments(key: str, clients: OpenAIClients) -> EnvironmentPort:
+def _environments(key: str, clients: OpenAIClients, project: str | None) -> EnvironmentPort:
     """The environment port on the install's OpenAI key (no I/O yet).
 
-    Like the code-default rows (`runtime_defaults`): no `OpenAI-Project` header, so
-    the key's own default project applies, and `DEFAULT_PROJECT` is only the label
-    the environment's refs carry, matching the row that will use it.
+    Like the code-default rows (`runtime_defaults`): with no `project`, no
+    `OpenAI-Project` header, so the key's own default project applies, and
+    `DEFAULT_PROJECT` is only the label the environment's refs carry; with one,
+    every call names it. Either way it matches the row that will use it.
     """
     from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
     from mux.drivers.openai import Context, OpenAIEnvironments, configured_transport
 
-    transport = configured_transport(api_key=key, project=None, clients=clients)
-    return OpenAIEnvironments(Context(transport, DEFAULT_PROJECT, PROFILE, None))
+    transport = configured_transport(api_key=key, project=project, clients=clients)
+    return OpenAIEnvironments(Context(transport, project or DEFAULT_PROJECT, PROFILE, None))
 
 
-async def _deployment_id(request: ProviderPreparationRequest) -> str | None:
+async def _deployment_id(request: ProviderPreparationRequest, project: str) -> str | None:
     from daimon.core.turn.openai_environment import deployment_id
-    from daimon.core.turn.runtime_defaults import DEFAULT_PROJECT
 
-    return await deployment_id(sessionmaker=request.deps.sessionmaker, project=DEFAULT_PROJECT)
+    return await deployment_id(sessionmaker=request.deps.sessionmaker, project=project)
 
 
 async def prepare_tenant_environment(
@@ -699,6 +704,10 @@ async def prepare_tenant_environment(
     code-default root row (`runtime_defaults`) then uses it, set up as the
     representation's environment (`finer_drops.kept_environment`). Everything else
     passes through unchanged and is refused, or served, exactly as before.
+
+    It is recorded per project: under `DEFAULT_PROJECT`, or under the deployment's
+    named OpenAI project (`TurnDeps.openai_project`) once set, where a tenant gets a
+    fresh one beside the old record, which stays as it was.
     """
     from daimon.core.provider_keys import DEFAULT_KEY_ENV
     from daimon.core.turn.openai_environment import tenant_environment
@@ -717,7 +726,9 @@ async def prepare_tenant_environment(
         or manifest_has_row(request)
     ):
         return request
-    deployment = await _deployment_id(request)
+    named = request.deps.openai_project
+    project = named or DEFAULT_PROJECT
+    deployment = await _deployment_id(request, project)
     if deployment is None:
         # Fail closed: without a name only this deployment uses, a reconcile could
         # adopt another deployment's environment. The turn stays as it was before.
@@ -730,9 +741,9 @@ async def prepare_tenant_environment(
     )
     environment_id = await tenant_environment(
         store,
-        _environments(key, request.deps.provider_clients.openai),
+        _environments(key, request.deps.provider_clients.openai, named),
         tenant_id=request.scope.tenant_id,
-        project=DEFAULT_PROJECT,
+        project=project,
         deployment=deployment,
         # Wall-clock time: a turn's `now` can be frozen at admission, and waiting
         # for another replica's create must actually time out.
@@ -744,10 +755,13 @@ async def prepare_tenant_environment(
     return replace(request, openai_environment_id=environment_id)
 
 
-def _side_call_completions() -> Completions:
+def _side_call_completions(project: str | None) -> Completions:
+    """Side calls on the deployment key, naming its project where one is set."""
     from mux.drivers.openai import configured_completions
 
-    return configured_completions(api_key=os.environ.get(DEFAULT_KEY_ENV["openai"]) or "")
+    return configured_completions(
+        api_key=os.environ.get(DEFAULT_KEY_ENV["openai"]) or "", project=project
+    )
 
 
 BACKEND = replace(

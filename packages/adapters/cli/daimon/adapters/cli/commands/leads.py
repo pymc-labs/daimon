@@ -1,6 +1,7 @@
 """Deployment operator configuration for native tenant lead intake."""
 
 from pathlib import Path
+from typing import Annotated
 from uuid import UUID
 
 import typer
@@ -8,7 +9,7 @@ from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.core.config import load_settings
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.lead_intake import IntakeConfig
+from daimon.core.lead_intake import IntakeConfig, IntakePolicy, IntakeRoute
 from daimon.core.mcp_auth import read_private_credential_bytes
 from daimon.core.stores.lead_intake import IntakeStore
 from pydantic import TypeAdapter
@@ -77,3 +78,108 @@ def adopt_config(tenant_id: UUID, intake_id: UUID, revision: int) -> None:
         )
 
     run_cli(run(), console=console)
+
+
+@leads_app.command("policy")
+def policy(
+    tenant_id: UUID,
+    inbox_sender: Annotated[
+        list[str] | None,
+        typer.Option(help="Keep this sender's mail unread in the inbox: an address or a domain."),
+    ] = None,
+    deals_from_posts: Annotated[
+        bool | None,
+        typer.Option(
+            "--deals-from-posts/--own-deals",
+            help="Another tool makes a deal for each post: attach to it, never make one.",
+        ),
+    ] = None,
+    owner: Annotated[
+        list[str] | None,
+        typer.Option(help="A Discord user id lead intake tells; the routine's owner if none."),
+    ] = None,
+    route: Annotated[
+        list[str] | None,
+        typer.Option(
+            help="NAME=CHANNEL_ID[:USER_ID,...]: post enquiries routed to NAME in that private "
+            "channel, tagging those users. Replaces a route of the same name."
+        ),
+    ] = None,
+    no_route: Annotated[
+        list[str] | None,
+        typer.Option(help="Remove the route of this name; its enquiries already taken keep it."),
+    ] = None,
+    clear: Annotated[bool, typer.Option(help="Reset the policy to its defaults.")] = False,
+) -> None:
+    """Show or change which senders stay in the inbox, who makes the deals, and who is told.
+
+    With no option, prints the policy. `--inbox-sender` and `--owner` add to theirs; the
+    others keep their values. Needs no new revision.
+    """
+    settings = load_settings()
+    console = Console(highlight=False)
+    changing = bool(inbox_sender or owner or route or no_route) or deals_from_posts is not None
+    try:
+        routes = [_route(spec) for spec in route or ()]
+    except ValueError:
+        console.print("A route is NAME=CHANNEL_ID or NAME=CHANNEL_ID:USER_ID,USER_ID.")
+        raise typer.Exit(2) from None
+    if clear and changing:
+        console.print("Use --clear alone.")
+        raise typer.Exit(2)
+
+    async def run() -> None:
+        async with build_runtime(settings) as runtime:
+            fernet = build_multifernet(
+                tuple(key.get_secret_value() for key in settings.crypto.keys)
+            )
+            store = IntakeStore(runtime.sessionmaker, fernet, tenant_id)
+            current = await store.policy()
+            if clear:
+                current = IntakePolicy()
+            if changing:
+                current = IntakePolicy(
+                    inbox_senders=(*current.inbox_senders, *(inbox_sender or ())),
+                    owner_user_ids=tuple(dict.fromkeys((*current.owner_user_ids, *(owner or ())))),
+                    deals_from_posts=current.deals_from_posts
+                    if deals_from_posts is None
+                    else deals_from_posts,
+                    routes=(
+                        *(
+                            r
+                            for r in current.routes
+                            if r.name not in {n.name for n in routes} | set(no_route or ())
+                        ),
+                        *routes,
+                    ),
+                )
+            if clear or changing:
+                try:
+                    await store.set_policy(current)
+                except ValueError as exc:
+                    if str(exc) != "route_is_sales_channel":
+                        raise
+                    console.print("A route needs its own private channel, not the sales channel.")
+                    raise typer.Exit(2) from None
+            current = await store.policy()
+        console.print(f"Kept in the inbox: {', '.join(current.inbox_senders) or 'nobody'}")
+        console.print(
+            "Deals: "
+            + ("made by another tool for each post" if current.deals_from_posts else "lead intake")
+        )
+        console.print(f"Told: {', '.join(current.owner_user_ids) or 'the routine owner'}")
+        for each in current.routes:
+            tagged = ", ".join(each.notifier_user_ids) or "nobody"
+            console.print(f"Route {each.name}: channel {each.channel_id}, tags {tagged}")
+
+    run_cli(run(), console=console)
+
+
+def _route(spec: str) -> IntakeRoute:
+    name, _, rest = spec.partition("=")
+    channel, _, users = rest.partition(":")
+    return IntakeRoute(
+        name=name.strip(),
+        channel_id=channel.strip(),
+        notifier_user_ids=tuple(u.strip() for u in users.split(",") if u.strip()),
+    )
