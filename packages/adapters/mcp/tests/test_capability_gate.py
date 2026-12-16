@@ -419,6 +419,7 @@ async def test_watch_tools_name_no_pages_where_artifacts_is_off(
     mcp = await _app(sessionmaker)
     tenant_id = await _tenant(sessionmaker)
     _as(monkeypatch, tenant_id, platform="discord")
+    await _set(sessionmaker, tenant_id, "artifacts", "on")
     async with Client(mcp) as client:
         [before] = [t for t in await client.list_tools() if t.name == "create_watch"]
         await _set(sessionmaker, tenant_id, "artifacts", "off")

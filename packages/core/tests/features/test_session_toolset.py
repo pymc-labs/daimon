@@ -114,7 +114,7 @@ def _dicts(tools: Any) -> list[Any]:
 #: The capabilities Off until a server admin turns them on, which a web place offers.
 _STAGED = ("github_user_access", "spaces")
 """The staged switches: Off, Report only, On."""
-_OFF_BY_DEFAULT = ("compute", "long_jobs", *_STAGED)
+_OFF_BY_DEFAULT = ("compute", "long_jobs", "artifacts", *_STAGED)
 
 
 def _snapshot(*, plain: bool = False, **values: str) -> FeatureSnapshot:
@@ -352,16 +352,17 @@ async def test_a_worker_without_the_mcp_servers_setup_keeps_its_tools_in_the_ses
     keeps their tools for the MCP server to judge, a session that server starts itself (agent
     chat) judges its own settings, and an Off still hides them."""
     tenant = await make_tenant(db_session)
-    # Cloud computers are Off until a server admin turns them on, as here.
-    await set_feature_value(
-        db_session,
-        tenant_id=tenant.id,
-        target=FeatureTarget("workspace"),
-        key="compute",
-        value="on",
-        set_by=None,
-        surface="web",
-    )
+    # Cloud computers and artifacts are Off until turned on, as here.
+    for key in ("compute", "artifacts"):
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("workspace"),
+            key=key,
+            value="on",
+            set_by=None,
+            surface="web",
+        )
     await db_session.commit()
     CACHE.clear()
     place = FeaturePlace(tenant.id, "web", agent_id="agent_tools")

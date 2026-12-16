@@ -254,6 +254,7 @@ async def test_an_org_account_signs_in_on_the_site_as_a_guest_of_every_listed_wo
         web={"public_url": PUBLIC_URL, "artifact_site_url": site},  # pyright: ignore[reportArgumentType]
         artifact_pages={"workspaces": f"{a.tenant_id},{b.tenant_id}", "org_domains": "example.com"},  # pyright: ignore[reportArgumentType]
         crypto={"keys": list(KEYS)},  # pyright: ignore[reportArgumentType]
+        features={"artifacts": "on"},
     )
 
     async def sign_in(hd: str | None) -> tuple[httpx.Response, int]:

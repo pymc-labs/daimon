@@ -44,7 +44,9 @@ def test_toolset_defaults_change_nothing() -> None:
     """With nothing set the session keeps the agent's own tools, minus default-Off capabilities."""
     toolset = SessionToolset.of(_snapshot(), {})
     staged = {"github_user_access", "spaces"}
-    assert toolset.off_capabilities == {"long_jobs", "compute", *staged}, "the default-Off ones"
+    assert toolset.off_capabilities == {"long_jobs", "compute", "artifacts", *staged}, (
+        "the default-Off ones"
+    )
     assert (toolset.daimon_tools, toolset.builtins, toolset.repo_memory, toolset.env_file) == (
         True,
         {},
