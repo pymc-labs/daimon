@@ -365,7 +365,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         if not toolset.daimon_tools:
             host_policy["daimon-mcp/*"] = "deny"
         host_policy.update({f"daimon-mcp/{name}": "deny" for name in toolset.hidden_daimon_tools})
-        from daimon.core.channel_skills import platform_skill_refs
+        from daimon.core.channel_skills import feature_skill_refs, platform_skill_refs
         from daimon.core.stores.channel_skills import list_channel_skills
         from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
         from daimon.core.turn.selfhosted_tools import (
@@ -376,8 +376,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         public_url, signing_secret = request.deps.mcp.public_url, request.deps.mcp.jwt_secret
         if public_url is None or signing_secret is None:
             raise AdmissionDenied(reason="backend_unsupported")
-        platform_authored = platform_skill_refs(
-            preparation.admission.agent, request.platform, request.deps.platform_skills
+        platform_authored = (
+            *platform_skill_refs(
+                preparation.admission.agent, request.platform, request.deps.platform_skills
+            ),
+            *feature_skill_refs(preparation.admission.features),
         )
         platform_refs = tuple(
             SkillRef(

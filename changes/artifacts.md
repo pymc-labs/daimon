@@ -6,8 +6,8 @@
   data, fetch its source, delete and transfer it; routines may only list, query
   and write. `create_watch(source="page_event", page=...)` wakes an agent on a
   page's events from any chat or the web app, and `rotate_watch_key` no longer sends a key for
-  such a watch. The new Artifacts feature is on wherever the web app is, and the
-  seeded agent gets an `artifacts` skill. Sharers can invite an email address
+  such a watch. The new Artifacts feature is off until turned on for an agent, which
+  then gets an `artifacts` skill in its conversations. Sharers can invite an email address
   as a page-only visitor, managers can limit viewers to their own documents per
   collection, Claude Code plugin logins publish as their person, and the limits
   are `DAIMON_ARTIFACT_PAGES__*` settings. See the Artifacts page.

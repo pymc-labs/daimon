@@ -84,7 +84,8 @@ daimon artifacts import DIR --tenant TENANT_UUID --agent NAME --apply
 ```
 
 `DIR` holds one `.json` file per page, each at most 64 MiB, and `NAME` is the agent
-the pages belong to. Without `--apply` the whole run happens in a transaction that is
+the pages belong to. Artifacts must be [on for that agent](artifacts.md#before-you-start)
+first, or the command refuses. Without `--apply` the whole run happens in a transaction that is
 rolled back. It prints, per page, whether it would be created, replaced, refused or
 skipped as expired, how many members and visitors it would hold, and what would not
 work here. It never prints HTML, data or links. With `--apply` each page commits on

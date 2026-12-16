@@ -19,6 +19,7 @@ from structlog.testing import capture_logs
 def _base_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
     monkeypatch.setenv("DAIMON_ANTHROPIC__API_KEY", "sk-test")
+    monkeypatch.delenv("DAIMON_FEATURES__ARTIFACTS", raising=False)
 
 
 def _variables_warned(logs: Sequence[Mapping[str, object]]) -> list[object]:

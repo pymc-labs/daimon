@@ -25,7 +25,7 @@ import re
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final, Literal, NoReturn, Protocol
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
 import anthropic
 import structlog
@@ -55,6 +55,7 @@ from daimon.core.defaults.metadata import (
     tenant_scoped_display_title,
 )
 from daimon.core.errors import SkillsListTruncatedError, StoreError
+from daimon.core.features.registry import WORKSPACE_SKILLS
 from daimon.core.ma_resolver import ResolverCache, list_skills_lenient_cached
 from daimon.core.permissions import agent_permissions, ruled_agents
 from daimon.core.scope import DeploymentDefault, ScopeContext
@@ -73,6 +74,9 @@ from mux.errors import ScopeViolation
 from mux.profiles import neutral_catalog_profile_for
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.features.snapshot import FeatureSnapshot
 
 _log = structlog.get_logger(__name__)
 
@@ -478,6 +482,19 @@ def platform_skill_refs(
     return tuple(ref for ref in refs if ref.platforms is not None and platform in ref.platforms)
 
 
+def feature_skill_refs(features: FeatureSnapshot | None) -> tuple[SkillRef, ...]:
+    """The seeded skills of the capabilities `features` has On at a session's place
+    (`WORKSPACE_SKILLS`), for any agent. Never on the agent, so a place with the capability
+    Off, or not resolved, never sees one. Pure."""
+    if features is None:
+        return ()
+    return tuple(
+        SkillRef(type="custom", skill_id=name)
+        for name, key in WORKSPACE_SKILLS.items()
+        if key in features.features and features.get(key).on
+    )
+
+
 # Ceiling on what `PlatformSkillMemory` keeps; past it, it starts over.
 _MEMORY_MAX = 4096
 # How long a platform skill the provider refused stays out of new sessions.
@@ -550,8 +567,10 @@ async def turn_platform_skills(
     now: dt.datetime,
     memory: PlatformSkillMemory | None = None,
     cache: ResolverCache | None = None,
+    extra: Sequence[SkillRef] = (),
 ) -> tuple[MaSkill, ...]:
-    """The skills `defaults/` adds to a session of `agent` on `platform`, at latest.
+    """The skills `defaults/` adds to a session of `agent` on `platform`, at latest, then
+    `extra`, the skills of the capabilities On here (`feature_skill_refs`).
 
     A built-in needs no read. A custom skill is found by its seeded title in
     the skills list (shared through `cache`). A failed or incomplete read
@@ -562,7 +581,7 @@ async def turn_platform_skills(
     agent already holds is not added twice. Only the room the agent's own
     skills leave under `AGENT_SKILL_CAP` is filled, the first refs first.
     """
-    refs = platform_skill_refs(agent, platform, platform_skills)
+    refs = (*platform_skill_refs(agent, platform, platform_skills), *extra)
     if not refs:
         return ()
     memory = memory if memory is not None else PlatformSkillMemory()
@@ -733,6 +752,7 @@ __all__ = [
     "add_skill_to_channel",
     "applicable_skills",
     "choose_channel_skill",
+    "feature_skill_refs",
     "may_set_channel_skills",
     "platform_skill_refs",
     "remove_label",

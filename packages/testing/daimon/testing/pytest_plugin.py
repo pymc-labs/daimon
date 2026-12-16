@@ -37,8 +37,10 @@ def use_plain_console_tracebacks() -> None:
 
 def pytest_configure() -> None:
     use_plain_console_tracebacks()
-    # Tests run with artifacts in every workspace; a test of the list sets its own.
+    # Tests run with artifacts in every workspace and on for every agent; a test of the list
+    # or of the default sets its own.
     os.environ.setdefault("DAIMON_ARTIFACT_PAGES__WORKSPACES", "*")
+    os.environ.setdefault("DAIMON_FEATURES__ARTIFACTS", "on")
 
 
 @contextmanager

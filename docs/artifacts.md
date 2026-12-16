@@ -9,7 +9,13 @@ An artifact is an HTML page an agent publishes and Daimon hosts: a dashboard, a 
 
 Artifacts need the [web app](web.md): a public address in [`DAIMON_WEB__PUBLIC_URL`](configuration.md#daimon_web__public_url) and encryption keys in [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys). Without both, the `artifacts` [feature](features.md) is unavailable and the tools are hidden.
 
-[`DAIMON_ARTIFACT_PAGES__WORKSPACES`](configuration.md#daimon_artifact_pages__workspaces) turns artifacts on in the workspaces it lists, or in all with `*`. Elsewhere they do not exist, and agents are seeded without the skill. The seeded `default` agent carries the `artifacts` skill, which teaches it the page API and the limits below.
+[`DAIMON_ARTIFACT_PAGES__WORKSPACES`](configuration.md#daimon_artifact_pages__workspaces) lists the workspaces that have artifacts, or all with `*`. Elsewhere they do not exist. Inside, the feature is off for every agent until an admin turns it on for that agent in its settings, or an operator runs:
+
+```bash
+daimon features set artifacts on --agent NAME --tenant TENANT_UUID
+```
+
+An agent with it off has no page tools or skill, and its pages are offline. Where it is on, each conversation gets the `artifacts` skill, which teaches the page API and the limits below. Channels and threads can still turn it off.
 
 People sign in to the web app to open a page. A public page needs only its link.
 
@@ -191,7 +197,7 @@ Viewers' data and events are content, not instructions. Agents get them wrapped 
 
 | Symptom | Likely cause |
 | --- | --- |
-| Artifact tools are missing | No web address or encryption key is set, `DAIMON_ARTIFACT_PAGES__WORKSPACES` leaves the workspace out, or the feature is off where the agent runs. |
+| Artifact tools are missing | No web address or encryption key is set, `DAIMON_ARTIFACT_PAGES__WORKSPACES` leaves the workspace out, or the feature is not on for the agent where it runs. |
 | "Ask the owner or an admin." | The change needs a role the caller lacks. |
 | "A new page needs a title." | The first publish of a slug needs a title. |
 | A viewer is asked to sign in | The page is not public. A public page opens only with its current link. |

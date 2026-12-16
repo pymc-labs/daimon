@@ -123,18 +123,11 @@ async def _channel_skill_ids(
         return None
 
 
-def _workspace_skills(
-    skill_dirs: list[Path], agent_specs: list[AgentSpec], tenant_id: uuid.UUID
-) -> tuple[list[Path], list[AgentSpec]]:
-    """The tree less the skills whose feature does not exist in the workspace
-    (`WORKSPACE_SKILLS`): never seeded there, nor on its agents."""
+def _workspace_skills(skill_dirs: list[Path], tenant_id: uuid.UUID) -> list[Path]:
+    """The tree less the skills whose capability does not exist in the workspace
+    (`WORKSPACE_SKILLS`); no agent names one, a session gets it where it is On."""
     absent = absent_skills(tenant_id)
-    if not absent:
-        return skill_dirs, agent_specs
-    return [d for d in skill_dirs if d.name not in absent], [
-        spec.model_copy(update={"skills": [r for r in spec.skills if r.skill_id not in absent]})
-        for spec in agent_specs
-    ]
+    return [d for d in skill_dirs if d.name not in absent]
 
 
 def _check_skill_references(agent_specs: list[AgentSpec], skill_names_present: set[str]) -> None:
@@ -283,7 +276,7 @@ async def _reconcile_core(
     agent_specs = load_agent_specs(agents_root) if agents_root.exists() else []
     env_specs = load_environment_specs(envs_root) if envs_root.exists() else []
     skill_dirs = load_skill_paths(skills_root)
-    skill_dirs, agent_specs = _workspace_skills(skill_dirs, agent_specs, tenant_id)
+    skill_dirs = _workspace_skills(skill_dirs, tenant_id)
     skill_names_present = {load_skill_spec(d)[0].name for d in skill_dirs}
 
     # Validate agent->skill references before any MA write.

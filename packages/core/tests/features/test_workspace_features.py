@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from daimon.core.channel_skills import feature_skill_refs
 from daimon.core.config import (
     AnthropicSettings,
     ArtifactPagesSettings,
@@ -19,10 +20,14 @@ from daimon.core.defaults._reconcile import (
 from daimon.core.features import deployment
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.service import FeatureView, TierSetting, feature_refusal
-from daimon.core.features.snapshot import FeaturePlace, resolve_one, unavailable_reason
+from daimon.core.features.snapshot import (
+    FeaturePlace,
+    FeatureSnapshot,
+    resolve_one,
+    unavailable_reason,
+)
 from daimon.core.features.surface import listed, present
 from daimon.core.features.tool_gate import hides_tools
-from daimon.core.specs import AgentSpec, SkillRef
 from daimon.core.stores.domain import FeatureValueRow
 from pydantic import PostgresDsn, SecretStr
 
@@ -37,10 +42,9 @@ SETTINGS = Settings.model_validate(
 SPEC = FEATURES["artifacts"]
 
 
-def _saved(tenant_id: uuid.UUID) -> FeatureView:
-    """`artifacts` at an agent with its own On saved, as a listing reads it."""
-    place = FeaturePlace(tenant_id, "slack", agent_id="agent_a")
-    row = FeatureValueRow(
+def _agent_on(tenant_id: uuid.UUID) -> FeatureValueRow:
+    """`artifacts` On saved at the agent tier of `agent_a`."""
+    return FeatureValueRow(
         tenant_id=tenant_id,
         tier="agent",
         agent_id="agent_a",
@@ -54,7 +58,12 @@ def _saved(tenant_id: uuid.UUID) -> FeatureView:
         set_at=datetime.now(UTC),
         revision=1,
     )
-    resolved = resolve_one(SPEC, SETTINGS, place, [row])
+
+
+def _saved(tenant_id: uuid.UUID) -> FeatureView:
+    """`artifacts` at an agent with its own On saved, as a listing reads it."""
+    place = FeaturePlace(tenant_id, "slack", agent_id="agent_a")
+    resolved = resolve_one(SPEC, SETTINGS, place, [_agent_on(tenant_id)])
     return FeatureView(SPEC, (TierSetting("agent", "on"),), resolved)
 
 
@@ -87,17 +96,37 @@ def test_without_settings_the_process_env_answers(monkeypatch: pytest.MonkeyPatc
 def test_an_unlisted_workspace_is_seeded_without_the_artifacts_skill(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Neither the skill nor an agent's reference to it reaches a workspace without artifacts."""
+    """The skill reaches only the library of a workspace with artifacts."""
     monkeypatch.setenv("DAIMON_ARTIFACT_PAGES__WORKSPACES", str(LISTED))
     deployment._env_artifact_pages.cache_clear()  # pyright: ignore[reportPrivateUsage]
     dirs = [tmp_path / "artifacts", tmp_path / "file-handling"]
-    refs = [SkillRef(type="custom", skill_id=d.name) for d in dirs]
-    spec = AgentSpec(name="default", model="claude-sonnet-4-5", skills=refs)
     try:
-        kept_dirs, (kept,) = _workspace_skills(dirs, [spec], OTHER)
-        whole_dirs, (whole,) = _workspace_skills(dirs, [spec], LISTED)
+        kept, whole = _workspace_skills(dirs, OTHER), _workspace_skills(dirs, LISTED)
     finally:
         deployment._env_artifact_pages.cache_clear()  # pyright: ignore[reportPrivateUsage]
-    assert [d.name for d in kept_dirs] == ["file-handling"], "the skill is not seeded"
-    assert [r.skill_id for r in kept.skills] == ["file-handling"], "nor named on the agent"
-    assert whole_dirs == dirs and whole.skills == refs, "a listed workspace gets both"
+    assert [d.name for d in kept] == ["file-handling"], "the skill is not seeded"
+    assert whole == dirs, "a listed workspace gets it"
+
+
+@pytest.mark.parametrize(
+    ("pages", "saved", "on"),
+    [
+        pytest.param((LISTED,), False, False, id="listed-nothing-set"),
+        pytest.param((LISTED,), True, True, id="listed-agent-on"),
+        pytest.param((), True, False, id="empty-list-agent-on"),
+    ],
+)
+def test_artifacts_are_off_for_an_agent_until_turned_on_for_it(
+    pages: tuple[uuid.UUID, ...], saved: bool, on: bool
+) -> None:
+    """An agent has no page tools or skill until its own On, and none with no workspace listed."""
+    settings = SETTINGS.model_copy(
+        update={"artifact_pages": ArtifactPagesSettings(workspaces=pages), "features": {}}
+    )
+    place = FeaturePlace(LISTED, "slack", agent_id="agent_a")
+    rows = [_agent_on(LISTED)] if saved else []
+    resolved = resolve_one(SPEC, settings, place, rows, server_setup=False)
+    skills = feature_skill_refs(FeatureSnapshot(place, 1, {SPEC.key: resolved}))
+    assert resolved.on is on, f"artifacts should be {'on' if on else 'off'}"
+    assert hides_tools(resolved) is not on, "the page tools follow the agent's value"
+    assert [r.skill_id for r in skills] == (["artifacts"] if on else []), "so does the skill"

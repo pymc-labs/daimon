@@ -74,11 +74,16 @@ from daimon.core.channel_backend import (
 )
 from daimon.core.channel_backend import log_backend_unsupported as _log_backend_unsupported
 from daimon.core.channel_budget_notice import spawn_budget_notice
-from daimon.core.channel_skills import turn_channel_skills, turn_platform_skills
+from daimon.core.channel_skills import (
+    feature_skill_refs,
+    turn_channel_skills,
+    turn_platform_skills,
+)
 from daimon.core.config import env_admits
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import TurnError
+from daimon.core.features.deployment import in_workspace
 from daimon.core.features.model_input import (
     CHAT_KEYS,
     HIDING_KEYS,
@@ -96,7 +101,7 @@ from daimon.core.features.model_input import (
     builtins_of,
     turn_limit_minutes,
 )
-from daimon.core.features.registry import FEATURES
+from daimon.core.features.registry import FEATURES, WORKSPACE_SKILLS
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.session_identity import IDENTITY_KEYS, SessionIdentity
 from daimon.core.features.snapshot import (
@@ -2169,6 +2174,13 @@ async def _admit_gates(
         platform_skills: tuple[MaSkill, ...] = ()
         channel_skills: tuple[MaSkill, ...] = ()
     else:
+        # A capability's skill follows it to this place; a workspace without it reads nothing.
+        guided = tuple(
+            key
+            for key in dict.fromkeys(WORKSPACE_SKILLS.values())
+            if in_workspace(FEATURES[key], deps.settings, tenant_id)
+        )
+        here = FeaturePlace.of(tenant_id, platform, channel_id, thread_id, agent_id=agent.id)
         platform_skills = await turn_platform_skills(
             deps.anthropic,
             tenant_id=tenant_id,
@@ -2178,6 +2190,9 @@ async def _admit_gates(
             now=now,
             memory=deps.platform_skill_memory,
             cache=deps.resolver_cache,
+            extra=feature_skill_refs(
+                await place_features(deps, here, agent, guided) if guided else None
+            ),
         )
         channel_skills = (
             ()

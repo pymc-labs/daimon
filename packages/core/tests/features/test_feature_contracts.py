@@ -56,6 +56,12 @@ _LEGACY_MODE = {"progress_plans", "thread_participation"}
 _PLACE = FeaturePlace(uuid.UUID(int=1), "slack", "C1", "T1")
 
 
+@pytest.fixture(autouse=True)
+def _registry_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The contracts read the registry's own defaults, not the test run's artifacts On."""
+    monkeypatch.delenv("DAIMON_FEATURES__ARTIFACTS", raising=False)
+
+
 def _settings(**extra: object) -> Settings:
     return Settings.model_validate(
         {

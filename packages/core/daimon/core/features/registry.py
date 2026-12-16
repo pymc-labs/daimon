@@ -1380,9 +1380,11 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "artifacts",
         "Artifacts",
-        "Web pages the agent publishes; Off takes them offline.",
+        "Web pages the agent publishes. Off until turned on, per agent or below; Off takes "
+        "them offline.",
         requires=("web_public_url", "artifact_workspace"),
         page="artifacts.md#before-you-start",
+        default="off",
     ),
     _capability(
         "media",
@@ -1952,8 +1954,9 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
 )
 FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
 WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
-"""A seeded skill (`defaults/skills/<name>`) by the feature it guides: a workspace where that
-feature does not exist (`in_workspace`) is seeded without it."""
+"""A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
+session gets it where the capability is On at its place (`feature_skill_refs`), and a workspace
+where the capability does not exist (`in_workspace`) is seeded without it."""
 
 
 def feature(key: str) -> FeatureSpec | None:
