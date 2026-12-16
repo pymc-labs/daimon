@@ -11,7 +11,9 @@ import pytest
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.workflow_cards import (
+    RunFormModal,
     WorkflowCardControl,
+    _dm_presser,  # pyright: ignore[reportPrivateUsage]
     card_editor,
     card_text,
     web_at,
@@ -19,13 +21,15 @@ from daimon.adapters.discord.workflow_cards import (
 from daimon.core.config import WebSettings
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.workflows import chat_cards
-from daimon.core.workflows.chat_cards import ChatPlace
+from daimon.core.workflows.chat_cards import ChatPlace, Presser
 from daimon.testing.discord_surface import DiscordSurfaceHarness
 from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import mock_settings
+from daimon.testing.workflows import make_publish_request, make_world
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -127,3 +131,111 @@ async def test_a_publish_press_defers_before_its_checks_and_an_expired_one_is_lo
         await WorkflowCardControl(button).callback(cast("Any", interaction))
     assert order == ["defer", "press", "edit_original"], order
     assert any(e.get("rule") == "discord_interaction_window" for e in logs), logs
+
+
+async def test_a_request_press_in_a_dm_reads_membership_and_admin_standing_now(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """As a GitHub request's DM press: someone who left the server is refused, and the
+    member's admin standing is read now rather than trusted from what was stored."""
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", workspace_id="123")
+    async with world.sm.begin() as session:
+        request = await publish_requests.open_request(
+            session,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            revision=1,
+            spec={"name": "T"},
+            note="",
+            grants=[],
+            requested_by=world.owner,
+        )
+    approve = f"wfc:{request.id}:approve"
+    members: dict[int, object] = {}
+
+    async def fetch_member(user_id: int) -> object:
+        if user_id not in members:
+            raise discord.NotFound(cast("Any", SimpleNamespace(status=404, reason="gone")), "gone")
+        return members[user_id]
+
+    guild = SimpleNamespace(
+        owner_id=1, get_member=dict[int, object]().get, fetch_member=fetch_member
+    )
+    interaction = SimpleNamespace(
+        guild_id=None,
+        user=SimpleNamespace(id=7),
+        client=SimpleNamespace(get_guild={123: guild}.get),
+    )
+
+    async def presser() -> Presser | None:
+        return await _dm_presser(cast("Any", interaction), db_session_factory, approve, None)
+
+    assert await presser() is None, "no longer in the server"
+    for administrator in (False, True):
+        perms = SimpleNamespace(administrator=administrator, manage_guild=False)
+        members[7] = SimpleNamespace(id=7, guild_permissions=perms)
+        pressed = await presser()
+        assert pressed is not None and pressed.admin is administrator, pressed
+
+
+@pytest.mark.parametrize("dm", [False, True], ids=["guild", "dm"])
+async def test_decline_opens_a_what_to_change_box_and_its_submit_declines_with_that_comment(
+    db_session: AsyncSession, dm: bool
+) -> None:
+    """Decline must answer with its modal first, so it is not deferred or checked against
+    the server's members; the modal's submit defers, reads admin standing, then declines
+    with what was typed, and the card shows it. Request cards land in a DM."""
+    world, request = await make_publish_request(
+        db_session, platform="discord", workspace_id="123", member_user="70", admin_user="7"
+    )
+    order: list[str] = []
+    modals: list[RunFormModal] = []
+    response = _Response(order)
+
+    async def send_modal(modal: RunFormModal) -> None:
+        order.append("modal")
+        modals.append(modal)
+
+    async def edit_original_response(**sent: Any) -> None:
+        order.append(" ".join(getattr(c, "content", "") for c in sent["view"].walk_children()))
+
+    async def no_channel(_: int) -> None:
+        return None
+
+    runtime = SimpleNamespace(
+        sessionmaker=world.sm, settings=world.settings, anthropic=None,
+        deployment_default=DeploymentDefault(), resolver_cache=new_resolver_cache(),
+    )  # fmt: skip
+    channel = SimpleNamespace(id=5)
+    looked_up: list[int] = []
+
+    async def fetch_member(user_id: int) -> object:
+        looked_up.append(user_id)
+        perms = SimpleNamespace(administrator=True, manage_guild=False)
+        return SimpleNamespace(id=user_id, guild_permissions=perms)
+
+    guild = SimpleNamespace(
+        owner_id=1, get_member=dict[int, object]().get, fetch_member=fetch_member
+    )
+    interaction = SimpleNamespace(
+        client=SimpleNamespace(runtime=runtime, _channel_by_id=no_channel, get_guild={123: guild}.get),
+        guild_id=None if dm else 123, channel=channel, channel_id=5, user=SimpleNamespace(id=7),
+        message=SimpleNamespace(channel=channel, id=9, components=[]),
+        response=response, edit_original_response=edit_original_response,
+    )  # fmt: skip
+    response.send_modal = send_modal  # type: ignore[attr-defined]
+    button = discord.ui.Button[discord.ui.LayoutView](custom_id=f"wfc:{request.id}:decline")
+    await WorkflowCardControl(button).callback(cast("Any", interaction))
+    [modal] = modals
+    box = modal.inputs[chat_cards.COMMENT_KEY]
+    assert order == ["modal"] and box.label == "What to change", order
+    assert not looked_up, "opening the box reads no member"
+    box._refresh_state(cast("Any", None), cast("Any", {"value": "Sign the webhook first."}))  # pyright: ignore[reportPrivateUsage]
+    await modal.on_submit(cast("Any", interaction))
+    assert order[1] == "defer" and "Sign the webhook first." in order[2], order
+    assert looked_up == ([7] if dm else []), "a DM reads the member's standing on submit"
+    async with world.sm() as session:
+        decided = await publish_requests.latest_request(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert decided is not None and decided.comment == "Sign the webhook first.", decided

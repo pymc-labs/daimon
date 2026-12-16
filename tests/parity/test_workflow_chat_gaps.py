@@ -15,6 +15,8 @@ its line goes:
   and Teams threads are found by record only, as they are a titled post and its replies.
 - A `role:` mention is named, never pinged (role and group pings stay off); Teams names
   no role at all, and a Teams post carries no link back to it.
+- A publish request card reaches an admin by private message: on Teams only one found in
+  a team Daimon is installed in.
 - An ask posted into a thread the run did not open takes only replies to it. Slack and
   Teams messages carry no reply reference, so there it is answered by its buttons only.
 """
@@ -58,6 +60,27 @@ def test_the_recorded_gaps_still_hold() -> None:
     publish = inspect.getsource(chat_cards._publish)  # pyright: ignore[reportPrivateUsage]
     assert 'source="chat"' in publish and 'wid, "",' in publish, "no note from chat"
     assert chat_cards.STALE, "an older draft card is refused, not refreshed"
+    assert "list_teams_installations" in inspect.getsource(teams_cards.card_sender)
+
+
+def test_every_platform_reads_admin_standing_live_to_decide_a_request() -> None:
+    """Approve or Decline on a publish request stores the platform's live admin standing
+    first (`Presser.admin`), as each platform's GitHub request review reads it."""
+    presses = {
+        "discord guild": discord_cards._presser,  # pyright: ignore[reportPrivateUsage]
+        "discord dm": discord_cards._dm_presser,  # pyright: ignore[reportPrivateUsage]
+        "slack click": slack_cards.handle_workflow_click,
+        "slack submit": slack_cards.submit_job,
+        "teams": teams_cards.answer,
+    }
+    for name, press in presses.items():
+        source = inspect.getsource(press)
+        assert "chat_cards.decides(" in source and "admin=" in source, name
+    # Discord's modal submit sends the typed comment through the same press, so both read it.
+    submit = inspect.getsource(discord_cards.RunFormModal.on_submit)
+    press = inspect.getsource(discord_cards.press_card)
+    assert "comment=comment" in submit, "discord modal submit"
+    assert "_presser(interaction, custom_id, comment)" in press and "comment)" in press
 
 
 def test_the_recorded_post_gaps_still_hold() -> None:
