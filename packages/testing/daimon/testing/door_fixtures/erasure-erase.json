@@ -1,0 +1,33 @@
+{
+  "aud_sha": null,
+  "audience": "acme-records",
+  "claims": {
+    "aud": "acme-records",
+    "body_sha": "_44Yu1WM9pHsYEhWc7ZDLdLW3GXr0_GZSUwwv_4OC34",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-020",
+    "op": "erase",
+    "purpose": "erasure"
+  },
+  "document": null,
+  "expected": {
+    "counts": {
+      "history": 3
+    },
+    "erased": true,
+    "op": "erase",
+    "outcome": "accepted",
+    "purpose": "erasure"
+  },
+  "issuer": "daimon-examples",
+  "name": "erasure-erase",
+  "path": "/daimon/v1/erasure",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "request_body": "{\"op\":\"erase\",\"person\":{\"account_id\":\"00000000-0000-4000-8000-0000000000a2\",\"chat_users\":[{\"platform\":\"chat\",\"user_id\":\"user-1\",\"workspace\":\"chat:workspace-1\"}],\"emails\":[\"ana@example.test\"],\"github_ids\":[]},\"request_id\":\"c53dc41c-a3b2-550e-818f-d991257fc302\",\"v\":1}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJhdWQiOiJhY21lLXJlY29yZHMiLCJwdXJwb3NlIjoiZXJhc3VyZSIsIm9wIjoiZXJhc2UiLCJib2R5X3NoYSI6Il80NFl1MVdNOXBIc1lFaFdjN1pETGRMVzNHWHIwX0daU1V3d3ZfNE9DMzQiLCJpYXQiOjE3OTcyMDY0MDAsImV4cCI6MTc5NzIwNjUyMCwianRpIjoiZXhhbXBsZS0wMjAifQ.mP2DOe7i3z6SeFsifJoeoQYwnRb2t4uflgQYOpnXGubrBUHzU9fcIBM1n38KL4jg4Gj9iftOZZxzSmrK5lQGAA",
+  "verify_at": 1797206401,
+  "why": "the request Daimon's fan-out sends to /daimon/v1/erasure"
+}

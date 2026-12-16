@@ -1884,7 +1884,7 @@ _RELAY_APP = "https://daimon.example.com/mcp"
 def _relay_server() -> list[dict[str, str]]:
     from daimon.core.mcp_identity import relay_url
 
-    return [{"type": "url", "name": "grove", "url": relay_url(_RELAY_APP, "grove")}]
+    return [{"type": "url", "name": "old-records", "url": relay_url(_RELAY_APP, "old-records")}]
 
 
 @pytest.mark.parametrize("case", ["relay_channel", "relay_dm", "to_relay", "plain"])

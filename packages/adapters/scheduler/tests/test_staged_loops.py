@@ -73,7 +73,7 @@ async def test_a_tick_while_the_switch_is_off_everywhere_is_one_read(
 ) -> None:
     for value in ("off", "shadow"):
         tenant = (await make_tenant(db_session, workspace_id=value)).id
-        await _set(db_session, tenant, "history_search", value)
+        await _set(db_session, tenant, "spaces", value)
     await db_session.commit()
     statements: list[str] = []
 
@@ -87,7 +87,7 @@ async def test_a_tick_while_the_switch_is_off_everywhere_is_one_read(
     assert connection is not None
     event.listen(connection, "before_cursor_execute", count)
     try:
-        loop = staged.StagedLoop("history_search", "test", step)
+        loop = staged.StagedLoop("spaces", "test", step)
         await staged.run_staged_loop(loop, db_session_factory, cast(Settings, object()))
     finally:
         event.remove(connection, "before_cursor_execute", count)

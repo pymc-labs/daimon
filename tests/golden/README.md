@@ -80,9 +80,9 @@ Opaque dependency objects and credential-bearing scheduler configuration use fix
 | `mcp_degraded` | `packages/core/tests/turn/test_driver.py::test_mcp_failure_then_reply_finalizes_as_success_carrying_the_failure` |
 | `ceiling` | `tests/golden/test_boundary_scenarios.py::test_ceiling_after_http_setup_closes_stream` |
 | `billing_replay` | `packages/core/tests/turn/test_driver_replay_billing.py::test_replayed_call_is_debited_with_the_turns_attribution` |
-| `cold_discord` | `tests/golden/test_boundary_scenarios.py::test_cold_thread_feedback_before_session_create[discord]` |
-| `cold_slack` | `tests/golden/test_boundary_scenarios.py::test_cold_thread_feedback_before_session_create[slack]` |
-| `dm_delivery` | `tests/golden/test_boundary_scenarios.py::test_dm_reply_delivery_and_deduplication` |
+| `cold_discord` | `tests/parity/test_cold_thread_feedback.py::test_cold_thread_feedback_before_session_create[discord]` |
+| `cold_slack` | `tests/parity/test_cold_thread_feedback.py::test_cold_thread_feedback_before_session_create[slack]` |
+| `dm_delivery` | `tests/integration/test_direct_messages.py::test_dm_reply_delivery_and_deduplication` |
 | `plain_discord` | `tests/parity/test_turn_billed.py::test_turn_billed_when_unblocked_writes_usage_event_and_ledger_debit[discord]` |
 | `plain_slack` | `tests/parity/test_turn_billed.py::test_turn_billed_when_unblocked_writes_usage_event_and_ledger_debit[slack]` |
 | `blocked_balance` | `tests/parity/test_turn_blocked_balance.py::test_turn_blocked_when_over_balance_writes_no_usage_and_no_ledger_row[discord]` |

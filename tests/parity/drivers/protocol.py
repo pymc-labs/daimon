@@ -22,11 +22,16 @@ production code actually reads off `source_spec`, so the Protocol takes
 `source_name: str` and DiscordDriver builds a minimal `AgentSpec` from it
 internally. `uninstall` normalizes Discord's `guild` vs Slack's `team_id`
 to a single `workspace_id: str`.
+
+`CapturedMessage` and `PressResult` are what the cases in `behaviours/` read back; today
+only the web driver returns them, and the chat drivers will when they gain those cases.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from anthropic import AsyncAnthropic
@@ -65,6 +70,46 @@ Discord draws these as buttons on one ephemeral card and Slack as buttons in a
 modal stack, so the identifier is the action rather than either platform's
 action id or button label.
 """
+
+
+MessageKind = Literal["channel", "thread", "dm", "private"]
+"""Where a message went: a channel, a thread, a direct chat, or to one person only in place."""
+
+NativeFlag = str | int | bool
+
+
+@dataclass(frozen=True)
+class CapturedMessage:
+    """One message an app posted or edited, as the person it went to sees it."""
+
+    kind: MessageKind
+    destination_id: str
+    """The channel, thread or chat it is in."""
+    recipient_id: str | None
+    """The one person it is for, or None when everyone there sees it."""
+    text: str
+    control_labels: tuple[str, ...] = ()
+    """What each of its buttons says, in order, where the app sends its buttons; empty once
+    it has none, and always empty on the web app, whose browser draws them."""
+    edit_of: str | None = None
+    """The id of the message this edits; None for a new message."""
+    native_flags: Mapping[str, NativeFlag] = field(default_factory=dict[str, NativeFlag])
+    """What only one app shows, by a name that app's driver documents."""
+
+
+@dataclass(frozen=True)
+class PressResult:
+    """What one press of a control answered."""
+
+    private_text: str | None
+    """What only the presser was told, such as why the press closed nothing."""
+    card_after: CapturedMessage | None
+    """The card's message as the press left it; None when the press did not change it."""
+    error: str | None = None
+    """What failed when the press could not be handled at all."""
+    status: int | None = None
+    """The HTTP status of the answer, where a press is answered over HTTP (the web app);
+    None on the chat apps."""
 
 
 def parity_account_id(tenant_id: uuid.UUID, user_id: str) -> uuid.UUID:

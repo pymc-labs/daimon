@@ -25,6 +25,7 @@ from daimon.adapters.mcp.auth.verifier import (
     DaimonJWTVerifier,
     would_coding_key_pass,
 )
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     mint_agent_mcp_token,
     mint_chat_mcp_token,
@@ -34,9 +35,10 @@ from daimon.core.mcp_auth import (
 from daimon.core.operator_tokens import OperatorScope
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.agent_owners import clear_owner, set_owner
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import Role, WorkspaceMoveMapRow
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.workspace_move import id_map_from_rows, rewrite_stored_ids, upsert_map_entry
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_cli_principal, make_tenant
 from sqlalchemy import text
@@ -1107,6 +1109,47 @@ class _KeyWorld:
     async def reasons(self) -> list[str | None]:
         async with self.sessionmaker() as s:
             return [e.reason for e in await list_events(s, tenant_id=self.tenant_id)]
+
+
+async def test_coding_key_follows_one_workspace_move(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = _KeyWorld(sessionmaker)
+    await world.build()
+    move = WorkspaceMoveMapRow(
+        kind="agent", old_id="agent_01" + "A" * 22, new_id="agent_01" + "B" * 22, source_version="1"
+    )
+    old = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=move.old_id)
+    new = derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id=move.new_id)
+    world.agent_id = old
+    async with sessionmaker.begin() as s:
+        await set_owner(
+            s,
+            tenant_id=world.tenant_id,
+            agent_id=old,
+            owner_account_id=world.owner,
+            source="admin_assigned",
+        )
+    token = await world.mint(world.owner, bound=True)
+    report = await world.mint(world.admin, purpose="report")
+    assert await world.verifies(token)
+    async with sessionmaker.begin() as s:
+        await upsert_map_entry(s, move)
+        # The test transaction started before the key was minted.
+        await s.execute(text("UPDATE workspace_move_map SET copied_at = now() + interval '1 day'"))
+        await rewrite_stored_ids(s, id_map_from_rows([move], tenant_ids=[world.tenant_id]))
+
+    result = await world.verifier.verify_token(token)
+    assert result is not None
+    assert result.claims["agent_id"] == str(new)
+    assert result.claims["bound_channel_id"] == "c-1"
+    assert not await world.verifies(report)
+    world.agent_id = new
+    assert await world.verifies(await world.mint(world.owner))
+    async with sessionmaker.begin() as s:
+        await clear_owner(s, tenant_id=world.tenant_id, agent_id=new)
+    assert not await world.verifies(token)
+    assert await world.reasons() == ["agent_mismatch", "not_admin_or_owner"]
 
 
 @pytest.mark.parametrize("bound", [False, True], ids=["unbound", "bound"])

@@ -75,7 +75,7 @@ jobs:
           printf 'DAIMON_TEST_ANTHROPIC_API_KEY=%s\n' "$KEY" >> "$GITHUB_ENV"
 
       - name: pytest (contract, staging)
-        run: uv run pytest -m contract -n auto
+        run: uv run pytest -m contract -n auto --durations=50
 
       # Best-effort immediate re-seed of the just-wiped staging Anthropic
       # workspace so it isn't left empty between this run and the mandatory

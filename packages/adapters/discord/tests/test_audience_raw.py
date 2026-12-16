@@ -1,7 +1,7 @@
 # pyright: reportPrivateUsage=false
-"""Discord's raw facts: written beside the room facts only while Spaces or the history search
-is Report only or On, as a whole set with each publish and as single changes from each event
-since. With both Off the sync writes and reads none of it. Discord is the same fictional
+"""Discord's raw facts: written beside the room facts only while Spaces is Report only
+or On, as a whole set with each publish and as single changes from each event
+since. With it Off the sync writes and reads none of it. Discord is the same fictional
 server as `test_audience_sync`'s; real waits are milliseconds."""
 
 from __future__ import annotations
@@ -132,12 +132,7 @@ def _sorted(facts: RawFacts) -> RawFacts:
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [
-        ("spaces", "shadow"),
-        ("spaces", "on"),
-        ("history_search", "shadow"),
-        ("history_search", "on"),
-    ],
+    [("spaces", "shadow"), ("spaces", "on")],
 )
 async def test_a_publish_writes_the_whole_set_for_its_own_generation(
     pooled: async_sessionmaker[AsyncSession], key: str, value: str
@@ -288,7 +283,7 @@ async def test_a_burst_of_changes_lands_in_order(
     pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A person leaves and comes back with a new role: the store ends where Discord does."""
-    audience, world, _ = await _published(pooled, history_search="on")
+    audience, world, _ = await _published(pooled, spaces="on")
     gate = sync._gate(world.server)
     steps = sync._spy(monkeypatch, "publish_facts")
     burst = [

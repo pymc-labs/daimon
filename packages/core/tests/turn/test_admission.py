@@ -2900,7 +2900,7 @@ async def test_admit_holds_a_relay_agent_to_its_channel_and_drops_its_memory(
     """An agent with an identity-relay server runs held to the channel the relay signs,
     with no admin standing and no long-term memory."""
     admission = await _admit_with_servers(
-        db_session, db_session_factory, tmp_path, [f"{_RELAY_APP}/mcp-identity/grove"]
+        db_session, db_session_factory, tmp_path, [f"{_RELAY_APP}/mcp-identity/old-records"]
     )
     assert admission.hold is not None
     assert (admission.hold.channel_id, admission.hold.client) == ("chan-1", False)
@@ -2919,9 +2919,12 @@ async def test_admit_leaves_an_agent_whose_only_relay_server_is_unscoped_as_it_w
 ) -> None:
     """A relay server with `channel_scoped=false` leaves memory, sessions and the hold
     alone; one scoped server beside it still restricts the agent."""
-    grove, tools = f"{_RELAY_APP}/mcp-identity/grove", f"{_RELAY_APP}/mcp-identity/tools"
+    old_records, tools = (
+        f"{_RELAY_APP}/mcp-identity/old-records",
+        f"{_RELAY_APP}/mcp-identity/tools",
+    )
     open_agent = await _admit_with_servers(
-        db_session, db_session_factory, tmp_path, [grove], unscoped=frozenset({"grove"})
+        db_session, db_session_factory, tmp_path, [old_records], unscoped=frozenset({"old-records"})
     )
     assert open_agent.hold is None and not open_agent.relay_scoped, "no hold, session resumes"
     assert open_agent.grant is not None and open_agent.grant.subject.is_admin, "admin kept"
@@ -2935,9 +2938,9 @@ async def test_admit_leaves_an_agent_whose_only_relay_server_is_unscoped_as_it_w
         db_session,
         db_session_factory,
         tmp_path,
-        [grove, tools],
+        [old_records, tools],
         channel_id="chan-2",
-        unscoped=frozenset({"grove"}),
+        unscoped=frozenset({"old-records"}),
     )
     assert mixed.hold is not None and mixed.relay_scoped, "one scoped server restricts it"
     assert not mixed.feature_on("repo_memory")
@@ -2977,7 +2980,9 @@ async def test_a_relay_agents_helper_inherits_its_hold_seal_and_no_memory(
         id="ag_1",
         name="daimon",
         tenant_id=tenant.id,
-        mcp_servers=[{"type": "url", "name": "g", "url": f"{_RELAY_APP}/mcp-identity/grove"}],
+        mcp_servers=[
+            {"type": "url", "name": "old-records", "url": f"{_RELAY_APP}/mcp-identity/old-records"}
+        ],
     )
     helper_agent = ma_agent(id="ag_2", name="helper", tenant_id=tenant.id)
     router = resolved_agent_env_router(

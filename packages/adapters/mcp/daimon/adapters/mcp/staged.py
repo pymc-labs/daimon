@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from types import ModuleType
 from typing import TYPE_CHECKING, Final
 
-from daimon.adapters.mcp.tools import history, integrations
 from daimon.core.features.staged import StagedSwitch, switch_on
 from starlette.requests import Request
 from starlette.responses import Response
@@ -41,8 +40,9 @@ class StagedRoute:
     methods: tuple[str, ...] = ("POST",)
 
 
-PACKS: Final[tuple[ModuleType, ...]] = (history, integrations)
-"""Each has `SWITCH` (a `StagedSwitch`), `register_tools(mcp, runtime)` and `routes(runtime)`."""
+PACKS: Final[tuple[ModuleType, ...]] = tuple[ModuleType, ...]()
+"""Each has `SWITCH` (a `StagedSwitch`), `register_tools(mcp, runtime)` and `routes(runtime)`.
+No switch has one yet."""
 
 
 def register_staged_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
