@@ -23,6 +23,7 @@ const MODELS: CatalogModel[] = [
   { id: "claude-opus-4-8", label: "Opus 4.8", backend: "anthropic", in_usd: 5, out_usd: 25 },
   { id: "claude-sonnet-5-5", label: "Sonnet 5.5", backend: "anthropic", in_usd: 2, out_usd: 10 },
   { id: "claude-haiku-5-5", label: "Haiku 5.5", backend: "anthropic", in_usd: 0.1, out_usd: 0.5 },
+  { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", backend: "openai", in_usd: 8, out_usd: 40, efforts: LEVELS },
   { id: "gpt-6.2-astra", label: "GPT-6.2 Astra", backend: "openai", in_usd: 8, out_usd: 40, efforts: LEVELS },
   { id: "gpt-6-astra", label: "GPT-6 Astra", backend: "openai", in_usd: 10, out_usd: 50, efforts: LEVELS },
   { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", backend: "openai", in_usd: 2, out_usd: 10, efforts: LEVELS },

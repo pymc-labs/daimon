@@ -655,6 +655,7 @@ PROVIDER_PRICING_SOURCES = (
     "https://developers.openai.com/api/docs/models/gpt-6-astra",
     "https://developers.openai.com/api/docs/models/gpt-6.2-astra",
     "https://developers.openai.com/api/docs/models/gpt-6.2-sol",
+    "https://developers.openai.com/api/docs/models/gpt-6.3-astra",
     "https://developers.openai.com/api/docs/guides/agents-api/observability",
     "https://aistudio.google.com/docs/pricing",
     "https://ai.google.dev/gemini-api/docs/antigravity-agent",
@@ -701,6 +702,20 @@ _PROVIDER_PRICING: Mapping[str, tuple[ProviderPrice, ...]] = MappingProxyType(
                 PERSISTENT_WORKSPACE.provider,
                 "gpt-6.2-astra",
                 date(2026, 11, 17),
+                Decimal("8.00"),
+                Decimal("40.00"),
+                Decimal("0.40"),
+                Decimal("10.00"),
+                max_priced_input_tokens=272_000,
+                long_context_multipliers=(Decimal(2), Decimal("1.5")),
+                web_search=_OPENAI_SEARCH,
+            ),
+            # Checked 2026-12-16 (official model page): 6.2's rates and long-context
+            # rule, from its 2026-12-11 release.
+            ProviderPrice(
+                PERSISTENT_WORKSPACE.provider,
+                "gpt-6.3-astra",
+                date(2026, 12, 11),
                 Decimal("8.00"),
                 Decimal("40.00"),
                 Decimal("0.40"),

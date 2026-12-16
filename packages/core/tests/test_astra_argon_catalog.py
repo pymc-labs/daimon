@@ -1,4 +1,4 @@
-"""gpt-6-astra, the GPT-6.2 models and the Gemini opt-in models: priced agent model picks."""
+"""gpt-6-astra, the GPT-6.2 and later models and the Gemini opt-in models: priced agent model picks."""
 
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -35,23 +35,24 @@ def test_astra_has_a_dated_verified_price_row() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "rates"),
+    ("model", "rates", "released"),
     [
-        ("gpt-6.2-astra", ("8.00", "40.00", "0.40", "10.00")),
-        ("gpt-6.2-sol", ("2.00", "10.00", "0.10", "2.50")),
+        ("gpt-6.2-astra", ("8.00", "40.00", "0.40", "10.00"), date(2026, 11, 17)),
+        ("gpt-6.2-sol", ("2.00", "10.00", "0.10", "2.50"), date(2026, 11, 17)),
+        ("gpt-6.3-astra", ("8.00", "40.00", "0.40", "10.00"), date(2026, 12, 11)),
     ],
 )
-def test_gpt_6_2_models_have_dated_sourced_rows_with_astras_long_context_rule(
-    model: str, rates: tuple[str, ...]
+def test_gpt_6_2_and_later_models_have_dated_sourced_rows_with_astras_long_context_rule(
+    model: str, rates: tuple[str, ...], released: date
 ) -> None:
-    """Each row is its model page's rates from 2026-11-17, with Astra's rule above 272k
+    """Each row is its model page's rates from its release, with Astra's rule above 272k
     input tokens and web search price, and the native host runs the model."""
     rows = provider_prices(PERSISTENT_WORKSPACE.profile_id)
     price, astra_row = rows[("openai", model)], rows[("openai", ASTRA)]
     assert (price.input, price.output, price.cache_read, price.cache_write) == tuple(
         map(Decimal, rates)
     ), f"{model}: input, output, cached input, cache write"
-    assert price.checked_on == date(2026, 11, 17), "dated from the day it was checked"
+    assert price.checked_on == released, "dated from the model's release"
     assert (price.max_priced_input_tokens, price.long_context_multipliers) == (
         astra_row.max_priced_input_tokens,
         astra_row.long_context_multipliers,

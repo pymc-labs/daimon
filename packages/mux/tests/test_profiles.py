@@ -428,8 +428,9 @@ def test_selectable_models_list_the_default_first_and_never_pro() -> None:
         "gpt-6-luna",
         "gpt-6-astra",
         "gpt-6.2-astra",
+        "gpt-6.3-astra",
         "gpt-6.2-sol",
-    ), "Luna stays the default; both Astras and Sol are allowed"
+    ), "Luna stays the default; every Astra and Sol are allowed"
     assert not any("pro" in model for model in selectable_models("gemini"))
 
 
