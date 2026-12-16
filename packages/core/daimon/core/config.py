@@ -3206,6 +3206,9 @@ class WorkflowsSettings(BaseModel):
     code_io_max_bytes: int = Field(
         default=4 << 20, gt=0, description="Largest inputs or result a workflow code step takes."
     )
+    run_output_max_bytes: int = Field(
+        default=64 << 20, gt=0, description="Most bytes of step results one workflow run holds."
+    )
 
 
 class MonitoringSettings(BaseModel):

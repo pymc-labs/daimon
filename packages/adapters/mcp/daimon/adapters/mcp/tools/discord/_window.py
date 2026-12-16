@@ -23,11 +23,10 @@ from daimon.adapters.mcp.tools.discord._client import (
 from daimon.adapters.mcp.tools.discord._visibility import (
     _bot_read_error,  # pyright: ignore[reportPrivateUsage]
     _check_history_permission,  # pyright: ignore[reportPrivateUsage]
-    _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _history_allowed,  # pyright: ignore[reportPrivateUsage]
-    is_public_thread,
 )
+from daimon.core.own_tools import RETRY_HINT
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel
 
@@ -35,6 +34,8 @@ MAX_CHANNELS: Final = 20
 MAX_MESSAGES: Final = 5000
 MAX_BYTES: Final = 4 << 20
 NO_INTENT: Final = "Daimon's bot has no message content access, so it can't read a window."
+#: A private thread is never read: a window holds what its channels' readers all see.
+_PUBLIC_THREADS: Final = (discord.ChannelType.public_thread, discord.ChannelType.news_thread)
 TOO_MUCH: Final = (
     f"The window holds over {MAX_MESSAGES} messages or {MAX_BYTES >> 20} MiB. Read a shorter one."
 )
@@ -96,18 +97,18 @@ def _row(m: discord.Message, parent: str | None) -> WindowMessage:
 async def walk_window(
     parents: Sequence[Any],
     active: Callable[[], Awaitable[Sequence[Any]]],
-    may_read: Callable[[Any], Awaitable[bool]],
+    may_read: Callable[[Any], bool],
     *,
     since: datetime,
     until: datetime,
     exclude: frozenset[str],
     threads: bool,
 ) -> Window:
-    """Every message in `parents` and, with `threads`, their threads that `may_read` allows,
-    in `[since, until)`, oldest first. Active threads are listed before and after the
-    archive walk, so one archived meanwhile is not missed. Any failed page raises: there is
-    no partial window."""
-    ids = {str(p.id) for p in parents}
+    """Every message in `parents` and, with `threads`, their public threads that `may_read`
+    allows, in `[since, until)`, oldest first. An excluded channel's threads are left out too.
+    Active threads are listed before and after the archive walk, so one archived meanwhile is
+    not missed. Any failed page raises: there is no partial window."""
+    ids = {str(p.id) for p in parents if str(p.id) not in exclude}
     found: dict[str, Any] = {}
     if threads:
         for t in await active():
@@ -126,8 +127,9 @@ async def walk_window(
         for i, t in found.items()
         if str(t.parent_id) in ids
         and i not in exclude
+        and t.type in _PUBLIC_THREADS
         and discord.utils.snowflake_time(t.id) < until
-        and await may_read(t)
+        and may_read(t)
     ]
     messages: list[WindowMessage] = []
     size = 0
@@ -147,6 +149,22 @@ async def walk_window(
         channels=[WindowChannel(id=str(p.id), name=p.name) for p in parents],
         threads=[WindowThread(id=str(t.id), parent=str(t.parent_id), name=t.name) for t in kept],
         messages=messages,
+    )
+
+
+def thread_allowed(
+    thread: Any,  # noqa: ANN401 - a discord.Thread
+    parents: Sequence[Any],
+    member: discord.Member,
+    read_policy: ChannelReadPolicy,
+) -> bool:
+    """A public thread whose parent the caller may read, as the read policy allows."""
+    parent = next(p for p in parents if p.id == thread.parent_id)
+    return thread.type in _PUBLIC_THREADS and read_policy.allows(
+        str(thread.id),
+        str(parent.id),
+        caller_checked=_history_allowed(parent, member),
+        public_thread=True,
     )
 
 
@@ -171,8 +189,8 @@ async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]
     threads: bool,
     read_policy: ChannelReadPolicy,
 ) -> Window:
-    """`walk_window` as the caller: each channel needs their View and History, a private
-    thread their membership, and the bot's own read; the bot needs message content."""
+    """`walk_window` as the caller: each channel needs their View and History and the bot's
+    own read; the bot needs message content."""
     start, end = _when(since, "since"), _when(until, "until")
     if not 0 < len(channels) <= MAX_CHANNELS:
         raise ToolError(f"Name 1 to {MAX_CHANNELS} channels")
@@ -197,25 +215,11 @@ async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]
             _check_history_permission(channel, member)
             parents.append(channel)
 
-        async def may_read(t: discord.Thread) -> bool:
-            parent = next(p for p in parents if p.id == t.parent_id)
-            if t.type is discord.ChannelType.private_thread:
-                try:
-                    await _check_thread_view(c, t, member, user)
-                except ToolError:
-                    return False
-            return read_policy.allows(
-                str(t.id),
-                str(parent.id),
-                caller_checked=_history_allowed(parent, member),
-                public_thread=is_public_thread(t),
-            )
-
         try:
             window = await walk_window(
                 parents,
                 guild.active_threads,
-                may_read,
+                lambda t: thread_allowed(t, parents, member, read_policy),
                 since=start,
                 until=end,
                 exclude=frozenset(exclude),
@@ -224,6 +228,6 @@ async def _read_window_impl(  # pyright: ignore[reportUnusedFunction]
         except discord.Forbidden as exc:
             raise _bot_read_error(channels[0]) from exc
         except discord.HTTPException as exc:
-            raise ToolError("Discord failed a page of the window. Try again.") from exc
+            raise ToolError(f"Discord failed a page of the window. {RETRY_HINT}") from exc
         await read_policy.record_reach(runtime)
     return window

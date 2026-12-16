@@ -2042,6 +2042,9 @@ def _check_spec(spec: Spec, report: _Report) -> None:
         report.error("sealed_label", "A sealed workflow's runs have no label or card")
     if spec.sealed and any(isinstance(t, CallTrigger) for t in spec.triggers or []):
         report.error("sealed_call", "Another workflow can't call a sealed one")
+    if spec.sealed and any(isinstance(n, FinishNode) and n.state for n in spec.nodes.values()):
+        # Saved state shows to every viewer, and outlives the runs that wrote it.
+        report.error("sealed_state", "A sealed workflow saves no state")
     if spec.retention_days is not None and not spec.sealed:
         report.error("retention_unsealed", "Only a sealed workflow keeps runs for its own time")
     if any(expressions_in(x) for x in spec.destinations or []):

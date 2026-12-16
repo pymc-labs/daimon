@@ -156,22 +156,34 @@ again whenever its reason or a step it lets write changes.
 ## Code step data
 
 A code step's inputs and result hold up to 4 MiB each, set by
-`DAIMON_WORKFLOWS__CODE_IO_MAX_BYTES`.
+`DAIMON_WORKFLOWS__CODE_IO_MAX_BYTES`. A run's step results hold up to 64 MiB in all, set
+by `DAIMON_WORKFLOWS__RUN_OUTPUT_MAX_BYTES`; a step past it fails.
 
 ## Read a chat window
 
 An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run is for.
-It returns every message in up to 20 `channels`, and their threads unless `threads: false`,
-from `since` up to but not including `until`, oldest first. `exclude` leaves out channels or
+No chat agent sees this tool. It returns every message in up to 20 `channels`, and their
+public threads unless `threads: false`, from `since` up to but not including `until`, oldest
+first. Private threads are never read. `exclude` leaves out threads, or channels with their
 threads. Over 5,000 messages or 4 MiB, or without the bot's message content access, it fails
 and returns nothing. Its result is outside input.
 
+A workflow with such an Action publishes only where `DAIMON_MCP__PUBLIC_URL` and
+`DAIMON_MCP__JWT_SECRET` are set.
+
 ## Sealed workflows
 
-A private workflow with `sealed: true` shows its runs' inputs, outputs and messages only to
-its owner. Others see each step's status, timings and error class. A sealed workflow has no
-`label` or `card`, and no workflow can call it. Its `retention_days` keeps finished runs for
-fewer days than the deployment does, at least 1. A seal needs an admin's approval.
+A private workflow with `sealed: true` runs only as its owner, and only its owner publishes
+it. A run's inputs, outputs and messages show only to the person it ran as, so a later owner
+sees none of them. Others see each step's status, timings and error class. Only that person
+can rerun or fork a sealed run.
+
+A sealed workflow stays private, has no `label`, `card` or saved `state`, and no workflow can
+call it. Its `retention_days` keeps finished runs for fewer days than the deployment does, at
+least 1. A seal needs an admin's approval.
+
+`daimon workflows show-run <run> --tenant <id> --outputs` prints each step's input and output
+as JSON, as the web view shows them to the reader.
 
 ## Board and calendar
 

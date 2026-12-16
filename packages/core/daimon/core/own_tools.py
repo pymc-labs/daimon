@@ -15,6 +15,7 @@ from typing import Final, Literal
 
 __all__ = [
     "ACTION_STEP_TOOLS",
+    "RETRY_HINT",
     "NEW_OWN_TOOLS",
     "PUBLISHED_PARTS",
     "candidate_old_names",
@@ -69,6 +70,8 @@ LEAD_INTAKE_STEP_TOOLS: Final[frozenset[str]] = frozenset(
 
 #: Daimon's own tools a workflow's Action step may call as its run-as person, and what each
 #: does. Any other own tool refuses at publish and at the server.
+#: How an own tool's error text ends when a retry may get past it.
+RETRY_HINT: Final = "Try again."
 ACTION_STEP_TOOLS: Final[Mapping[str, Literal["read", "write"]]] = MappingProxyType(
     {"read_window": "read"}
 )
@@ -104,16 +107,23 @@ def hidden_own_tools(
 
 
 def hidden_for_set(
-    new_set: bool, *, in_routine_run: bool, in_workflow_step: bool = False
+    new_set: bool,
+    *,
+    in_routine_run: bool,
+    in_workflow_step: bool = False,
+    action_step: bool = False,
 ) -> frozenset[str]:
-    """`hidden_own_tools` for a caller whose set is already known."""
+    """`hidden_own_tools` for a caller whose set is already known. Only an Action step's
+    credential sees `ACTION_STEP_TOOLS`."""
     if not new_set:
         hidden = NEW_OWN_TOOLS
     elif in_routine_run:
         hidden = REPLACED_OWN_TOOLS
     else:
         hidden = REPLACED_OWN_TOOLS | ROUTINE_RUN_TOOLS
-    return hidden if in_workflow_step else hidden | LEAD_INTAKE_STEP_TOOLS
+    if not in_workflow_step:
+        hidden |= LEAD_INTAKE_STEP_TOOLS
+    return hidden if action_step else hidden | ACTION_STEP_TOOLS.keys()
 
 
 def replacement_of(tool_name: str) -> str | None:

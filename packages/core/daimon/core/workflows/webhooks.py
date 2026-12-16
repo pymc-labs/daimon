@@ -82,6 +82,7 @@ REASON_WORDS: Final = {
     "no_match": "The message did not match",
     "held": "Held for a newer delivery",
     "spend_cap": "The trigger's daily spend limit was reached",
+    "sealed": "A sealed workflow runs only as its owner",
 }
 
 

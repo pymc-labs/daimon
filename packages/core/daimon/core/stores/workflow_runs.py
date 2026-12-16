@@ -29,7 +29,7 @@ from daimon.core._models import (
 from daimon.core.stores.file_uploads import delete_run_uploads
 from daimon.core.workflows.engine import ACTIVE, ErrorClass, StepStatus
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import and_, delete, func, literal, or_, select, true, update
+from sqlalchemy import Text, and_, case, cast, delete, func, literal, or_, select, true, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -402,6 +402,16 @@ async def work_of_session(
         )
     ).first()
     return None if row is None else (row[0], row[1], row[2])
+
+
+async def output_bytes(session: AsyncSession, run_id: uuid.UUID) -> int:
+    """The size of every result the run's steps and items hold, as JSON text."""
+    total = await session.scalar(
+        select(
+            func.coalesce(func.sum(func.octet_length(cast(WorkflowStep.output, Text))), 0)
+        ).where(WorkflowStep.run_id == run_id)
+    )
+    return int(total or 0)
 
 
 async def list_steps(session: AsyncSession, run_id: uuid.UUID) -> list[StepRow]:
@@ -1173,11 +1183,17 @@ async def over_budget_runs(session: AsyncSession, *, limit: int) -> list[uuid.UU
 async def finished_runs_before(
     session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime, days: int, limit: int
 ) -> list[uuid.UUID]:
-    """Finished runs older than `days`, or than their version's own shorter `retention_days`."""
-    # LEAST skips a NULL: a version without its own keeps the workspace's.
-    kept = func.make_interval(
-        0, 0, 0, func.least(WorkflowVersion.spec["retention_days"].as_integer(), days)
+    """Finished runs older than `days`, or than their spec's own shorter `retention_days`: a
+    test run's own draft, else its version's."""
+    own = case(
+        (
+            WorkflowRun.mode == "test",
+            WorkflowRun.test_options[("spec", "retention_days")].as_integer(),
+        ),
+        else_=WorkflowVersion.spec["retention_days"].as_integer(),
     )
+    # LEAST skips a NULL: a spec without its own keeps the workspace's.
+    kept = func.make_interval(0, 0, 0, func.least(own, days))
     rows = await session.scalars(
         select(WorkflowRun.id)
         .outerjoin(

@@ -56,6 +56,7 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from mux.contracts.config import BackendConfig
 from mux.profiles import selectable_models
+from pydantic import SecretStr
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
@@ -806,6 +807,30 @@ async def test_an_action_is_checked_against_its_server_listing(
     refuse = True
     checked = await service.validate(env, world.workflow_id, draft.spec)
     assert ("s", "no_sign_in") in {(p.node, p.code) for p in checked.warnings}, checked
+
+
+async def test_a_sealed_or_own_tool_spec_publishes_only_where_it_can_run(
+    db_session: AsyncSession,
+) -> None:
+    window = {"channels": ["111"], "since": "2026-01-01T00:00:00Z", "until": "2026-01-02T00:00:00Z"}
+    read = {"kind": "action", "tool": "daimon-mcp/read_window", "args": window, "next": "done"}
+    nodes = {"a": read, "done": {"kind": "finish"}}
+    sealed = {"sealed": True, "visibility": "private"}
+    world = await make_world(db_session, nodes, "a", home="111", spec_fields=sealed)
+
+    async def codes(env: Env) -> list[str]:
+        draft = await service.get_draft(env, world.workflow_id)
+        return [p.code for p in (await service.validate(env, world.workflow_id, draft.spec)).errors]
+
+    owner = _env(world)
+    assert "own_tools_unserved" in await codes(owner), "no own server, no own-tool step"
+    mcp = world.settings.mcp.model_copy(
+        update={"public_url": "https://daimon.example.com/mcp", "jwt_secret": SecretStr("k" * 32)}
+    )
+    served = replace(owner, settings=world.settings.model_copy(update={"mcp": mcp}))
+    assert not {"own_tools_unserved", "sealed"} & set(await codes(served))
+    admin = replace(served, who=Who(world.tenant_id, uuid.uuid4(), admin=True))
+    assert "sealed" in await codes(admin), "a sealed workflow runs as its owner, so they publish"
 
 
 def _env(world: World, agents: AgentLister | None = None, settings: Settings | None = None) -> Env:
