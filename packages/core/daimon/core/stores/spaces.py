@@ -246,7 +246,8 @@ class RuleRow:
     """A tool rule; with `channel_id`, one that holds in that room only. A cleared rule
     (`rule` None) is kept: it still hides the same tool's rule under its old name."""
 
-    space_id: uuid.UUID
+    space_id: uuid.UUID | None
+    """None: an agent's own rule that no Space holds yet (`rule_rows`)."""
     tool_key: str
     server_url: str
     channel_id: str | None
@@ -342,19 +343,7 @@ async def space_rows(
         if person is not None
         else ()
     )
-    rules = await session.execute(
-        select(
-            AgentToolRuleRecord.space_id,
-            AgentToolRuleRecord.tool_key,
-            AgentToolRuleRecord.server_url,
-            AgentToolRuleRecord.channel_id,
-            AgentToolRuleRecord.rule,
-            AgentToolRuleRecord.scope,
-        ).where(
-            AgentToolRuleRecord.tenant_id == tenant_id,
-            AgentToolRuleRecord.space_id.in_(list(rules_from)),
-        )
-    )
+    rules = await rule_rows(session, tenant_id=tenant_id, spaces=rules_from)
     grants = await session.execute(
         select(
             AgentGitHubGrant.space_id,
@@ -392,18 +381,7 @@ async def space_rows(
             for r in own
             if r.space_id is not None and r.account_id is not None
         ),
-        rules=tuple(
-            RuleRow(
-                r.space_id,
-                r.tool_key,
-                r.server_url,
-                r.channel_id,
-                cast("RuleValue | None", r.rule),
-                cast("RuleScope", r.scope),
-            )
-            for r in rules
-            if r.space_id is not None
-        ),
+        rules=rules,
         grants=tuple(
             GrantRow(
                 r.space_id, r.repo_id, r.baseline_access, r.ceiling_access, r.shared_across_spaces
@@ -411,6 +389,47 @@ async def space_rows(
             for r in grants
             if r.space_id is not None
         ),
+    )
+
+
+async def rule_rows(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    spaces: Collection[uuid.UUID],
+    agent: str | None = None,
+) -> tuple[RuleRow, ...]:
+    """Every tool rule of `spaces`, cleared ones included, and with `agent` (the provider's
+    agent id) that agent's own rules that no Space holds yet."""
+    held = AgentToolRuleRecord.space_id.in_(list(spaces))
+    rows = await session.execute(
+        select(
+            AgentToolRuleRecord.space_id,
+            AgentToolRuleRecord.tool_key,
+            AgentToolRuleRecord.server_url,
+            AgentToolRuleRecord.channel_id,
+            AgentToolRuleRecord.rule,
+            AgentToolRuleRecord.scope,
+        ).where(
+            AgentToolRuleRecord.tenant_id == tenant_id,
+            held
+            if agent is None
+            else or_(
+                held,
+                and_(AgentToolRuleRecord.space_id.is_(None), AgentToolRuleRecord.agent_id == agent),
+            ),
+        )
+    )
+    return tuple(
+        RuleRow(
+            r.space_id,
+            r.tool_key,
+            r.server_url,
+            r.channel_id,
+            cast("RuleValue | None", r.rule),
+            cast("RuleScope", r.scope),
+        )
+        for r in rows
     )
 
 

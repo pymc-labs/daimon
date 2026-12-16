@@ -3,15 +3,15 @@
 A tool never reads a room or a person from its arguments. The MCP server builds a
 `CallPlace` from the caller's credential and the turn record Daimon wrote for it
 (`daimon.adapters.mcp.tools._call_place.call_place`), and every reader by place takes it
-from there: the Spaces decision (`daimon.core.place_audience`) and the key home
+from there: the Spaces decision (`daimon.core.place_decision`) and the key home
 (`daimon.core.key_home`), which it satisfies as a `KeyAsk`.
 
 It holds only the verified facts: who, on which chat app, which room and thread, whether
 the thread is public, whether the credential is held to a room, and whether the place is
 the person's own or unknown. A call Daimon cannot place is `unknown`, never a private
 place: no person, no room, and no room or key opens for it. Which Spaces it reaches is
-not here: `daimon.core.place_audience.decide_place` returns the Spaces decision for it,
-and the Spaces build's `space_access.Place` is built from a `CallPlace` and that decision.
+not here: `daimon.core.place_decision.decide_operation` decides it. A `CallPlace` is a
+value: it grants nothing by being made.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ Entry = Literal["turn", "routine", "handle", "unknown"]
 _OWN: Final = frozenset({"dm", "web", "personal"})
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CallPlace:
     """A verified call's place and person. Satisfies `key_home.KeyAsk`."""
 

@@ -41,7 +41,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Final, Literal
 
-from daimon.core.access_policy import tells_people_apart
+from daimon.core.access_policy import TenantAccessPolicy, tells_people_apart
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.spaces import OPEN_WORKSPACE, WORKSPACE, Audience
 from daimon.core.stores import spaces as space_store
@@ -50,7 +50,7 @@ from daimon.core.stores.agent_tool_rules import (
     _NEW_KEY,  # pyright: ignore[reportPrivateUsage]
     _OLD_KEY,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core.stores.spaces import GrantRow, KeyRow, RuleRow, SignInRow, SpaceRows
+from daimon.core.stores.spaces import GrantRow, KeyRow, RuleRow, SignInRow, SpaceIds, SpaceRows
 from daimon.core.tool_safety import ResolvedAgentToolRule, stricter_agent_tool_rule
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -313,19 +313,21 @@ def resolve_tool_rule(
     """The strictest rule in reach for one tool call, or None for the tool's default.
 
     A renamed tool's rule under its old key stands until the same Space and room has a row,
-    set or cleared, under the new key, as `daimon.core.stores.agent_tool_rules` reads them."""
+    set or cleared, under the new key, as `daimon.core.stores.agent_tool_rules` reads them.
+    A row no Space holds yet (the calling agent's own, which the caller reads for that agent
+    alone: `stores.spaces.rule_rows`) holds wherever its room does, and only a deny or an ask
+    of it, as a narrowing Space's."""
     visible = visible_spaces(place, spaces)
     names = {tool_key, *([_OLD_KEY[tool_key]] if tool_key in _OLD_KEY else [])}
-    narrowing = isinstance(place.room, NoRoom) or place.outside_room
-    narrowers = _narrowers(spaces) if narrowing else frozenset[uuid.UUID]()
-    # Every row of a Space that may speak here, cleared and allowing ones included, so that
-    # a row under a renamed tool's new key hides its old key before anything is dropped.
+    sources = rule_sources(place, spaces)
+    # Every row that may speak here, cleared and allowing ones included, so that a row under
+    # a renamed tool's new key hides its old key before anything is dropped.
     rows = [
         r
         for r in rules
         if r.tool_key in names
         and (r.channel_id is None or r.channel_id == visible.room)
-        and (r.space_id in visible.order or r.space_id in narrowers)
+        and (r.space_id is None or r.space_id in sources)
     ]
     held = {(r.space_id, r.channel_id, r.tool_key) for r in rows}
     found: ResolvedAgentToolRule | None = None
@@ -341,6 +343,19 @@ def resolve_tool_rule(
             found, ResolvedAgentToolRule(rule=r.rule, scope=r.rule_scope)
         )
     return found
+
+
+def current_tool_key(tool_key: str) -> str:
+    """The key a tool goes by now: a renamed tool's new key for its old one."""
+    return _NEW_KEY.get(tool_key, tool_key)
+
+
+def rule_sources(place: Place, spaces: Spaces) -> tuple[uuid.UUID, ...]:
+    """The Spaces whose tool rules may speak at `place`, first one first: those in reach and,
+    with no room or outside every Space, those whose deny and ask rules hold anyway."""
+    narrowing = isinstance(place.room, NoRoom) or place.outside_room
+    found = [*visible_spaces(place, spaces).order, *(_narrowers(spaces) if narrowing else ())]
+    return tuple(dict.fromkeys(found))
 
 
 def _narrowers(spaces: Spaces) -> frozenset[uuid.UUID]:
@@ -408,7 +423,11 @@ async def load_spaces(session: AsyncSession, tenant_id: uuid.UUID) -> Spaces:
     named, the workspace is open again."""
     ids = await space_store.space_ids(session, tenant_id=tenant_id)
     policy = await load_access_policy(session, tenant_id=tenant_id)
-    on = await spaces_on(session, tenant_id)
+    return spaces_from(ids, policy, on=await spaces_on(session, tenant_id))
+
+
+def spaces_from(ids: SpaceIds, policy: TenantAccessPolicy, *, on: bool) -> Spaces:
+    """`load_spaces` on what it read: the Space ids, the policy and whether the switch is On."""
     named = {n: i for n, i in ids.named.items() if n in policy.spaces} if on else {}
     gone = frozenset(ids.named.values()) - frozenset(named.values())
     return Spaces(
@@ -442,7 +461,6 @@ async def resolve_place(session: AsyncSession, place: Place) -> Access:
         place = replace(place, standing=Standing((WORKSPACE,), OPEN_WORKSPACE))
     visible = visible_spaces(place, spaces)
     workspace = list(_just(spaces.workspace))
-    narrowing = isinstance(place.room, NoRoom) or place.outside_room
     rows = await space_store.space_rows(
         session,
         tenant_id=place.tenant_id,
@@ -452,7 +470,7 @@ async def resolve_place(session: AsyncSession, place: Place) -> Access:
         sign_ins_from=dict.fromkeys(
             [*visible.order, *(workspace if isinstance(place.room, NoRoom) else ())]
         ),
-        rules_from=dict.fromkeys([*visible.order, *(_narrowers(spaces) if narrowing else ())]),
+        rules_from=rule_sources(place, spaces),
     )
     return Access(
         place=place,
@@ -491,6 +509,7 @@ __all__ = [
     "Spaces",
     "Standing",
     "Visible",
+    "current_tool_key",
     "load_spaces",
     "normalize_channel_id",
     "parent_room",
@@ -499,5 +518,7 @@ __all__ = [
     "resolve_repo_grants",
     "resolve_tool_rule",
     "rule_for",
+    "rule_sources",
+    "spaces_from",
     "visible_spaces",
 ]
