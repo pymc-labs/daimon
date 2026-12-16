@@ -1251,6 +1251,8 @@ class McpTokenRow(BaseModel):
     client: str | None = None
     # The jti of the first token of this operator token's renewal family, when it was renewed.
     renewal_root: uuid.UUID | None = None
+    # The eval item the credential answers for; None outside evals.
+    eval_item_id: uuid.UUID | None = None
 
 
 class CodingKeyClaimRow(BaseModel):

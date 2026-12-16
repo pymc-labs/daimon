@@ -25,7 +25,6 @@ import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import error_blocks
 from daimon.adapters.slack.interactions import resolve_web_client
-from daimon.adapters.slack.mrkdwn import escape_mrkdwn_preserving_mentions, notification_text
 from daimon.adapters.slack.output_delivery import SLACK_MAX_BYTES_PER_FILE, build_output_poster
 from daimon.adapters.slack.routine_delivery import destination_refusal
 from daimon.adapters.slack.runtime import SlackRuntime
@@ -40,6 +39,7 @@ from daimon.core.delivery import (
 )
 from daimon.core.routine_delivery import DeliveryTarget, resolve_post_identity
 from daimon.core.routine_files import deliver_routine_files
+from daimon.core.slack_mrkdwn import escape_mrkdwn_preserving_mentions, notification_text
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.workflows import asks

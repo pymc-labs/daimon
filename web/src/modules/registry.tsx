@@ -5,12 +5,13 @@ import { artifacts } from "./artifacts"
 import { channels } from "./channels"
 import { chat } from "./chat"
 import { credits } from "./credits"
+import { evals } from "./evals"
 import { integrations } from "./integrations"
 import { routines } from "./routines"
 import { workflows } from "./workflows"
 import type { ModuleDef, NavItem } from "./types"
 
-export const MODULES: ModuleDef[] = [chat, agents, channels, routines, workflows, artifacts, credits, integrations, admin]
+export const MODULES: ModuleDef[] = [chat, agents, channels, routines, workflows, artifacts, evals, credits, integrations, admin]
 
 const allowed = (me: Me, cap?: Capability) => !cap || me.capabilities.includes(cap)
 const usable = (me: Me, n: NavItem) => allowed(me, n.cap) && (n.show?.(me) ?? true)

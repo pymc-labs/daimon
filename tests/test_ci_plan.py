@@ -142,6 +142,7 @@ def test_test_helpers_run_every_pytest_job() -> None:
         "web",
         "docker-build",
         "harness-image",
+        "eval-sandbox-image",
         "migration-upgrade",
     }
 
@@ -496,6 +497,9 @@ def test_deploy_yml_inline_full_plan_matches() -> None:
         (["packages/core/daimon/core/x.py"], {
             "migrate": "false", "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
             "notebook_image": "false",
+        }),
+        (["packages/core/daimon/core/evals/sandbox/kubernetes.py"], {
+            "daimon_image": "true", "migrate": "false", "mcp": "false", "workers": "all",
         }),
         (["packages/core/alembic/versions/0100_x.py"], {
             "migrate": "true", "mcp": "true", "workers": "all", "smoke": "true",

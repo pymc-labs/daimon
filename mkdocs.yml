@@ -43,6 +43,8 @@ nav:
       - Lead intake: lead-intake.md
       - Away status: away.md
       - Ask a person: support.md
+      - Evals: evals.md
+      - Eval runs: eval-runs.md
   - Concepts:
       - How Daimon works: how-daimon-works.md
       - Architecture: architecture.md

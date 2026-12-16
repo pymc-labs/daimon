@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 from daimon.adapters.web.cookies import new_session_token, token_sha256
+from daimon.core.features.service import set_workspace_feature
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import tenants as tenants_store
 from daimon.core.stores import web_identities as identities_store
@@ -100,6 +101,7 @@ async def test_me_has_the_shape_the_app_reads(
         "routines",
         "workflows",
         "artifacts",
+        "evals",
         "credits",
     ]
     assert me["capabilities"] == sorted(
@@ -115,6 +117,7 @@ async def test_me_has_the_shape_the_app_reads(
             "workflows.view",
             "workflows.run",
             "artifacts.view",
+            "evals.use",
             "credits.view_own",
         ]
     )
@@ -156,6 +159,7 @@ async def test_roles_are_read_from_grants_held_now(
                 "routines",
                 "workflows",
                 "artifacts",
+                "evals",
                 "credits",
                 "integrations",
                 "admin",
@@ -165,6 +169,27 @@ async def test_roles_are_read_from_grants_held_now(
             await db.execute(text("delete from workspace_admins"))
         token = await _sign_in_as(db_session_factory, owner)
         assert (await _get_me(client, token)).json()["role"] == "member"
+
+
+async def test_the_evals_pages_are_listed_unless_the_workspace_hides_them(
+    web_client: WebClientFactory,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Evals is a web module like the others: on by default, off by the workspace toggle."""
+    person = await make_web_person(db_session)
+    await db_session.commit()
+    token = await _sign_in_as(db_session_factory, person)
+    async with web_client(sessionmaker=db_session_factory, now=lambda: NOW) as client:
+        listed = (await _get_me(client, token)).json()["modules"]
+        assert "evals" in listed, f"evals is listed by default: {listed}"
+        async with db_session_factory() as db, db.begin():
+            await set_workspace_feature(
+                db, None, tenant_id=person.tenant_id, platform="web", key="web.evals",
+                value="off", account_id=person.account_id, surface="web",
+            )  # fmt: skip
+        hidden = (await _get_me(client, token)).json()["modules"]
+        assert "evals" not in hidden, f"the workspace toggle hides evals: {hidden}"
 
 
 async def test_no_session_is_401_and_a_forged_cookie_is_401(
