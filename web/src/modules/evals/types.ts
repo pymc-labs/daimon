@@ -107,7 +107,6 @@ export type BlindRun = { id: string; suite: { id: string; version: number }; arm
 /** What live targets may do: read-only tools only, or writes short of a confirm. */
 export type Safety = "read_only" | "draft_then_cancel"
 export type RunDraft = { suite: { id: string; version: number }; case_ids?: string[]; arm_ids: string[]; repeats: number; judge_ids: string[]; safety?: Safety }
-/** The estimate of a draft run, with the spend above which only the operator approves (an admin can approve up to it). */
 export type JudgeRequest = { id: string; kind: Judge["kind"]; models?: ModelChoice[]; aggregate: "majority" | "mean" | "all"; batch: boolean; approve_cap_usd?: number }
 export type JudgeOutcome = { estimate: Estimate; ran: boolean; scores: number; spent_usd: number; skipped: number; failed: number }
 export type ItemStatus = "pending" | "running" | "done" | "error" | "skipped" | "cancelled"
