@@ -22,6 +22,7 @@ from daimon.core.evals.draft import Completion
 from daimon.core.evals.format import (
     Arm,
     Case,
+    ContextProfile,
     JsonObject,
     LiveArm,
     Run,
@@ -348,7 +349,8 @@ async def test_suite_targets_when_saved_then_admins_name_connected_servers_and_s
 
     def draft(url: str = _URL) -> SuiteDraft:
         return SuiteDraft(id="live", name="Live", cases=pick,
-                          targets=[SuiteTarget(name="records", url=url)])  # fmt: skip
+                          targets=[SuiteTarget(name="records", url=url)],
+                          context_profiles=[ContextProfile(id="docs", files=[])])  # fmt: skip
 
     with pytest.raises(EvalForbidden, match="admin or an owner"):
         await evals.save_suite(member, draft())
@@ -360,6 +362,9 @@ async def test_suite_targets_when_saved_then_admins_name_connected_servers_and_s
     with pytest.raises(EvalForbidden):
         await evals.set_target_login(member, "live", "records", "alex", b"x")
     await evals.set_target_login(admin, "live", "records", "alex", b"cipher")
+    await evals._pin(member, "live", [])  # pyright: ignore[reportPrivateUsage]
+    pinned = await evals.suite(member, "live")
+    assert pinned.targets and pinned.context_profiles, "a new version keeps targets and profiles"
     logins = await evals.target_logins(member, "live")
     assert [x.model_dump() for x in logins] == [
         {"target": "records", "profile": "alex", "set": True}

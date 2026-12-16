@@ -839,7 +839,7 @@ class EvalService:
             SuiteDraft(
                 id=current.id, name=current.name, description=current.description,
                 tags=current.tags, tool_aliases=current.tool_aliases, defaults=current.defaults,
-                cases=picks,
+                targets=current.targets, context_profiles=current.context_profiles, cases=picks,
             ),
             new=False,
         )  # fmt: skip
