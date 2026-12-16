@@ -964,7 +964,11 @@ def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
                 call, path=HELD_PATH, channel=call.held, parent=None, public_thread=False, held=None
             ),
         )
-        if row.kind != "private" or (call.asker_discord or "") not in held.readers:
+        if row.kind != "private":
+            return _nothing("unknown", HELD_ELSEWHERE)
+        if held.place == "unknown":
+            return held  # the held room's facts are missing or stale: not known, not refused
+        if (call.asker_discord or "") not in held.readers:
             return _nothing("unknown", HELD_ELSEWHERE)
         return held
     if row.kind == "private":

@@ -333,6 +333,15 @@ def test_a_held_call_shows_only_in_the_own_place_of_someone_who_views_the_room()
     assert held == ask(TEAM, "bob", SMALL)
     assert decide(TEAM, Call(DM, "ben", None, held=SMALL)).reason == spaces.HELD_ELSEWHERE
     assert decide(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL)).reason == spaces.HELD_ELSEWHERE
+    # Facts that are stale or name no such room say nothing of who views it: not known for
+    # now, never refused as shown elsewhere.
+    stale = world(PEOPLE, ROOMS, TEAM_POLICY, fresh=False)
+    for facts, room, reason in (
+        (stale, SMALL, spaces.STALE),
+        (TEAM, "unseen", spaces.UNKNOWN_ROOM),
+    ):
+        got = decide(facts, Call(DM, "ben", None, held=room))
+        assert (got.place, got.reason) == ("unknown", reason), room
 
 
 def test_a_space_room_reads_rooms_its_viewers_read_whole_but_never_another_pinned_space() -> None:
