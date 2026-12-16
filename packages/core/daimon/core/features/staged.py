@@ -1,6 +1,6 @@
 """Whether a staged switch is On for a workspace: the one test every seam hook makes.
 
-A staged switch (`history_search`, `spaces`, `builtin_integrations`, `github_user_access`)
+A staged switch (`spaces`, `github_user_access`)
 goes Off, then Report only (`shadow`), then On. A hook that a later module fills changes
 what Daimon does only at On: Report only changes nothing people see, so it counts as Off
 here. Its tools are hidden and refused until On by the feature gate (`staged_tools`).
@@ -13,7 +13,7 @@ from typing import Final, Literal, get_args
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-StagedSwitch = Literal["history_search", "spaces", "builtin_integrations", "github_user_access"]
+StagedSwitch = Literal["spaces", "github_user_access"]
 STAGED_SWITCHES: Final[tuple[StagedSwitch, ...]] = get_args(StagedSwitch)
 
 

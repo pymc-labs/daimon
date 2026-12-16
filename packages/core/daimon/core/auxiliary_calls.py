@@ -23,7 +23,7 @@ from mux.drivers.anthropic import AnthropicCompletions
 from mux.profiles import PERSISTENT_WORKSPACE
 
 type AuxiliaryPurpose = Literal[
-    "thread_naming", "classifier", "owner_notice", "eval_draft", "eval_simulator", "eval_judge"
+    "thread_naming", "classifier", "owner_notice", "eval_simulator", "eval_judge"
 ]
 #: Builds a provider's side-call driver on its deployment key. The argument is the
 #: project the deployment names for that key (`DAIMON_CHANNEL_OPENAI_PROJECT`), or

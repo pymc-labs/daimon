@@ -32,7 +32,6 @@ REVIEW_SCHEMA: Final = "daimon.eval.review/1"
 Platform = Literal["discord", "slack", "teams", "web"]
 Backend = str
 """A model backend or `harness`; the schema lists the accepted names."""
-ScrubStatus = Literal["scrubbed", "partial", "unscrubbed"]
 Origin = Literal["recorded", "overlay", "simulated", "denied", "passthrough", "sandbox", "live"]
 CardKind = Literal[
     "confirmation", "posted", "credential_request", "host_call", "provider_action",
@@ -83,8 +82,6 @@ class BlobEntry(FormatModel):
     sha256: str
     size: int
     media_type: str
-    scrub: Literal["rebuilt", "redacted", "clean", "generated", "unscrubbed"]
-    needs_human_check: bool = False
 
 
 class SourceInfo(FormatModel):
@@ -123,12 +120,6 @@ class FileEntry(FormatModel):
     size: int
 
 
-class BundleScrub(FormatModel):
-    status: ScrubStatus
-    policy: str | None = None
-    unchecked_blobs: int | None = None
-
-
 class Signature(FormatModel):
     alg: Literal["ed25519"] = "ed25519"
     key_id: str
@@ -147,7 +138,6 @@ class Manifest(FormatModel):
     contents: BundleContents
     files: list[FileEntry]
     blobs: list[BlobEntry]
-    scrub: BundleScrub
     includes_identities: bool = False
     signature: Signature | None = None
     ext: JsonObject | None = None
@@ -256,14 +246,6 @@ class Fidelity(FormatModel):
     note: str | None = None
 
 
-class ScrubRecord(FormatModel):
-    status: ScrubStatus
-    policy: str | None = None
-    at: datetime | None = None
-    entities: int | None = None
-    human_checked: bool = False
-
-
 class ExpectationsBy(FormatModel):
     kind: Literal["model", "person", "agent"]
     who: PrincipalRef | None = None
@@ -279,7 +261,6 @@ class Provenance(FormatModel):
     recorded_at: datetime | None = None
     converter: Tool | None = None
     derived_from: list[str] | None = None
-    scrub: ScrubRecord | None = None
     expectations_by: list[ExpectationsBy] | None = None
 
 
@@ -806,8 +787,7 @@ class Limits(FormatModel):
 
 
 ReviewFlagReason = Literal[
-    "needs_human_check", "scrub_uncertain", "image_redacted", "file_rebuilt",
-    "expectations_unreviewed", "world_incomplete",
+    "image_redacted", "file_rebuilt", "expectations_unreviewed", "world_incomplete",
 ]  # fmt: skip
 
 

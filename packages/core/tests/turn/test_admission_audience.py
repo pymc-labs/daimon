@@ -728,14 +728,25 @@ async def _relay_agent_admit(
     tmp_path: Path,
     tenant: TenantRow,
     *,
-    names: tuple[str, ...] = ("grove",),
-    unscoped: frozenset[str] = frozenset({"grove"}),
+    names: tuple[str, ...] = ("old-records",),
+    unscoped: frozenset[str] = frozenset({"old-records"}),
+    toolsets: tuple[str, ...] = (),
 ):
+    allow = {"enabled": True, "permission_policy": {"type": "always_allow"}}
     router = resolved_agent_env_router(
         ma_agent(
             id="ag_1",
             name="daimon",
             tenant_id=tenant.id,
+            tools=[
+                {
+                    "type": "mcp_toolset",
+                    "mcp_server_name": n,
+                    "default_config": allow,
+                    "configs": [],
+                }
+                for n in toolsets
+            ],
             mcp_servers=[
                 *(
                     {"type": "url", "name": n, "url": f"{RELAY_APP}/mcp-identity/{n}"}
@@ -785,7 +796,7 @@ async def test_a_contained_room_hides_signed_identity_servers_and_keeps_room_mem
         )
 
     names = {server.name for server in admission.agent.mcp_servers}
-    assert ("grove" not in names) is hidden and "other" in names
+    assert ("old-records" not in names) is hidden and "other" in names
     if hidden:
         assert admission.hold == TurnHold("discord", ROOM, client=False), "plain, not a relay hold"
         assert not admission.relay_scoped
@@ -801,14 +812,19 @@ async def test_a_room_that_became_contained_loses_the_identity_servers_at_reauth
     tenant = await _seed_admittable_tenant(db_session, policy=None)
     await _mode(db_session, tenant, "on")
     await _facts(db_session, tenant, {ROOM: OPEN})
-    deps, admission = await _relay_agent_admit(db_session, db_session_factory, tmp_path, tenant)
-    assert "grove" in {s.name for s in admission.agent.mcp_servers}
+    deps, admission = await _relay_agent_admit(
+        db_session, db_session_factory, tmp_path, tenant, toolsets=("old-records",)
+    )
+    assert "old-records" in {s.name for s in admission.agent.mcp_servers}
+    assert "old-records" in {
+        t.mcp_server_name for t in admission.agent.tools if hasattr(t, "mcp_server_name")
+    }, "the open room's turn has the server's toolset"
 
     await _facts(db_session, tenant, {ROOM: CONTAINED})
     held = await reauthorize(deps, admission)
 
-    assert "grove" not in {s.name for s in held.agent.mcp_servers}
-    assert "grove" not in {
+    assert "old-records" not in {s.name for s in held.agent.mcp_servers}
+    assert "old-records" not in {
         t.mcp_server_name for t in held.agent.tools if hasattr(t, "mcp_server_name")
     }
 
@@ -862,7 +878,7 @@ async def test_an_outsider_asking_in_a_room_is_held_and_refused_every_private_su
         await _admit(db_session_factory, tmp_path, tenant, org=RequesterOrg.OUTSIDER, is_dm=True)
 
 
-_BOTH = {"names": ("grove", "tools"), "unscoped": frozenset({"tools"})}
+_BOTH = {"names": ("old-records", "tools"), "unscoped": frozenset({"tools"})}
 
 
 async def test_a_contained_room_strips_scoped_and_unscoped_identity_servers_alike(
@@ -881,7 +897,7 @@ async def test_a_contained_room_strips_scoped_and_unscoped_identity_servers_alik
     deps, open_admission = await _relay_agent_admit(
         db_session, db_session_factory, tmp_path, tenant, **_BOTH
     )
-    assert {s.name for s in open_admission.agent.mcp_servers} == {"grove", "tools", "other"}
+    assert {s.name for s in open_admission.agent.mcp_servers} == {"old-records", "tools", "other"}
     assert open_admission.relay_scoped, "the scoped server still holds an open room's turn"
 
     await _facts(db_session, tenant, {ROOM: CONTAINED})

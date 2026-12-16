@@ -88,8 +88,7 @@ async def test_pod_reaches_only_the_world(
     content = repo_bundle(tmp_path)
     tenant = await make_tenant(db_session, platform="web")
     sha = hashlib.sha256(content).hexdigest()
-    blob = BlobRow(sha256=sha, size=len(content), media_type="application/x-git-bundle",
-                   scrub="clean", needs_human_check=False)  # fmt: skip
+    blob = BlobRow(sha256=sha, size=len(content), media_type="application/x-git-bundle")
     await evals.put_blob(db_session, tenant_id=tenant.id, blob=blob, content=content)
     ping = {"http": {"method": "GET", "url": "https://api.example.com/v1/ping"}}
     case = eval_case({

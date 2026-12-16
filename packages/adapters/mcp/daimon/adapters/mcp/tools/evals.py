@@ -14,16 +14,11 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._card import require_card
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._dm_groups import slack_groups, slack_http, teams_groups
-from daimon.adapters.mcp.tools._eval_threads import thread_source
 from daimon.adapters.mcp.tools._file_handles import staged_uploads
-from daimon.adapters.mcp.tools.channels import (
-    _read_policy,  # pyright: ignore[reportPrivateUsage]
-)
 from daimon.adapters.mcp.tools.slack._client import slack_web_client
 from daimon.core.dm_access import member_roles, resolve_groups
 from daimon.core.evals.access import GroupLookup, Share, Subject, WorkspaceRole, platform_groups
 from daimon.core.evals.compare import Comparison
-from daimon.core.evals.draft import DraftEstimate
 from daimon.core.evals.format import Arm, Comment, Estimate, JsonObject, to_document
 from daimon.core.evals.review import (
     CommentDraft,
@@ -38,7 +33,6 @@ from daimon.core.evals.service import (
     CaseCheck,
     CaseRef,
     CaseSummary,
-    DedupeReport,
     EvalRefused,
     ExportRequest,
     ImportReport,
@@ -133,7 +127,7 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ctx: Context, suite_id: str, shares: list[Share]
     ) -> str:
         """Replace who an eval suite is shared with: people or groups, as viewer, reviewer or
-        editor. Only its owner or an admin can share; a suite that is not scrubbed cannot be."""
+        editor. Only its owner or an admin can share."""
         await _call(service.share(await actor(ctx), suite_id, shares))
         return "Shared."
 
@@ -163,42 +157,6 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def eval_case_validate(ctx: Context, case: JsonObject) -> CaseCheck:  # pyright: ignore[reportUnusedFunction]
         """Check an eval case against the format without saving it: problems and warnings."""
         return await _call(service.check_case(await actor(ctx), case))
-
-    @mcp.tool
-    async def eval_case_from_thread(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, suite_id: str, link: str, origin_context_id: str | None = None
-    ) -> list[CaseRef]:
-        """Make scrubbed eval cases from a thread you can read, given its link: one case per turn
-        the agent answered. People, places and secrets are replaced before anything is saved.
-        Threads under a sealed channel need origin_context_id, as read_thread does."""
-        auth = await _auth(ctx)
-        source = thread_source(runtime, auth, await _read_policy(runtime, auth, origin_context_id))
-        return await _call(
-            service.cases_from_thread(eval_subject(runtime, auth), source, link, suite_id)
-        )
-
-    @mcp.tool
-    async def eval_cases_draft_estimate(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, suite_id: str, case_ids: list[str]
-    ) -> DraftEstimate:
-        """Estimate what it costs to draft expectations for cases with a model. Drafting itself
-        needs a confirmation of the cost, given in the app or on the command line."""
-        result = await _call(
-            service.draft_expectations(
-                await actor(ctx), suite_id, case_ids, complete=None, confirm=False
-            )
-        )
-        return result.estimate
-
-    @mcp.tool
-    async def eval_cases_dedupe(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, suite_id: str, keep: int | None = None, threshold: float = 0.8
-    ) -> DedupeReport:
-        """Mark near-duplicate cases of a suite with a group. With `keep`, also drop all but that
-        many of each group from the suite's next version."""
-        return await _call(
-            service.dedupe(await actor(ctx), suite_id, threshold=threshold, keep=keep)
-        )
 
     @mcp.tool
     async def eval_arms_list(ctx: Context) -> list[JsonObject]:  # pyright: ignore[reportUnusedFunction]
@@ -323,13 +281,10 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool
     async def eval_bundle_import(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        file_handle: str,
-        accept_unscrubbed: bool = False,
+        ctx: Context, file_handle: str
     ) -> ImportReport:
-        """Import a bundle uploaded with create_file_upload_url. Only an owner or an admin
-        can accept one that is not scrubbed. Encrypted bundles are imported from the command
-        line."""
+        """Import a bundle uploaded with create_file_upload_url. Encrypted bundles are
+        imported from the command line."""
         auth = await _auth(ctx)
         [(_, data)] = await staged_uploads(
             [file_handle], session_factory=runtime.session_factory, tenant_id=auth.tenant_id
@@ -338,9 +293,5 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         async def chunks() -> AsyncIterator[bytes]:
             yield data
 
-        work = service.import_bundle(
-            eval_subject(runtime, auth),
-            chunks(),
-            accept_unscrubbed=accept_unscrubbed,
-        )
+        work = service.import_bundle(eval_subject(runtime, auth), chunks())
         return await _call(work)

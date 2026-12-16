@@ -17,7 +17,7 @@ from sqlalchemy import Text
 from sqlalchemy.dialects import postgresql
 
 revision: str = "0268_eval_world"
-down_revision: str | None = "0267_eval_scrub_entities"
+down_revision: str | None = "0267_evals_foundation"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

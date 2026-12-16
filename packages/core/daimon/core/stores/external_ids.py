@@ -184,16 +184,6 @@ async def get(session: AsyncSession, *, account_id: uuid.UUID, kind: str) -> Ext
     return None if row is None else _of(row)
 
 
-async def list_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> list[ExternalId]:
-    """Every tie of the account, by kind."""
-    rows = await session.scalars(
-        select(AccountExternalId)
-        .where(AccountExternalId.account_id == account_id)
-        .order_by(AccountExternalId.kind)
-    )
-    return [_of(row) for row in rows]
-
-
 async def accounts_with(
     session: AsyncSession, *, tenant_id: uuid.UUID, kind: str, value: str
 ) -> list[uuid.UUID]:

@@ -7,7 +7,6 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
-import pytest_asyncio
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import OPEN_ACCESS_POLICY, AgentRule, TenantAccessPolicy
 from daimon.core.authz import Place, Subject, build_subject
@@ -41,15 +40,6 @@ from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
-
-
-@pytest_asyncio.fixture
-async def committing_sessionmaker(
-    db_engine: AsyncEngine,
-    db_clean: None,
-) -> async_sessionmaker[AsyncSession]:
-    """Sessions on their own connection, so a refused change rolls back only itself."""
-    return async_sessionmaker(bind=db_engine, expire_on_commit=False)
 
 
 def _client(tenant_id: uuid.UUID, *names: str) -> AsyncAnthropic:
