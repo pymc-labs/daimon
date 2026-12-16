@@ -18,8 +18,8 @@ daimon evals runs cancel RUN_ID
 
 Runs are paid from the workspace's credits, under the person who starts them, and
 count against their allowance. Every run needs a spending cap. Amounts are what the
-workspace is billed, markup included. A run does not start once the credits or the
-allowance are used up.
+workspace is billed: model usage with markup, sandbox time at its set hourly rate. A run
+does not start once the credits or the allowance are used up.
 
 An item starts only while its estimate fits under the cap and
 money is left, so a run that reaches either stops early as `partial` and keeps the

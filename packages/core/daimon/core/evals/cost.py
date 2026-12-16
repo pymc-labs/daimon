@@ -1,5 +1,5 @@
 """What a run should cost (design section 16) and the cap the runner keeps to, in billed USD
-(`billing.markup` applied). Pure."""
+(`billing.markup` applied to model usage, not to sandbox time). Pure."""
 
 from __future__ import annotations
 
@@ -73,15 +73,16 @@ def estimate_run(
     markup: float = 1.0,
 ) -> Estimate:
     """The estimate of running `cases` on every live arm `repeats` times. `prior` holds, by
-    arm id, what earlier items of the same arm config cost on these cases, before markup."""
+    arm id, what earlier items of the same arm config cost on these cases, before markup.
+    Sandbox time is billed at `sandbox_rate_usd_per_hour`, without markup."""
     live = [a for a in arms if a.kind == "live" and a.live is not None]
     per_arm = len(cases) * repeats
     lines: list[tuple[EstimateLine, float, float]] = []
 
-    def add(line: EstimateLine, low: float, high: float) -> None:
-        expected = round(line.expected_usd * markup, 6)
-        lines.append((line.model_copy(update={"expected_usd": expected}), low * markup,
-                      high * markup))  # fmt: skip
+    def add(line: EstimateLine, low: float, high: float, factor: float = markup) -> None:
+        expected = round(line.expected_usd * factor, 6)
+        lines.append((line.model_copy(update={"expected_usd": expected}), low * factor,
+                      high * factor))  # fmt: skip
 
     for arm in live:
         assert arm.live is not None
@@ -111,7 +112,7 @@ def estimate_run(
     if live and sandbox_rate_usd_per_hour:
         mid = per_arm * len(live) * ITEM_MINUTES / 60 * sandbox_rate_usd_per_hour
         add(EstimateLine(category="sandbox", items=per_arm * len(live), expected_usd=mid,
-                         basis="default"), mid / 2, mid * 2)  # fmt: skip
+                         basis="default"), mid / 2, mid * 2, 1.0)  # fmt: skip
     return Estimate(
         low_usd=round(sum(low for _, low, _ in lines), 6),
         expected_usd=round(sum(line.expected_usd for line, _, _ in lines), 6),
