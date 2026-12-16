@@ -114,6 +114,7 @@ async def world(db_session_factory: async_sessionmaker[AsyncSession], monkeypatc
             crypto={"keys": [CRYPTO_KEY]},  # pyright: ignore[reportArgumentType]
             mcp={"public_url": "https://os.example/mcp"},  # pyright: ignore[reportArgumentType]
             artifact_pages=LIMITS,
+            features={"artifacts": "on"},
         ),
     )
     auth = auth_identity(

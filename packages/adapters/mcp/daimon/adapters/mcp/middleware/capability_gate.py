@@ -335,10 +335,10 @@ async def _refusal_for(
     except Exception:  # named boundary: an unreadable feature refuses the call
         log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
         return _UNREADABLE, DENIAL_REASON
-    if watch and any(hides_tools(place.get("artifacts")) for place in found):
-        return absent_refusal(tool), DENIAL_REASON
     if any(hides_tools(place.get(key)) for place in found):
         return _refusal(tool, key), DENIAL_REASON
+    if watch and any(hides_tools(place.get("artifacts")) for place in found):
+        return absent_refusal(tool), DENIAL_REASON
     return None
 
 

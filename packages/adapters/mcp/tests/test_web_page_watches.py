@@ -48,6 +48,7 @@ def _settings(**update: Any) -> Settings:
         database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
         web={"public_url": "https://pages.example"},  # pyright: ignore[reportArgumentType]
         crypto={"keys": [KEY]},  # pyright: ignore[reportArgumentType]
+        features={"artifacts": "on"},
     ).model_copy(update=update)
 
 

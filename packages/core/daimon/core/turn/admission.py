@@ -80,10 +80,10 @@ from daimon.core.channel_skills import (
     turn_platform_skills,
 )
 from daimon.core.config import env_admits
+from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import TurnError
-from daimon.core.features.deployment import in_workspace
 from daimon.core.features.model_input import (
     CHAT_KEYS,
     HIDING_KEYS,
@@ -101,7 +101,7 @@ from daimon.core.features.model_input import (
     builtins_of,
     turn_limit_minutes,
 )
-from daimon.core.features.registry import FEATURES, WORKSPACE_SKILLS
+from daimon.core.features.registry import FEATURES
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.session_identity import IDENTITY_KEYS, SessionIdentity
 from daimon.core.features.snapshot import (
@@ -2174,13 +2174,6 @@ async def _admit_gates(
         platform_skills: tuple[MaSkill, ...] = ()
         channel_skills: tuple[MaSkill, ...] = ()
     else:
-        # A capability's skill follows it to this place; a workspace without it reads nothing.
-        guided = tuple(
-            key
-            for key in dict.fromkeys(WORKSPACE_SKILLS.values())
-            if in_workspace(FEATURES[key], deps.settings, tenant_id)
-        )
-        here = FeaturePlace.of(tenant_id, platform, channel_id, thread_id, agent_id=agent.id)
         platform_skills = await turn_platform_skills(
             deps.anthropic,
             tenant_id=tenant_id,
@@ -2190,9 +2183,6 @@ async def _admit_gates(
             now=now,
             memory=deps.platform_skill_memory,
             cache=deps.resolver_cache,
-            extra=feature_skill_refs(
-                await place_features(deps, here, agent, guided) if guided else None
-            ),
         )
         channel_skills = (
             ()
@@ -2291,6 +2281,10 @@ async def _admit_gates(
         **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
     )
     result = replace(result, features=await features_at(result))
+    if not daimon_record:
+        result = await _with_feature_skills(
+            deps, result, tenant_id=tenant_id, platform=platform, now=now
+        )
     await require_tool_limits_hold(deps, result)
     if follow_generation is not None:
         # Admitted: this conversation follows its agent (M03), only if its slot is
@@ -3447,6 +3441,36 @@ _TURN_FEATURE_KEYS: Final = tuple(
         )
     )
 )
+
+
+async def _with_feature_skills(
+    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, platform: str, now: datetime
+) -> Admission:
+    """`admission` with the skill of each capability On where its turn runs, as a platform
+    skill (`feature_skill_refs`): read from the turn's own features, under the cap."""
+    refs = feature_skill_refs(admission.features)
+    revision = admission.backend_revision
+    if not refs or (revision is not None and revision.profile != MANAGED_AGENTS.profile_id):
+        return admission
+    held = {skill.skill_id for skill in admission.channel_skills}
+    room = AGENT_SKILL_CAP - len(admission.agent.skills) - len(held)
+    found = await turn_platform_skills(
+        deps.anthropic,
+        tenant_id=tenant_id,
+        platform=platform,
+        agent=admission.agent,
+        platform_skills={},
+        now=now,
+        memory=deps.platform_skill_memory,
+        cache=deps.resolver_cache,
+        extra=refs,
+    )
+    added = tuple(skill for skill in found if skill.skill_id not in held)[: max(0, room)]
+    return replace(
+        admission,
+        channel_skills=(*added, *admission.channel_skills),
+        platform_skill_ids=admission.platform_skill_ids | {skill.skill_id for skill in added},
+    )
 
 
 async def place_features(

@@ -32,12 +32,13 @@ COOKIE = "__Host-daimon_web"
 
 
 def page_settings() -> Settings:
-    """Artifacts need a public address and crypto keys to be on."""
+    """Artifacts need a public address and crypto keys, and are turned on here."""
     return Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
         web={"public_url": PUBLIC_URL},  # pyright: ignore[reportArgumentType]
         crypto={"keys": list(KEYS)},  # pyright: ignore[reportArgumentType]
+        features={"artifacts": "on"},
     )
 
 
