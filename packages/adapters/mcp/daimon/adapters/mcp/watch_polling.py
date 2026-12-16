@@ -42,7 +42,9 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     is_public_thread,
 )
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
-from daimon.core.artifact_pages.documents import build_list_query
+from daimon.core.artifact_pages.access import can_edit
+from daimon.core.artifact_pages.documents import build_list_query, check_tool_read
+from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.artifact_pages.standing import visitor_accounts
 from daimon.core.authz import Action, Place, Surface, authorize, build_agent_ref
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
@@ -588,6 +590,10 @@ async def read_page_data(runtime: McpRuntime, watch: WatchRow) -> JsonValue:
         place = FeaturePlace(watch.tenant_id, "web", agent_id=page.agent_id)
         if not (await feature_in(db, runtime.settings, place, "artifacts")).on:
             raise PollAccessRevoked("Pages are off for the page's agent")
+        try:
+            check_tool_read(query.collection, manager=can_edit(role))
+        except ArtifactError as exc:
+            raise PollAccessRevoked(str(exc)) from exc
         rule = artifact_pages.bound_rule(page, query.collection, role)
         if rule is not None and rule.read == "own":
             query = query.model_copy(update={"created_by": watch.owner_account_id})

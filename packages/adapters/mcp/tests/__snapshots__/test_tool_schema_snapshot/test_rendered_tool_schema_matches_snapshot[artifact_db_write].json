@@ -4,19 +4,73 @@
     "",
     "`mode` \"set\" replaces the document, \"merge\" replaces the top-level fields you pass,",
     "\"update\" does the same to a document that must exist. Without `data` the document",
-    "is deleted (also from `_events`). Collections starting with `_` are Daimon's and",
-    "cannot be written. If people outside the team can read the page, write nothing",
-    "internal to it; when an event from such a page woke you, you cannot write to one.",
-    "Returns the new data revision."
+    "is deleted (also from `_events`). Or pass `writes` (up to 500 of {collection, doc_id,",
+    "data, mode}) for one change that saves all or nothing. `if_revision` saves only if",
+    "the data is still at that revision (from artifact_db_query), else fails. `sources`",
+    "names the chat channels the data came from: on a \"people\" page it saves only if",
+    "everyone named can read each one.",
+    "Page code cannot see collections starting with `_`. If you manage the page, write",
+    "private ones (`_feed`) and `_notes/<account id>`: {title, items: [{text, url}]}, https",
+    "links the page shows that one person. If people outside the team can read the page,",
+    "write nothing internal to it; when an event from such a page woke you, you cannot",
+    "write to one. Returns the new data revision."
   ],
   "parameters": {
     "$defs": {
+      "BatchWrite": {
+        "additionalProperties": false,
+        "description": "One write of `artifact_db_write(writes=[...])`; `data` None deletes.",
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/$defs/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "doc_id": {
+            "type": "string"
+          },
+          "mode": {
+            "default": "set",
+            "enum": [
+              "set",
+              "merge",
+              "update"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "doc_id"
+        ],
+        "type": "object"
+      },
       "JsonValue": {}
     },
     "additionalProperties": false,
     "properties": {
       "collection": {
-        "type": "string"
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "data": {
         "anyOf": [
@@ -33,7 +87,26 @@
         "default": null
       },
       "doc_id": {
-        "type": "string"
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "if_revision": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       },
       "mode": {
         "default": "set",
@@ -46,12 +119,38 @@
       },
       "slug": {
         "type": "string"
+      },
+      "sources": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "writes": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/BatchWrite"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
       }
     },
     "required": [
-      "slug",
-      "collection",
-      "doc_id"
+      "slug"
     ],
     "type": "object"
   }

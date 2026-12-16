@@ -8,7 +8,8 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -33,14 +34,22 @@ from daimon.adapters.mcp.tools.artifacts import (
     write_impl,
 )
 from daimon.core.artifact_pages.access import PageChange
-from daimon.core.artifact_pages.documents import CollectionRule, DocumentWrite
+from daimon.core.artifact_pages.documents import BatchWrite, CollectionRule, DocumentWrite
 from daimon.core.artifact_pages.keys import page_event_key
 from daimon.core.config import ArtifactPagesSettings, Settings
 from daimon.core.continuity.page_events import sign_page_event
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import Membership
 from daimon.core.stores import artifact_pages as store
-from daimon.core.stores import watches, web_identities, web_people
-from daimon.core.stores.domain import AccountRow, Role, TenantRow
+from daimon.core.stores import watches, web_identities, web_people, workflow_runs, workflows
+from daimon.core.stores.domain import (
+    AccountRow,
+    LockReader,
+    LockWriter,
+    PageLock,
+    Role,
+    TenantRow,
+)
 from daimon.core.stores.file_uploads import store_upload_content
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session
@@ -55,6 +64,7 @@ from daimon.testing.outsiders import INTERNAL_ROLE, hold_audience, link_discord_
 from daimon.testing.watch_fixtures import install_poll_ports
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import auth_identity, discord_turn_origin
@@ -130,15 +140,15 @@ async def world(db_session_factory: async_sessionmaker[AsyncSession], monkeypatc
 
 
 @asynccontextmanager
-async def turn(world: World, *, human: bool = True) -> AsyncIterator[str]:
-    """A live Discord turn of the member; `human` says whether their own message started it
-    (a routine's turn is not)."""
+async def turn(world: World, *, human: bool = True, dm: bool = False) -> AsyncIterator[str]:
+    """A live Discord turn of the member, in the thread or their `dm`; `human` says whether
+    their own message started it (a routine's turn is not)."""
     async with discord_turn_origin(
         world.factory,
         world.tenant,
         world.account,
-        parent_channel_id="4241",
-        thread_id="4242",
+        parent_channel_id="dm:777" if dm else "4241",
+        thread_id="dm:777" if dm else "4242",
         responder_ma_agent_id="agent-bound",
         chat_session_id="grant",
         platform_message_id="m-1",
@@ -397,8 +407,166 @@ async def test_query_reads_one_document_with_who_changed_it_and_its_revision(wor
         limit=None,
         doc_id="b",
     )
-    body = json.loads(html.unescape(seen).splitlines()[-2])
+    body = json.loads(html.unescape(seen).splitlines()[-2])["documents"]
     assert [(d["id"], d["updated_by"], d["revision"]) for d in body] == [("b", "agent", 2)], body
+
+
+async def test_a_batch_is_fenced_by_the_revision_it_read(world: World) -> None:
+    """`writes` land all or none under one revision; a stale `if_revision` saves nothing."""
+    await put_page(world)
+    rows = [BatchWrite(collection="votes", doc_id=n, data={"n": n}) for n in "ab"]
+
+    async def write(**kw: object) -> int:
+        return (await write_impl(world.runtime, world.auth, slug="votes", **kw)).revision  # type: ignore[arg-type]
+
+    assert await write(writes=rows, if_revision=0) == 1
+    with pytest.raises(ToolError, match="revision 1, not 0"):
+        await write(collection="votes", doc_id="c", data={}, if_revision=0)
+    with pytest.raises(ToolError, match="not both"):
+        await write(writes=rows, collection="votes", doc_id="c", data={})
+    assert await write(collection="_feed", doc_id="f", data={"n": 1}, if_revision=1) == 2
+
+
+async def _lock(world: World, writer: LockWriter | None = None) -> None:
+    reader = LockReader(
+        email="ada@example.com", google_sub="sub", discord_id="123", account_id=world.account.id
+    )
+    async with world.factory.begin() as db:
+        page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
+        assert page is not None
+        lock = PageLock(
+            readers=(reader,), until=datetime.now(UTC) + timedelta(days=1), version=1, writer=writer
+        )
+        await store.set_lock(db, page, lock, now=datetime.now(UTC))
+
+
+async def _run(world: World, *, sealed: bool) -> tuple[LockWriter, AuthIdentity]:
+    """A live, running run of a new workflow version, as the member, and its pin."""
+    spec = {"name": "Feed", "visibility": "private", "sealed": sealed}
+    async with world.factory.begin() as db:
+        flow = await workflows.create_workflow(
+            db, tenant_id=world.tenant.id, owner_account_id=world.account.id, name="F", spec=spec
+        )
+        version = await workflows.publish_version(
+            db,
+            tenant_id=world.tenant.id,
+            workflow_id=flow.id,
+            spec=spec,
+            spec_hash="h",
+            source="web",
+            published_by=world.account.id,
+        )
+        run = await workflow_runs.create_run(
+            db,
+            tenant_id=world.tenant.id,
+            workflow_id=flow.id,
+            version=version.number,
+            mode="live",
+            run_as_account_id=world.account.id,
+            triggered_by={"kind": "person"},
+            trigger_kind="manual",
+            trigger_key="k",
+            inputs={},
+            budget_usd=Decimal(1),
+            deadline_at=None,
+        )
+        await workflow_runs.update_run(db, run.id, status="running")
+    auth = auth_identity(world.account.id, world.tenant.id, role=Role.USER, workflow_run_id=run.id)
+    return LockWriter(workflow_id=flow.id, version=version.number), auth
+
+
+async def test_a_locked_page_serves_its_reader_in_their_dm_or_its_pinned_writer_only(
+    world: World,
+) -> None:
+    """A lock closes the page to tools but for its reader's own DM and a live run of the
+    sealed, private workflow version it pins, run as that reader."""
+    await put_page(world, access="people")
+    sealed, sealed_run = await _run(world, sealed=True)
+    _, open_run = await _run(world, sealed=False)
+
+    async def write(auth: AuthIdentity) -> int:
+        written = await write_impl(
+            world.runtime, auth, slug="votes", collection="_feed", doc_id="f", data={}
+        )
+        return written.revision
+
+    chat = auth_identity(
+        world.account.id,
+        world.tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="123",
+        chat_session_id="grant",
+        chat_agent_id=derive_agent_uuid(tenant_id=world.tenant.id, ma_agent_id="agent-bound"),
+    )
+    await _lock(world)
+    with pytest.raises(ToolError, match="No page named"):
+        await write(chat)
+    async with turn(world) as _:
+        with pytest.raises(ToolError, match="No page named"):
+            await write(chat)
+    async with turn(world, dm=True) as _:
+        assert await write(chat) == 1, "the reader's own DM"
+    with pytest.raises(ToolError, match="No page named"):
+        await write(sealed_run)
+    await _lock(world, sealed)
+    assert await write(sealed_run) == 2, "the pinned writer"
+    with pytest.raises(ToolError, match="No page named"):
+        await write(open_run)
+
+
+async def test_sources_must_be_readable_by_everyone_the_page_names(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write drawn from channels lands only when each person can read each one now."""
+    await put_page(world, access="people")
+    readable = {"4241"}
+
+    def member_reads(*_: object) -> object:
+        async def may_read(_account: uuid.UUID, channel: str) -> bool | None:
+            return channel in readable
+
+        return may_read
+
+    monkeypatch.setattr(artifact_tools, "member_reads", member_reads)
+
+    async def write(*sources: str) -> int:
+        written = await write_impl(
+            world.runtime, world.auth, slug="votes", collection="v", doc_id="a", data={},
+            sources=sources,
+        )  # fmt: skip
+        return written.revision
+
+    assert await write("4241") == 1
+    with pytest.raises(ToolError, match="cannot read every source"):
+        await write("4241", "9999")
+    await put_page(world, slug="open")
+    with pytest.raises(ToolError, match="named people"):
+        await write_impl(
+            world.runtime, world.auth, slug="open", collection="v", doc_id="a", data={},
+            sources=["4241"],
+        )  # fmt: skip
+
+
+async def test_an_agent_shares_by_email_only_where_google_sign_in_is_on(world: World) -> None:
+    """An email in `people` invites a visitor as the Share dialog does; without Google
+    sign-in nobody could open it, so it is refused."""
+    await put_page(world, access="people")
+    async with turn(world) as origin_id:
+        by = await person_call(world.runtime, world.auth, origin_id)
+        with pytest.raises(ToolError, match="needs Google sign-in"):
+            await publish_impl(world.runtime, world.auth, by=by, slug="votes", people=["g@x.org"])
+        web = world.runtime.settings.web.model_copy(
+            update={"google_client_id": "id", "google_client_secret": SecretStr("s")}
+        )
+        world.runtime.settings = world.runtime.settings.model_copy(update={"web": web})
+        page = await publish_impl(
+            world.runtime, world.auth, by=by, slug="votes", people=["Guest@Example.com"]
+        )
+    async with world.factory() as db:
+        found = await web_people.list_people(db, tenant_id=world.tenant.id, search="guest@")
+    assert [p.id for p in page.people] == [p.id for p in found], (page.people, found)
+    assert [p.email for p in found] == ["guest@example.com"], "a new visitor, lowercased"
 
 
 async def test_a_members_agent_follows_the_collection_rules_a_manager_is_free_of(
@@ -455,7 +623,7 @@ async def test_a_members_agent_follows_the_collection_rules_a_manager_is_free_of
             limit=None,
             doc_id=doc_id,
         )
-        return [d["id"] for d in json.loads(html.unescape(seen).splitlines()[-2])]
+        return [d["id"] for d in json.loads(html.unescape(seen).splitlines()[-2])["documents"]]
 
     assert sorted(await ids(world.auth)) == ["ada", "bob", "mine"], "a manager reads all"
     assert await ids(theirs) == ["mine"], "a member reads only their own"
