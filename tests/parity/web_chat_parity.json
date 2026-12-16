@@ -321,6 +321,7 @@
    "gap": "moving a routine to a workflow; no chat tool yet"
   },
   "POST /api/workflows/inbox/{item_id}/decide": {
+   "tool": "decide_publish_request",
    "panel": {
     "discord": "daimon.adapters.discord.workflow_asks",
     "slack": "daimon.adapters.slack.workflow_asks",
@@ -350,7 +351,7 @@
    "tool": "publish_workflow"
   },
   "POST /api/workflows/{workflow_id}/draft/request": {
-   "gap": "asking an editor to publish; no chat tool yet"
+   "tool": "publish_workflow"
   },
   "POST /api/workflows/{workflow_id}/runs": {
    "tool": "run_workflow",

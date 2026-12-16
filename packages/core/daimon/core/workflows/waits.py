@@ -26,7 +26,7 @@ from daimon.core.stores.workflow_run_events import NewEvent, append_events, step
 from daimon.core.stores.workflow_runs import RunRow, StepRow
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.stores.workflows import WorkflowRow
-from daimon.core.workflows import asks, callbacks, engine, runs
+from daimon.core.workflows import asks, callbacks, engine, people, runs
 from daimon.core.workflows.access import Who, holders, rights_of
 from daimon.core.workflows.clock import add_duration
 from daimon.core.workflows.endings import contained
@@ -60,6 +60,8 @@ REVIEW_EXPIRES: Final = timedelta(days=7)
 MAX_QUESTIONS: Final = 3
 #: A bound call's arguments in a chat ask; the inbox shows them in full.
 _ARGS_LIMIT: Final = 1500
+#: A For each item's one-line ask text up to this long titles its ask (the inbox cuts at 120).
+_TITLE_LIMIT: Final = 120
 #: Approver tokens checked against the person answering, not resolved to accounts.
 _LIVE_TOKENS: Final = ("admins", "thread")
 Via = Literal["web", "discord", "slack", "teams"]
@@ -149,7 +151,7 @@ def routes_of(node: AnyNode | None, kind: str) -> list[str]:
     if node.answer in ("text", "form"):
         return [ANSWER]
     if node.answer == "choice":
-        return list(node.routes or {})
+        return list(node.options or node.routes or {})
     return [REJECT, APPROVE]
 
 
@@ -203,9 +205,10 @@ async def answerable(session: AsyncSession, who: Who, wait: Wait, run: RunRow) -
 async def approvers_of(
     session: AsyncSession, work: StepWork, approvers: Sequence[str], now: datetime
 ) -> tuple[list[str], list[str], WorkflowRow, list[str]]:
-    """Accounts the approver tokens name, the tokens checked at answer time, the workflow, and
-    why each token that named no one was dropped. A test run asks only its tester
-    (`asks._targets`), so only they answer. An owner who left hands the approval to the admins."""
+    """Accounts the approver tokens name (by account id or chat user id, `people.resolve`), the
+    tokens checked at answer time, the workflow, and why each token that named no one was
+    dropped. A test run asks only its tester (`asks._targets`), so only they answer. An owner
+    who left hands the approval to the admins."""
     workflow = await workflows.get_workflow(
         session, tenant_id=work.run.tenant_id, workflow_id=work.run.workflow_id
     )
@@ -219,11 +222,13 @@ async def approvers_of(
     accounts: list[uuid.UUID | None] = []
     tokens: list[str] = []
     dropped: list[str] = []
+    named: list[str] = []
 
     def person(token: str, value: object) -> None:
-        if (account := _account(value)) is None:
+        if not people.names_person(str(value)):
             dropped.append(f"`{token}` is not a person")
-        accounts.append(account)
+        else:
+            named.append(str(value))
 
     for token in approvers or ["owner"]:
         if token == "owner":
@@ -245,6 +250,11 @@ async def approvers_of(
                 person(token, item)
         else:
             tokens.append(token)
+    found = await people.resolve(session, workflow.tenant_id, named)
+    for value in named:
+        accounts.append(found.get(value))
+        if value not in found:
+            dropped.append(people.unlinked(value))
     for why in dropped:
         log.warning("workflow_approval.approver_dropped", run_id=str(work.run.id), why=why)
     seen = list(dict.fromkeys(str(a) for a in accounts if a is not None))
@@ -256,18 +266,11 @@ def _shape(node: ApprovalNode) -> asks.AskShape:
 
 
 def route_labels(names: Sequence[str]) -> tuple[tuple[str, str], ...]:
-    return tuple((n, "Answer" if n == ANSWER else n[:1].upper() + n[1:]) for n in names)
+    return tuple((n, "Answer" if n == ANSWER else asks.route_label(n)) for n in names)
 
 
 def home_of(spec: Spec, workflow: WorkflowRow) -> str | None:
     return spec.home.channel if spec.home is not None else workflow.home_channel_id
-
-
-def _account(value: object) -> uuid.UUID | None:
-    try:
-        return uuid.UUID(str(value))
-    except ValueError:
-        return None
 
 
 @dataclass(frozen=True)
@@ -303,20 +306,24 @@ class ApprovalExecutor:
             return engine.Failed("fatal", str(err))
         if problems:
             log.warning("workflow_approval.preview_failed", run_id=str(work.run.id), args=problems)
+        why = f": {'; '.join(dropped)}" if dropped else ""
         if not addressees and not tokens:
-            why = f": {'; '.join(dropped)}" if dropped else ""
             return engine.Failed("fatal", f"No one can answer this approval{why}")
         needed = 1 if work.run.mode == "test" else node.min_approvals or 1
+        # An absent person must not count as agreeing, so too few left fails the approval.
         if not tokens and needed > len(addressees):
             return engine.Failed(
                 "fatal",
                 f"This approval needs {needed} approvals but only {len(addressees)} "
-                f"{'person' if len(addressees) == 1 else 'people'} can give one.",
+                f"{'person' if len(addressees) == 1 else 'people'} can give one{why or '.'}",
             )
         shown_text = show if isinstance(show, str) or show is None else json.dumps(show)
         # Data reads as a JSON code block in chat.
         shown_chat = shown_text if shown_text == show else _json_block(show)
         title = step_title(node, work.step.node_id)
+        if work.step.item_index is not None and _one_line(shown_text):
+            # Each item's ask reads apart from its siblings' by its own one-line text.
+            title, shown_chat = shown_text or title, None
         files = engine.file_refs(attach, engine.earlier_file_ids(work.context))
         cut = engine.dropped_listed_files(attach, len(files)) if attach else None
         body = "\n\n".join(p for p in (shown_chat, bound_text(binds)) if p)
@@ -343,7 +350,9 @@ class ApprovalExecutor:
             addressees=tuple(addressees),
             deliver=ask.deliver,
             ask=ask,
-            warning=engine.files_warning(cut) if cut else None,
+            warnings=tuple(
+                w for w in (cut and engine.files_warning(cut), people.dropped_warning(dropped)) if w
+            ),
             # A test run's one tester answers alone.
             min_approvals=needed,
             shown={
@@ -360,6 +369,10 @@ class ApprovalExecutor:
             else None,
             remind_at=_next_remind(node, now, work.spec),
         )
+
+
+def _one_line(text: str | None) -> bool:
+    return text is not None and 0 < len(text) <= _TITLE_LIMIT and "\n" not in text
 
 
 def _binds(node: ApprovalNode) -> list[str]:
@@ -807,10 +820,11 @@ def _output(
 
 
 def _outcome(
-    node: ApprovalNode, route: str, output: dict[str, JsonValue], answer: Answer
+    node: ApprovalNode, route: str, output: dict[str, JsonValue], answer: Answer, *, item: bool
 ) -> Outcome:
-    """The approval step's result; an answer's files become `steps.<id>.files`."""
-    if route == REJECT and _route(node, REJECT) is None:
+    """The approval step's result; an answer's files become `steps.<id>.files`. An item's
+    reject is its answer, as it has no route to take."""
+    if route == REJECT and _route(node, REJECT) is None and not item:
         return engine.Failed("fatal", "Rejected")
     return engine.Succeeded(output, _route(node, route), files=tuple(answer.files))
 
@@ -854,9 +868,11 @@ async def decide_wait(
         ):
             raise NotYours("This request is for someone else.")
         if wait.status != "waiting":
-            raise WaitGone("This was already answered.")
+            # A cancelled wait: its step or For each item settled, or the run ended.
+            done = wait.status == "completed"
+            raise WaitGone("This was already answered." if done else "This request is closed.")
         spec = await runs.spec_of(session, run)
-        node = spec.nodes.get(step.node_id)
+        node = runs.node_of(spec, step)
         kind = kind_of(wait)
         approval = node if isinstance(node, ApprovalNode) and kind != PROPOSALS else None
         other = answer.route == OTHERWISE and replies(node, kind)
@@ -896,6 +912,16 @@ async def decide_wait(
             return Decided("duplicate", answer.route)
         needed = wait.min_approvals if answer.route == APPROVE else 1
         if await workflow_waits.count_answers(session, wait.id, answer.route) < needed:
+            # The run page shows who answered while the ask still waits on the rest.
+            data = {"id": str(wait.id), "decision": answer.route, "by": str(who.account_id)}
+            await append_events(
+                session,
+                run_id=run.id,
+                events=[NewEvent("wait.answered", runs.key_of(step), data)],
+                actor=account_actor(who.account_id),
+                at=now,
+            )
+            await runs.notify_run(session, run)
             return Decided("counted", answer.route)
         text = values.get("text") if isinstance(values.get("text"), str) else None
         outcome = (
@@ -906,6 +932,7 @@ async def decide_wait(
                 answer.route,
                 _output(answer.route, values, answer, who.account_id, via),
                 answer,
+                item=step.item_index is not None,
             )
         )
         shown: dict[str, Any] | None = None
@@ -1019,7 +1046,7 @@ async def on_due(
             return
         run, wait_, step = held
         spec = await runs.spec_of(session, run)
-        node = spec.nodes.get(step.node_id)
+        node = runs.node_of(spec, step)
         key = runs.key_of(step)
         if wait_.expires_at is None or wait_.expires_at > now:
             if remind_at := _next_remind(node, now, spec, wait_):

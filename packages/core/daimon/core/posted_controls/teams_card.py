@@ -10,10 +10,16 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Final
 
-from daimon.core.posted_controls.cards import ENV_FILE_KEPT_LINE, PostedCard, card_for_request
+from daimon.core.posted_controls.cards import (
+    BOX_LIMIT,
+    ENV_FILE_KEPT_LINE,
+    PostedCard,
+    card_for_request,
+)
 
 __all__ = [
     "ADAPTIVE_CARD_TYPE",
+    "BOX_FIELD",
     "CONTROL_VERB",
     "CREDENTIAL_DIALOG",
     "build_adaptive_card",
@@ -26,6 +32,8 @@ ADAPTIVE_CARD_TYPE: Final[str] = "application/vnd.microsoft.card.adaptive"
 CREDENTIAL_DIALOG: Final[str] = "credential_request"
 #: `Action.Execute` verb of a call or switch card's buttons; `custom_id` names the press.
 CONTROL_VERB: Final[str] = "posted_control"
+#: The submitted field that carries what was typed in a card's box (`PostedCard.box`).
+BOX_FIELD: Final[str] = "box"
 _CONTROL_KINDS: Final[frozenset[str]] = frozenset({"call", "switch", "workflow"})
 # The poster knows the requester's Entra id, not their name, so the footer
 # names the role; only the requester can open the form either way.
@@ -59,6 +67,17 @@ def teams_wording(card: PostedCard) -> PostedCard:
 
 def _text(text: str, **style: object) -> dict[str, object]:
     return {"type": "TextBlock", "text": text, "wrap": True, **style}
+
+
+def _box(label: str) -> dict[str, object]:
+    """`PostedCard.box`: optional, sent with each press as `BOX_FIELD`."""
+    return {
+        "type": "Input.Text",
+        "id": BOX_FIELD,
+        "label": label,
+        "isMultiline": True,
+        "maxLength": BOX_LIMIT,
+    }
 
 
 def _expires(expires_at_unix: int) -> str:
@@ -103,6 +122,8 @@ def build_adaptive_card(card: PostedCard, *, token: str | None = None) -> dict[s
             raise ValueError("a card with a private-form button needs its token")
         data = {"msteams": {"type": "task/fetch"}, "dialog_id": CREDENTIAL_DIALOG, "token": token}
         actions.append({"type": "Action.Submit", "title": button.label, "data": data})
+    if card.box is not None:
+        body.append(_box(card.box))
     if actions:
         body.append({"type": "ActionSet", "actions": actions, "spacing": "Medium"})
     footer = _footer(card)

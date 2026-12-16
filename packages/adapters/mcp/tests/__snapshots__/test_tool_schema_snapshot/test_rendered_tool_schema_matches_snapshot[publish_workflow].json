@@ -2,7 +2,9 @@
   "description": [
     "Publish the draft as the next live version.",
     "",
-    "Needs a person who may edit it, a draft without errors and no grants still to approve."
+    "Needs a person who may edit it and a draft without errors. A member's draft that needs",
+    "an admin's approval (grants) goes to the admins instead; the result says who has it",
+    "and where the person sees the answer."
   ],
   "parameters": {
     "additionalProperties": false,

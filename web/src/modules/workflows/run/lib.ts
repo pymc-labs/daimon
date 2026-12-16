@@ -3,9 +3,9 @@ import { useMemo } from "react"
 import { cn } from "@/lib/utils"
 import { useLiveRun, useRun } from "../api"
 import type { RunOverlay } from "../Canvas"
-import { ENDED_STEP, edgeStates, nodeRuns } from "../runs"
+import { ENDED_STEP, edgeStates, nodeRuns, routeLabel } from "../runs"
 import { allEdges, edgeKey, titleOf } from "../spec"
-import type { RunDetail, Spec, StepRun } from "../types"
+import type { RunDetail, RunEvent, RunWait, Spec, StepRun } from "../types"
 
 export const clock = (iso: string | number) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
 /** Delivery ids carry a full UUID; ten hex digits tell them apart on screen. */
@@ -38,6 +38,30 @@ export function pendingNodes(spec: Spec, run: RunDetail, overlay: RunOverlay): s
     q.push(...edges.filter((e) => e.from === id && overlay.edges[edgeKey(e)] !== "not_taken").map((e) => e.to))
   }
   return out
+}
+
+const DECIDED: Record<string, string> = { approve: "Approved", reject: "Declined", answer: "Answered", otherwise: "Replied" }
+
+/** How an ask ended, in words: "Approved", "Timed out", a choice; null while it waits. */
+export function answerWord(w: RunWait): string | null {
+  if (w.status === "waiting") return null
+  if (w.status === "timed_out") return "Timed out"
+  if (w.status === "cancelled") return "Closed"
+  const d = w.decision ?? "answer"
+  return DECIDED[d] ?? routeLabel(d)
+}
+
+/** A compact ledger row's words: an answered item's closing row reads its answer (as its icon does), else the row's own detail. */
+export const rowDetail = (s: Pick<StepRun, "answer"> | undefined, e: Pick<RunEvent, "type" | "detail">) =>
+  s?.answer && e.type === "step.succeeded" ? s.answer.label : e.detail
+
+/** "Waiting on 3 people". */
+export const waitingOn = (n: number) => `Waiting on ${n} ${n === 1 ? "person" : "people"}`
+
+/** Who an open ask still waits on, by first name. */
+export const stillAsked = (w: RunWait) => {
+  const done = new Set(w.answers.map((a) => a.by?.id))
+  return w.addressees.filter((p) => !done.has(p.id)).map((p) => p.name.split(" ")[0]).join(", ")
 }
 
 /** Time until `iso`: "1d 23h", "3h 12m", "8m". */

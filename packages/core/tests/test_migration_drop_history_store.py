@@ -1,4 +1,4 @@
-"""`0265_drop_history_store` takes out the history store that `0260_history_store` and
+"""`0266_drop_history_store` takes out the history store that `0260_history_store` and
 `0264_history_chat_copy` build, with the limits the store's `settle()` set on its logins,
 and its downgrade builds the store again, empty.
 
@@ -33,8 +33,9 @@ __all__ = ["migration_database"]
 STORE = load_migration("history_store")
 CHAT = load_migration("history_chat_copy")
 DROP = load_migration("drop_history_store")
-BEFORE = "0264_history_chat_copy"
-REMOVAL = "0265_drop_history_store"
+#: The removal and the migration just before it, whatever numbers a rechain gives them.
+BEFORE: str = DROP.down_revision
+REMOVAL: str = DROP.revision
 
 #: What the store is made of: tables and their columns, indexes, functions with their
 #: grants, and row policies; enough that a downgrade which builds less differs.
@@ -112,13 +113,14 @@ def _alembic_upgrade(engine: AsyncEngine, target: str) -> str:
 async def test_the_removal_drops_the_store_and_its_downgrade_builds_it_again_empty(
     migration_database: AsyncEngine,
 ) -> None:
-    """An empty database goes up to `0264` and holds copied rows in two tables; up to `0265`
-    drops the store, the rows and an unused `vector`; down one step builds the very store
-    `0264` left, empty, with `vector` exactly as it was before the removal; `alembic upgrade`
-    run as an operator runs it drops it again. Where the server has pgvector, a table of the
-    database's own then uses `vector`: that run leaves it and the extension, and says so on
-    its stderr. Slow: it runs the whole chain on a database of its own and drops that
-    database at teardown, which waits on the server, as the other chain tests do."""
+    """An empty database goes up to the migration before the removal and holds copied rows in
+    two tables; the removal drops the store, the rows and an unused `vector`; down one step
+    builds the very store `0264` left, empty, with `vector` exactly as it was before the
+    removal; `alembic upgrade` run as an operator runs it drops it again. Where the server has
+    pgvector, a table of the database's own then uses `vector`: that run leaves it and the
+    extension, and says so on its stderr. Slow: it runs the whole chain on a database of its
+    own and drops that database at teardown, which waits on the server, as the other chain
+    tests do."""
     async with migration_database.connect() as connection:
 
         def exercise(sync: Connection) -> None:

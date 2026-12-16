@@ -2,10 +2,11 @@
 reminders, updates and owner notice that follow.
 
 An ask goes by DM to each person the wait names (`deliver: dm`), or as one root message in
-a channel that opens a thread (`deliver: thread`); the inbox lists it either way. A test run
-asks its tester only. Each post is a `workflow_deliveries` job, so a Finish's rules apply at
-post time; a post records where it landed (`workflow_wait_posts`), which is what lets a
-reply there answer. A held or refused ask stays in the inbox and tells the owner once.
+a channel that opens a thread and tags them (`deliver: thread`); the inbox lists it either
+way. A test run asks its tester only. Each post is a `workflow_deliveries` job, so a
+Finish's rules apply at post time; a post records where it landed (`workflow_wait_posts`),
+which is what lets a reply there answer. A held or refused ask stays in the inbox and tells
+the owner once.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflow_waits import Wait, WaitPost
 from daimon.core.workflows.delivery import (
     ASK_CLOSED,
+    MENTION_CAP,
     NOTHING_TO_POST,
     Reach,
     address,
@@ -49,6 +51,12 @@ __all__ = [
 ]
 
 AskShape = Literal["approve", "choice", "text", "form", "question"]
+
+
+def route_label(route: str) -> str:
+    """The word a button, and a recap of its answer, uses for a route."""
+    words = route.replace("_", " ")
+    return words[:1].upper() + words[1:]
 
 
 @dataclass(frozen=True)
@@ -158,6 +166,10 @@ async def queue(
             "run_number": run.number,
             "speaker": None if run.run_as_account_id is None else str(run.run_as_account_id),
             "home": ask.home,
+            # A thread ask tags the people it asks; a DM reaches them already.
+            "mention": []
+            if target.get("kind") == "dm"
+            else [f"person:{a}" for a in addressees][:MENTION_CAP],
             "ask": {
                 "wait_id": str(wait_id),
                 "title": ask.title,

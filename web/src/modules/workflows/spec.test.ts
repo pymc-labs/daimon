@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import { SPECS } from "@/mock/workflows-specs"
 import type { Field, Node, Spec } from "./types"
-import { insertNode, keepRequired, removeNode, renameField, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
+import { diff, insertNode, keepRequired, outputFields, removeNode, renameField, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
 
 const codes = (s: Parameters<typeof validate>[0]) => validate(s).errors.map((p) => `${p.code}:${p.node ?? ""}`)
 
@@ -57,6 +57,28 @@ describe("validate", () => {
     expect(safety(s).classes.send).not.toContain("U")
     review.approvers = ["person:p_1"]
     expect(safety(s).classes.send).toContain("U")
+  })
+
+  it("taints the answers of a For each that asks each item's people for data", () => {
+    const ask: Node = { kind: "approval", approvers: ["${{ item }}"], answer: "text" }
+    const s: Spec = {
+      schema: "daimon.workflow/v1", name: "W", visibility: "private", start: "ask",
+      nodes: {
+        ask: { kind: "for_each", items: "${{ inputs.people }}", do: ask, next: "send" },
+        send: { kind: "action", tool: "gmail/send_message", args: { body: "${{ steps.ask.output }}" }, next: "done" },
+        done: { kind: "finish" },
+      },
+    }
+    expect(safety(s).classes.send).toContain("U")
+  })
+
+  it("lists an item's choice answers from its options", () => {
+    expect(outputFields({ kind: "approval", answer: "choice", options: ["yes", "no"] }).route).toEqual({ enum: ["yes", "no"] })
+  })
+
+  it("marks a changed workflow waiver", () => {
+    const base = structuredClone(SPECS.content)
+    expect(diff(base, { ...base, untrusted_waiver: "Replies only to the sender." })).toContainEqual(expect.objectContaining({ field: "untrusted_waiver" }))
   })
 })
 
