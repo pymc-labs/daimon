@@ -564,20 +564,7 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
 #: Test folders no CI job runs, and why. Each folder that holds a test module is found from
 #: the tree: every top `tests` folder under `packages/`, `apps/` and `qa/`, and each folder
 #: of the top `tests`, whose own `test_*.py` files count one by one.
-_NOT_IN_CI: dict[str, str] = {
-    "tests/baselines": (
-        "never given a job; its tests run offline except the SQL check, which needs an owned "
-        "`daimon_test_nc_*` database and refuses CI's shared `daimon_test`"
-    ),
-    "tests/golden": (
-        "never given a job; the recorded goldens are replayed by `tests/parity`, but this "
-        "folder's own offline tests run nowhere, and some fail on main today"
-    ),
-    "tests/judge": (
-        "never given a job; only `test_manual.py` needs the `judge` marker and a login, the "
-        "rest are offline tests, and some fail on main today"
-    ),
-}
+_NOT_IN_CI: dict[str, str] = {}
 
 
 def _test_units() -> set[str]:

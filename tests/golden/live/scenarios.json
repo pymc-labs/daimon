@@ -982,7 +982,7 @@
     {
       "name": "cold_discord",
       "status": "BOUND",
-      "source_node": "tests/golden/test_boundary_scenarios.py::test_cold_thread_feedback_before_session_create[discord]",
+      "source_node": "tests/parity/test_cold_thread_feedback.py::test_cold_thread_feedback_before_session_create[discord]",
       "golden_sha256": "cadfac757e94b73f856d598d6e6df336ac5bb9acd1df8ef736a9e5026c2f7998",
       "host_entry_point": "DaimonBot.on_message",
       "platform": "discord",
@@ -1084,7 +1084,7 @@
     {
       "name": "cold_slack",
       "status": "BOUND",
-      "source_node": "tests/golden/test_boundary_scenarios.py::test_cold_thread_feedback_before_session_create[slack]",
+      "source_node": "tests/parity/test_cold_thread_feedback.py::test_cold_thread_feedback_before_session_create[slack]",
       "golden_sha256": "d7fefb6f81e3b3c4783810d5930af0a58f4d87d93617a9ac6bba4d6a04aee82d",
       "host_entry_point": "SlackApp._handle_app_mention",
       "platform": "slack",
@@ -1186,7 +1186,7 @@
     {
       "name": "dm_delivery",
       "status": "BOUND",
-      "source_node": "tests/golden/test_boundary_scenarios.py::test_dm_reply_delivery_and_deduplication",
+      "source_node": "tests/integration/test_direct_messages.py::test_dm_reply_delivery_and_deduplication",
       "golden_sha256": "b0b49ff76f42efcaed53260c5d1b584b79130549cc066ac1170c6b62d198ddef",
       "host_entry_point": "DirectMessageCog.on_message",
       "platform": "discord",

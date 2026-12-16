@@ -116,7 +116,7 @@ RULES: tuple[tuple[str, str], ...] = (
 #: (daimon.testing) import every adapter but web, so those adapters select them all.
 DAIMON = (
     "core", "mcp", "slack", "teams", "web", "parity", "discord",
-    "staging-config", "journeys", "lint", "shard-check", "simulated",
+    "staging-config", "journeys", "lint", "shard-check", "simulated", "recorded",
 )  # fmt: skip
 _HOSTS = (*DAIMON, "image-daimon")
 
@@ -215,6 +215,9 @@ MATRICES: dict[str, list[Leg]] = {
                 ("parity", "tests/parity"),
                 # Whole turns on each provider, from a fresh install, over faked HTTP.
                 ("simulated", "tests/simulated"),
+                # The offline checks of the recorded goldens, the judge's catalog and the
+                # telemetry baselines; their conftests name the tests known to fail.
+                ("recorded", "tests/golden tests/judge tests/baselines"),
             )
             for leg in _shards(suite, 1, paths, **{"fetch-depth": 1})
         ),
