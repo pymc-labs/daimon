@@ -19,7 +19,6 @@ from daimon.testing.settings_mock import bare_settings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _SOURCE = DirSource(Path(__file__).parent / "example_bundle")
-_RUN = "baseline-a-2026-01"
 _JUDGE = ModelChoice(backend="anthropic", model="claude-haiku-4-5")
 
 
@@ -40,8 +39,9 @@ async def _setup(
     *,
     credits: str,
     markup: str = "1.0",
-) -> tuple[ScoringService, Subject, Subject]:
-    """The example run in a workspace holding `credits` USD; an admin and a member."""
+) -> tuple[ScoringService, Subject, Subject, str]:
+    """The example run in a workspace holding `credits` USD; an admin, a member and the run's
+    id."""
     settings = bare_settings()
     settings = settings.model_copy(
         update={"billing": settings.billing.model_copy(update={"markup": Decimal(markup)})}
@@ -53,19 +53,21 @@ async def _setup(
     member = Subject(tenant_id=tenant.id, platform="web", key="web:rae", role="member")
     evals = EvalService(db_session_factory, settings)
     bundle = to_zip({n: _SOURCE.read(n) for n in _SOURCE.names()})
-    await evals.import_bundle(admin, _chunks(bundle))
+    [run_id] = (await evals.import_bundle(admin, _chunks(bundle))).runs
     scoring = ScoringService(db_session_factory, settings, evals, client=_Client())
-    return scoring, admin, member
+    return scoring, admin, member, run_id
 
 
 async def test_judge_when_a_member_starts_it_then_the_workspace_pays_under_them(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    scoring, admin, member = await _setup(db_session, db_session_factory, credits="10", markup="2")
+    scoring, admin, member, run_id = await _setup(
+        db_session, db_session_factory, credits="10", markup="2"
+    )
     evals = scoring._evals  # pyright: ignore[reportPrivateUsage]
     await evals.share(admin, "support-basics", [Share(kind="person", id=member.key, role="editor")])
     big = JudgeRequest(models=[_JUDGE], approve_cap_usd=1000)
-    out = await scoring.judge(member, _RUN, big)
+    out = await scoring.judge(member, run_id, big)
     assert out.ran and out.scores > 0, "a member's large ceiling starts without an admin"
     rows = await usage_events.list_for_tenant(db_session, tenant_id=member.tenant_id)
     assert {r.platform_user_id for r in rows} == {member.key}, "the starter is the payer"
@@ -80,9 +82,9 @@ async def test_judge_when_a_member_starts_it_then_the_workspace_pays_under_them(
 async def test_judge_when_the_balance_is_depleted_then_it_is_refused(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    scoring, admin, _ = await _setup(db_session, db_session_factory, credits="0")
+    scoring, admin, _, run_id = await _setup(db_session, db_session_factory, credits="0")
     ask = JudgeRequest(models=[_JUDGE], approve_cap_usd=1)
     with pytest.raises(EvalRefused, match="paused"):
-        await scoring.judge(admin, _RUN, ask)
-    estimate = await scoring.judge(admin, _RUN, JudgeRequest(models=[_JUDGE]))
+        await scoring.judge(admin, run_id, ask)
+    estimate = await scoring.judge(admin, run_id, JudgeRequest(models=[_JUDGE]))
     assert not estimate.ran, "an estimate needs no credits"

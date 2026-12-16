@@ -259,7 +259,7 @@ async def _hold(deps: ItemDeps, item: store.ItemRow) -> tuple[Run, float] | None
             await _close_item(session, item, "cancelled", error)
         elif refused:
             why = ("the next item would pass the spending cap" if refused == ["cap"]
-                   else "the workspace's credits or the starter's allowance ran out")  # fmt: skip
+                   else "the team's credits or the starter's allowance ran out")  # fmt: skip
             error = ItemError(kind="cap", message=why)
             await _close_item(session, item, "skipped", error)
             # Items already running finish; the run ends partial when the last one does.
