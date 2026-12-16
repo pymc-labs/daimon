@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
-import pytest_asyncio
 from daimon.adapters.discord.continuation_dispatch import (
     dispatch_pending_continuations as dispatch_discord,
 )
@@ -33,16 +32,9 @@ from daimon.testing.ma import MARouter
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, list_response
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from slack_sdk.web.async_client import AsyncWebClient
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 SECRET = "origin-session-grant-test-secret!"
-
-
-@pytest_asyncio.fixture
-async def committing_sessionmaker(
-    db_engine: AsyncEngine, db_clean: None
-) -> async_sessionmaker[AsyncSession]:
-    return async_sessionmaker(db_engine, expire_on_commit=False)
 
 
 SOURCE = "agent_source"
