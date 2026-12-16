@@ -77,12 +77,16 @@ Resolver = Callable[[str, int], Awaitable[str]]
 
 class McpCallError(Exception):
     """A poll's MCP request failed. `kind` is the only detail ever kept, plus the HTTP status of
-    a `refused` answer, so a caller can tell a sign-in refusal from an outage."""
+    a `refused` answer, so a caller can tell a sign-in refusal from an outage, and a tool
+    error's own text, which only a call to Daimon's own server shows."""
 
-    def __init__(self, kind: CallFailure, *, status: int | None = None) -> None:
+    def __init__(
+        self, kind: CallFailure, *, status: int | None = None, text: str | None = None
+    ) -> None:
         super().__init__(kind)
         self.kind: CallFailure = kind
         self.status = status
+        self.text = text
 
 
 _NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
@@ -375,11 +379,14 @@ class McpToolSession:
     async def call_tool(self, name: str, arguments: Mapping[str, JsonValue]) -> JsonValue:
         """The tool's result: `structuredContent`, else its one text item (JSON when it parses).
 
-        `isError` raises `McpCallError("tool_error")`; the error text is dropped.
+        `isError` raises `McpCallError("tool_error")` with its first 500 characters of text.
         """
         result = await self.call_tool_result(name, arguments)
         if result.get("isError") is True:
-            raise McpCallError("tool_error")
+            content = result.get("content")
+            item = content[0] if isinstance(content, list) and content else None
+            text = item.get("text") if isinstance(item, dict) else None
+            raise McpCallError("tool_error", text=text[:500] if isinstance(text, str) else None)
         structured = result.get("structuredContent")
         if structured is not None:
             return structured

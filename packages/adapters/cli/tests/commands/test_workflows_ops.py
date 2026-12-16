@@ -459,3 +459,25 @@ def test_set_and_pairs_refuse_what_they_cannot_read() -> None:
     assert cli.fill("a: <X> <Y>", ["X=1", "Y=b=c"]) == "a: 1 b=c"
     with pytest.raises(UserFacingError, match="name=value"):
         cli.pairs(["nope"], "--input")
+
+
+async def test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {
+        "t": {"kind": "transform", "set": {"double": "${{ inputs.n * 2 }}"}, "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    sealed = {**INPUTS, "sealed": True, "visibility": "private"}
+    world = await make_world(db_session, nodes, "t", spec_fields=sealed)
+    await world.grant_all()
+    run = await world.run(inputs={"n": 3})
+    rt, out, console = _rig(world)
+    shown: dict[str, list[dict[str, Any]]] = {}
+    for who, account in (("run_as", world.owner), ("operator", None)):
+        await ops.show_run(
+            rt, console, world.tenant_id, run.id, as_account=account, as_json=False, outputs=True
+        )
+        shown[who] = json.loads(out.getvalue().splitlines()[-1])
+    assert {r["key"]: r["output"] for r in shown["run_as"]}["t"] == {"double": 6}
+    assert [(r["input"], r["output"]) for r in shown["operator"]] == [({}, None)] * 2

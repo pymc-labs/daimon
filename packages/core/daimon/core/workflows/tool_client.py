@@ -36,7 +36,7 @@ from daimon.core.mcp_tool_call import (
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
-from daimon.core.own_tools import ACTION_STEP_TOOLS
+from daimon.core.own_tools import ACTION_STEP_TOOLS, RETRY_HINT
 from daimon.core.stores import agent_mcp_credentials as credential_store
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
@@ -116,6 +116,12 @@ def _enabled(agent: Any, server: str, tool: str) -> bool:  # noqa: ANN401 - MA a
     return config is None or bool(config.enabled)
 
 
+def own_server_url(settings: Settings) -> str | None:
+    """Daimon's own server, when this deployment serves it to Action steps."""
+    mcp = settings.mcp
+    return str(mcp.public_url) if mcp.public_url and mcp.jwt_secret else None
+
+
 @dataclass(frozen=True)
 class McpToolClient:
     client: anthropic.AsyncAnthropic
@@ -129,9 +135,7 @@ class McpToolClient:
         return agent_id, await retrieve_agent(self.client, agent_id, scope=scope, records=self.sm)
 
     def _own_url(self) -> str | None:
-        """Daimon's own server, when this deployment serves it."""
-        mcp = self.settings.mcp
-        return str(mcp.public_url) if mcp.public_url and mcp.jwt_secret else None
+        return own_server_url(self.settings)
 
     async def server_url(self, work: StepWork, server: str) -> str | None:
         if server == DAIMON_SERVER_NAME:
@@ -193,6 +197,10 @@ class McpToolClient:
             raise ToolFailed(text, sent=sent, transient=True, step=step) from None
         except McpCallError as err:
             kind = failure_kind(err)
+            if own and kind == "tool_error" and err.text:
+                # Daimon's own words: why the step failed, and whether a retry may help.
+                retry = err.text.endswith(RETRY_HINT)
+                raise ToolFailed(err.text, sent=sent, transient=retry) from err
             turned_away = (
                 not own
                 and token is None
@@ -252,7 +260,12 @@ class McpToolClient:
         checks is this running Action's own tool. `call` revokes it."""
         if tool not in ACTION_STEP_TOOLS or work.run.run_as_account_id is None:
             raise ToolFailed("An Action cannot call this Daimon tool.", sent=False)
-        agent_id, _ = await self.targets(work)
+        try:
+            agent_id, _ = await self.targets(work)
+        except anthropic.APIError:
+            raise ToolFailed(
+                "Daimon couldn't load the step's agent.", sent=False, transient=True
+            ) from None
         secret = self.settings.mcp.jwt_secret
         assert secret is not None, "`_own_url` holds a secret"
         jti = uuid.uuid4()

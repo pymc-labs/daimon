@@ -701,6 +701,11 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         set(),
     ),
     ("only a sealed one does", {"retention_days": 7}, {"error:retention_unsealed"}),
+    (
+        "a sealed workflow saves no state",
+        {"sealed": True, "visibility": "private", "nodes.done.state": {"k": "1"}},
+        {"error:sealed_state"},
+    ),
 ]
 
 

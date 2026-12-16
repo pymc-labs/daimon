@@ -291,9 +291,17 @@ async def show_run(
     *,
     as_account: uuid.UUID | None,
     as_json: bool,
+    outputs: bool = False,
 ) -> None:
     env = await operator_env(rt, tenant_id, owner=as_account)
     run = await said(service.get_run(env, run_id))
+    if outputs:
+        # Each step's input and output as the web view shows them to this reader: a sealed
+        # run's only to the person it ran as.
+        steps = [await said(service.step(env, run_id, s.key, None)) for s in run.steps]
+        rows = [{"key": d.key, "input": d.input, "output": d.output} for d in steps]
+        _say_text(console, json.dumps(rows, default=str))
+        return
     if as_json:
         _say_json(console, run)
         return
@@ -696,9 +704,19 @@ def start_command(
 
 
 @ops_app.command("show-run")
-def show_run_command(run: RunId, tenant: Tenant, as_: As = None, as_json: Json = False) -> None:
+def show_run_command(
+    run: RunId,
+    tenant: Tenant,
+    as_: As = None,
+    as_json: Json = False,
+    outputs: Annotated[
+        bool, typer.Option("--outputs", help="Each step's input and output, as JSON.")
+    ] = False,
+) -> None:
     """A run's status, cost, failure and steps."""
-    in_runtime(lambda rt, c: show_run(rt, c, tenant, run, as_account=as_, as_json=as_json))
+    in_runtime(
+        lambda rt, c: show_run(rt, c, tenant, run, as_account=as_, as_json=as_json, outputs=outputs)
+    )
 
 
 @ops_app.command("events")

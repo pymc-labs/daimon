@@ -28,16 +28,17 @@ def _message(place: SimpleNamespace, at: datetime) -> SimpleNamespace:
 
 
 class _Place(SimpleNamespace):
-    """A channel or thread: its messages, and pages that fail when `fail` is set."""
+    """A channel or thread: its messages, and pages that fail when `fail` is set. Each walk
+    stops at `limit`, as discord.py's does."""
 
-    async def history(self, **_: object) -> AsyncIterator[SimpleNamespace]:
-        for at in self.times:
+    async def history(self, *, limit: int | None, **_: object) -> AsyncIterator[SimpleNamespace]:
+        for at in self.times[:limit]:
             if self.fail:
                 raise discord.HTTPException(cast(Any, SimpleNamespace(status=500, reason="x")), "x")
             yield _message(self, at)
 
-    async def archived_threads(self, **_: object) -> AsyncIterator[_Place]:
-        for t in self.archived:
+    async def archived_threads(self, *, limit: int | None, **_: object) -> AsyncIterator[_Place]:
+        for t in self.archived[:limit]:
             yield t
 
 
@@ -45,7 +46,7 @@ def _place(n: int, *times: datetime, parent: int | None = None, **kw: Any) -> _P
     born = kw.pop("born", SINCE - timedelta(days=9))
     return _Place(
         id=time_snowflake(born) + n, name=f"p{n}", parent_id=parent, times=list(times),
-        archived=[], type=discord.ChannelType.public_thread, **{"fail": False, **kw},
+        archived=[], **{"fail": False, "type": discord.ChannelType.public_thread, **kw},
     )  # fmt: skip
 
 
@@ -55,11 +56,8 @@ async def _walk(
     async def listed() -> tuple[_Place, ...]:
         return active
 
-    async def may_read(_t: object) -> bool:
-        return True
-
     return await walk_window(
-        parents, listed, may_read, since=SINCE, until=UNTIL, exclude=exclude, threads=True
+        parents, listed, lambda _t: True, since=SINCE, until=UNTIL, exclude=exclude, threads=True
     )
 
 
@@ -100,6 +98,42 @@ async def test_an_excluded_thread_is_left_out() -> None:
     window = await _walk([parent], active=(kept, left), exclude=frozenset({str(left.id)}))
     assert [t.id for t in window.threads] == [str(kept.id)]
     assert {m.channel for m in window.messages} == {str(parent.id), str(kept.id)}
+
+
+async def test_an_excluded_channel_takes_its_threads_with_it() -> None:
+    kept, left = _place(1, SINCE), _place(2, SINCE)
+    under = _place(3, SINCE, parent=left.id)
+    left.archived = [_place(4, SINCE, parent=left.id, archive_timestamp=UNTIL)]
+    window = await _walk([kept, left], active=(under,), exclude=frozenset({str(left.id)}))
+    assert (window.threads, [m.channel for m in window.messages]) == ([], [str(kept.id)])
+
+
+async def test_a_private_thread_is_never_read() -> None:
+    parent = _place(1)
+    private = discord.ChannelType.private_thread
+    parent.archived = [_place(2, SINCE, parent=parent.id, archive_timestamp=UNTIL, type=private)]
+    window = await _walk([parent], active=(_place(3, SINCE, parent=parent.id, type=private),))
+    assert (window.threads, window.messages) == ([], [])
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_a_thread_is_read_only_as_the_read_policy_allows(
+    monkeypatch: pytest.MonkeyPatch, allowed: bool
+) -> None:
+    asked: list[tuple[object, ...]] = []
+
+    def allows(thread: str, parent: str, *, caller_checked: bool, public_thread: bool) -> bool:
+        asked.append((thread, parent, caller_checked, public_thread))
+        return allowed
+
+    monkeypatch.setattr(_window, "_history_allowed", lambda _p, _m: True)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    parent = _place(1)
+    thread = _place(2, parent=parent.id)
+    policy = cast(Any, SimpleNamespace(allows=allows))
+    assert _window.thread_allowed(thread, [parent], cast(Any, None), policy) is allowed
+    assert asked == [(str(thread.id), str(parent.id), True, True)]
+    private = _place(3, parent=parent.id, type=discord.ChannelType.private_thread)
+    assert not _window.thread_allowed(private, [parent], cast(Any, None), policy)
 
 
 async def test_a_bot_without_message_content_reads_nothing(

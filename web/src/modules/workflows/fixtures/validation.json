@@ -17,7 +17,12 @@
   "private_output",
   "waiver_too_long",
   "approval_options",
-  "schema"
+  "schema",
+  "sealed_shared",
+  "sealed_label",
+  "sealed_call",
+  "sealed_state",
+  "retention_unsealed"
  ],
  "cases": [
   {
@@ -7719,6 +7724,187 @@
     "schema:ask"
    ],
    "warnings": []
+  },
+  {
+   "name": "a sealed private workflow keeping runs 7 days",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    },
+    "retention_days": 7
+   },
+   "errors": [],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "a sealed workflow is never shared",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "shared",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "sealed_shared:"
+   ],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "a sealed workflow's runs have no label",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    },
+    "label": "Run"
+   },
+   "errors": [
+    "sealed_label:"
+   ],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "a sealed workflow is never called",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    },
+    "triggers": [
+     {
+      "id": "c",
+      "kind": "call"
+     }
+    ]
+   },
+   "errors": [
+    "sealed_call:"
+   ],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "a sealed workflow saves no state",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "sealed": true,
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish",
+      "state": {
+       "k": "1"
+      }
+     }
+    }
+   },
+   "errors": [
+    "sealed_state:"
+   ],
+   "warnings": [],
+   "grants": [
+    "sealed:"
+   ]
+  },
+  {
+   "name": "only a sealed workflow keeps runs its own time",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Digest",
+    "visibility": "private",
+    "start": "t",
+    "nodes": {
+     "t": {
+      "kind": "transform",
+      "set": {
+       "x": "1"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    },
+    "retention_days": 7
+   },
+   "errors": [
+    "retention_unsealed:"
+   ],
+   "warnings": [],
+   "grants": []
   }
  ]
 }

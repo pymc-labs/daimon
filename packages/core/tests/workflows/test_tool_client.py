@@ -14,6 +14,7 @@ import anthropic
 import httpx
 import pytest
 from daimon.core.mcp_tool_call import CallFailure, McpCallError
+from daimon.core.own_tools import RETRY_HINT
 from daimon.core.tool_safety import ResolvedAgentToolRule, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import RuleLookup
 from daimon.core.workflows import tool_client
@@ -324,3 +325,27 @@ async def test_an_own_tool_runs_as_the_run_as_person_on_a_one_call_credential(
     assert minted["workflow_execution"] == WorkflowExecution(run.id, work.step.id)
     assert (minted["action_step"], minted["surface"]) == (True, "provider_turn")
     assert revoked == [minted["jti"]], "the credential ends with the call"
+
+    async def unreachable(_work: object) -> tuple[str, str]:
+        raise anthropic.APIConnectionError(request=httpx.Request("GET", "https://api.example.com"))
+
+    down = McpToolClient(cast(Any, None), sm, settings, unreachable)
+    with pytest.raises(ToolFailed) as failed:
+        await down.call(work, own, "read_window", {})
+    assert (failed.value.sent, failed.value.transient) == (False, True), (
+        "a lost agent fails the step"
+    )
+
+    @asynccontextmanager
+    async def refusing(
+        _url: str, _token: str | None, **_: object
+    ) -> AsyncIterator[SimpleNamespace]:
+        async def call_tool(_name: str, _args: object) -> str:
+            raise McpCallError("tool_error", text=f"Discord failed a page. {RETRY_HINT}")
+
+        yield SimpleNamespace(call_tool=call_tool)
+
+    monkeypatch.setattr(tool_client, "mcp_tool_session", refusing)
+    with pytest.raises(ToolFailed, match="Discord failed a page") as failed:
+        await client.call(work, own, "read_window", {})
+    assert failed.value.transient, "Daimon's own words say a retry may help"

@@ -470,17 +470,13 @@ async def failure_hidden(session: AsyncSession, run: RunRow, reader: uuid.UUID |
 
 
 async def hides_output(session: AsyncSession, run: RunRow, reader: uuid.UUID | None) -> bool:
-    """Whether `reader` misses the run's private output: a sealed workflow's, anyone but its
-    owner; `memory: personal` steps', anyone but the person it runs as."""
-    spec = parse_spec(await _spec_of(session, run, {}))
-    if spec.sealed:
-        workflow = await workflows_store.get_workflow(
-            session, tenant_id=run.tenant_id, workflow_id=run.workflow_id
-        )
-        return reader is None or workflow is None or reader != workflow.owner_account_id
+    """Whether `reader` misses the run's private output: a sealed workflow's or a
+    `memory: personal` step's, anyone but the person it runs as. A sealed run runs only as
+    the owner it had then, so a later owner sees none of it."""
     if reader is not None and reader == run.run_as_account_id:
         return False
-    return bool(private_steps(spec))
+    spec = parse_spec(await _spec_of(session, run, {}))
+    return bool(spec.sealed or private_steps(spec))
 
 
 #: Rows that end an attempt carry its cost, as `runs.ts` `project` reads it.
@@ -1195,7 +1191,7 @@ async def step_detail(
         rejections=[
             {"attempt": 1, "errors": list(e.data.get("errors") or [])}
             for e in events
-            if e.type == "step.contract_rejected" and e.step_key == key
+            if e.type == "step.contract_rejected" and e.step_key == key and not secret
         ],
         proposals=[],
         activity=[

@@ -1225,11 +1225,22 @@ async def start_run(
                 return Refusal("not_found", f"Version {version} of this workflow is gone.")
             spec_document, skills = row.spec, row.skills or {}
         source_steps = await workflow_runs.list_steps(session, source.id) if source else []
+        if (
+            source is not None
+            and source.run_as_account_id != start.run_as_account_id
+            and (await run_spec(session, source)).sealed
+        ):
+            return Refusal("sealed", "Only the person a sealed run ran as can rerun it.")
         if source is not None and await hides_output(session, source, start.run_as_account_id):
             # Another person's fork reuses none of the run-as person's private results.
             hidden = secret_steps(await run_spec(session, source))
             source_steps = [s for s in source_steps if s.node_id not in hidden]
         spec = parse_spec(spec_document)
+        if spec.sealed and (
+            start.run_as_account_id is None or start.run_as_account_id != workflow.owner_account_id
+        ):
+            # Its runs show only to the person they run as: never another's access.
+            return Refusal("sealed", "A sealed workflow runs only as its owner.")
         workflow_facts = await _workflow_facts(session, workflow, spec)
     given = start.inputs if start.inputs is not None else (source.inputs if source else {})
     inputs, problems = engine.resolve_inputs(spec, given)
@@ -1607,6 +1618,17 @@ async def settle(
         if held is None:
             return False
         run, step = held
+        cap = settings.workflows.run_output_max_bytes
+        if isinstance(outcome, engine.Succeeded) and outcome.output is not None:
+            size = len(json.dumps(outcome.output, default=str).encode())
+            if await workflow_runs.output_bytes(session, run.id) + size > cap:
+                # A result past the run's cap fails the step rather than fill the database.
+                outcome = engine.Failed("fatal", f"The run's step results passed {cap} bytes.")
+        cap = settings.workflows.run_output_max_bytes
+        if isinstance(outcome, engine.Succeeded) and outcome.output is not None:
+            size = len(json.dumps(outcome.output, default=str).encode())
+            if await workflow_runs.output_bytes(session, run.id) + size > cap:
+                outcome = engine.Failed("fatal", f"The run's step results passed {cap} bytes.")
         attempts = await workflow_runs.list_attempts(session, step_id)
         number = attempts[-1].number if attempts else 1
         failed = isinstance(outcome, engine.Failed)
