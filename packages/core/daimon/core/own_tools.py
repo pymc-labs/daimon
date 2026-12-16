@@ -70,7 +70,7 @@ LEAD_INTAKE_STEP_TOOLS: Final[frozenset[str]] = frozenset(
 #: Daimon's own tools a workflow's Action step may call as its run-as person, and what each
 #: does. Any other own tool refuses at publish and at the server.
 ACTION_STEP_TOOLS: Final[Mapping[str, Literal["read", "write"]]] = MappingProxyType(
-    {"read_window": "read"}
+    {"read_window": "read", "artifact_db_query": "read", "artifact_db_write": "write"}
 )
 
 _REPLACEMENT: Final[Mapping[str, str]] = MappingProxyType(

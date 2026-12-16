@@ -172,6 +172,8 @@ A private workflow with `sealed: true` shows its runs' inputs, outputs and messa
 its owner. Others see each step's status, timings and error class. A sealed workflow has no
 `label` or `card`, and no workflow can call it. Its `retention_days` keeps finished runs for
 fewer days than the deployment does, at least 1. A seal needs an admin's approval.
+A [page lock](imports.md#lock-a-page) can pin one sealed version, whose runs' `artifact_db_write`
+Actions then write the locked page.
 
 ## Board and calendar
 
