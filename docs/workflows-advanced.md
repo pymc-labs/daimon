@@ -179,14 +179,15 @@ sees none of them. Others see each step's status, timings and error class. Only 
 can rerun or fork a sealed run.
 
 A sealed workflow stays private, has no `label`, `card` or saved `state`, and no workflow can
-call it. Its `retention_days` keeps finished runs for fewer days than the deployment does, at
-least 1. A seal needs an admin's approval.
+call it. It may call an unsealed workflow, whose runs follow that workflow's own visibility.
+Its `retention_days` keeps finished runs for fewer days than the deployment does, at least 1.
+A seal needs an admin's approval.
 A [page lock](imports.md#lock-a-page) can pin one sealed version, whose runs' `artifact_db_write`
-Actions then write the locked page. Such Actions get data back, `{revision, documents}` from
-`artifact_db_query` and `{revision, deleted}` from a write, and it is outside input.
+Actions then write the locked page. Such Actions get data back, `{revision, deleted}` from a
+write and `{revision, documents}` from `artifact_db_query`, and it is outside input.
 
 `daimon workflows show-run <run> --tenant <id> --outputs` prints each step's input and output
-as JSON.
+as JSON. An operator acting `--as` the person a sealed run ran as sees its data.
 
 ## Board and calendar
 

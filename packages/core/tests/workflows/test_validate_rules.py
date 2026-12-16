@@ -850,6 +850,9 @@ def _parent(
     return _with({"start": "call", "nodes": {"call": call, "t": after, "done": {"kind": "finish"}}})
 
 
+_SEALED: dict[str, JsonValue] = {"sealed": True, "visibility": "private"}
+
+
 @pytest.mark.parametrize(
     ("spec", "kids", "expected"),
     [
@@ -878,6 +881,8 @@ def _parent(
             {"warning:child_concurrency"},
         ),
         (_parent({"n": "a"}), {_KID: _child(_ME)}, {"error:call_cycle"}),
+        (_parent({"n": "a"}) | _SEALED, {_KID: _child()}, set[str]()),
+        (_parent({"n": "a"}), {_KID: _child() | _SEALED}, {"error:sealed_call"}),
         (
             _parent({"n": "a"}),
             {
@@ -899,6 +904,8 @@ def _parent(
         "open output",
         "concurrency",
         "cycle",
+        "sealed caller",
+        "sealed child",
         "too deep",
     ],
 )

@@ -24,6 +24,7 @@ from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import internal_token_label, mint_agent_mcp_token
+from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
 from daimon.core.mcp_server_url import ascii_mcp_url, same_ascii_mcp_url
 from daimon.core.mcp_tool_annotations import annotations_from_mcp
 from daimon.core.mcp_tool_call import (
@@ -117,9 +118,14 @@ def _enabled(agent: Any, server: str, tool: str) -> bool:  # noqa: ANN401 - MA a
 
 
 def own_server_url(settings: Settings) -> str | None:
-    """Daimon's own server, when this deployment serves it to Action steps."""
+    """Daimon's own server, when this deployment serves it to Action steps at a public https URL."""
     mcp = settings.mcp
-    return str(mcp.public_url) if mcp.public_url and mcp.jwt_secret else None
+    if not (mcp.public_url and mcp.jwt_secret):
+        return None
+    try:
+        return assert_public_https_url(str(mcp.public_url))
+    except McpUrlError:
+        return None
 
 
 @dataclass(frozen=True)

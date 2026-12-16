@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
+
+import pytest
+from daimon.core import own_tools
 from daimon.core.own_tools import (
     ACTION_STEP_ONLY_TOOLS,
     LEAD_INTAKE_STEP_TOOLS,
@@ -81,3 +85,14 @@ def test_a_call_stands_for_the_older_tools_its_arguments_name() -> None:
     }
     assert candidate_old_names("delete_post", {"message": "1"}) == REPLACED_BY["delete_post"]
     assert candidate_old_names("send_message", {}) == frozenset(), "an older tool stands alone"
+
+
+def test_chats_keep_an_action_step_tool_that_is_not_action_step_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tools = MappingProxyType({**own_tools.ACTION_STEP_TOOLS, "shared_lookup": "read"})
+    monkeypatch.setattr(own_tools, "ACTION_STEP_TOOLS", tools)
+    for new_set in (True, False):
+        hidden = own_tools.hidden_for_set(new_set, in_routine_run=False)
+        assert "shared_lookup" not in hidden, "a chat still sees it"
+        assert hidden >= ACTION_STEP_ONLY_TOOLS, "a chat never sees an action-step-only tool"

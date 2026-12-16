@@ -74,6 +74,22 @@ async def test_items_run_within_concurrency_and_output_in_item_order(
     await world.verified(run.id)
 
 
+async def test_a_for_each_counts_its_items_once_toward_the_runs_output_cap(
+    db_session: AsyncSession,
+) -> None:
+    nodes = each() | {"a": {"kind": "agent", "instructions": "Sum up", "next": "f"}}
+    nodes["each"]["next"] = "a"
+    world = await make_world(db_session, nodes, "each")
+    # Two 8-byte items and a 10-byte result fit; counting the gathered 20 bytes too would not.
+    capped = world.settings.workflows.model_copy(update={"run_output_max_bytes": 31})
+    world.settings = world.settings.model_copy(update={"workflows": capped})
+    run = await world.run(inputs={"names": NAMES[:2]})
+    for i in range(2):
+        await world.execute(await world.claim(run.id, f"each[{i}]"), engine.Succeeded({"n": i}))
+    await world.execute(await world.claim(run.id, "a"), engine.Succeeded({"t": "x"}))
+    assert (await world.steps(run.id))["a"].status == "succeeded"
+
+
 async def test_a_for_each_with_too_many_files_keeps_the_most_a_step_keeps_and_says_so(
     db_session: AsyncSession,
 ) -> None:

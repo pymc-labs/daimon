@@ -4,4 +4,4 @@
   Action can call `daimon-mcp/read_window` to read a Discord window's public
   threads; chat agents never see that tool. Code step inputs and results hold
   4 MiB each, and a run's step results 64 MiB in all. `daimon workflows show-run
-  --json --outputs` prints step inputs and outputs.
+  --outputs` prints step inputs and outputs as JSON.

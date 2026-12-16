@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Text, and_, case, cast, delete, func, literal, or_, select, true, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 ACTIVE_RUN_STATES = ("queued", "running", "waiting")
 ACTIVITY_LIMIT = 200
@@ -405,11 +406,18 @@ async def work_of_session(
 
 
 async def output_bytes(session: AsyncSession, run_id: uuid.UUID) -> int:
-    """The size of every result the run's steps and items hold, as JSON text."""
+    """The size of every result the run's steps and items hold, as JSON text.
+
+    A For each step's output only gathers its items', so it is not counted again.
+    """
+    item = aliased(WorkflowStep)
     total = await session.scalar(
         select(
             func.coalesce(func.sum(func.octet_length(cast(WorkflowStep.output, Text))), 0)
-        ).where(WorkflowStep.run_id == run_id)
+        ).where(
+            WorkflowStep.run_id == run_id,
+            ~select(item.id).where(item.parent_step_id == WorkflowStep.id).exists(),
+        )
     )
     return int(total or 0)
 
