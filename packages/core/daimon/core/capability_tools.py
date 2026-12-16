@@ -58,8 +58,6 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "eval_run_estimate",
             "eval_run_start",
             "eval_run_status",
-            "eval_run_summary",
-            "eval_run_blind_export",
             "eval_run_cancel",
             "eval_review_queues",
             "eval_review_next",

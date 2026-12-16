@@ -733,9 +733,32 @@
       },
       "SuiteTarget": {
         "additionalProperties": false,
+        "description": "An MCP server the workspace's agents connect; cases map participants to its profiles.",
         "properties": {
+          "confirm": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "name": {
             "type": "string"
+          },
+          "reset": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/TargetReset"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "tools": {
             "anyOf": [
@@ -750,10 +773,31 @@
               }
             ],
             "default": null
+          },
+          "url": {
+            "type": "string"
           }
         },
         "required": [
-          "name"
+          "name",
+          "url"
+        ],
+        "type": "object"
+      },
+      "TargetReset": {
+        "additionalProperties": false,
+        "description": "The target's own tool the relay calls before each item, as profile `as`.",
+        "properties": {
+          "as": {
+            "type": "string"
+          },
+          "tool": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool",
+          "as"
         ],
         "type": "object"
       },

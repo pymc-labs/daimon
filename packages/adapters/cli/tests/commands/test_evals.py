@@ -24,8 +24,7 @@ def test_bundle_validate_when_case_edited_then_exits_with_problems(tmp_path: Pat
 
 
 def test_runs_when_listing_commands_then_summary_and_blind_export_take_out_and_key() -> None:
-    """Parity with the MCP tools `eval_run_summary` and `eval_run_blind_export`: the file and the key
-    are written apart, so both paths are required."""
+    """A blind export writes the file and the key apart, so both paths are required."""
     runner = CliRunner()
     assert runner.invoke(app, ["evals", "runs", "summary", "--help"]).exit_code == 0
     blind = runner.invoke(app, ["evals", "runs", "blind-export", "run-1", "--key", "k.json"])
