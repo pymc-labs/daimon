@@ -51,6 +51,8 @@ export type Node = {
   channel?: string; attach?: string; answer?: AnswerShape
   /** Where a reply with no option word goes. */
   otherwise?: string
+  /** A choice run for each item: its answers, as it has no steps to route to. */
+  options?: string[]
   // wait
   for?: string; until?: string; event?: { source: string; match?: string }
   poll?: { agent?: string; tool: string; args?: Record<string, unknown>; every: string; until: string }
@@ -98,6 +100,8 @@ export type Spec = {
   defaults?: { agent?: string; budget_usd?: number }; limits?: { deadline?: string; max_steps?: number; budget_usd?: number }
   /** Channels and people templated targets may reach; the board card; business days count in `timezone`. */
   destinations?: string[]; card?: { fields: Record<string, string>; date?: string }; timezone?: string
+  /** An admin's reason untrusted data may reach every step's writes unreviewed. */
+  untrusted_waiver?: string
   start: string; nodes: Record<string, Node>
 }
 
@@ -124,6 +128,8 @@ export type Workflow = WorkflowSummary & {
   /** Admins approve new grants. Owners are not admins by that role. */
   is_admin: boolean
   pending_request: PublishRequest | null
+  /** The newest request once an admin decided it, until a later publish. */
+  decided_request: PublishRequest | null
   /** The last publish in this session, shown on the page until the next edit. */
   published: { version: number; by: Person; at: string; note: string; approved_by: Person | null } | null
   /** One-step workflows migrated from a routine: its last result before the move. */
@@ -160,6 +166,8 @@ export type RunSummary = {
   workflow: { id: string; name: string }; waiting_reason: WaitingReason | null; triggered_by: Person | null
   /** Set once Retry from failure ran on this run. */
   redriven: boolean
+  /** People asked by an open approval or question who have not answered; null unless waiting. */
+  waiting_on?: number | null
 }
 
 /** A run on the board or the calendar: its stage now, the card fields the spec names, and its calendar day. */
@@ -191,20 +199,29 @@ export type RunWait = {
   kind: WaitKind; status: "waiting" | "completed" | "timed_out" | "cancelled"; addressees: Person[]
   opened_at: string; expires_at: string | null; closed_at: string | null; decision: string | null; decider: Person | null
   sent: Sent[]; attachments: FileRef[]; answer: Answer | null
+  /** Each person's answer so far: an approval that needs several waits on the rest. */
+  answers: WaitAnswer[]
 }
+export type WaitAnswer = { by: Person | null; decision: string | null; at: string }
+/** A For each's asks: items answered, waiting and timed out, and the people still to answer one. */
+export type AskProgress = { answered: number; waiting: number; timed_out: number; people: number }
+/** What a For each item's ask came to; its answer is the item's output (`run_views.item_answer`). */
+export type StepAnswer = { kind: "approved" | "declined" | "timed_out" | "chose" | "answered"; label: string }
 /** One visit of a node, or one For each item. `key` is `node`, `node#2` for a later visit, `node[3]` for an item. */
 export type StepRun = {
   key: string; node: string; visit: number; item: { index: number; label: string } | null
   status: StepStatus; started_at: string | null; ended_at: string | null; cost_usd: number
   route: string | null; attempts: Attempt[]; wait: RunWait | null; lane: string | null
   /** For each: items done and in all. */
-  progress: { done: number; total: number } | null
+  progress: (Partial<AskProgress> & { done: number; total: number }) | null
   /** Why it failed or waits for a decision. */
   reason: string | null
   /** Edge keys (`from:slot`) that led here. */
   via: string[]
   /** Reused from an earlier run (Run from here) or a pinned output (test run). */
   reused: "fork" | "pinned" | null
+  /** An item whose ask settled: what it said, in place of a plain success. */
+  answer: StepAnswer | null
 }
 export type Lane = { id: string; agent: string; session: string }
 export type RunFailure = { reason: string; message: string; step: string | null }
@@ -224,7 +241,7 @@ export type EventType =
   | "run.queued" | "run.started" | "run.waiting" | "run.resumed" | "run.succeeded" | "run.failed" | "run.cancelled" | "run.timed_out" | "run.redriven" | "run.forked_from"
   | "step.ready" | "step.skipped" | "step.started" | "step.brief_sent" | "step.question_asked" | "step.output_recorded" | "step.route_chosen"
   | "step.contract_rejected" | "step.nudged" | "step.retry_scheduled" | "step.succeeded" | "step.failed" | "step.cancelled" | "step.unknown" | "step.resolved_by"
-  | "proposal.recorded" | "proposal.decided" | "proposal.sent" | "wait.opened" | "wait.posted" | "wait.reminded" | "wait.answer_refused" | "wait.decided" | "wait.timed_out"
+  | "proposal.recorded" | "proposal.decided" | "proposal.sent" | "wait.opened" | "wait.posted" | "wait.reminded" | "wait.answer_refused" | "wait.answered" | "wait.decided" | "wait.timed_out"
   | "budget.checked" | "budget.exceeded" | "delivery.queued" | "delivery.sent" | "delivery.skipped" | "delivery.refused"
 /** One ledger row. `data` carries what the projection needs; `hash` chains it to the row before. */
 export type RunEvent = {
@@ -269,10 +286,12 @@ export type Delivery = { id: string; received_at: string; inputs: Record<string,
 
 // ---------- Publish and inbox ----------
 
-export type RequestStatus = "pending" | "approved" | "rejected"
+export type RequestStatus = "pending" | "approved" | "rejected" | "replaced"
 export type PublishRequest = {
   id: string; workflow: { id: string; name: string }; version: number; note: string; by: Person; at: string; revision: number
   grants: Grant[]; status: RequestStatus; decided_by: Person | null; decided_at: string | null; comment: string | null
+  /** Where its requester sees the answer; set for the requester alone. */
+  told?: string | null
 }
 export type PublishBody = { note: string }
 
@@ -283,7 +302,7 @@ export type InboxItem = {
   /** `step` is the run's step key; `step_title` its title, else the key. */
   step: string | null; step_title?: string | null; asked_by: string; since: string; expires_at: string | null; decision: Decision | null
 }
-export type InboxRoute = { name: string; label: string; primary: boolean; comment: boolean }
+export type InboxRoute = { name: string; label: string; primary: boolean; comment: boolean; comment_optional?: boolean }
 export type Bound = { tool: string; label: string; step: string; args: Record<string, unknown> }
 export type InboxProposal = { id: string; tool: string; title: string; detail: string }
 export type InboxDetail = InboxItem & {

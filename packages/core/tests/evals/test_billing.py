@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
+import pytest
 from daimon.core._models import UsageEvent
 from daimon.core.evals import billing
 from daimon.core.evals.access import Subject
@@ -51,8 +52,9 @@ async def test_bill_item_when_run_twice_then_each_debit_lands_once_and_late_ones
     assert item is not None
     eval_row = await tenants.get_tenant(db_session, EVAL_TENANT_ID)
     assert eval_row is not None
+    # A session no list names (a recovered or retried turn's) is billed by its channel.
     used = await make_usage_event(db_session, tenant=eval_row, platform_user_id=None,
-                                  managed_session_id=f"eval-item:{item.id}")  # fmt: skip
+                                  managed_session_id="recovered", channel_id=item_channel(item.id))  # fmt: skip
     await _debit(db_session_factory, item.id, "turn:1")
     await billing.bill_item(db_session_factory, item.id)
     await billing.bill_item(db_session_factory, item.id)
@@ -126,3 +128,29 @@ async def test_start_when_a_member_sets_a_large_cap_then_it_starts_billed_to_the
     run = await runs.status(sam, run_id)
     assert isinstance(run, Run) and run.status == "approved", run.status
     assert run.ext and run.ext[billing.BILLED_TO] == {"platform_user_id": "alex", "platform": "web"}
+
+
+async def test_bill_unsettled_when_an_item_is_gone_then_the_eval_tenant_absorbs_it_once(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await eval_tenant(db_session_factory)
+    gone, failing = uuid.uuid4(), uuid.uuid4()
+    await _debit(db_session_factory, gone, "turn:gone")
+    await _debit(db_session_factory, failing, "turn:failing")
+    real = billing.bill_item
+
+    async def bill_item(sessions: async_sessionmaker[AsyncSession], item_id: uuid.UUID) -> None:
+        if item_id == failing:
+            raise RuntimeError("boom")
+        await real(sessions, item_id)
+
+    monkeypatch.setattr(billing, "bill_item", bill_item)
+    await billing.bill_unsettled(db_session_factory)
+    await billing.bill_unsettled(db_session_factory)
+    assert await tenant_ledger.unsettled_channels(db_session, tenant_id=EVAL_TENANT_ID) == [
+        item_channel(failing)
+    ], "a failing channel leaves the others billed"
+    rows = await tenant_ledger.list_for_tenant(db_session, tenant_id=EVAL_TENANT_ID)
+    assert [r.delta_usd for r in rows if r.reason == billing.EVAL_UNBILLED] == [Decimal("0.25")]

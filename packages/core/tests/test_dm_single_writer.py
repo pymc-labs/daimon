@@ -25,6 +25,7 @@ _DEFAULT_AGENT_ALLOWED = {"core/daimon/core/dm_settings.py"}
 _ON_OFF_ALLOWED = {
     "core/daimon/core/dm_import.py",  # turning DMs off when an env policy says disabled
     "testing/daimon/testing/factories.py",  # fixtures
+    "testing/daimon/testing/workflows.py",  # fixtures
 }
 # Callers of the features writer itself that may name `direct_messages`.
 _FEATURE_KEY_ALLOWED = {

@@ -637,18 +637,18 @@ async def cost_for_session(
     )
 
 
-async def copy_session_events(
+async def copy_channel_events(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
-    session_ids: Collection[str],
+    channel_id: str,
     to_tenant_id: uuid.UUID,
     platform_user_id: str | None,
     prefix: str,
 ) -> None:
-    """Copy the rows of these sessions to another tenant under `platform_user_id`, as session
-    `{prefix}{session}`, with no channel or agent. An upsert: a later revision of a row (the
-    outbox updates rows in place) updates its copy."""
+    """Copy the rows spent on this channel to another tenant under `platform_user_id`, as
+    session `{prefix}{session}`, with no channel or agent. An upsert: a later revision of a row
+    (the outbox updates rows in place) updates its copy."""
     counts = (
         "model", "input_tokens", "output_tokens", "cache_read_input_tokens",
         "cache_creation_input_tokens", "observation_revision", "web_searches",
@@ -661,7 +661,7 @@ async def copy_session_events(
         (literal(prefix) + UsageEvent.managed_session_id).label("managed_session_id"),
         UsageEvent.event_id,
         *(getattr(UsageEvent, name) for name in counts),
-    ).where(UsageEvent.tenant_id == tenant_id, UsageEvent.managed_session_id.in_(session_ids))
+    ).where(UsageEvent.tenant_id == tenant_id, UsageEvent.channel_id == channel_id)
     insert = pg_insert(UsageEvent).from_select(
         ["tenant_id", "occurred_at", "platform_user_id", "managed_session_id", "event_id",
          *counts], source,

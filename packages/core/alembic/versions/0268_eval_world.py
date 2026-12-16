@@ -16,8 +16,8 @@ from alembic import op
 from sqlalchemy import Text
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0267_eval_world"
-down_revision: str | None = "0266_eval_scrub_entities"
+revision: str = "0268_eval_world"
+down_revision: str | None = "0267_eval_scrub_entities"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

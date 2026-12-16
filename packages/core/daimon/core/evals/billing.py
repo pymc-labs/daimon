@@ -11,6 +11,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Final
 
+import structlog
 from daimon.core.evals.access import Subject
 from daimon.core.evals.eval_tenant import EVAL_TENANT_ID, item_channel, item_of_channel
 from daimon.core.evals.format import JsonObject
@@ -20,12 +21,16 @@ from daimon.core.stores import evals as store
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+log = structlog.get_logger()
+
 BILLED_TO: Final = "daimon.billed_to"
 """Who a run's spend is billed to (`Payer`, in the run's `ext`)."""
 EVAL_REBILLED: Final = "eval_rebilled"
 SANDBOX_DEBIT: Final = "eval_sandbox_debit"
+EVAL_UNBILLED: Final = "eval_unbilled"
 _COPY: Final = "eval:"
 _OFFSET: Final = "eval-offset:"
+_UNBILLED: Final = "eval-unbilled:"
 
 
 class Payer(BaseModel):
@@ -88,19 +93,21 @@ async def bill_item(sessions: async_sessionmaker[AsyncSession], item_id: uuid.UU
         item = await eval_runs.get_item(session, item_id=item_id)
         run = item and await store.run_by_id(session, item.run_id)
         if item is None or run is None:
-            return  # its run was deleted: nothing is left to bill
+            # Its run or workspace is gone: the eval tenant absorbs the spend, once.
+            await tenant_ledger.settle_channel(
+                session, tenant_id=EVAL_TENANT_ID, channel_id=item_channel(item_id),
+                reason=EVAL_UNBILLED, key_prefix=f"{_UNBILLED}{item_id}:",
+            )  # fmt: skip
+            log.warning("eval_billing.unbilled", item_id=str(item_id))
+            return
         payer = run_payer(run.document)
         await tenant_ledger.copy_channel_entries(
             session, tenant_id=EVAL_TENANT_ID, channel_id=item_channel(item_id),
             to_tenant_id=item.tenant_id, copy_prefix=_COPY, offset_prefix=_OFFSET,
             offset_reason=EVAL_REBILLED,
         )  # fmt: skip
-        ext = item.document.get("ext")
-        turns = ext.get(eval_runs.ITEM_SESSIONS) if isinstance(ext, dict) else None
-        turn_sessions = [s for s in turns if isinstance(s, str)] if isinstance(turns, list) else []
-        await usage_events.copy_session_events(
-            session, tenant_id=EVAL_TENANT_ID,
-            session_ids=[*turn_sessions, f"eval-item:{item_id}", f"eval-cli:{item_id}"],
+        await usage_events.copy_channel_events(
+            session, tenant_id=EVAL_TENANT_ID, channel_id=item_channel(item_id),
             to_tenant_id=item.tenant_id,
             platform_user_id=payer and payer.platform_user_id, prefix=_COPY,
         )  # fmt: skip
@@ -112,5 +119,9 @@ async def bill_unsettled(sessions: async_sessionmaker[AsyncSession]) -> None:
     async with sessions() as session:
         channels = await tenant_ledger.unsettled_channels(session, tenant_id=EVAL_TENANT_ID)
     for channel in channels:
-        if (item_id := item_of_channel(channel)) is not None:
+        if (item_id := item_of_channel(channel)) is None:
+            continue
+        try:
             await bill_item(sessions, item_id)
+        except Exception as exc:  # one channel failing leaves the others billed
+            log.error("eval_billing.bill_failed", channel=channel, error=type(exc).__name__)

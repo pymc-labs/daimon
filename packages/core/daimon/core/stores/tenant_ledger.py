@@ -429,3 +429,22 @@ async def unsettled_channels(session: AsyncSession, *, tenant_id: uuid.UUID) -> 
         .having(func.sum(TenantLedger.delta_usd) != 0)
     )
     return [c for c in (await session.execute(stmt)).scalars().all() if c is not None]
+
+
+async def settle_channel(
+    session: AsyncSession, *, tenant_id: uuid.UUID, channel_id: str, reason: str, key_prefix: str
+) -> None:
+    """Net the channel to zero with one entry (`reason`) when it holds money. The key counts
+    the channel's entries, so a retry adds nothing and later spend settles again."""
+    held, count = (
+        await session.execute(
+            select(
+                func.coalesce(func.sum(TenantLedger.delta_usd), Decimal("0")), func.count()
+            ).where(TenantLedger.tenant_id == tenant_id, TenantLedger.channel_id == channel_id)
+        )
+    ).one()
+    if held:
+        await insert_entry(
+            session, tenant_id=tenant_id, delta_usd=-held, reason=reason,
+            idempotency_key=f"{key_prefix}{count}", channel_id=channel_id,
+        )  # fmt: skip

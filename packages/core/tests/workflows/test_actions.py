@@ -20,6 +20,10 @@ from daimon.core.stores import (
     workflow_waits,
     workflows,
 )
+from daimon.core.stores import (
+    workflow_publish_requests as publish_requests,
+)
+from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, OPEN_TOOL_SAFETY, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows import (
@@ -27,6 +31,8 @@ from daimon.core.workflows import (
     agent_step,
     engine,
     inbox,
+    preflight,
+    run_views,
     runs,
     service,
     views,
@@ -45,8 +51,8 @@ from daimon.core.workflows.action_step import (
 )
 from daimon.core.workflows.agent_step import step_decider
 from daimon.core.workflows.service import Env
-from daimon.core.workflows.spec import AgentNode
-from daimon.core.workflows.unattended import Call, Decision, decide_unattended_call
+from daimon.core.workflows.spec import AgentNode, parse_spec
+from daimon.core.workflows.unattended import WAIVED, Call, Decision, decide_unattended_call
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -197,6 +203,163 @@ async def test_3_inbound_lead_sends_exactly_the_approved_email(db_session: Async
     send = (await world.steps(tampered.id))["send"]
     assert (failed.status, send.status) == ("failed", "failed"), "a changed call is not sent"
     assert "differs from what was approved" in (send.error_message or "")
+
+
+async def test_a_workflow_waiver_sends_an_unbound_write_and_records_it_with_its_reason(
+    db_session: AsyncSession,
+) -> None:
+    """Untrusted inputs reach an Action with no approval: refused without a waiver; with the
+    workflow's waiver it goes out, and the ledger names the write and the waiver's reason,
+    once it went out (or may have) and not for a call that failed."""
+    send = {"kind": "action", "tool": "gmail/send_message", "args": {"to": "${{ inputs.email }}"}}
+    nodes = {"send": {**send, "next": "done"}, "done": {"kind": "finish"}}
+    reason = "Replies only to the address that wrote in."
+    for waiver in (None, reason):
+        fields = {"untrusted_waiver": waiver} if waiver else {}
+        world = await make_world(db_session, nodes, "send", spec_fields=fields)
+        granted = await world.grant_all()
+        assert ("untrusted_waiver" in granted) is bool(waiver), granted
+        failed = await world.run(inputs={"email": "lead@example.com"}, untrusted_inputs=True)
+        await drive(world, failed.id, {}, Failing(failure=ToolFailed("Down.", sent=False)))
+        async with world.sm() as s:
+            assert await list_events(s, failed.id, types=[WAIVED]) == [], "nothing went out"
+        tools = FakeTools()
+        run = await world.run(inputs={"email": "lead@example.com"}, untrusted_inputs=True)
+        await drive(world, run.id, {}, tools)
+        step = (await world.steps(run.id))["send"]
+        async with world.sm() as s:
+            waived = await list_events(s, run.id, types=[WAIVED])
+        if waiver is None:
+            assert (step.status, tools.calls) == ("failed", []), "the Rule of Two holds"
+            assert waived == [], waived
+            continue
+        assert step.status == "succeeded" and len(tools.calls) == 1, step
+        assert [(e.step_key, e.data) for e in waived] == [
+            ("send", {"tool": "gmail/send_message", "waiver": reason})
+        ], waived
+        cut = await world.run(inputs={"email": "lead@example.com"}, untrusted_inputs=True)
+        await drive(world, cut.id, {}, Failing(failure=ToolFailed("Cut off.", sent=True)))
+        async with world.sm() as s:
+            maybe = await list_events(s, cut.id, types=[WAIVED])
+            shown = [e.detail for e in await run_views.event_views(s, cut) if e.type == WAIVED]
+        assert [e.data for e in maybe] == [
+            {"tool": "gmail/send_message", "waiver": reason, "maybe_sent": True}
+        ], "a send that may have gone out is recorded as possibly sent"
+        assert shown[0].startswith("May have been sent"), shown
+
+
+async def test_a_waived_auto_review_records_a_write_that_may_have_gone_out(
+    db_session: AsyncSession,
+) -> None:
+    """Under the workflow's waiver an auto-reviewed step sends its proposals at once; one cut
+    off mid-send is recorded as possibly sent, not left out of the ledger."""
+    reason = "Replies only to the address that wrote in."
+    nodes: dict[str, Any] = {
+        "file": {
+            "kind": "agent",
+            "instructions": "File",
+            "inputs": {"email": "${{ inputs.email }}"},
+            "writes": "propose",
+            "review": "auto",
+        },
+    }
+    world = await make_world(db_session, nodes, "file", spec_fields={"untrusted_waiver": reason})
+    await world.grant_all()
+    tools = Failing(failure=ToolFailed("Cut off.", sent=True))
+
+    async def agent(work: runs.StepWork) -> engine.Outcome | runs.Park:
+        async with world.sm.begin() as s:
+            await workflow_proposals.add_proposal(
+                s,
+                tenant_id=work.run.tenant_id,
+                step_id=work.step.id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": "A"},
+                reason="untrusted",
+            )
+        settled = await review_proposals(
+            world.sm, world.settings, tools, work, engine.Succeeded({}), NOW
+        )
+        assert settled is not None and not isinstance(settled, runs.Park), "sent unreviewed"
+        return settled
+
+    run = await world.run(inputs={"email": "lead@example.com"}, untrusted_inputs=True)
+    await runs.execute(
+        world.sm, world.settings, {"agent": agent}, await world.claim(run.id, "file")
+    )
+    async with world.sm() as s:
+        waived = await list_events(s, run.id, types=[WAIVED])
+    assert [e.data for e in waived] == [
+        {"tool": "linear/create_issue", "waiver": reason, "maybe_sent": True}
+    ], waived
+
+
+async def test_a_workflow_waiver_holds_only_for_the_reason_and_writers_approved(
+    db_session: AsyncSession,
+) -> None:
+    """An admin's publish approves the workflow's waiver; a new reason, a changed tainted writer
+    or a new tainted step writing by operator policy needs a fresh approval, each checked
+    against the approved spec, so the owner cannot publish it alone."""
+    send = {"kind": "action", "tool": "gmail/send_message", "args": {"to": "${{ inputs.email }}"}}
+    nodes = {"send": {**send, "next": "done"}, "done": {"kind": "finish"}}
+    email = {"email": {"type": "string"}}
+    inputs = {"type": "object", "properties": email, "required": ["email"]}
+    fields = {"untrusted_waiver": "Replies only to the address that wrote in.", "inputs": inputs}
+    world = await make_world(db_session, nodes, "send", spec_fields=fields)
+    admin = Account(tenant_id=world.tenant_id)
+    db_session.add(admin)
+    await db_session.commit()
+    agents = agents_with({"mailer": ["gmail/send_message"]})
+    owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW, agents)
+    approver = Env(
+        world.sm, world.settings, Who(world.tenant_id, admin.id, admin=True), NOW, agents
+    )
+    await service.publish(approver, world.workflow_id, "Ship")
+    draft = await service.get_draft(owner, world.workflow_id)
+    assert draft.new_grants == [], "the admin's publish approved the waiver"
+    again = {**send, "args": {"to": "${{ inputs.email }}", "cc": "x@example.com"}}
+    policy_step = {
+        "kind": "agent", "agent": "mailer", "instructions": "Reply.", "writes": "policy",
+        "inputs": {"to": "${{ inputs.email }}"},
+    }  # fmt: skip
+    approved = draft.spec
+    for change in (
+        {"untrusted_waiver": "Anything goes."},
+        {"nodes": {**nodes, "send": {**again, "next": "done"}}},
+        # Placed before `send`, so the approved writer itself is unchanged.
+        {"start": "reply", "nodes": {**nodes, "reply": {**policy_step, "next": "send"}}},
+    ):
+        await service.save_draft(
+            owner, world.workflow_id, base_revision=draft.revision, spec=approved | change
+        )
+        draft = await service.get_draft(owner, world.workflow_id)
+        new = [(g.kind, g.node) for g in draft.new_grants]
+        assert ("untrusted_waiver", None) in new, f"{change} needs the waiver again: {new}"
+        with pytest.raises(service.Refused, match="Request approval"):
+            await service.publish(owner, world.workflow_id, "Ship")
+        draft = await service.get_draft(owner, world.workflow_id)
+    async with world.sm.begin() as s:
+        flow = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert flow is not None and flow.live_version is not None
+        live = await workflows.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=flow.id, number=flow.live_version
+        )
+        assert live is not None
+        spec, policy = parse_spec(live.spec), world.settings.tool_safety
+        args = (s, flow, flow.live_version, spec, 5.0, policy)
+        assert await preflight.missing_grant(*args) is None, "the run holds the approved waiver"
+        for held in await workflow_runs.live_grants(s, workflow_id=flow.id, version=live.number):
+            if held.node_id is None:
+                await workflow_runs.revoke_grant(s, held.id, "test")
+        await publish_requests.add_grants(
+            s, tenant_id=world.tenant_id, workflow_id=flow.id, version=live.number,
+            grants=[{"kind": "untrusted_waiver", "node_id": None, "pins": {}}],
+            approved_by=admin.id, now=NOW,
+        )  # fmt: skip
+        assert await preflight.missing_grant(*args), "a waiver row with no pin is not held"
 
 
 ONBOARDING: dict[str, Any] = {
@@ -635,6 +798,34 @@ async def test_an_exposed_step_with_allow_proposes_its_writes() -> None:
         True,
         [("crm/create_deal", "Outside data can steer this step.")],
     )
+
+
+async def test_a_waived_agent_step_sends_its_writes_and_records_each() -> None:
+    """Under a waiver the step's allowed writes go out unreviewed and each is recorded; reads
+    are not."""
+    node = AgentNode.model_validate(
+        {"kind": "agent", "instructions": "x", "writes": {"crm/create_deal": "allow"}}
+    )
+    recorded: list[str] = []
+
+    async def record(tool: str) -> None:
+        recorded.append(tool)
+
+    async def allow(call: ToolCall) -> ToolConfirmationResult:
+        return ToolConfirmationResult(allow=True)
+
+    decide = step_decider(
+        node,
+        attempt_id=uuid.uuid4(),
+        policy=ToolSafetyPolicy(),
+        writes=node.writes,
+        propose=None,
+        waived=record,
+    )(PolicyApproval(decide=allow)).decide
+    write = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="create_deal"))
+    read = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="search"))
+    assert (write.allow, read.allow) == (True, True)
+    assert recorded == ["crm/create_deal"], recorded
 
 
 @pytest.mark.parametrize(
