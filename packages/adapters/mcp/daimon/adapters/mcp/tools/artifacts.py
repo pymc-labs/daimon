@@ -313,6 +313,10 @@ async def _check_sources(
                 )
 
 
+def _is_email(ref: str) -> bool:
+    return "@" in ref and _MENTION.match(ref.strip()) is None
+
+
 async def _person_by_email(
     runtime: McpRuntime, db: AsyncSession, auth: AuthIdentity, address: str
 ) -> uuid.UUID:
@@ -485,12 +489,12 @@ async def publish_impl(
             }
             final = access_mode or (existing.access if existing else "workspace")
             if people is not None:
-                if final != "people" and any("@" in p for p in people):
+                if final != "people" and any(map(_is_email, people)):
                     raise ToolError('People are added by email to a page with access "people".')
                 fields["people"] = tuple(
                     [
                         await _person_by_email(runtime, db, auth, p)
-                        if "@" in p
+                        if _is_email(p)
                         else await _account_of(db, auth, p)
                         for p in people
                     ]
