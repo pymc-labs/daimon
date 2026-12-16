@@ -914,9 +914,10 @@ async def _prepare_session_for_turn_locked(
             return await from_fresh(fresh, carried or CONTINUED)
 
         fresh_start = row.fresh_start_requested_at is not None
-        # A relay agent's channel turn starts from nothing: an earlier turn's
-        # Grove results must not outlive the audience that was allowed to see them
-        # (`daimon.core.relay_scope`). Channel history still gives continuity.
+        # A relay agent's channel turn starts from nothing: what an earlier turn
+        # read through a signed-identity MCP server must not outlive the audience
+        # that was allowed to see it (`daimon.core.relay_scope`). Channel history
+        # still gives continuity.
         relay_fresh = admission.relay_scoped and admission.hold is not None
         fresh_start = fresh_start or relay_fresh
 

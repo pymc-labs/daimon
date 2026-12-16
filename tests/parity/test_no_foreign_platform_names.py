@@ -32,9 +32,9 @@ from daimon.core.turn import TerminationReason, render_termination_notice
 from daimon.core.turn.errors import AdmissionDenialReason
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
 from daimon.core.turn_origin import render_turn_origin
+from daimon.testing.source_scan import REPO_ROOT, docstring_ids
 
 _APPS: tuple[ChatPlatform, ...] = get_args(ChatPlatform)
-_REPO = Path(__file__).resolve().parents[2]
 
 
 def _foreign(platform: ChatPlatform, text: str) -> list[str]:
@@ -252,20 +252,6 @@ _NAME = re.compile(r"discord|slack|teams", re.IGNORECASE)
 _APP_WORD = re.compile(r"Discord|Slack|Teams")
 
 
-def _docstring_ids(tree: ast.AST) -> set[int]:
-    ids: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
-            first = node.body[0] if node.body else None
-            if (
-                isinstance(first, ast.Expr)
-                and isinstance(first.value, ast.Constant)
-                and isinstance(first.value.value, str)
-            ):
-                ids.add(id(first.value))
-    return ids
-
-
 def _in_log_call(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
     while node in parents:
         node = parents[node]
@@ -284,7 +270,7 @@ def _named_apps(path: Path) -> set[str]:
     """The chat apps a file's prose string literals name (docstrings and logs aside)."""
     tree = ast.parse(path.read_text())
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    skip = _docstring_ids(tree)
+    skip = docstring_ids(tree)
     named: set[str] = set()
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
@@ -309,8 +295,8 @@ def _named_apps(path: Path) -> set[str]:
 def _scanned_files() -> list[Path]:
     files: list[Path] = []
     for root in _SCANNED:
-        for path in sorted((_REPO / root).rglob("*.py")):
-            rel = path.relative_to(_REPO).as_posix()
+        for path in sorted((REPO_ROOT / root).rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
             if (
                 "/tests/" in rel
                 or any(part in rel for part in _SKIPPED_PARTS)
@@ -332,7 +318,7 @@ def _allowed_apps(rel: str) -> frozenset[str]:
 def test_a_string_names_a_chat_app_only_where_its_file_may() -> None:
     offences: list[str] = []
     for path in _scanned_files():
-        rel = path.relative_to(_REPO).as_posix()
+        rel = path.relative_to(REPO_ROOT).as_posix()
         extra = _named_apps(path) - _allowed_apps(rel)
         if extra:
             offences.append(f"{rel}: {sorted(extra)}")
@@ -346,9 +332,9 @@ def test_a_string_names_a_chat_app_only_where_its_file_may() -> None:
 def test_every_allowance_is_still_needed() -> None:
     """A file that no longer names an app must lose its allowance, so the list stays honest."""
     stale = [
-        f"{rel}: {sorted(allowed - _named_apps(_REPO / rel))}"
+        f"{rel}: {sorted(allowed - _named_apps(REPO_ROOT / rel))}"
         for rel, allowed in _MAY_NAME.items()
-        if allowed - _named_apps(_REPO / rel)
+        if allowed - _named_apps(REPO_ROOT / rel)
     ]
 
     assert stale == [], "\n".join(stale)
@@ -356,7 +342,7 @@ def test_every_allowance_is_still_needed() -> None:
 
 # --- what a Teams session is given ----------------------------------------------------
 
-_DEFAULTS = _REPO / "defaults"
+_DEFAULTS = REPO_ROOT / "defaults"
 _OTHER_APPS_FOR_TEAMS = re.compile(r"discord|slack", re.IGNORECASE)
 
 
@@ -374,7 +360,7 @@ def test_the_skills_a_teams_agent_is_seeded_with_name_no_other_chat_platform() -
                 continue
             checked += 1
             if match := _OTHER_APPS_FOR_TEAMS.search(path.read_text(errors="ignore")):
-                offences.append(f"{path.relative_to(_REPO)}: {match.group(0)}")
+                offences.append(f"{path.relative_to(REPO_ROOT)}: {match.group(0)}")
 
     assert checked > 10, "the seeded skills were not found"
     assert offences == []

@@ -38,7 +38,7 @@ WORKSPACE = "900000000000000001"
 OWNER = "730000000000000001"
 TOOL = "acme_post"
 NAMES: dict[str, object] = {
-    "servers": {"old-tools": "the new tools: history for history, an integration's by name"},
+    "servers": {"old-tools": "the new tool server, each tool by the name in renames"},
     "renames": {
         "acme_read": "acme_fetch",
         "acme_send": "acme_post",
@@ -47,8 +47,8 @@ NAMES: dict[str, object] = {
     },
     "gone": {
         "acme_purge": "nothing: purge is not built in",
-        "lookup": "use the history tools",
-        "query": "free queries are gone; use the history tools, which filter and count",
+        "lookup": "use the search tool",
+        "query": "free queries are gone; use the search tool, which filters and counts",
         "make_agent": "the agent settings",
     },
     "after_server": ["lookup", "make_agent", "query", "read"],
@@ -311,7 +311,7 @@ async def test_a_run_rewords_routines_moves_their_approvals_and_undoes_cleanly(
     assert await run_scan(sessions, out, tenant_id=tenant_id, table=table) == 1
     assert f"{routine_place(approved.id)}: rewords acme_read" in out
     assert any(line.endswith("old-tools/query: for a person: free queries are gone; use the"
-                             " history tools, which filter and count") for line in out)  # fmt: skip
+                             " search tool, which filters and counts") for line in out)  # fmt: skip
     assert out[-1] == "2 places to reword; 1 old names for a person."
     assert not any("Each Monday" in line for line in out), "no place's text is printed"
 

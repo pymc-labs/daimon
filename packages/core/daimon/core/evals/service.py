@@ -58,7 +58,6 @@ from daimon.core.evals.format import (
     Run,
     RunItem,
     RunOrigin,
-    ScrubStatus,
     SourceInfo,
     Suite,
     SuiteDefaults,
@@ -95,7 +94,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 CaseRef = ItemCaseRef
-_SCRUB_ORDER: Final[tuple[ScrubStatus, ...]] = ("scrubbed", "partial", "unscrubbed")
 _SPOOL_BYTES: Final = 8 * 1024 * 1024
 _IMPORT_SECONDS: Final = 120.0
 _UNFINISHED_RUN: Final = frozenset({"draft", "estimated", "approved", "running"})
@@ -127,7 +125,6 @@ class SuiteSummary(_Out):
     name: str
     version: int
     role: SuiteRole
-    scrub_status: ScrubStatus
 
 
 class CaseSummary(_Out):
@@ -206,23 +203,6 @@ class ImportReport(_Out):
     blobs: int
     signature: bundles.SignatureState
     warnings: list[str]
-
-
-class DraftResult(_Out):
-    estimate: DraftEstimate
-    drafted: list[CaseRef]
-    """Empty until the estimate is confirmed."""
-
-
-class DedupeReport(_Out):
-    groups: list[list[str]]
-    dropped: list[str]
-
-
-def _worst(statuses: Iterable[str | None]) -> ScrubStatus:
-    """The least scrubbed of `statuses`; a missing or unknown one counts as unscrubbed."""
-    found = [s if s in _SCRUB_ORDER else "unscrubbed" for s in statuses]
-    return max(found, key=_SCRUB_ORDER.index, default="scrubbed")  # pyright: ignore[reportReturnType]
 
 
 def _shares(rows: Iterable[store.ShareRow]) -> list[Share]:
@@ -345,22 +325,21 @@ class EvalService:
             raise EvalForbidden("Evals are for members. Ask an admin or an owner.")
 
     async def _role(
-        self, session: AsyncSession, actor: Subject, suite: store.SuiteRow, scrub: str | None
+        self, session: AsyncSession, actor: Subject, suite: store.SuiteRow
     ) -> SuiteRole | None:
-        """The actor's role on a live suite, for content as scrubbed as `scrub`. Shares only
-        reach scrubbed content: anything else is for owners and admins."""
+        """The actor's role on a live suite."""
         if suite.archived_at is not None:
             return None
         shares = _shares((await store.shares_of(session, [suite.id])).get(suite.id, []))
         groups = await held_groups(actor, shares)
         role = suite_role(actor, owner_key=suite.owner_key, shares=shares, groups=groups)
-        return role if role == "owner" or scrub == "scrubbed" else None
+        return role
 
     async def _suite(
         self, session: AsyncSession, actor: Subject, key: str, action: Action, *, lock: bool = False
     ) -> tuple[store.SuiteRow, SuiteRole]:
         suite = await store.suite_by_key(session, tenant_id=actor.tenant_id, key=key, lock=lock)
-        role = suite and await self._role(session, actor, suite, suite.scrub_status)
+        role = suite and await self._role(session, actor, suite)
         if suite is None or not role:
             raise EvalNotFound(f"No suite {key} here.")
         if not allows(role, action):
@@ -378,8 +357,7 @@ class EvalService:
         """A suite version the actor may act on; an older one is checked on its own."""
         suite, role = await self._suite(session, actor, key, action)
         number = version or suite.current_version
-        scrub = await store.version_scrub(session, suite_id=suite.id, version=number)
-        if scrub is None or (role != "owner" and scrub != "scrubbed"):
+        if await store.suite_document(session, suite_id=suite.id, version=number) is None:
             raise EvalNotFound(f"Suite {key} has no version {number}.")
         return suite, role, number
 
@@ -387,7 +365,7 @@ class EvalService:
         self, session: AsyncSession, actor: Subject, run: store.RunRow | None, action: Action
     ) -> tuple[store.RunRow, SuiteRole]:
         suite = run and (await store.suites_by_id(session, [run.suite_id])).get(run.suite_id)
-        role = run and suite and await self._role(session, actor, suite, run.scrub_status)
+        role = run and suite and await self._role(session, actor, suite)
         if run is None or not role:
             raise EvalNotFound("No such run here.")
         if not allows(role, action):
@@ -429,13 +407,10 @@ class EvalService:
                 shares=_shares(shares.get(row.id, [])),
                 groups=groups,
             )
-            if role == "owner" or (role is not None and row.scrub_status == "scrubbed"):
+            if role is not None:
                 found.append(
-                    SuiteSummary(
-                        id=row.key, name=row.name, version=row.current_version, role=role,
-                        scrub_status=_worst([row.scrub_status]),
-                    )
-                )  # fmt: skip
+                    SuiteSummary(id=row.key, name=row.name, version=row.current_version, role=role)
+                )
         return found
 
     async def suite(self, actor: Subject, suite_id: str, version: int | None = None) -> Suite:
@@ -467,11 +442,11 @@ class EvalService:
     ) -> JsonObject:
         await self._check_on(actor)
         async with self._sessions() as session:
-            suite, role = await self._suite(session, actor, suite_id, "view")
+            suite, _ = await self._suite(session, actor, suite_id, "view")
             row = await store.case_revision(
                 session, suite_id=suite.id, key=case_id, revision=revision
             )
-        if row is None or (role != "owner" and row.scrub_status != "scrubbed"):
+        if row is None:
             raise EvalNotFound(f"No case {case_id} in suite {suite_id}.")
         return row.document
 
@@ -560,10 +535,8 @@ class EvalService:
         actor: Subject,
         *,
         signature: str | None = None,
-        bundle_scrub: str | None = None,
     ) -> None:
-        """Store a version; how scrubbed it is comes from the stored revisions it pins, and
-        from the bundle it came in, when it did."""
+        """Store a version of the suite."""
         if problems := schema_problems("Suite", document, "suite"):
             raise EvalRefused("This suite is not valid.", problems)
         ids = await store.case_ids(session, suite_id=suite.id)
@@ -577,10 +550,8 @@ class EvalService:
             )
             for r in refs
         ]  # fmt: skip
-        scrubs = await store.revision_scrubs(session, [(p.case_id, p.revision) for p in pins])
         await store.add_suite_version(
             session, suite, version=int(str(document["version"])), document=document, pins=pins,
-            scrub_status=_worst([*scrubs, bundle_scrub]) if bundle_scrub else _worst(scrubs),
             created_by=actor.key, signature=signature,
         )  # fmt: skip
 
@@ -619,7 +590,6 @@ class EvalService:
                 session, suite=suite, key=key, revision=model.revision, document=document,
                 sha256=str(document["hash"]), fidelity=model.fidelity.level,
                 flags=[f.reason for f in model.review_flags or []], blob_shas=shas,
-                scrub_status=await _with_blobs(session, actor.tenant_id, model, shas),
                 created_by=actor.key,
             )  # fmt: skip
         return CaseRef(id=key, revision=model.revision, hash=str(document["hash"]))
@@ -778,10 +748,6 @@ class EvalService:
             raise EvalRefused("Each person or group can be shared with once.")
         async with self._sessions() as session, session.begin():
             suite, _ = await self._suite(session, actor, suite_id, "share", lock=True)
-            if shares and suite.scrub_status != "scrubbed":
-                raise EvalForbidden(
-                    "This suite is not scrubbed, so only owners and admins can see it."
-                )
             rows = [store.ShareRow(who_kind=s.kind, who=s.id, role=s.role) for s in shares]
             await store.set_shares(session, suite, rows)
 
@@ -872,17 +838,17 @@ class EvalService:
         return RunItem.model_validate(document)
 
     async def blob(self, actor: Subject, sha256: str) -> tuple[store.BlobRow, bytes]:
-        """A blob the actor may read: one a live suite's cases or runs reference, at content
-        the actor may see there."""
+        """A blob the actor may read: one a live suite's cases or runs reference, in a suite
+        the actor may see."""
         await self._check_on(actor)
         async with self._sessions() as session:
             rows = await store.blob_rows(session, tenant_id=actor.tenant_id, shas=[sha256])
             readable = actor.is_admin and sha256 in rows
             if sha256 in rows and not readable:
                 uses = await store.blob_uses(session, tenant_id=actor.tenant_id, sha256=sha256)
-                suites = await store.suites_by_id(session, {s for s, _ in uses})
-                for suite_id, scrub in uses:
-                    if await self._role(session, actor, suites[suite_id], scrub):
+                suites = await store.suites_by_id(session, set(uses))
+                for suite_id in uses:
+                    if await self._role(session, actor, suites[suite_id]):
                         readable = True
                         break
             content = await self._read_blob(session, actor.tenant_id, sha256) if readable else None
@@ -902,13 +868,11 @@ class EvalService:
             raise EvalForbidden("Only an admin or an owner can export who did what.")
         suites: list[LoadedSuite] = []
         runs: list[LoadedRun] = []
-        statuses: list[str | None] = []
-        roles: list[SuiteRole] = []
         pinned: list[JsonObject] = []
         async with self._sessions() as session, session.begin():
             secret = await store.instance_secret(session, tenant_id=actor.tenant_id)
             for pick in request.suites:
-                suite, role, number = await self._version(
+                suite, _, number = await self._version(
                     session, actor, pick.id, pick.version, "export"
                 )
                 document = await store.suite_document(session, suite_id=suite.id, version=number)
@@ -916,16 +880,10 @@ class EvalService:
                 cases = [c.document for c in await store.version_cases(
                     session, suite_id=suite.id, version=number
                 )]  # fmt: skip
-                statuses.append(
-                    await store.version_scrub(session, suite_id=suite.id, version=number)
-                )
-                roles.append(role)
                 suites.append(LoadedSuite(document, cases))
             for key in request.runs:
                 found = await store.run_by_key(session, tenant_id=actor.tenant_id, key=key)
-                run, role = await self._run(session, actor, found, "export")
-                statuses.append(run.scrub_status)
-                roles.append(role)
+                run, _ = await self._run(session, actor, found, "export")
                 pinned += [c.document for c in await store.version_cases(
                     session, suite_id=run.suite_id, version=run.suite_version
                 )]  # fmt: skip
@@ -940,20 +898,12 @@ class EvalService:
             )
             if missing := sorted(blob_refs(documents) - blob_rows.keys()):
                 raise EvalRefused("Some files these documents use are missing.", missing)
-            status = _worst(
-                [*statuses, *("unscrubbed" for b in blob_rows.values() if b.scrub == "unscrubbed")]
-            )
-            if status != "scrubbed" and not (actor.is_admin or all(r == "owner" for r in roles)):
-                raise EvalForbidden("Only the owner or an admin can export what is not scrubbed.")
             if not request.include_identities:
                 suites, runs = _labelled(suites, runs, pinned, secret)
             entries = [
-                BlobEntry(
-                    sha256=sha, size=row.size, media_type=row.media_type, scrub=row.scrub,  # pyright: ignore[reportArgumentType]
-                    needs_human_check=row.needs_human_check,
-                )
+                BlobEntry(sha256=sha, size=row.size, media_type=row.media_type)
                 for sha, row in sorted(blob_rows.items())
-            ]  # fmt: skip
+            ]
             key = self._settings.evals.signing_key
             header = bundles.BundleHeader(
                 id=f"bundle-{uuid.uuid4().hex[:16]}",
@@ -965,7 +915,6 @@ class EvalService:
                     instance=_instance(secret),
                     daimon_version=_daimon_version(),
                 ),  # fmt: skip
-                scrub_status=status,
                 includes_identities=request.include_identities,
             )
             files = bundles.document_files(
@@ -1023,15 +972,10 @@ class EvalService:
         actor: Subject,
         data: AsyncIterable[bytes],
         *,
-        accept_unscrubbed: bool = False,
         passphrase: str | None = None,
     ) -> ImportReport:
         """Validate a bundle, then store its suites, runs and blobs. The importer owns them."""
         await self._check_on(actor)
-        if accept_unscrubbed and not actor.is_admin:
-            raise EvalForbidden(
-                "Only an owner or an admin can accept a bundle that is not scrubbed."
-            )
         limit = self._settings.evals.max_bundle_mb * 1024 * 1024
         with tempfile.TemporaryFile() as spool:
             size = 0
@@ -1049,12 +993,8 @@ class EvalService:
                 )
             except InvalidDocument as invalid:
                 raise EvalRefused("This bundle is not valid.", invalid.problems) from None
-            manifest = report.manifest
-            assert manifest is not None
             if self._settings.evals.trusted_keys and signature != "valid":
                 raise EvalForbidden("Only bundles signed by a trusted key import here.")
-            if refusal := bundles.scrub_refusal(manifest, accept_unscrubbed=accept_unscrubbed):
-                raise EvalForbidden(refusal)
             return await self._store_bundle(actor, source, report, raw_manifest, signature)
 
     def _open(
@@ -1145,7 +1085,7 @@ class EvalService:
                 for c in loaded.cases
             )
             stored = await store.suite_document(session, suite_id=existing.id, version=number)
-            role = await self._role(session, actor, existing, existing.scrub_status)
+            role = await self._role(session, actor, existing)
             if (
                 allows(role, "edit")
                 and same_source
@@ -1155,12 +1095,7 @@ class EvalService:
                 if stored is None:
                     await self._store_cases(session, actor, existing, loaded, hashes)
                     await self._store_version(
-                        session,
-                        existing,
-                        loaded.document,
-                        actor,
-                        signature=signature,
-                        bundle_scrub=manifest.scrub.status,
+                        session, existing, loaded.document, actor, signature=signature
                     )
                 return ImportedSuite(bundle_id=key, id=key, version=number, created=False)
         target, n, suite = key, 1, None
@@ -1173,14 +1108,7 @@ class EvalService:
             target = suite.key if suite else f"{key[:120]}-{n}"
         await self._store_cases(session, actor, suite, loaded, {})
         document = {**loaded.document, "id": target}
-        await self._store_version(
-            session,
-            suite,
-            document,
-            actor,
-            signature=signature,
-            bundle_scrub=manifest.scrub.status,
-        )
+        await self._store_version(session, suite, document, actor, signature=signature)
         return ImportedSuite(bundle_id=key, id=target, version=number, created=True)
 
     async def _store_cases(
@@ -1199,8 +1127,7 @@ class EvalService:
             await store.add_case_revision(
                 session, suite=suite, key=model.id, revision=model.revision, document=case,
                 sha256=str(case["hash"]), fidelity=model.fidelity.level,
-                flags=[f.reason for f in model.review_flags or []], blob_shas=shas,
-                scrub_status=await _with_blobs(session, actor.tenant_id, model, shas),
+                flags=[f.reason for f in model.review_flags or []], blob_shas=blob_refs(case),
                 created_by=actor.key,
             )  # fmt: skip
 
@@ -1244,11 +1171,10 @@ class EvalService:
             {**raw, "status": "cancelled"} if item.status in ("pending", "running") else raw
             for raw, item in zip(loaded.items, items, strict=True)
         ]
-        scrub = await store.version_scrub(session, suite_id=suite.id, version=run.suite.version)
         await store.add_run(
             session, tenant_id=actor.tenant_id, suite_id=suite.id, document=document,
             items=[(i, blob_refs(i)) for i in documents], scores=loaded.scores,
-            reviews=loaded.reviews, scrub_status=_worst([manifest.scrub.status, scrub]),
+            reviews=loaded.reviews,
             created_by=actor.key, signature=signature,
         )  # fmt: skip
 
@@ -1314,22 +1240,6 @@ def _pins_of(suite: JsonObject) -> list[JsonObject]:
 
 def _case_model(document: JsonObject) -> Case:
     return Case.model_validate(document)
-
-
-def _case_scrub(case: Case) -> str | None:
-    return case.provenance.scrub.status if case.provenance.scrub else None
-
-
-async def _with_blobs(
-    session: AsyncSession, tenant_id: uuid.UUID, case: Case, shas: Iterable[str]
-) -> str | None:
-    """How scrubbed a case is, files included: one that holds a raw file is at best `partial`,
-    so it can be neither shared nor exported as scrubbed."""
-    status = _case_scrub(case)
-    if status != "scrubbed":
-        return status
-    rows = await store.blob_rows(session, tenant_id=tenant_id, shas=shas)
-    return "partial" if any(r.scrub == "unscrubbed" for r in rows.values()) else status
 
 
 def _labelled(

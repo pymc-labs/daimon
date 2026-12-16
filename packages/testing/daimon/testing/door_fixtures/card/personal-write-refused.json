@@ -1,0 +1,62 @@
+{
+  "http_status": 200,
+  "name": "personal-write-refused",
+  "request": {
+    "id": 7,
+    "jsonrpc": "2.0",
+    "method": "tools/call",
+    "params": {
+      "arguments": {
+        "table": "launches",
+        "values": [
+          {
+            "column": "Name",
+            "new": "Beta"
+          }
+        ]
+      },
+      "name": "records_add"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32003,
+      "data": {
+        "changed": false,
+        "code": "change_needs_chat"
+      },
+      "message": "Nothing changed. Ask in a Daimon chat so you can approve it."
+    },
+    "id": 7,
+    "jsonrpc": "2.0"
+  },
+  "server": "acme-records",
+  "tool_in_neither_list": {
+    "request": {
+      "id": 8,
+      "jsonrpc": "2.0",
+      "method": "tools/call",
+      "params": {
+        "arguments": {},
+        "name": "records_unlisted"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32003,
+        "data": {
+          "changed": false,
+          "code": "not_set_up",
+          "reason": "tool_unclassified"
+        },
+        "message": "This is not set up yet. Nothing changed. An admin can fix it."
+      },
+      "id": 8,
+      "jsonrpc": "2.0"
+    }
+  },
+  "tools_list_shows": [
+    "records_search"
+  ],
+  "why": "a person's own client asks for a write: Daimon refuses it with a plain body and sends nothing to the server"
+}

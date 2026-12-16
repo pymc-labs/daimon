@@ -311,10 +311,10 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=True)
     await db_session.commit()
     server = SignedIdentityServer(
-        name="grove",
-        url="https://grove.example/mcp",
+        name="old-records",
+        url="https://old-records.example/mcp",
         issuer="daimon",
-        audience="https://grove.example",
+        audience="https://old-records.example",
         routine_claims=True,
         dm_routine_claims=case != "off",
     )

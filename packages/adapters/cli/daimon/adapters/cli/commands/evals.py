@@ -326,7 +326,6 @@ def bundle_validate(path: Path, passphrase: Annotated[str | None, _PASSPHRASE] =
             "cases": sum(len(s.cases) for s in report.suites),
             "runs": len(report.runs),
             "items": sum(len(r.items) for r in report.runs),
-            "scrub": report.manifest.scrub.status if report.manifest else None,
         }
     _print({"ok": not problems, **counts, "problems": problems, "warnings": warnings})
     if problems:
@@ -458,7 +457,6 @@ def bundle_import(
     ctx: typer.Context,
     path: Path,
     passphrase: Annotated[str | None, _PASSPHRASE] = None,
-    accept_unscrubbed: bool = False,
 ) -> None:
     """Import a bundle folder, zip or encrypted file into the workspace."""
     try:
@@ -479,9 +477,4 @@ def bundle_import(
     async def chunks() -> AsyncIterator[bytes]:
         yield data
 
-    _run(
-        ctx,
-        lambda s, a: s.import_bundle(
-            a, chunks(), accept_unscrubbed=accept_unscrubbed, passphrase=passphrase
-        ),
-    )
+    _run(ctx, lambda s, a: s.import_bundle(a, chunks(), passphrase=passphrase))

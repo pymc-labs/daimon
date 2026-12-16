@@ -57,6 +57,7 @@ from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import AccountIdentityRow, McpTokenRow, Role
 from daimon.core.stores.mcp_tokens import get_mcp_token
 from daimon.core.stores.security_audit import append_event
+from daimon.core.stores.workspace_move import matches_workspace_move
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from mux.contracts.errors import ProviderError
@@ -424,7 +425,7 @@ class DaimonJWTVerifier(JWTVerifier):
                 hold_claim=hold_claim,
                 coding_key_standing=coding_key_standing,
             )
-            if refusal == "agent_mismatch" and await self._converted(row, access.claims):
+            if refusal == "agent_mismatch" and await self._previous_agent_id(row, access.claims):
                 # One hop only: a token from two conversions back stays refused.
                 access.claims["agent_id"] = row.agent_id
                 refusal = token_row_refusal(
@@ -476,10 +477,22 @@ class DaimonJWTVerifier(JWTVerifier):
                 access.claims[HOLD_CLAIM] = hold_claim
         return access
 
-    async def _converted(self, row: McpTokenRow, claims: Mapping[str, object]) -> bool:
-        """Whether the token names the agent the row's agent was converted from."""
+    async def _previous_agent_id(self, row: McpTokenRow, claims: Mapping[str, object]) -> bool:
+        """Recognize one workspace move or one provider conversion."""
         signed = claims.get("agent_id")
-        if self._converted_from is None or row.agent_id is None or not isinstance(signed, str):
+        if row.agent_id is None or not isinstance(signed, str):
+            return False
+        if row.purpose == "coding":
+            async with self._sessionmaker() as session:
+                if await matches_workspace_move(
+                    session,
+                    tenant_id=row.tenant_id,
+                    signed_id=signed,
+                    current_id=row.agent_id,
+                    issued_at=row.created_at,
+                ):
+                    return True
+        if self._converted_from is None:
             return False
         return await self._converted_from(row.tenant_id, row.agent_id) == signed
 

@@ -1,9 +1,9 @@
 """What Discord itself states about a server, kept as raw facts
-(`daimon.core.stores.discord_raw_facts`) for Spaces and the history search.
+(`daimon.core.stores.discord_raw_facts`) for Spaces.
 
-Written only while `spaces` or `history_search` is Report only or On for the workspace
-(`raw_facts_wanted`): both read these facts, and Report only measures on the data On would
-read. Writing them changes nothing a person sees. With both Off, nothing here is written.
+Written only while `spaces` is Report only or On for the workspace (`raw_facts_wanted`):
+it reads these facts, and Report only measures on the data On would read. Writing them
+changes nothing a person sees. With it Off, nothing here is written.
 
 - Each publish replaces the whole set in its own transaction, for the generation it just
   published (`raw_facts_of`).
@@ -41,14 +41,11 @@ RawChange = Callable[[AsyncSession, uuid.UUID], Awaitable[object]]
 
 
 async def raw_facts_wanted(session: AsyncSession, tenant_id: uuid.UUID, platform: str) -> bool:
-    """Whether `spaces` or `history_search` is Report only or On for the workspace. A switch
+    """Whether `spaces` is Report only or On for the workspace. A switch
     that cannot be read counts as Off: the raw facts then go stale, which reads as no Space."""
     place = FeaturePlace(tenant_id, platform)
-    for key in ("spaces", "history_search"):
-        found = await feature_in_or_none(session, None, place, key)
-        if found is not None and found.value in ("shadow", "on"):
-            return True
-    return False
+    found = await feature_in_or_none(session, None, place, "spaces")
+    return found is not None and found.value in ("shadow", "on")
 
 
 def raw_facts_of(snapshot: GuildSnapshot) -> RawFacts:

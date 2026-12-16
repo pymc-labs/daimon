@@ -677,12 +677,12 @@ class Routine(Base):
 
 
 class RoutineToolApproval(Base):
-    """An admin's approval for one routine to use one built-in integration tool, while the
-    routine stays at `routine_revision` (`mcp_identity.routine_revision`).
+    """An admin's approval for one routine to make one confirmed write (`routine_approval`),
+    while the routine stays at `routine_revision` (`mcp_identity.routine_revision`).
 
     At most one live approval per routine and tool; approving the routine again marks the
-    earlier one removed. `vendor_account` is the account at the vendor the approved writes
-    act as, pinned at the first one. `imported_from` names the source system's approval it
+    earlier one removed. `vendor_account` is the outside account the approved writes act
+    as, pinned at the first one. `imported_from` names the source system's approval it
     was copied from: a receipt that keeps an import from running twice. Goes with the
     routine; erasure clears who approved or removed it."""
 
@@ -7704,7 +7704,6 @@ class WorkflowThread(Base):
 # Documents are stored whole as the JSON they arrived as; columns hold what queries need.
 _EvalSuiteFK = Annotated[uuid.UUID, mapped_column(ForeignKey("eval_suites.id", ondelete="CASCADE"))]
 _EvalRunFK = Annotated[uuid.UUID, mapped_column(ForeignKey("eval_runs.id", ondelete="CASCADE"))]
-_EvalScrub = "scrub_status IN ('scrubbed', 'partial', 'unscrubbed')"
 _EvalSignature = "signature IS NULL OR signature IN ('unsigned', 'unknown_key', 'valid')"
 
 
@@ -7712,10 +7711,7 @@ class EvalSuite(Base):
     """An eval suite: its id in documents (`key`), owner and the latest version."""
 
     __tablename__ = "eval_suites"
-    __table_args__ = (
-        UniqueConstraint("tenant_id", "key", name="uq_eval_suites_tenant_key"),
-        CheckConstraint(_EvalScrub, name="ck_eval_suites_scrub_status"),
-    )
+    __table_args__ = (UniqueConstraint("tenant_id", "key", name="uq_eval_suites_tenant_key"),)
 
     id: Mapped[UuidPk]
     tenant_id: Mapped[TenantFK]
@@ -7723,7 +7719,6 @@ class EvalSuite(Base):
     name: Mapped[str]
     owner_key: Mapped[str]
     current_version: Mapped[int]
-    scrub_status: Mapped[str]
     source_instance: Mapped[str | None]
     archived_at: Mapped[datetime | None]
     created_at: Mapped[TsNow]
@@ -7731,14 +7726,11 @@ class EvalSuite(Base):
 
 
 class EvalSuiteVersion(Base):
-    """One immutable suite version: the Suite document, how scrubbed its pinned cases are,
-    and the signature state of the bundle it was imported from (None: made here)."""
+    """One immutable suite version: the Suite document and the signature state of the
+    bundle it was imported from (None: made here)."""
 
     __tablename__ = "eval_suite_versions"
-    __table_args__ = (
-        CheckConstraint(_EvalScrub, name="ck_eval_suite_versions_scrub_status"),
-        CheckConstraint(_EvalSignature, name="ck_eval_suite_versions_signature"),
-    )
+    __table_args__ = (CheckConstraint(_EvalSignature, name="ck_eval_suite_versions_signature"),)
 
     suite_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("eval_suites.id", ondelete="CASCADE"), primary_key=True
@@ -7746,7 +7738,6 @@ class EvalSuiteVersion(Base):
     version: Mapped[int] = mapped_column(primary_key=True)
     tenant_id: Mapped[TenantFK]
     document: Mapped[dict[str, Any]]
-    scrub_status: Mapped[str]
     signature: Mapped[str | None]
     created_by: Mapped[str | None]
     created_at: Mapped[TsNow]
@@ -7781,7 +7772,6 @@ class EvalCaseRevision(Base):
     fidelity: Mapped[str]
     flags: Mapped[list[str]] = mapped_column(server_default=text("'{}'"))
     blob_shas: Mapped[list[str]] = mapped_column(server_default=text("'{}'"))
-    scrub_status: Mapped[str | None]
     created_by: Mapped[str | None]
     created_at: Mapped[TsNow]
 
@@ -7818,8 +7808,6 @@ class EvalBlob(Base):
     sha256: Mapped[str] = mapped_column(primary_key=True)
     size: Mapped[int] = mapped_column(BigInteger)
     media_type: Mapped[str]
-    scrub: Mapped[str]
-    needs_human_check: Mapped[FalseFlag]
     content: Mapped[bytes | None]
     created_at: Mapped[TsNow]
 
@@ -7867,7 +7855,6 @@ class EvalRun(Base):
     __tablename__ = "eval_runs"
     __table_args__ = (
         UniqueConstraint("tenant_id", "key", name="uq_eval_runs_tenant_key"),
-        CheckConstraint(_EvalScrub, name="ck_eval_runs_scrub_status"),
         CheckConstraint(_EvalSignature, name="ck_eval_runs_signature"),
     )
 
@@ -7878,7 +7865,6 @@ class EvalRun(Base):
     suite_version: Mapped[int]
     status: Mapped[str]
     origin: Mapped[str]
-    scrub_status: Mapped[str]
     signature: Mapped[str | None]
     document: Mapped[dict[str, Any]]
     cap_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 4))
@@ -7997,7 +7983,6 @@ class EvalBundle(Base):
     __tablename__ = "eval_bundles"
     __table_args__ = (
         CheckConstraint("direction IN ('export', 'import')", name="ck_eval_bundles_direction"),
-        CheckConstraint(_EvalScrub, name="ck_eval_bundles_scrub_status"),
         CheckConstraint(_EvalSignature, name="ck_eval_bundles_signature"),
     )
 
@@ -8007,7 +7992,6 @@ class EvalBundle(Base):
     key: Mapped[str]
     manifest: Mapped[dict[str, Any]]
     actor_key: Mapped[str]
-    scrub_status: Mapped[str]
     signature: Mapped[str | None]
     created_at: Mapped[TsNow]
 

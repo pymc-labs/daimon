@@ -10,10 +10,12 @@ Space lists who belongs to it and what it holds:
   Space's member role lets its holder use this Space inside its own rooms.
 - `rooms` (optional): Discord channels pinned to the Space. A Space without rooms holds
   every room that is pinned to no Space and whose viewers all hold its roles.
-- what it holds: `meetings` (recorder collections), `drive` (`folders`, and
-  `personal_access`), `integrations` (the builtin ones, by name), `mcp_servers`,
-  `repos_read` and `repos_write` (GitHub repository ids, opened to rooms only) and
-  `agent`.
+- what it holds: `mcp_servers`, `repos_read` and `repos_write` (GitHub repository ids,
+  opened to rooms only) and `agent`.
+- `meetings`, `drive` and `integrations`, which a Space held in an earlier release: carried
+  under their own names and written back as stored, opening nothing
+  (`SpaceSpec.carried_settings`). A Spaces file may keep or remove one, never add or change
+  one (`carried_added_or_changed`), so the earlier release still reads every stored policy.
 
 `excluded_rooms` names rooms whose chat is never read. A workspace that names no Space has
 one open Space, `WORKSPACE`, that holds its keys and repositories and attaches nothing else.
@@ -45,8 +47,6 @@ The facts snapshot is a JSON object, read in one database snapshot:
 - `guild`: `{"id", "owner"}`; `roles`: role id -> permission bits.
 - `rooms`: `[{"id", "type", "parent", "overwrites": [[type, id, allow, deny], ...]}]`.
 - `members`: `[{"id", "roles", "bot", "timed_out_until"}]`.
-- `copied_threads` (optional): thread id -> `[parent id, Discord channel type]`, for
-  threads the history copy stored before the facts listed them.
 - `asker` (optional): `{"account": id | null}`.
 - `audience_hold`: the `audience_hold` feature's value; with `on`, `room_facts` (room id ->
   narrow) and `public_threads` (thread id -> parent id) carry the automatic room rule.
@@ -64,7 +64,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 
-from daimon.core import integration_registry
 from daimon.core.access_policy import (
     TenantAccessPolicy,
     attach_automatic_rules,
@@ -89,8 +88,6 @@ from pydantic import ValidationError
 
 #: The one open Space of a workspace that names none.
 WORKSPACE: Final = "*"
-#: The builtin integrations a Space may attach by name (`daimon.core.integration_registry`).
-INTEGRATIONS: Final = frozenset(integration_registry.BY_KEY)
 
 # Why a call got its answer; for operators and logs, never shown to a person as is.
 UNREADABLE: Final = "the permissions could not be read, so nothing is open"
@@ -182,14 +179,13 @@ class SpaceSpec:
     rooms: tuple[str, ...] = ()
     member_roles: tuple[str, ...] = ()
     guest_roles: tuple[str, ...] = ()
-    meetings: tuple[str, ...] = ()
-    folders: tuple[str, ...] = ()
-    personal_access: bool = False
-    integrations: tuple[str, ...] = ()
     mcp_servers: tuple[str, ...] = ()
     repos_read: tuple[str, ...] = ()
     repos_write: tuple[str, ...] = ()
     agent: str | None = None
+    carried_settings: Mapping[str, object] = field(default_factory=dict[str, object], hash=False)
+    """The `CARRIED_KEYS` the Space holds, as stored, empty or not: Daimon reads none of them
+    and they open nothing. Kept so that saving the Spaces again writes them back unchanged."""
 
     @property
     def pinned(self) -> bool:
@@ -210,13 +206,11 @@ class SpaceSpec:
             "rooms": list(self.rooms),
             "member_roles": list(self.member_roles),
             "guest_roles": list(self.guest_roles),
-            "meetings": list(self.meetings),
-            "drive": {"folders": list(self.folders), "personal_access": self.personal_access},
-            "integrations": list(self.integrations),
             "mcp_servers": list(self.mcp_servers),
             "repos_read": list(self.repos_read),
             "repos_write": list(self.repos_write),
             "agent": self.agent,
+            **self.carried_settings,
         }
 
 
@@ -225,16 +219,14 @@ _SPACE_KEYS: Final = frozenset(
         "rooms",
         "member_roles",
         "guest_roles",
-        "meetings",
-        "drive",
-        "integrations",
         "mcp_servers",
         "repos_read",
         "repos_write",
         "agent",
     }
 )
-_DRIVE_KEYS: Final = frozenset({"folders", "personal_access"})
+#: Keys a Space held in an earlier release, which Daimon carries and never reads.
+CARRIED_KEYS: Final = ("meetings", "drive", "integrations")
 _DOC_KEYS: Final = frozenset(
     {"why", "approved_by", "excluded_rooms", "spaces", "resolved_repo_ids"}
 )
@@ -321,6 +313,67 @@ def _repos(
     return tuple(dict.fromkeys(out))
 
 
+#: What the earlier release read for a `drive` entry it was not given.
+_DRIVE_UNSET: Final[Mapping[str, object]] = {"folders": [], "personal_access": False}
+
+
+def _same(a: object, b: object) -> bool:
+    """Equal in type as well as value, all the way down (`true` is not `1`, `"1"` is not
+    `1`); a mapping's key order does not count, a list's order does."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        x, y = cast("dict[str, object]", a), cast("dict[str, object]", b)
+        return x.keys() == y.keys() and all(_same(x[k], y[k]) for k in x)
+    if isinstance(a, list):
+        x, y = cast("list[object]", a), cast("list[object]", b)
+        return len(x) == len(y) and all(map(_same, x, y))
+    return a == b
+
+
+def _as_read(key: str, value: object) -> object:
+    """A carried setting as the earlier release read it: a `drive` without `folders` held
+    none, and one without `personal_access` held false. Nothing else is filled in."""
+    if key == "drive" and isinstance(value, dict):
+        drive = cast("dict[str, object]", value)
+        return drive | {k: unset for k, unset in _DRIVE_UNSET.items() if k not in drive}
+    return value
+
+
+def carried_added_or_changed(
+    stored: Mapping[str, object], filed: Mapping[str, object]
+) -> tuple[str, ...]:
+    """The carried settings of a Space in a Spaces file (`filed`) that the stored Space of
+    the same name (`stored`) does not hold. A file may keep or remove a carried setting,
+    never add or change one: each was accepted by the release that stored it, which must
+    still read the Spaces after a rollback."""
+    return tuple(
+        key
+        for key, value in filed.items()
+        if key not in stored or not _same(_as_read(key, value), _as_read(key, stored[key]))
+    )
+
+
+def with_stored_carried(
+    filed: Mapping[str, SpaceSpec], stored: Mapping[str, SpaceSpec]
+) -> dict[str, SpaceSpec]:
+    """The Spaces of a file with each carried setting it keeps written as `stored` holds it,
+    so what is saved is what the earlier release saved, whatever spelling the file used."""
+    out: dict[str, SpaceSpec] = {}
+    for name, sp in filed.items():
+        held = stored.get(name)
+        if held is None:
+            out[name] = sp
+            continue
+        unkept = carried_added_or_changed(held.carried_settings, sp.carried_settings)
+        kept = {
+            key: value if key in unkept else held.carried_settings[key]
+            for key, value in sp.carried_settings.items()
+        }
+        out[name] = replace(sp, carried_settings=kept)
+    return out
+
+
 def _space(
     name: str,
     raw: Mapping[str, object],
@@ -329,7 +382,7 @@ def _space(
     repo_ids: Mapping[str, str],
     strict_repo_ids: bool,
 ) -> SpaceSpec:
-    unknown = set(raw) - _SPACE_KEYS
+    unknown = set(raw) - _SPACE_KEYS - set(CARRIED_KEYS)
     if unknown:
         raise ValueError(f"space {name!r} has unknown keys: {sorted(unknown)}")
     at = f"space {name!r}"
@@ -343,27 +396,12 @@ def _space(
     )
     if not members and not guests:
         raise ValueError(f"{at} names no member_roles or guest_roles: nobody could use it")
-    drive_map = _mapping(raw.get("drive"), where=f"{at} drive")
-    unknown_drive = set(drive_map) - _DRIVE_KEYS
-    if unknown_drive:
-        raise ValueError(f"{at} drive has unknown keys: {sorted(unknown_drive)}")
-    personal = drive_map.get("personal_access", False)
-    if not isinstance(personal, bool):
-        raise ValueError(f"{at} drive.personal_access must be true or false")
-    integrations = _names(raw.get("integrations"), where=f"{at} integrations")
-    unknown_integrations = [i for i in integrations if i not in INTEGRATIONS]
-    if unknown_integrations:
-        raise ValueError(f"{at} names unknown integrations: {unknown_integrations}")
     agent = raw.get("agent")
     return SpaceSpec(
         name=name,
         rooms=_discord_ids(raw.get("rooms"), where=f"{at} rooms", strict=strict_ids),
         member_roles=members,
         guest_roles=guests,
-        meetings=_names(raw.get("meetings"), where=f"{at} meetings"),
-        folders=_names(drive_map.get("folders"), where=f"{at} drive.folders"),
-        personal_access=personal,
-        integrations=integrations,
         mcp_servers=_names(raw.get("mcp_servers"), where=f"{at} mcp_servers"),
         repos_read=_repos(
             raw.get("repos_read"),
@@ -378,6 +416,7 @@ def _space(
             strict=strict_repo_ids,
         ),
         agent=None if agent is None else _text(agent, where=f"{at} agent"),
+        carried_settings={key: raw[key] for key in CARRIED_KEYS if key in raw},
     )
 
 
@@ -427,7 +466,7 @@ def from_yaml_spaces(
     """Check a `spaces:` mapping and compile it to the policy's stored form:
     `{"spaces": {name: ...}, "excluded_room_ids": [...]}`.
 
-    Raises `ValueError` on an unknown key, an unknown integration, a room pinned twice or
+    Raises `ValueError` on an unknown key, a room pinned twice or
     both pinned and excluded, a Space with no roles, a Discord id that is not numeric
     (`strict_ids`), and a repository name with no numeric id (`strict_repo_ids`).
     `repo_ids` maps `owner/name` to its numeric GitHub repository id."""
@@ -535,7 +574,7 @@ class Call:
 class Share(NamedTuple):
     """One thing a Space opens here."""
 
-    kind: Literal["meetings", "folder", "repository", "repository:write"]
+    kind: Literal["repository", "repository:write"]
     id: str
     space: str
 
@@ -559,21 +598,8 @@ class Audience:
 
     @property
     def own(self) -> bool:
-        """A person's own narrower things (a file or meeting shared with them) may show."""
+        """A person's own narrower things (one shared with them) may show."""
         return self.place == "private"
-
-    def shut(self, thread: str) -> bool:
-        """Whether the room rule leaves this thread (a key) out here."""
-        if self.open_threads is not None:
-            return thread not in self.open_threads
-        return thread in self.closed_threads
-
-    def threads_arg(self) -> list[str]:
-        """The thread rule as one list: the closed threads, or `*` and the threads let
-        through when every other thread is closed."""
-        if self.open_threads is None:
-            return list(self.closed_threads)
-        return ["*", *self.open_threads]
 
 
 # ---- Discord's facts and its read rule ------------------------------------------------------
@@ -678,10 +704,6 @@ def _parse(facts: Mapping[str, Any]) -> _Facts | None:
         own[rid] = tuple(
             DiscordOverwrite(str(o[1]), int(o[0]), int(o[2]), int(o[3])) for o in room["overwrites"]
         )
-    # A thread the history copy stored is known by the kind Discord gave it then; a row in
-    # the facts wins.
-    for thread, (parent, kind) in _json(facts.get("copied_threads")).items():
-        meta.setdefault(thread, (int(kind), str(parent)))
     # A thread reads with its parent's overwrites. One whose parent the facts lack has no
     # readers Daimon can know, so it is left out: a call from it is unknown.
     rooms: dict[str, tuple[DiscordOverwrite, ...]] = {}
@@ -879,17 +901,13 @@ def _ruled(
 # ---- The decision ---------------------------------------------------------------------------
 
 
-def _shares(sp: SpaceSpec, *, repos: bool) -> tuple[Share, ...]:
-    """What a Space opens. Repositories open in rooms only: in a private place a person's
-    own GitHub access decides."""
-    out = [
-        *(Share("meetings", c, sp.name) for c in sp.meetings),
-        *(Share("folder", d, sp.name) for d in sp.folders),
-    ]
-    if repos:
-        out += [Share("repository", r, sp.name) for r in sp.repos_read]
-        out += [Share("repository:write", r, sp.name) for r in sp.repos_write]
-    return tuple(out)
+def _shares(sp: SpaceSpec) -> tuple[Share, ...]:
+    """What a Space opens in its room: its repositories. It opens nothing in a private
+    place, where a person's own GitHub access decides."""
+    return (
+        *(Share("repository", r, sp.name) for r in sp.repos_read),
+        *(Share("repository:write", r, sp.name) for r in sp.repos_write),
+    )
 
 
 def _holds(f: _Facts, person: str | None, roles: frozenset[str]) -> bool:
@@ -982,7 +1000,7 @@ def _private(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         chat,
         (),
         MEMBER if mine else NOT_MEMBER,
-        tuple(dict.fromkeys(s for sp in mine for s in _shares(sp, repos=False))),
+        (),
         closed,
         through,
     )
@@ -1013,9 +1031,7 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
         chat, closed, through = _ruled(pol, f, rooms, origin, call.reads)
         if sp is None:
             return Audience("space", (), chat, readers, OPEN_WORKSPACE, (), closed, through)
-        return Audience(
-            "space", (sp.name,), chat, readers, IN_SPACE, _shares(sp, repos=True), closed, through
-        )
+        return Audience("space", (sp.name,), chat, readers, IN_SPACE, _shares(sp), closed, through)
 
     sp = pol.pinned_at(here)
     if sp is not None:
@@ -1110,31 +1126,3 @@ def asker_standing(facts: Mapping[str, Any], asker_discord: str | None) -> Asker
     mine = [sp for sp in pol.spaces.values() if me.role_ids & sp.members]
     rooms = frozenset(r for sp in mine for r in sp.rooms if r in f.rooms and f.bits(me, r) & _VIEW)
     return AskerStanding(tuple(sp.name for sp in mine), rooms, MEMBER if mine else NOT_MEMBER)
-
-
-# ---- What a Drive share opens ---------------------------------------------------------------
-
-#: A Drive entry that opens a file to everyone in the Space that holds it.
-EVERYONE: Final = "everyone"
-
-
-def drive_share(p: Mapping[str, Any], *, group: str, domains: Collection[str]) -> str | None:
-    """What one Drive permission entry opens beyond the people it names: `EVERYONE` for the
-    workspace's all-members `group` in any role, the workspace's own domain with
-    `allowFileDiscovery` true, and anyone with discovery on.
-
-    None for a deleted or expiring entry, a link-only share, another domain and any other
-    group. Never public: a file made public on the web by mistake must not reach an outside
-    reader through Daimon. A person's own entry (`type: user`) is the caller's to match."""
-    if p.get("deleted") or p.get("expirationTime"):
-        return None
-    kind = p.get("type")
-    if kind == "group":
-        email = str(p.get("emailAddress") or "").lower()
-        return EVERYONE if group and email == group.lower() else None
-    if kind == "domain":
-        listed = str(p.get("domain") or "").lower() in {d.lower() for d in domains}
-        return EVERYONE if listed and p.get("allowFileDiscovery") is True else None
-    if kind == "anyone":
-        return EVERYONE if p.get("allowFileDiscovery") is True else None
-    return None

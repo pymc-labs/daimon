@@ -232,13 +232,10 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
     async def import_bundle(  # pyright: ignore[reportUnusedFunction]
         caller: Caller,
         request: Request,
-        accept_unscrubbed: bool = False,
         passphrase: Annotated[str | None, Header(alias="X-Bundle-Passphrase")] = None,
     ) -> ImportReport:
         actor = await subject(caller)
-        work = service.import_bundle(
-            actor, request.stream(), accept_unscrubbed=accept_unscrubbed, passphrase=passphrase
-        )
+        work = service.import_bundle(actor, request.stream(), passphrase=passphrase)
         return await _call(work)
 
     @router.get("/blobs/{sha256}")
