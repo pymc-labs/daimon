@@ -525,15 +525,24 @@ async def test_unplaced_with_no_workspace_space_keeps_every_named_space_s_deny_a
     assert _rules(found) == {("tools/delete", "deny"), ("tools/send", "ask")}
 
 
-async def test_resolve_place_still_opens_a_workspace_that_names_no_space_to_an_unknown_place(
+async def test_a_call_nothing_placed_reaches_no_space_even_where_resolve_place_opens_one(
     world: World, committing_sessionmaker: Sessions
 ) -> None:
-    """Pinned for `resolve_place`'s callers, which this decision does not change."""
-    await _on(committing_sessionmaker, world)
+    """`resolve_place` opens a workspace that names no Space to a place it has no decision
+    for, as `spaces.decide` does; that stays as it is for its callers (pinned here). The
+    decision does not: a call it cannot place reaches no allow."""
+    await _on(
+        committing_sessionmaker, world,
+        _rule(world.tenant_id, world.workspace, "tools/read", "allow"),
+    )  # fmt: skip
     async with committing_sessionmaker() as s:
         unknown = Place(world.tenant_id, "discord", NoRoom("none"), None, known=False)
         today = await resolve_place(s, unknown)
     assert today.place.standing is not None and today.place.standing.spaces == (WORKSPACE,)
+
+    found = await _decide(committing_sessionmaker, CallPlace.unknown(world.tenant_id, "discord"))
+
+    assert isinstance(found, Unplaced) and found.restrictions == (), found
 
 
 # ---- Which rules hold ------------------------------------------------------------------------

@@ -41,7 +41,6 @@ import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import structlog
 from daimon.core import spaces
 from daimon.core.call_place import CallPlace
-from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.space_access import (
     NoRoom,
     Place,
@@ -434,7 +433,8 @@ async def _restrictions(
     """The rule of each tool of the operation's server at `place`, from every row that may
     speak for it there (`space_access.rule_sources`, and the operation's agent's own rows that
     no Space holds yet). Each tool is resolved over all of them at once, cleared and allowing
-    rows included, so a renamed tool's new row hides its old one before anything is dropped."""
+    rows included, so a renamed tool's new row hides its old one before anything is dropped;
+    the resolver keeps the server's rows only."""
     rows = await rule_rows(
         session,
         tenant_id=place.tenant_id,
@@ -442,10 +442,9 @@ async def _restrictions(
         agent=operation.agent,
     )
     url = operation.server_url
-    keys = sorted({current_tool_key(r.tool_key) for r in rows if same_mcp_url(r.server_url, url)})
     found = (
         (key, resolve_tool_rule(place, spaces_now, rules=rows, tool_key=key, server_url=url))
-        for key in keys
+        for key in sorted({current_tool_key(r.tool_key) for r in rows})
     )
     return tuple(Restriction(key, rule.rule, rule.scope) for key, rule in found if rule is not None)
 
