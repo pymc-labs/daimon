@@ -83,16 +83,15 @@ daimon artifacts import DIR --tenant TENANT_UUID --agent NAME          # dry run
 daimon artifacts import DIR --tenant TENANT_UUID --agent NAME --apply
 ```
 
-`DIR` holds one `.json` file per page, each at most 64 MiB, and `NAME` is the agent
-the pages belong to. Artifacts must be [on for that agent](artifacts.md#before-you-start)
-first, or the command refuses. Without `--apply` the whole run happens in a transaction that is
-rolled back. It prints, per page, whether it would be created, replaced or refused, how many members and visitors it would hold, and what would not
-work here. It never prints HTML, data or links. With `--apply` each page commits on
-its own, and the command exits 1 if any page was refused.
+`DIR` holds one `.json` file per page, at most 64 MiB each; `NAME` is the agent
+they belong to. Artifacts must be [on for that agent](artifacts.md#before-you-start),
+or the command refuses. Without `--apply` the whole run is rolled back. It prints, per
+page, whether it would be created, replaced or refused, its member and visitor counts,
+and what would not work here. It never prints HTML, data or links. With `--apply` each
+page commits on its own, and the command exits 1 if any page was refused.
 
 A file is `{"version": 1, "guild_id", "exported_at", "page": {...}}`. Unknown fields are refused.
-An export marked `"provisional": true` has ids that are not final: it previews, and `--apply`
-refuses it.
+An export marked `"provisional": true` (ids not final) only previews; `--apply` refuses it.
 In `page`:
 
 - Required: `legacy_url`, `public_id` (10 characters, `a-z2-7`), `slug`, `title`, `created_at`,
@@ -103,8 +102,7 @@ In `page`:
 - `documents`: `collection`, `doc_id`, `data`, `updated_by`, `updated_by_ref`, `created_at`,
   `updated_at`. The `_events` collection holds sent events; other `_` names are private
   collections such as `_feed`.
-- `lock`: `readers` (`email`, `google_sub`, `discord_id`), `until` and `version`, as
-  [Lock a page](#lock-a-page) sets them. `version` is `current_version`, `expires_at` is absent
+- `lock`: `readers`, `until` and `version`, as [Lock a page](#lock-a-page) sets them. `version` is `current_version`, `expires_at` is absent
   or `until`, and the owner, editors and people are readers.
 - `notes`: `for` (`{"platform": "discord", "id"}`), `title` and `items` (`text`, an `https`
   `url`), at most one per person.
@@ -122,7 +120,7 @@ missing. A person known by email becomes a visitor invited by the page's owner, 
 newest versions the deployment keeps are imported, and a version larger than the HTML
 limit refuses the page.
 
-`legacy_url` is the page's address in the old system, and the page's `imported_from`.
+`legacy_url`, the page's address in the old system, becomes its `imported_from`.
 A rerun finds the page by it and replaces its versions, data, people and imported
 watches in place, so its threads and the settings made here stay. A page whose name or
 `public_id` is taken by another page, or that was imported under another name, is refused,
@@ -151,13 +149,13 @@ daimon artifacts unlock SLUG --tenant TENANT_UUID
 ```
 
 `READERS.json` is `[{"email", "google_sub", "discord_id"}]`. A locked people page opens only for
-its readers, each signed in with that Google account, not admins, and expires at `--until`. Until
-then nobody publishes, restores or transfers it; settings can only remove people or shorten the
-expiry. Agent tools reach it only in a reader's own DM, in a turn that reader asked for (never a
-routine or timer), or from a reader's live run of the pinned workflow version, which must be
-`sealed` and `private` and owned by a reader who owns or edits the page. `--until` takes ISO 8601
-with or without an offset (no offset means UTC), as the export bundle writes it. Without
-`--writer` a new lock keeps the writer it had.
+its readers, signed in with those Google accounts (not admins), and expires at `--until` (ISO
+8601; UTC without an offset). Until then nobody publishes, restores or transfers it; settings
+only remove people or shorten the expiry.
+
+Agent tools reach a locked page only in a reader's own DM, in a turn they asked for, or from a
+live run of the pinned workflow version. That version must be `sealed`, `private` and owned by
+a reader who owns or edits the page. Without `--writer`, the lock keeps its writer.
 
 <!-- /knowledge -->
 
