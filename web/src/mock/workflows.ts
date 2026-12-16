@@ -9,7 +9,7 @@ import type {
 } from "@/modules/workflows/types"
 import { fromYaml, toYaml } from "@/modules/workflows/yaml"
 import { notFound, sleep, unauthorized, wait } from "./util"
-import { pendingOf } from "./workflows-store"
+import { decidedOf, pendingOf } from "./workflows-store"
 import { me } from "./world"
 import {
   cancel, chain, decideUnknown, detailOf, redrive, start, stepDetail, summaryOf, verify, visible as released, type Decision, type Run, type Script,
@@ -93,6 +93,7 @@ export const W: Stored[] = [
     source_routine: { id: "r3", name: "Stale pull requests" },
     before: { at: ago(24 * 11), status: "succeeded", text: "3 pull requests open more than a week. Posted to #eng-review." } },
   { id: "wf_board", status: "draft", owner: P.maya!, live: null, version: null, draft: null, ticks: "", spend: 0, next_h: null, editors: [], runners: [] },
+  { id: "wf_access", status: "live", owner: P.priya!, live: SPECS.access, version: 2, draft: null, ticks: "ssss", spend: 0.4, next_h: 118, editors: [], runners: [] },
   { id: "wf_renewal", status: "needs_owner", owner: P.alex!, live: SPECS.renewal, version: 3, draft: null, ticks: "ssssssssss", spend: 3.1, next_h: 20, editors: [], runners: [] },
 ]
 
@@ -206,7 +207,7 @@ export function runsOf(w: Stored): Run[] {
       delivery: trig.kind === "webhook" && code !== "T" ? `dlv_${chain("", w.id + number).slice(0, 10)}` : null, by: code === "T" ? P.maya! : null, owner: w.owner,
       test: code === "T" ? { live_writes: false, pinned: [], pinned_from: null } : null, parent: null, script: scriptFor(w, spec, code, i), events: [],
     }
-    const at = code === "r" ? T0 - (w.id === "wf_research" ? 75_000 : 25_000) : T0 - (i * 19 + 1.5) * 3_600_000
+    const at = w.id === "wf_access" ? T0 - (i * 168 + 50) * 3_600_000 : code === "r" ? T0 - (w.id === "wf_research" ? 75_000 : 25_000) : T0 - (i * 19 + 1.5) * 3_600_000
     start(run, at)
     return run
   })
@@ -287,7 +288,7 @@ export function detail(w: Stored): Workflow {
     editors: w.editors, runners: w.runners, viewers: spec.visibility === "shared" ? CATALOG.people.filter((p) => p.id !== w.owner.id && !w.editors.includes(p)) : [],
     monthly_cap_usd: w.cap ?? 50, can_edit: admin || w.owner.id === m.id || w.editors.some((e) => e.id === m.id),
     can_run: admin || w.owner.id === m.id || [...w.editors, ...w.runners].some((e) => e.id === m.id), updated_at: w.draft?.updated_at ?? ago(30),
-    is_admin: m.role === "admin", pending_request: pendingOf(w.id), published: w.published ?? null, run_budget_usd: spec.limits?.budget_usd ?? null,
+    is_admin: m.role === "admin", pending_request: pendingOf(w.id), decided_request: decidedOf(w.id), published: w.published ?? null, run_budget_usd: spec.limits?.budget_usd ?? null,
     migration: w.source_routine ? { routine: w.source_routine, migrated_at: ago(24 * 9), last: w.before ?? null } : null,
   }
 }

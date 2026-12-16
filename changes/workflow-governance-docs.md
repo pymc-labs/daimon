@@ -1,0 +1,1 @@
+- **Evaluate workflow governance.** The README now shows how to require independent approval, verify a workflow run and check the result in a connected service. The guides group related instructions for imports, context, lead access and spending limits.

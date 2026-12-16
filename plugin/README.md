@@ -7,16 +7,7 @@ see and spends that workspace's credit. Microsoft Teams isn't supported yet.
 
 ## Install
 
-Once published to a plugin marketplace:
-
-```
-claude plugin install daimon@<marketplace>
-```
-
-The marketplace has to be named: a bare `daimon` only resolves against
-marketplace catalogs already cached locally.
-
-To try it locally from a checkout of this repo, without publishing:
+From a local checkout, confirm the [server address](#self-hosted-deployments) before signing in.
 
 ```
 claude --plugin-dir ./plugin
@@ -51,9 +42,8 @@ ends, the scheduler processes pending settle requests and debits each model call
 
 ## Self-hosted deployments
 
-By default the plugin points at `https://daimon-mcp.pymc-labs.com`, PyMC Labs' hosted
-deployment. If you run your own daimon
-deployment, set `DAIMON_MCP_URL` to your server's origin before starting Claude Code:
+The plugin uses a hosted service by default. To use your own deployment,
+set `DAIMON_MCP_URL` to its origin before starting Claude Code.
 
 ```
 DAIMON_MCP_URL=https://your-daimon-host.example claude --plugin-dir ./plugin

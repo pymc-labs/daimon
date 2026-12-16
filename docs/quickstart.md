@@ -18,7 +18,14 @@ No Anthropic account? See [Run on OpenAI instead](#run-on-openai-instead).
 ## 1. Configure the environment
 
 ```bash
-git clone https://github.com/pymc-labs/daimon.git && cd daimon
+git clone https://github.com/pymc-labs/daimon.git
+cd daimon
+```
+
+If you already cloned the repo, start here from its root. Keep an existing `.env` file.
+For a fresh checkout, copy the example.
+
+```bash
 cp .env.example .env
 ```
 
@@ -26,11 +33,11 @@ Open `.env`, then uncomment and fill in:
 
 | Variable | Value |
 | --- | --- |
-| [`DAIMON_ANTHROPIC__API_KEY`](configuration.md#daimon_anthropic__api_key) | Your Anthropic API key. |
-| [`DAIMON_MCP__JWT_SECRET`](configuration.md#daimon_mcp__jwt_secret) | Any random string, for example `openssl rand -hex 32`. |
-| [`DAIMON_MCP__PUBLIC_URL`](configuration.md#daimon_mcp__public_url) | `http://localhost:8765/mcp` for local use. |
+| [`DAIMON_ANTHROPIC__API_KEY`](https://pymc-labs.github.io/daimon/configuration/#daimon_anthropic__api_key) | Your Anthropic API key. |
+| [`DAIMON_MCP__JWT_SECRET`](https://pymc-labs.github.io/daimon/configuration/#daimon_mcp__jwt_secret) | Any random string, for example `openssl rand -hex 32`. |
+| [`DAIMON_MCP__PUBLIC_URL`](https://pymc-labs.github.io/daimon/configuration/#daimon_mcp__public_url) | `http://localhost:8765/mcp` for local use. |
 | `POSTGRES_PASSWORD` | A strong, URL-safe value. Avoid `@ : / % #`. |
-| [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys) | A Fernet key. Without it, agent keys cannot be saved. |
+| [`DAIMON_CRYPTO__KEYS`](https://pymc-labs.github.io/daimon/configuration/#daimon_crypto__keys) | A Fernet key. Without it, agent keys cannot be saved. |
 
 Generate the Fernet key with OpenSSL:
 
@@ -89,7 +96,10 @@ means `DAIMON_ANTHROPIC__API_KEY` is unset.
 ## 4. Say hello
 
 `@mention` the bot in a channel. It replies in a new thread, runs the analysis
-and posts the result there. Anyone in the server can follow up in the thread.
+and posts the result there. People with access can follow up in the thread.
+
+Try asking, “Completed orders total 40 and 35. A cancelled order was 25.
+Show both totals.” Check for 75 without cancellations and 100 with them.
 
 ## If the bot stays silent
 
