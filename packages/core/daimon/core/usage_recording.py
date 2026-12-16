@@ -67,6 +67,7 @@ SPEND_LEDGER_REASONS: tuple[str, ...] = (
     "eval_draft_debit",
     "eval_simulator_debit",
     "eval_judge_debit",
+    "eval_sandbox_debit",
 )
 """Every debit reason this module writes: model spend, as opposed to clawbacks
 or promo expiries. Timed promo credit is drawn down by exactly these rows, so a

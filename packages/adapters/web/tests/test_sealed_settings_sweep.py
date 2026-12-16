@@ -295,7 +295,6 @@ EXEMPT: dict[str, str] = {
     "POST /api/evals/runs/estimate": ("costs a run and stores nothing"),
     "POST /api/evals/runs": ("as POST /api/evals/suites"),
     "POST /api/evals/runs/{run_id}/cancel": ("as POST /api/evals/suites"),
-    "POST /api/evals/approvals/{run_id}": ("as POST /api/evals/suites"),
     "POST /api/evals/bundles/export": ("as POST /api/evals/suites"),
     "POST /api/evals/bundles/import": ("as POST /api/evals/suites"),
     "POST /api/credits/allowances": ("workspace level: no channel and no agent (credit)"),

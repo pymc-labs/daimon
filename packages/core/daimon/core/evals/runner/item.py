@@ -1,5 +1,6 @@
 """One eval item end to end: hold its expected cost under the run's cap, play its turns on
-the eval surface through a `TurnPort`, collect what happened, check it and settle spend."""
+the eval surface through a `TurnPort`, collect what happened, check it and settle spend.
+Amounts are billed USD (`billing.markup` applied); `billing` bills the run's workspace."""
 
 from __future__ import annotations
 
@@ -8,11 +9,12 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from functools import partial
 from typing import Final, Literal, Protocol
 
 import structlog
-from daimon.core.evals import spend
+from daimon.core.evals import billing, spend
 from daimon.core.evals.chat.events import ChatLog
 from daimon.core.evals.chat.script import Presses, ScriptPlayer, Seen
 from daimon.core.evals.chat.surface import EvalSurfaceLifecycle
@@ -82,10 +84,10 @@ class ItemMeter:
     def usage(self) -> Usage:
         return self.done if self.live is None else _add_usage(self.done, self.live())
 
-    def agent_usd(self, floor: float) -> float:
-        """What the agent's turns cost so far; at least `floor` once one had no price."""
+    def agent_usd(self, floor: float, markup: float) -> float:
+        """What the agent's turns cost so far, billed; at least `floor` once one had no price."""
         live = self.live() if self.live is not None else Usage()
-        known = _add_usage(self.done, live).cost_usd or 0.0
+        known = (_add_usage(self.done, live).cost_usd or 0.0) * markup
         return max(known, floor) if self.unpriced or _unpriced(live) else known
 
 
@@ -130,6 +132,7 @@ class ItemDeps:
     max_turns: int = 12
     """Turns an item may take: its first, the script's follow-ups and approved calls' wakes."""
     time_limit: timedelta = timedelta(minutes=30)
+    markup: Decimal = Decimal("1")
 
 
 @dataclass
@@ -218,9 +221,15 @@ async def close_lost(
 async def _hold(deps: ItemDeps, item: store.ItemRow) -> tuple[Run, float] | None:
     """Hold the item's expected cost under the cap; None (item closed) when it may not run.
     Decided under the run's row lock, so concurrent holds and settlements all count."""
-    refused: list[Literal["stopped", "cap"]] = []
+    refused: list[Literal["stopped", "cap", "funds"]] = []
     next_usd = 0.0
     now = deps.clock()
+    async with deps.sessions() as session:
+        row = await store.run_by_id(session, item.run_id)
+        payer = row and billing.run_payer(row.document)
+        funded = payer is None or await billing.is_funded(
+            session, tenant_id=item.tenant_id, payer=payer, markup=deps.markup, now=now
+        )
     async with deps.sessions.begin() as session:
         # Set when the run is approved; fixed while it is open.
         cap = await eval_runs.cap_of(session, run_id=item.run_id)
@@ -231,6 +240,9 @@ async def _hold(deps: ItemDeps, item: store.ItemRow) -> tuple[Run, float] | None
             next_usd = item_usd(run.estimate, item.arm_key) if run.estimate else 0.0
             if run.status in _STOPPED or cap is None:
                 refused.append("stopped")
+                return document
+            if not funded:
+                refused.append("funds")
                 return document
             others = _reserved(_held(run, item.id, None))
             if not fits(spent=_spent(run), reserved=others, next_usd=next_usd, cap=cap):
@@ -245,8 +257,9 @@ async def _hold(deps: ItemDeps, item: store.ItemRow) -> tuple[Run, float] | None
         if refused == ["stopped"]:
             error = ItemError(kind="cancelled", message="the run stopped")
             await _close_item(session, item, "cancelled", error)
-        elif refused == ["cap"]:
-            why = "the next item would pass the spending cap"
+        elif refused:
+            why = ("the next item would pass the spending cap" if refused == ["cap"]
+                   else "the workspace's credits or the starter's allowance ran out")  # fmt: skip
             error = ItemError(kind="cap", message=why)
             await _close_item(session, item, "skipped", error)
             # Items already running finish; the run ends partial when the last one does.
@@ -329,7 +342,26 @@ def _sandbox_usd(deps: ItemDeps, running: _Running, now: datetime) -> float:
     started = running.meter.started_at
     if started is None:
         return 0.0
-    return (now - started).total_seconds() / 3600 * deps.sandbox_rate_usd_per_hour
+    hours = (now - started).total_seconds() / 3600
+    return hours * deps.sandbox_rate_usd_per_hour * float(deps.markup)
+
+
+async def _costs(
+    session: AsyncSession, deps: ItemDeps, running: _Running, now: datetime
+) -> tuple[tuple[str, float], ...]:
+    """What the item has spent so far by category, billed. Its sandbox time is debited on the
+    way, so a lost worker loses at most one heartbeat of it."""
+    item, markup = running.item, float(deps.markup)
+    simulator_usd = await usage_events.cost_for_session(
+        session, tenant_id=EVAL_TENANT_ID, session_id=f"eval-item:{item.id}"
+    )
+    sandbox_usd = _sandbox_usd(deps, running, now)
+    await billing.debit_sandbox(session, item_id=item.id, attempt=item.attempts, usd=sandbox_usd)
+    return (
+        ("agent", running.meter.agent_usd(running.estimate_usd, markup)),
+        ("simulator", simulator_usd * markup),
+        ("sandbox", sandbox_usd),
+    )
 
 
 async def _check(deps: ItemDeps, running: _Running) -> None:
@@ -351,11 +383,7 @@ async def _check(deps: ItemDeps, running: _Running) -> None:
         if running.cancel.is_set():
             # Ending (or being closed and stored): only the claim is kept fresh.
             return
-        simulator_usd = await usage_events.cost_for_session(
-            session, tenant_id=EVAL_TENANT_ID, session_id=f"eval-item:{item.id}"
-        )
-        spent = (running.meter.agent_usd(running.estimate_usd) + simulator_usd
-                 + _sandbox_usd(deps, running, now))  # fmt: skip
+        spent = sum(usd for _, usd in await _costs(session, deps, running, now))
         over = False
         if spent > running.hold_usd:
             grown = spent
@@ -374,6 +402,7 @@ async def _check(deps: ItemDeps, running: _Running) -> None:
             row = await store.run_by_id(session, item.run_id)
     if grown is not None:
         running.hold_usd = grown
+    await billing.bill_item(deps.sessions, item.id)
     if over or row is None or row.status in _STOPPED:
         running.stopped = True
         running.cancel.set()
@@ -448,6 +477,8 @@ async def run_item(deps: ItemDeps, item: store.ItemRow) -> RunItem | None:
     finally:
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
+        # Settled however it ended: its workspace pays what it spent, partial spend too.
+        await billing.bill_item(deps.sessions, item.id)
 
 
 async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running) -> RunItem | None:
@@ -533,13 +564,8 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
 async def _settle(session: AsyncSession, deps: ItemDeps, running: _Running, *, saved: bool) -> None:
     """Add what the item spent to its run and release its hold (unless another worker holds
     the item now), stopping the run past its cap and ending it when nothing is left."""
-    item, now = running.item, deps.clock()
-    simulator_usd = await usage_events.cost_for_session(
-        session, tenant_id=EVAL_TENANT_ID, session_id=f"eval-item:{item.id}"
-    )
-    agent_usd = running.meter.agent_usd(running.estimate_usd)
-    sandbox_usd = _sandbox_usd(deps, running, now)
-    costs = (("agent", agent_usd), ("simulator", simulator_usd), ("sandbox", sandbox_usd))
+    item = running.item
+    costs = await _costs(session, deps, running, deps.clock())
 
     def settled(document: JsonObject) -> JsonObject:
         run = Run.model_validate(document)

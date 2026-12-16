@@ -420,12 +420,6 @@ def runs_cancel(ctx: typer.Context, run_id: str) -> None:
     _serve(ctx, _runs, lambda s, a: s.cancel(a, run_id))
 
 
-@runs_app.command("approve")
-def runs_approve(ctx: typer.Context, run_id: str, cap: Annotated[float, _CAP]) -> None:
-    """Approve a run waiting for an admin, with its spending cap."""
-    _serve(ctx, _runs, lambda s, a: s.approve(a, run_id, cap_usd=cap))
-
-
 @runs_app.command("compare")
 def runs_compare(
     ctx: typer.Context,
@@ -672,8 +666,9 @@ async def _work(reap_every_s: float) -> None:
             raise _Failed("set DAIMON_EVALS__SANDBOX_IMAGE, __WORLD_URL, __ENVIRONMENT_ID and "
                           "__ENVIRONMENT_KEY")  # fmt: skip
         artifacts = settings.artifacts and build_artifact_store(settings.artifacts)
+        markup = settings.billing.markup
         simulator = ModelSimulator(rt.anthropic, rt.sessionmaker, evals.simulator_model,
-                                   evals.simulator_effort)  # fmt: skip
+                                   evals.simulator_effort, markup)  # fmt: skip
         world = FakeWorld(rt.sessionmaker, simulator, objects=artifacts,
                           git_root=Path(tempfile.gettempdir()) / "daimon-eval-git")  # fmt: skip
         runtime = sandbox_runtime(evals)
@@ -696,7 +691,7 @@ async def _work(reap_every_s: float) -> None:
         rate = float(evals.sandbox_rate_usd_per_hour)
         presses = CredentialPresses(rt.sessionmaker)
         items = ItemDeps(rt.sessionmaker, turns, world, sandbox_rate_usd_per_hour=rate,
-                         presses=presses, requester=simulator)  # fmt: skip
+                         presses=presses, requester=simulator, markup=markup)  # fmt: skip
         app, port = create_world_app(world), evals.world_port
         server = uvicorn.Server(uvicorn.Config(app, host=evals.world_host, port=port,
                                                log_level="warning"))  # fmt: skip

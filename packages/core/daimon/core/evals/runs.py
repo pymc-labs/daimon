@@ -1,5 +1,6 @@
-"""Starting runs: estimate, approve with a cap, cancel, list. Workers run the items
-(`daimon.core.evals.runner`); spend is kept on the run (`spend.add_spend`)."""
+"""Starting runs: estimate, start with a cap, cancel, list. Workers run the items
+(`daimon.core.evals.runner`); spend is kept on the run (`spend.add_spend`) and billed to the
+run's workspace under the person who started it (`billing`)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Final
 
 from daimon.core.config import Settings
+from daimon.core.evals import billing
 from daimon.core.evals.access import Subject
 from daimon.core.evals.blind import new_run_id
 from daimon.core.evals.cost import estimate_run, priced
@@ -21,7 +23,6 @@ from daimon.core.evals.format import (
     Estimate,
     ItemCaseRef,
     ItemError,
-    JsonObject,
     JudgeConfig,
     PrincipalRef,
     Run,
@@ -34,7 +35,6 @@ from daimon.core.evals.format import (
 )
 from daimon.core.evals.service import (
     BlindRun,
-    EvalForbidden,
     EvalNotFound,
     EvalRefused,
     EvalService,
@@ -45,8 +45,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 MAX_ITEMS: Final = 5_000
-REQUESTED_CAP: Final = "daimon.requested_cap_usd"
-"""The cap a run waiting for an admin was asked for (`ext`)."""
 _ENDED: Final[frozenset[RunStatus]] = frozenset({"done", "partial", "cancelled", "failed"})
 
 
@@ -59,11 +57,6 @@ class RunDraft(BaseModel):
     repeats: int = Field(default=1, ge=1, le=20)
     judge_ids: list[str] = []
     name: str | None = Field(default=None, max_length=200)
-
-
-class RunEstimate(Estimate):
-    admin_approval_usd: float
-    """Caps above this need an admin."""
 
 
 @dataclass(frozen=True)
@@ -152,6 +145,7 @@ class RunService:
             [c for _, c in cases], arms, draft.repeats, [offered[j] for j in draft.judge_ids],
             prior=prior, simulator_model=settings.simulator_model,
             sandbox_rate_usd_per_hour=float(settings.sandbox_rate_usd_per_hour), at=self._clock(),
+            markup=float(self._settings.billing.markup),
         )  # fmt: skip
         scrub = await store.version_scrub(session, suite_id=suite.id, version=number)
         return _Plan(
@@ -159,44 +153,42 @@ class RunService:
             judges=[offered[j] for j in draft.judge_ids], estimate=estimate,
         )  # fmt: skip
 
-    async def estimate(self, actor: Subject, draft: RunDraft) -> RunEstimate:
-        """What the draft should cost; editors and owners of its suite only."""
+    async def estimate(self, actor: Subject, draft: RunDraft) -> Estimate:
+        """What the draft should cost, billed; editors and owners of its suite only."""
         await self._evals.check_on(actor)
         async with self._sessions() as session:
             plan = await self._plan(session, actor, draft)
-        return RunEstimate(
-            **plan.estimate.model_dump(), admin_approval_usd=self._settings.evals.admin_approval_usd
-        )
-
-    async def _past_limits(self, session: AsyncSession, actor: Subject, cap_usd: float) -> bool:
-        """Whether the cap is past what the operator lets a workspace spend unasked: one run's
-        limit, or the workspace's open runs' together. Locks the workspace's run starts."""
-        limits = self._settings.evals
-        if cap_usd > limits.admin_approval_usd:
-            return True
-        open_caps = await eval_runs.open_caps(session, tenant_id=actor.tenant_id)
-        return open_caps + cap_usd > limits.workspace_cap_usd
+        return plan.estimate
 
     async def start(self, actor: Subject, draft: RunDraft, *, cap_usd: float) -> Run:
-        """Queue a run with a spending cap. The operator pays, so a cap past their limits
-        (`_past_limits`) from anyone else leaves the run `estimated`, waiting (`approve`)."""
+        """Queue a run with a spending cap, billed to the workspace under the person who starts
+        it. The workspace's credits and their allowance bound it, checked here and before each
+        item."""
         await self._evals.check_on(actor)
         if not cap_usd > 0:
             raise EvalRefused("Set a spend cap first.")
-        now = self._clock()
+        now, payer = self._clock(), billing.payer_of(actor)
+        async with self._sessions() as session:
+            funded = await billing.is_funded(
+                session, tenant_id=actor.tenant_id, payer=payer,
+                markup=self._settings.billing.markup, now=now,
+            )  # fmt: skip
+        if not funded:
+            raise EvalRefused("Runs are paused: the workspace's credits or your allowance are "
+                              "used up.")  # fmt: skip
         async with self._sessions() as session, session.begin():
-            waiting = not actor.operator and await self._past_limits(session, actor, cap_usd)
             plan = await self._plan(session, actor, draft)
             run_id = new_run_id()
             run = Run(
                 id=run_id, name=draft.name,
                 suite=SuitePin(id=plan.suite.key, version=plan.version),
                 arms=plan.arms, case_ids=draft.case_ids, repeats=draft.repeats,
-                judges=plan.judges or None, status="estimated" if waiting else "approved",
+                judges=plan.judges or None, status="approved",
                 origin=RunOrigin(kind="local", daimon_version=_daimon_version()),
                 estimate=plan.estimate,
-                approval=None if waiting else self._approval(actor, now, cap_usd),
-                ext={REQUESTED_CAP: cap_usd} if waiting else None,
+                approval=Approval(by=PrincipalRef(kind="person", id=actor.key), at=now,
+                                  cap_usd=cap_usd),
+                ext={billing.BILLED_TO: payer.model_dump()},
             )  # fmt: skip
             items = [
                 RunItem(
@@ -214,38 +206,8 @@ class RunService:
                 document=to_document(run), items=[(to_document(i), ()) for i in items],
                 scores=[], reviews=[], scrub_status=plan.scrub, created_by=actor.key,
             )  # fmt: skip
-            await eval_runs.set_cap(session, run_id=stored, cap_usd=None if waiting else cap_usd)
+            await eval_runs.set_cap(session, run_id=stored, cap_usd=cap_usd)
         return run
-
-    def _approval(self, actor: Subject, at: datetime, cap_usd: float) -> Approval:
-        return Approval(by=PrincipalRef(kind="person", id=actor.key), at=at, cap_usd=cap_usd)
-
-    async def approve(self, actor: Subject, run_id: str, *, cap_usd: float) -> Run:
-        """An admin releases a run waiting for approval with a cap inside the operator's
-        limits; past them, only the operator can."""
-        await self._evals.check_on(actor)
-        if not actor.is_admin:
-            raise EvalForbidden("Ask an admin or an owner.")
-        if not cap_usd > 0:
-            raise EvalRefused("Set a spend cap first.")
-        now = self._clock()
-        async with self._sessions() as session, session.begin():
-            row, _ = await self._evals.run_access(session, actor, run_id, "edit")
-            if row.status != "estimated" or row.origin != "local":
-                raise EvalRefused("This run isn't waiting for approval.")
-            if not actor.operator and await self._past_limits(session, actor, cap_usd):
-                raise EvalForbidden("Ask the person who runs Daimon to approve this cap.")
-
-            def approved(document: JsonObject) -> JsonObject:
-                ext = {k: v for k, v in (document.get("ext") or {}).items() if k != REQUESTED_CAP}  # pyright: ignore[reportAttributeAccessIssue,reportUnknownVariableType,reportUnknownMemberType]
-                return {
-                    **document, "status": "approved", "ext": ext or None,
-                    "approval": to_document(self._approval(actor, now, cap_usd)),
-                }  # fmt: skip
-
-            updated = await store.update_run(session, run_id=row.id, change=approved)
-            await eval_runs.set_cap(session, run_id=row.id, cap_usd=cap_usd)
-        return Run.model_validate(updated.document)
 
     async def cancel(self, actor: Subject, run_id: str) -> Run:
         """Stop a run: no more items start, and workers interrupt the running ones."""

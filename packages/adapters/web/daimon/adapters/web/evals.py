@@ -15,7 +15,7 @@ from daimon.core.dm_access import member_roles
 from daimon.core.evals.access import Share, Subject, WorkspaceRole, platform_groups
 from daimon.core.evals.compare import Comparison
 from daimon.core.evals.draft import auxiliary_completer
-from daimon.core.evals.format import Arm, Comment, JsonObject, to_document
+from daimon.core.evals.format import Arm, Comment, Estimate, JsonObject, to_document
 from daimon.core.evals.review import (
     CommentDraft,
     QueueDraft,
@@ -24,7 +24,7 @@ from daimon.core.evals.review import (
     ReviewTask,
     ScoreDraft,
 )
-from daimon.core.evals.runs import RunDraft, RunEstimate, RunService
+from daimon.core.evals.runs import RunDraft, RunService
 from daimon.core.evals.scoring.client import MuxJudgeClient
 from daimon.core.evals.scoring.service import JudgeOutcome, JudgeRequest, ScoringService
 from daimon.core.evals.scoring.summary import RunSummary
@@ -71,10 +71,6 @@ Caller = Annotated[WebCaller, Depends(requires("evals.use"))]
 
 
 class RunStart(RunDraft):
-    cap_usd: float
-
-
-class CapBody(BaseModel):
     cap_usd: float
 
 
@@ -237,7 +233,7 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
         return [to_document(r) for r in await _call(runs.runs(await subject(caller), suite))]
 
     @router.post("/runs/estimate")
-    async def estimate_run(caller: Caller, draft: RunDraft) -> RunEstimate:  # pyright: ignore[reportUnusedFunction]
+    async def estimate_run(caller: Caller, draft: RunDraft) -> Estimate:  # pyright: ignore[reportUnusedFunction]
         return await _call(runs.estimate(await subject(caller), draft))
 
     @router.post("/runs")
@@ -250,11 +246,6 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
     @router.post("/runs/{run_id}/cancel")
     async def cancel_run(caller: Caller, run_id: str) -> JsonObject:  # pyright: ignore[reportUnusedFunction]
         return to_document(await _call(runs.cancel(await subject(caller), run_id)))
-
-    @router.post("/approvals/{run_id}")
-    async def approve_run(caller: Caller, run_id: str, body: CapBody) -> JsonObject:  # pyright: ignore[reportUnusedFunction]
-        actor = await subject(caller)
-        return to_document(await _call(runs.approve(actor, run_id, cap_usd=body.cap_usd)))
 
     @router.get("/runs/{run_id}")
     async def get_run(caller: Caller, run_id: str) -> JsonObject:  # pyright: ignore[reportUnusedFunction]

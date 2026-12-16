@@ -293,7 +293,6 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
                 "create_watch",
                 "delete_allowance",
                 "delete_post",
-                "eval_run_start",
                 "remove_my_data",
                 "restore_library_skill_version",
                 "resume_watch",

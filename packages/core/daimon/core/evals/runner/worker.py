@@ -9,6 +9,7 @@ from datetime import timedelta
 from typing import Final
 
 import structlog
+from daimon.core.evals.billing import bill_unsettled
 from daimon.core.evals.format import RunItem
 from daimon.core.evals.runner.item import ItemDeps, close_lost, run_item
 from daimon.core.stores import eval_runs
@@ -25,6 +26,8 @@ async def run_next(deps: ItemDeps) -> RunItem | None | bool:
     async with deps.sessions.begin() as session:
         lost = await eval_runs.fail_lost_items(session, stale_before=now - STALE_AFTER)
     await close_lost(deps.sessions, lost, deps.clock)
+    # Spend recorded after its item settled, or by a lost worker, still reaches its workspace.
+    await bill_unsettled(deps.sessions)
     async with deps.sessions.begin() as session:
         item = await eval_runs.claim_item(session, now=now, stale_before=now - STALE_AFTER)
     if item is None:

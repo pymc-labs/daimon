@@ -24,7 +24,7 @@ from daimon.core.dm_access import member_roles, resolve_groups
 from daimon.core.evals.access import GroupLookup, Share, Subject, WorkspaceRole, platform_groups
 from daimon.core.evals.compare import Comparison
 from daimon.core.evals.draft import DraftEstimate
-from daimon.core.evals.format import Arm, Comment, JsonObject, to_document
+from daimon.core.evals.format import Arm, Comment, Estimate, JsonObject, to_document
 from daimon.core.evals.review import (
     CommentDraft,
     QueueView,
@@ -32,7 +32,7 @@ from daimon.core.evals.review import (
     ReviewTask,
     ScoreDraft,
 )
-from daimon.core.evals.runs import RunDraft, RunEstimate, RunService
+from daimon.core.evals.runs import RunDraft, RunService
 from daimon.core.evals.scoring.service import JudgeOutcome, JudgeRequest, ScoringService
 from daimon.core.evals.service import (
     CaseCheck,
@@ -246,7 +246,7 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         return await _call(scoring.judge(await actor(ctx), run_id, ask))
 
     @mcp.tool
-    async def eval_run_estimate(ctx: Context, draft: RunDraft) -> RunEstimate:  # pyright: ignore[reportUnusedFunction]
+    async def eval_run_estimate(ctx: Context, draft: RunDraft) -> Estimate:  # pyright: ignore[reportUnusedFunction]
         """Estimate what an eval run would cost: low, expected and high in USD, per category.
         Runs nothing; start it with eval_run_start."""
         return await _call(runs.estimate(await actor(ctx), draft))
@@ -256,7 +256,7 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ctx: Context, draft: RunDraft, cap_usd: float, origin_context_id: str
     ) -> JsonObject:
         """Start an eval run that stops once it has spent `cap_usd`. Runs only on the person's
-        card in chat. A cap above the admin limit waits for an admin to approve it."""
+        card in chat. The workspace pays, under the person who starts it."""
         auth = await _auth(ctx)
         await require_card(
             runtime, auth, tool_name="eval_run_start", origin_context_id=origin_context_id

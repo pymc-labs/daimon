@@ -46,7 +46,7 @@ from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.evals.chat.cards import EvalCardNotice, pending_cards, press_eval_card
 from daimon.core.evals.chat.surface import EvalSurfaceLifecycle
-from daimon.core.evals.eval_tenant import eval_tenant
+from daimon.core.evals.eval_tenant import eval_tenant, item_channel
 from daimon.core.evals.format import Case, Usage
 from daimon.core.evals.runner.gemini import GeminiArms
 from daimon.core.evals.runner.harness import HarnessArms
@@ -88,7 +88,13 @@ from daimon.core.mux_compat import (
 from daimon.core.output_delivery import DeliverableFile, sweep_outputs
 from daimon.core.output_runtime import SessionOutput
 from daimon.core.scope import ChannelScopeRef
-from daimon.core.stores import access_policy, context_providers, identity, scoped_config_write
+from daimon.core.stores import (
+    access_policy,
+    context_providers,
+    eval_runs,
+    identity,
+    scoped_config_write,
+)
 from daimon.core.stores.domain import Role
 from daimon.core.stores.tenants import set_funding_mode
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, session_tools_for_policy
@@ -450,11 +456,11 @@ class EvalTurns:
         assert arm.live is not None
         tenant_id = await eval_tenant(deps.sessionmaker)
         scope = resource_scope(tenant_id=str(tenant_id))
-        name = f"eval-{request.item_id.hex[:20]}"
+        name = item_channel(request.item_id)
         account = derive_guild_account_uuid(tenant_id)
         metadata = build_metadata(tenant_id=tenant_id, name=name, account_id=account)
         async with deps.sessionmaker.begin() as session:
-            # The operator pays for eval turns; each run's cap bounds them.
+            # Admitted unbilled here: `billing` bills each item to its run's workspace.
             await set_funding_mode(session, tenant_id=tenant_id, funding_mode="operator_funded")
             accounts = {
                 person.id: (await identity.get_or_create_platform_principal(
@@ -671,6 +677,10 @@ class EvalTurns:
                 external_user_id=requester, thread_id=item.name,
                 session_account_id=admission.account_id, reuse_existing=True,
             )  # fmt: skip
+            async with deps.sessionmaker.begin() as session:
+                # Its usage is billed to the run's workspace by session (`billing.bill_item`).
+                await eval_runs.add_item_session(session, item_id=request.item_id,
+                                                 session_id=prepared.ma_session_id)  # fmt: skip
             async with turn_origin(
                 deps.sessionmaker, tenant_id=item.tenant_id, account_id=admission.account_id,
                 platform=platform, parent_channel_id=item.name, thread_id=item.name,
