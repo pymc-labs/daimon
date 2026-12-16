@@ -152,13 +152,6 @@ def _run(ctx: typer.Context, work: Callable[[EvalService, Subject], Awaitable[ob
     _serve(ctx, _evals, work)
 
 
-def _run_rt(
-    ctx: typer.Context,
-    work: Callable[[EvalService, Subject, CliRuntime], Awaitable[object]],
-) -> None:
-    _serve(ctx, lambda rt: rt, lambda rt, a: work(_evals(rt), a, rt))
-
-
 @suites_app.command("list")
 def suites_list(ctx: typer.Context) -> None:
     _run(ctx, lambda s, a: s.suites(a))
