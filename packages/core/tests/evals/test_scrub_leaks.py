@@ -8,7 +8,7 @@ import json
 import re
 import shutil
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -401,6 +401,33 @@ def test_text_when_word_inside_another_or_url_scheme_then_kept(text: str, kept: 
     )
     out = scrubber.text(text)
     assert kept in out and "Roe" not in out, out
+
+
+ACME = KnownEntities.model_validate({"companies": [{"name": "Acme Corp", "aliases": ["AC"]}]})
+
+
+@pytest.mark.parametrize(
+    ("text", "form"),
+    [
+        ("Acme Corp's deal", lambda f: f"{f}'s deal"),
+        ("Acme Corp' deal", lambda f: f"{f}' deal"),
+        ("acme-corp repo", lambda f: f"{f.lower().replace(' ', '-')} repo"),
+        ("acme_corp table", lambda f: f"{f.lower().replace(' ', '_')} table"),
+        ("AC signed", lambda f: f"{f.upper()} signed"),
+        ("AC's deal", lambda f: f"{f.upper()}'s deal"),
+    ],
+)
+def test_text_when_possessive_slug_or_acronym_of_a_company_then_its_fake_in_that_form(
+    text: str, form: Callable[[str], str]
+) -> None:
+    scrubber = _scrubber(ACME)
+    fake = scrubber.text("Acme Corp")
+    assert scrubber.text(text) == form(fake), "every form takes the company's one fake"
+
+
+def test_text_when_short_acronym_is_lowercase_or_inside_a_word_then_kept() -> None:
+    text = "the ac unit, Ac power, MAC and ACs"
+    assert _scrubber(ACME).text(text) == text, "a short acronym matches only as written, whole"
 
 
 @pytest.mark.parametrize(
