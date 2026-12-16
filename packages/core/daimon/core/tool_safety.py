@@ -912,7 +912,8 @@ def classify_tool(
 ) -> ToolEffect:
     """Return whether `server_name`'s `tool_name` reads or writes.
 
-    Order: operator override (tool key, then server key); `destructive_hint`
+    Order: operator override (tool key, then server key); the effect `ACTION_STEP_TOOLS`
+    lists for one of Daimon's own tools; `destructive_hint`
     true is a write even beside `read_only_hint` true; `read_only_hint` (an
     explicit False is a write whatever the name says); a plainly-read name
     (`_name_says_read`); otherwise `write`. So `destructive_hint=True` or
@@ -923,11 +924,11 @@ def classify_tool(
         # A Daimon action says what it does; one Daimon does not know writes.
         action = daimon_action(server_name, tool_name)
         return action.effect if action is not None else "write"
-    if server_name == DAIMON_SERVER_NAME and tool_name in ACTION_STEP_TOOLS:
-        return ACTION_STEP_TOOLS[tool_name]
     override = _keyed(policy.effects, server_name=server_name, tool_name=tool_name)
     if override is not None:
         return override
+    if server_name == DAIMON_SERVER_NAME and tool_name in ACTION_STEP_TOOLS:
+        return ACTION_STEP_TOOLS[tool_name]
     if annotations is not None:
         if annotations.destructive_hint is True or annotations.read_only_hint is False:
             return "write"
