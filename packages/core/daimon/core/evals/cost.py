@@ -1,4 +1,5 @@
-"""What a run should cost (design section 16) and the cap the runner keeps to. Pure."""
+"""What a run should cost (design section 16) and the cap the runner keeps to, in billed USD
+(`billing.markup` applied). Pure."""
 
 from __future__ import annotations
 
@@ -73,18 +74,19 @@ def estimate_run(
     simulator_model: str | None,
     sandbox_rate_usd_per_hour: float,
     at: datetime,
+    markup: float = 1.0,
 ) -> Estimate:
     """The estimate of running `cases` on every live arm `repeats` times. `prior` holds, by
-    arm id, what earlier items of the same arm config cost on these cases."""
+    arm id, what earlier items of the same arm config cost on these cases, before markup."""
     live = [a for a in arms if a.kind == "live" and a.live is not None]
     costly = [a for a in live if a.live and a.live.backend != PROBE]
     per_arm = len(cases) * repeats
     lines: list[tuple[EstimateLine, float, float]] = []
 
     def add(line: EstimateLine, low: float, high: float) -> None:
-        lines.append(
-            (line.model_copy(update={"expected_usd": round(line.expected_usd, 6)}), low, high)
-        )
+        expected = round(line.expected_usd * markup, 6)
+        lines.append((line.model_copy(update={"expected_usd": expected}), low * markup,
+                      high * markup))  # fmt: skip
 
     for arm in live:
         assert arm.live is not None

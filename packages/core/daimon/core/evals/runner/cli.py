@@ -13,12 +13,13 @@ import secrets
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import Final
 
 import httpx
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsTextBlock
-from daimon.core.evals.eval_tenant import eval_tenant
+from daimon.core.evals.eval_tenant import eval_tenant, item_channel
 from daimon.core.evals.format import Usage
 from daimon.core.evals.runner.harness import PORT
 from daimon.core.evals.runner.item import TurnRequest
@@ -325,11 +326,11 @@ class CliTurns:
 
     def __init__(
         self, sessions: async_sessionmaker[AsyncSession], world: FakeWorld, pods: PodSettings,
-        config: Mapping[str, str], client: Callable[[], httpx.AsyncClient] = httpx.AsyncClient,
-        poll_s: float = 5.0,
+        config: Mapping[str, str], markup: Decimal = Decimal("1.0"),
+        client: Callable[[], httpx.AsyncClient] = httpx.AsyncClient, poll_s: float = 5.0,
     ) -> None:  # fmt: skip
         self._sessions, self._world, self._pods, self._config = sessions, world, pods, config
-        self._client, self._poll_s = client, poll_s
+        self._markup, self._client, self._poll_s = markup, client, poll_s
         self._items: dict[uuid.UUID, _Item] = {}
 
     async def turn(self, request: TurnRequest) -> None:
@@ -452,6 +453,7 @@ class CliTurns:
                     cache_read_input_tokens=use.cache_read_tokens,
                     cache_write_input_tokens=use.cache_write_tokens,
                     managed_session_id=f"eval-cli:{request.item_id}", summed=True,
+                    channel_id=item_channel(request.item_id), markup=self._markup,
                 )  # fmt: skip
             except KeyError:
                 # No price: the item's agent cost counts at least its hold (`ItemMeter`).

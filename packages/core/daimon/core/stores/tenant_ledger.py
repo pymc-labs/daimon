@@ -25,7 +25,9 @@ from sqlalchemy import (
     Text,
     and_,
     column,
+    exists,
     func,
+    literal,
     or_,
     select,
     values,
@@ -34,6 +36,7 @@ from sqlalchemy.dialects.postgresql import array as pg_array
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 #: session.info key: the transaction in which this session inserted a ledger row.
 _LEDGER_SHARE_TAKEN = "tenant_ledger_share_taken"
@@ -352,3 +355,77 @@ async def get_by_payment_intent(
     if orm is None:
         return None
     return TenantLedgerRow.model_validate(orm, from_attributes=True)
+
+
+async def list_channel_entries(
+    session: AsyncSession, *, tenant_id: uuid.UUID, channel_id: str, key_prefix: str
+) -> list[TenantLedgerRow]:
+    """A channel's entries whose idempotency key starts with `key_prefix`."""
+    stmt = select(TenantLedger).where(
+        TenantLedger.tenant_id == tenant_id,
+        TenantLedger.channel_id == channel_id,
+        TenantLedger.idempotency_key.startswith(key_prefix, autoescape=True),
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    return [TenantLedgerRow.model_validate(r, from_attributes=True) for r in rows]
+
+
+async def copy_channel_entries(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    channel_id: str,
+    to_tenant_id: uuid.UUID,
+    copy_prefix: str,
+    offset_prefix: str,
+    offset_reason: str,
+) -> None:
+    """Move a channel's entries to another tenant, each once: an entry with no offset yet gets
+    a copy there (`{copy_prefix}{key}`, same delta, reason and time, no channel) and an offset
+    here (`{offset_prefix}{key}`, negated, `offset_reason`). The ledger then counts it once,
+    and the channel nets to zero."""
+    offset = aliased(TenantLedger)
+    stmt = (
+        select(TenantLedger)
+        .where(
+            TenantLedger.tenant_id == tenant_id,
+            TenantLedger.channel_id == channel_id,
+            TenantLedger.reason != offset_reason,
+            TenantLedger.delta_usd != 0,
+            ~exists().where(
+                offset.idempotency_key == literal(offset_prefix) + TenantLedger.idempotency_key
+            ),
+        )
+        .order_by(TenantLedger.occurred_at, TenantLedger.id)
+    )
+    for orm in (await session.execute(stmt)).scalars().all():
+        row = TenantLedgerRow.model_validate(orm, from_attributes=True)
+        await insert_entry(
+            session,
+            tenant_id=to_tenant_id,
+            delta_usd=row.delta_usd,
+            reason=row.reason,
+            idempotency_key=f"{copy_prefix}{row.idempotency_key}",
+            occurred_at=row.occurred_at,
+            estimate=row.estimate,
+        )
+        await insert_entry(
+            session,
+            tenant_id=tenant_id,
+            delta_usd=-row.delta_usd,
+            reason=offset_reason,
+            idempotency_key=f"{offset_prefix}{row.idempotency_key}",
+            channel_id=channel_id,
+            occurred_at=row.occurred_at,
+        )
+
+
+async def unsettled_channels(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[str]:
+    """The tenant's channels whose entries don't sum to zero."""
+    stmt = (
+        select(TenantLedger.channel_id)
+        .where(TenantLedger.tenant_id == tenant_id, TenantLedger.channel_id.is_not(None))
+        .group_by(TenantLedger.channel_id)
+        .having(func.sum(TenantLedger.delta_usd) != 0)
+    )
+    return [c for c in (await session.execute(stmt)).scalars().all() if c is not None]

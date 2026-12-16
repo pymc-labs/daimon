@@ -10,8 +10,8 @@ import re
 import tarfile
 import uuid
 from collections.abc import AsyncIterator, Callable
-from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,7 +27,7 @@ from daimon.core.config import (
 )
 from daimon.core.confirmation import ConfirmationPrompt
 from daimon.core.evals import spend
-from daimon.core.evals.access import Subject
+from daimon.core.evals.access import Subject, WorkspaceRole
 from daimon.core.evals.chat.cards import EvalCardNotice, pending_cards, press_eval_card
 from daimon.core.evals.chat.events import ChatLog
 from daimon.core.evals.chat.script import ScriptPlayer
@@ -62,7 +62,6 @@ from daimon.core.evals.runner.worker import ArmTurns, run_next
 from daimon.core.evals.runs import RunDraft, RunService
 from daimon.core.evals.sandbox.runtime import CommandResult, PodHandle, PodSpec, SandboxError
 from daimon.core.evals.service import (
-    EvalForbidden,
     EvalRefused,
     EvalService,
     SuiteCasePick,
@@ -80,7 +79,7 @@ from daimon.testing import eval_target
 from daimon.testing.builders import plain_turn_deps
 from daimon.testing.crypto import make_fernet
 from daimon.testing.eval_world import eval_case
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.settings_mock import bare_settings
 from mux.drivers.gemini.flash import FLASH_PRIMARY
@@ -169,14 +168,16 @@ async def _start(
     cap_items: float = 10,
     live: LiveArm | None = None,
     commit: bool = False,
+    role: WorkspaceRole = "admin",
 ) -> tuple[RunService, Subject, str, float]:
-    """A one-case suite with a live arm, and a run of it capped at `cap_items` items' cost:
-    service, actor, run id and one item's cost."""
-    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
+    """A one-case suite with a live arm, and a run of it capped at `cap_items` items' cost, in
+    a workspace with credits: service, actor, run id and one item's cost."""
+    settings = bare_settings()
     tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("100000"))
     if commit:
         await db_session.commit()
-    alex = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
+    alex = Subject(tenant_id=tenant.id, platform="web", key="alex", role=role)
     evals = EvalService(factory, settings)
     case = eval_case(WORLD, expect={
         "effects": {"mode": "subset", "items": WORLD["exchanges"][0]["effects"]},
@@ -194,7 +195,7 @@ async def _start(
                      repeats=repeats)  # fmt: skip
     per_item = (await runs.estimate(alex, draft)).expected_usd / repeats
     run = await runs.start(alex, draft, cap_usd=per_item * cap_items)
-    assert run.status == "approved" and run.approval is not None, "an admin's run starts at once"
+    assert run.status == "approved" and run.approval is not None, "a run starts at once"
     assert run.id.startswith("run-") and arm.id not in run.id, "a local run id names no arm"
     return runs, alex, run.id, per_item
 
@@ -245,36 +246,13 @@ async def test_cap_when_next_item_would_pass_it_then_run_is_partial_after_the_fi
     assert await run_next(deps) is False
 
 
-async def test_start_when_a_workspace_passes_its_open_cap_then_only_the_operator_approves(
-    db_committing_engine: AsyncEngine, db_clean: None
-) -> None:
-    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    async with db_session_factory() as db_session:
-        runs, alex, run_id, per_item = await _start(db_session, db_session_factory, repeats=1,
-                                                    commit=True)  # fmt: skip
-    first = await runs.status(alex, run_id)
-    assert isinstance(first, Run)
-    evals = bare_settings().evals.model_copy(update={"workspace_cap_usd": per_item * 15})
-    settings = bare_settings().model_copy(update={"features": {"evals": "on"}, "evals": evals})
-    tight = RunService(db_session_factory, settings, EvalService(db_session_factory, settings))
-    draft = RunDraft(suite=first.suite, arm_ids=[a.id for a in first.arms])
-    waiting = await tight.start(alex, draft, cap_usd=per_item * 10)
-    assert waiting.status == "estimated", "the operator pays: an admin's run past it waits"
-    with pytest.raises(EvalForbidden):
-        await tight.approve(alex, waiting.id, cap_usd=per_item * 10)
-    operator = replace(alex, operator=True)
-    approved = await tight.approve(operator, waiting.id, cap_usd=per_item * 10)
-    assert approved.status == "approved"
-
-
 async def test_start_when_an_arm_model_has_no_price_then_the_run_is_refused(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     runs, alex, run_id, _ = await _start(db_session, db_session_factory, repeats=1)
     first = await runs.status(alex, run_id)
     assert isinstance(first, Run)
-    evals = EvalService(db_session_factory, bare_settings().model_copy(
-        update={"features": {"evals": "on"}}))  # fmt: skip
+    evals = EvalService(db_session_factory, bare_settings())
     live = LiveArm(backend="anthropic", model="unpriced-model")
     arm = await evals.save_arm(alex, Arm(id="arm-x", label="X", kind="live", live=live))
     with pytest.raises(EvalRefused, match="no known price"):
@@ -1005,7 +983,8 @@ async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_rea
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
     tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
-    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("100"))
+    settings = bare_settings()
     alex = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
 
     async def servers(tenant_id: uuid.UUID) -> list[str]:
@@ -1154,7 +1133,7 @@ async def test_cli_arm_when_item_runs_then_pod_turn_transcript_and_metered_usage
     settings = PodSettings(runtime=pods, image="cli@sha256:0", ca=fixture_ca(),
                            world_url="http://world", environment_id="unused")  # fmt: skip
     turns = CliTurns(db_session_factory, world, settings, {"ANTHROPIC_API_KEY": "sk", "CODEX_API_KEY": "other"},
-                     lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)))  # fmt: skip
+                     client=lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)))  # fmt: skip
     item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, cli=turns), world))
     assert item and not isinstance(item, bool) and item.status == "done", item
     (spec,) = pods.started
@@ -1196,7 +1175,7 @@ async def test_cli_arm_when_stopped_mid_turn_then_its_output_so_far_is_metered(
     settings = PodSettings(runtime=pods, image="cli@sha256:0", ca=fixture_ca(),
                            world_url="http://world", environment_id="unused")  # fmt: skip
     turns = CliTurns(db_session_factory, world, settings, {"ANTHROPIC_API_KEY": "sk"},
-                     lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+                     client=lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
                      poll_s=0.01)  # fmt: skip
     deps = ItemDeps(db_session_factory, ArmTurns(turns, cli=turns), world, poll_s=0.2,
                     time_limit=timedelta(0))  # fmt: skip

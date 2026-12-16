@@ -86,7 +86,7 @@ async def _world(
 ) -> tuple[EvalService, ReviewService, Subject, Subject, str]:
     """The example run with two arms, shared with one reviewer; the owner is an admin. Last,
     the id the run got on import."""
-    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
+    settings = bare_settings()
     tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
     owner = Subject(tenant_id=tenant.id, platform="web", key="web:alex", role="admin")
     reader = Subject(tenant_id=tenant.id, platform="web", key="web:rae", role="member")

@@ -1097,6 +1097,7 @@ _WEB_MODULES: tuple[WebModuleKey, ...] = (
     "credits",
     "integrations",
     "admin",
+    "evals",
 )
 
 
@@ -1191,8 +1192,7 @@ class WebSettings(BaseModel):
         default=_WEB_MODULES,
         description=(
             "Sections of the web app that are on, comma-separated: "
-            "chat, agents, channels, routines, workflows, credits, integrations, admin. "
-            "Add evals to offer the evals pages."
+            "chat, agents, channels, routines, workflows, credits, integrations, admin, evals."
         ),
     )
     nodes: WebNodesSettings = Field(
@@ -3330,22 +3330,6 @@ class EvalsSettings(BaseModel):
             "The judge panel for eval runs that name none: each model scores each item and the "
             "panel votes. Every model needs a known price, and none may share a model or a "
             "provider with an arm it judges. Empty: judging names its models."
-        ),
-    )
-    admin_approval_usd: float = Field(
-        default=25.0,
-        gt=0,
-        description=(
-            "An eval run's spend cap above this, in USD, waits for the operator to approve it "
-            "(`daimon evals runs approve`)."
-        ),
-    )
-    workspace_cap_usd: float = Field(
-        default=100.0,
-        gt=0,
-        description=(
-            "What one workspace's open eval runs may be capped at together, in USD; a run "
-            "past it waits for the operator to approve it."
         ),
     )
     worker_concurrency: int = Field(

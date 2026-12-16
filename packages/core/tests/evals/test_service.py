@@ -8,6 +8,7 @@ import json
 import uuid
 import zipfile
 from collections.abc import AsyncIterator, Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +51,7 @@ from daimon.core.evals.validate import LoadedRun, ValidationReport, case_problem
 from daimon.core.stores import eval_world
 from daimon.core.stores import evals as store
 from daimon.testing.eval_world import eval_case
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.settings_mock import bare_settings
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -103,8 +104,7 @@ async def _setup(
     role: WorkspaceRole,
     evals: EvalsSettings | None = None,
 ) -> tuple[EvalService, Subject, Subject]:
-    update: dict[str, object] = {"features": {"evals": "on"}}
-    settings = bare_settings().model_copy(update=update | ({"evals": evals} if evals else {}))
+    settings = bare_settings().model_copy(update={"evals": evals} if evals else {})
     a = await make_tenant(db_session, platform="web", workspace_id="team-a")
     b = await make_tenant(db_session, platform="web", workspace_id="team-b")
     return (
@@ -337,7 +337,7 @@ async def test_suite_targets_when_saved_then_admins_name_connected_servers_and_s
     async def servers(tenant_id: uuid.UUID) -> list[str]:
         return [_URL + "/"]
 
-    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
+    settings = bare_settings()
     evals = EvalService(db_session_factory, settings, servers=servers)
     admin = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
     member = Subject(tenant_id=tenant.id, platform="web", key="sam", role="member")
@@ -380,11 +380,12 @@ async def test_run_start_when_cases_call_a_target_then_owners_read_and_admins_wr
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="web", workspace_id="team-a")
+        await make_ledger_entry(session, tenant=tenant, delta_usd=Decimal("100"))
 
     async def servers(tenant_id: uuid.UUID) -> list[str]:
         return [_URL]
 
-    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
+    settings = bare_settings()
     admin = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
     member = Subject(tenant_id=tenant.id, platform="web", key="sam", role="member")
     other = Subject(tenant_id=tenant.id, platform="web", key="kim", role="member")
@@ -482,3 +483,14 @@ async def test_summary_when_run_listed_a_target_then_contract_and_arm_extras_are
     )
     [arm] = summary.arms
     assert (arm.labels, arm.safety) == ({}, None), "no failure labels and no live calls counted"
+
+
+async def test_visitor_when_listing_suites_then_refused_and_a_member_is_not(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Evals have no switch: a member lists suites by default, a visitor never does."""
+    service, member, _ = await _setup(db_session, db_session_factory, "member")
+    assert await service.suites(member) == [], "a member reaches evals with nothing set"
+    visitor = Subject(tenant_id=member.tenant_id, platform="web", key="vic", role="visitor")
+    with pytest.raises(EvalForbidden, match="for members"):
+        await service.suites(visitor)

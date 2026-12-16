@@ -34,7 +34,19 @@ from daimon.core.pricing import (
 from daimon.core.stores.domain import UsageEventRow
 from mux.contracts.usage import UsageObservation
 from mux.errors import ScopeViolation
-from sqlalchemy import ColumnElement, Date, Select, case, delete, func, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Date,
+    Select,
+    String,
+    case,
+    delete,
+    func,
+    literal,
+    or_,
+    select,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -622,6 +634,43 @@ async def cost_for_session(
     """Price one tenant-owned session using the same buckets as the monthly cap."""
     return await _cost_since(
         session, UsageEvent.tenant_id == tenant_id, UsageEvent.managed_session_id == session_id
+    )
+
+
+async def copy_session_events(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    session_ids: Collection[str],
+    to_tenant_id: uuid.UUID,
+    platform_user_id: str | None,
+    prefix: str,
+) -> None:
+    """Copy the rows of these sessions to another tenant under `platform_user_id`, as session
+    `{prefix}{session}`, with no channel or agent. An upsert: a later revision of a row (the
+    outbox updates rows in place) updates its copy."""
+    counts = (
+        "model", "input_tokens", "output_tokens", "cache_read_input_tokens",
+        "cache_creation_input_tokens", "observation_revision", "web_searches",
+        "free_web_searches", "paid_web_searches",
+    )  # fmt: skip
+    source = select(
+        literal(to_tenant_id).label("tenant_id"),
+        UsageEvent.occurred_at,
+        literal(platform_user_id, String).label("platform_user_id"),
+        (literal(prefix) + UsageEvent.managed_session_id).label("managed_session_id"),
+        UsageEvent.event_id,
+        *(getattr(UsageEvent, name) for name in counts),
+    ).where(UsageEvent.tenant_id == tenant_id, UsageEvent.managed_session_id.in_(session_ids))
+    insert = pg_insert(UsageEvent).from_select(
+        ["tenant_id", "occurred_at", "platform_user_id", "managed_session_id", "event_id",
+         *counts], source,
+    )  # fmt: skip
+    await session.execute(
+        insert.on_conflict_do_update(
+            index_elements=["managed_session_id", "event_id"],
+            set_={name: getattr(insert.excluded, name) for name in counts},
+        )
     )
 
 
