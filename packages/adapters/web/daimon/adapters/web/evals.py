@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from typing import Annotated
 
-from daimon.adapters.web.agents import TokenBody
 from daimon.adapters.web.caller import WebCaller, groups_of, requires
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.dm_access import member_roles
@@ -54,7 +53,7 @@ from daimon.core.turn_hold import RequesterOrg
 from daimon.core.web_identity import WebPrincipal
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 
 class FromThread(BaseModel):
@@ -69,6 +68,12 @@ class DraftCases(BaseModel):
 class DedupeCases(BaseModel):
     keep: int | None = Field(default=None, ge=1)
     threshold: float = Field(default=0.8, gt=0, le=1)
+
+
+class LoginBody(BaseModel):
+    """A target login; one of only spaces is refused, not stored empty."""
+
+    token: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 
 
 Caller = Annotated[WebCaller, Depends(requires("evals.use"))]
@@ -164,9 +169,9 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
 
     @router.put("/suites/{suite_id}/targets/{target}/logins/{profile}", status_code=204)
     async def set_target_login(  # pyright: ignore[reportUnusedFunction]
-        caller: Caller, suite_id: str, target: str, profile: str, body: TokenBody
+        caller: Caller, suite_id: str, target: str, profile: str, body: LoginBody
     ) -> None:
-        encrypted = encrypt_token(runtime.fernet, body.token.strip())
+        encrypted = encrypt_token(runtime.fernet, body.token)
         actor = await subject(caller)
         await _call(service.set_target_login(actor, suite_id, target, profile, encrypted))
 
