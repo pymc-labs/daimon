@@ -1,12 +1,16 @@
 """Shared resource validation rejects credential carriers before persistence or I/O."""
 
+from ipaddress import ip_network
+
 import pytest
+from hypothesis import given
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, EnvironmentSpec
 from mux.drivers.selfhosted.config import HarnessConfig, validate_resource_spec
 from mux.errors import ProviderError
 from mux.profiles.selfhosted import LOOP
+from mux.testing.ip_spellings import host_spellings
 
 
 def spec_for(vector):
@@ -329,6 +333,38 @@ def test_public_package_references_remain_valid():
     ],
 )
 def test_internal_http_never_admits_public_reserved_or_link_local_addresses(host):
+    with pytest.raises(ValueError):
+        HarnessConfig(harness_url=f"http://{host}:8080", auth_ref="TOKEN", allow_insecure_http=True)
+
+
+#: Blocks with no private (RFC 1918, unique local) or loopback address: public, link-local,
+#: shared (CGNAT), documentation, multicast and unspecified.
+_NOT_INTERNAL = tuple(
+    ip_network(block)
+    for block in (
+        "8.8.0.0/16",
+        "93.184.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "192.0.2.0/24",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "0.0.0.0/8",
+        "2606:4700::/32",
+        "fe80::/10",
+        "2001:db8::/32",
+        "ff00::/8",
+        "::/128",
+    )
+)
+
+
+@given(host=host_spellings(_NOT_INTERNAL))
+def test_internal_http_refuses_every_spelling_of_an_address_outside_private_and_loopback(
+    host: str,
+) -> None:
+    """Oracle: the block the address was drawn from, which is neither private nor loopback."""
     with pytest.raises(ValueError):
         HarnessConfig(harness_url=f"http://{host}:8080", auth_ref="TOKEN", allow_insecure_http=True)
 

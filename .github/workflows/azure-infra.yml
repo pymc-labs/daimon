@@ -32,4 +32,4 @@ jobs:
         run: scripts/azure/validate.sh
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
       - name: Check deployment contracts
-        run: uv run pytest tests/test_azure_infra.py
+        run: uv run pytest tests/test_azure_infra.py --durations=50

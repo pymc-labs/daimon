@@ -55,9 +55,11 @@ def test_sql_rejects_shared_remote_or_overridden_databases(dsn: str) -> None:
 
 async def test_sql_cohorts_nulls_window_and_read_only() -> None:
     dsn = os.environ.get("DAIMON_DATABASE__TEST_URL")
-    if not dsn:
-        pytest.skip("set an isolated neutral-core test database URL for SQL validation")
-    conn = await asyncpg.connect(local_isolated_dsn(dsn))
+    try:
+        isolated = local_isolated_dsn(dsn or "")
+    except ValueError:
+        pytest.skip("the SQL check runs only on an owned local daimon_test_nc_* database")
+    conn = await asyncpg.connect(isolated)
     schema = "baseline_n9_" + uuid.uuid4().hex
     sql = (Path(__file__).parent / "telemetry.sql").read_text()
     query = (

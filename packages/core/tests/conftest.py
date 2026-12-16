@@ -18,6 +18,7 @@ from collections.abc import Iterator
 
 import pytest
 from daimon.testing.db import (  # noqa: F401
+    committing_sessionmaker,
     db_clean,
     db_committing_engine,
     db_committing_pool,

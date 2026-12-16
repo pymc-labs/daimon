@@ -3,8 +3,8 @@
 `daimon.core.spaces.decide` is pure. This joins what it reads, as stored now: the access
 policy with its revision, the `audience_hold` mode with the room facts it attaches, the
 server's raw Discord facts (`stores.discord_raw_facts`) and who asks. Every reader by
-place calls it (the history reads and their re-check before release, the audience modules
-the Spaces build rewires) and none joins them itself.
+place calls it (with its re-check before release, and the audience modules the Spaces
+build rewires) and none joins them itself.
 
 It fails closed: an unreadable policy, missing or stale raw facts, or an unknown place
 decide `unknown` and open no room (`spaces.UNREADABLE`, `spaces.STALE`); on a workspace
@@ -15,7 +15,6 @@ the switches say; its callers are what the switches gate.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -51,15 +50,10 @@ async def decide_place(
     place: CallPlace,
     *,
     reads: ReadCheck | None = None,
-    copied_threads: Mapping[str, tuple[str, int]] | None = None,
     now: datetime | None = None,
 ) -> Audience:
-    """The Spaces decision for `place` (what `space_access.Place.decided` takes).
-    `copied_threads` names threads the history copy stored before the facts listed them
-    (thread id to its parent and Discord type)."""
-    found = await place_decision(
-        sessions, place, reads=reads, copied_threads=copied_threads, now=now
-    )
+    """The Spaces decision for `place` (what `space_access.Place.decided` takes)."""
+    found = await place_decision(sessions, place, reads=reads, now=now)
     return found.audience
 
 
@@ -68,15 +62,12 @@ async def place_decision(
     place: CallPlace,
     *,
     reads: ReadCheck | None = None,
-    copied_threads: Mapping[str, tuple[str, int]] | None = None,
     now: datetime | None = None,
 ) -> PlaceDecision:
     """`decide_place`, with the policy revision and facts generation it read: a re-check
     before release compares them."""
     now = now or datetime.now(UTC)
-    facts, rev, generation = await place_facts(
-        sessions, place, copied_threads=copied_threads, now=now
-    )
+    facts, rev, generation = await place_facts(sessions, place, now=now)
     if facts is None:
         return PlaceDecision(Audience("unknown", (), (), (), spaces.UNREADABLE), None, None)
     asker = facts["asker"].get("discord")
@@ -87,7 +78,6 @@ async def place_facts(
     sessions: async_sessionmaker[AsyncSession],
     place: CallPlace,
     *,
-    copied_threads: Mapping[str, tuple[str, int]] | None = None,
     now: datetime,
 ) -> tuple[dict[str, Any] | None, int | None, int | None]:
     """The facts `spaces.decide` reads for `place`, the policy revision and the raw facts'
@@ -114,7 +104,6 @@ async def place_facts(
         "audience_hold": mode,
         "room_facts": room_facts,
         "public_threads": public_threads,
-        "copied_threads": {t: [p, k] for t, (p, k) in (copied_threads or {}).items()},
         "asker": {
             "account": None if place.person is None else str(place.person),
             "discord": discord,

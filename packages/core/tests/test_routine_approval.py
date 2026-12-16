@@ -1,10 +1,10 @@
-"""A routine's approval of a built-in integration's confirmed write (`daimon.core.routine_approval`).
+"""A routine's approval of a confirmed write (`daimon.core.routine_approval`).
 
-The contract: an approval is looked up through the port at the routine's revision, counts
-only while the `builtin_integrations` switch is On, covers only an integration's confirmed
-write on Daimon's own server, and never past a deny or an ask. With no approval, a failed
-read or the switch not On, every decision is exactly what it was. The matrix fakes the store;
-the last test runs through it.
+The contract: an approval is looked up through the port at the routine's revision, covers
+only a confirmed write named in `tool_safety.ROUTINE_APPROVABLE_TOOLS` on Daimon's own
+server, and never past a deny or an ask. With no approval or a failed read, every decision
+is exactly what it was. The matrix fakes the store; the last test runs through it. No tool
+is approvable in Daimon today, so the tests register one.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from daimon.core import integration_registry, routine_approval, scheduler, tool_safety
+from daimon.core import routine_approval, scheduler, tool_safety
 from daimon.core.confirmation import confirmed_tools_for_turn
 from daimon.core.erasure import ERASABLE, subject_of
 from daimon.core.fire.run import Dispatch, fire
@@ -25,13 +25,11 @@ from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.routine_approval import approval_for, revision_now
 from daimon.core.scheduler import RoutineFireStore
 from daimon.core.stores import routine_approvals
-from daimon.core.stores.domain import FeatureTarget
-from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.lead_intake import fire_revision, routine_execution
 from daimon.core.stores.tenants import delete_tenant
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
-    INTEGRATION_CONFIRMED_TOOLS,
+    ROUTINE_APPROVABLE_TOOLS,
     ResolvedAgentToolRule,
     ToolCall,
     ToolSafetyPolicy,
@@ -49,11 +47,10 @@ TRUSTED = frozenset({DAIMON_SERVER_NAME})
 
 
 @pytest.fixture(autouse=True)
-def integration_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One built-in integration write that asks, as a registered row would add it."""
-    monkeypatch.setattr(tool_safety, "CONFIRMED_INTEGRATION_TOOLS", {WRITE: "action"})
+def approvable_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One approvable write that asks, as a registered one would be."""
+    monkeypatch.setitem(cast(dict[str, str], tool_safety.ROUTINE_APPROVABLE_TOOLS), WRITE, "action")
     monkeypatch.setitem(cast(dict[str, str], tool_safety.CONFIRMED_DAIMON_TOOLS), WRITE, "action")
-    monkeypatch.setattr(routine_approval, "CONFIRMED", {WRITE: "action"})
 
 
 def _call(tool: str = WRITE, field: str = "action") -> ToolCall:
@@ -75,7 +72,7 @@ def _rule(rule: str | None) -> ResolvedAgentToolRule | None:
         ("ask", ("deny", "agent_rule_ask")),
     ],
 )
-def test_an_approval_runs_only_an_unattended_integration_write(
+def test_an_approval_runs_only_an_unattended_approvable_write(
     enabled: bool, rule: str | None, approved: tuple[str, str]
 ) -> None:
     policy = ToolSafetyPolicy(enabled=enabled)
@@ -126,42 +123,39 @@ async def test_the_unattended_decider_asks_the_routine_s_approval() -> None:
     ).allow
 
 
-def test_every_session_asks_on_the_integrations_writes() -> None:
+def test_every_session_asks_on_the_approvable_writes() -> None:
     """Chat turns, unattended runs and the host call gate (`protected_tools`) hold the
-    integrations' confirmed writes on always-ask, so the card or the approval decides."""
+    approvable writes on always-ask, so the card or the approval decides."""
     deps = SimpleNamespace(
         backend_selection_enabled=False,
         microsoft_send=False,
         tool_safety=ToolSafetyPolicy(enabled=False),
     )
 
-    assert frozenset(integration_registry.CONFIRMED) == INTEGRATION_CONFIRMED_TOOLS
-    assert protected_tools(ToolSafetyPolicy()) >= INTEGRATION_CONFIRMED_TOOLS
-    assert confirmed_tools_for_turn(cast(Any, deps)) >= INTEGRATION_CONFIRMED_TOOLS
+    approvable = frozenset(ROUTINE_APPROVABLE_TOOLS)
+    assert approvable == {WRITE}
+    assert protected_tools(ToolSafetyPolicy()) >= approvable
+    assert confirmed_tools_for_turn(cast(Any, deps)) >= approvable
 
 
 @pytest.mark.parametrize(
-    ("approval", "switch", "enabled", "tool", "fire", "approved"),
+    ("approval", "enabled", "tool", "fire", "approved"),
     [
-        (None, "on", True, WRITE, "live", False),  # the store holds no approval
-        ("fails", "on", True, WRITE, "live", False),  # a failed read approves nothing
-        ("other", "on", True, WRITE, "live", False),  # given for another revision
-        ("given", "off", True, WRITE, "live", False),
-        ("given", "shadow", True, WRITE, "live", False),
-        ("given", "on", True, WRITE, "live", True),
-        ("given", "on", False, WRITE, "live", False),  # a paused routine
-        ("given", "on", True, "delete_post", "live", False),  # not an integration's write
+        (None, True, WRITE, "live", False),  # the store holds no approval
+        ("fails", True, WRITE, "live", False),  # a failed read approves nothing
+        ("other", True, WRITE, "live", False),  # given for another revision
+        ("given", True, WRITE, "live", True),
+        ("given", False, WRITE, "live", False),  # a paused routine
+        ("given", True, "delete_post", "live", False),  # not an approvable write
         # The approval was given for the routine as the fire began, which is no longer it.
-        ("given", "on", True, WRITE, "edited", False),
-        ("given", "on", True, WRITE, "unrecorded", False),  # a grant from an older release
-        ("given", "on", True, WRITE, "over", False),
+        ("given", True, WRITE, "edited", False),
+        ("given", True, WRITE, "unrecorded", False),  # a grant from an older release
+        ("given", True, WRITE, "over", False),
     ],
     ids=[
         "no-approval",
         "read-fails",
         "other-revision",
-        "switch-off",
-        "switch-shadow",
         "on",
         "paused",
         "other-tool",
@@ -175,7 +169,6 @@ async def test_an_approval_is_read_at_the_revision_the_fire_began_under(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     approval: str | None,
-    switch: str,
     enabled: bool,
     tool: str,
     fire: str,
@@ -186,7 +179,6 @@ async def test_an_approval_is_read_at_the_revision_the_fire_began_under(
     routine = await make_routine(
         db_session, tenant=tenant, created_by_user_id="u1", enabled=enabled
     )
-    await _switch(db_session, tenant.id, switch)
     began = await revision_now(db_session, routine)
     if approval is not None:
         await routine_approvals.approve(
@@ -226,10 +218,10 @@ async def test_an_approval_is_read_at_the_revision_the_fire_began_under(
         assert await ask(_call(tool)) is approved
 
 
-async def test_with_no_integration_write_registered_no_session_opens(
+async def test_with_no_approvable_write_registered_no_session_opens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(routine_approval, "CONFIRMED", {})
+    monkeypatch.delitem(cast(dict[str, str], tool_safety.ROUTINE_APPROVABLE_TOOLS), WRITE)
     opened: list[object] = []
 
     def sessions() -> Any:
@@ -247,34 +239,6 @@ async def test_with_no_integration_write_registered_no_session_opens(
     assert opened == []
 
 
-@pytest.mark.parametrize("switch", ["off", "shadow"], ids=["off", "report-only"])
-async def test_off_or_report_only_reads_no_grant_routine_or_workspace(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    switch: str,
-) -> None:
-    tenant = await make_tenant(db_session)
-    await _switch(db_session, tenant.id, switch)
-    await db_session.commit()
-    read: list[str] = []
-
-    def never(name: str) -> Callable[..., Awaitable[None]]:
-        async def reads(*_: Any, **__: Any) -> None:
-            read.append(name)
-
-        return reads
-
-    monkeypatch.setattr(routine_approval, "get_tenant", never("workspace"))
-    monkeypatch.setattr(routine_approvals, "fire_approval", never("grant and routine"))
-    ask = approval_for(
-        db_session_factory, tenant_id=tenant.id, routine_id=uuid.uuid4(), execution_id=uuid.uuid4()
-    )
-
-    assert await ask(_call()) is False
-    assert read == []
-
-
 async def test_an_edit_in_flight_when_the_lookup_starts_is_waited_for_and_counts(
     db_committing_engine: AsyncEngine,
 ) -> None:
@@ -286,7 +250,6 @@ async def test_an_edit_in_flight_when_the_lookup_starts_is_waited_for_and_counts
         tenant = await make_tenant(s)
         admin = await make_account(s, tenant=tenant)
         routine = await make_routine(s, tenant=tenant, created_by_user_id="u1")
-        await _switch(s, tenant.id, "on")
         began = await revision_now(s, routine)
         await routine_approvals.approve(
             s,
@@ -311,7 +274,7 @@ async def test_an_edit_in_flight_when_the_lookup_starts_is_waited_for_and_counts
                 await _edit(editor, routine.id)
                 editor_pid = await editor.scalar(text("SELECT pg_backend_pid()"))
                 asking = asyncio.ensure_future(ask(_call()))
-                await _until_waiting_on(sessions, editor_pid)
+                await _until_waiting_on(sessions, editor_pid, asking)
                 await editor.commit()
             assert await asking is False
     finally:
@@ -343,20 +306,25 @@ async def _while_the_lookup_holds_the_routine(
     return found
 
 
-async def _until_waiting_on(sessions: async_sessionmaker[AsyncSession], pid: object) -> None:
-    """Return once another backend waits for `pid`'s lock (no fixed wait: it polls)."""
-    async with sessions() as watcher:
-        for _ in range(500):
+async def _until_waiting_on(
+    sessions: async_sessionmaker[AsyncSession], pid: object, asking: asyncio.Future[bool]
+) -> None:
+    """Return once another backend waits for `pid`'s lock. Each look is a transaction of its
+    own: Postgres keeps one picture of `pg_stat_activity` for a whole transaction, so a
+    lookup whose connection opened after the first look would never show in it. No count of
+    tries: it looks until the lookup ends, and a lookup that ends first did not wait."""
+    while not asking.done():
+        async with sessions() as watcher:
             waiting = await watcher.scalar(
                 text(
                     "SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))"
                 ),
                 {"pid": pid},
             )
-            if waiting:
-                return
-            await asyncio.sleep(0.005)
-    raise AssertionError("the lookup never waited for the edit")
+        if waiting:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError(f"the lookup ended without waiting for the edit: {asking.result()!r}")
 
 
 async def test_a_fire_keeps_the_claimed_routine_s_revision_on_its_grant(
@@ -425,15 +393,6 @@ async def test_the_store_s_approval_runs_the_write_until_an_edit_a_withdrawal_or
 ) -> None:
     tenant = await make_tenant(db_session, workspace_id="ws-1")
     admin = await make_account(db_session, tenant=tenant)
-    await set_feature_value(
-        db_session,
-        tenant_id=tenant.id,
-        target=FeatureTarget("workspace"),
-        key="builtin_integrations",
-        value="on",
-        set_by=None,
-        surface="cli",
-    )
     policy = ToolSafetyPolicy(enabled=True)
     unchanged = decide_tool_call(
         policy,
@@ -504,18 +463,6 @@ async def test_the_store_s_approval_runs_the_write_until_an_edit_a_withdrawal_or
     assert (approved.outcome, approved.reason) == ("allow", "routine_approved")
     for change in (edit, withdraw, erase_approver):
         assert await fire_decides(change) == unchanged, change.__name__
-
-
-async def _switch(session: AsyncSession, tenant_id: uuid.UUID, value: str) -> None:
-    await set_feature_value(
-        session,
-        tenant_id=tenant_id,
-        target=FeatureTarget("workspace"),
-        key="builtin_integrations",
-        value=value,
-        set_by=None,
-        surface="cli",
-    )
 
 
 async def _edit(session: AsyncSession, routine_id: uuid.UUID) -> None:

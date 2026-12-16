@@ -1,7 +1,7 @@
 """Validation of eval documents and bundles: the JSON schema plus the checks it cannot express.
 
 Semantic checks: file and blob hashes against the manifest, case hashes against suite pins,
-references between documents, exactly one requester per case, unique ids and scrub status.
+references between documents, exactly one requester per case, and unique ids.
 """
 
 from __future__ import annotations
@@ -54,14 +54,14 @@ class BundleSource(Protocol):
 
 
 @cache
-def root_schema() -> JsonObject:
+def _root_schema() -> JsonObject:
     text = resources.files("daimon.core.evals").joinpath("schema/bundle-1.0.schema.json")
     return json.loads(text.read_text())
 
 
 @cache
 def _validator(kind: DocType) -> Draft202012Validator:
-    root = root_schema()
+    root = _root_schema()
     schema = {k: v for k, v in root.items() if k != "oneOf"} | {"$ref": f"#/$defs/{kind}"}
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
@@ -235,10 +235,9 @@ def _check(source: BundleSource, report: ValidationReport) -> None:
     if report.problems:
         return  # documents are only trusted once every file matches the manifest
     listed_blobs = {b.sha256 for b in manifest.blobs}
-    scrubbed = manifest.scrub.status == "scrubbed"
     suites: dict[str, Suite] = {}
     for entry in manifest.contents.suites:
-        loaded = _check_suite(source, entry.path, entry.cases_path, report, scrubbed=scrubbed)
+        loaded = _check_suite(source, entry.path, entry.cases_path, report)
         if loaded is None:
             continue
         suite = Suite.model_validate(loaded.document)
@@ -272,7 +271,6 @@ def _check(source: BundleSource, report: ValidationReport) -> None:
         f"a document references blob {sha}, which the bundle lacks"
         for sha in sorted(blob_refs(documents) - listed_blobs)
     ]
-    _check_scrub(manifest, report)
 
 
 def _check_files(
@@ -302,7 +300,7 @@ def _check_files(
 
 
 def _check_suite(
-    source: BundleSource, path: str, cases_path: str, report: ValidationReport, *, scrubbed: bool
+    source: BundleSource, path: str, cases_path: str, report: ValidationReport
 ) -> LoadedSuite | None:
     document = _json(source, path)
     if problems := schema_problems("Suite", document, path):
@@ -319,11 +317,6 @@ def _check_suite(
         case = Case.model_validate(raw)
         by_id[case.id] = case
         report.warnings += case_warnings(case, where)
-        status = case.provenance.scrub.status if case.provenance.scrub else None
-        if scrubbed and status != "scrubbed":
-            report.problems.append(
-                f"{where}: case is {status or 'unscrubbed'} but the bundle says scrubbed"
-            )
     report.problems += _duplicates(cases_path, "case", [str(c.get("id")) for c in cases])
     pins = {(p.id, p.revision, p.hash) for p in suite.cases}
     have = {(c.id, c.revision, c.hash or "") for c in by_id.values()}
@@ -417,14 +410,3 @@ def _check_run(
             if comment.item_id and comment.item_id not in item_ids:
                 report.problems.append(f"{where}: item {comment.item_id} is not in the run")
     return loaded
-
-
-def _check_scrub(manifest: Manifest, report: ValidationReport) -> None:
-    unscrubbed = [b.sha256 for b in manifest.blobs if b.scrub == "unscrubbed"]
-    if manifest.scrub.status == "scrubbed" and unscrubbed:
-        report.problems.append(
-            f"{len(unscrubbed)} blobs are unscrubbed but the bundle says scrubbed"
-        )
-    unchecked = sum(b.needs_human_check for b in manifest.blobs)
-    if unchecked:
-        report.warnings.append(f"{unchecked} blobs need a human check")

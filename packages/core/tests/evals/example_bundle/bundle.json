@@ -33,7 +33,7 @@
   "files": [
     {
       "path": "runs/baseline-a-2026-01/items.jsonl",
-      "sha256": "a606e25b58ad4f149122ab65042175b6e54fa0a80d00c7a210626e8b45ee7bf3",
+      "sha256": "87245be392623b78d3782b6dc30b4c1f67240910f00814cba448c2f49e06d30c",
       "size": 1146
     },
     {
@@ -53,12 +53,12 @@
     },
     {
       "path": "suites/support-basics/cases.jsonl",
-      "sha256": "af85fdd9a6cc6bf17da7d352591d05b37f04fe3e939fb0d4fc5d3c8a2fa2f7cc",
-      "size": 2305
+      "sha256": "1bc40a8194db6e783473d2d0cea14ce50d4f385f326ca86d7fee7d31e3db9956",
+      "size": 2251
     },
     {
       "path": "suites/support-basics/suite.json",
-      "sha256": "f308ae0347ef2a1ca3255d4a3288bd53c837ccbe395403605887c58a03b644a3",
+      "sha256": "b0cb5fbfe758b4db30a471449938b47c002f2980dcdd0dcff6b9a9f86d466b2d",
       "size": 490
     }
   ],
@@ -66,14 +66,8 @@
     {
       "sha256": "1a791280e5a06ad54e29bfb0120ec16653040993fff03b586116c42c581363a9",
       "size": 66,
-      "media_type": "text/plain",
-      "scrub": "rebuilt",
-      "needs_human_check": false
+      "media_type": "text/plain"
     }
   ],
-  "scrub": {
-    "status": "scrubbed",
-    "unchecked_blobs": 0
-  },
   "includes_identities": false
 }

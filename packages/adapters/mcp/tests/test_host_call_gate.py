@@ -586,13 +586,13 @@ async def test_a_rule_on_an_ungated_tool_is_decided_as_on_claude(
 
 
 @pytest.mark.parametrize("approved", [True, False])
-async def test_a_routine_s_approved_integration_write_runs_with_nobody_watching(
+async def test_a_routine_s_approved_write_runs_with_nobody_watching(
     rig: Rig, monkeypatch: pytest.MonkeyPatch, approved: bool
 ) -> None:
-    """A routine's fire signed the credential: an integration's confirmed write runs under
+    """A routine's fire signed the credential: an approvable confirmed write runs under
     the routine's approval (`daimon.core.routine_approval`), and without one is refused."""
     tool = "crm_update"
-    monkeypatch.setattr(tool_safety, "CONFIRMED_INTEGRATION_TOOLS", {tool: "action"})
+    monkeypatch.setitem(cast(dict[str, str], tool_safety.ROUTINE_APPROVABLE_TOOLS), tool, "action")
     monkeypatch.setitem(cast(dict[str, str], CONFIRMED_DAIMON_TOOLS), tool, "action")
     routine = uuid.uuid4()
     asked: list[tuple[uuid.UUID, uuid.UUID, str]] = []
