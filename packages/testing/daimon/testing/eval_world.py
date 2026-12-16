@@ -41,8 +41,13 @@ def eval_case(world: dict[str, Any], **extra: Any) -> Case:  # noqa: ANN401 - ca
 async def make_running_item(session: AsyncSession, tenant_id: uuid.UUID, case: Case) -> uuid.UUID:
     """Suite, case revision, run and one running item of `case`, flushed; the item's id."""
     document, key = to_document(case), uuid.uuid4().hex[:12]
-    suite = EvalSuite(tenant_id=tenant_id, key=f"suite-{key}", name="World",
-                      owner_key="web:alex", current_version=1)
+    suite = EvalSuite(
+        tenant_id=tenant_id,
+        key=f"suite-{key}",
+        name="World",
+        owner_key="web:alex",
+        current_version=1,
+    )
     session.add(suite)
     await session.flush()
     row = EvalCase(tenant_id=tenant_id, suite_id=suite.id, key=case.id, current_revision=1)
@@ -51,8 +56,15 @@ async def make_running_item(session: AsyncSession, tenant_id: uuid.UUID, case: C
     session.add(EvalCaseRevision(case_id=row.id, revision=case.revision, tenant_id=tenant_id,
                                  document=document, sha256=case_hash(document),
                                  fidelity=case.fidelity.level))  # fmt: skip
-    run = EvalRun(tenant_id=tenant_id, key=f"run-{key}", suite_id=suite.id, suite_version=1,
-                  status="running", origin="local", document={})
+    run = EvalRun(
+        tenant_id=tenant_id,
+        key=f"run-{key}",
+        suite_id=suite.id,
+        suite_version=1,
+        status="running",
+        origin="local",
+        document={},
+    )
     session.add(run)
     await session.flush()
     item = EvalRunItem(tenant_id=tenant_id, run_id=run.id, key="item", case_key=case.id,
