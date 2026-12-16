@@ -66,7 +66,7 @@ def import_command(
         bool, typer.Option("--apply", help="Write the pages; without it nothing is kept")
     ] = False,
 ) -> None:
-    """Import pages exported as version 1 bundles ("Pages" in the people-migration guide).
+    """Import pages exported as version 1 bundles ("Import pages" in the imports guide).
 
     Without --apply, the same work runs in a transaction that is rolled back, and prints
     for each page what would happen and what would not work here. Each page commits on its

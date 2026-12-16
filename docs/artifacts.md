@@ -84,7 +84,7 @@ Pages moved in from another system keep working at their old addresses. List the
 [`DAIMON_WEB__ARTIFACT_LEGACY_HOSTS`](configuration.md#daimon_web__artifact_legacy_hosts) and point
 its DNS here. A request for `/a/<name>` there moves to the page's address with the query kept and
 `key` renamed to `k`; anything else on that host is not found. The old address is looked up
-across every workspace here, and one that two workspaces imported is not found. See [Move people in](people-migration.md#pages).
+across every workspace here, and one that two workspaces imported is not found. See [Import pages](imports.md#import-pages).
 
 ### Video and storage on a content host
 
