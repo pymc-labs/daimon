@@ -165,8 +165,8 @@ async def _require_inviter_or_admin(
 ) -> None:
     """A visitor made by a member's page share is held by whoever got their sign-in link, so
     only that inviter or an admin adds them to more pages; one an admin invited, or whose
-    inviter is still an admin, is open to every sharer. So is one who signs in with Google
-    alone (an org or imported guest): nobody holds a link to them."""
+    inviter is still an admin, is open to every sharer. So is one with no invite who signs in
+    with Google alone (an org or imported guest): nobody holds a link to them."""
     if actor_is_admin or not added:
         return
     visitors = list(
@@ -188,7 +188,7 @@ async def _require_inviter_or_admin(
     )
     for visitor in visitors:
         inviter = visitor.invited_by_account_id
-        if inviter == actor or visitor.id in google_only:
+        if inviter == actor or (visitor.invite_id is None and visitor.id in google_only):
             continue
         standing = (
             None

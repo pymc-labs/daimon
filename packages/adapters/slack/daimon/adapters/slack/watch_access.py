@@ -18,6 +18,11 @@ from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+#: Slack errors that pass: the report is offered again later.
+_TRANSIENT = frozenset(
+    {"ratelimited", "fatal_error", "service_unavailable", "internal_error", "request_timeout"}
+)
+
 
 async def require_watch_post_access(
     sessions: async_sessionmaker[AsyncSession], row: TaskContinuationRow, client: AsyncWebClient
@@ -49,8 +54,10 @@ async def require_watch_post_access(
             )
     except SlackApiError as err:
         error = str(cast("dict[str, object]", err.response.data).get("error", ""))  # pyright: ignore[reportUnknownMemberType]
-        if error not in _UNUSABLE_DESTINATION and error != "user_not_found":
+        if error in _TRANSIENT:
             raise BotAccessUnavailable(error) from err
+        if error not in _UNUSABLE_DESTINATION and error != "user_not_found":
+            raise
         allowed = False
     if not allowed:
         raise await pause_for_lost_access(sessions, row)

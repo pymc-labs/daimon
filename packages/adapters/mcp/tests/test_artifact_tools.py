@@ -568,12 +568,13 @@ async def test_an_agent_shares_a_visitor_only_the_person_who_invited_them_may_ad
     world: World,
 ) -> None:
     """A page's settings change through the agent holds the rule the app holds: a visitor
-    another member invited is added by that member or an admin, not by anyone else. One who
-    signs in with Google alone holds no link, so any sharer adds them."""
+    another member invited is added by that member or an admin, not by anyone else, even once
+    they sign in with Google alone. A guest with no invite holds no link, so any sharer adds
+    them."""
     await put_page(world, access="people")
     async with world.factory.begin() as db:
         stranger = await make_account(db, tenant=world.tenant)
-        theirs, mine, google = [
+        theirs, mine = [
             await web_people.create_invited(
                 db,
                 person_id=uuid.uuid4(),
@@ -586,22 +587,22 @@ async def test_an_agent_shares_a_visitor_only_the_person_who_invited_them_may_ad
                 invite_id=uuid.uuid4(),
                 invited_by_account_id=inviter.id,
             )
-            for name, inviter in (
-                ("theirs", stranger),
-                ("mine", world.account),
-                ("google", stranger),
-            )
+            for name, inviter in (("theirs", stranger), ("mine", world.account))
         ]
-        await web_identities.link_identity(
-            db,
-            tenant_id=world.tenant.id,
-            person_id=google.id,
-            provider="google",
-            issuer="",
-            subject="sub-1",
-            label="google@example.com",
-            groups=(),
+        google = await web_people.create_guest(
+            db, tenant_id=world.tenant.id, email="google@example.com", invited_by=stranger.id
         )
+        for person in (theirs, google):
+            await web_identities.link_identity(
+                db,
+                tenant_id=world.tenant.id,
+                person_id=person.id,
+                provider="google",
+                issuer="",
+                subject=f"sub-{person.id}",
+                label=person.email or "",
+                groups=(),
+            )
     async with turn(world) as origin_id:
         by = await person_call(world.runtime, world.auth, origin_id)
         with pytest.raises(ToolError, match="An admin needs to share with theirs@example.com"):
