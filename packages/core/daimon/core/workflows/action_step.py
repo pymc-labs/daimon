@@ -52,8 +52,8 @@ RULES_CHANNEL: Final = "rules_channel"
 
 
 class ToolFailed(Exception):
-    """The call failed; the message says why, in words for a person, never the server's own
-    error text. `sent` is False when it failed before `tools/call` went out, so nothing
+    """The call failed; the message says why, in words for a person, never another server's
+    own error text. `sent` is False when it failed before `tools/call` went out, so nothing
     happened; `transient` marks a failure a retry may get past; `step` is what a person can
     do about it, said only where the call is known not to have gone out."""
 

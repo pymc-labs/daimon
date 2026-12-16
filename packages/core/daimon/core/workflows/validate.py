@@ -31,6 +31,7 @@ from daimon.core.lead_intake_execution import (
     is_decide_step,
     is_research_step,
 )
+from daimon.core.own_tools import ACTION_STEP_TOOLS
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, is_daimon_server
 from daimon.core.workflows.clock import next_slot
@@ -71,6 +72,7 @@ from daimon.core.workflows.spec import (
     ApprovalNode,
     ArgRule,
     BranchNode,
+    CallTrigger,
     CodeNode,
     Deliver,
     EventTrigger,
@@ -176,7 +178,10 @@ GrantKind = Literal[
     "budget_over_default",
     "untrusted_waiver",
     "scoped_write",
+    "sealed",
 ]
+#: What an admin approves when a workflow is sealed.
+SEALED_GRANT: Final = "Only the owner sees what its runs read and made"
 
 
 class Problem(BaseModel):
@@ -208,6 +213,8 @@ class Caps(BaseModel):
     max_run_budget_usd: float | None = None
     max_deadline_days: int | None = None
     max_active_runs: int | None = None
+    #: How many days finished runs are kept.
+    retention_days: int | None = None
 
 
 class _Report:
@@ -757,7 +764,12 @@ def _check_action(
         elif catalog is not None and agent is not None and agent not in catalog.agents:
             report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif server == DAIMON_SERVER_NAME:
-        report.error("builtin_tool", "An Action cannot call Daimon's own tools", node_id)
+        if name not in ACTION_STEP_TOOLS:
+            listed = ", ".join(sorted(ACTION_STEP_TOOLS))
+            message = f"Unknown tool: {node.tool}. Of Daimon's own, an Action calls {listed}"
+            report.error("unknown_tool", message, node_id)
+        elif catalog is not None and agent is not None and agent not in catalog.agents:
+            report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif catalog is not None and not _connects(catalog, agent, node.tool):
@@ -1752,6 +1764,8 @@ def _check_children(
     for node_id, node in _calls_of(spec):
         if (called := _called(node)) is None or (child := children.get(called)) is None:
             continue
+        if child.sealed:
+            report.error("sealed_call", "Another workflow can't call a sealed one", node_id)
         given = node.inputs or {}
         if (schema := child.inputs) is not None:
             for name in given:
@@ -1938,6 +1952,8 @@ def _check_caps(spec: Spec, caps: Caps, report: _Report) -> None:
         and _floor(limits.deadline) > timedelta(days=caps.max_deadline_days)
     ):
         report.warn("over_cap", f"A run's deadline is held to {caps.max_deadline_days} days here")
+    if spec.retention_days and caps.retention_days and spec.retention_days > caps.retention_days:
+        report.warn("over_cap", f"Runs are kept at most {caps.retention_days} days here")
     limit = spec.concurrency.limit if spec.concurrency else None
     if limit and caps.max_active_runs and limit > caps.max_active_runs:
         report.warn("over_cap", f"At most {caps.max_active_runs} runs are active at once here")
@@ -2019,6 +2035,18 @@ def _check_spec(spec: Spec, report: _Report) -> None:
             report.error("waiver_too_long", message, node_id)
     if spec.timezone and not _is_timezone(spec.timezone):
         report.error("bad_timezone", f"Unknown timezone: {spec.timezone}")
+    if spec.sealed and spec.visibility != "private":
+        report.error("sealed_shared", "A sealed workflow needs visibility: private")
+    if spec.sealed and (spec.label or spec.card):
+        # Lists and boards show them to everyone who sees the workflow, not only its owner.
+        report.error("sealed_label", "A sealed workflow's runs have no label or card")
+    if spec.sealed and any(isinstance(t, CallTrigger) for t in spec.triggers or []):
+        report.error("sealed_call", "Another workflow can't call a sealed one")
+    if spec.sealed and any(isinstance(n, FinishNode) and n.state for n in spec.nodes.values()):
+        # Saved state shows to every viewer, and outlives the runs that wrote it.
+        report.error("sealed_state", "A sealed workflow saves no state")
+    if spec.retention_days is not None and not spec.sealed:
+        report.error("retention_unsealed", "Only a sealed workflow keeps runs for its own time")
     if any(expressions_in(x) for x in spec.destinations or []):
         report.error("destination_literal", "Destinations are fixed ids")
     if spec.card and spec.card.date and spec.card.date not in spec.card.fields:
@@ -2115,4 +2143,6 @@ def _classes_and_grants(
     )
     if budget > run_budget_usd:
         grants.append(Grant(kind="budget_over_default", detail=f"{fmt_usd(budget)} a run"))
+    if spec.sealed:
+        grants.append(Grant(kind="sealed", detail=SEALED_GRANT))
     return classes, grants

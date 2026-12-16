@@ -532,6 +532,11 @@ class Spec(_Model):
     timezone: str | None = None
     card: Card | None = None
     visibility: Literal["private", "shared"] | None = None
+    #: Only the owner sees what runs read and made; others see steps, status and timings.
+    #: Needs `visibility: private` and an admin's approval.
+    sealed: bool | None = None
+    #: How many days a sealed workflow keeps finished runs, below the deployment's.
+    retention_days: int | None = Field(default=None, ge=1)
     label: str | None = None
     inputs: ObjectSchema | None = None
     triggers: list[Trigger] | None = None

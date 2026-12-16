@@ -7063,6 +7063,7 @@ class WorkflowGrant(Base):
                 "unverified_webhook",
                 "budget_over_default",
                 "scoped_write",
+                "sealed",
             ),
             "workflow_grants",
         ),

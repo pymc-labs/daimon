@@ -127,6 +127,7 @@ export function factsOf(n: Node, spec: Spec, catalog?: Catalog): string[] {
 export const GRANT: Record<GrantKind, string> = {
   unattended_write: "Writes without approval", builtins: "Built-in tools", code_network: "Code with network", unverified_webhook: "Unverified webhook",
   budget_over_default: "Budget over default", untrusted_waiver: "Untrusted input waiver", scoped_write: "Writes within limits",
+  sealed: "Sealed runs",
 }
 export const EFFECT: Record<Effect, { icon: typeof Plus; cls: string; label: string }> = {
   added: { icon: Plus, cls: "text-success", label: "Added" }, changed: { icon: Pencil, cls: "text-muted-foreground", label: "Changed" }, removed: { icon: Minus, cls: "text-destructive", label: "Removed" },

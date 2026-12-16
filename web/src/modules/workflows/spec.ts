@@ -228,6 +228,11 @@ export function validate(spec: Spec): Validation {
   if (!Object.values(nodes).some((n) => n.kind === "finish")) err("no_finish", "No Finish step")
   if ((spec.untrusted_waiver?.length ?? 0) > MAX_WAIVER) err("waiver_too_long", WAIVER_TOO_LONG)
   if (spec.triggers?.some((t) => t.kind === "event" && !EVENT_SOURCE.test(t.source ?? ""))) err("bad_event_source", BAD_EVENT_SOURCE)
+  if (spec.sealed && spec.visibility !== "private") err("sealed_shared", "A sealed workflow needs visibility: private")
+  if (spec.sealed && (spec.label || spec.card)) err("sealed_label", "A sealed workflow's runs have no label or card")
+  if (spec.sealed && spec.triggers?.some((t) => t.kind === "call")) err("sealed_call", "Another workflow can't call a sealed one")
+  if (spec.sealed && Object.values(nodes).some((n) => n.kind === "finish" && Object.keys(n.state ?? {}).length > 0)) err("sealed_state", "A sealed workflow saves no state")
+  if (spec.retention_days != null && !spec.sealed) err("retention_unsealed", "Only a sealed workflow keeps runs for its own time")
   const seen = reachable(spec)
   const hidden = privateSteps(spec)
   for (const [id, n] of Object.entries(nodes)) {
@@ -386,6 +391,7 @@ export function safety(spec: Spec) {
   for (const t of spec.triggers ?? []) if (t.kind === "webhook" && !t.verify) grants.push({ kind: "unverified_webhook", detail: t.id })
   const budget = Math.max(spec.defaults?.budget_usd ?? 0, spec.limits?.budget_usd ?? 0)
   if (budget > 5) grants.push({ kind: "budget_over_default", detail: `${usd(budget)} a run` })
+  if (spec.sealed) grants.push({ kind: "sealed", detail: "Only the owner sees what its runs read and made" })
   return { classes, grants }
 }
 
@@ -394,7 +400,7 @@ export const problemsAt = (v: Validation | undefined, id: string) => [...(v?.err
 
 // ---------- Diff ----------
 
-const TOP: (keyof Spec)[] = ["name", "goal", "home", "visibility", "label", "inputs", "triggers", "concurrency", "defaults", "limits", "untrusted_waiver", "start"]
+const TOP: (keyof Spec)[] = ["name", "goal", "home", "visibility", "sealed", "retention_days", "label", "inputs", "triggers", "concurrency", "defaults", "limits", "untrusted_waiver", "start"]
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 export function diff(base: Spec | null, next: Spec): Change[] {

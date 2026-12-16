@@ -31,7 +31,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflow_runs import GrantRow, RunRow
 from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow
-from daimon.core.tool_safety import ResolvedAgentToolRule, ToolCall
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ResolvedAgentToolRule, ToolCall
 from daimon.core.turn.approvals import RuleLookup, agent_rule_lookup
 from daimon.core.workflows import board, exchange, gate, people, run_views, runs, views
 from daimon.core.workflows import catalog as tool_catalogs
@@ -56,6 +56,7 @@ from daimon.core.workflows.preflight import (
 )
 from daimon.core.workflows.runs import MAX_CHAIN_DEPTH, Sessions
 from daimon.core.workflows.spec import (
+    ActionNode,
     AgentNode,
     ApprovalNode,
     CallTrigger,
@@ -74,6 +75,7 @@ from daimon.core.workflows.spec import (
 )
 from daimon.core.workflows.taint import Catalog
 from daimon.core.workflows.templates import load_template
+from daimon.core.workflows.tool_client import own_server_url
 from daimon.core.workflows.validate import (
     Caps,
     Grant,
@@ -392,7 +394,9 @@ async def publish_checks(
         workflows=ids,
         children=children,
         workflow_id=str(workflow.id),
-        caps=_caps(env.settings),
+        caps=_caps(env.settings).model_copy(
+            update={"retention_days": features.retention_days if features else None}
+        ),
     )
     if spec is None or tenant is None or features is None:
         return validation
@@ -400,6 +404,16 @@ async def publish_checks(
     place = Place(workflow.tenant_id, homed, spec, workflow.live_version or 0, "live", by)
     as_publisher = runs_as_publisher(spec)
     errors = [*feature_refusals(features, spec)]
+    if spec.sealed and workflow.status != "needs_owner" and by != workflow.owner_account_id:
+        # Its runs run as the publisher on a schedule or webhook, and only as its owner.
+        errors.append(Refusal("sealed", "Only its owner can publish a sealed workflow."))
+    steps = [n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values()]
+    if own_server_url(env.settings) is None and any(
+        isinstance(n, ActionNode) and n.tool.startswith(f"{DAIMON_SERVER_NAME}/") for n in steps
+    ):
+        errors.append(
+            Refusal("own_tools_unserved", "This server can't call Daimon's own tools from a step.")
+        )
     warnings: list[Refusal] = []
     async with env.sm() as session:
         errors += await provider_refusals(session, env.settings, place, tenant.platform)
@@ -893,6 +907,8 @@ async def patch(env: Env, workflow_id: uuid.UUID, body: Patch) -> views.Workflow
                 raise Invalid("Give the workflow a name.")
             changes["name"], draft["name"] = name[:120], name[:120]
         if body.visibility is not None:
+            if body.visibility == "shared" and await _sealed_anywhere(session, workflow):
+                raise Refused("A sealed workflow stays private.")
             changes["visibility"] = body.visibility
             if "visibility" in draft:
                 draft["visibility"] = body.visibility
@@ -1485,6 +1501,18 @@ async def export(
         )
 
 
+async def _sealed_anywhere(session: AsyncSession, workflow: WorkflowRow) -> bool:
+    """Whether the draft or the live version is sealed."""
+    if workflow.draft_spec.get("sealed"):
+        return True
+    if workflow.live_version is None:
+        return False
+    row = await store.get_version(
+        session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, number=workflow.live_version
+    )
+    return row is not None and bool(row.spec.get("sealed"))
+
+
 # ---------- saved state ----------
 
 
@@ -1698,8 +1726,9 @@ async def run_file(env: Env, run_id: uuid.UUID, file_id: str) -> RoutineFile:
         )
         refs: list[Any] = []
         for step_row in await runs_store.list_steps(session, run.id):
-            if step_row.node_id not in hidden:
-                refs += step_row.files or []
+            if step_row.node_id in hidden:
+                continue
+            refs += step_row.files or []
             for wait in await workflow_waits.waits_of_step(session, step_row.id):
                 refs += wait.answer_files or []
     for ref in refs:
@@ -1981,6 +2010,8 @@ async def attention(env: Env) -> list[Attention]:
             if rights.controls_run(own=run_views.started_by_me(run, env.who.account_id)):
                 steps = await runs_store.list_steps(session, run.id)
                 unknown = next((s for s in steps if s.status == "unknown"), None)
+                hidden = await run_views.hides_output(session, run, env.who.account_id)
+                said = unknown.error_message if unknown and not hidden else None
                 out.append(
                     Attention(
                         kind="unknown",
@@ -1989,8 +2020,7 @@ async def attention(env: Env) -> list[Attention]:
                         step=unknown.node_id if unknown else run.failure_step,
                         since=views.iso(run.started_at or run.created_at) or "",
                         expires_at=None,
-                        detail=(unknown and unknown.error_message)
-                        or "A step may or may not have happened. Say what to do.",
+                        detail=said or "A step may or may not have happened. Say what to do.",
                     )
                 )
     return sorted(out, key=lambda a: a.since, reverse=True)

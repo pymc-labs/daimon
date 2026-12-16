@@ -14,6 +14,7 @@ import anthropic
 import httpx
 import pytest
 from daimon.core.mcp_tool_call import CallFailure, McpCallError
+from daimon.core.own_tools import RETRY_HINT
 from daimon.core.tool_safety import ResolvedAgentToolRule, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import RuleLookup
 from daimon.core.workflows import tool_client
@@ -94,7 +95,7 @@ def _client(
     monkeypatch.setattr(tool_client, "mcp_tool_session", session)
     monkeypatch.setattr(tool_client, "agent_rule_lookup", lookup)
     policy = ToolSafetyPolicy(enabled=rules is not False, agent_rules=True)
-    settings = cast(Any, SimpleNamespace(tool_safety=policy))
+    settings = cast(Any, SimpleNamespace(tool_safety=policy, mcp=SimpleNamespace(public_url=None)))
     return McpToolClient(cast(Any, None), cast(Any, None), settings, cast(Any, None))
 
 
@@ -272,3 +273,79 @@ async def test_an_agent_that_cannot_be_loaded_fails_the_call_before_it_goes_out(
     monkeypatch.setattr(McpToolClient, "_agent", unreachable)
     err = await _failure(client)
     assert (err.sent, err.transient) == (False, True), str(err)
+
+
+async def test_an_own_tool_runs_as_the_run_as_person_on_a_one_call_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    from daimon.core.lead_intake_execution import WorkflowExecution
+    from pydantic import SecretStr
+
+    minted: dict[str, Any] = {}
+    revoked: list[uuid.UUID] = []
+    seen: list[tuple[str, str | None, str]] = []
+
+    async def mint(_s: object, **kw: Any) -> str:
+        minted.update(kw)
+        return "one-call"
+
+    async def revoke(_s: object, *, jti: uuid.UUID, now: object) -> None:
+        revoked.append(jti)
+
+    @asynccontextmanager
+    async def session(url: str, token: str | None, **_: object) -> AsyncIterator[SimpleNamespace]:
+        async def call_tool(name: str, args: object) -> str:
+            seen.append((url, token, name))
+            return "window"
+
+        yield SimpleNamespace(call_tool=call_tool)
+
+    async def targets(_work: object) -> tuple[str, str]:
+        return "agent_1", "env_1"
+
+    monkeypatch.setattr(tool_client, "mint_agent_mcp_token", mint)
+    monkeypatch.setattr(tool_client, "revoke_mcp_token", revoke)
+    monkeypatch.setattr(tool_client, "mcp_tool_session", session)
+    own = "https://daimon.example.com/mcp"
+    mcp = SimpleNamespace(public_url=own, jwt_secret=SecretStr("k" * 32))
+    settings = cast(Any, SimpleNamespace(mcp=mcp))
+    sm = cast(Any, SimpleNamespace(begin=nullcontext))
+    client = McpToolClient(cast(Any, None), sm, settings, targets)
+    run = SimpleNamespace(id=uuid.uuid4(), tenant_id=uuid.uuid4(), run_as_account_id=uuid.uuid4())
+    work: Any = SimpleNamespace(run=run, step=SimpleNamespace(id=uuid.uuid4()))
+    assert await client.server_url(work, "daimon-mcp") == own
+    with pytest.raises(ToolFailed) as refused:
+        await client.call(work, own, "remember", {})
+    assert not refused.value.sent and not minted, "an unlisted own tool never gets a credential"
+    assert await client.call(work, own, "read_window", {}) == "window"
+    assert seen == [(own, "one-call", "read_window")]
+    assert minted["account_id"] == run.run_as_account_id, "as the run-as person"
+    assert minted["workflow_execution"] == WorkflowExecution(run.id, work.step.id)
+    assert (minted["action_step"], minted["surface"]) == (True, "provider_turn")
+    assert revoked == [minted["jti"]], "the credential ends with the call"
+
+    async def unreachable(_work: object) -> tuple[str, str]:
+        raise anthropic.APIConnectionError(request=httpx.Request("GET", "https://api.example.com"))
+
+    down = McpToolClient(cast(Any, None), sm, settings, unreachable)
+    with pytest.raises(ToolFailed) as failed:
+        await down.call(work, own, "read_window", {})
+    assert (failed.value.sent, failed.value.transient) == (False, True), (
+        "a lost agent fails the step"
+    )
+
+    @asynccontextmanager
+    async def refusing(
+        _url: str, _token: str | None, **_: object
+    ) -> AsyncIterator[SimpleNamespace]:
+        async def call_tool(_name: str, _args: object) -> str:
+            raise McpCallError("tool_error", text=f"Discord failed a page. {RETRY_HINT}")
+
+        yield SimpleNamespace(call_tool=call_tool)
+
+    monkeypatch.setattr(tool_client, "mcp_tool_session", refusing)
+    with pytest.raises(ToolFailed, match="Discord failed a page") as failed:
+        await client.call(work, own, "read_window", {})
+    assert failed.value.transient, "Daimon's own words say a retry may help"

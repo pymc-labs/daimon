@@ -897,3 +897,33 @@ async def test_a_merged_tool_is_gated_by_the_part_its_call_stands_for(
     assert f"{FEATURES['notebooks'].name} {UNSET}" in refused
     assert ("publish" in listed) is report_host, "listed while one part is set up"
     assert ran == (["report"] if report_host else [])
+
+
+@pytest.mark.parametrize(
+    ("running", "tool", "allowed"),
+    [
+        ("daimon-mcp/read_window", "read_window", True),
+        ("daimon-mcp/read_window", "remember", False),
+        ("daimon-mcp/remember", "remember", False),
+        (None, "read_window", False),
+    ],
+)
+async def test_an_action_steps_own_call_runs_only_its_running_steps_listed_tool(
+    monkeypatch: pytest.MonkeyPatch, running: str | None, tool: str, allowed: bool
+) -> None:
+    from contextlib import nullcontext
+
+    from daimon.adapters.mcp.middleware import capability_gate
+
+    async def found(_s: object, **_kw: object) -> str | None:
+        return running
+
+    monkeypatch.setattr(capability_gate, "running_action_tool", found)
+    auth = AuthIdentity(
+        account_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=Role.USER,
+        workflow_run_id=uuid.uuid4(), execution_id=uuid.uuid4(), action_step=True,
+    )  # fmt: skip
+    runtime = SimpleNamespace(session_factory=nullcontext, settings=None)
+    refused = await capability_gate.step_refusal(runtime, auth, tool, {})  # type: ignore[arg-type]
+    assert (refused is None) is allowed, refused
+    assert not auth.holds_own_authority, "no admin standing"

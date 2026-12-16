@@ -3398,6 +3398,12 @@ class WorkflowsSettings(BaseModel):
     payload_retention_days: int = Field(
         default=7, ge=1, description="Days a workflow trigger's received payloads are kept."
     )
+    code_io_max_bytes: int = Field(
+        default=4 << 20, gt=0, description="Largest inputs or result a workflow code step takes."
+    )
+    run_output_max_bytes: int = Field(
+        default=64 << 20, gt=0, description="Most bytes of step results one workflow run holds."
+    )
 
 
 class MonitoringSettings(BaseModel):

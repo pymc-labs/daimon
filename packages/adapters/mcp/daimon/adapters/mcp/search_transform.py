@@ -53,6 +53,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+from daimon.core.own_tools import ACTION_STEP_TOOLS
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -150,6 +151,8 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         auth = await ctx.get_state("auth")
         if not isinstance(auth, AuthIdentity):
             return await super().transform_tools(tools)
+        if auth.action_step:
+            return [tool for tool in tools if tool.name in ACTION_STEP_TOOLS]
         if (step := await self._step_names(auth)) is not None:
             return await self._enabled_by_name(tools, step)
         if auth.daimon_tools is not None:

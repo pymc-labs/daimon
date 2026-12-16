@@ -56,6 +56,10 @@ from daimon.adapters.mcp.tools.discord import (
     _send_message_impl,  # pyright: ignore[reportPrivateUsage]
     _set_display_identity_impl,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.mcp.tools.discord._window import (
+    Window,
+    _read_window_impl,  # pyright: ignore[reportPrivateUsage]
+)
 from daimon.adapters.mcp.tools.own_tool_texts import POST_INPUTS, POST_TEXT
 from daimon.adapters.mcp.tools.slack._models import (
     SlackChannelResult,
@@ -650,6 +654,39 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             auth,
             channel_id=channel_id,
             message_id=message_id,
+            read_policy=read_policy,
+        )
+
+    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    async def read_window(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        channels: list[str],
+        since: str,
+        until: str,
+        exclude: list[str] | None = None,
+        threads: bool = True,
+        origin_context_id: str | None = None,
+    ) -> Window:
+        """Read every message from since up to (not including) until, oldest first.
+
+        Takes up to 20 channel ids and ISO 8601 times with a time zone. With threads, it
+        also reads each thread under them, active or archived, that you can open; exclude
+        names channels or threads to leave out. Returns the whole window or fails: never
+        part of it. It fails over 5,000 messages or 4 MiB, so read a shorter window.
+        Discord only.
+        """
+        auth = await _auth(ctx)
+        if auth.platform in ("slack", "teams"):
+            raise _slack_unsupported("read_window")
+        read_policy = await _read_policy(runtime, auth, origin_context_id)
+        return await _read_window_impl(
+            runtime,
+            auth,
+            channels=channels,
+            since=since,
+            until=until,
+            exclude=exclude or [],
+            threads=threads,
             read_policy=read_policy,
         )
 

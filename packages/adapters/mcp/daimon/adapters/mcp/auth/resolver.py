@@ -115,6 +115,9 @@ class AuthIdentity:
     # Whether the caller's agent has Daimon's reshaped own tools (`daimon.core.own_tools`):
     # the agent of a chat or agent credential, read from its toolset; no agent, the older set.
     new_own_tools: bool = False
+    # An Action step's own-tool call (`mcp_auth.ACTION_STEP_CLAIM`): the run-as person with
+    # no admin standing, calling only that step's tool (`capability_gate.step_refusal`).
+    action_step: bool = False
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (
@@ -130,7 +133,12 @@ class AuthIdentity:
     def holds_own_authority(self) -> bool:
         """Not an external agent key, a held credential or another organisation's client: the
         caller acts as themselves, so their own configuration authority applies."""
-        return not self.is_external_agent and self.hold is None and not self.client
+        return (
+            not self.is_external_agent
+            and self.hold is None
+            and not self.client
+            and not self.action_step
+        )
 
     @property
     def is_personal_user(self) -> bool:

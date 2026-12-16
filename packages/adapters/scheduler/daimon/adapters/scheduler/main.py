@@ -1694,7 +1694,9 @@ async def run(
             "workflow": WorkflowStepExecutor(sm, settings),
             "post": PostStepExecutor(sm),
             "code": CodeStepExecutor(
-                sm, ManagedCodeWorker(client, sm, settings, lane_turn.targets)
+                sm,
+                ManagedCodeWorker(client, sm, settings, lane_turn.targets),
+                limit=settings.workflows.code_io_max_bytes,
             ),
             **workflow_waits.executors(sm),
         },

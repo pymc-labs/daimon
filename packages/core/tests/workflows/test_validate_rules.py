@@ -632,9 +632,14 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         {"error:unknown_ref"},
     ),
     (
-        "M74 an Action on a Daimon built-in",
+        "M74 an Action on an unlisted Daimon tool",
         {"nodes.a": {"kind": "action", "tool": "daimon-mcp/memory_write", "next": "done"}},
-        {"error:builtin_tool"},
+        {"error:unknown_tool"},
+    ),
+    (
+        "an Action on a listed Daimon tool",
+        {"nodes.a": {"kind": "action", "tool": "daimon-mcp/read_window", "next": "done"}},
+        set(),
     ),
     (
         "M78 a question on a schedule-only workflow goes to the owner",
@@ -677,6 +682,29 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         "M73 a for_each agent with a waiver is exempt",
         {"nodes": _FEED_EACH, "start": "a"},
         set(),
+    ),
+    ("a sealed workflow is private", {"sealed": True, "visibility": "private"}, set()),
+    ("a sealed workflow is never shared", {"sealed": True}, {"error:sealed_shared"}),
+    (
+        "a sealed workflow has no label",
+        {"sealed": True, "visibility": "private", "label": "${{ inputs.q }}"},
+        {"error:sealed_label"},
+    ),
+    (
+        "a sealed workflow is never called",
+        {"sealed": True, "visibility": "private", "triggers": [{"id": "c", "kind": "call"}]},
+        {"error:sealed_call"},
+    ),
+    (
+        "a sealed workflow keeps runs its own time",
+        {"sealed": True, "visibility": "private", "retention_days": 7},
+        set(),
+    ),
+    ("only a sealed one does", {"retention_days": 7}, {"error:retention_unsealed"}),
+    (
+        "a sealed workflow saves no state",
+        {"sealed": True, "visibility": "private", "nodes.done.state": {"k": "1"}},
+        {"error:sealed_state"},
     ),
 ]
 
@@ -822,6 +850,9 @@ def _parent(
     return _with({"start": "call", "nodes": {"call": call, "t": after, "done": {"kind": "finish"}}})
 
 
+_SEALED: dict[str, JsonValue] = {"sealed": True, "visibility": "private"}
+
+
 @pytest.mark.parametrize(
     ("spec", "kids", "expected"),
     [
@@ -850,6 +881,8 @@ def _parent(
             {"warning:child_concurrency"},
         ),
         (_parent({"n": "a"}), {_KID: _child(_ME)}, {"error:call_cycle"}),
+        (_parent({"n": "a"}) | _SEALED, {_KID: _child()}, set[str]()),
+        (_parent({"n": "a"}), {_KID: _child() | _SEALED}, {"error:sealed_call"}),
         (
             _parent({"n": "a"}),
             {
@@ -871,6 +904,8 @@ def _parent(
         "open output",
         "concurrency",
         "cycle",
+        "sealed caller",
+        "sealed child",
         "too deep",
     ],
 )
@@ -986,3 +1021,31 @@ def test_l8_platform_limits_and_templated_targets(
 ) -> None:
     result = validate_document(_with(changes), None, platform=platform)
     assert {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]} == expected
+
+
+def test_a_seal_needs_an_admins_grant() -> None:
+    spec = _with({"sealed": True, "visibility": "private"})
+    assert [g.kind for g in validate_document(spec, None).grants] == ["sealed"]
+
+
+def test_an_own_write_after_an_own_read_breaks_the_rule_of_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import MappingProxyType
+
+    from daimon.core import tool_safety
+    from daimon.core.workflows import validate
+
+    tools = MappingProxyType({"read_window": "read", "note_write": "write"})
+    for module in (validate, tool_safety):
+        monkeypatch.setattr(module, "ACTION_STEP_TOOLS", tools)
+    read: dict[str, JsonValue] = {"kind": "action", "tool": "daimon-mcp/read_window", "next": "w"}
+    write: dict[str, JsonValue] = {
+        "kind": "action",
+        "tool": "daimon-mcp/note_write",
+        "args": {"text": "${{ steps.a.output }}"},
+        "next": "done",
+    }
+    schedule: JsonValue = {"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}
+    nodes: JsonValue = {"a": read, "w": write, "done": {"kind": "finish"}}
+    assert _codes(_with({"triggers": [schedule], "nodes": nodes})) == {"error:rule_of_two"}
