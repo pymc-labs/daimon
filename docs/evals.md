@@ -5,17 +5,6 @@ conversation, the world the agent can reach, and what a good answer does.
 Suites and their results travel between deployments as bundles.
 Runs, scoring and review are on [Eval runs](eval-runs.md).
 
-## Turn it on
-
-Evals are off by default. Turn on the `evals` feature for the deployment or a
-workspace, as in [Features](features.md). Off hides the eval tools and refuses
-every eval request.
-
-<!-- knowledge: web -->
-To offer the evals section of the [web app](web.md), add `evals` to
-[`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules).
-<!-- /knowledge -->
-
 ## Suites and cases
 
 A suite has an id, a name and the cases it pins. Each change to a suite saves
@@ -35,8 +24,7 @@ daimon evals cases validate case.json
 
 Make cases from a conversation you can read. Each turn the agent answered becomes
 one case: the messages before it are history, and the world holds only what that
-turn used. Send a Discord, Slack or Teams link to the `eval_case_from_thread` tool,
-or a chat link or a saved thread file to the command line:
+turn used. Give the command line a chat link or a saved thread file:
 
 ```bash
 daimon evals cases from-thread support-basics https://example.com/chat/<id>
@@ -228,18 +216,22 @@ import takes only bundles signed by those keys or this deployment's key. A bad
 signature from a trusted key is always refused.
 
 A passphrase encrypts the bundle with AES-256-GCM and a scrypt key. Share the
-passphrase another way than the file. MCP tools never take a passphrase: export
-and import encrypted bundles from the command line.
+passphrase another way than the file. Export and import encrypted bundles from the
+command line.
 <!-- knowledge: web -->
 The web app can do both too.
 <!-- /knowledge -->
 
 ## Where to use it
 
-The same rules apply on every surface:
+Evals live in the operator `daimon evals` commands. Chat does not offer them.
 
 <!-- knowledge: web -->
-- The web app, under `/api/evals`.
+They also live in the evals section of the [web app](web.md), under `/api/evals`.
+The section is on by default. A workspace admin can hide it under **Admin** >
+**Settings**, and a deployment that sets
+[`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules) has to list `evals`
+to keep it.
 <!-- /knowledge -->
-- MCP tools whose names start with `eval_`, listed in [MCP tools](mcp-tools.md).
-- The `daimon evals` commands.
+
+The same rules apply on both.

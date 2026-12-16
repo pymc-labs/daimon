@@ -919,7 +919,6 @@ _WORKSPACE: Final[tuple[FeatureSpec, ...]] = tuple(
         page="web.md#turn-it-on",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
-        depends_on=("evals",) if module == "evals" else (),
     )
     for module in WEB_MODULES
 )
@@ -956,7 +955,6 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         doc="Block answers installs from the fake world.",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
-        depends_on=("evals",),
         page="evals.md#sandboxes",
     ),
     FeatureSpec(
@@ -1299,15 +1297,6 @@ def _limit(
 
 
 _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
-    _capability(
-        "evals",
-        "Evals",
-        "People build and share eval suites. Off hides evals and their tools.",
-        tiers=("deployment", "workspace"),
-        default="off",
-        authority=_ADMIN,
-        page="evals.md#turn-it-on",
-    ),
     _capability(
         "watches",
         "Watches",
