@@ -38,7 +38,6 @@ _TABLES = (
     "eval_bundles",
     "eval_instances",
 )
-_SCRUB = "scrub_status IN ('scrubbed', 'partial', 'unscrubbed')"
 _SIGNATURE = "signature IS NULL OR signature IN ('unsigned', 'unknown_key', 'valid')"
 
 
@@ -52,7 +51,6 @@ def upgrade() -> None:
         sa.Column("name", sa.Text(), nullable=False),
         sa.Column("owner_key", sa.Text(), nullable=False),
         sa.Column("current_version", sa.Integer(), nullable=False),
-        sa.Column("scrub_status", sa.Text(), nullable=False),
         sa.Column("source_instance", sa.Text(), nullable=True),
         sa.Column("archived_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column(
@@ -67,7 +65,6 @@ def upgrade() -> None:
             server_default=sa.text("now()"),
             nullable=False,
         ),
-        sa.CheckConstraint(_SCRUB, name="ck_eval_suites_scrub_status"),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("tenant_id", "key", name="uq_eval_suites_tenant_key"),
@@ -78,7 +75,6 @@ def upgrade() -> None:
         sa.Column("version", sa.Integer(), nullable=False),
         sa.Column("tenant_id", sa.UUID(), nullable=False),
         sa.Column("document", postgresql.JSONB(astext_type=Text()), nullable=False),
-        sa.Column("scrub_status", sa.Text(), nullable=False),
         sa.Column("signature", sa.Text(), nullable=True),
         sa.Column("created_by", sa.Text(), nullable=True),
         sa.Column(
@@ -87,7 +83,6 @@ def upgrade() -> None:
             server_default=sa.text("now()"),
             nullable=False,
         ),
-        sa.CheckConstraint(_SCRUB, name="ck_eval_suite_versions_scrub_status"),
         sa.CheckConstraint(_SIGNATURE, name="ck_eval_suite_versions_signature"),
         sa.ForeignKeyConstraint(["suite_id"], ["eval_suites.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
@@ -125,7 +120,6 @@ def upgrade() -> None:
         sa.Column(
             "blob_shas", postgresql.ARRAY(Text()), server_default=sa.text("'{}'"), nullable=False
         ),
-        sa.Column("scrub_status", sa.Text(), nullable=True),
         sa.Column("created_by", sa.Text(), nullable=True),
         sa.Column(
             "created_at",
@@ -162,10 +156,6 @@ def upgrade() -> None:
         sa.Column("sha256", sa.Text(), nullable=False),
         sa.Column("size", sa.BigInteger(), nullable=False),
         sa.Column("media_type", sa.Text(), nullable=False),
-        sa.Column("scrub", sa.Text(), nullable=False),
-        sa.Column(
-            "needs_human_check", sa.Boolean(), server_default=sa.text("false"), nullable=False
-        ),
         sa.Column("content", sa.LargeBinary(), nullable=True),
         sa.Column(
             "created_at",
@@ -224,7 +214,6 @@ def upgrade() -> None:
         sa.Column("suite_version", sa.Integer(), nullable=False),
         sa.Column("status", sa.Text(), nullable=False),
         sa.Column("origin", sa.Text(), nullable=False),
-        sa.Column("scrub_status", sa.Text(), nullable=False),
         sa.Column("signature", sa.Text(), nullable=True),
         sa.Column("document", postgresql.JSONB(astext_type=Text()), nullable=False),
         sa.Column("cap_usd", sa.Numeric(precision=12, scale=4), nullable=True),
@@ -242,7 +231,6 @@ def upgrade() -> None:
             server_default=sa.text("now()"),
             nullable=False,
         ),
-        sa.CheckConstraint(_SCRUB, name="ck_eval_runs_scrub_status"),
         sa.CheckConstraint(_SIGNATURE, name="ck_eval_runs_signature"),
         sa.ForeignKeyConstraint(["suite_id"], ["eval_suites.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
@@ -369,7 +357,6 @@ def upgrade() -> None:
         sa.Column("key", sa.Text(), nullable=False),
         sa.Column("manifest", postgresql.JSONB(astext_type=Text()), nullable=False),
         sa.Column("actor_key", sa.Text(), nullable=False),
-        sa.Column("scrub_status", sa.Text(), nullable=False),
         sa.Column("signature", sa.Text(), nullable=True),
         sa.Column(
             "created_at",
@@ -378,7 +365,6 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.CheckConstraint("direction IN ('export', 'import')", name="ck_eval_bundles_direction"),
-        sa.CheckConstraint(_SCRUB, name="ck_eval_bundles_scrub_status"),
         sa.CheckConstraint(_SIGNATURE, name="ck_eval_bundles_signature"),
         sa.ForeignKeyConstraint(["tenant_id"], ["tenants.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),

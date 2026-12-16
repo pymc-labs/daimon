@@ -68,7 +68,7 @@
     "Manifest": {
       "description": "bundle.json at the bundle root.",
       "type": "object",
-      "required": ["schema", "format", "format_version", "id", "created_at", "source", "contents", "files", "blobs", "scrub"],
+      "required": ["schema", "format", "format_version", "id", "created_at", "source", "contents", "files", "blobs"],
       "additionalProperties": false,
       "properties": {
         "schema": {"const": "daimon.eval.bundle/1"},
@@ -115,16 +115,6 @@
             "properties": {"path": {"type": "string"}, "sha256": {"$ref": "#/$defs/Sha256"}, "size": {"type": "integer", "minimum": 0}}}
         },
         "blobs": {"type": "array", "items": {"$ref": "#/$defs/BlobEntry"}},
-        "scrub": {
-          "type": "object",
-          "required": ["status"],
-          "additionalProperties": false,
-          "properties": {
-            "status": {"enum": ["scrubbed", "partial", "unscrubbed"]},
-            "policy": {"type": "string", "description": "Scrub policy name and version, e.g. default/1."},
-            "unchecked_blobs": {"type": "integer", "minimum": 0, "description": "Blobs still flagged for a human check."}
-          }
-        },
         "includes_identities": {"type": "boolean", "default": false, "description": "True only when reviewer and owner identities were kept instead of labels."},
         "signature": {
           "type": "object",
@@ -141,14 +131,12 @@
     },
     "BlobEntry": {
       "type": "object",
-      "required": ["sha256", "size", "media_type", "scrub"],
+      "required": ["sha256", "size", "media_type"],
       "additionalProperties": false,
       "properties": {
         "sha256": {"$ref": "#/$defs/Sha256"},
         "size": {"type": "integer", "minimum": 0},
-        "media_type": {"$ref": "#/$defs/MediaType"},
-        "scrub": {"enum": ["rebuilt", "redacted", "clean", "generated", "unscrubbed"], "description": "rebuilt: text file rewritten with fakes; redacted: image or binary with regions masked; clean: checked, nothing to scrub; generated: produced in an enclosed run from fake data; unscrubbed: raw."},
-        "needs_human_check": {"type": "boolean", "default": false}
+        "media_type": {"$ref": "#/$defs/MediaType"}
       }
     },
     "Tool": {
@@ -275,7 +263,7 @@
         "expect": {"$ref": "#/$defs/Expectations"},
         "limits": {"$ref": "#/$defs/Limits"},
         "review_flags": {"type": "array", "items": {"type": "object", "required": ["reason"], "additionalProperties": false, "properties": {
-          "reason": {"enum": ["needs_human_check", "scrub_uncertain", "image_redacted", "file_rebuilt", "expectations_unreviewed", "world_incomplete"]},
+          "reason": {"enum": ["image_redacted", "file_rebuilt", "expectations_unreviewed", "world_incomplete"]},
           "detail": {"type": "string"}, "cleared_by": {"$ref": "#/$defs/PrincipalRef"}, "cleared_at": {"$ref": "#/$defs/Timestamp"}}}},
         "notes": {"type": "string"},
         "ext": {"$ref": "#/$defs/Ext"}
@@ -302,22 +290,9 @@
         "recorded_at": {"$ref": "#/$defs/Timestamp"},
         "converter": {"$ref": "#/$defs/Tool"},
         "derived_from": {"type": "array", "items": {"$ref": "#/$defs/Id"}},
-        "scrub": {"$ref": "#/$defs/ScrubRecord"},
         "expectations_by": {"type": "array", "items": {"type": "object", "required": ["kind", "at"], "additionalProperties": false, "properties": {
           "kind": {"enum": ["model", "person", "agent"]}, "who": {"$ref": "#/$defs/PrincipalRef"}, "model": {"type": "string"},
           "at": {"$ref": "#/$defs/Timestamp"}, "action": {"enum": ["drafted", "checked", "edited"]}}}}
-      }
-    },
-    "ScrubRecord": {
-      "type": "object",
-      "required": ["status"],
-      "additionalProperties": false,
-      "properties": {
-        "status": {"enum": ["scrubbed", "partial", "unscrubbed"]},
-        "policy": {"type": "string"},
-        "at": {"$ref": "#/$defs/Timestamp"},
-        "entities": {"type": "integer", "minimum": 0, "description": "Count of distinct real entities replaced. The mapping itself is never in a bundle."},
-        "human_checked": {"type": "boolean", "default": false}
       }
     },
     "Clock": {
@@ -331,7 +306,7 @@
     },
 
     "Surface": {
-      "description": "Where the conversation happens and who is in it. All names are fakes after scrubbing.",
+      "description": "Where the conversation happens and who is in it. All names are fakes.",
       "type": "object",
       "required": ["platform", "conversation", "participants", "bot"],
       "additionalProperties": false,
