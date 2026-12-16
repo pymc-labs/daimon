@@ -33,6 +33,7 @@ from daimon.core.stores import (
     workflow_runs,
     workflow_triggers,
 )
+from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -395,16 +396,26 @@ async def test_tool_rules_are_read_at_each_mention_channel(db_session: AsyncSess
     assert [w.code for w in warnings if w.node == "a"] == ["agent_rule"], f"{warnings}"
 
 
-async def test_a_cli_publisher_reads_as_the_cli_operator(db_session: AsyncSession) -> None:
-    """M20: an account the CLI made has no web person; it is the CLI's operator."""
+async def test_a_person_with_no_web_sign_in_reads_by_cli_or_chat(db_session: AsyncSession) -> None:
+    """M20: a CLI account is its operator; a chat-only member is named as their chat names them."""
     world = await make_world(db_session, FLOW, "a")
     principal = await identity.get_or_create_cli_principal(
         db_session, tenant_id=world.tenant_id, os_user="ops"
     )
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    chat = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="d1", tenant=tenant, account=chat
+    )
+    known = {"d1": platform_names.KnownName(display_name="Maya")}
+    await platform_names.upsert_user_names(
+        db_session, tenant_id=world.tenant_id, platform="discord", names=known
+    )
     gone = uuid.uuid4()
-    people = await views.people_of(db_session, world.tenant_id, [principal.account_id, gone])
-    named = views.person(people, principal.account_id).name
-    assert (named, views.person(people, gone).name) == (views.CLI_OPERATOR, views.GONE_PERSON)
+    ids = [principal.account_id, chat.id, gone]
+    people = await views.people_of(db_session, world.tenant_id, ids)
+    named = [views.person(people, a).name for a in ids]
+    assert named == [views.CLI_OPERATOR, "Maya", views.GONE_PERSON], "chat-only reads its chat name"
 
 
 async def test_a_call_chain_is_checked_down_to_the_called_specs(db_session: AsyncSession) -> None:
@@ -490,6 +501,31 @@ async def test_an_approver_who_answers_in_the_web_inbox_is_reachable(
     spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "ok", "nodes": nodes}
     checked = await service.validate(_env(world), world.workflow_id, spec)
     assert "approver_unavailable" not in [p.code for p in checked.errors], checked.errors
+
+
+async def test_an_approver_named_by_chat_user_id_is_reachable_only_when_linked(
+    db_session: AsyncSession,
+) -> None:
+    """`person:discord:<id>` names the account linked to that id; one linked to no one is not."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    await make_platform_principal(db_session, platform="discord", external_id="42", tenant=tenant)
+    await db_session.commit()
+
+    async def codes(approver: str, *, item: bool = False) -> list[str]:
+        ask = {"kind": "approval", "approvers": [approver]}
+        each = {"kind": "for_each", "items": "${{ [1] }}", "do": ask}
+        nodes = {"ok": (each if item else ask) | {"next": "f"}, "f": {"kind": "finish"}}
+        spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "ok", "nodes": nodes}
+        return [
+            p.code for p in (await service.validate(_env(world), world.workflow_id, spec)).errors
+        ]
+
+    assert "approver_unavailable" not in await codes("person:discord:42"), "linked: reachable"
+    assert "approver_unavailable" in await codes("person:discord:43"), "linked to no one"
+    assert "approver_unavailable" in await codes("person:discord:43", item=True), "an item's too"
+    templated = await codes("person:discord:${{item}}", item=True)
+    assert "approver_unavailable" not in templated, "known only when the item runs"
 
 
 async def test_the_draft_view_asks_no_platform_and_one_check_lists_agents_once(
@@ -883,6 +919,43 @@ async def test_a_for_each_waiver_published_before_grants_keeps_running(
         held = await workflow_runs.live_grants(session, workflow_id=world.workflow_id, version=1)
         await workflow_runs.revoke_grant(session, held[0].id, "test")
     assert await missing() == "each", "a revoked grant is not grandfathered"
+
+
+async def test_a_request_filed_under_another_waiver_pin_is_refused_as_stale(
+    db_session: AsyncSession,
+) -> None:
+    """An approval publishes exactly what the request named: a request whose workflow waiver
+    covered other writers than the spec does today is refused, not granted a pin that never
+    holds."""
+    send = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Reply",
+        "inputs": {"to": "${{ inputs.to }}"},
+        "writes": {"gmail/send_message": "allow"},
+    }
+    nodes = {"send": {**send, "next": "f"}, "f": {"kind": "finish"}}
+    inputs = {"type": "object", "properties": {"to": {"type": "string"}}, "required": ["to"]}
+    fields = {"untrusted_waiver": "Replies only to who wrote in.", "inputs": inputs}
+    world = await make_world(db_session, nodes, "send", spec_fields=fields)
+    env = _env(world, agents_with({"helper": ["gmail/send_message"]}))
+    draft = await service.get_draft(env, world.workflow_id)
+    grants = [g.model_dump() for g in draft.validation.grants]
+    assert any(g["kind"] == "untrusted_waiver" and g["pin"] for g in grants), grants
+    stale = [g | {"pin": "other"} if g["pin"] else g for g in grants]
+    async with world.sm.begin() as session:
+        request = await publish_requests.open_request(
+            session,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            revision=1,
+            spec=draft.spec,
+            note="",
+            grants=stale,
+            requested_by=world.owner,
+        )
+    with pytest.raises(service.Refused, match="changed since it was asked"):
+        await service.decide_publish_request(env, request.id, approve=True, comment=None)
 
 
 async def test_a_step_model_is_compared_with_its_agents_own_lane(

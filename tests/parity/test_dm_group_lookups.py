@@ -36,6 +36,14 @@ NO_GRANT_CHECK: dict[str, str] = {
     "adapters/discord/daimon/adapters/discord/workflow_delivery.py": WORKFLOW_DM,
     "adapters/slack/daimon/adapters/slack/workflow_delivery.py": WORKFLOW_DM,
     "adapters/teams/daimon/adapters/teams/workflow_delivery.py": WORKFLOW_DM,
+    **{
+        f"adapters/{platform}/daimon/adapters/{platform}/workflow_cards.py": (
+            "a publish request's card to the admins who may decide it, or its answer to the "
+            "requester, not a DM with an agent; core `publish_asks.reviewers` and "
+            "`views.requester_dm` apply the workspace's DM switch and DM policy"
+        )
+        for platform in ("discord", "teams")
+    },
     "adapters/mcp/daimon/adapters/mcp/tools/secret_shares.py": (
         "a share card, not a conversation: it goes to the asker or to whom an admin names, "
         "behind the Secret sharing feature"

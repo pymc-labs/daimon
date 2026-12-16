@@ -165,7 +165,7 @@ at most once.
 
 ### Remove the history store
 
-Migration `0265_drop_history_store` drops the `history` schema with any copied chat, and
+Migration `0266_drop_history_store` drops the `history` schema with any copied chat, and
 the `vector` extension unless something else uses it. If you run the copy worker, stop it
 before you check out the release, since the new Compose file does not name it:
 

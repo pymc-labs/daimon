@@ -63,7 +63,7 @@ function TriggerBlock({ t, c }: { t: Trigger; c: Ctx }) {
   return (
     <section className="[&:not(:first-child)]:border-t [&:not(:first-child)]:pt-8">
       <h2 className="mb-5 flex items-center gap-2 text-base font-semibold"><K.icon className="size-4 text-muted-foreground" />{K.label}<Mono className="text-xs font-normal text-faint">{t.id}</Mono></h2>
-      {t.kind === "schedule" && (t.at ? <OneTime t={t} /> : <Schedule t={t} c={c} />)}
+      {t.kind === "schedule" && (t.at ? <OneTime t={t} c={c} /> : <Schedule t={t} c={c} />)}
       {t.kind === "webhook" && <Webhook t={t} c={c} />}
       {t.kind === "manual" && <Manual c={c} />}
       {t.kind === "event" && <Event t={t} />}
@@ -77,13 +77,13 @@ function TriggerBlock({ t, c }: { t: Trigger; c: Ctx }) {
 // ---------- schedule ----------
 
 /** A one-time schedule: it runs at its time, once, and is done. */
-function OneTime({ t }: { t: Trigger }) {
-  return <Part title="When"><Facts rows={[["Runs once at", <span key="a" className="font-medium">{absolute(t.at)}</span>], ["Time zone", t.timezone ?? "UTC"]]} /></Part>
+function OneTime({ t, c }: { t: Trigger; c: Ctx }) {
+  return <Part title="When"><Facts rows={[["Runs once at", <span key="a" className="font-medium">{absolute(t.at)}</span>], ["Time zone", t.timezone ?? c.spec.timezone ?? "UTC"]]} /></Part>
 }
 
 function Schedule({ t, c }: { t: Trigger; c: Ctx }) {
   const cron = t.cron ?? "0 9 * * *"
-  const zone = t.timezone ?? "UTC"
+  const zone = t.timezone ?? c.spec.timezone ?? "UTC" // as the scheduler reads it (`clock.schedule_zone`)
   const [pick, setPick] = useState<Sched>(() => fromCron(cron))
   const list = useMemo(() => zonesOf(zone === "UTC" ? localZone() : zone), [zone])
   const patch = usePatch(c.wf.id)

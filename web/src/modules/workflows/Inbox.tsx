@@ -22,7 +22,7 @@ import { GRANT } from "./kinds"
 import { choice, until } from "./run/lib"
 import { FileList, JsonTree } from "./run/parts"
 import { answerRows, sentRows } from "./run/rows"
-import type { Field, InboxDetail, InboxItem, InboxKind } from "./types"
+import type { Field, InboxDetail, InboxItem, InboxKind, InboxRoute } from "./types"
 
 const KIND: Record<InboxKind, { icon: typeof ShieldCheck; label: string }> = {
   approval: { icon: ShieldCheck, label: "Approval" },
@@ -151,7 +151,7 @@ function ItemSheet({ id }: { id: string }) {
   )
 }
 
-const REPLY = { name: "otherwise", label: "Send reply", primary: true, comment: true }
+const REPLY: InboxRoute = { name: "otherwise", label: "Send reply", primary: true, comment: true }
 
 function Detail({ d }: { d: InboxDetail }) {
   const [, setItem] = useParam("item")
@@ -250,7 +250,7 @@ function Detail({ d }: { d: InboxDetail }) {
             {ask ? (
               <>
                 <Button variant="ghost" onClick={() => { setAsking(null); setComment("") }}>Back</Button>
-                <Button disabled={decide.isPending || !comment.trim()} onClick={() => send(ask.name, true)}>{ask.label}</Button>
+                <Button disabled={decide.isPending || (!ask.comment_optional && !comment.trim())} onClick={() => send(ask.name, true)}>{ask.label}</Button>
               </>
             ) : (
               <>

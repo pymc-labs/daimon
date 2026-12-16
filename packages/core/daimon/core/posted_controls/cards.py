@@ -114,6 +114,8 @@ RefusalReason = Literal[
 FOOTER_TEMPLATE: Final[str] = "Only {requester} can fill this in. Expires {expires}."
 #: What an `env_file` card says it keeps; Teams swaps the noun for a pasted file.
 ENV_FILE_KEPT_LINE: Final[str] = "We save the keys, not the file."
+#: The longest text a card's `box` takes.
+BOX_LIMIT: Final[int] = 500
 RECEIVED_FOOTER: Final[str] = "Received. Saving…"
 EXPIRED_HEADLINE: Final[str] = "⌛ This form expired."
 #: `replaced` is the one state nobody asked for: the requester asked again in
@@ -199,6 +201,9 @@ class PostedCard(BaseModel):
     footer: str | None = None
     requester_platform_user_id: str | None = None
     expires_at_unix: int | None = None
+    #: A workflow card's optional text box, by its label, sent with each press where a card
+    #: holds one (Teams); elsewhere the press asks for it in a form. `BOX_LIMIT` long at most.
+    box: str | None = None
 
     @model_validator(mode="after")
     def _check_requested_only_fields(self) -> Self:
