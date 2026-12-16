@@ -1,6 +1,6 @@
 """`EvalService`: what every surface (web, MCP, CLI) calls to work with evals.
 
-It checks the `evals` feature and who may do what (`access`), and keeps every document as
+It checks who may do what (`access`), and keeps every document as
 the JSON the bundle format defines.
 """
 
@@ -68,7 +68,6 @@ from daimon.core.evals.validate import (
     schema_problems,
     validate_bundle,
 )
-from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.stores import evals as store
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy.exc import IntegrityError
@@ -76,7 +75,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 CaseRef = ItemCaseRef
 _SCRUB_ORDER: Final[tuple[ScrubStatus, ...]] = ("scrubbed", "partial", "unscrubbed")
-OFF: Final = "Evals are off here. Ask an admin or an owner to turn them on."
 _SPOOL_BYTES: Final = 8 * 1024 * 1024
 _IMPORT_SECONDS: Final = 120.0
 _UNFINISHED_RUN: Final = frozenset({"draft", "estimated", "approved", "running"})
@@ -313,10 +311,6 @@ class EvalService:
             return
         if actor.role == "visitor":
             raise EvalForbidden("Evals are for members. Ask an admin or an owner.")
-        place = FeaturePlace(actor.tenant_id, actor.platform)
-        snapshot = await resolve_features(self._sessions, self._settings, place, keys=("evals",))
-        if not snapshot.on("evals"):
-            raise EvalForbidden(OFF)
 
     async def _role(
         self, session: AsyncSession, actor: Subject, suite: store.SuiteRow, scrub: str | None

@@ -1,7 +1,7 @@
 """Eval suites, cases, arms, run items and bundles, over `daimon.core.evals.service`.
 
-The `evals` feature gates every tool here (`CAPABILITY_TOOLS`); the service checks it again
-and decides who may do what.
+Not registered: evals are web-only for now. Restore the `register_eval_tools` call in
+`server.py` to offer them in chat; the service decides who may do what.
 """
 
 from __future__ import annotations

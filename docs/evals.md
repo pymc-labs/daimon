@@ -4,15 +4,16 @@ Evals check how well an agent handles real work. A suite holds cases: a
 conversation, the world the agent can reach, and what a good answer does.
 Suites and their results travel between deployments as bundles.
 
-## Turn it on
+## Where to use it
 
-Evals are off by default. Turn on the `evals` feature for the deployment or a
-workspace, as in [Features](features.md). Off hides the eval tools and refuses
-every eval request.
+Evals live in the evals section of the [web app](web.md) and in the operator
+`daimon evals` commands. Chat does not offer them.
 
 <!-- knowledge: web -->
-To offer the evals section of the [web app](web.md), add `evals` to
-[`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules).
+The section is on by default. A workspace admin can hide it under **Admin** >
+**Settings**, and a deployment that sets
+[`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules) has to list
+`evals` to keep it.
 <!-- /knowledge -->
 
 ## Suites and cases
