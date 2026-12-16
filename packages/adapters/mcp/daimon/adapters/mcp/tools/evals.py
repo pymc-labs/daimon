@@ -113,7 +113,7 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ctx: Context, suite_id: str, shares: list[Share]
     ) -> str:
         """Replace who an eval suite is shared with: people or groups, as viewer, reviewer or
-        editor. Only its owner or an admin can share; a suite that is not scrubbed cannot be."""
+        editor. Only its owner or an admin can share."""
         await _call(service.share(await actor(ctx), suite_id, shares))
         return "Shared."
 
@@ -195,13 +195,10 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool
     async def eval_bundle_import(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        file_handle: str,
-        accept_unscrubbed: bool = False,
+        ctx: Context, file_handle: str
     ) -> ImportReport:
-        """Import a bundle uploaded with create_file_upload_url. Only an owner or an admin
-        can accept one that is not scrubbed. Encrypted bundles are imported from the command
-        line."""
+        """Import a bundle uploaded with create_file_upload_url. Encrypted bundles are
+        imported from the command line."""
         auth = await _auth(ctx)
         [(_, data)] = await staged_uploads(
             [file_handle], session_factory=runtime.session_factory, tenant_id=auth.tenant_id
@@ -210,9 +207,5 @@ def register_eval_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         async def chunks() -> AsyncIterator[bytes]:
             yield data
 
-        work = service.import_bundle(
-            eval_subject(runtime, auth),
-            chunks(),
-            accept_unscrubbed=accept_unscrubbed,
-        )
+        work = service.import_bundle(eval_subject(runtime, auth), chunks())
         return await _call(work)

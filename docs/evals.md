@@ -25,16 +25,13 @@ daimon evals cases validate case.json
 | --- | --- |
 | Workspace owner or admin | Everything, on every suite |
 | Suite owner | Everything on their suite, including sharing it |
-| Editor | Change cases and export scrubbed bundles |
+| Editor | Change cases and export bundles |
 | Reviewer | See the suite and review results |
 | Viewer | See the suite |
 | Visitor | Nothing |
 
 Members create suites and own what they create. Owners share a suite with people
 or groups. Group membership is checked live. When the platform cannot say, access is denied.
-
-Shares reach only scrubbed suites, cases and runs. Content that is not scrubbed is
-for owners and admins, even on a shared suite.
 
 ## Bundles
 
@@ -60,9 +57,7 @@ daimon evals bundle import support.zip
 ```
 
 Import also takes a bundle folder. Export replaces people with neutral labels.
-Only an admin can keep identities. Only an owner or an admin can export content
-that is not scrubbed. Import refuses a bundle that is not scrubbed unless an owner
-or an admin accepts it with `--accept-unscrubbed`.
+Only an admin can keep identities.
 
 Imported runs are records: unfinished ones arrive cancelled and never run here.
 File contents live in the [artifact store](configuration.md#daimon_artifacts__backend)
