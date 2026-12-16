@@ -1097,6 +1097,7 @@ _WEB_MODULES: tuple[WebModuleKey, ...] = (
     "credits",
     "integrations",
     "admin",
+    "evals",
 )
 
 
@@ -1191,8 +1192,7 @@ class WebSettings(BaseModel):
         default=_WEB_MODULES,
         description=(
             "Sections of the web app that are on, comma-separated: "
-            "chat, agents, channels, routines, workflows, credits, integrations, admin. "
-            "Add evals to offer the evals pages."
+            "chat, agents, channels, routines, workflows, credits, integrations, admin, evals."
         ),
     )
     nodes: WebNodesSettings = Field(

@@ -137,7 +137,6 @@ _NARROWED: dict[str, str] = {
     "tool_server_names": "a workspace or agent display choice, read when the turn starts",
     "turn_time_limit": "a workspace or agent limit, read once when the turn starts",
     "unattended_time_limit": "a workspace or agent limit, read once when the run starts",
-    "evals": "a team's choice: suites belong to the workspace, not to a channel or agent",
     "workflows": "a run has no thread; its agent and home channel decide",
     "workflow_webhooks": "a server admin's choice, checked when a webhook call arrives",
     "workflow_code": "a server admin's choice, checked when a code step starts",

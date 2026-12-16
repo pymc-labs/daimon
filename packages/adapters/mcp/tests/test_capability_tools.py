@@ -24,7 +24,6 @@ _FAMILIES = {
     # A built-in integration's tools start with its name (`hubspot_`, `site_stats_`).
     "builtin_integrations": lambda name: name.startswith(tuple(f"{i}_" for i in INTEGRATIONS)),
     "lead_intake": lambda name: name.startswith("lead_intake_"),
-    "evals": lambda name: name.startswith("eval_"),
 }
 
 

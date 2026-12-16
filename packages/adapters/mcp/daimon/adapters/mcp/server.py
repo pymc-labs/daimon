@@ -63,7 +63,6 @@ from daimon.adapters.mcp.tools import (
     agents,
     compute,
     environments,
-    evals,
     long_jobs,
     routines,
     self_edit,
@@ -638,7 +637,6 @@ def create_mcp_app(
     register_model_tools(mcp, runtime)  # list_models: names, ids and list prices
     routines.register_routines_tools(mcp, runtime)
     long_jobs.register_long_job_tools(mcp, runtime)
-    evals.register_eval_tools(mcp, runtime)
     compute.register_compute_tools(mcp, runtime)
     register_lead_intake_tools(mcp, runtime)
     from daimon.adapters.mcp.tools.watches import register_watch_tools
