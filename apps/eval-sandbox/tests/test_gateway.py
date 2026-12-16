@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import socket
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -14,6 +15,7 @@ from daimon_eval_sandbox.gateway import (
     AGENT_PORT,
     AGENT_UID,
     EXEC_PORT,
+    EXEC_UID,
     Gateway,
     GatewayConfig,
     fake_ip,
@@ -97,6 +99,35 @@ def test_control_plane_sni_passes_through_only_for_the_executor(port: int, tunne
     assert context.server.address == wanted, "a tunnel dials the real host by name"
 
 
+async def test_provider_key_when_exec_headers_then_set_on_control_plane_calls_only() -> None:
+    seen: list[httpx.Request] = []
+    config = replace(
+        CONFIG, exec_headers={"x-api-key": "sk"}, exec_header_hosts=frozenset({"api.anthropic.com"}),
+        control_plane=CONFIG.control_plane | {"ops.example"},
+    )  # fmt: skip
+    gateway = Gateway(config, _world(seen, {}))
+    client = tflow.tclient_conn()
+    client.sockname = ("127.0.0.1", EXEC_PORT)
+
+    def hello_for(name: str) -> tls.ClientHelloData:
+        context = Context(client, options.Options())
+        return tls.ClientHelloData(context, SimpleNamespace(sni=name))  # type: ignore[arg-type]
+
+    hello = hello_for("api.anthropic.com")
+    gateway.tls_clienthello(hello)
+    assert not hello.ignore_connection, "the gateway opens provider TLS to set the key"
+    passthrough = hello_for("ops.example")
+    gateway.tls_clienthello(passthrough)
+    assert passthrough.ignore_connection, "an operator passthrough host stays tunnelled"
+    flow, other = _flow(EXEC_PORT, host="api.anthropic.com"), _flow(EXEC_PORT)
+    with taddons.context(gateway):
+        await gateway.request(flow)
+        await gateway.request(other)
+    assert flow.request.headers["x-api-key"] == "sk" and flow.request.host == "api.anthropic.com"
+    assert flow.error is None and flow.response is None and not seen, "sent to the provider"
+    assert other.error is not None and "x-api-key" not in other.request.headers, "others closed"
+
+
 async def test_executor_traffic_to_other_hosts_is_closed() -> None:
     seen: list[httpx.Request] = []
     gateway = Gateway(CONFIG, _world(seen, {}))
@@ -104,6 +135,17 @@ async def test_executor_traffic_to_other_hosts_is_closed() -> None:
     with taddons.context(gateway):
         await gateway.request(flow)
     assert flow.error is not None and not seen, "the executor reaches control-plane hosts only"
+
+
+async def test_executor_request_to_a_live_target_goes_to_the_world() -> None:
+    seen: list[httpx.Request] = []
+    config = GatewayConfig(**{**CONFIG.__dict__, "targets": frozenset({"records.target.invalid"})})
+    gateway = Gateway(config, _world(seen, {"status": 200, "refused": False}))
+    flow = _flow(EXEC_PORT, host="records.target.invalid")
+    with taddons.context(gateway):
+        await gateway.request(flow)
+    assert flow.response is not None and flow.response.status_code == 200, "the world answers"
+    assert json.loads(seen[0].content)["client_uid"] == EXEC_UID, "sent as the executor's call"
 
 
 @pytest.mark.parametrize(("mode", "method", "upstream"), [

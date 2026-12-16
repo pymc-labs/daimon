@@ -8057,6 +8057,22 @@ class EvalSimCache(Base):
     created_at: Mapped[TsNow]
 
 
+class EvalTargetLogin(Base):
+    """A persona's login to a suite's live target, encrypted like `AgentMcpCredential`. Keyed
+    by the target's URL, so a changed URL leaves no login behind for the new server."""
+
+    __tablename__ = "eval_target_logins"
+
+    tenant_id: Mapped[TenantFK]
+    suite_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("eval_suites.id", ondelete="CASCADE"), primary_key=True
+    )
+    url: Mapped[str] = mapped_column(primary_key=True)
+    profile: Mapped[str] = mapped_column(primary_key=True)
+    encrypted_token: Mapped[bytes]
+    updated_at: Mapped[TsNow]
+
+
 def _install_erased_account_guards() -> None:
     """Create the guards (`_erasure_guards`) wherever the schema is built from the models.
 

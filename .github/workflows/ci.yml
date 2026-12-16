@@ -762,6 +762,21 @@ jobs:
           docker run --rm daimon-eval-sandbox:test /opt/venv/bin/python -m daimon_eval_sandbox \
             probe codex gemini-api anthropic harness | tee verdicts.json
           python3 -c 'import json; v = json.load(open("verdicts.json")); assert set(v.values()) == {"pass"}, v'
+      # The CLI arms' image is built and probed here, never published.
+      - name: cli arm image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/eval-sandbox/Dockerfile
+          target: cli
+          cache-from: type=gha,scope=eval-sandbox
+          load: true
+          tags: daimon-eval-sandbox-cli:test
+      - name: cli arm tools
+        run: |
+          docker run --rm daimon-eval-sandbox-cli:test /opt/venv/bin/python -m daimon_eval_sandbox \
+            probe claude codex | tee cli-verdicts.json
+          python3 -c 'import json; v = json.load(open("cli-verdicts.json")); assert set(v.values()) == {"pass"}, v'
       - uses: ./.github/actions/setup-daimon
         with:
           database: "true"

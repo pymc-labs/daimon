@@ -13,8 +13,22 @@ from daimon.adapters.web.caller import WebCaller, groups_of, requires
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.dm_access import member_roles
 from daimon.core.evals.access import Share, Subject, WorkspaceRole, platform_groups
-from daimon.core.evals.format import Arm, JsonObject, to_document
+from daimon.core.evals.compare import Comparison
+from daimon.core.evals.format import Arm, Comment, Estimate, JsonObject, to_document
+from daimon.core.evals.review import (
+    CommentDraft,
+    QueueDraft,
+    QueueView,
+    ReviewService,
+    ReviewTask,
+    ScoreDraft,
+)
+from daimon.core.evals.runs import RunDraft, RunService
+from daimon.core.evals.scoring.client import MuxJudgeClient
+from daimon.core.evals.scoring.service import JudgeOutcome, JudgeRequest, ScoringService
+from daimon.core.evals.scoring.summary import RunSummary
 from daimon.core.evals.service import (
+    BlindKey,
     CaseCheck,
     CaseRef,
     CaseSummary,
@@ -27,14 +41,38 @@ from daimon.core.evals.service import (
     RunItemSummary,
     SuiteDraft,
     SuiteSummary,
+    TargetLogin,
     eval_service,
 )
+from daimon.core.github_credentials import encrypt_token
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.web_identity import WebPrincipal
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, StringConstraints
+
+
+class LoginBody(BaseModel):
+    """A target login; one of only spaces is refused, not stored empty."""
+
+    token: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
+
 
 Caller = Annotated[WebCaller, Depends(requires("evals.use"))]
+
+
+class RunStart(RunDraft):
+    cap_usd: float
+
+
+class QueueCreate(BaseModel):
+    run_id: str
+    queue: QueueDraft
+
+
+class ScoreSubmit(BaseModel):
+    task_id: str
+    scores: list[ScoreDraft]
 
 
 async def _call[T](work: Awaitable[T]) -> T:
@@ -69,6 +107,11 @@ def eval_subject(caller: WebCaller, principal: WebPrincipal) -> Subject:
 def evals_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter(prefix="/api/evals")
     service = eval_service(runtime.sessionmaker, runtime.settings, runtime.anthropic)
+    scoring = ScoringService(
+        runtime.sessionmaker, runtime.settings, service, client=MuxJudgeClient(runtime.anthropic)
+    )
+    review = ReviewService(runtime.sessionmaker, service)
+    runs = RunService(runtime.sessionmaker, runtime.settings, service)
 
     async def subject(caller: WebCaller) -> Subject:
         async with runtime.sessionmaker() as db:
@@ -101,6 +144,25 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
         caller: Caller, suite_id: str, shares: list[Share]
     ) -> None:
         await _call(service.share(await subject(caller), suite_id, shares))
+
+    @router.get("/suites/{suite_id}/logins")
+    async def target_logins(caller: Caller, suite_id: str) -> list[TargetLogin]:  # pyright: ignore[reportUnusedFunction]
+        return await _call(service.target_logins(await subject(caller), suite_id))
+
+    @router.put("/suites/{suite_id}/targets/{target}/logins/{profile}", status_code=204)
+    async def set_target_login(  # pyright: ignore[reportUnusedFunction]
+        caller: Caller, suite_id: str, target: str, profile: str, body: LoginBody
+    ) -> None:
+        encrypted = encrypt_token(runtime.fernet, body.token)
+        actor = await subject(caller)
+        await _call(service.set_target_login(actor, suite_id, target, profile, encrypted))
+
+    @router.delete("/suites/{suite_id}/targets/{target}/logins/{profile}", status_code=204)
+    async def remove_target_login(  # pyright: ignore[reportUnusedFunction]
+        caller: Caller, suite_id: str, target: str, profile: str
+    ) -> None:
+        actor = await subject(caller)
+        await _call(service.set_target_login(actor, suite_id, target, profile, None))
 
     @router.get("/suites/{suite_id}/cases")
     async def list_cases(  # pyright: ignore[reportUnusedFunction]
@@ -136,6 +198,25 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
     async def save_arm(caller: Caller, arm: Arm) -> JsonObject:  # pyright: ignore[reportUnusedFunction]
         return to_document(await _call(service.save_arm(await subject(caller), arm)))
 
+    @router.get("/runs")
+    async def list_runs(caller: Caller, suite: str | None = None) -> list[JsonObject]:  # pyright: ignore[reportUnusedFunction]
+        return [to_document(r) for r in await _call(runs.runs(await subject(caller), suite))]
+
+    @router.post("/runs/estimate")
+    async def estimate_run(caller: Caller, draft: RunDraft) -> Estimate:  # pyright: ignore[reportUnusedFunction]
+        return await _call(runs.estimate(await subject(caller), draft))
+
+    @router.post("/runs")
+    async def start_run(caller: Caller, body: RunStart) -> JsonObject:  # pyright: ignore[reportUnusedFunction]
+        draft = RunDraft.model_validate(body.model_dump(exclude={"cap_usd"}))
+        return to_document(
+            await _call(runs.start(await subject(caller), draft, cap_usd=body.cap_usd))
+        )
+
+    @router.post("/runs/{run_id}/cancel")
+    async def cancel_run(caller: Caller, run_id: str) -> JsonObject:  # pyright: ignore[reportUnusedFunction]
+        return to_document(await _call(runs.cancel(await subject(caller), run_id)))
+
     @router.get("/runs/{run_id}")
     async def get_run(caller: Caller, run_id: str) -> JsonObject:  # pyright: ignore[reportUnusedFunction]
         return to_document(await _call(service.run(await subject(caller), run_id)))
@@ -146,6 +227,66 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
     ) -> list[RunItemSummary]:
         page = Page(offset=offset, limit=limit)
         return await _call(service.items(await subject(caller), run_id, page, blind=blind))
+
+    @router.get("/runs/{run_id}/summary")
+    async def run_summary(caller: Caller, run_id: str) -> RunSummary:  # pyright: ignore[reportUnusedFunction]
+        return await _call(scoring.summary(await subject(caller), run_id))
+
+    @router.get("/runs/{run_id}/blind-export")
+    async def run_blind_export(caller: Caller, run_id: str) -> StreamingResponse:  # pyright: ignore[reportUnusedFunction]
+        bundle = await _call(service.blind_export(await subject(caller), run_id))
+        headers = {
+            "Content-Disposition": f'attachment; filename="{bundle.name}"',
+            "Content-Length": str(bundle.size),
+            "X-Content-Type-Options": "nosniff",
+        }
+        return StreamingResponse(bundle.chunks(), media_type=bundle.media_type, headers=headers)
+
+    @router.get("/runs/{run_id}/blind-key")
+    async def run_blind_key(caller: Caller, run_id: str) -> BlindKey:  # pyright: ignore[reportUnusedFunction]
+        return await _call(service.blind_key(await subject(caller), run_id))
+
+    @router.get("/runs/{run_id}/compare")
+    async def run_compare(  # pyright: ignore[reportUnusedFunction]
+        caller: Caller, run_id: str, arms: Annotated[list[str] | None, Query()] = None,
+        blind: bool = False,
+    ) -> Comparison:  # fmt: skip
+        return await _call(scoring.compare(await subject(caller), run_id, arms=arms, blind=blind))
+
+    @router.post("/runs/{run_id}/judge")
+    async def judge_run(  # pyright: ignore[reportUnusedFunction]
+        caller: Caller, run_id: str, request: JudgeRequest
+    ) -> JudgeOutcome:
+        return await _call(scoring.judge(await subject(caller), run_id, request))
+
+    @router.get("/queues")
+    async def list_queues(caller: Caller, run_id: str | None = None) -> list[QueueView]:  # pyright: ignore[reportUnusedFunction]
+        actor = await subject(caller)
+        return await _call(review.queues(actor, run_id) if run_id else review.my_queues(actor))
+
+    @router.post("/queues")
+    async def create_queue(caller: Caller, body: QueueCreate) -> QueueView:  # pyright: ignore[reportUnusedFunction]
+        return await _call(review.create_queue(await subject(caller), body.run_id, body.queue))
+
+    @router.get("/queues/{queue_ref}/next")
+    async def next_task(caller: Caller, queue_ref: str) -> ReviewTask | None:  # pyright: ignore[reportUnusedFunction]
+        return await _call(review.next(await subject(caller), queue_ref))
+
+    @router.post("/scores", status_code=204)
+    async def submit_scores(caller: Caller, body: ScoreSubmit) -> None:  # pyright: ignore[reportUnusedFunction]
+        await _call(review.submit(await subject(caller), body.task_id, body.scores))
+
+    @router.get("/comments")
+    async def list_comments(caller: Caller, run_id: str) -> list[Comment]:  # pyright: ignore[reportUnusedFunction]
+        return await _call(review.comments(await subject(caller), run_id))
+
+    @router.get("/tasks/{task_id}/comments")
+    async def task_comments(caller: Caller, task_id: str) -> list[Comment]:  # pyright: ignore[reportUnusedFunction]
+        return await _call(review.task_comments(await subject(caller), task_id))
+
+    @router.post("/comments")
+    async def add_comment(caller: Caller, draft: CommentDraft) -> Comment:  # pyright: ignore[reportUnusedFunction]
+        return await _call(review.comment(await subject(caller), draft))
 
     @router.get("/items/{item_id}")
     async def get_item(  # pyright: ignore[reportUnusedFunction]

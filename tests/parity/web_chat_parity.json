@@ -43,6 +43,9 @@
   "DELETE /api/credits/allowances/{allowance_id}": {
    "tool": "delete_allowance"
   },
+  "DELETE /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": {
+   "exempt": "evals are web-only for now"
+  },
   "DELETE /api/integrations/tokens/{jti}": {
    "panel": {
     "discord": "daimon.adapters.discord.agent_setup.operator_tokens_view",
@@ -275,6 +278,27 @@
   "POST /api/evals/cases/validate": {
    "exempt": "evals are web-only for now"
   },
+  "POST /api/evals/comments": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/queues": {
+   "exempt": "review queue setup is done by a person in the web app or the CLI"
+  },
+  "POST /api/evals/runs": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/runs/estimate": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/runs/{run_id}/cancel": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/runs/{run_id}/judge": {
+   "exempt": "evals are web-only for now"
+  },
+  "POST /api/evals/scores": {
+   "exempt": "evals are web-only for now"
+  },
   "POST /api/evals/suites": {
    "exempt": "evals are web-only for now"
   },
@@ -479,6 +503,9 @@
    "exempt": "evals are web-only for now"
   },
   "PUT /api/evals/suites/{suite_id}/shares": {
+   "exempt": "evals are web-only for now"
+  },
+  "PUT /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": {
    "exempt": "evals are web-only for now"
   },
   "PUT /api/features": {

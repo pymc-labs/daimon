@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
+from typing import cast
 
 from daimon.core._models import (
     EvalCase,
@@ -224,3 +226,31 @@ async def list_sims(
         .order_by(EvalSimCache.created_at, EvalSimCache.key)
     )
     return list(rows)
+
+
+async def first_listings(
+    session: AsyncSession, *, run_id: uuid.UUID, removed: Collection[tuple[str, str]] = ()
+) -> dict[str, Document]:
+    """The first live `tools/list` reply per target in a run, by target name: what the
+    run's contract check compares with the suite's saved copy. Error replies and listings
+    made as a `removed` persona (case key, participant) show what a caller may not see, not
+    the contract, so they are skipped."""
+    method = EvalWorldCall.document["rpc"]["method"].astext
+    rows = await session.execute(
+        select(EvalWorldCall.document, EvalRunItem.case_key)
+        .join(EvalRunItem, EvalRunItem.id == EvalWorldCall.item_id)
+        .where(EvalRunItem.run_id == run_id, EvalWorldCall.origin == "live",
+               method == "tools/list")
+        .order_by(EvalWorldCall.created_at, EvalWorldCall.seq)
+    )  # fmt: skip
+    found: dict[str, Document] = {}
+    for document, case_key in rows:
+        server, response, rpc = (document.get(k) for k in ("server", "response", "rpc"))
+        if not isinstance(server, str) or server in found:
+            continue
+        if not isinstance(response, dict) or cast(Document, response).get("is_error") is True:
+            continue
+        persona = cast(Document, rpc).get("persona") if isinstance(rpc, dict) else None
+        if (case_key, persona) not in removed:
+            found[server] = document
+    return found

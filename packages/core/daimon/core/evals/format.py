@@ -41,6 +41,8 @@ ButtonAction = Literal[
     "approve", "deny", "always", "details", "save", "skip", "submit", "stop", "open_url", "custom"
 ]
 MatchMode = Literal["strict", "unordered", "subset", "superset"]
+Safety = Literal["read_only", "draft_then_cancel"]
+"""What a run lets a live target do: only read-only tools, or writes short of a confirm."""
 
 
 class FormatModel(BaseModel):
@@ -204,6 +206,23 @@ class StatsDefaults(FormatModel):
     cluster_by: Literal["case", "source_thread"] = "source_thread"
 
 
+class LabelRule(FormatModel):
+    id: str
+    calls: list[CallPattern] | None = None
+    text: str | None = None
+
+
+class LabelSettings(FormatModel):
+    off: list[str] | None = None
+    commands_deny: list[str] | None = None
+    commands_allow: list[str] | None = None
+    retry_errors: int = 3
+    retry_pages: int = 10
+    payload_cap_bytes: int = 100_000
+    payload_share: float = 0.8
+    custom: list[LabelRule] | None = None
+
+
 class SuiteDefaults(FormatModel):
     repeats: int = 1
     judges: list[JudgeConfig] | None = None
@@ -212,6 +231,7 @@ class SuiteDefaults(FormatModel):
     clock: Literal["case", "real"] = "case"
     review: ReviewDefaults | None = None
     stats: StatsDefaults | None = None
+    labels: LabelSettings | None = None
 
 
 class SuiteCaseRef(FormatModel):
@@ -220,6 +240,36 @@ class SuiteCaseRef(FormatModel):
     hash: str
     weight: float = 1
     split: Literal["dev", "test", "holdout"] = "test"
+
+
+class TargetReset(FormatModel):
+    """The target's own tool the relay calls before each item, as profile `as`."""
+
+    tool: str
+    as_: str = Field(alias="as")
+
+
+class SuiteTarget(FormatModel):
+    """An MCP server the workspace's agents connect; cases map participants to its profiles."""
+
+    name: str
+    url: str
+    confirm: str | None = None
+    """The argument that confirms a change; unset: `draft_then_cancel` runs can't use it."""
+    reset: TargetReset | None = None
+    tools: list[McpTool] | None = None
+    """The saved contract: the tools the target listed when the suite was written."""
+
+
+class ContextFile(FormatModel):
+    path: str
+    content: str
+    mode: int = 0o644
+
+
+class ContextProfile(FormatModel):
+    id: str
+    files: list[ContextFile]
 
 
 class Suite(FormatModel):
@@ -234,6 +284,8 @@ class Suite(FormatModel):
     cases: list[SuiteCaseRef]
     tool_aliases: list[ToolAlias] | None = None
     defaults: SuiteDefaults | None = None
+    targets: list[SuiteTarget] | None = None
+    context_profiles: list[ContextProfile] | None = None
     ext: JsonObject | None = None
 
 
@@ -627,6 +679,18 @@ class SimEntry(FormatModel):
     created_at: datetime
 
 
+class TargetPersona(FormatModel):
+    profile: str
+    state: Literal["active", "removed"] = "active"
+
+
+class WorldTarget(FormatModel):
+    """A suite's live MCP server; participants map to its login profiles."""
+
+    name: str
+    personas: dict[str, TargetPersona]
+
+
 class World(FormatModel):
     exchanges: list[Exchange] | None = None
     resources: list[Resource] | None = None
@@ -640,6 +704,7 @@ class World(FormatModel):
     network: NetworkPolicy | None = None
     simulator: SimulatorSettings | None = None
     sim_cache: list[SimEntry] | None = None
+    targets: list[WorldTarget] | None = None
 
 
 class MemoryEntry(FormatModel):
@@ -798,6 +863,15 @@ class ReviewFlag(FormatModel):
     cleared_at: datetime | None = None
 
 
+class ProbeCall(FormatModel):
+    """One scripted call of a probe arm, made as participant `as`."""
+
+    target: str
+    tool: str
+    args: JsonObject | None = None
+    as_: str = Field(alias="as")
+
+
 class Case(FormatModel):
     schema_: Literal["daimon.eval.case/1"] = Field(default=CASE_SCHEMA, alias="schema")
     id: str
@@ -821,6 +895,7 @@ class Case(FormatModel):
     limits: Limits | None = None
     review_flags: list[ReviewFlag] | None = None
     notes: str | None = None
+    probe: list[ProbeCall] | None = None
     ext: JsonObject | None = None
 
 
@@ -834,6 +909,7 @@ class LiveArm(FormatModel):
     model: str
     effort: str | None = None
     overrides: JsonObject | None = None
+    context_profile: str | None = None
 
 
 class BaselineArm(FormatModel):
@@ -912,6 +988,8 @@ class Run(FormatModel):
     started_at: datetime | None = None
     finished_at: datetime | None = None
     blind_labels: dict[str, str] | None = None
+    safety: Safety | None = None
+    """Unset: `read_only`."""
     ext: JsonObject | None = None
 
 
@@ -961,6 +1039,17 @@ class EventStream(FormatModel):
     blob: BlobRef | None = None
 
 
+class RpcLog(FormatModel):
+    """A relayed JSON-RPC message to a live target, as the wire carried it."""
+
+    method: str
+    kind: Literal["read", "write", "confirm"] | None = None
+    persona: str | None = None
+    request_bytes: int = 0
+    response_bytes: int = 0
+    error: str | None = None
+
+
 class WorldCall(FormatModel):
     seq: int
     t_ms: int | None = None
@@ -975,6 +1064,7 @@ class WorldCall(FormatModel):
     sim_key: str | None = None
     effects: list[Effect] | None = None
     reason: str | None = None
+    rpc: RpcLog | None = None
 
 
 class PlatformPayloads(FormatModel):

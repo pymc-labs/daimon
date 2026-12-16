@@ -1,6 +1,8 @@
 # Eval pod image: the production sandbox packages (defaults/environments/default.yaml),
 # the gateway and every executor. Build from the repository root:
 #   docker build -f apps/eval-sandbox/Dockerfile -t daimon-eval-sandbox .
+# CLI arms run the `cli` target (`--target cli`), which adds Claude Code; CI builds it but
+# never publishes it.
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS tools
 ADD --checksum=sha256:d27878741598e44dfec0155e3b07deada90b5886027970cb4402383ef0577788 \
     https://github.com/openai/codex/releases/download/rust-v0.173.0-alpha.1/codex-x86_64-unknown-linux-musl.tar.gz /tmp/codex.tar.gz
@@ -30,7 +32,12 @@ RUN --mount=type=bind,source=packages/mux,target=/src/mux,readonly \
     for p in mux harness eval-sandbox; do uv build --wheel /src/$p --out-dir /tmp/wheels; done && \
     uv pip install --python /opt/venv/bin/python --no-deps /tmp/wheels/*.whl
 
-FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
+FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS claude
+ADD --checksum=sha256:bda2246c5f3cac5305da0163f5dd22f04e8dcff23d02c27c151a18e218affa4d \
+    https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.347.tgz /tmp/claude.tgz
+RUN mkdir /tmp/claude && tar -xzf /tmp/claude.tgz -C /tmp/claude
+
+FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS sandbox
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash ca-certificates curl git gh iptables libcap2-bin libfaketime nodejs npm tini \
     && rm -rf /var/lib/apt/lists/* \
@@ -40,7 +47,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && groupadd --gid 10001 agent && useradd --uid 10001 --gid agent --create-home agent \
     && useradd --uid 61000 --user-group --no-create-home --shell /usr/sbin/nologin gateway \
     && usermod -aG agent exec \
-    && install -d -o agent -g agent -m 2775 /workspace && install -d -m 755 /run/eval/state
+    && install -d -o agent -g agent -m 2775 /workspace && install -d -m 755 /run/eval/state \
+    && install -d -o agent -g agent -m 2775 /mnt/session/outputs
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=tools /usr/local/bin/codex /usr/local/bin/gemini-api /usr/local/bin/
 COPY --from=tools /licenses/ /usr/local/share/licenses/
@@ -68,3 +76,12 @@ WORKDIR /workspace
 EXPOSE 8088
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/opt/venv/bin/python", "-m", "daimon_eval_sandbox", "main"]
+
+# Claude Code reads its own binary, so it cannot be unreadable like codex: only the executor's
+# group may run or read it. Codex CLI is the image's codex.
+FROM sandbox AS cli
+COPY --from=claude --chown=root:exec --chmod=0750 /tmp/claude/package/claude /usr/local/bin/claude
+COPY --from=claude /tmp/claude/package/LICENSE.md /usr/local/share/licenses/claude-code/
+
+# The default target: the sandbox without the CLIs.
+FROM sandbox

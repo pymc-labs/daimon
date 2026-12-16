@@ -74,6 +74,14 @@ def test_gateway_tunnels_only_the_executors_control_plane_and_admin_hosts() -> N
     )
 
 
+def test_gateway_config_when_cli_pod_then_its_provider_hosts_and_targets_only() -> None:
+    spec = _spec(executor="cli", control_plane=frozenset({"api.anthropic.com"}),
+                 targets=frozenset({"records.target.invalid"}))  # fmt: skip
+    config = json.loads(gateway_config(spec))
+    assert config["control_plane"] == ["api.anthropic.com"], "the CLI's provider, nothing else"
+    assert config["targets"] == ["records.target.invalid"], "target hosts go to the world"
+
+
 def test_kubernetes_pod_has_no_token_and_main_has_no_network_caps() -> None:
     pod = pod_manifest(_spec(), "eval-x")["spec"]
     assert isinstance(pod, dict), "pod spec is an object"

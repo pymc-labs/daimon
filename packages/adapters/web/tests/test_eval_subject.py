@@ -1,4 +1,5 @@
-"""Who web callers are to evals: the same key as on MCP, and visitors from other orgs."""
+"""Who web callers are to evals: the same key as on MCP, and visitors from other orgs; and
+the target logins they set."""
 
 from __future__ import annotations
 
@@ -6,11 +7,13 @@ import uuid
 from types import SimpleNamespace
 from typing import cast
 
+import pytest
 from daimon.adapters.web.caller import WebCaller
-from daimon.adapters.web.evals import eval_subject
+from daimon.adapters.web.evals import LoginBody, eval_subject
 from daimon.core.stores.domain import Role
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.web_identity import WebPrincipal
+from pydantic import ValidationError
 
 
 def _caller(person_id: uuid.UUID) -> WebCaller:
@@ -30,3 +33,9 @@ def test_eval_subject_when_chat_visitor_from_another_org_then_visitor_keyed_like
         platform="discord", external_id="300", role=Role.USER, org=RequesterOrg.OTHER, home_id=None
     )
     assert eval_subject(_caller(person_id), other).role == "visitor", "another org is a visitor"
+
+
+def test_login_body_when_only_spaces_then_refused_and_otherwise_stripped() -> None:
+    with pytest.raises(ValidationError):
+        LoginBody(token="   ")
+    assert LoginBody(token=" tok ").token == "tok"

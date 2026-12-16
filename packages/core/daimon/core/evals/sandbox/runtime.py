@@ -8,6 +8,7 @@ Both runtimes deliver the same files, built here.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import mimetypes
@@ -28,9 +29,11 @@ from daimon.core.output_delivery import DeliverableFile
 from mux.contracts.ids import Provider
 from mux.profiles import CONTROL_PLANE_HOSTS
 
-#: The worker the pod runs: a provider's environment worker, or "probe" (none).
-Executor = Provider | Literal["probe"]
+#: The worker the pod runs: a provider's environment worker, a CLI arm's turn server ("cli"),
+#: or "probe" (none).
+Executor = Provider | Literal["probe", "cli"]
 #: The image's uids (`apps/eval-sandbox/image`).
+EXEC_UID: Final = 10000
 AGENT_UID: Final = 10001
 GATEWAY_UID: Final = 61000
 AGENT_SHELL: Final = "/opt/eval/agent-bin/bash"
@@ -85,6 +88,19 @@ class PodSpec:
     registries: Literal["passthrough", "deny"] = "deny"
     clock: datetime | None = None
     limits: PodLimits = PodLimits()
+    #: The shared provider environment the pod's executor polls, if any (`environment_label`).
+    shared_environment: str | None = None
+    #: Live MCP target hosts the executor reaches through the world (a CLI arm's).
+    targets: frozenset[str] = frozenset()
+    #: Headers the gateway sets on the executor's calls to `exec_header_hosts` (a CLI arm's
+    #: provider key and hosts), which it opens instead of tunnelling. Never in the executor's env.
+    exec_headers: Mapping[str, str] = field(default_factory=dict[str, str])
+    exec_header_hosts: frozenset[str] = frozenset()
+
+
+def environment_label(environment_id: str) -> str:
+    """The label value of pods polling a shared environment: short, and valid on Kubernetes."""
+    return hashlib.sha256(environment_id.encode()).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -111,6 +127,10 @@ class SandboxRuntime(Protocol):
     async def stop(self, pod: PodHandle) -> None: ...
     async def reap(self) -> list[str]:
         """Remove eval pods past their deadline or finished, e.g. a crashed worker's."""
+        ...
+
+    async def stop_environment(self, environment_id: str) -> list[str]:
+        """Remove every pod polling the shared `environment_id`, e.g. one whose stop failed."""
         ...
 
 
@@ -152,18 +172,18 @@ async def read_files(runtime: SandboxRuntime, pod: PodHandle, root: str) -> list
 
 
 def gateway_config(spec: PodSpec) -> bytes:
-    hosts = sorted(
-        spec.control_plane
-        | (frozenset[str]() if spec.executor == "probe" else CONTROL_PLANE_HOSTS[spec.executor])
-        | spec.passthrough
-    )
+    executor = spec.executor
+    own = frozenset[str]() if executor in ("probe", "cli") else CONTROL_PLANE_HOSTS[executor]
     return json.dumps(
         {
             "world_url": spec.world_url,
             "world_token": spec.world_token,
             "item": str(spec.item.id),
-            "control_plane": hosts,
+            "control_plane": sorted(spec.control_plane | own | spec.passthrough),
             "registries": spec.registries,
+            "targets": sorted(spec.targets),
+            "exec_headers": dict(spec.exec_headers),
+            "exec_header_hosts": sorted(spec.exec_header_hosts),
         }
     ).encode()
 

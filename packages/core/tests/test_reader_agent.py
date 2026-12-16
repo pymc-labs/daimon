@@ -777,6 +777,7 @@ _DEFAULTS = (
     "(test_ensure_reader_variant_never_adopts_an_agent_that_is_not_its_own)."
 )
 _SAME_NAME = "It writes the agent under the name it already has."
+_EVAL_ITEM = "An eval item's agent in the eval tenant, named `eval-<item id>`, never a reader's."
 # The callers that name an agent without the check, each with its reason.
 _UNCHECKED: dict[str, str] = {
     "daimon.core.reader_agent.ensure_reader_variant": "It makes the reader, under its name.",
@@ -804,6 +805,8 @@ _UNCHECKED: dict[str, str] = {
     "daimon.adapters.cli.commands.openai.openai_init_command": _OPERATOR,
     "daimon.adapters.cli.commands.openai.openai_smoke_command": _OPERATOR,
     "daimon.adapters.cli.commands.selfhosted.initialize": _OPERATOR,
+    "daimon.core.evals.runner.turns.EvalTurns._opened": _EVAL_ITEM,
+    "daimon.core.evals.runner.turns.EvalTurns._own": _EVAL_ITEM,
 }
 # Text a module needs to matter here; the rest are not parsed. A check reached
 # only through a module without any of these is missed, which fails closed.
