@@ -34,7 +34,7 @@ from pydantic import BaseModel
 MAX_CHANNELS: Final = 20
 MAX_MESSAGES: Final = 5000
 MAX_BYTES: Final = 4 << 20
-NO_INTENT: Final = "Daimon's bot can't read message content here. Ask an admin to turn it on."
+NO_INTENT: Final = "Daimon's bot has no message content access, so it can't read a window."
 TOO_MUCH: Final = (
     f"The window holds over {MAX_MESSAGES} messages or {MAX_BYTES >> 20} MiB. Read a shorter one."
 )

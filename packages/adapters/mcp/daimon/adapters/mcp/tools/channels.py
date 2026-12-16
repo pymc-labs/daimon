@@ -657,7 +657,7 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             read_policy=read_policy,
         )
 
-    @mcp.tool(tags={"discord", "slack", "teams"})  # pyright: ignore[reportArgumentType]
+    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def read_window(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         channels: list[str],

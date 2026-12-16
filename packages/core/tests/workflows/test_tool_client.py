@@ -94,7 +94,7 @@ def _client(
     monkeypatch.setattr(tool_client, "mcp_tool_session", session)
     monkeypatch.setattr(tool_client, "agent_rule_lookup", lookup)
     policy = ToolSafetyPolicy(enabled=rules is not False, agent_rules=True)
-    settings = cast(Any, SimpleNamespace(tool_safety=policy))
+    settings = cast(Any, SimpleNamespace(tool_safety=policy, mcp=SimpleNamespace(public_url=None)))
     return McpToolClient(cast(Any, None), cast(Any, None), settings, cast(Any, None))
 
 

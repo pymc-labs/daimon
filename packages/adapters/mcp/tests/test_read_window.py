@@ -88,6 +88,12 @@ async def test_one_failed_page_returns_nothing() -> None:
         await _walk([parent], active=(broken,))
 
 
+async def test_a_window_over_the_cap_returns_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_window, "MAX_MESSAGES", 1)
+    with pytest.raises(ToolError, match="Read a shorter one"):
+        await _walk([_place(1, SINCE, SINCE + timedelta(seconds=1))])
+
+
 async def test_an_excluded_thread_is_left_out() -> None:
     parent = _place(1, SINCE)
     kept, left = (_place(n, SINCE, parent=parent.id) for n in (2, 3))

@@ -32,6 +32,10 @@ _MENTION = _W + "test_mentions.py::"
 _STATE = _W + "test_state.py::"
 _POLLS = _W + "test_polls.py::"
 _BOARD = _W + "test_board.py::"
+_WINDOW = "packages/adapters/mcp/tests/test_read_window.py::"
+_SEALED = (
+    _W + "test_runs.py::test_a_sealed_run_shows_others_how_it_went_and_only_its_owner_what_it_made"
+)
 _UNATT = (
     _W + "test_unattended.py::test_a_matched_scope_writes_even_when_untrusted_data_steers_the_step"
 )
@@ -654,6 +658,36 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A person is `person:<account id>` or a chat user id": _CHAT_IDS,
     "People in `review`, `also` and `mention` are `person:<account id>`": (*_CHAT_IDS, *_TOO_FEW),
     "An approval left unable to reach enough people fails": _TOO_FEW,
+    "A code step's inputs and result hold up to 4 MiB": _W
+    + "test_code_step.py::test_a_megabyte_travels_in_and_out_as_files",
+    "reads Discord as the person the run is for": (
+        _W
+        + "test_tool_client.py::test_an_own_tool_runs_as_the_run_as_person_on_a_one_call_credential",
+        "packages/adapters/mcp/tests/test_capability_gate.py::"
+        "test_an_action_steps_own_call_runs_only_its_running_steps_listed_tool",
+    ),
+    "It returns every message in up to 20 `channels`": (
+        _WINDOW + "test_the_window_holds_since_and_leaves_out_until",
+        _WINDOW + "test_every_archived_thread_page_is_read_back_to_since",
+    ),
+    "`exclude` leaves out channels or threads": _WINDOW + "test_an_excluded_thread_is_left_out",
+    "Over 5,000 messages or 4 MiB": (
+        _WINDOW + "test_a_window_over_the_cap_returns_nothing",
+        _WINDOW + "test_one_failed_page_returns_nothing",
+        _WINDOW + "test_a_bot_without_message_content_reads_nothing",
+    ),
+    "Its result is outside input": _W
+    + "test_validate_rules.py::test_an_own_write_after_an_own_read_breaks_the_rule_of_two",
+    "with `sealed: true` shows its runs' inputs": _SEALED,
+    "Others see each step's status, timings and error class": _SEALED,
+    "A sealed workflow has no `label` or `card`": _W
+    + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems",
+    "Its `retention_days` keeps finished runs": (
+        _W + "test_runs.py::test_a_sealed_version_keeps_finished_runs_for_its_own_days",
+        _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems",
+    ),
+    "A seal needs an admin's approval": _W
+    + "test_validate_rules.py::test_a_seal_needs_an_admins_grant",
     "An ask in a thread tags the people it asks.": (
         _THREAD_TAGS,
         _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",
