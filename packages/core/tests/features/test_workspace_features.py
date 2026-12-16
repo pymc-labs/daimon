@@ -17,8 +17,9 @@ from daimon.core.config import (
 from daimon.core.defaults._reconcile import (
     _workspace_skills,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core.defaults.loader import load_agent_specs
 from daimon.core.features import deployment
-from daimon.core.features.registry import FEATURES
+from daimon.core.features.registry import FEATURES, WORKSPACE_SKILLS
 from daimon.core.features.service import FeatureView, TierSetting, feature_refusal
 from daimon.core.features.snapshot import (
     FeaturePlace,
@@ -119,7 +120,7 @@ def test_an_unlisted_workspace_is_seeded_without_the_artifacts_skill(
 def test_artifacts_are_off_for_an_agent_until_turned_on_for_it(
     pages: tuple[uuid.UUID, ...], saved: bool, on: bool
 ) -> None:
-    """An agent has no page tools or skill until its own On, and none with no workspace listed."""
+    """Any agent, not just `default`, gets the page tools and skill with its own On; none unlisted."""
     settings = SETTINGS.model_copy(
         update={"artifact_pages": ArtifactPagesSettings(workspaces=pages), "features": {}}
     )
@@ -130,3 +131,10 @@ def test_artifacts_are_off_for_an_agent_until_turned_on_for_it(
     assert resolved.on is on, f"artifacts should be {'on' if on else 'off'}"
     assert hides_tools(resolved) is not on, "the page tools follow the agent's value"
     assert [r.skill_id for r in skills] == (["artifacts"] if on else []), "so does the skill"
+
+
+def test_no_seeded_agent_carries_a_capability_skill() -> None:
+    """Not even `default`: the skill reaches whichever agent has the capability On, per session."""
+    root = Path(__file__).resolve().parents[4] / "defaults" / "agents"
+    held = {ref.skill_id for spec in load_agent_specs(root) for ref in spec.skills}
+    assert not held & set(WORKSPACE_SKILLS)
