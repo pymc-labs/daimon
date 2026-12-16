@@ -163,6 +163,12 @@ def test_an_operator_override_wins_and_a_tool_key_beats_its_server_key() -> None
     )
 
 
+def test_an_operator_pin_on_an_action_step_tool_wins_over_its_listed_effect() -> None:
+    pinned = ToolSafetyPolicy(enabled=True, effects={f"{DAIMON_SERVER_NAME}/read_window": "write"})
+    assert classify_tool(_ON, server_name=DAIMON_SERVER_NAME, tool_name="read_window") == "read"
+    assert classify_tool(pinned, server_name=DAIMON_SERVER_NAME, tool_name="read_window") == "write"
+
+
 def test_disabled_allows_everything() -> None:
     verdict = decide_tool_call(OPEN_TOOL_SAFETY, _call("hubspot", "delete_deal"), attended=False)
     assert (verdict.outcome, verdict.reason) == ("allow", "disabled")
