@@ -15,7 +15,7 @@ and its call is refused as not set up: a worker can't judge that setup, and the 
 settings, so that catalogue, stay fixed while it runs. So does a tool whose feature does not
 exist in the caller's workspace (`in_workspace`). Where pages are absent or not set up, or off
 for any other caller, the watch tools are listed without their page source and words
-(`without_pages`).
+(`without_pages`), and off Discord not at all.
 """
 
 from __future__ import annotations
@@ -314,7 +314,9 @@ async def _refusal_for(
     runtime: McpRuntime, auth: AuthIdentity, tool: str, origin_context_id: object
 ) -> tuple[str, str] | None:
     """Why `tool`'s capability refuses it at the caller's place, with the audit reason."""
-    if tool in WATCH_TOOLS and _watchless(runtime.settings, auth):
+    # Off Discord the watch tools exist only where pages are on, as before pages.
+    watch = tool in WATCH_TOOLS and auth.platform != "discord"
+    if watch and _pageless(runtime.settings, auth.tenant_id):
         return absent_refusal(tool), UNSET_REASON
     key = server_gate_key(tool)
     if key is None:
@@ -323,20 +325,19 @@ async def _refusal_for(
         return absent_refusal(tool), UNSET_REASON
     if not server_setup_met(FEATURES[key], runtime.settings):
         return _unset_refusal(tool, key), UNSET_REASON
+    keys = (key, "artifacts") if watch else (key,)
     try:
         places = await caller_places(runtime, auth, origin_context_id)
         found = [
-            (
-                await resolve_features(
-                    runtime.session_factory, runtime.settings, place, keys=(key,)
-                )
-            ).get(key)
+            await resolve_features(runtime.session_factory, runtime.settings, place, keys=keys)
             for place in places
         ]
     except Exception:  # named boundary: an unreadable feature refuses the call
         log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
         return _UNREADABLE, DENIAL_REASON
-    if any(hides_tools(feature) for feature in found):
+    if watch and any(hides_tools(place.get("artifacts")) for place in found):
+        return absent_refusal(tool), DENIAL_REASON
+    if any(hides_tools(place.get(key)) for place in found):
         return _refusal(tool, key), DENIAL_REASON
     return None
 
@@ -437,9 +438,14 @@ class CapabilityGateMiddleware(Middleware):
         except Exception:  # named boundary: the list stays whole; every call is still checked
             log.warning("capability_gate.list_read_failed", exc_info=True)
             found = []
-        # Where pages are absent or off, the watch tools keep their names but never name pages.
+        # Where pages are absent or off, the watch tools never name pages, and off Discord
+        # they are gone, as without pages.
         if pageless or any(hides_tools(place.get("artifacts")) for place in found):
-            tools = [without_pages(t) for t in tools]
+            tools = [
+                without_pages(t)
+                for t in tools
+                if auth.platform == "discord" or t.name not in WATCH_TOOLS
+            ]
         if not found:
             return tools
         off = gated_tools(
