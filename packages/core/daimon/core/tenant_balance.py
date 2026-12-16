@@ -54,7 +54,10 @@ async def is_over_balance(
         balance = await tenant_ledger.get_balance(session, tenant_id=tenant_id)
     depleted = balance <= Decimal("0")
     if tenant is not None and tenant.funding_mode == "operator_funded":
-        if depleted:
+        from daimon.core.evals.eval_tenant import EVAL_TENANT_ID  # it imports the stores
+
+        # The eval tenant's spend is billed to workspaces as it lands: its dips are no alarm.
+        if depleted and tenant_id != EVAL_TENANT_ID:
             structlog.get_logger(__name__).warning(
                 "billing.operator_funded_balance_alert",
                 tenant_id=str(tenant_id),

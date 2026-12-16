@@ -37,6 +37,7 @@ Capability = Literal[
     "people.manage",
     "audit.view",
     "workspace.manage",
+    "evals.use",
 ]
 
 _ALL: tuple[Capability, ...] = (
@@ -59,6 +60,7 @@ _ALL: tuple[Capability, ...] = (
     "people.manage",
     "audit.view",
     "workspace.manage",
+    "evals.use",
 )
 _BY_ROLE: dict[Role, frozenset[Capability]] = {
     "owner": frozenset(_ALL),
@@ -76,6 +78,7 @@ _BY_ROLE: dict[Role, frozenset[Capability]] = {
             "workflows.view",
             "workflows.run",
             "credits.view_own",
+            "evals.use",
         }
     ),
     "visitor": frozenset({"chat.use", "credits.view_own"}),
@@ -101,15 +104,38 @@ _MODULE_OF: dict[Capability, WebModuleKey] = {
     "people.manage": "admin",
     "audit.view": "admin",
     "workspace.manage": "admin",
+    "evals.use": "evals",
 }
 _MODULES_BY_ROLE: dict[Role, frozenset[WebModuleKey]] = {
     "owner": frozenset(
-        {"chat", "agents", "channels", "routines", "workflows", "credits", "integrations", "admin"}
+        {
+            "chat",
+            "agents",
+            "channels",
+            "routines",
+            "workflows",
+            "evals",
+            "credits",
+            "integrations",
+            "admin",
+        }
     ),
     "admin": frozenset(
-        {"chat", "agents", "channels", "routines", "workflows", "credits", "integrations", "admin"}
+        {
+            "chat",
+            "agents",
+            "channels",
+            "routines",
+            "workflows",
+            "evals",
+            "credits",
+            "integrations",
+            "admin",
+        }
     ),
-    "member": frozenset({"chat", "agents", "channels", "routines", "workflows", "credits"}),
+    "member": frozenset(
+        {"chat", "agents", "channels", "routines", "workflows", "evals", "credits"}
+    ),
     "visitor": frozenset({"chat"}),
 }
 _MODULE_ORDER: tuple[WebModuleKey, ...] = (
@@ -118,6 +144,7 @@ _MODULE_ORDER: tuple[WebModuleKey, ...] = (
     "channels",
     "routines",
     "workflows",
+    "evals",
     "credits",
     "integrations",
     "admin",
