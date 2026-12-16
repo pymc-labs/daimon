@@ -279,7 +279,7 @@
    "exempt": "evals are web-only for now"
   },
   "POST /api/evals/comments": {
-   "tool": "eval_comment_add"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/queues": {
    "exempt": "review queue setup is done by a person in the web app or the CLI"
@@ -294,10 +294,10 @@
    "tool": "eval_run_cancel"
   },
   "POST /api/evals/runs/{run_id}/judge": {
-   "tool": "eval_judge_run"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/scores": {
-   "tool": "eval_review_submit"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/suites": {
    "exempt": "evals are web-only for now"

@@ -3325,22 +3325,6 @@ class EvalsSettings(BaseModel):
             "provider with an arm it judges. Empty: judging names its models."
         ),
     )
-    admin_approval_usd: float = Field(
-        default=25.0,
-        gt=0,
-        description=(
-            "An eval run's spend cap above this, in USD, waits for the operator to approve it "
-            "(`daimon evals runs approve`)."
-        ),
-    )
-    workspace_cap_usd: float = Field(
-        default=100.0,
-        gt=0,
-        description=(
-            "What one workspace's open eval runs may be capped at together, in USD; a run "
-            "past it waits for the operator to approve it."
-        ),
-    )
     worker_concurrency: int = Field(
         default=2, ge=1, le=32, description="Eval items one eval worker runs at once."
     )

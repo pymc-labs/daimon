@@ -30,7 +30,7 @@ from daimon.core.evals.format import (
     to_document,
 )
 from daimon.core.evals.scoring.checks import check_item
-from daimon.core.evals.scoring.client import JudgeUnavailable
+from daimon.core.evals.scoring.client import JudgeUnavailable, MeteredJudgeClient
 from daimon.core.evals.scoring.judges import (
     JudgeBatch,
     JudgeClient,
@@ -44,6 +44,7 @@ from daimon.core.evals.scoring.judges import (
 from daimon.core.evals.scoring.summary import RunSummary, summarize
 from daimon.core.evals.service import EvalForbidden, EvalRefused, EvalService, with_transcript
 from daimon.core.evals.spend import add_judge_approval, add_spend
+from daimon.core.spend_gate import AFTER_QUEUE_CHECKS, SpendRequest, spend_gate_in_new_session
 from daimon.core.stores import evals as store
 from mux.contracts.config import DEFAULT_BACKEND
 from pydantic import BaseModel, ConfigDict, Field
@@ -63,16 +64,11 @@ class JudgeRequest(_Out):
     batch: bool = False
     """Send the calls through the provider's batch API at its discount, when it has one."""
     approve_cap_usd: float | None = Field(default=None, gt=0)
-    """Set: the person approves the estimate and this spending ceiling, and judging runs."""
-
-
-class JudgeEstimate(Estimate):
-    admin_approval_usd: float
-    """Ceilings above this need an admin to approve them."""
+    """Set: judging runs, and spends at most this many USD of the workspace's credits."""
 
 
 class JudgeOutcome(_Out):
-    estimate: JudgeEstimate
+    estimate: Estimate
     ran: bool
     scores: int = 0
     spent_usd: float = 0.0
@@ -233,10 +229,19 @@ class ScoringService:
             data = await self._evals.blob_bytes(actor.tenant_id, ref.sha256)
             return None if data is None else data.decode("utf-8", errors="replace")
 
+        markup = self._settings.billing.markup
+        client = MeteredJudgeClient(
+            self._client or _NoClient(),  # pyright: ignore[reportArgumentType]
+            self._sessions,
+            tenant_id=actor.tenant_id,
+            user_id=None if actor.operator else actor.key,
+            markup=markup,
+        )
         return JudgeDeps(
-            client=self._client or _NoClient(),  # pyright: ignore[reportArgumentType]
+            client=client,
             load_text=load_text,
             tenant_id=str(actor.tenant_id),
+            markup=float(markup),
             batch=self._batch if request.batch else None,
             now=self._clock,
         )
@@ -244,29 +249,39 @@ class ScoringService:
     async def judge(self, actor: Subject, run_id: str, request: JudgeRequest) -> JudgeOutcome:
         """Estimate judging a run; with `approve_cap_usd`, run it and keep the scores.
 
-        Editors only; a ceiling above the admin limit needs an admin. Judging never runs
-        without an approved ceiling and never spends past it. The scores made, the spend and
-        the approval are kept even when some calls fail; judging again replaces this judge's
-        scores, and drops the votes of models no longer on its panel.
+        Editors only. Judging is paid from the workspace's credits, under the person who
+        starts it, and never runs without a ceiling or spends past it. Amounts are in billed
+        USD. The scores made, the spend and the ceiling are kept even when some calls fail;
+        judging again replaces this judge's scores, and drops the votes of models no longer
+        on its panel.
         """
         await self._evals.check_on(actor)
         cap = request.approve_cap_usd
-        limit = self._settings.evals.admin_approval_usd
-        if cap is not None and cap > limit and not actor.is_admin:
-            raise EvalForbidden(
-                f"Ceilings above ${limit:g} need an admin. Ask an admin or an owner."
-            )
         found = await self._load(actor, run_id, "edit")
         config = self._config(request, found.run)
+        if cap is not None:
+            block = await spend_gate_in_new_session(
+                self._sessions,
+                request=SpendRequest(
+                    tenant_id=actor.tenant_id,
+                    platform_user_id=None if actor.operator else actor.key,
+                    platform=actor.platform,
+                    channel_id=None,
+                    agent_id=None,
+                ),
+                markup=self._settings.billing.markup,
+                checks=AFTER_QUEUE_CHECKS,
+            )
+            if block is not None:
+                raise EvalRefused("Judging is paused: the balance or allowance is used up.")
         deps = self._deps(actor, request)
         cases = {c.id: c for c in found.cases}
         aliases: list[ToolAlias] = (found.suite.tool_aliases or []) if found.suite else []
         items = [i for i in found.items if i.status == "done"]
         try:
             planned = await plan_calls(deps, found.run, config, items, cases, aliases)
-            guess = JudgeEstimate(
-                **dict(estimate(planned, batch=deps.batch is not None, at=self._clock())),
-                admin_approval_usd=limit,
+            guess = estimate(
+                planned, batch=deps.batch is not None, at=self._clock(), markup=deps.markup
             )
             if cap is None:
                 return JudgeOutcome(estimate=guess, ran=False)
