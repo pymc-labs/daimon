@@ -16,7 +16,7 @@ import { api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { usd } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { E, isLive, useCases, useIsAdmin, useRole, useRun, useRunItems, useSummary } from "./api"
+import { E, isLive, useCases, useRole, useRun, useRunItems, useSummary } from "./api"
 import { ApproveBar, EstimateView } from "./Approve"
 import { canEdit, isBlindRun, RunPill } from "./bits"
 import { Summary } from "./Summary"
@@ -49,10 +49,9 @@ function Grid({ run, items }: { run: RunDoc; items: RunItemSummary[] }) {
   )
 }
 
-/** Estimate one judge over a finished run, then run it under a spend ceiling. Ceilings above the admin limit are refused by the server, which says who to ask. */
+/** Estimate one judge over a finished run, then run it under a spend ceiling. The server refuses a ceiling the workspace can't cover. */
 function Judge({ run, open, onOpenChange }: { run: RunDoc; open: boolean; onOpenChange: (o: boolean) => void }) {
   const qc = useQueryClient()
-  const admin = useIsAdmin()
   const judges = run.judges ?? []
   const [id, setId] = useState(judges[0]?.id ?? "")
   const judge = judges.find((j) => j.id === id)
@@ -78,7 +77,7 @@ function Judge({ run, open, onOpenChange }: { run: RunDoc; open: boolean; onOpen
         {(ask.error ?? go.error) && <p role="alert" className="text-sm text-destructive">{(ask.error ?? go.error)!.message}</p>}
         <DialogFooter className="sm:justify-end">
           {done ? <Button onClick={() => onOpenChange(false)}>Done</Button>
-            : outcome ? <ApproveBar estimate={outcome.estimate} label="Approve and judge" limit={outcome.estimate.admin_approval_usd} admin={admin} pending={go.isPending} onApprove={(c) => go.mutate(c)} />
+            : outcome ? <ApproveBar estimate={outcome.estimate} label="Approve and judge" pending={go.isPending} onApprove={(c) => go.mutate(c)} />
             : <Button disabled={ask.isPending || !judge} onClick={() => ask.mutate()}>Estimate</Button>}
         </DialogFooter>
       </DialogContent>
@@ -123,7 +122,6 @@ export function Run() {
   const doc = run.data
   const r = doc && !isBlindRun(doc) ? doc : undefined
   const role = useRole(doc?.suite.id ?? "")
-  const admin = useIsAdmin()
   const live = isLive(r)
   const items = useRunItems(id, live)
   const finished = !!r && ["done", "partial", "cancelled", "failed"].includes(r.status)
@@ -132,11 +130,10 @@ export function Run() {
   const [queueing, setQueueing] = useState(false)
   const refresh = () => qc.invalidateQueries({ queryKey: ["evals"] })
   const cancel = useMutation({ mutationFn: () => api.post(`${E}/runs/${id}/cancel`), onSuccess: refresh })
-  const approve = useMutation({ mutationFn: (cap: number) => api.post(`${E}/approvals/${id}`, { cap_usd: cap }), onSuccess: refresh })
   const list = items.data ?? []
   const done = list.filter((i) => !["pending", "running"].includes(i.status)).length
   const spend = r?.spend?.total_usd ?? 0
-  const cap = r?.approval?.cap_usd, asked = r?.ext?.["daimon.requested_cap_usd"]
+  const cap = r?.approval?.cap_usd
   const editor = canEdit(role)
   if (doc && !r) return <Page crumbs={[{ label: "Evals", to: "/evals" }, { label: "Review" }]}><div className="py-16 text-center text-sm text-muted-foreground">Reviewers open their work from Evals.<br /><Link className="text-link hover:underline" to="/evals">Back to evals</Link></div></Page>
   return (
@@ -158,22 +155,9 @@ export function Run() {
               { label: "Status", value: <RunPill status={r.status} /> },
               { label: "Items", value: list.length ? `${done} of ${list.length}` : "–" },
               { label: "Spend", value: cap ? `${usd(spend)} of ${usd(cap)}` : usd(spend) },
-              ...(asked && !cap ? [{ label: "Cap", value: usd(asked) }] : []),
               { label: "Repeats", value: r.repeats },
             ]} />
             {cap && <div className="-mt-5 h-1.5 overflow-hidden rounded-full bg-muted" role="progressbar" aria-label="Spend against cap" aria-valuenow={spend} aria-valuemax={cap}><div className={cn("h-full", spend / cap > 0.9 ? "bg-warning" : "bg-teal")} style={{ width: `${Math.min(100, (spend / cap) * 100)}%` }} /></div>}
-            {r.status === "estimated" && r.estimate && (
-              <section className="space-y-3">
-                <h2 className="text-sm font-medium">Estimate</h2>
-                <EstimateView estimate={r.estimate} arms={r.arms} />
-                {admin && (
-                  <>
-                    {approve.error && <p role="alert" className="text-right text-sm text-destructive">{approve.error.message}</p>}
-                    <ApproveBar estimate={r.estimate} initial={asked} pending={approve.isPending} onApprove={(c) => approve.mutate(c)} />
-                  </>
-                )}
-              </section>
-            )}
             {list.length > 0 && <section><h2 className="mb-2 text-sm font-medium">Progress</h2><Grid run={r} items={list} /></section>}
             {summary.data && <section><h2 className="mb-3 text-sm font-medium">Summary</h2><Summary s={summary.data} arms={r.arms} /></section>}
           </div>

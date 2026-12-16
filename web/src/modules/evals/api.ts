@@ -14,7 +14,7 @@ export const isLive = (r?: Run | BlindRun) => !!r && LIVE.includes(r.status)
 export const useSuites = () => useQuery({ queryKey: ["evals", "suites"], queryFn: () => api.get<SuiteSummary[]>(`${E}/suites`) })
 /** The caller's role on a suite; the least until the list has loaded. */
 export const useRole = (suite: string): SuiteRole => useSuites().data?.find((s) => s.id === suite)?.role ?? "viewer"
-/** Owners and admins of the workspace: who may approve spend above the limit and see identities. */
+/** Owners and admins of the workspace: who see identities. */
 export const useIsAdmin = () => { const role = useMe().data?.role; return role === "owner" || role === "admin" }
 export const useSuite = (id: string, version?: number) =>
   useQuery({ queryKey: ["evals", "suite", id, version ?? "current"], queryFn: () => api.get<Suite>(`${E}/suites/${id}${qs({ version })}`) })
