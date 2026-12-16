@@ -32,4 +32,9 @@ export const pendingOf = (wf: string): PublishRequest | null => {
   const r = load().find((x) => x.workflow.id === wf && x.status === "pending")
   return r ? strip(r) : null
 }
+/** The newest request once decided, as the API's `decided_request` (a later publish is not tracked here). */
+export const decidedOf = (wf: string): PublishRequest | null => {
+  const r = load().find((x) => x.workflow.id === wf)
+  return r && r.status !== "pending" ? strip(r) : null
+}
 export const publicRequest = strip

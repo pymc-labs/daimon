@@ -140,6 +140,28 @@ async def get_user_names(
     return {user_id: KnownName(display, handle) for user_id, display, handle in rows.all()}
 
 
+async def account_names(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, str]:
+    """The name chat shows for each account that has one stored, by account."""
+    if not account_ids:
+        return {}
+    rows = await session.execute(
+        select(PlatformPrincipal.account_id, PlatformUserName.display_name, PlatformUserName.handle)
+        .join(
+            PlatformUserName,
+            (PlatformUserName.tenant_id == PlatformPrincipal.tenant_id)
+            & (PlatformUserName.platform == PlatformPrincipal.platform)
+            & (PlatformUserName.platform_user_id == PlatformPrincipal.external_id),
+        )
+        .where(
+            PlatformPrincipal.tenant_id == tenant_id,
+            PlatformPrincipal.account_id.in_(list(account_ids)),
+        )
+    )
+    return {account: name for account, display, handle in rows if (name := display or handle)}
+
+
 async def search_user_names(
     session: AsyncSession,
     *,

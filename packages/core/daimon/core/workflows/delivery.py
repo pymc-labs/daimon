@@ -6,7 +6,8 @@ one `post` as it runs (`queue_deliver`). A live run that fails or times out queu
 `queue_post`. A Finish or post speaks for the run-as person, a notice for the owner.
 
 A templated `to`, `also` or `mention` must land in the spec's `destinations`, a thread
-under a listed channel, the run's origin or a thread this run's posts opened; anything else
+under a listed channel, the run's origin or a thread this run's posts opened. A templated
+`to` or `also` may also DM a person this run's asks DMed, who it reaches already; anything else
 is refused `not_a_destination` (at queue time, or at post time where only the platform knows
 a thread's parent). Literal ids were approved at publish. At post time the
 rules of a routine's result apply (`clear_post`, then `post_refusal` once the adapter has
@@ -74,6 +75,7 @@ from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.web_links import WebAt
+from daimon.core.workflows import people
 from daimon.core.workflows.engine import (
     STEP_WARNING,
     Event,
@@ -182,6 +184,8 @@ class Reach:
     origin: Mapping[str, Any] | None = None
     #: Threads this run's own posts opened.
     opened: frozenset[str] = frozenset()
+    #: `person:<account id>` of each person this run's asks DMed.
+    asked: frozenset[str] = frozenset()
 
 
 def origin_target(
@@ -241,7 +245,7 @@ def address(
         return origin_target(reach.origin, home=home, title=title)
     if value.startswith("person:"):
         target = dm_target(value.removeprefix("person:"), home=home)
-        listed = not templated or value in reach.destinations
+        listed = not templated or value in reach.destinations or value in reach.asked
         return target if listed else target | {"refused": NOT_A_DESTINATION}
     target = _titled(target_for(value, home=home, mode=mode, run_as=run_as, owner=owner), title)
     if not templated or value in _KEYWORDS or value in reach.destinations:
@@ -337,6 +341,7 @@ async def queue_deliver(
         tuple(spec.destinations or ()),
         run.origin,
         frozenset(await workflow_deliveries.opened_threads(session, run.id)),
+        frozenset(f"person:{a}" for a in await workflow_waits.dm_addressee_ids(session, run.id)),
     )
 
     def rendered(template: str) -> list[str]:
@@ -351,30 +356,53 @@ async def queue_deliver(
         cuts.append(_cut(run, "title", len(asked), TITLE_CAP))
     to = " ".join(rendered(deliver.to))
     common: dict[str, Any] = {"home": home, "mode": run.mode, "run_as": run.run_as_account_id}
+    also: list[dict[str, Any]] = []
+    mention: list[str] = []
+    live = run.mode == "live"
+    named = [(raw, rendered(raw)) for raw in deliver.also or []] if live else []
+    tagged = [(raw, rendered(raw)) for raw in deliver.mention or []] if live else []
+    person_to = [to] if live and to.startswith("person:") else []
+    chat = [
+        v
+        for v in [*person_to, *reach.destinations, *(v for _, vs in named + tagged for v in vs)]
+        if live and people.chat_user(v)
+    ]
+    found = await people.resolve(session, run.tenant_id, chat)
+    dropped = [people.unlinked(v) for v in dict.fromkeys(chat) if v not in found]
+
+    def linked(values: list[str]) -> list[str]:
+        """A chat user id as its account (`person:<id>`); one linked to no one is left out."""
+        return [
+            f"person:{found[v]}" if v in found else v
+            for v in values
+            if not people.chat_user(v) or v in found
+        ]
+
+    if live:
+        reach = replace(reach, destinations=tuple(linked(list(reach.destinations))))
+    # `to` names a person as `also` does; one linked to no one finds no one to send to.
     target = address(
-        to,
+        f"person:{found[to]}" if to in found else to,
         templated=bool(expressions_in(deliver.to)),
         owner=owner,
         reach=reach,
         title=title,
         **common,
     )
-    also: list[dict[str, Any]] = []
-    mention: list[str] = []
-    if run.mode == "live":
-        for raw in deliver.also or []:
-            for value in rendered(raw):
+    if live:
+        for raw, values in named:
+            for value in linked(values):
                 person = {"owner": owner, "run_as": run.run_as_account_id}.get(value, value)
                 to_person = value if value.startswith("person:") else f"person:{person}"
                 templated = bool(expressions_in(raw)) and value not in ("owner", "run_as")
                 also.append(
                     address(to_person, templated=templated, owner=owner, reach=reach, **common)
                 )
-        for raw in deliver.mention or []:
-            values = rendered(raw)
-            if expressions_in(raw) and any(v not in reach.destinations for v in values):
+        for raw, values in tagged:
+            kept = linked(values)
+            if expressions_in(raw) and any(v not in reach.destinations for v in kept):
                 target = target | {"refused": NOT_A_DESTINATION}
-            mention += values
+            mention += kept
     cuts += [
         _cut(run, "also", len(also), ALSO_CAP),
         _cut(run, "mentions", len(mention), MENTION_CAP),
@@ -407,6 +435,8 @@ async def queue_deliver(
         | ({"step": step_key} if step_key else {}),
     )
     warned = [Event(STEP_WARNING, None, {"warning": "post_cut", "message": c}) for c in cuts if c]
+    if left_out := people.dropped_warning(dropped):
+        warned.append(Event(STEP_WARNING, None, left_out))
     return post_id, [*events, *warned]
 
 
@@ -1052,9 +1082,9 @@ async def post_refusal(
         category_id=category_id,
     ):
         return refusal
-    call = ReachTally(
-        places=frozenset() if post.home else frozenset({place_id}), people=frozenset(mentioned)
-    )
+    # An ask tags only the people its wait asks, whom the published spec names (`asks.queue`).
+    tagged = frozenset[str]() if post.row.kind == "ask" else frozenset(mentioned)
+    call = ReachTally(places=frozenset() if post.home else frozenset({place_id}), people=tagged)
     verdict = check_reach(
         plan=ReachPlan(), so_far=ReachTally(), call=call, limits=limits, approved=None
     )
@@ -1203,7 +1233,9 @@ async def post_text(
     workflow."""
     words = "\n\n".join(p for p in (str(post.row.payload.get("text") or ""), *lines) if p)
     if tags := await _mention_tags(sm, post.row, platform):
-        words = f"{tags} {words}"
+        # An ask's words open with its `## title`, which must start a line.
+        gap = "\n" if post.row.kind == "ask" else " "
+        words = f"{tags}{gap}{words}"
     text = await untag_opted_out(sm, tenant_id=post.row.tenant_id, platform=platform, text=words)
     if post.link is not None:
         text = f"{text}\n\n{post.link}"

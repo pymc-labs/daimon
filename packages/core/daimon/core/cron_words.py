@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final, Literal
+from zoneinfo import ZoneInfo
 
-__all__ = ["routine_phrase", "schedule_words"]
+__all__ = ["once_words", "routine_phrase", "schedule_words"]
 
 _DAY_NAMES: Final[tuple[str, ...]] = (
     "Sunday",
@@ -99,6 +101,12 @@ def schedule_words(cron_expr: str, timezone: str) -> str:
     if simple.kind == "weekdays":
         return f"weekdays at {simple.time} {timezone}"
     return f"every {simple.day} at {simple.time} {timezone}"
+
+
+def once_words(at: datetime, timezone: str) -> str:
+    """A one-time schedule as "once on Monday 5 January at 09:00 UTC", read in `timezone`."""
+    local = at.astimezone(ZoneInfo(timezone))
+    return f"once on {local:%A} {local.day} {local:%B} at {local:%H:%M} {timezone}"
 
 
 def routine_phrase(cron_expr: str, timezone: str) -> str:

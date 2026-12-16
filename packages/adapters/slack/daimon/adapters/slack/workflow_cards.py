@@ -11,10 +11,12 @@ import json
 import uuid
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import structlog
+from daimon.adapters.slack.admin import resolve_admin_status
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.web_button import web_links_at
@@ -82,8 +84,11 @@ def _card_fields(card: PostedCard) -> dict[str, Any]:
     return {"text": card_notification_text(card), "blocks": build_card_blocks(card)}
 
 
-def form_view(form: RunForm, channel: str, thread: str | None) -> dict[str, Any]:
-    """The run form as a modal; the submit names the form and where to post the run card."""
+def form_view(
+    form: RunForm, channel: str, thread: str | None, message: str | None = None
+) -> dict[str, Any]:
+    """The run form, or Decline's comment box, as a modal; the submit names the form, where
+    to post the run card and the pressed card (`message`)."""
     blocks: list[dict[str, Any]] = []
     for field in form.fields:
         element: dict[str, Any] = {
@@ -109,13 +114,13 @@ def form_view(form: RunForm, channel: str, thread: str | None) -> dict[str, Any]
                 "element": element,
             }
         )
-    meta = {"form": form.submit_id, "channel": channel, "thread": thread}
+    meta = {"form": form.submit_id, "channel": channel, "thread": thread, "message": message}
     return {
         "type": "modal",
         "callback_id": FORM_CALLBACK_ID,
         "private_metadata": json.dumps(meta),
         "title": {"type": "plain_text", "text": form.title[:24]},
-        "submit": {"type": "plain_text", "text": "Run"},
+        "submit": {"type": "plain_text", "text": form.action},
         "close": {"type": "plain_text", "text": "Cancel"},
         "blocks": blocks,
     }
@@ -185,12 +190,16 @@ async def handle_workflow_click(runtime: SlackRuntime, payload: dict[str, Any]) 
     if client is None or not channel:
         return
     chat = _Chat(client, channel, user, thread)
+    # Approving a publish request reads the admin standing now, as a GitHub request's review.
+    # Decline only opens its comment box, so nothing slow comes before the form (3 seconds).
+    live = chat_cards.decides(action_id, comment=None)
     presser = Presser(
         derive_tenant_uuid(platform="slack", workspace_id=team),
         "slack",
         user,
         channel_id=channel,
         thread_id=thread,
+        admin=await resolve_admin_status(client, user_id=user, host_team_id=team) if live else None,
     )
     response_url = str(payload.get("response_url") or "")
 
@@ -222,7 +231,7 @@ async def handle_workflow_click(runtime: SlackRuntime, payload: dict[str, Any]) 
         if pressed.form is not None:
             await client.views_open(  # pyright: ignore[reportUnknownMemberType]
                 trigger_id=str(payload.get("trigger_id") or ""),
-                view=form_view(pressed.form, channel, thread),
+                view=form_view(pressed.form, channel, thread, message_ts),
             )
         elif pressed.card is not None:
             await show(pressed.card)
@@ -252,7 +261,8 @@ async def handle_workflow_click(runtime: SlackRuntime, payload: dict[str, Any]) 
 def submit_job(
     runtime: SlackRuntime, payload: dict[str, Any]
 ) -> Callable[[], Coroutine[Any, Any, None]]:
-    """The run form's submit, after the ack closed the modal: post a run card and start it."""
+    """The run form's submit, after the ack closed the modal: post a run card and start it.
+    Decline's comment box declines the request with what was typed and edits its card."""
 
     async def job() -> None:
         team = str(obj(payload.get("team")).get("id") or "")
@@ -267,6 +277,7 @@ def submit_job(
         if client is None or not meta.get("channel"):
             return
         chat = _Chat(client, str(meta["channel"]), user, meta.get("thread"))
+        form_id = str(meta.get("form") or "")
         presser = Presser(
             derive_tenant_uuid(platform="slack", workspace_id=team),
             "slack",
@@ -274,11 +285,34 @@ def submit_job(
             channel_id=str(meta["channel"]),
             thread_id=meta.get("thread"),
         )
+        # Decline's comment box decides with what was typed, reading admin standing now.
+        if chat_cards.decides(form_id):
+            place = ChatPlace("slack", chat.channel, str(meta.get("message") or ""), chat.thread)
+            try:
+                admin = await resolve_admin_status(client, user_id=user, host_team_id=team)
+                pressed = await chat_cards.press(
+                    runtime.sessionmaker,
+                    runtime.settings,
+                    presser=replace(presser, admin=admin),
+                    custom_id=form_id,
+                    place=place,
+                    links=web_at(runtime),
+                    comment=raw.get(chat_cards.COMMENT_KEY, ""),
+                )
+                if pressed.card is not None:
+                    await chat.edit(place, pressed.card)
+                else:
+                    await chat.say(pressed.say or chat_cards.UNAVAILABLE, pressed.link)
+            except Exception:
+                # Boundary: the modal is closed, so a failed decision must still answer.
+                log.exception("workflow_card.press_failed", action_id=form_id)
+                await chat.say(chat_cards.UNAVAILABLE)
+            return
         submitted = await chat_cards.submit_form(
             runtime.sessionmaker,
             runtime.settings,
             presser=presser,
-            form_id=str(meta.get("form") or ""),
+            form_id=form_id,
             raw=raw,
             limit=FORM_LIMIT,
             client=runtime.anthropic,
@@ -321,26 +355,38 @@ async def handle_workflows_command(runtime: SlackRuntime, payload: dict[str, Any
     )
 
 
+async def _client_of(runtime: SlackRuntime, tenant_id: uuid.UUID) -> AsyncWebClient | None:
+    async with runtime.sessionmaker() as session:
+        tenant = await get_tenant(session, tenant_id)
+    return None if tenant is None else await resolve_web_client(runtime, team_id=tenant.external_id)
+
+
 def card_editor(runtime: SlackRuntime) -> chat_cards.CardEditor:
-    """The run card follower's editor: the run's workspace client, then `chat.update`."""
+    """The card follower's editor: the workspace client, then `chat.update`."""
 
     async def edit(tenant_id: uuid.UUID, place: ChatPlace, card: PostedCard) -> None:
-        async with runtime.sessionmaker() as session:
-            tenant = await get_tenant(session, tenant_id)
-        client = (
-            None
-            if tenant is None
-            else await resolve_web_client(runtime, team_id=tenant.external_id)
-        )
-        if client is not None:
+        if (client := await _client_of(runtime, tenant_id)) is not None:
             await _Chat(client, place.channel_id, "", None).edit(place, card)
 
     return edit
 
 
+def card_sender(runtime: SlackRuntime) -> chat_cards.CardSender:
+    """A publish request card to one admin, in their direct message with the app."""
+
+    async def send(tenant_id: uuid.UUID, user: str, card: PostedCard) -> ChatPlace | None:
+        if (client := await _client_of(runtime, tenant_id)) is None:
+            return None
+        sent = await client.chat_postMessage(channel=user, **_card_fields(card))  # pyright: ignore[reportUnknownMemberType]
+        return ChatPlace("slack", str(sent.get("channel")), str(sent.get("ts")))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+
+    return send
+
+
 __all__ = [
     "FORM_CALLBACK_ID",
     "card_editor",
+    "card_sender",
     "card_text",
     "handle_workflow_click",
     "handle_workflows_command",
