@@ -1944,6 +1944,39 @@ class CollectionRule(BaseModel):
     write: Literal["all", "own", "none"] = "all"
 
 
+class LockReader(BaseModel):
+    """A locked page's reader: their Google sign-in opens it, their Discord id names them in
+    chat, and `account_id` is that Discord id's account here."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    email: Annotated[str, Field(min_length=3)]
+    google_sub: Annotated[str, Field(min_length=1)]
+    discord_id: Annotated[str, Field(min_length=1)]
+    account_id: uuid.UUID
+
+
+class LockWriter(BaseModel):
+    """The one published workflow version whose live runs may query and write the page."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    workflow_id: uuid.UUID
+    version: int
+
+
+class PageLock(BaseModel):
+    """An operator's lock (`access.check_lock`): `version` is the HTML it
+    freezes, `until` when its writer stops."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    readers: tuple[LockReader, ...]
+    until: datetime
+    version: int
+    writer: LockWriter | None = None
+
+
 class ArtifactRow(BaseModel):
     """An artifact page. `link_secret` is the decrypted secret of a public page's link."""
 
@@ -1971,6 +2004,7 @@ class ArtifactRow(BaseModel):
     size_bytes: int
     data_revision: int
     collection_rules: dict[str, CollectionRule] = Field(default_factory=dict[str, CollectionRule])
+    lock: PageLock | None = None
     created_at: datetime
     updated_at: datetime
 

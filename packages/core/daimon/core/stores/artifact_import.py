@@ -5,7 +5,7 @@ rolls the whole run back for a dry run. A page that cannot be imported is refuse
 anything is written. A rerun finds the page by `imported_from` and replaces its settings,
 versions, data and imported watches in place, keeping its id and threads, but only while
 nothing changed it here since its import (`imported_state`): a rerun never reverts work
-done here.
+done here. An expired page comes in expired, so the purge takes it as it would here.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from daimon.core.artifact_pages.standing import visitor_accounts
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.stores import artifact_pages, watches, web_identities, web_people
-from daimon.core.stores.domain import WebPersonRow
+from daimon.core.stores.domain import LockReader, PageLock, WebPersonRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,7 +60,7 @@ class PageReport:
     """What importing one page did, or would do. Never holds HTML, data or secrets."""
 
     slug: str
-    action: Literal["create", "replace", "refused", "expired"]
+    action: Literal["create", "replace", "refused"]
     members: int = 0
     visitors: int = 0
     dropped: int = 0
@@ -102,8 +102,10 @@ def _problems(page: PageIn, limits: ArtifactPagesSettings) -> list[str]:
             continue
         seen.add((doc.collection, doc.doc_id))
         try:
+            if doc.collection == documents.NOTES_COLLECTION:
+                raise ArtifactError("invalid", "notes come in the page's `notes`")
             if doc.collection != _EVENTS:
-                documents.check_writable_collection(doc.collection)
+                documents.check_writable_collection(doc.collection, private=True)
             documents.check_collection(doc.collection)
             documents.check_doc_id(doc.doc_id)
             measured = documents.measure(doc.data, limits.document_bytes)
@@ -114,6 +116,12 @@ def _problems(page: PageIn, limits: ArtifactPagesSettings) -> list[str]:
             events, events_size = events + 1, events_size + measured
         else:
             count, size = count + 1, size + measured
+    for note in page.notes:
+        data = note.model_dump(mode="json", exclude={"for_"})
+        try:
+            count, size = count + 1, size + documents.measure(data, limits.document_bytes)
+        except ArtifactError as exc:
+            found.append(f"note for {note.for_.id}: {exc}")
     scale = page.data_scale
     if count > limits.documents * scale or size > limits.data_bytes * scale:
         found.append(f"the data ({count} documents, {size:,} bytes) is over this page's limits")
@@ -252,6 +260,7 @@ async def _state(session: AsyncSession, orm: Artifact) -> str:
         "people": [str(i) for i in orm.people],
         "editors": [str(i) for i in orm.editors],
         "link": None if orm.link_secret is None else orm.link_secret.hex(),
+        "lock": orm.lock,
         "expires_at": None if orm.expires_at is None else orm.expires_at.astimezone(UTC),
         "updated_at": orm.updated_at.astimezone(UTC),
         "sent": [events, None if last_event is None else last_event.astimezone(UTC)],
@@ -292,8 +301,6 @@ async def import_page(
     session: AsyncSession, page: PageIn, target: ImportTarget, *, now: datetime
 ) -> PageReport:
     """Create the page, or replace the one imported from the same address."""
-    if page.expires_at is not None and page.expires_at <= now:
-        return PageReport(page.slug, "expired")
     problems = _problems(page, target.limits)
     same, collisions = await _existing(session, target, page)
     problems += collisions
@@ -301,6 +308,9 @@ async def import_page(
         return PageReport(page.slug, "refused", problems=tuple(problems))
 
     warnings: list[str] = []
+    expires_at = page.lock.until if page.lock is not None else page.expires_at
+    if expires_at is not None and expires_at <= now:
+        warnings.append("expired: offline here, and purged 30 days after it expired")
     cache: dict[str, uuid.UUID] = {}
     tenant_id = target.tenant_id
     owner = await _account(session, cache, tenant_id, page.owner.discord_id)
@@ -362,7 +372,24 @@ async def import_page(
         "events": page.events,
         "data_scale": page.data_scale,
         "link_secret": secret,
-        "expires_at": page.expires_at,
+        "expires_at": expires_at,
+        "lock": None
+        if page.lock is None
+        else PageLock(
+            readers=tuple(
+                [
+                    LockReader(
+                        email=r.email.lower(),
+                        google_sub=r.google_sub,
+                        discord_id=r.discord_id,
+                        account_id=await _account(session, cache, tenant_id, r.discord_id),
+                    )
+                    for r in page.lock.readers
+                ]
+            ),
+            until=page.lock.until,
+            version=page.lock.version,
+        ).model_dump(mode="json"),
         "current_version": page.current_version,
         "size_bytes": len(current.html.encode()),
         "created_at": page.created_at,
@@ -425,6 +452,21 @@ async def import_page(
                 revision=1,
                 created_at=doc.created_at,
                 updated_at=doc.updated_at,
+            )
+        )
+    for note in page.notes:
+        data = note.model_dump(mode="json", exclude={"for_"})
+        session.add(
+            ArtifactDocument(
+                tenant_id=tenant_id,
+                artifact_id=orm.id,
+                collection=documents.NOTES_COLLECTION,
+                doc_id=str(await _account(session, cache, tenant_id, note.for_.id)),
+                data=data,
+                size_bytes=documents.measure(data, target.limits.document_bytes),
+                revision=1,
+                created_at=page.updated_at,
+                updated_at=page.updated_at,
             )
         )
     await session.flush()

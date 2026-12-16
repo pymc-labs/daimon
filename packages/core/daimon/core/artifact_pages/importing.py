@@ -14,6 +14,7 @@ from typing import Annotated, Final, Literal
 from urllib.parse import urlsplit
 
 from daimon.core.artifact_pages.content import ASSET_HOSTS, PLAYER_FRAMES
+from daimon.core.artifact_pages.documents import Note
 from daimon.core.artifact_pages.events import check_where
 from daimon.core.artifact_pages.model import MAX_TITLE, Limits
 from pydantic import (
@@ -28,6 +29,8 @@ from pydantic import (
 )
 
 _ID = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,20}$")]
+_EMAIL = Annotated[str, StringConstraints(max_length=254, pattern=r"^[^@\s]+@[^@\s]+$")]
+_SUB = Annotated[str, StringConstraints(min_length=1, max_length=255)]
 # The source system mints `token_urlsafe(24)`; a link is a URL's query, so nothing else.
 _LINK_SECRET: Final = re.compile(r"[A-Za-z0-9_-]{22,128}")
 _PAGE_FIELD = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
@@ -46,10 +49,8 @@ class PersonRef(BaseModel):
     model_config = _PAGE_FIELD
 
     discord_id: _ID | None = None
-    email: (
-        Annotated[str, StringConstraints(max_length=254, pattern=r"^[^@\s]+@[^@\s]+$")] | None
-    ) = None
-    google_sub: Annotated[str, StringConstraints(min_length=1, max_length=255)] | None = None
+    email: _EMAIL | None = None
+    google_sub: _SUB | None = None
 
     @model_validator(mode="after")
     def _one_kind(self) -> PersonRef:
@@ -109,6 +110,41 @@ class WatchIn(BaseModel):
         return self
 
 
+class LockReaderIn(BaseModel):
+    """A locked page's reader: the Google account that opens it, and who they are in chat."""
+
+    model_config = _PAGE_FIELD
+
+    email: _EMAIL
+    google_sub: _SUB
+    discord_id: _ID
+
+
+class LockIn(BaseModel):
+    """An operator's lock (`daimon artifacts lock`): `version` is the HTML it freezes."""
+
+    model_config = _PAGE_FIELD
+
+    readers: list[LockReaderIn] = Field(min_length=1)
+    until: AwareDatetime
+    version: int = Field(ge=1)
+
+
+class NoteFor(BaseModel):
+    model_config = _PAGE_FIELD
+
+    platform: Literal["discord"]
+    id: _ID
+
+
+class NoteIn(Note):
+    """Links the shell shows one chat member above the page (`_notes/<their account>`)."""
+
+    model_config = _PAGE_FIELD
+
+    for_: NoteFor = Field(alias="for")
+
+
 class PageIn(BaseModel):
     model_config = _PAGE_FIELD
 
@@ -135,9 +171,15 @@ class PageIn(BaseModel):
     versions: list[VersionIn] = Field(min_length=1)
     documents: list[DocumentIn] = Field(default_factory=list[DocumentIn])
     watches: list[WatchIn] = Field(default_factory=list[WatchIn])
+    lock: LockIn | None = None
+    notes: list[NoteIn] = Field(default_factory=list[NoteIn])
 
     @model_validator(mode="after")
     def _consistent(self) -> PageIn:
+        if len({n.for_.id for n in self.notes}) != len(self.notes):
+            raise ValueError("one note per person")
+        if self.lock is not None:
+            _check_lock(self, self.lock)
         numbers = [v.version for v in self.versions]
         if len(set(numbers)) != len(numbers) or self.current_version not in numbers:
             raise ValueError("versions must be distinct and include current_version")
@@ -150,6 +192,22 @@ class PageIn(BaseModel):
         ):
             raise ValueError("link_secret is 22-128 letters, digits, '-' or '_'")
         return self
+
+
+def _check_lock(page: PageIn, lock: LockIn) -> None:
+    """`access.check_lock` on the bundle's ids, before anything is written."""
+    ids = {r.discord_id for r in lock.readers}
+    emails = {r.email.lower() for r in lock.readers}
+    if len(ids) != len(lock.readers) or len(emails) != len(lock.readers):
+        raise ValueError("lock readers are distinct people with their own emails")
+    if page.access != "people" or lock.version != page.current_version:
+        raise ValueError("a lock is on a people page, at its current_version")
+    if page.expires_at not in (None, lock.until):
+        raise ValueError("a locked page expires at the lock's until")
+    if not {page.owner.discord_id, *(e.discord_id for e in page.editors)} <= ids:
+        raise ValueError("the owner and editors of a locked page are its readers")
+    if any(p.discord_id not in ids and (p.email or "").lower() not in emails for p in page.people):
+        raise ValueError("every person on a locked page is one of its readers")
 
 
 class Bundle(BaseModel):

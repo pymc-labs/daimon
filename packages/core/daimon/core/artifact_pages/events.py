@@ -28,7 +28,15 @@ MAX_WATCHES_PER_PAGE: Final = 5
 MAX_WHERE_KEYS: Final = 8
 MAX_WHERE_VALUES: Final = 20
 MAX_WHERE_TEXT: Final = 256
-EVENT_FIELDS: Final = ("event", "data", "by", "sender", "page_visible_outside_workspace", "at")
+EVENT_FIELDS: Final = (
+    "event",
+    "data",
+    "by",
+    "email",
+    "sender",
+    "page_visible_outside_workspace",
+    "at",
+)
 
 
 @dataclass(frozen=True)
@@ -49,15 +57,17 @@ def build_event(
     event_id: uuid.UUID,
     now: datetime,
     max_bytes: int,
+    email: str | None = None,
 ) -> PageEvent:
-    """`by` is the sender's name, None for an anonymous viewer; the saved event is at
-    most `max_bytes`."""
+    """`by` is the sender's name, None for an anonymous viewer, and `email` their sign-in's
+    address on a page that is not public; the saved event is at most `max_bytes`."""
     if EVENT_NAME.match(name) is None:
         raise ArtifactError("invalid", f"Invalid event name {name!r}: 1-64 of A-Z a-z 0-9 _ . : -.")
     document: dict[str, JsonValue] = {
         "event": name,
         "data": data,
         "by": by,
+        "email": email,
         "sender": sender,
         "page_visible_outside_workspace": visible_outside_workspace,
         "at": now.isoformat(),

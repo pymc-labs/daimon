@@ -6766,6 +6766,8 @@ class Artifact(Base):
     data_revision: Mapped[int] = mapped_column(BigInteger, server_default="0")
     # {collection: {"read": "all"|"own", "write": "all"|"own"|"none"}}, for the page API.
     collection_rules: Mapped[dict[str, Any]] = mapped_column(server_default=text("'{}'"))
+    # An operator's `PageLock`, else NULL (`daimon artifacts lock`).
+    lock: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNow]
 

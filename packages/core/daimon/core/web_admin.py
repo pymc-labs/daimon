@@ -7,6 +7,7 @@ carrying the HTTP status the web app answers with and the text both surfaces sho
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 import uuid
 from collections.abc import Mapping, Sequence
@@ -22,7 +23,15 @@ from daimon.core.config import WebSettings
 from daimon.core.errors import DaimonError
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.permissions import agent_permissions
-from daimon.core.stores import tenants, web_audit, web_invites, web_people, web_roles
+from daimon.core.stores import (
+    spend_allowances,
+    tenants,
+    web_audit,
+    web_identities,
+    web_invites,
+    web_people,
+    web_roles,
+)
 from daimon.core.stores import web_agent_grants as grants_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
 from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
@@ -35,11 +44,15 @@ from daimon.core.stores.domain import (
     WebPersonRow,
     WebPersonStatus,
 )
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.web_audit import INVITE_LABEL, PERSON_LABEL
 from daimon.core.web_roles_rules import ROLE_WORDS, Role, at_or_above, is_admin, role_of
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 SIGN_IN_LINK_TTL = timedelta(days=7)
+#: The provider a session opened by a link is recorded under.
+INVITE_PROVIDER = "invite"
+_EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 MAX_INVITE_AGENTS = 50
 MAX_ACCESS_GROUPS = 100
 MAX_INVITE_CREDIT_USD = 100_000
@@ -157,6 +170,108 @@ async def issue_link(
         created_by_account_id=created_by_account_id,
     )
     return row, token
+
+
+async def invite_workspace_name(db: AsyncSession, invite: WebInviteRow) -> str:
+    """A workspace has no name of its own on the web; its people carry the platform's."""
+    people = await web_people.list_people(db, tenant_id=invite.tenant_id)
+    return next((p.workspace_name for p in people if p.workspace_name), "Daimon")
+
+
+async def join_invite(db: AsyncSession, invite: WebInviteRow, now: datetime) -> WebPersonRow:
+    """The person an invite brings in: their own account, sign-in and allowance."""
+    person_id = uuid.uuid4()
+    principal = await get_or_create_platform_principal(
+        db, tenant_id=invite.tenant_id, platform="web", external_id=str(person_id)
+    )
+    person = await web_people.create_invited(
+        db,
+        person_id=person_id,
+        tenant_id=invite.tenant_id,
+        account_id=principal.account_id,
+        kind=invite.role,
+        display_name=invite.email.split("@")[0] or "Guest",
+        workspace_name=await invite_workspace_name(db, invite),
+        email=invite.email or None,
+        invite_id=invite.id,
+        invited_by_account_id=invite.created_by_account_id,
+    )
+    await web_identities.link_identity(
+        db,
+        tenant_id=invite.tenant_id,
+        person_id=person.id,
+        provider=INVITE_PROVIDER,
+        issuer="",
+        subject=str(invite.id),
+        label=invite.email,
+        groups=(),
+    )
+    if invite.credit_usd > 0:
+        await spend_allowances.create_allowance(
+            db,
+            tenant_id=invite.tenant_id,
+            subject_kind="invite",
+            subject_id=str(invite.id),
+            agent_id=None,
+            amount_usd=invite.credit_usd,
+            window="total" if invite.role == "visitor" else "month",
+            starts_at=now,
+            created_by_account_id=invite.created_by_account_id,
+        )
+    return person
+
+
+async def person_for_email(
+    db: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    address: str,
+    sharer: uuid.UUID,
+    per_day: int | None,
+    now: datetime,
+) -> tuple[WebPersonRow, bool]:
+    """The workspace's active person with this email, else a new visitor `sharer` invites to
+    a page, at most `per_day` a day (None: no cap); and whether they are new."""
+    address = address.strip().lower()
+    if not _EMAIL.fullmatch(address):
+        raise WebAdminError("Enter an email address.", status=422)
+    await web_invites.lock_visitor_invites_by(db, tenant_id=tenant_id, account_id=sharer)
+    found = [
+        p
+        for p in await web_people.list_people(db, tenant_id=tenant_id, search=address)
+        if (p.email or "").lower() == address
+    ]
+    if found:
+        if found[0].status != "active":
+            raise WebAdminError("This person can't be added.", status=422)
+        return found[0], False
+    if per_day is not None:
+        made = await web_invites.count_visitor_invites_by(
+            db, tenant_id=tenant_id, account_id=sharer, since=now - timedelta(days=1)
+        )
+        if made >= per_day:
+            raise WebAdminError("You've invited many people today. Try tomorrow.", status=429)
+    invite, token = await issue_link(
+        db,
+        tenant_id=tenant_id,
+        kind="invite",
+        expires_at=now + SIGN_IN_LINK_TTL,
+        email=address,
+        created_by_account_id=sharer,
+    )
+    claimed = await web_invites.claim_invite(db, token_sha256=token_sha256(token), now=now)
+    assert claimed is not None, "a link just made is open"
+    person = await join_invite(db, claimed, now)
+    await web_invites.set_accepted_by(db, invite_id=invite.id, person_id=person.id)
+    await audit(
+        db,
+        tenant_id=tenant_id,
+        actor_account_id=sharer,
+        action="Invited by email to a page",
+        target=person_target(person.id),
+        at=now,
+    )
+    return person, True
 
 
 # Invites

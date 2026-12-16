@@ -8,13 +8,18 @@ data, events, data scale and collection rules too: those decide what outsiders m
 A public page's viewers are anonymous, so it cannot take their data writes, cannot both
 read data and send events (an event could talk an agent into writing what the sender reads
 back), and cannot ask (no person to run the turn as).
+
+An operator's lock (`PageLock`, on a people page) holds the page for its named readers:
+no admin standing, no new version, transfer or link, and settings that only remove people
+or editors or bring the expiry closer. A viewer opens it signed in with Google as one of
+its readers. Tools reach it only as `daimon.adapters.mcp.tools.artifacts` admits.
 """
 
 from __future__ import annotations
 
 import hmac
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final, Literal
@@ -26,6 +31,8 @@ from daimon.core.stores.domain import (
     ArtifactRow,
     CollectionRule,
     DataAccess,
+    LockReader,
+    PageLock,
     WebPersonKind,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -36,6 +43,7 @@ _MANAGERS: Final[frozenset[Role]] = frozenset({"owner", "admin", "editor"})
 DEFAULT_PUBLIC_DAYS: Final = 30
 MAX_EXPIRY_DAYS: Final = 3650
 ASK_OWNER: Final = "Ask the owner or an admin."
+LOCKED: Final = "This page is locked. Only removing people or an earlier expiry can change it."
 
 
 @dataclass(frozen=True)
@@ -44,7 +52,8 @@ class Viewer:
     (`account_id` None). `link` is the secret they gave, if any. `kind` is "visitor" for an
     outsider too (`standing`), who is no admin. `org`: a visitor of the organization's
     Google Workspace (`DAIMON_ARTIFACT_PAGES__ORG_DOMAINS`), who opens and writes as a
-    member does but, a visitor still, manages nothing."""
+    member does but, a visitor still, manages nothing. `email` and `google_sub` are their
+    sign-in's address and, signed in with Google, its subject: a locked page checks both."""
 
     account_id: uuid.UUID | None = None
     person_id: uuid.UUID | None = None
@@ -53,6 +62,8 @@ class Viewer:
     is_admin: bool = False
     link: str | None = None
     org: bool = False
+    email: str | None = None
+    google_sub: str | None = None
 
     @property
     def is_visitor(self) -> bool:
@@ -143,11 +154,15 @@ def check_change(
     now: datetime,
     actor: uuid.UUID | None = None,
     outside: bool = False,
+    locked: bool = False,
 ) -> None:
     """Whether `role` (the account `actor`) may move a page from `current` to `new`; then
-    its hard rules. `outside`: people outside the workspace can read the page now."""
+    its hard rules. `outside`: people outside the workspace can read the page now.
+    `locked`: the page has a lock, so the change may only shrink it."""
     if not can_edit(role):
         raise ArtifactError("forbidden", ASK_OWNER)
+    if locked:
+        _check_shrinks(current, new)
     sharing = ["access", "people", "editors", "expires_at"]
     if outside:
         sharing += ["data", "events", "data_scale", "collection_rules"]
@@ -165,13 +180,37 @@ def check_change(
     check_settings(new)
 
 
+def _check_shrinks(current: PageSettings, new: PageSettings) -> None:
+    fixed = new.model_dump(exclude={"people", "editors", "expires_at"})
+    expiry, was = new.expires_at, current.expires_at
+    if (
+        fixed != current.model_dump(exclude={"people", "editors", "expires_at"})
+        or not set(new.people) <= set(current.people)
+        or not set(new.editors) <= set(current.editors)
+        or (expiry != was and (expiry is None or (was is not None and expiry > was)))
+    ):
+        raise ArtifactError("forbidden", LOCKED)
+
+
+def check_unlocked(artifact: ArtifactRow) -> None:
+    """A new version, a restore, a transfer or a new link: never while the page is locked."""
+    if artifact.lock is not None:
+        raise ArtifactError("forbidden", LOCKED)
+
+
 def resolve_expiry(
-    access: ArtifactAccess, days: int | None, *, current: datetime | None, now: datetime
+    access: ArtifactAccess,
+    days: int | None,
+    *,
+    previous: ArtifactAccess | None,
+    current: datetime | None,
+    now: datetime,
 ) -> datetime | None:
-    """`days`: None keeps `current`, 0 means never. A page going public with no expiry
-    gets 30 days, so a forgotten link dies."""
+    """`days`: None keeps `current`, 0 means never. A page turning public (from `previous`,
+    None for a new page) with no expiry gets 30 days, so a forgotten link dies; a page
+    already public keeps what it has."""
     if days is None:
-        if access == "public" and current is None:
+        if access == "public" and previous != "public" and current is None:
             return now + timedelta(days=DEFAULT_PUBLIC_DAYS)
         return current
     if not 0 <= days <= MAX_EXPIRY_DAYS:
@@ -188,9 +227,11 @@ def role_of(
 ) -> Role:
     """The account's role on the page, admission aside: `viewer` means listed in `people`.
     A visitor (`standing`) manages nothing: a role stored for them reads as the plain
-    `viewer` of a page that names them, and comes back if they are a member again."""
+    `viewer` of a page that names them, and comes back if they are a member again. A
+    locked page gives admins no standing."""
     if account_id is None:
         return "none"
+    is_admin = is_admin and artifact.lock is None
     if visitor:
         return "viewer" if account_id in readers(artifact) else "none"
     if account_id == artifact.owner_account_id:
@@ -203,6 +244,10 @@ def role_of(
 
 
 def role_for(artifact: ArtifactRow, viewer: Viewer) -> Role:
+    """A web viewer's role; on a locked page, none unless signed in with Google as one of
+    its readers."""
+    if artifact.lock is not None and reader_of(artifact.lock, viewer) is None:
+        return "none"
     return role_of(artifact, viewer.account_id, is_admin=viewer.is_admin, visitor=viewer.is_visitor)
 
 
@@ -268,3 +313,45 @@ def visible_outside_workspace(artifact: ArtifactRow, visitor_ids: Collection[uui
     """Whether people outside the workspace can read the page: an agent writing to it
     writes for them. `visitor_ids` are the visitors among its `readers`."""
     return artifact.access == "public" or any(i in visitor_ids for i in readers(artifact))
+
+
+def reader_of(lock: PageLock, viewer: Viewer) -> LockReader | None:
+    """The lock's reader whose email and Google sign-in the viewer has."""
+    email = (viewer.email or "").casefold()
+    for reader in lock.readers:
+        if viewer.google_sub == reader.google_sub and email == reader.email.casefold():
+            return reader
+    return None
+
+
+def sealed_private(spec: Mapping[str, object]) -> bool:
+    """Whether a workflow version may write a locked page: sealed, so only its owner sees
+    what its runs carry, and private."""
+    return spec.get("sealed") is True and spec.get("visibility") == "private"
+
+
+def check_lock(
+    artifact: ArtifactRow, lock: PageLock, *, emails: Mapping[uuid.UUID, str | None], now: datetime
+) -> None:
+    """Whether an operator may put `lock` on the page: a people page at `lock.version`, whose
+    owner and editors are readers' accounts and whose people are those or a reader's email
+    (`emails`: each person's address). Raises `invalid` with what to fix."""
+    accounts = {r.account_id for r in lock.readers}
+    addresses = {r.email.casefold() for r in lock.readers}
+    if artifact.access != "people":
+        raise ArtifactError("invalid", "Only a page shared with named people can be locked.")
+    if lock.version != artifact.current_version:
+        raise ArtifactError("invalid", f"The page is at version {artifact.current_version}.")
+    if not lock.readers or len(accounts) != len(lock.readers) or len(addresses) != len(accounts):
+        raise ArtifactError("invalid", "Name each reader once, with their own email.")
+    if not now < lock.until <= now + timedelta(days=MAX_EXPIRY_DAYS):
+        raise ArtifactError("invalid", f"A lock ends within {MAX_EXPIRY_DAYS} days.")
+    if not {artifact.owner_account_id, *artifact.editors} <= accounts:
+        raise ArtifactError("invalid", "The owner and every editor must be readers.")
+    strangers = [
+        p
+        for p in artifact.people
+        if p not in accounts and (emails.get(p) or "").casefold() not in addresses
+    ]
+    if strangers:
+        raise ArtifactError("invalid", f"{len(strangers)} of the page's people are not readers.")

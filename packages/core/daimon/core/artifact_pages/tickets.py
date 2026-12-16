@@ -34,6 +34,8 @@ class Ticket(BaseModel):
     site: bool = False
     # The shell's viewer had org reach (`Viewer.org`), from a Google sign-in.
     org: bool = False
+    # The shell's Google sign-in (`Viewer.google_sub`), which a locked page checks.
+    google_sub: str | None = None
 
 
 def fernet_of(crypto_keys: Sequence[str]) -> MultiFernet:

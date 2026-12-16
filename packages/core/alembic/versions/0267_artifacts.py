@@ -59,6 +59,7 @@ def upgrade() -> None:
         sa.Column(
             "collection_rules", postgresql.JSONB(), server_default=sa.text("'{}'"), nullable=False
         ),
+        sa.Column("lock", postgresql.JSONB(), nullable=True),
         _now("created_at"),
         _now("updated_at"),
         sa.CheckConstraint("public_id ~ '^[a-z2-7]{10}$'", name="ck_artifacts_public_id"),

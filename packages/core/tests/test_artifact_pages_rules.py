@@ -14,7 +14,13 @@ from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.artifact_pages.tickets import Ticket, fernet_of, open_ticket, seal
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.continuity.page_events import MAX_EVENT_BYTES
-from daimon.core.stores.domain import ArtifactRow, ArtifactUsage, CollectionRule
+from daimon.core.stores.domain import (
+    ArtifactRow,
+    ArtifactUsage,
+    CollectionRule,
+    LockReader,
+    PageLock,
+)
 from pydantic import JsonValue
 
 NOW = datetime(2026, 11, 1, tzinfo=UTC)
@@ -207,27 +213,32 @@ def test_apply_change_drops_the_owner_from_editors_and_keeps_unset_fields() -> N
 
 
 @pytest.mark.parametrize(
-    ("access_mode", "days", "current", "expected"),
+    ("access_mode", "previous", "days", "current", "expected"),
     [
-        ("public", None, None, NOW + timedelta(days=30)),
-        ("public", None, NOW + timedelta(days=2), NOW + timedelta(days=2)),
-        ("workspace", None, None, None),
-        ("workspace", 0, NOW, None),
-        ("workspace", 7, None, NOW + timedelta(days=7)),
+        ("public", None, None, None, NOW + timedelta(days=30)),
+        ("public", "people", None, None, NOW + timedelta(days=30)),
+        # A page already public keeps having no expiry when it is republished.
+        ("public", "public", None, None, None),
+        ("public", None, None, NOW + timedelta(days=2), NOW + timedelta(days=2)),
+        ("workspace", None, None, None, None),
+        ("workspace", "workspace", 0, NOW, None),
+        ("workspace", None, 7, None, NOW + timedelta(days=7)),
     ],
 )
-def test_resolve_expiry(
+def test_resolve_expiry_defaults_only_a_page_turning_public(
     access_mode: access.ArtifactAccess,
+    previous: access.ArtifactAccess | None,
     days: int | None,
     current: datetime | None,
     expected: datetime | None,
 ) -> None:
-    assert access.resolve_expiry(access_mode, days, current=current, now=NOW) == expected
+    got = access.resolve_expiry(access_mode, days, previous=previous, current=current, now=NOW)
+    assert got == expected, (access_mode, previous, days)
 
 
 def test_expiry_beyond_ten_years_is_refused() -> None:
     with pytest.raises(ArtifactError):
-        access.resolve_expiry("workspace", 3651, current=None, now=NOW)
+        access.resolve_expiry("workspace", 3651, previous=None, current=None, now=NOW)
 
 
 def test_document_writes_follow_firestore_and_reserve_daimons_collections() -> None:
@@ -238,8 +249,18 @@ def test_document_writes_follow_firestore_and_reserve_daimons_collections() -> N
     assert missing.value.code == "not_found", "update needs a document"
     with pytest.raises(ArtifactError):
         documents.check_page_collection("_events")
+    for private in (False, True):
+        with pytest.raises(ArtifactError):
+            documents.check_writable_collection("_events", private=private)
     with pytest.raises(ArtifactError):
-        documents.check_writable_collection("_events")
+        documents.check_writable_collection("_feed")
+    assert documents.check_writable_collection("_feed", private=True) == "_feed", "a manager's"
+    with pytest.raises(ArtifactError):
+        documents.check_page_collection("_feed")
+    with pytest.raises(ArtifactError):
+        documents.check_tool_read("_feed", manager=False)
+    with pytest.raises(ArtifactError):
+        documents.check_tool_read("_notes", manager=True)
     with pytest.raises(ArtifactError):
         documents.measure({"x": "a" * LIMITS.document_bytes}, LIMITS.document_bytes)
 
@@ -383,3 +404,106 @@ def test_a_ticket_opens_only_for_its_purpose_within_its_ttl() -> None:
     assert open_ticket(fernet, token, purpose="source", ttl=ttl, now=NOW) is None, "purpose"
     late = NOW + ttl + timedelta(seconds=1)
     assert open_ticket(fernet, token, purpose="content", ttl=ttl, now=late) is None, "expired"
+
+
+_LOCK = PageLock(
+    readers=(
+        LockReader(email="ada@example.com", google_sub="g-ada", discord_id="1", account_id=OWNER),
+        LockReader(email="bo@example.com", google_sub="g-bo", discord_id="2", account_id=EDITOR),
+    ),
+    until=NOW + timedelta(days=30),
+    version=1,
+)
+# Ada's Google sign-in, as a member who owns the page or a guest named in `people`.
+_ADA = {"email": "Ada@example.com", "google_sub": "g-ada"}
+
+
+@pytest.mark.parametrize(
+    ("viewer", "role"),
+    [
+        (Viewer(account_id=OWNER, kind="member", **_ADA), "owner"),
+        (Viewer(account_id=LISTED, kind="visitor", **_ADA), "viewer"),
+        # The same address with another Google account, or no Google sign-in, is refused.
+        (Viewer(account_id=OWNER, kind="member", email="ada@example.com", google_sub="x"), "none"),
+        (Viewer(account_id=OWNER, kind="member", email="ada@example.com"), "none"),
+        # A reader's sign-in still needs a role on the page; an admin has none.
+        (Viewer(account_id=MEMBER, kind="member", **_ADA), "none"),
+        (Viewer(account_id=MEMBER, kind="member", is_admin=True, **_ADA), "none"),
+        (Viewer(account_id=MEMBER, kind="member", is_admin=True), "none"),
+    ],
+)
+def test_a_locked_page_opens_only_to_a_reader_signed_in_with_their_google_account(
+    viewer: Viewer, role: access.Role
+) -> None:
+    page = _page(access="people", lock=_LOCK)
+    assert access.admit(page, viewer, NOW) == role, viewer
+
+
+@pytest.mark.parametrize(
+    ("change", "allowed"),
+    [
+        (PageChange(people=()), True),
+        (PageChange(editors=()), True),
+        (PageChange(expires_at=NOW + timedelta(days=10)), True),
+        (PageChange(people=(LISTED, MEMBER)), False),
+        (PageChange(editors=(EDITOR, MEMBER)), False),
+        (PageChange(expires_at=NOW + timedelta(days=40)), False),
+        (PageChange(expires_at=None), False),
+        (PageChange(access="workspace"), False),
+        (PageChange(data="write"), False),
+        (PageChange(events=True), False),
+        (PageChange(collection_rules={"cards": CollectionRule(write="none")}), False),
+    ],
+)
+def test_a_locked_page_only_shrinks(change: PageChange, allowed: bool) -> None:
+    current = PageSettings(
+        access="people", people=(LISTED,), editors=(EDITOR,), expires_at=NOW + timedelta(days=30)
+    )
+    new = access.apply_change(current, change, owner_account_id=OWNER)
+    try:
+        access.check_change(current, new, role="owner", now=NOW, actor=OWNER, locked=True)
+    except ArtifactError:
+        assert not allowed, change
+    else:
+        assert allowed, change
+
+
+def test_a_lock_names_everyone_on_the_page_and_admins_lose_their_standing() -> None:
+    page = _page(access="people", lock=None)
+    access.check_lock(page, _LOCK, emails={LISTED: "BO@example.com"}, now=NOW)
+    with pytest.raises(ArtifactError, match="not readers"):
+        access.check_lock(page, _LOCK, emails={LISTED: "eve@example.com"}, now=NOW)
+    with pytest.raises(ArtifactError, match="version"):
+        access.check_lock(page, _LOCK.model_copy(update={"version": 2}), emails={}, now=NOW)
+    locked = _page(access="people", lock=_LOCK)
+    assert access.role_of(locked, MEMBER, is_admin=True, visitor=False) == "none", "no admin"
+    with pytest.raises(ArtifactError):
+        access.check_unlocked(locked)
+
+
+@pytest.mark.parametrize(
+    ("spec", "sealed"),
+    [
+        ({"sealed": True, "visibility": "private"}, True),
+        ({"sealed": True, "visibility": "workspace"}, False),
+        ({"visibility": "private"}, False),
+        ({"sealed": "true", "visibility": "private"}, False),
+    ],
+)
+def test_only_a_sealed_private_version_may_write_a_locked_page(
+    spec: dict[str, object], sealed: bool
+) -> None:
+    assert access.sealed_private(spec) is sealed, spec
+
+
+def test_a_note_is_for_one_account_and_links_only_to_https() -> None:
+    note = {"title": "Review", "items": [{"text": "Card", "url": "https://example.com/c"}]}
+    documents.check_note(str(OWNER), note)
+    for doc_id, data in [
+        ("ada", note),
+        (str(OWNER), {**note, "items": [{"text": "x", "url": "http://example.com"}]}),
+        (str(OWNER), {**note, "items": [{"text": "x", "url": "javascript:alert(1)"}]}),
+        (str(OWNER), {**note, "extra": 1}),
+    ]:
+        with pytest.raises(ArtifactError):
+            documents.check_note(doc_id, data)

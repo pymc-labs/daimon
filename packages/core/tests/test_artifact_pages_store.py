@@ -10,14 +10,21 @@ from cryptography.fernet import Fernet
 from daimon.core._models import Artifact, ArtifactDocument, TaskContinuation, Watch, WatchFiring
 from daimon.core.artifact_pages import events
 from daimon.core.artifact_pages.access import PageChange
-from daimon.core.artifact_pages.documents import DocumentWrite, ListQuery
+from daimon.core.artifact_pages.documents import BatchWrite, DocumentWrite, ListQuery
 from daimon.core.artifact_pages.keys import page_event_key
 from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.continuity.page_events import sign_page_event
 from daimon.core.stores import artifact_pages as store
 from daimon.core.stores import watches, web_people
-from daimon.core.stores.domain import AccountRow, ArtifactRow, CollectionRule, TenantRow
+from daimon.core.stores.domain import (
+    AccountRow,
+    ArtifactRow,
+    CollectionRule,
+    LockReader,
+    PageLock,
+    TenantRow,
+)
 from daimon.testing.factories import make_account, make_tenant, make_web_person
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -230,6 +237,95 @@ async def test_data_writes_stay_under_the_caps_and_move_the_revision(
     assert again == 4, "nothing to delete"
 
 
+async def test_a_batch_saves_all_or_nothing_under_one_revision(
+    db_session: AsyncSession, tenant: TenantRow
+) -> None:
+    owner = await make_account(db_session, tenant=tenant)
+    page = await _publish(db_session, tenant.id, owner.id, change=PageChange(data="write"))
+
+    async def batch(*writes: BatchWrite, at: int | None = None, role: str = "owner") -> int:
+        return await store.write_docs(
+            db_session,
+            page,
+            writes,
+            if_revision=at,
+            role=role,  # type: ignore[arg-type]
+            by="agent",
+            account_id=owner.id,
+            now=NOW,
+            limits=ArtifactPagesSettings(documents=3),
+        )
+
+    card, feed = BatchWrite(collection="cards", doc_id="a", data={"n": 1}), "_feed"
+    assert await batch(card, BatchWrite(collection=feed, doc_id="f", data={"n": 2}), at=0) == 1
+    c, d = (BatchWrite(collection="cards", doc_id=n, data={}) for n in "cd")
+    refused = {
+        "not_found": [c, BatchWrite(collection="cards", doc_id="b", data={}, mode="update")],
+        "forbidden": [c, BatchWrite(collection="_events", doc_id="e", data={})],
+        "too_large": [c, d],
+    }
+    for code, writes in refused.items():
+        with pytest.raises(ArtifactError) as failed:
+            await batch(*writes)
+        assert failed.value.code == code, writes
+    with pytest.raises(ArtifactError) as stale:
+        await batch(card, at=0)
+    assert stale.value.code == "conflict", "a batch fenced at an old revision saves nothing"
+    with pytest.raises(ArtifactError, match="written by Daimon"):
+        await batch(BatchWrite(collection=feed, doc_id="g", data={}), role="viewer")
+    rows = await store.list_docs(
+        db_session, page.id, ListQuery(collection="cards", limit=10), limits=LIMITS
+    )
+    assert [(r.doc_id, r.revision) for r in rows] == [("a", 1)], "nothing refused was saved"
+    assert await batch(card, BatchWrite(collection=feed, doc_id="f", data=None), at=1) == 2
+    usage = await store.usage(db_session, page.id)
+    assert usage.documents == 1, "private collections count toward the caps"
+
+
+async def test_a_locked_page_only_shrinks_and_tools_lose_it(
+    db_session: AsyncSession, tenant: TenantRow
+) -> None:
+    owner, editor, guest, admin = [await make_account(db_session, tenant=tenant) for _ in range(4)]
+    change = PageChange(access="people", people=(guest.id,), editors=(editor.id,))
+    page = await _publish(db_session, tenant.id, owner.id, change=change)
+    readers = tuple(
+        LockReader(email=f"{n}@example.com", google_sub=n, discord_id=str(i), account_id=a.id)
+        for i, (n, a) in enumerate([("ada", owner), ("bo", editor), ("cy", guest)])
+    )
+    lock = PageLock(readers=readers, until=NOW + timedelta(days=30), version=1)
+    with pytest.raises(ArtifactError, match="owner and every editor"):
+        await store.set_lock(
+            db_session, page, lock.model_copy(update={"readers": readers[2:]}), now=NOW
+        )
+    locked = await store.set_lock(db_session, page, lock, now=NOW)
+    assert (locked.lock, locked.expires_at) == (lock, lock.until), "the lock sets the expiry"
+    assert await store.tool_role(db_session, locked, owner.id, chat_admin=False) == "none"
+    with pytest.raises(ArtifactError, match="locked"):
+        await _publish(db_session, tenant.id, owner.id, html="<p>2</p>")
+    with pytest.raises(ArtifactError, match="locked"):
+        await store.transfer(db_session, locked, to_account_id=editor.id, role="owner", now=NOW)
+    with pytest.raises(ArtifactError, match="locked"):
+        await store.update_settings(
+            db_session,
+            locked,
+            PageChange(people=(guest.id, admin.id)),
+            role="owner",
+            account_id=owner.id,
+            now=NOW,
+        )
+    shrunk = await store.update_settings(
+        db_session, locked, PageChange(people=()), role="owner", account_id=owner.id, now=NOW
+    )
+    assert shrunk.people == () and shrunk.lock == lock, "removing people is allowed"
+    await store.scrub_account(db_session, account_id=guest.id)
+    db_session.expire_all()
+    kept = await store.get(db_session, page.id)
+    assert kept is not None and kept.lock is not None, kept
+    assert [r.account_id for r in kept.lock.readers] == [owner.id, editor.id], "erased reader"
+    unlocked = await store.set_lock(db_session, kept, None, now=NOW)
+    assert unlocked.lock is None and unlocked.expires_at == lock.until, unlocked
+
+
 async def test_events_keep_only_the_newest(db_session: AsyncSession, tenant: TenantRow) -> None:
     limits = ArtifactPagesSettings(events=2)
     owner = await make_account(db_session, tenant=tenant)
@@ -286,6 +382,7 @@ async def test_erasure_deletes_owned_pages_and_scrubs_the_rest(
         event_id=uuid.uuid4(),
         now=NOW,
         max_bytes=LIMITS.event_bytes,
+        email="gone@example.com",
     )
     await store.add_event(db_session, page, event, account_id=gone.id, now=NOW, limits=LIMITS)
     assert await store.count_owned(db_session, account_id=gone.id) == 1
@@ -305,7 +402,7 @@ async def test_erasure_deletes_owned_pages_and_scrubs_the_rest(
     assert docs["notes"].data == {"by": "Gone"}, "the page's own data stays as written"
     assert (docs["notes"].updated_by, docs["_events"].updated_by) == (None, None)
     assert docs["notes"].created_by_account_id is None, "nor who created it"
-    assert "by" not in docs["_events"].data, "the event no longer names them"
+    assert not {"by", "email"} & set(docs["_events"].data), "the event no longer names them"
 
 
 @pytest.mark.fresh_schema

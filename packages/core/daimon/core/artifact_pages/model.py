@@ -26,6 +26,7 @@ ErrorCode = Literal[
     "rate_limited",
     "not_allowed",
     "unavailable",
+    "conflict",
 ]
 
 

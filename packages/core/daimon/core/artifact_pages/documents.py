@@ -1,7 +1,9 @@
 """A page's shared data: JSON documents in named collections, Firestore-shaped.
 
-Collections starting with `_` are Daimon's own (`_events`): a page cannot reach them,
-and tools may read and delete there but never write.
+Collections starting with `_` are Daimon's own and a page cannot reach them. Tools read
+and delete `_events` but never write it; `_notes/<account id>` holds review links the shell
+shows that one account, which tools write but never read; the rest (`_feed`) are private
+collections, read and written by those who manage the page.
 """
 
 from __future__ import annotations
@@ -9,20 +11,32 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Mapping
-from typing import Final, Literal
+from collections.abc import Mapping, Sequence
+from typing import Annotated, Final, Literal
+from urllib.parse import urlsplit
 
 from daimon.core.artifact_pages.model import ArtifactError, has_json_nul
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.stores.domain import ArtifactUsage, CollectionRule
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 _COLLECTION: Final = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _DOC_ID: Final = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _FIELD: Final = re.compile(r"[A-Za-z0-9_]{1,64}\Z")
 SERVER_PREFIX: Final = "_"
 EVENTS_COLLECTION: Final = "_events"
+NOTES_COLLECTION: Final = "_notes"
 MAX_RULES: Final = 50
+MAX_BATCH: Final = 500
+MAX_NOTE_ITEMS: Final = 500
 ANYONE: Final = CollectionRule()
 
 
@@ -34,6 +48,57 @@ class DocumentWrite(BaseModel):
 
     mode: Literal["set", "merge", "update"] = "set"
     data: dict[str, JsonValue]
+
+
+class BatchWrite(BaseModel):
+    """One write of `artifact_db_write(writes=[...])`; `data` None deletes."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    collection: str
+    doc_id: str
+    data: dict[str, JsonValue] | None = None
+    mode: Literal["set", "merge", "update"] = "set"
+
+
+_Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class NoteItem(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    text: _Text
+    url: Annotated[str, StringConstraints(max_length=2000)]
+
+    @field_validator("url")
+    @classmethod
+    def _https(cls, url: str) -> str:
+        if urlsplit(url).scheme != "https" or not urlsplit(url).netloc:
+            raise ValueError("a note's links are https")
+        return url
+
+
+class Note(BaseModel):
+    """`_notes/<account id>`: links for that account, shown by the shell above the page."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    items: list[NoteItem] = Field(max_length=MAX_NOTE_ITEMS)
+
+
+def check_note(doc_id: str, data: Mapping[str, JsonValue]) -> Note:
+    """A note's id is its reader's account id; its links are https."""
+    try:
+        uuid.UUID(doc_id)
+        note = Note.model_validate(data)
+    except (ValueError, ValidationError) as exc:
+        raise ArtifactError(
+            "invalid",
+            f"A note is _notes/<account id> = {{title, items: [{{text, url}}]}}: at most "
+            f"{MAX_NOTE_ITEMS} items, each linking to an https address.",
+        ) from exc
+    return note
 
 
 class ListQuery(BaseModel):
@@ -75,11 +140,28 @@ def check_page_collection(name: str) -> str:
     return name
 
 
-def check_writable_collection(name: str) -> str:
-    """What anyone but the server may write: none of Daimon's collections."""
-    if check_collection(name).startswith(SERVER_PREFIX):
+def check_writable_collection(name: str, *, private: bool = False) -> str:
+    """What anyone but the server may write: none of Daimon's collections, except the
+    private ones and `_notes` when `private` (a manager's tools)."""
+    if check_collection(name).startswith(SERVER_PREFIX) and (
+        not private or name == EVENTS_COLLECTION
+    ):
         raise ArtifactError("forbidden", f"{name} is written by Daimon only.")
     return name
+
+
+def check_tool_read(name: str, *, manager: bool) -> str:
+    """What tools may read: `_events` and the page's own collections for anyone they act
+    for; private collections only for a manager; `_notes` never (only its reader sees it)."""
+    private = check_collection(name).startswith(SERVER_PREFIX) and name != EVENTS_COLLECTION
+    if name == NOTES_COLLECTION or (private and not manager):
+        raise ArtifactError("forbidden", f"{name} is not readable here.")
+    return name
+
+
+def check_batch(writes: Sequence[BatchWrite]) -> None:
+    if not 1 <= len(writes) <= MAX_BATCH:
+        raise ArtifactError("invalid", f"A batch is 1-{MAX_BATCH} writes.")
 
 
 def apply_write(

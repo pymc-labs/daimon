@@ -459,7 +459,7 @@ async def test_a_rerun_refuses_a_page_changed_here_since_its_import(
     assert kept is not None and kept.title != "Theirs", "nothing reverted"
 
 
-async def test_a_page_in_the_way_expired_or_oversized_is_refused_or_skipped(
+async def test_a_page_in_the_way_or_oversized_is_refused_and_an_expired_one_kept(
     db_session: AsyncSession, tenant: TenantRow
 ) -> None:
     db = db_session
@@ -497,7 +497,81 @@ async def test_a_page_in_the_way_expired_or_oversized_is_refused_or_skipped(
         access="workspace",
         expires_at=(NOW - timedelta(days=1)).isoformat(),
     )
-    assert (await import_page(db, old, target, now=NOW)).action == "expired"
+    kept = await import_page(db, old, target, now=NOW)
+    assert kept.action == "create" and "expired" in kept.warnings[0], kept
+    row = await artifact_pages.get_by_public_id(db, "cccccccccc")
+    assert row is not None and row.expires_at is not None and row.expires_at < NOW, "kept expired"
+
+
+UNTIL = (NOW + timedelta(days=30)).isoformat()
+
+
+def _reader(discord_id: str, name: str) -> dict[str, str]:
+    return {"email": f"{name}@example.com", "google_sub": name, "discord_id": discord_id}
+
+
+def _locked(**over: Any) -> PageIn:
+    lock = {
+        "readers": [_reader(OWNER, "ada"), _reader(EDITOR, "bo"), _reader(MEMBER, "cy")],
+        "until": UNTIL,
+        "version": 2,
+    }
+    note = {"for": {"platform": "discord", "id": MEMBER}, "title": "Files", "items": []}
+    body = {"access": "people", "people": [{"email": "cy@example.com"}], "lock": lock}
+    return _page(**{**body, "notes": [note], **over})
+
+
+@pytest.mark.parametrize(
+    ("over", "problem"),
+    [
+        ({"access": "workspace", "people": []}, "a people page"),
+        ({"current_version": 1}, "current_version"),
+        ({"expires_at": NOW.isoformat()}, "the lock's until"),
+        ({"people": [{"email": "dee@example.com"}]}, "every person"),
+        (
+            {
+                "notes": [{"for": {"platform": "discord", "id": MEMBER}, "title": "x", "items": []}]
+                * 2
+            },
+            "one note",
+        ),
+    ],
+)
+def test_a_lock_or_notes_that_do_not_fit_the_page_refuse_the_bundle(
+    over: dict[str, Any], problem: str
+) -> None:
+    with pytest.raises(ValidationError, match=problem):
+        _locked(**over)
+
+
+async def test_a_locked_page_comes_in_locked_with_its_notes_and_private_data(
+    db_session: AsyncSession, tenant: TenantRow
+) -> None:
+    db = db_session
+    feed = {**_doc("_feed", "f1"), "updated_by": "Feed"}
+    page = _locked(data="write", documents=[feed])
+
+    report = await import_page(db, page, _target(tenant, db), now=NOW)
+
+    assert report.action == "create" and report.problems == (), report
+    row = await artifact_pages.get_by_public_id(db, "abcdefgh23")
+    assert row is not None and row.lock is not None, row
+    assert row.expires_at == row.lock.until == datetime.fromisoformat(UNTIL)
+    member = await get_or_create_platform_principal(
+        db, tenant_id=tenant.id, platform="discord", external_id=MEMBER
+    )
+    assert [r.account_id for r in row.lock.readers][2] == member.account_id
+    docs = {
+        (d.collection, d.doc_id): d
+        for d in await db.scalars(
+            select(ArtifactDocument).where(ArtifactDocument.artifact_id == row.id)
+        )
+    }
+    assert set(docs) == {("_feed", "f1"), ("_notes", str(member.account_id))}, docs
+    assert docs["_feed", "f1"].updated_by == "Feed", "the writer's name is kept"
+    assert docs["_notes", str(member.account_id)].data == {"title": "Files", "items": []}
+    refused = _page(slug="other", documents=[_doc("_notes", "x")])
+    assert (await import_page(db, refused, _target(tenant, db), now=NOW)).action == "refused"
 
 
 async def test_an_outsider_editor_refuses_the_page_as_the_store_rule_does(

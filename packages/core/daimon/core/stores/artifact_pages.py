@@ -8,7 +8,7 @@ moves `data_revision`, which a page's `onSnapshot` polls.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, cast
@@ -50,6 +50,7 @@ from daimon.core.stores.domain import (
     ArtifactUsage,
     ArtifactVersionRow,
     CollectionRule,
+    PageLock,
     WebArtifactRef,
 )
 from daimon.core.web_roles_rules import is_admin, role_of_account
@@ -128,6 +129,7 @@ def _row(session: AsyncSession, orm: Artifact) -> ArtifactRow:
         size_bytes=orm.size_bytes,
         data_revision=orm.data_revision,
         collection_rules=orm.collection_rules,
+        lock=None if orm.lock is None else PageLock.model_validate(orm.lock),
         created_at=orm.created_at,
         updated_at=orm.updated_at,
     )
@@ -214,7 +216,8 @@ async def tool_role(
     standing = await role_of_account(
         session, tenant_id=artifact.tenant_id, account_id=account_id, chat_admin=chat_admin
     )
-    if standing is None or standing == "visitor":
+    # A locked page's tools are the tool layer's own narrow path; nothing here feeds it.
+    if artifact.lock is not None or standing is None or standing == "visitor":
         return "none"
     if await visitor_accounts(session, tenant_id=artifact.tenant_id, account_ids=[account_id]):
         return "none"
@@ -340,6 +343,7 @@ async def publish(
         await session.flush()
     else:
         current = _row(session, orm)
+        access.check_unlocked(current)
         visitor = bool(
             await visitor_accounts(session, tenant_id=tenant_id, account_ids=[account_id])
         )
@@ -462,6 +466,7 @@ async def update_settings(
         now=now,
         actor=account_id,
         outside=await visible_outside_workspace(session, current),
+        locked=current.lock is not None,
     )
     await _require_members(session, orm.tenant_id, set(settings.editors) - set(current.editors))
     await _require_inviter_or_admin(
@@ -474,6 +479,8 @@ async def update_settings(
     _set_settings(session, orm, settings, rotate=False)
     if change.title is not None:
         orm.title = check_title(change.title)
+        if current.lock is not None and orm.title != current.title:
+            raise ArtifactError("forbidden", access.LOCKED)
     orm.updated_at = now
     await session.flush()
     return _row(session, orm)
@@ -507,6 +514,7 @@ async def transfer(
     orm = await _locked(session, artifact.id)
     if not access.can_delete(role):
         raise ArtifactError("forbidden", access.ASK_OWNER)
+    access.check_unlocked(_row(session, orm))
     if to_account_id not in orm.editors:
         raise ArtifactError("invalid", "Make them an editor first.")
     await _require_members(session, orm.tenant_id, [to_account_id])
@@ -515,6 +523,25 @@ async def transfer(
     # The owner is more than an editor or one of the people, as `apply_change` keeps it.
     orm.editors = sorted({*orm.editors, previous} - {to_account_id}, key=str)
     orm.people = sorted(set(orm.people) - {to_account_id}, key=str)
+    orm.updated_at = now
+    await session.flush()
+    return _row(session, orm)
+
+
+async def set_lock(
+    session: AsyncSession, artifact: ArtifactRow, lock: PageLock | None, *, now: datetime
+) -> ArtifactRow:
+    """An operator locks the page, which then expires at `lock.until`, or (None) unlocks it."""
+    orm = await _locked(session, artifact.id)
+    if lock is not None:
+        emails = await session.execute(
+            select(WebPerson.account_id, WebPerson.email).where(
+                WebPerson.tenant_id == orm.tenant_id, WebPerson.account_id.in_(orm.people)
+            )
+        )
+        access.check_lock(_row(session, orm), lock, emails=dict(emails.tuples().all()), now=now)
+        orm.expires_at = lock.until
+    orm.lock = None if lock is None else lock.model_dump(mode="json")
     orm.updated_at = now
     await session.flush()
     return _row(session, orm)
@@ -579,6 +606,7 @@ async def restore(
     if not access.can_edit(role):
         raise ArtifactError("forbidden", access.ASK_OWNER)
     orm = await _locked(session, artifact.id)
+    access.check_unlocked(_row(session, orm))
     if version == orm.current_version:
         raise ArtifactError("invalid", "That is the current version.")
     old = await get_version(session, artifact.id, version)
@@ -716,12 +744,12 @@ async def list_collections(
 
 
 async def usage(session: AsyncSession, artifact_id: uuid.UUID) -> ArtifactUsage:
-    """The page's own data; Daimon's `_` collections have caps of their own."""
+    """What counts toward the page's caps: everything but `_events`, which has its own."""
     count, size = (
         await session.execute(
             select(func.count(), func.coalesce(func.sum(ArtifactDocument.size_bytes), 0)).where(
                 ArtifactDocument.artifact_id == artifact_id,
-                ~ArtifactDocument.collection.startswith(documents.SERVER_PREFIX, autoescape=True),
+                ArtifactDocument.collection != documents.EVENTS_COLLECTION,
             )
         )
     ).one()
@@ -750,11 +778,13 @@ async def write_doc(
     rule: CollectionRule | None,
     now: datetime,
     limits: ArtifactPagesSettings,
+    private: bool = False,
 ) -> tuple[ArtifactDocumentRow, int]:
     """Write one document under the page's caps; returns it and the new data revision.
     `by` is the writer's name as shown (`agent` for a tool), `account_id` theirs. `rule`
-    is the collection's rule for a page viewer, None for managers and tools."""
-    documents.check_writable_collection(collection)
+    is the collection's rule for a page viewer, None for managers and tools. `private`:
+    a manager's tool, which may write private collections and `_notes`."""
+    documents.check_writable_collection(collection, private=private)
     documents.check_doc_id(doc_id)
     orm = await _locked(session, artifact.id)
     existing = await _get_doc_orm(session, artifact.id, collection, doc_id)
@@ -766,6 +796,8 @@ async def write_doc(
             viewer=account_id,
         )
     data = documents.apply_write(write, None if existing is None else existing.data)
+    if collection == documents.NOTES_COLLECTION:
+        documents.check_note(doc_id, data)
     size = documents.measure(data, limits.document_bytes)
     documents.check_capacity(
         await usage(session, artifact.id),
@@ -788,6 +820,74 @@ async def write_doc(
         now=now,
     )
     return saved, await _bump(session, orm)
+
+
+async def write_docs(
+    session: AsyncSession,
+    artifact: ArtifactRow,
+    writes: Sequence[documents.BatchWrite],
+    *,
+    if_revision: int | None,
+    role: Role,
+    by: str | None,
+    account_id: uuid.UUID | None,
+    now: datetime,
+    limits: ArtifactPagesSettings,
+) -> int:
+    """A tool's batch: every write or none, the caps checked on the end state, one new data
+    revision for all; `conflict` when the data is no longer at `if_revision`. A feed that
+    read at N and writes at N cannot overwrite an edit made in between."""
+    documents.check_batch(writes)
+    orm = await _locked(session, artifact.id)
+    if if_revision is not None and orm.data_revision != if_revision:
+        raise ArtifactError(
+            "conflict", f"The data is at revision {orm.data_revision}, not {if_revision}."
+        )
+    revision = orm.data_revision + 1
+    async with session.begin_nested():
+        for item in writes:
+            collection, doc_id = item.collection, item.doc_id
+            documents.check_writable_collection(collection, private=access.can_edit(role))
+            documents.check_doc_id(doc_id)
+            existing = await _get_doc_orm(session, artifact.id, collection, doc_id)
+            rule = bound_rule(artifact, collection, role)
+            if rule is not None:
+                documents.check_write(
+                    rule,
+                    exists=existing is not None,
+                    created_by=None if existing is None else existing.created_by_account_id,
+                    viewer=account_id,
+                )
+            if item.data is None:
+                if existing is not None:
+                    await session.delete(existing)
+                    await session.flush()
+                continue
+            write = documents.DocumentWrite(data=item.data, mode=item.mode)
+            data = documents.apply_write(write, None if existing is None else existing.data)
+            if collection == documents.NOTES_COLLECTION:
+                documents.check_note(doc_id, data)
+            size = documents.measure(data, limits.document_bytes)
+            await _save_doc(
+                session,
+                orm,
+                collection,
+                doc_id,
+                data,
+                size=size,
+                by=by,
+                account_id=account_id,
+                revision=revision,
+                now=now,
+            )
+        documents.check_capacity(
+            await usage(session, artifact.id),
+            new_size=0,
+            replaced_size=0,
+            scale=orm.data_scale,
+            limits=limits,
+        )
+    return await _bump(session, orm)
 
 
 async def _save_doc(
@@ -960,8 +1060,13 @@ async def count_mentions(session: AsyncSession, *, account_id: uuid.UUID) -> int
 
 
 async def scrub_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
-    """Erasure: the account leaves other people's pages (people, editors) and its name
-    leaves the documents and events it wrote, which stay with the page."""
+    """Erasure: the account leaves other people's pages (people, editors, lock readers) and
+    its name and email leave the documents and events it wrote, which stay with the page."""
+    for orm in await session.scalars(select(Artifact).where(Artifact.lock.is_not(None))):
+        lock = PageLock.model_validate(orm.lock)
+        kept = tuple(r for r in lock.readers if r.account_id != account_id)
+        if len(kept) < len(lock.readers):
+            orm.lock = lock.model_copy(update={"readers": kept}).model_dump(mode="json")
     listed, wrote = _mentions(account_id)
     pages = await session.execute(
         update(Artifact)
@@ -987,7 +1092,7 @@ async def scrub_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
             data=case(
                 (
                     theirs & (ArtifactDocument.collection == documents.EVENTS_COLLECTION),
-                    ArtifactDocument.data.op("-")(literal("by")),
+                    ArtifactDocument.data.op("-")(literal("by")).op("-")(literal("email")),
                 ),
                 else_=ArtifactDocument.data,
             ),
