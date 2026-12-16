@@ -16,12 +16,20 @@ from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.security import content_security_policy
 from daimon.core.artifact_pages.access import PageChange
 from daimon.core.artifact_pages.content import content_policy
+from daimon.core.artifact_pages.documents import DocumentWrite
 from daimon.core.artifact_pages.model import page_url
+from daimon.core.config import ArtifactPagesSettings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.stores import artifact_pages as artifact_store
 from daimon.core.stores import watches, web_sessions
 from daimon.core.stores import web_chat as chat_store
-from daimon.core.stores.domain import ArtifactRow, CollectionRule, WebPersonRow
+from daimon.core.stores.domain import (
+    ArtifactRow,
+    CollectionRule,
+    LockReader,
+    PageLock,
+    WebPersonRow,
+)
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.builders import new_thread_session
 from daimon.testing.turn_router import build_turn_router
@@ -175,6 +183,54 @@ async def test_a_sign_in_opens_a_page_as_its_person_in_the_pages_workspace(
     async with db_session_factory() as db:
         doc = await artifact_store.get_doc(db, page.id, "votes", "a")
     assert doc is not None and doc.updated_by_account_id == t.member.account_id
+
+
+async def test_a_locked_page_opens_for_its_readers_google_account_with_their_notes(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A lock admits a reader signed in with the Google account it names, not their other
+    sign-ins; the shell carries that reader's notes and the deployment's own hosts."""
+    t = await team(db_session_factory)
+    page = await publish(
+        db_session_factory, t.owner, access="people", people=(t.member.account_id,)
+    )
+    readers = tuple(
+        LockReader(
+            email=p.email or "", google_sub=f"sub-{n}", discord_id=n, account_id=p.account_id
+        )
+        for n, p in (("1", t.owner), ("2", t.member))
+    )
+    now = datetime.now(UTC)
+    token = new_session_token()
+    async with db_session_factory.begin() as db:
+        lock = PageLock(readers=readers, until=now + timedelta(days=1), version=1)
+        await artifact_store.set_lock(db, page, lock, now=now)
+        note = {"title": "Files", "items": [{"text": "Brief", "url": "https://example.org/b"}]}
+        await artifact_store.write_doc(
+            db, page, "_notes", str(t.member.account_id), DocumentWrite(data=note), by="op",
+            account_id=None, rule=None, now=now, limits=ArtifactPagesSettings(), private=True,
+        )  # fmt: skip
+        await web_sessions.create_session(
+            db,
+            token_sha256=token_sha256(token),
+            provider="google",
+            issuer="",
+            subject="sub-2",
+            people=[t.member],
+            ttl=timedelta(days=1),
+            now=now,
+        )
+
+    async with page_client(db_session_factory, t.member) as client:
+        other = await client.get(_path(page))
+    async with page_client(db_session_factory) as client:
+        client.cookies.set(COOKIE, token, domain="web.example.com")
+        shell = await client.get(_path(page))
+
+    assert other.status_code == 404, "a Discord sign-in is not the reader's Google account"
+    assert shell.status_code == 200, shell.text
+    bridge = json.loads(re.search(r"const bridge = (.*);\n", shell.text).group(1))  # pyright: ignore[reportOptionalMemberAccess]
+    assert bridge["notes"] == note and "web.example.com" in bridge["hosts"], bridge
 
 
 async def test_the_page_api_refuses_cross_site_calls(
@@ -333,6 +389,7 @@ async def test_notify_saves_the_event_and_wakes_the_pages_watch(
     assert event is not None and event.data["delivered"] == 1, event
     assert skipped is not None and skipped.data["delivered"] == 0, skipped
     assert event.data["by"] == "Bea" and event.data["sender"] == "member"
+    assert event.data["email"] == "bea@example.com", "a signed-in sender's email"
     assert key_id is not None, "the web process enrolled a key it derives"
 
 

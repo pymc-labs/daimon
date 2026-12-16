@@ -11,7 +11,12 @@
 @media (prefers-color-scheme: dark) { :root { --bg: #0d1c37; --ink: #edf1f6; --mute: #9ca9bf; --line: #1b2c4b;
   --strong: #2a3c5f; --soft: #0a1931; --fill: #b4e7dd; --on-fill: #0c1f40; --ring: #6fd6c2; --link: #b4e7dd; } }
 html, body { margin: 0; height: 100%; background: #fff; }
-iframe { display: block; border: 0; width: 100%; height: 100%; }
+body { display: flex; flex-direction: column; }
+iframe { display: block; border: 0; width: 100%; flex: 1; min-height: 0; }
+.notes { max-height: 40vh; overflow: auto; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.notes summary { cursor: pointer; font-weight: 500; }
+.notes ul { margin: 8px 0 4px; padding-left: 20px; }
+.notes a { color: var(--link); overflow-wrap: anywhere; }
 .ui { font: 14px/1.5 "Inter Variable", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--ink); -webkit-font-smoothing: antialiased; }
 .toast { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); display: none; align-items: center;
@@ -44,6 +49,7 @@ iframe { display: block; border: 0; width: 100%; height: 100%; }
 </style>
 </head>
 <body>
+<details id="notes" class="notes ui" hidden><summary></summary><ul></ul></details>
 <iframe id="page" data-src="$src" title="$title" sandbox="$sandbox"
   allow="clipboard-write; fullscreen; autoplay; encrypted-media; picture-in-picture"></iframe>
 <div id="banner" class="toast ui" role="status"><span class="text" id="banner-text"></span><a id="signin-link" href="$signin" target="_top">Sign in again</a></div>
@@ -122,13 +128,29 @@ iframe { display: block; border: 0; width: 100%; height: 100%; }
     });
   }
 
-  // Links leave through here, never from the frame: another site opens only on a yes.
+  // Links for this viewer only, which the page never sees (`_notes/<account id>`).
+  if (bridge.notes) {
+    const notes = $$("notes");
+    notes.querySelector("summary").textContent = `$${bridge.notes.title} ($${bridge.notes.items.length})`;
+    for (const item of bridge.notes.items) {
+      const a = Object.assign(document.createElement("a"),
+        { href: item.url, target: "_blank", rel: "noopener noreferrer", textContent: item.text });
+      const li = document.createElement("li");
+      li.append(a);
+      notes.querySelector("ul").append(li);
+    }
+    notes.hidden = false;
+  }
+
+  // Links leave through here, never from the frame: another site opens only on a yes,
+  // this deployment's own (the app, the page site) at once.
   async function openLink(raw) {
     let url;
     try { url = new URL(raw); } catch { return; }
     if (!/^(https?|mailto):$$/.test(url.protocol)) return;
     const mail = url.protocol === "mailto:";
-    const ok = await sheet({
+    const own = !mail && bridge.hosts.includes(url.host);
+    const ok = own || await sheet({
       title: mail ? "Write an email?" : `Open $${url.host}?`,
       text: mail ? url.pathname : url.href,
       url: true,

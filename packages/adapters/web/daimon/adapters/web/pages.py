@@ -29,14 +29,17 @@ from daimon.adapters.web.security import SITE_SIGN_IN, content_host_of, netloc_o
 from daimon.adapters.web.viewer import PageVisitor, page_on, person_viewer, resolve_viewer
 from daimon.core.artifact_pages.access import (
     Role,
+    Viewer,
     admit,
     can_edit,
     is_link,
+    reader_of,
     sender_of,
     shown_as,
 )
 from daimon.core.artifact_pages.content import SANDBOX, content_policy, inject_runtime, shell_policy
 from daimon.core.artifact_pages.documents import (
+    NOTES_COLLECTION,
     DocumentWrite,
     build_list_query,
     check_doc_id,
@@ -272,6 +275,8 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
     asset_hosts = runtime.web.artifact_asset_hosts
     limiter = RateLimiter()
     limits = runtime.settings.artifact_pages
+    # Links to these open without asking: they are this deployment's own.
+    own_hosts = [netloc_of(o) for o in (origin, site) if o is not None]
 
     async def opennotice(
         db: AsyncSession, request: Request, public_id: str, link: str | None
@@ -334,7 +339,13 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                 else None
             )
             visitor = await person_viewer(
-                db, limits, artifact, ticket.person_id, link=link, google=ticket.org
+                db,
+                limits,
+                artifact,
+                ticket.person_id,
+                link=link,
+                google=ticket.org,
+                google_sub=ticket.google_sub,
             )
             viewer = visitor.viewer
             version = await artifact_store.get_version(db, artifact.id, ticket.version)
@@ -580,6 +591,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             data=data,
             sender=sender_of(viewer),
             by=viewer.name,
+            email=visitor.email if viewer.account_id and artifact.access != "public" else None,
             visible_outside_workspace=await artifact_store.visible_outside_workspace(db, artifact),
             event_id=uuid.uuid4(),
             now=now,
@@ -636,6 +648,16 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             {"role": m.role, "text": m.content, "at": m.created_at.isoformat()} for m in messages
         ]
 
+    async def note_of(db: AsyncSession, artifact: ArtifactRow, viewer: Viewer) -> JsonValue:
+        """The viewer's `_notes` document: under their account, or a locked page's reader's."""
+        reader = None if artifact.lock is None else reader_of(artifact.lock, viewer)
+        for account in (viewer.account_id, reader and reader.account_id):
+            if account is not None:
+                note = await artifact_store.get_doc(db, artifact.id, NOTES_COLLECTION, str(account))
+                if note is not None:
+                    return note.data
+        return None
+
     def refused(
         public_id: str, slug: str | None, k: str | None, visitor: PageVisitor, *, here: bool
     ) -> Response:
@@ -685,6 +707,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                 and not artifact.ask
                 and not await thumbnails_store.has_thumbnail(db, artifact.id, version.version)
             )
+            notes = await note_of(db, artifact, visitor.viewer)
         if version is None:
             return notice("Page not found", "There is no such version.", 404)
         if download is not None:
@@ -706,6 +729,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             link_digest=None if link is None else link_digest(link),
             site=here,
             org=visitor.viewer.org,
+            google_sub=visitor.viewer.google_sub,
         )
         shell_origin = site if here and site is not None else origin
         content_origin = shell_origin if content_host is None else content_host.origin(public_id)
@@ -721,6 +745,8 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             "thumbnail": f"/api/artifacts/{artifact.id}/versions/{version.version}/thumbnail"
             if capture
             else None,
+            "hosts": own_hosts,
+            "notes": notes,
         }
         body = _SHELL.substitute(
             title=html.escape(artifact.title),

@@ -21,24 +21,23 @@ from daimon.adapters.web.cookies import new_session_token, session_cookie_name, 
 from daimon.adapters.web.cookies import token_sha256 as sha256_of
 from daimon.adapters.web.faces import avatars_of
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.core.stores import spend_allowances, web_identities, web_invites, web_people
+from daimon.core.stores import web_invites, web_people
 from daimon.core.stores import web_roles as roles_store
 from daimon.core.stores import web_sessions as sessions_store
 from daimon.core.stores.domain import (
     WebInviteRow,
     WebPersonRow,
 )
-from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.web_admin import INVITE_PROVIDER as INVITE_PROVIDER
 from daimon.core.web_admin import SIGN_IN_LINK_TTL as SIGN_IN_LINK_TTL
+from daimon.core.web_admin import invite_workspace_name
 from daimon.core.web_admin import issue_link as issue_link
+from daimon.core.web_admin import join_invite as join_invite
 from daimon.core.web_admin import link_url as link_url
 from fastapi import APIRouter, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
-
-#: The provider a session opened by a link is recorded under.
-INVITE_PROVIDER = "invite"
 
 
 def _gone() -> HTTPException:
@@ -54,12 +53,6 @@ def _usable(invite: WebInviteRow | None, now: datetime) -> WebInviteRow:
     ):
         raise _gone()
     return invite
-
-
-async def _workspace_name(db: AsyncSession, invite: WebInviteRow) -> str:
-    """A workspace has no name of its own on the web; its people carry the platform's."""
-    people = await web_people.list_people(db, tenant_id=invite.tenant_id)
-    return next((p.workspace_name for p in people if p.workspace_name), "Daimon")
 
 
 async def _sender(db: AsyncSession, invite: WebInviteRow) -> str:
@@ -84,49 +77,6 @@ async def _opened_by(
         db, tenant_id=invite.tenant_id, invite_id=person.invite_id
     )
     return origin or invite, person
-
-
-async def join_invite(db: AsyncSession, invite: WebInviteRow, now: datetime) -> WebPersonRow:
-    """The person an invite brings in: their own account, sign-in and allowance."""
-    person_id = uuid.uuid4()
-    principal = await get_or_create_platform_principal(
-        db, tenant_id=invite.tenant_id, platform="web", external_id=str(person_id)
-    )
-    person = await web_people.create_invited(
-        db,
-        person_id=person_id,
-        tenant_id=invite.tenant_id,
-        account_id=principal.account_id,
-        kind=invite.role,
-        display_name=invite.email.split("@")[0] or "Guest",
-        workspace_name=await _workspace_name(db, invite),
-        email=invite.email or None,
-        invite_id=invite.id,
-        invited_by_account_id=invite.created_by_account_id,
-    )
-    await web_identities.link_identity(
-        db,
-        tenant_id=invite.tenant_id,
-        person_id=person.id,
-        provider=INVITE_PROVIDER,
-        issuer="",
-        subject=str(invite.id),
-        label=invite.email,
-        groups=(),
-    )
-    if invite.credit_usd > 0:
-        await spend_allowances.create_allowance(
-            db,
-            tenant_id=invite.tenant_id,
-            subject_kind="invite",
-            subject_id=str(invite.id),
-            agent_id=None,
-            amount_usd=invite.credit_usd,
-            window="total" if invite.role == "visitor" else "month",
-            starts_at=now,
-            created_by_account_id=invite.created_by_account_id,
-        )
-    return person
 
 
 def invites_router(runtime: WebRuntime) -> APIRouter:
@@ -155,7 +105,7 @@ def invites_router(runtime: WebRuntime) -> APIRouter:
                 await web_invites.find_by_token(db, token_sha256=sha256_of(token)), runtime.now()
             )
             origin, person = await _opened_by(db, invite)
-            workspace, sender = await _workspace_name(db, invite), await _sender(db, invite)
+            workspace, sender = await invite_workspace_name(db, invite), await _sender(db, invite)
         email = person.email or "" if person is not None else invite.email
         return {
             "workspace": workspace,

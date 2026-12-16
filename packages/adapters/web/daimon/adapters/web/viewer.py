@@ -38,8 +38,19 @@ class PageVisitor:
     email: str | None = None
 
 
+def google_sub_of(session: WebSessionRow) -> str | None:
+    """The Google account a session signed in with, which a locked page's reader must be."""
+    return session.subject if session.provider == "google" else None
+
+
 async def _viewer(
-    db: AsyncSession, person: WebPersonRow, *, admin: bool, link: str | None, org: bool = False
+    db: AsyncSession,
+    person: WebPersonRow,
+    *,
+    admin: bool,
+    link: str | None,
+    org: bool = False,
+    google_sub: str | None = None,
 ) -> Viewer:
     """Admins manage every page of their workspace; an outsider counts as a visitor, and
     so as no admin."""
@@ -54,6 +65,8 @@ async def _viewer(
         is_admin=admin and not outsider,
         link=link,
         org=org,
+        email=person.email,
+        google_sub=google_sub,
     )
 
 
@@ -67,7 +80,13 @@ def is_org(pages: ArtifactPagesSettings, person: WebPersonRow, *, google: bool) 
 
 
 async def viewer_of(db: AsyncSession, caller: WebCaller, link: str | None = None) -> Viewer:
-    return await _viewer(db, caller.person, admin=is_admin(caller.role), link=link)
+    return await _viewer(
+        db,
+        caller.person,
+        admin=is_admin(caller.role),
+        link=link,
+        google_sub=google_sub_of(caller.session),
+    )
 
 
 async def person_viewer(
@@ -78,9 +97,11 @@ async def person_viewer(
     *,
     link: str | None,
     google: bool = False,
+    google_sub: str | None = None,
 ) -> PageVisitor:
     """A content ticket's viewer as they stand now: anonymous once the person is gone,
-    suspended or out of the workspace. `google`: the shell's session signed in with Google."""
+    suspended or out of the workspace. `google`: the shell's session signed in with Google,
+    as `google_sub`."""
     person = (
         None
         if person_id is None
@@ -98,7 +119,12 @@ async def person_viewer(
     role = (await roles_of(db, [person], standings))[person.id]
     return PageVisitor(
         await _viewer(
-            db, person, admin=is_admin(role), link=link, org=is_org(pages, person, google=google)
+            db,
+            person,
+            admin=is_admin(role),
+            link=link,
+            org=is_org(pages, person, google=google),
+            google_sub=google_sub,
         ),
         signed_in=True,
         email=person.email,
@@ -149,7 +175,14 @@ async def resolve_viewer(
         email = next((p.email for p in people if p.email), None)
         return PageVisitor(Viewer(link=link), signed_in=True, email=email)
     org = is_org(runtime.settings.artifact_pages, caller.person, google=live.provider == "google")
-    viewer = await _viewer(db, caller.person, admin=is_admin(caller.role), link=link, org=org)
+    viewer = await _viewer(
+        db,
+        caller.person,
+        admin=is_admin(caller.role),
+        link=link,
+        org=org,
+        google_sub=google_sub_of(live),
+    )
     return PageVisitor(viewer, caller, signed_in=True, email=caller.person.email)
 
 
