@@ -20,11 +20,11 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+from daimon.testing.source_scan import REPO_ROOT, docstring_ids
+
 from .test_no_foreign_platform_names import (
-    _REPO,  # pyright: ignore[reportPrivateUsage]
     _SCANNED,  # pyright: ignore[reportPrivateUsage]
     _SKIPPED_FILES,  # pyright: ignore[reportPrivateUsage]
-    _docstring_ids,  # pyright: ignore[reportPrivateUsage]
     _in_log_call,  # pyright: ignore[reportPrivateUsage]
 )
 
@@ -133,7 +133,7 @@ def _scanned_files() -> list[Path]:
     return [
         path
         for root in _SCANNED
-        for path in sorted((_REPO / root).rglob("*.py"))
+        for path in sorted((REPO_ROOT / root).rglob("*.py"))
         if not any(part in path.as_posix() for part in _NOT_TEXT)
         and not path.as_posix().endswith(_SKIPPED_FILES)
     ]
@@ -213,7 +213,7 @@ def _person_facing_text(path: Path) -> Iterator[tuple[int, str]]:
     """Each string literal in `path` that a person or the model may read."""
     tree = ast.parse(path.read_text())
     parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-    skip = _docstring_ids(tree)
+    skip = docstring_ids(tree)
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
             continue
@@ -246,7 +246,7 @@ def _allowed_text(rel: str, text: str) -> bool:
 def test_person_facing_text_uses_everyday_words() -> None:
     offences: list[str] = []
     for path in _scanned_files():
-        rel = path.relative_to(_REPO).as_posix()
+        rel = path.relative_to(REPO_ROOT).as_posix()
         if rel in _ALLOWED_FILES:
             continue
         offences += [
@@ -264,7 +264,7 @@ def test_person_facing_text_uses_everyday_words() -> None:
 
 def test_person_facing_text_has_no_dot_separators() -> None:
     offences = [
-        f"{path.relative_to(_REPO).as_posix()}:{line}: {text[:90]!r}"
+        f"{path.relative_to(REPO_ROOT).as_posix()}:{line}: {text[:90]!r}"
         for path in _scanned_files()
         for line, text in _person_facing_text(path)
         if " · " in text or text.startswith("· ") or text.endswith(" ·")
@@ -277,11 +277,11 @@ def test_person_facing_text_has_no_dot_separators() -> None:
 
 
 def test_every_allowance_is_still_needed() -> None:
-    stale_files = [rel for rel in _ALLOWED_FILES if not _offences(_REPO / rel)]
+    stale_files = [rel for rel in _ALLOWED_FILES if not _offences(REPO_ROOT / rel)]
     stale_text = [
         f"{rel}: {start!r}"
         for rel, start in _ALLOWED_TEXT
-        if not any(text.startswith(start) for _, text, _ in _offences(_REPO / rel))
+        if not any(text.startswith(start) for _, text, _ in _offences(REPO_ROOT / rel))
     ]
 
     assert stale_files + stale_text == [], "no longer needed, remove them"

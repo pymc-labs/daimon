@@ -28,7 +28,7 @@ from daimon.core._models import (
     EvalSuiteVersionCase,
 )
 from pydantic import BaseModel, ConfigDict, JsonValue
-from sqlalchemy import case, delete, func, select, tuple_, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,7 +46,6 @@ class SuiteRow(_Row):
     name: str
     owner_key: str
     current_version: int
-    scrub_status: str
     source_instance: str | None
     archived_at: datetime | None
     created_at: datetime
@@ -64,7 +63,6 @@ class CaseRevisionRow(_Row):
     revision: int
     document: Document
     sha256: str
-    scrub_status: str | None
 
 
 class QueueRow(_Row):
@@ -107,8 +105,6 @@ class BlobRow(_Row):
     sha256: str
     size: int
     media_type: str
-    scrub: str
-    needs_human_check: bool
 
 
 class ArmRow(_Row):
@@ -127,7 +123,6 @@ class RunRow(_Row):
     suite_version: int
     status: str
     origin: str
-    scrub_status: str
     signature: str | None
     document: Document
 
@@ -188,7 +183,7 @@ async def create_suite(
         insert(EvalSuite)
         .values(
             tenant_id=tenant_id, key=key, name=name, owner_key=owner_key, current_version=0,
-            scrub_status="scrubbed", source_instance=source_instance,
+            source_instance=source_instance,
         )
         .on_conflict_do_nothing(constraint="uq_eval_suites_tenant_key")
         .returning(EvalSuite)
@@ -203,7 +198,6 @@ async def add_suite_version(
     version: int,
     document: Document,
     pins: Sequence[PinRow],
-    scrub_status: str,
     created_by: str | None,
     signature: str | None = None,
 ) -> None:
@@ -211,7 +205,7 @@ async def add_suite_version(
     session.add(
         EvalSuiteVersion(
             suite_id=suite.id, version=version, tenant_id=suite.tenant_id, document=document,
-            scrub_status=scrub_status, signature=signature, created_by=created_by,
+            signature=signature, created_by=created_by,
         )
     )  # fmt: skip
     await session.flush()
@@ -230,7 +224,6 @@ async def add_suite_version(
             .values(
                 current_version=version,
                 name=name if isinstance(name, str) else suite.name,
-                scrub_status=scrub_status,
             )
         )
     await session.flush()
@@ -245,29 +238,6 @@ async def suite_document(
         )
     )
     return row
-
-
-async def version_scrub(session: AsyncSession, *, suite_id: uuid.UUID, version: int) -> str | None:
-    """How scrubbed a suite version's cases are; None when there is no such version."""
-    return await session.scalar(
-        select(EvalSuiteVersion.scrub_status).where(
-            EvalSuiteVersion.suite_id == suite_id, EvalSuiteVersion.version == version
-        )
-    )
-
-
-async def revision_scrubs(
-    session: AsyncSession, keys: Sequence[tuple[uuid.UUID, int]]
-) -> list[str | None]:
-    """The stored scrub status of each (case id, revision); a missing one reads as None."""
-    if not keys:
-        return []
-    rows = await session.execute(
-        select(EvalCaseRevision.case_id, EvalCaseRevision.revision, EvalCaseRevision.scrub_status)
-        .where(tuple_(EvalCaseRevision.case_id, EvalCaseRevision.revision).in_(list(keys)))
-    )  # fmt: skip
-    found = {(c, r): s for c, r, s in rows.tuples()}
-    return [found.get(k) for k in keys]
 
 
 async def version_cases(
@@ -291,7 +261,7 @@ async def version_cases(
 def _revision(row: EvalCaseRevision, key: str) -> CaseRevisionRow:
     return CaseRevisionRow(
         case_id=row.case_id, key=key, revision=row.revision, document=row.document,
-        sha256=row.sha256, scrub_status=row.scrub_status,
+        sha256=row.sha256,
     )  # fmt: skip
 
 
@@ -319,7 +289,6 @@ async def add_case_revision(
     fidelity: str,
     flags: Sequence[str],
     blob_shas: Iterable[str],
-    scrub_status: str | None,
     created_by: str | None,
 ) -> uuid.UUID:
     """Store a case revision, making the case on first use; returns the case id."""
@@ -337,7 +306,7 @@ async def add_case_revision(
         EvalCaseRevision(
             case_id=case_id, revision=revision, tenant_id=suite.tenant_id, document=document,
             sha256=sha256, fidelity=fidelity, flags=list(flags), blob_shas=sorted(blob_shas),
-            scrub_status=scrub_status, created_by=created_by,
+            created_by=created_by,
         )
     )  # fmt: skip
     await session.flush()
@@ -394,19 +363,12 @@ async def set_shares(session: AsyncSession, suite: SuiteRow, shares: Iterable[Sh
 async def put_blob(
     session: AsyncSession, *, tenant_id: uuid.UUID, blob: BlobRow, content: bytes | None
 ) -> None:
-    """Keep a blob's metadata, and its bytes when there is no artifact store (`content`).
-
-    The same bytes kept again only get worse: unscrubbed and needing a check stick.
-    """
+    """Keep a blob's metadata, and its bytes when there is no artifact store (`content`)."""
     new = insert(EvalBlob).values(tenant_id=tenant_id, content=content, **blob.model_dump())
     await session.execute(
         new.on_conflict_do_update(
             index_elements=[EvalBlob.tenant_id, EvalBlob.sha256],
             set_={
-                "scrub": case(
-                    (new.excluded.scrub == "unscrubbed", "unscrubbed"), else_=EvalBlob.scrub
-                ),
-                "needs_human_check": EvalBlob.needs_human_check | new.excluded.needs_human_check,
                 "content": func.coalesce(EvalBlob.content, new.excluded.content),
             },
         )
@@ -417,13 +379,9 @@ async def blob_rows(
     session: AsyncSession, *, tenant_id: uuid.UUID, shas: Iterable[str]
 ) -> dict[str, BlobRow]:
     rows = await session.execute(
-        select(
-            EvalBlob.sha256,
-            EvalBlob.size,
-            EvalBlob.media_type,
-            EvalBlob.scrub,
-            EvalBlob.needs_human_check,
-        ).where(EvalBlob.tenant_id == tenant_id, EvalBlob.sha256.in_(list(shas)))
+        select(EvalBlob.sha256, EvalBlob.size, EvalBlob.media_type).where(
+            EvalBlob.tenant_id == tenant_id, EvalBlob.sha256.in_(list(shas))
+        )
     )
     return {r.sha256: BlobRow.model_validate(r) for r in rows}
 
@@ -434,24 +392,21 @@ async def blob_content(session: AsyncSession, *, tenant_id: uuid.UUID, sha256: s
     )
 
 
-async def blob_uses(
-    session: AsyncSession, *, tenant_id: uuid.UUID, sha256: str
-) -> list[tuple[uuid.UUID, str | None]]:
-    """Each suite whose case revisions or run items reference a blob, with how scrubbed that
-    revision or run is."""
+async def blob_uses(session: AsyncSession, *, tenant_id: uuid.UUID, sha256: str) -> list[uuid.UUID]:
+    """Each suite whose case revisions or run items reference a blob."""
     cases = (
-        select(EvalCase.suite_id, EvalCaseRevision.scrub_status)
+        select(EvalCase.suite_id)
         .join(EvalCaseRevision, EvalCaseRevision.case_id == EvalCase.id)
         .where(
             EvalCaseRevision.tenant_id == tenant_id, EvalCaseRevision.blob_shas.contains([sha256])
         )
     )
     runs = (
-        select(EvalRun.suite_id, EvalRun.scrub_status)
+        select(EvalRun.suite_id)
         .join(EvalRunItem, EvalRunItem.run_id == EvalRun.id)
         .where(EvalRunItem.tenant_id == tenant_id, EvalRunItem.blob_shas.contains([sha256]))
     )
-    return list((await session.execute(cases.union(runs))).tuples())
+    return list(await session.scalars(cases.union(runs)))
 
 
 async def suite_blobs(session: AsyncSession, *, suite_id: uuid.UUID) -> set[str]:
@@ -481,8 +436,7 @@ async def record_bundle(
     session.add(
         EvalBundle(
             tenant_id=tenant_id, direction=direction, key=str(manifest["id"]), manifest=manifest,
-            actor_key=actor_key, scrub_status=str(_get(manifest, "scrub", "status")),
-            signature=signature,
+            actor_key=actor_key, signature=signature,
         )
     )  # fmt: skip
     await session.flush()
@@ -585,17 +539,15 @@ async def add_run(
     items: Sequence[tuple[Document, Iterable[str]]],
     scores: Sequence[Document],
     reviews: Sequence[Document],
-    scrub_status: str,
     created_by: str | None,
     signature: str | None = None,
 ) -> uuid.UUID:
-    """Store a whole run as a bundle carries it; items come with the blobs they reference.
-    `scrub_status` is the worst of the run's content and the suite version it ran."""
+    """Store a whole run as a bundle carries it; items come with the blobs they reference."""
     suite_pin = _get(document, "suite", "version")
     run = EvalRun(
         tenant_id=tenant_id, key=document["id"], suite_id=suite_id, suite_version=suite_pin,
         status=document["status"], origin=str(_get(document, "origin", "kind")), document=document,
-        scrub_status=scrub_status, signature=signature, created_by=created_by,
+        signature=signature, created_by=created_by,
     )  # fmt: skip
     session.add(run)
     await session.flush()

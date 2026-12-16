@@ -564,7 +564,7 @@ async def test_a_tool_added_behind_a_staged_switch_keeps_a_stored_copy_valid_unt
 
     request, *_ = template
     staged = [key for key in CAPABILITY_KEYS if "shadow" in FEATURES[key].values]
-    assert len(staged) == 4, "history_search, builtin_integrations, github_user_access, spaces"
+    assert len(staged) == 2, "github_user_access, spaces"
     added = {key: f"{key}_tool" for key in staged}
     for key, name in added.items():
         monkeypatch.setitem(tool_gate._TOOLS, key, frozenset({name}))

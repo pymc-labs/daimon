@@ -1,4 +1,4 @@
-"""`EvalService` against Postgres: bundle round trips, imports, scrub-gated shares, blobs."""
+"""`EvalService` against Postgres: bundle round trips, imports, shares, blobs."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from daimon.core.config import EvalsSettings
 from daimon.core.evals.access import Share, Subject, WorkspaceRole
 from daimon.core.evals.bundle import DirSource, ZipSource, sign, to_zip
-from daimon.core.evals.draft import Completion
 from daimon.core.evals.format import (
     Arm,
     Case,
@@ -44,7 +43,6 @@ from daimon.core.evals.service import (
     EvalService,
     ExportRequest,
     Page,
-    SuiteCasePick,
     SuiteDraft,
     SuitePick,
 )
@@ -134,69 +132,19 @@ async def test_bundle_when_exported_and_imported_elsewhere_then_documents_are_eq
     assert _documents(back) == _documents(there), "import then export changes nothing"
 
 
-async def test_unscrubbed_bundle_when_imported_then_only_an_accepting_admin_succeeds(
+async def test_share_when_viewer_added_then_suite_case_and_run_are_visible(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    service, admin, _ = await _setup(db_session, db_session_factory, "admin")
-    member = Subject(tenant_id=admin.tenant_id, platform="web", key="kim", role="member")
-    data = _edited({}, lambda m: m | {"scrub": {"status": "unscrubbed", "unchecked_blobs": 0}})
-    with pytest.raises(EvalForbidden, match="must accept"):
-        await service.import_bundle(admin, _chunks(data))
-    with pytest.raises(EvalForbidden, match="owner or an admin"):
-        await service.import_bundle(member, _chunks(data), accept_unscrubbed=True)
-    report = await service.import_bundle(admin, _chunks(data), accept_unscrubbed=True)
+    service, alex, _ = await _setup(db_session, db_session_factory, "member")
+    sam = Subject(tenant_id=alex.tenant_id, platform="web", key="sam", role="member")
+    report = await service.import_bundle(alex, _chunks(to_zip(_files())))
     [run_id] = report.runs
-    assert run_id != RUN, "an accepting admin imports it, under a new id"
-    sam = Subject(tenant_id=admin.tenant_id, platform="web", key="sam", role="member")
-    with pytest.raises(EvalForbidden, match="not scrubbed"):
-        await service.share(admin, SUITE, [Share(kind="person", id="sam", role="viewer")])
-    with pytest.raises(EvalNotFound):
-        await service.run(sam, run_id)  # the run came unscrubbed: shares never reach it
-
-
-async def test_share_when_unscrubbed_case_is_added_then_viewers_lose_it(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    service, alex, _ = await _setup(db_session, db_session_factory, "member")
-    sam = Subject(tenant_id=alex.tenant_id, platform="web", key="sam", role="member")
-    await service.import_bundle(alex, _chunks(to_zip(_files())))
+    assert await service.suites(sam) == [], "unshared suites stay hidden"
     await service.share(alex, SUITE, [Share(kind="person", id="sam", role="viewer")])
-    assert [s.id for s in await service.suites(sam)] == [SUITE], "a scrubbed suite is shared"
+    assert [s.id for s in await service.suites(sam)] == [SUITE], "a shared suite is visible"
     case = json.loads(EXAMPLE.read(CASES))
-    del case["provenance"]["scrub"]  # no scrub record reads as unscrubbed
-    ref = await service.put_case(alex, SUITE, case)
-    with pytest.raises(EvalNotFound):
-        await service.case(sam, SUITE, case["id"])
-    await service.save_suite(
-        alex, SuiteDraft(id=SUITE, name="Support", cases=[SuiteCasePick(id=ref.id)])
-    )
-    assert await service.suites(sam) == [], "a viewer no longer sees it"
-    with pytest.raises(EvalNotFound):
-        await service.cases(sam, SUITE)
-    assert [c.revision for c in await service.cases(alex, SUITE)] == [2], "the owner still does"
-
-
-async def test_draft_when_viewer_or_unscrubbed_case_then_refused_before_any_model_call(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    service, alex, _ = await _setup(db_session, db_session_factory, "member")
-    sam = Subject(tenant_id=alex.tenant_id, platform="web", key="sam", role="member")
-    await service.import_bundle(alex, _chunks(to_zip(_files())))
-    await service.share(alex, SUITE, [Share(kind="person", id="sam", role="viewer")])
-    case = json.loads(EXAMPLE.read(CASES))
-
-    async def paid(*_: object) -> Completion:
-        raise AssertionError("no model call")
-
-    with pytest.raises((EvalForbidden, EvalNotFound)):
-        await service.draft_expectations(sam, SUITE, [case["id"]], complete=paid, confirm=True)
-    del case["provenance"]["scrub"]
-    ref = await service.put_case(alex, SUITE, case)
-    await service.save_suite(
-        alex, SuiteDraft(id=SUITE, name="Support", cases=[SuiteCasePick(id=ref.id)])
-    )
-    with pytest.raises(EvalRefused, match="only scrubbed"):
-        await service.draft_expectations(alex, SUITE, [case["id"]], complete=paid, confirm=True)
+    assert (await service.case(sam, SUITE, case["id"]))["id"] == case["id"], "its cases too"
+    assert (await service.run(sam, run_id)).id == run_id, "and its runs"
 
 
 async def test_imported_run_when_unfinished_then_stored_as_cancelled_record(
@@ -260,19 +208,6 @@ async def test_trusted_keys_when_set_then_only_bundles_they_signed_import(
         await service.import_bundle(admin, _chunks(to_zip(_files())))
     report = await service.import_bundle(admin, _chunks(_edited({}, lambda m: sign(m, key))))
     assert report.signature == "valid", "a bundle a trusted key signed imports"
-
-
-async def test_suite_when_imported_from_an_unscrubbed_bundle_then_its_version_is_unscrubbed(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
-) -> None:
-    service, admin, _ = await _setup(db_session, db_session_factory, "admin")
-    data = _edited({}, lambda m: m | {"scrub": {"status": "unscrubbed", "unchecked_blobs": 0}})
-    await service.import_bundle(admin, _chunks(data), accept_unscrubbed=True)
-    async with db_session_factory() as session:
-        suite = await store.suite_by_key(session, tenant_id=admin.tenant_id, key=SUITE)
-        assert suite is not None
-        scrub = await store.version_scrub(session, suite_id=suite.id, version=1)
-    assert (scrub, suite.scrub_status) == ("unscrubbed", "unscrubbed"), "the manifest's word holds"
 
 
 async def test_run_when_a_reviewer_reads_it_then_arms_and_item_ids_are_neutral(

@@ -48,7 +48,7 @@ failed read does not expire facts.
 
 A server with no internal roles gets no facts.
 
-Where Spaces or the history search is Report only or On, each publish also writes the raw
+Where Spaces is Report only or On, each publish also writes the raw
 facts the read states (`audience_raw`), in the same transaction and for the same
 generation, and each audience event since is applied to them as a single change, in order,
 by the server's one raw-facts writer. The switches are read before the publishing
@@ -875,8 +875,8 @@ class AudienceSync:
         return True
 
     async def _raw_wanted(self, tenant_id: uuid.UUID) -> bool:
-        """Whether a publish writes raw facts: Spaces or the history search is Report only or
-        On. Read in its own transaction before the publishing one and bounded by
+        """Whether a publish writes raw facts: Spaces is Report only or On. Read in its own
+        transaction before the publishing one and bounded by
         `switch_wait_s`, so a slow or failed read never stops or delays the room facts past
         that bound; it counts as Off for this publish, and the facts already written then
         read as stale."""

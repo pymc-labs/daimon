@@ -302,15 +302,6 @@
   "POST /api/evals/suites": {
    "exempt": "evals are web-only for now"
   },
-  "POST /api/evals/suites/{suite_id}/cases/draft": {
-   "exempt": "evals are web-only for now"
-  },
-  "POST /api/evals/suites/{suite_id}/cases/from-thread": {
-   "exempt": "evals are web-only for now"
-  },
-  "POST /api/evals/suites/{suite_id}/dedupe": {
-   "exempt": "evals are web-only for now"
-  },
   "POST /api/github/connect/{step}": {
    "exempt": "the GitHub connect pages every platform's link opens; the invitation is the authority"
   },

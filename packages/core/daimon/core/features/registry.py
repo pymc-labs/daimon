@@ -1402,15 +1402,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         requires=("microsoft_accounts",),
         page="teams.md#microsoft-account-optional",
     ),
-    _staged(
-        "builtin_integrations",
-        "Built-in integrations",
-        (
-            "Lets Daimon use the team's accounts, such as HubSpot, Google and Notion. Not"
-            " in use yet."
-        ),
-        page="features.md#built-in-integrations",
-    ),
     FeatureSpec(
         key="thread_providers",
         name="Other providers per conversation",
@@ -1847,12 +1838,6 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="context.md#bind-a-provider",
-    ),
-    _staged(
-        "history_search",
-        "History search",
-        "Lets Daimon search the team's past chat, meetings and files. Not in use yet.",
-        page="features.md#history-search",
     ),
     FeatureSpec(
         key="history_depth",

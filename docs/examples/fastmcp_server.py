@@ -1,0 +1,202 @@
+"""An MCP server on FastMCP behind Daimon's door: the same two checks as `signed_server.py`,
+wired into a framework.
+
+Install:  pip install fastmcp \\
+          "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subdirectory=packages/door"
+Run:      SERVER_NAME=tools SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' \\
+          python fastmcp_server.py
+
+`behind_the_door` is the part to copy. FastMCP's bearer check runs `Door.token` on every request
+(a refusal is its 401), and a middleware runs `Door.call` on every tool call (a refusal is an
+error result, and the tool does not run). A tool reads the checked audience from `AUDIENCE`; a
+write gets exactly the arguments Daimon approved and answers with a `receipt`. Which tools write
+is read from each tool's `readOnlyHint`, the same annotation Daimon sorts them by. FastMCP reads
+the JSON-RPC envelope itself, after the token is checked, so the answer to an envelope it cannot
+read is FastMCP's.
+
+It keeps spent token ids in memory, which is for a demonstration only: a real server keeps them
+in one table every process shares (`daimon_door.SpentIds`).
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable, Collection, Sequence
+from contextvars import ContextVar
+from typing import Literal
+
+from daimon_door import (
+    Audience,
+    Door,
+    Identity,
+    MemorySpentIds,
+    Refused,
+    SpentIds,
+    write_result,
+)
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AccessToken, TokenVerifier
+from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import Tool
+from fastmcp.tools.base import ToolResult
+from mcp.types import CallToolRequestParams, CallToolResult, ContentBlock, ToolAnnotations
+from pydantic import ConfigDict, InstanceOf
+
+AUDIENCE: ContextVar[Audience] = ContextVar("audience")
+"""The checked audience of the tool call running now."""
+CHECK_FAILED = "Nothing was done: Daimon's signed call could not be checked."
+NOT_APPROVED = "Nothing changed: this change was not approved as sent."
+
+
+class DoorAccess(AccessToken):
+    """FastMCP's access token, carrying the identity the door verified."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    identity: InstanceOf[Identity]
+
+
+class DoorAuth(TokenVerifier):
+    """FastMCP's bearer check, over `Door.token`: a refused token is FastMCP's 401."""
+
+    def __init__(self, door: Door) -> None:
+        super().__init__()
+        self.door = door
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        try:
+            identity = await self.door.token(token)
+        except Refused:
+            return None
+        # No `expires_at`: the door has checked `exp` against its own clock.
+        return DoorAccess(
+            token=token, client_id=identity.issuer, scopes=[], expires_at=None, identity=identity
+        )
+
+
+class DoorMiddleware(Middleware):
+    """`Door.call` on every tool call, before the tool reads its arguments."""
+
+    def __init__(self, door: Door) -> None:
+        super().__init__()
+        self.door = door
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        token = get_access_token()
+        if not isinstance(token, DoorAccess):
+            raise ToolError(CHECK_FAILED)
+        request = context.fastmcp_context and context.fastmcp_context.request_context
+        meta = request.meta if request else None
+        params = {
+            "name": context.message.name,
+            "arguments": context.message.arguments,
+            "_meta": meta.model_extra if meta else None,
+        }
+        try:
+            call = self.door.call(token.identity, params)
+        except Refused as refused:  # an error result; the tool does not run
+            raise ToolError(NOT_APPROVED if refused.stage == "approval" else CHECK_FAILED) from None
+        # A write runs on exactly the approved arguments, whatever the request's own held.
+        message = context.message.model_copy(update={"arguments": call.arguments})
+        reset = AUDIENCE.set(call.audience)
+        try:
+            return await call_next(context.copy(message=message))
+        finally:
+            AUDIENCE.reset(reset)
+
+
+class Receipt(ToolResult):
+    """A write's answer exactly as `write_result` makes it: a plain FastMCP result cannot be an
+    error that also carries `_meta`, which an unconfirmed write needs."""
+
+    answer: CallToolResult | None = None
+
+    def to_mcp_result(
+        self,
+    ) -> list[ContentBlock] | tuple[list[ContentBlock], dict[str, object]] | CallToolResult:
+        return self.answer or super().to_mcp_result()
+
+
+def receipt(
+    text: str,
+    *,
+    outcome: Literal["done", "failed", "unconfirmed"] = "done",
+    link: str | None = None,
+) -> Receipt:
+    """A write's answer: a receipt only, never data (`daimon_door.write_result`)."""
+    answer = CallToolResult.model_validate(write_result(text, outcome=outcome, link=link))
+    made = Receipt(content=answer.content)  # ToolResult's own __init__ takes no other field
+    made.answer = answer
+    return made
+
+
+def behind_the_door(
+    name: str,
+    keys: str,
+    spent: SpentIds,
+    tools: Sequence[Tool],
+    *,
+    needs_a_person: Collection[str] = (),
+    issuer: str = "daimon",
+    clock: Callable[[], float] = time.time,
+) -> FastMCP:
+    """A FastMCP server named `name` with `tools`, every call checked by Daimon's door."""
+    writes = {
+        tool.name for tool in tools if not (tool.annotations and tool.annotations.readOnlyHint)
+    }
+    door = Door(
+        name,
+        keys,
+        spent=spent,
+        writes=writes,
+        needs_a_person=needs_a_person,
+        issuer=issuer,
+        clock=clock,
+    )
+    return FastMCP(name, auth=DoorAuth(door), middleware=[DoorMiddleware(door)], tools=tools)
+
+
+# --- Your own tools: replace these with yours ---------------------------------------------------
+
+NOTES = [
+    {"space": "support", "text": "Refunds over 100 need a second person."},
+    {"space": "sales", "text": "Renewal call with the Acme team on Friday."},
+]
+
+
+def search_notes() -> str:
+    """Search the notes your Spaces open to you."""
+    opened = {space.name for space in AUDIENCE.get().open_spaces}  # your rule
+    found = [note["text"] for note in NOTES if note["space"] in opened]
+    return "\n".join(found) or "Nothing in the Spaces open to you here."
+
+
+def add_note(space: str, text: str) -> Receipt:
+    """Add a note to one of your Spaces: its name and the text."""
+    if space not in {s.name for s in AUDIENCE.get().open_spaces}:
+        return receipt("Nothing changed: that Space is not open to you here.", outcome="failed")
+    NOTES.append({"space": space, "text": text})
+    # When a write's outcome cannot be known (a service's answer was lost), answer
+    # receipt(..., outcome="unconfirmed").
+    return receipt(f"Added note {len(NOTES)}.")
+
+
+TOOLS = [
+    Tool.from_function(search_notes, annotations=ToolAnnotations(readOnlyHint=True)),
+    Tool.from_function(
+        add_note, annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False)
+    ),
+]
+
+
+if __name__ == "__main__":
+    server = behind_the_door(
+        os.environ["SERVER_NAME"], os.environ["SIGNED_SERVER_PUBLIC_KEY"], MemorySpentIds(), TOOLS
+    )
+    server.run(transport="http", port=int(os.environ.get("PORT", "8080")), stateless_http=True)

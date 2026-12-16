@@ -33,6 +33,14 @@ _spec = importlib.util.spec_from_file_location("ci_plan", _ROOT / "scripts/ci/pl
 assert _spec and _spec.loader
 _plan = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_plan)
+_runs_spec = importlib.util.spec_from_file_location(
+    "workflow_pytest_runs", _ROOT / "tests/workflow_pytest_runs.py"
+)
+assert _runs_spec and _runs_spec.loader
+_runs = importlib.util.module_from_spec(_runs_spec)
+_runs_spec.loader.exec_module(_runs)
+pytest_runs = _runs.pytest_runs
+pytest_targets = _runs.pytest_targets
 
 
 def _legs(job: dict[str, Any]) -> list[dict[str, Any]]:
@@ -93,7 +101,7 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
     for suite in {leg["suite"] for leg in legs + discord_legs}:
         assert len({leg["paths"] for leg in legs + discord_legs if leg["suite"] == suite}) == 1
     assert {leg["suite"] for leg in legs} == {
-        "core", "mcp", "slack", "teams", "web", "parity", "simulated",
+        "core", "mcp", "slack", "teams", "web", "parity", "simulated", "recorded",
     }  # fmt: skip
     assert {leg["suite"] for leg in discord_legs} == {"discord"}
     for name in ("pytest-db", "pytest-discord"):
@@ -132,6 +140,8 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
         # Core's compute caller and task scripts against the session server. The image
         # build itself is a docker-build step, which a deploy does not wait for.
         "compute-session",
+        # The door package and its frozen contract: a deploy waits for them like any leg.
+        "door",
     }
     # No status override: GitHub's default needs gate skips after failure/skip.
     assert not any(status in deploy["if"] for status in ("always()", "failure()", "cancelled()"))
@@ -150,7 +160,6 @@ def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
         "pytest-staging-config",
         "pytest-light",
         "pytest-notebook-host",
-        "pytest-pgvector",
         "journeys-offline",
         "eval-sandbox-image",
     }
@@ -166,8 +175,41 @@ def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:
             elif "-m slow" not in command:
                 assert " -n 4 --dist worksteal " in command
             if "-m slow" not in command:
-                assert "--durations=20" in command
                 assert "--junitxml=" in command
+
+
+def test_the_pytest_run_scan_finds_each_spelling() -> None:
+    assert pytest_runs("uv run pytest a -n 2 \\\n  --durations=50 && echo done") == [
+        "uv run pytest a -n 2    --durations=50 "
+    ]
+    assert pytest_runs("uv pip install pytest pytest-xdist && exec python -m pytest b") == [
+        "-m pytest b"
+    ]
+    assert pytest_runs("uv run --with playwright==1.63.0 pytest c") != []
+    assert pytest_runs("uv run python scripts/ci/plan.py") == []
+    assert pytest_targets(
+        "python -m pytest -c x.ini --rootdir . packages/mux/tests -n 4 --timeout=300 -p no:x t"
+    ) == ["packages/mux/tests", "t"]
+
+
+def test_every_pytest_run_in_every_workflow_lists_its_fifty_slowest_tests() -> None:
+    """So a slow test shows in every log: CI's jobs, the standalone mux run, the image's own
+    Python and the other workflows that run pytest."""
+    runs = [
+        (path.name, name, command)
+        for path in sorted(_WORKFLOWS.glob("*.yml"))
+        for name, job in _workflow(path.name).get("jobs", {}).items()
+        for step in job.get("steps", [])
+        for command in pytest_runs(step.get("run", ""))
+    ]
+    assert {workflow for workflow, _, _ in runs} >= {"ci.yml", "azure-infra.yml", "contract.yml"}
+    assert {job for workflow, job, _ in runs if workflow == "ci.yml"} >= {
+        "pytest-db",
+        "mux-standalone",
+        "image-smoke",
+    }
+    missing = [run for run in runs if "--durations=50" not in run[2]]
+    assert not missing, missing
 
 
 def test_core_legs_check_out_full_history() -> None:
@@ -989,7 +1031,7 @@ def test_guard_jobs_run_the_checks_in_parallel_and_stay_out_of_the_deploy_gate()
     assert "tests/simulated" in runs("image-smoke")
     # The tooling added to the image is what the lock pins.
     lock = (_ROOT / "uv.lock").read_text()
-    for pin in re.findall(r"\b(pytest[\w-]*)==([\d.]+)", runs("image-smoke")):
+    for pin in re.findall(r"\b(pytest[\w-]*|hypothesis)==([\d.]+)", runs("image-smoke")):
         assert f'name = "{pin[0]}"\nversion = "{pin[1]}"' in lock, pin
     assert any(s.get("with", {}).get("load") for s in jobs["image-smoke"]["steps"])
     assert "scripts/ci/migration_upgrade.py" in runs("migration-upgrade")

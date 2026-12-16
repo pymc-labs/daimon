@@ -289,9 +289,6 @@ EXEMPT: dict[str, str] = {
         "as POST /api/evals/suites"
     ),
     "PUT /api/evals/suites/{suite_id}/cases/{case_id}": ("as POST /api/evals/suites"),
-    "POST /api/evals/suites/{suite_id}/cases/from-thread": ("as POST /api/evals/suites"),
-    "POST /api/evals/suites/{suite_id}/cases/draft": ("as POST /api/evals/suites"),
-    "POST /api/evals/suites/{suite_id}/dedupe": ("as POST /api/evals/suites"),
     "POST /api/evals/cases/validate": ("checks a case and stores nothing"),
     "POST /api/evals/arms": ("as POST /api/evals/suites"),
     "POST /api/evals/queues": ("as POST /api/evals/suites"),

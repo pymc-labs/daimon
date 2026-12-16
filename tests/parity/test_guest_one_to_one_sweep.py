@@ -10,10 +10,7 @@ from __future__ import annotations
 
 import ast
 
-from .test_no_foreign_platform_names import (
-    _REPO,  # pyright: ignore[reportPrivateUsage]
-    _docstring_ids,  # pyright: ignore[reportPrivateUsage]
-)
+from daimon.testing.source_scan import REPO_ROOT, docstring_ids
 
 _ROOTS = (
     "packages/adapters/mcp/daimon",
@@ -78,10 +75,10 @@ _CLASSIFIED: dict[tuple[str, str], str] = {
 def _mentions() -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for root in _ROOTS:
-        for path in sorted((_REPO / root).rglob("*.py")):
+        for path in sorted((REPO_ROOT / root).rglob("*.py")):
             tree = ast.parse(path.read_text())
-            docstrings = _docstring_ids(tree)
-            rel = path.relative_to(_REPO).as_posix()
+            docstrings = docstring_ids(tree)
+            rel = path.relative_to(REPO_ROOT).as_posix()
             found += [
                 (rel, node.value)
                 for node in ast.walk(tree)

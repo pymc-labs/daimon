@@ -152,7 +152,9 @@ placed by path hash and the shards drift out of balance.
 
 A pull request runs only the jobs its changed files need: `scripts/ci/plan.py`
 maps each path to the suites that cover it and starts only their jobs and matrix
-legs; main runs everything. A path
+legs; main runs everything. The one exception is the door package's tests, which run
+on every pull request: they check the frozen door contract and replay its recorded
+examples. A path
 the planner does not know runs every job. A test that reads a file outside its
 own package, such as a manifest under `docs/`, needs that file in the planner's
 `FILES`; `tests/test_ci_plan.py` flags the reads it can find.
@@ -205,9 +207,10 @@ never add one for a rule you have not written down in prose.
 
 `scripts/lint_designators.sh` (pre-commit and CI) guards the other
 direction: this repository is public, so it must not name the maintainers'
-private planning repository, production hostnames or cloud project ids, or a
-person's home directory. Describe the behaviour instead, and use neutral
-example names such as "Acme" or `example-client` in skills and tests.
+private planning repository or a person's home directory. Describe the
+behaviour instead, and use neutral example names such as "Acme" or
+`example-client` in skills and tests. The maintainers also check code for
+production hostnames and cloud project ids, outside the repository.
 
 The lint also reads a private list of names that must never appear, one
 regular expression per line, matched case-insensitively between

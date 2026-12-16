@@ -69,7 +69,6 @@ class RunDraft(BaseModel):
 class _Plan:
     suite: store.SuiteRow
     version: int
-    scrub: str
     cases: list[tuple[store.CaseRevisionRow, Case]]
     arms: list[Arm]
     judges: list[JudgeConfig]
@@ -192,9 +191,8 @@ class RunService:
             sandbox_rate_usd_per_hour=float(settings.sandbox_rate_usd_per_hour), at=self._clock(),
             markup=float(self._settings.billing.markup),
         )  # fmt: skip
-        scrub = await store.version_scrub(session, suite_id=suite.id, version=number)
         return _Plan(
-            suite=suite, version=number, scrub=scrub or "unscrubbed", cases=cases, arms=arms,
+            suite=suite, version=number, cases=cases, arms=arms,
             judges=[offered[j] for j in draft.judge_ids], estimate=estimate,
         )  # fmt: skip
 
@@ -249,7 +247,7 @@ class RunService:
             stored = await store.add_run(
                 session, tenant_id=actor.tenant_id, suite_id=plan.suite.id,
                 document=to_document(run), items=[(to_document(i), ()) for i in items],
-                scores=[], reviews=[], scrub_status=plan.scrub, created_by=actor.key,
+                scores=[], reviews=[], created_by=actor.key,
             )  # fmt: skip
             await eval_runs.set_cap(session, run_id=stored, cap_usd=cap_usd)
         return run
@@ -283,8 +281,7 @@ class RunService:
                 suite = await store.suite_by_key(session, tenant_id=actor.tenant_id, key=summary.id)
                 assert suite is not None
                 for row in await store.runs_of_suite(session, suite_id=suite.id):
-                    if summary.role == "owner" or row.scrub_status == "scrubbed":
-                        found.append(Run.model_validate(row.document))
+                    found.append(Run.model_validate(row.document))
         return sorted(found, key=_newest, reverse=True)
 
     async def status(self, actor: Subject, run_id: str) -> Run | BlindRun:

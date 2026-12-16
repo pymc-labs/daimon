@@ -1,1 +1,0 @@
-- **A `history` schema for the copied history store.** Upgrading adds a `history` schema that holds no workspace data yet, and the `vector` extension where the server offers pgvector. Nothing reads or writes it.

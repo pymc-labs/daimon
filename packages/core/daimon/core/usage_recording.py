@@ -64,7 +64,6 @@ SPEND_LEDGER_REASONS: tuple[str, ...] = (
     "classifier_debit",
     "thread_naming_debit",
     "owner_notice_debit",
-    "eval_draft_debit",
     "eval_simulator_debit",
     "eval_cli_debit",
     "eval_judge_debit",
@@ -601,7 +600,6 @@ async def record_thread_naming_usage(
 _AUXILIARY_PURPOSES = {
     "thread_naming": ("thread_naming_debit", "thread-naming"),
     "classifier": ("classifier_debit", "classifier"),
-    "eval_draft": ("eval_draft_debit", "eval-draft"),
     "eval_simulator": ("eval_simulator_debit", "eval-simulator"),
     "eval_cli": ("eval_cli_debit", "eval-cli"),
     "owner_notice": ("owner_notice_debit", "owner-notice"),

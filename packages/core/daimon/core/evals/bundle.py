@@ -28,7 +28,6 @@ from daimon.core.evals.blobs import blob_path
 from daimon.core.evals.format import (
     BlobEntry,
     BundleContents,
-    BundleScrub,
     FileEntry,
     JsonObject,
     Manifest,
@@ -229,13 +228,6 @@ def verify(manifest: JsonObject, trusted: Iterable[Ed25519PublicKey]) -> Signatu
 # ---------- writing ----------
 
 
-def scrub_refusal(manifest: Manifest, *, accept_unscrubbed: bool) -> str | None:
-    """Why an import must stop on scrub status, or None. Only owners and admins may accept."""
-    if manifest.scrub.status == "scrubbed" or accept_unscrubbed:
-        return None
-    return f"the bundle is {manifest.scrub.status}: an owner or an admin must accept it"
-
-
 def dumps(document: JsonObject) -> bytes:
     return json.dumps(document, ensure_ascii=False, indent=2).encode() + b"\n"
 
@@ -251,7 +243,6 @@ class BundleHeader:
     id: str
     created_at: datetime
     source: SourceInfo
-    scrub_status: Literal["scrubbed", "partial", "unscrubbed"]
     title: str | None = None
     created_by: PrincipalRef | None = None
     includes_identities: bool = False
@@ -332,9 +323,6 @@ def document_files(
             FileEntry(path=p, sha256=sha256_hex(d), size=len(d)) for p, d in sorted(files.items())
         ],
         blobs=entries,
-        scrub=BundleScrub(
-            status=header.scrub_status, unchecked_blobs=sum(b.needs_human_check for b in entries)
-        ),
         includes_identities=header.includes_identities,
     )
     document = to_document(manifest)

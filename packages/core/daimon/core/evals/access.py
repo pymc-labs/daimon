@@ -2,7 +2,7 @@
 
 Workspace owners and admins see and manage everything. Members create suites and see what
 they own or what is shared with them. On a suite, the owner does everything; an editor
-edits cases, starts runs and exports scrubbed bundles; a reviewer sees and reviews; a viewer
+edits cases, starts runs and exports bundles; a reviewer sees and reviews; a viewer
 sees. Visitors get nothing. Group shares are checked live; unknown membership denies.
 """
 

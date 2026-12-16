@@ -24,7 +24,11 @@ from uuid import UUID
 
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.features.registry import FEATURES, deployment_key, parse_deployment
-from daimon.core.features.removed import without_removed_features, without_removed_fields
+from daimon.core.features.removed import (
+    without_removed_blocks,
+    without_removed_features,
+    without_removed_fields,
+)
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
@@ -3173,28 +3177,6 @@ class EvalsSettings(BaseModel):
     max_bundle_mb: int = Field(
         default=128, gt=0, description="Largest eval bundle import or export handles, in MiB."
     )
-    scrub_key: SecretStr | None = Field(
-        default=None,
-        description=(
-            "Secret that keys the scrub map (at least 16 characters). Required to scrub real "
-            "conversations into eval cases; changing it changes every fake made afterwards."
-        ),
-    )
-    scrub_ner_model: str = Field(
-        default="en_core_web_sm",
-        description=(
-            "spaCy model that finds names, places and organizations while scrubbing. Not "
-            "installed or empty: only known names and patterns are found and cases stay partial."
-        ),
-    )
-    scrub_entities_file: str | None = Field(
-        default=None,
-        description="JSON or YAML file of known private names added to every scrub.",
-    )
-    draft_model: str | None = Field(
-        default=None,
-        description="Model that drafts case expectations. Unset: the side-call model.",
-    )
     simulator_model: str | None = Field(
         default=None,
         description=(
@@ -3594,58 +3576,6 @@ class RetentionSettings(BaseModel):
     )
 
 
-class HistorySyncSettings(BaseModel):
-    """The history copy worker (`python -m daimon.adapters.history_sync`). It copies a
-    workspace's chat into Daimon's own history store while `spaces` or `history_search` is
-    Report only or On, and copies nothing otherwise."""
-
-    database_url: SecretStr | None = Field(
-        default=None,
-        description=(
-            "Postgres connection string for the worker's own login (`sync_writer`), which may "
-            "run only the history store's write functions. Unset, the worker copies nothing "
-            "and logs `history_sync.off` once."
-        ),
-    )
-    pass_interval_s: float = Field(
-        default=600.0,
-        gt=0,
-        description=(
-            "Seconds between the end of one copy pass and the start of the next. Keep it well "
-            "under two hours: a room's copy is hidden when its last complete pass is older."
-        ),
-    )
-    room_pages_per_pass: int = Field(
-        default=20,
-        ge=1,
-        description=(
-            "Most pages of 100 messages one pass reads from one room or thread. The rest waits "
-            "for the next pass, and the room's pass is recorded as incomplete."
-        ),
-    )
-    workspace_pages_per_pass: int = Field(
-        default=200,
-        ge=1,
-        description=(
-            "Most pages of 100 messages one pass reads from one workspace, so a large backfill "
-            "never holds up the others. The next pass starts where this one stopped."
-        ),
-    )
-    health_port: int = Field(
-        default=8084, description="Port of the worker's liveness responder (`/healthz`)."
-    )
-
-    @field_validator("database_url")
-    @classmethod
-    def _postgres_url(cls, value: SecretStr | None) -> SecretStr | None:
-        """A Postgres URL, checked without the value in the error: it holds a password."""
-        if value is not None and not value.get_secret_value().startswith(
-            ("postgresql://", "postgresql+asyncpg://", "postgres://")
-        ):
-            raise ValueError("must be a postgresql:// or postgresql+asyncpg:// URL")
-        return value
-
-
 class Settings(BaseSettings):
     compute: ComputeSettings = Field(default_factory=ComputeSettings)
     evals: EvalsSettings = Field(default_factory=EvalsSettings)
@@ -3657,7 +3587,6 @@ class Settings(BaseSettings):
     monitoring: MonitoringSettings = Field(default_factory=MonitoringSettings)
     ops_events: OpsEventsSettings = Field(default_factory=OpsEventsSettings)
     retention: RetentionSettings = Field(default_factory=RetentionSettings)
-    history_sync: HistorySyncSettings = Field(default_factory=HistorySyncSettings)
     security_audit_retention_days: int | None = Field(
         default=None,
         ge=0,
@@ -3880,11 +3809,12 @@ class Settings(BaseSettings):
     @model_validator(mode="before")
     @classmethod
     def _drop_removed_fields(cls, values: object) -> object:
-        """A removed field left in the environment is ignored with a warning, not fatal."""
-        return (
-            without_removed_fields(cast("dict[str, object]", values))
-            if isinstance(values, dict)
-            else values
+        """A removed field or block left in the environment is ignored with a warning, not
+        fatal."""
+        if not isinstance(values, dict):
+            return values
+        return without_removed_blocks(
+            without_removed_fields(cast("dict[str, object]", values)), os.environ
         )
 
     @model_validator(mode="after")

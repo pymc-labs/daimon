@@ -14,7 +14,6 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.dm_access import member_roles
 from daimon.core.evals.access import Share, Subject, WorkspaceRole, platform_groups
 from daimon.core.evals.compare import Comparison
-from daimon.core.evals.draft import auxiliary_completer
 from daimon.core.evals.format import Arm, Comment, Estimate, JsonObject, to_document
 from daimon.core.evals.review import (
     CommentDraft,
@@ -33,8 +32,6 @@ from daimon.core.evals.service import (
     CaseCheck,
     CaseRef,
     CaseSummary,
-    DedupeReport,
-    DraftResult,
     EvalForbidden,
     EvalNotFound,
     EvalRefused,
@@ -47,27 +44,12 @@ from daimon.core.evals.service import (
     TargetLogin,
     eval_service,
 )
-from daimon.core.evals.web_thread import WebChatSource
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.web_identity import WebPrincipal
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, StringConstraints
-
-
-class FromThread(BaseModel):
-    link: str
-
-
-class DraftCases(BaseModel):
-    case_ids: list[str]
-    confirm: bool = False
-
-
-class DedupeCases(BaseModel):
-    keep: int | None = Field(default=None, ge=1)
-    threshold: float = Field(default=0.8, gt=0, le=1)
+from pydantic import BaseModel, StringConstraints
 
 
 class LoginBody(BaseModel):
@@ -202,46 +184,6 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(status_code=400, detail="The case id does not match the address.")
         return await _call(service.put_case(await subject(caller), suite_id, case))
 
-    @router.post("/suites/{suite_id}/cases/from-thread")
-    async def cases_from_thread(  # pyright: ignore[reportUnusedFunction]
-        caller: Caller, suite_id: str, body: FromThread
-    ) -> list[CaseRef]:
-        source = WebChatSource(
-            runtime.sessionmaker, tenant_id=caller.person.tenant_id, person_id=caller.person.id
-        )
-        return await _call(
-            service.cases_from_thread(await subject(caller), source, body.link, suite_id)
-        )
-
-    @router.post("/suites/{suite_id}/cases/draft")
-    async def draft_cases(caller: Caller, suite_id: str, body: DraftCases) -> DraftResult:  # pyright: ignore[reportUnusedFunction]
-        """Without `confirm`, only the cost estimate; with it, drafts and bills the workspace."""
-        actor = await subject(caller)
-        complete = None
-        if body.confirm and runtime.anthropic is not None:
-            complete = auxiliary_completer(
-                runtime.anthropic,
-                runtime.sessionmaker,
-                tenant_id=actor.tenant_id,
-                platform=actor.platform,
-                user_id=actor.key,
-                model=runtime.settings.evals.draft_model,
-                markup=runtime.settings.billing.markup,
-            )
-        return await _call(
-            service.draft_expectations(
-                actor, suite_id, body.case_ids, complete=complete, confirm=body.confirm
-            )
-        )
-
-    @router.post("/suites/{suite_id}/dedupe")
-    async def dedupe_cases(caller: Caller, suite_id: str, body: DedupeCases) -> DedupeReport:  # pyright: ignore[reportUnusedFunction]
-        return await _call(
-            service.dedupe(
-                await subject(caller), suite_id, threshold=body.threshold, keep=body.keep
-            )
-        )
-
     @router.post("/cases/validate")
     async def validate_case(  # pyright: ignore[reportUnusedFunction]
         caller: Caller, case: Annotated[JsonObject, Body()]
@@ -371,13 +313,10 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
     async def import_bundle(  # pyright: ignore[reportUnusedFunction]
         caller: Caller,
         request: Request,
-        accept_unscrubbed: bool = False,
         passphrase: Annotated[str | None, Header(alias="X-Bundle-Passphrase")] = None,
     ) -> ImportReport:
         actor = await subject(caller)
-        work = service.import_bundle(
-            actor, request.stream(), accept_unscrubbed=accept_unscrubbed, passphrase=passphrase
-        )
+        work = service.import_bundle(actor, request.stream(), passphrase=passphrase)
         return await _call(work)
 
     @router.get("/blobs/{sha256}")

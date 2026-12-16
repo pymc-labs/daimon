@@ -19,8 +19,7 @@ The wait commits the caller's session, which must hold only reads.
 
 A tool that held content back from a place for its asker says so (`record_withheld`), and
 the offer then shows in that room too, contained or not (`content_withheld`). Nothing is
-kept until the history build sets the log (`WITHHELD`), and only while the workspace's
-`history_search` switch is On.
+kept until a log is set (`WITHHELD`).
 """
 
 from __future__ import annotations
@@ -40,7 +39,6 @@ from daimon.core.channel_audience import (
     settled_audience,
 )
 from daimon.core.features.snapshot import FeaturePlace
-from daimon.core.features.staged import switch_on
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import dm_enabled
@@ -76,17 +74,14 @@ class WithheldLog(Protocol):
 
 
 WITHHELD: WithheldLog | None = None
-"""The history build's log; None keeps nothing and offers as before."""
+"""The log that keeps withholdings; None keeps nothing and offers as before."""
 
 
 async def record_withheld(session: AsyncSession, place: CallPlace) -> bool:
     """A tool held content back from `place` for its asker. True when it was kept: a log
-    is set, the workspace's `history_search` switch is On and the place is a known room
-    with a known asker."""
+    is set and the place is a known room with a known asker."""
     room = place.speaks_in
     if WITHHELD is None or not place.known or room is None or place.asker_user_id is None:
-        return False
-    if not await switch_on(session, place.tenant_id, "history_search"):
         return False
     note = Withheld(place.tenant_id, place.platform, room, place.asker_user_id)
     await WITHHELD.record(session, note)
@@ -94,9 +89,8 @@ async def record_withheld(session: AsyncSession, place: CallPlace) -> bool:
 
 
 async def content_withheld(session: AsyncSession, note: Withheld) -> bool:
-    """Whether a tool held content back there for that asker. False with no log set or
-    with the `history_search` switch not On."""
-    if WITHHELD is None or not await switch_on(session, note.tenant_id, "history_search"):
+    """Whether a tool held content back there for that asker. False with no log set."""
+    if WITHHELD is None:
         return False
     return await WITHHELD.withheld(session, note)
 

@@ -13,7 +13,6 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
-from daimon.core import key_home
 from daimon.core._models import (
     AgentGitHubGrant,
     AgentMcpCredential,
@@ -24,7 +23,7 @@ from daimon.core._models import (
     SpaceRoom,
 )
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.key_home import KeyAsk, NoKey, SavedKey
+from daimon.core.key_home import KeyAsk
 from daimon.core.space_access import (
     WORKSPACE_VIEW,
     GrantRow,
@@ -138,22 +137,6 @@ def test_a_place_is_what_the_key_home_asks() -> None:
     assert (ask_in.tenant_id, ask_in.platform, ask_in.room_id) == (T, "slack", "north-room")
     assert (ask_in.person, ask_in.hide_personal) == (P, False)
     assert at(None).room_id is None
-
-
-async def test_an_unknown_place_reaches_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Whatever the key home is, a place Daimon could not prove asks it nothing."""
-
-    async def never(*_: object) -> object:
-        raise AssertionError("an unknown place asks no key home")
-
-    monkeypatch.setattr(key_home, "key_home", never)
-    unknown = at("room-1", known=False)
-    session = cast(Any, None)
-
-    assert await key_home.saved_key(session, unknown, "hubspot") == NoKey()
-    assert await key_home.saved_integrations(session, unknown) == frozenset()
-    saved = SavedKey({}, "shared", "v1")
-    assert await key_home.replace_key(session, unknown, "hubspot", saved, {}) is False
 
 
 # ---- The rule on a workspace that tells nobody apart -----------------------------------------
