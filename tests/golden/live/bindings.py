@@ -137,12 +137,25 @@ def load_manifest(path: Path = HERE / "scenarios.json") -> Manifest:
     names = [scenario.name for scenario in manifest.scenarios]
     if len(set(names)) != 33 or set(names) != set(source):
         raise ValueError("manifest must cover all 33 source scenarios exactly once")
-    for scenario in manifest.scenarios:
-        if scenario.source_node != source[scenario.name]:
-            raise ValueError("scenario source node changed: " + scenario.name)
-        digest = hashlib.sha256((HERE.parent / (scenario.name + ".json")).read_bytes()).hexdigest()
-        if digest != scenario.golden_sha256:
-            raise ValueError("canonical golden changed: " + scenario.name)
+    # Name every drift at once, so a new one changes the message instead of hiding behind
+    # the first.
+    moved = sorted(s.name for s in manifest.scenarios if s.source_node != source[s.name])
+    changed = sorted(
+        s.name
+        for s in manifest.scenarios
+        if hashlib.sha256((HERE.parent / (s.name + ".json")).read_bytes()).hexdigest()
+        != s.golden_sha256
+    )
+    drift = [
+        f"{label}: {', '.join(names)}"
+        for label, names in (
+            ("scenario source node changed", moved),
+            ("canonical golden changed", changed),
+        )
+        if names
+    ]
+    if drift:
+        raise ValueError("; ".join(drift))
     return manifest
 
 

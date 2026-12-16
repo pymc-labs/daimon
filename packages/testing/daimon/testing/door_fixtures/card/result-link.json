@@ -1,0 +1,95 @@
+{
+  "cases": [
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Added.\"}], \"_meta\": {\"daimon/link\": \"https://acme-records.example.test/records/42\"}}}",
+      "card_moves_to": "done",
+      "case": "done, a link under a prefix",
+      "http_status": 200,
+      "link_shown": "https://acme-records.example.test/records/42"
+    },
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Added.\"}], \"_meta\": {\"daimon/link\": \"https://elsewhere.example.test/42\"}}}",
+      "card_moves_to": "done",
+      "case": "done, a link outside every prefix",
+      "http_status": 200,
+      "link_shown": null
+    },
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Added.\"}], \"_meta\": {\"daimon/link\": \"https://acme-records.example.test/records-other/42\"}}}",
+      "card_moves_to": "done",
+      "case": "done, a link that only starts like the prefix",
+      "http_status": 200,
+      "link_shown": null
+    },
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Added.\"}]}}",
+      "card_moves_to": "done",
+      "case": "done, no link",
+      "http_status": 200,
+      "link_shown": null
+    },
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Added.\"}], \"_meta\": {\"daimon/link\": \"https://acme-records.example.test/records/42\"}, \"isError\": true}}",
+      "card_moves_to": "failed",
+      "case": "the tool says it failed (isError)",
+      "http_status": 200,
+      "link_shown": null
+    },
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"error\": {\"code\": -32000, \"message\": \"no\"}}",
+      "card_moves_to": "failed",
+      "case": "a JSON-RPC error",
+      "http_status": 200,
+      "link_shown": null
+    },
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Added.\"}], \"_meta\": {\"daimon/link\": \"https://acme-records.example.test/records/42\", \"daimon/outcome\": \"unconfirmed\"}, \"isError\": true}}",
+      "card_moves_to": "unconfirmed",
+      "case": "an error the server marks unconfirmed (it may have happened)",
+      "http_status": 200,
+      "link_shown": null
+    },
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Added.\"}], \"isError\": true, \"_meta\": {\"daimon/outcome\": \"fine\"}}}",
+      "card_moves_to": "failed",
+      "case": "an error marked with any other value",
+      "http_status": 200,
+      "link_shown": null
+    },
+    {
+      "body": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"content\": [{\"type\": \"text\", \"text\": \"Added.\"}], \"_meta\": {\"daimon/outcome\": \"unconfirmed\"}}}",
+      "card_moves_to": "done",
+      "case": "the mark on a result that is not an error (ignored)",
+      "http_status": 200,
+      "link_shown": null
+    },
+    {
+      "body": "{}",
+      "card_moves_to": "failed",
+      "case": "a 4xx answer",
+      "http_status": 403,
+      "link_shown": null
+    },
+    {
+      "body": "{}",
+      "card_moves_to": "unconfirmed",
+      "case": "a 5xx answer",
+      "http_status": 502,
+      "link_shown": null
+    },
+    {
+      "body": "not json",
+      "card_moves_to": "unconfirmed",
+      "case": "an answer that cannot be read",
+      "http_status": 200,
+      "link_shown": null
+    }
+  ],
+  "name": "result-link",
+  "result_link_prefixes": [
+    "https://acme-records.example.test/records"
+  ],
+  "server": "acme-records",
+  "tool": "records_add",
+  "why": "how a write's answer is judged, and when a result link is shown on the card"
+}

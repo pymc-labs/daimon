@@ -1,0 +1,47 @@
+{
+  "aud_sha": "actt9odvzurEcIabPPHoOfPjFZNZXB9bEC0idF0Gr28",
+  "audience": "acme-records",
+  "claims": {
+    "agent": "00000000-0000-4000-8000-0000000000a3",
+    "agent_name": "Helper",
+    "aud": "acme-records",
+    "aud_sha": "actt9odvzurEcIabPPHoOfPjFZNZXB9bEC0idF0Gr28",
+    "channel": "dm-2",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-022",
+    "msg": "msg-2b",
+    "policy_rev": 1,
+    "room": "dm",
+    "spaces": [
+      "alpha",
+      "beta"
+    ],
+    "sub": "chat:user-1",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"attended\":true,\"chat_rooms\":[],\"closed_threads\":[],\"entry\":\"turn\",\"facts_generation\":1,\"open_threads\":null,\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":\"ana@example.test\",\"email_how\":\"imported\",\"sub\":\"chat:user-1\"},\"place\":\"private\",\"policy_rev\":1,\"private\":{\"elsewhere\":\"discord_dm\",\"history\":\"no_chat\"},\"proof\":{\"kind\":\"none\"},\"readers\":[],\"reason\":\"dm\",\"room\":null,\"server\":\"acme-records\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"},{\"name\":\"beta\",\"settings\":{\"folders\":[\"folder-b\"]},\"standing\":\"member\"}],\"thread\":null,\"unlisted_threads\":\"open\",\"v\":1}",
+  "expected": {
+    "outcome": "accepted",
+    "place": "private",
+    "private": {
+      "elsewhere": "discord_dm",
+      "history": "no_chat"
+    },
+    "proof": "none",
+    "spaces": [
+      "alpha",
+      "beta"
+    ]
+  },
+  "issuer": "daimon-examples",
+  "name": "dm-search-slack",
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1,\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\",\"limit\":5},\"_meta\":{\"daimon/audience\":\"{\\\"attended\\\":true,\\\"chat_rooms\\\":[],\\\"closed_threads\\\":[],\\\"entry\\\":\\\"turn\\\",\\\"facts_generation\\\":1,\\\"open_threads\\\":null,\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":\\\"ana@example.test\\\",\\\"email_how\\\":\\\"imported\\\",\\\"sub\\\":\\\"chat:user-1\\\"},\\\"place\\\":\\\"private\\\",\\\"policy_rev\\\":1,\\\"private\\\":{\\\"elsewhere\\\":\\\"discord_dm\\\",\\\"history\\\":\\\"no_chat\\\"},\\\"proof\\\":{\\\"kind\\\":\\\"none\\\"},\\\"readers\\\":[],\\\"reason\\\":\\\"dm\\\",\\\"room\\\":null,\\\"server\\\":\\\"acme-records\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"},{\\\"name\\\":\\\"beta\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-b\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null,\\\"unlisted_threads\\\":\\\"open\\\",\\\"v\\\":1}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJhdWQiOiJhY21lLXJlY29yZHMiLCJpYXQiOjE3OTcyMDY0MDAsImV4cCI6MTc5NzIwNjUyMCwiYWdlbnQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwYTMiLCJhZ2VudF9uYW1lIjoiSGVscGVyIiwic3ViIjoiY2hhdDp1c2VyLTEiLCJ3cyI6ImNoYXQ6d29ya3NwYWNlLTEiLCJjaGFubmVsIjoiZG0tMiIsIm1zZyI6Im1zZy0yYiIsInJvb20iOiJkbSIsImF1ZF9zaGEiOiJhY3R0OW9kdnp1ckVjSWFiUFBIb09mUGpGWk5aWEI5YkVDMGlkRjBHcjI4Iiwic3BhY2VzIjpbImFscGhhIiwiYmV0YSJdLCJwb2xpY3lfcmV2IjoxLCJqdGkiOiJleGFtcGxlLTAyMiJ9.AnUvyVOdHbS1q8Y0NJf6UnpXnePxQfT7WZB4w01c1bDsOr2a77KL1_3BvnZAy3PWiAe_A1xWGbEe6GIgOb7ZAw",
+  "verify_at": 1797206401,
+  "why": "a read from her private chat on Slack: the document says her private search left chat history out (`private`); it changes nothing the place shows"
+}

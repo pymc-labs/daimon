@@ -4,7 +4,9 @@ A Spaces file is YAML as `daimon.core.spaces.load_yaml_spaces_doc` reads it: eac
 roles, pinned rooms and what it holds, the rooms whose chat is never read
 (`excluded_rooms`), `resolved_repo_ids`, `why` and `approved_by`. Everything particular to a
 deployment (its Spaces, rooms, roles and repositories) comes from the file. A repository
-may be named `owner/name` when the workspace has connected it.
+may be named `owner/name` when the workspace has connected it. A Space's old settings
+(`meetings`, `drive`, `integrations`) open nothing: a file may keep each as stored or remove
+it, never add or change one, and what it keeps is saved as stored.
 
 - `check FILE [--full]` changes nothing. Totals and refusals come first, then a few
   examples of each list (`--full` shows them all): what `apply` would change; which rooms
@@ -49,16 +51,20 @@ from daimon.core.config import load_settings
 from daimon.core.errors import DaimonError
 from daimon.core.place_audience import room_facts_for
 from daimon.core.spaces import (
+    CARRIED_KEYS,
     HELD_PATH,
     STALE,
     WORKSPACE,
     Audience,
     Call,
+    SpacesDocument,
     SpaceSpec,
     canonical_policy_sha256,
+    carried_added_or_changed,
     decide,
     load_yaml_spaces_doc,
     spaces_of,
+    with_stored_carried,
 )
 from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import (
@@ -115,14 +121,12 @@ _LABELS: Final[Mapping[str, tuple[str, str]]] = {
     "rooms": ("pinned room", "pinned rooms"),
     "member_roles": ("member role", "member roles"),
     "guest_roles": ("guest role", "guest roles"),
-    "meetings": ("meeting collection", "meeting collections"),
-    "folders": ("Drive folder", "Drive folders"),
-    "integrations": ("integration", "integrations"),
     "mcp_servers": ("tool server", "tool servers"),
     "repos_read": ("repository to read", "repositories to read"),
     "repos_write": ("repository to write", "repositories to write"),
+    "carried_settings": ("old setting", "old settings"),
 }
-_HOLDS: Final = ("meetings", "folders", "integrations", "mcp_servers", "repos_read", "repos_write")
+_HOLDS: Final = ("mcp_servers", "repos_read", "repos_write", "carried_settings")
 
 
 class SpacesRefused(DaimonError):
@@ -244,8 +248,6 @@ def _describe(sp: SpaceSpec) -> str:
         else "no pinned room, so it holds each other room whose viewers all hold its roles"
     )
     parts += [_many(len(getattr(sp, key)), key) for key in _HOLDS if getattr(sp, key)]
-    if sp.personal_access:
-        parts.append("personal Drive access")
     if sp.agent:
         parts.append(f"the agent {sp.agent}")
     return ", ".join(parts)
@@ -262,13 +264,13 @@ def _space_changes(
             continue
         for item in dataclasses.fields(SpaceSpec):
             was, now = getattr(old, item.name), getattr(sp, item.name)
+            if item.name == "carried_settings":
+                # Compared by type as well as value, which `==` is not (`True == 1`).
+                lines += _carried_changes(name, old.carried_settings, sp.carried_settings)
+                continue
             if item.name == "name" or was == now:
                 continue
-            if item.name == "personal_access":
-                lines.append(
-                    f'The Space "{name}": personal Drive access turns {"on" if now else "off"}.'
-                )
-            elif item.name == "agent":
+            if item.name == "agent":
                 lines.append(
                     f'The Space "{name}": its agent {was or "none"} becomes {now or "none"}.'
                 )
@@ -294,6 +296,52 @@ def _space_changes(
             "one tool server, the first one's is used."
         )
     return lines
+
+
+def _carried_changes(
+    name: str, stored: Mapping[str, object], filed: Mapping[str, object]
+) -> list[str]:
+    """The old settings a Space adds, changes or removes; one it keeps is no change."""
+    differ = carried_added_or_changed(stored, filed)
+    said = [f"adds {k}" for k in differ if k not in stored]
+    said += [f"changes {k}" for k in differ if k in stored]
+    said += [f"removes {k}" for k in stored if k not in filed]
+    return [f'The Space "{name}", old settings: {"; ".join(said)}.'] if said else []
+
+
+def _carried_problems(before: Mapping[str, SpaceSpec], after: Mapping[str, SpaceSpec]) -> list[str]:
+    """Old settings a file adds or changes, which apply refuses. A file may keep or remove
+    a stored Space's old settings: each was accepted by the release that stored it, which
+    must still read the Spaces after a rollback. A Space renamed with old settings adds
+    them under its new name."""
+    out: list[str] = []
+    for name, sp in after.items():
+        held = before.get(name)
+        stored: Mapping[str, object] = {} if held is None else held.carried_settings
+        for key in carried_added_or_changed(stored, sp.carried_settings):
+            verb = "changes" if key in stored else "adds"
+            out.append(
+                f'The Space "{name}" {verb} the old setting {key}. Old settings open nothing: '
+                "a Spaces file may keep the stored value unchanged or remove it, never add or "
+                "change one."
+            )
+    return out
+
+
+def _carried_note(after: Mapping[str, SpaceSpec], before: Mapping[str, SpaceSpec]) -> str | None:
+    """One line on old settings, where the stored Spaces or the file hold any: those the
+    file keeps as stored, by Space."""
+    kept: list[str] = []
+    for name, sp in after.items():
+        held = before.get(name)
+        stored: Mapping[str, object] = {} if held is None else held.carried_settings
+        unkept = carried_added_or_changed(stored, sp.carried_settings)
+        if same := [key for key in sp.carried_settings if key not in unkept]:
+            kept.append(f'"{name}" ({", ".join(same)})')
+    if not any(sp.carried_settings for sp in (*after.values(), *before.values())):
+        return None
+    held = f" Kept as stored: {', '.join(kept)}." if kept else ""
+    return f"Old settings open nothing. Keep the stored value unchanged or remove it.{held}"
 
 
 def _excluded_changes(was: tuple[str, ...], now: tuple[str, ...], names: _Names) -> list[str]:
@@ -486,6 +534,8 @@ class _Plan:
     rooms: dict[str, tuple[str, ...]]
     """Each named Space's pinned rooms."""
     names: _Names
+    carried_note: str | None
+    """The line on old settings, where the stored Spaces or the file hold any."""
 
     @property
     def proposal(self) -> str:
@@ -524,6 +574,23 @@ def _stored_part(policy: TenantAccessPolicy, keys: Mapping[str, object]) -> dict
     return policy.model_dump(mode="json", include=set(keys))
 
 
+def filed_policy(
+    doc: Mapping[str, object], current: TenantAccessPolicy, repos: Mapping[str, int]
+) -> tuple[SpacesDocument, dict[str, Any], TenantAccessPolicy]:
+    """What a Spaces file makes of the stored policy `current`: the checked file, the part
+    of the policy it sets, and the whole policy. Each old setting the file keeps is written
+    as `current` holds it. Raises `SpacesRefused` on a file with a problem."""
+    try:
+        checked = load_yaml_spaces_doc(doc, repo_ids={n: str(r) for n, r in repos.items()})
+    except ValueError as err:
+        raise SpacesRefused(f"The Spaces file has a problem: {err}. Nothing was changed.") from err
+    filed = {**checked.policy, "space_order": list(checked.policy[_SPACES_KEY])}
+    kept = with_stored_carried(spaces_of(filed), spaces_of(_stored_part(current, filed)))
+    part = {**filed, _SPACES_KEY: {name: sp.to_json() for name, sp in kept.items()}}
+    rest = {k: v for k, v in current.model_dump(mode="json").items() if k not in part}
+    return checked, part, TenantAccessPolicy.model_validate({**rest, **part})
+
+
 async def _plan(
     session: AsyncSession,
     tenant_id: uuid.UUID,
@@ -533,14 +600,8 @@ async def _plan(
     default_agent: str | None,
 ) -> _Plan:
     repos = await space_store.connected_repo_ids(session, tenant_id=tenant_id)
-    try:
-        checked = load_yaml_spaces_doc(doc, repo_ids={n: str(r) for n, r in repos.items()})
-    except ValueError as err:
-        raise SpacesRefused(f"The Spaces file has a problem: {err}. Nothing was changed.") from err
     current, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
-    part = {**checked.policy, "space_order": list(checked.policy[_SPACES_KEY])}
-    rest = {k: v for k, v in current.model_dump(mode="json").items() if k not in part}
-    policy = TenantAccessPolicy.model_validate({**rest, **part})
+    checked, part, policy = filed_policy(doc, current, repos)
     stored = _stored_part(current, part)
     before, after = spaces_of(stored), spaces_of(part)
     names = _Names(_room_names(raw), {str(r): n for n, r in repos.items()})
@@ -556,7 +617,7 @@ async def _plan(
     ] + _repo_problems(doc, after, repos)
     tenant = await get_tenant(session, tenant_id)
     guild = raw.facts.guild_id if raw is not None else tenant.external_id if tenant else None
-    problems += _everyone_problems(after, guild)
+    problems += _everyone_problems(after, guild) + _carried_problems(before, after)
     missing, facts_checked = _not_found(after, policy.excluded_room_ids, raw, now, names)
     status = await space_store.status_of(session, tenant_id=tenant_id)
     prepared = status is not None and status.prepared_at is not None
@@ -587,6 +648,7 @@ async def _plan(
         None if status is None else status.stale_reason,
         {name: sp.rooms for name, sp in after.items()},
         names,
+        _carried_note(after, before),
     )
 
 
@@ -604,15 +666,15 @@ _Have = frozenset[_Item] | None
 """What a person reaches at a place; None when Daimon cannot decide it."""
 
 NOT_COMPARED: Final = (
-    "Not compared here: which tool keys and sign-ins a person uses, a Space's agent and "
-    "personal Drive access. Those depend on where preparing the workspace puts each key and "
+    "Not compared here: which tool keys and sign-ins a person uses and a Space's agent. "
+    "Those depend on where preparing the workspace puts each key and "
     "on each person's own sign-ins, which this check does not evaluate."
 )
 
 
 def _have(found: Audience, chat: bool) -> _Have:
-    """What a decision opens: its Spaces, what they share there (repositories, folders,
-    meetings), and, when `chat` can be compared, the rooms whose chat shows."""
+    """What a decision opens: its Spaces, what they share there (repositories), and, when
+    `chat` can be compared, the rooms whose chat shows."""
     if found.place == "unknown" or found.reason == STALE:
         return None
     items = {_Item("space", s) for s in found.spaces}
@@ -623,7 +685,7 @@ def _have(found: Audience, chat: bool) -> _Have:
 
 
 _Kind = Literal["same", "less", "more", "other", "unknown"]
-_ORDER: Final = ("space", "repository", "repository:write", "folder", "meetings", "chat")
+_ORDER: Final = ("space", "repository", "repository:write", "chat")
 
 
 def _sorted(items: frozenset[_Item]) -> list[_Item]:
@@ -671,10 +733,6 @@ def _say(item: _Item, names: _Names) -> str:
             return f"{names.repo(item.which)} to read"
         case "repository:write":
             return f"{names.repo(item.which)} to write"
-        case "folder":
-            return f"the Drive folder {item.which}"
-        case "meetings":
-            return f"the meeting collection {item.which}"
         case _:
             return f"chat from {names.room(item.which)}"
 
@@ -837,7 +895,7 @@ def _no_facts(tenant_id: uuid.UUID) -> list[str]:
         "Daimon holds no fresh Discord facts for this workspace, so this check cannot say "
         "which rooms or people would reach more or less, or whether the rooms and roles the "
         "file names exist.",
-        "Daimon records these facts only while the spaces or history_search switch is at "
+        "Daimon records these facts only while the spaces switch is at "
         "Report only or On for this workspace. To get them:",
         f"1. daimon features set spaces shadow --tenant {tenant_id}",
         "2. Wait for the next Discord facts refresh (Daimon must be in the Discord server).",
@@ -1009,6 +1067,8 @@ async def spaces_check(
         *(_capped(plan.changes, full) or ["- Nothing: the Spaces are as stored."]),
         "",
     ]
+    if plan.carried_note:
+        lines += [plan.carried_note, ""]
     if plan.drift:
         lines += [
             "Pinned rooms that differ from the stored Spaces:",
@@ -1143,9 +1203,7 @@ def _space_doc(sp: SpaceSpec, repo_name: Mapping[str, str]) -> dict[str, Any]:
     for key, value in sp.to_json().items():
         if key.startswith("repos_"):
             value = [repo_name.get(r, r) for r in cast("list[str]", value)]
-        if key == "drive":
-            value = {k: v for k, v in cast("dict[str, object]", value).items() if v}
-        if value:
+        if value or key in CARRIED_KEYS:  # an old setting is kept by naming it, even empty
             entry[key] = value
     return entry
 

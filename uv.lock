@@ -18,7 +18,6 @@ members = [
     "daimon",
     "daimon-adapter-cli",
     "daimon-adapter-discord",
-    "daimon-adapter-history-sync",
     "daimon-adapter-mcp",
     "daimon-adapter-scheduler",
     "daimon-adapter-sidecar",
@@ -27,6 +26,7 @@ members = [
     "daimon-adapter-web",
     "daimon-compute-session",
     "daimon-core",
+    "daimon-door",
     "daimon-harness",
     "daimon-mux",
     "daimon-testing",
@@ -863,7 +863,6 @@ source = { virtual = "." }
 dependencies = [
     { name = "daimon-adapter-cli" },
     { name = "daimon-adapter-discord" },
-    { name = "daimon-adapter-history-sync" },
     { name = "daimon-adapter-mcp" },
     { name = "daimon-adapter-scheduler" },
     { name = "daimon-adapter-sidecar" },
@@ -885,6 +884,7 @@ gemini = [
 [package.dev-dependencies]
 dev = [
     { name = "aioresponses" },
+    { name = "daimon-door" },
     { name = "daimon-testing" },
     { name = "fastmcp" },
     { name = "google-api-core" },
@@ -912,7 +912,6 @@ mux-test = [
 requires-dist = [
     { name = "daimon-adapter-cli", editable = "packages/adapters/cli" },
     { name = "daimon-adapter-discord", editable = "packages/adapters/discord" },
-    { name = "daimon-adapter-history-sync", editable = "packages/adapters/history_sync" },
     { name = "daimon-adapter-mcp", editable = "packages/adapters/mcp" },
     { name = "daimon-adapter-mcp", extras = ["billing"], marker = "extra == 'billing'", editable = "packages/adapters/mcp" },
     { name = "daimon-adapter-scheduler", editable = "packages/adapters/scheduler" },
@@ -929,6 +928,7 @@ provides-extras = ["billing", "gemini"]
 [package.metadata.requires-dev]
 dev = [
     { name = "aioresponses", specifier = ">=0.7.9" },
+    { name = "daimon-door", editable = "packages/door" },
     { name = "daimon-testing", editable = "packages/testing" },
     { name = "fastmcp", specifier = ">=3.2.4" },
     { name = "google-api-core", specifier = "<2.30" },
@@ -1017,29 +1017,6 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pydantic-settings", specifier = ">=2.4" },
     { name = "python-ulid", specifier = ">=3,<4" },
-    { name = "sentry-sdk", specifier = ">=2.61" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2" },
-    { name = "structlog", specifier = ">=24" },
-]
-
-[[package]]
-name = "daimon-adapter-history-sync"
-version = "0.3.0"
-source = { editable = "packages/adapters/history_sync" }
-dependencies = [
-    { name = "asyncpg" },
-    { name = "daimon-core" },
-    { name = "httpx" },
-    { name = "sentry-sdk" },
-    { name = "sqlalchemy", extra = ["asyncio"] },
-    { name = "structlog" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "asyncpg", specifier = ">=0.29" },
-    { name = "daimon-core", editable = "packages/core" },
-    { name = "httpx", specifier = ">=0.27" },
     { name = "sentry-sdk", specifier = ">=2.61" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2" },
     { name = "structlog", specifier = ">=24" },
@@ -1331,6 +1308,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "daimon-door"
+version = "0.4.0"
+source = { editable = "packages/door" }
+dependencies = [
+    { name = "pyjwt", extra = ["crypto"] },
+]
+
+[package.metadata]
+requires-dist = [{ name = "pyjwt", extras = ["crypto"], specifier = ">=2.10.1" }]
+
+[[package]]
 name = "daimon-harness"
 version = "0.3.0"
 source = { editable = "apps/harness" }
@@ -1397,6 +1385,11 @@ openai = [
     { name = "openai" },
     { name = "pyyaml" },
 ]
+testing = [
+    { name = "hypothesis" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1404,11 +1397,14 @@ requires-dist = [
     { name = "google-auth", marker = "extra == 'gemini'", specifier = ">=2,<3" },
     { name = "google-genai", marker = "extra == 'gemini'", specifier = ">=2.7.0,<3" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "hypothesis", marker = "extra == 'testing'", specifier = ">=6.150,<7" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=2.54.0,<3" },
     { name = "pydantic", specifier = ">=2.8" },
+    { name = "pytest", marker = "extra == 'testing'", specifier = ">=8.0" },
+    { name = "pytest-asyncio", marker = "extra == 'testing'", specifier = ">=0.24" },
     { name = "pyyaml", marker = "extra == 'openai'", specifier = ">=6.0" },
 ]
-provides-extras = ["anthropic", "openai", "gemini"]
+provides-extras = ["anthropic", "openai", "gemini", "testing"]
 
 [[package]]
 name = "daimon-testing"
@@ -1419,6 +1415,7 @@ dependencies = [
     { name = "asyncpg" },
     { name = "daimon-core" },
     { name = "httpx" },
+    { name = "hypothesis" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "sqlalchemy", extra = ["asyncio"] },
@@ -1431,6 +1428,7 @@ requires-dist = [
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "daimon-core", editable = "packages/core" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "hypothesis", specifier = ">=6.150,<7" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },

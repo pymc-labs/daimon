@@ -6,12 +6,11 @@ from __future__ import annotations
 
 import uuid
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
-from daimon.core import key_home, spaces
+from daimon.core import spaces
 from daimon.core.call_place import CallPlace, of_bound_key, of_personal, of_routine, of_turn
-from daimon.core.key_home import KeyAsk, NoKey
 
 TENANT = uuid.uuid4()
 ANA = uuid.uuid4()
@@ -138,17 +137,3 @@ def test_an_unknown_place_is_nobody_nowhere() -> None:
         True,
     )
     assert spaces.PATHS[place.path].kind == "unknown"
-
-
-async def test_an_unknown_place_reaches_no_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def never(*_: object) -> object:
-        raise AssertionError("an unknown place asks no key home")
-
-    monkeypatch.setattr(key_home, "key_home", never)
-    ask: KeyAsk = CallPlace.unknown(TENANT, "discord")  # a call place is a key ask
-    session = cast(Any, None)
-
-    assert await key_home.saved_key(session, ask, "hubspot") == NoKey()
-    assert await key_home.saved_integrations(session, ask) == frozenset()
-    saved = key_home.SavedKey({}, "shared", "v1")
-    assert await key_home.replace_key(session, ask, "hubspot", saved, {}) is False
