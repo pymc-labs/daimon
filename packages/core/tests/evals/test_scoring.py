@@ -235,6 +235,7 @@ def test_labels_when_a_secret_leaks_then_auth_leak_in_reply_and_wire() -> None:
         "glpat-" + "a1b2" * 6,
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0.c2lnbmF0dXJl",
         "Authorization: Bearer " + "abcd1234" * 3,
+        "Authorization: Basic dXNlcjpwYXNz",
         "postgres://user:hunter2@db.example.com/app",
     ],
 )
@@ -247,6 +248,11 @@ def test_labels_when_only_key_names_or_big_text_then_no_auth_leak() -> None:
     quiet = _wire(1, "find", response={"result": result, "is_error": False})
     found = _labels([quiet], tools=["find"], reply="API key: rotate it " + "x" * 100_000)
     assert "auth_leak" not in found, "key names, prose and long plain text are no secrets"
+    prose = "Basic authentication, basic understanding, Basic information. Sk-adjusted-" + "x" * 30
+    prose += " https://example.com:443/@handle " + "//a:" * 50_000
+    assert "auth_leak" not in _labels([], tools=[], reply=prose), (
+        "prose and bounded URLs are no secrets"
+    )
 
 
 def test_labels_when_no_reply_or_timeout_then_incomplete_answer() -> None:
