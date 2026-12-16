@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from daimon.core.config import EvalsSettings, EvalTarget
+from daimon.core.config import EvalsSettings
 from daimon.core.evals.access import Share, Subject, WorkspaceRole
 from daimon.core.evals.bundle import DirSource, ZipSource, sign, to_zip
 from daimon.core.evals.draft import Completion
@@ -28,6 +28,7 @@ from daimon.core.evals.format import (
     Suite,
     SuitePin,
     SuiteTarget,
+    TargetReset,
     sha256_hex,
     to_document,
 )
@@ -292,21 +293,20 @@ async def test_run_when_a_reviewer_reads_it_then_arms_and_item_ids_are_neutral(
     assert (await service.run(alex, run_id, blind=True)).model_dump()["arms"] == ["Arm 1"]
 
 
-_WORKSPACE = uuid.UUID(int=1)
+_URL = "https://target.example/mcp"
 
 
 def _target_run(
     *, backend: str = "probe", profile: str = "alex", context: str | None = None,
-    declared: bool = True, confirm: str | None = None, workspace: uuid.UUID = _WORKSPACE,
-) -> tuple[Suite, list[Case], list[Arm], dict[str, EvalTarget]]:  # fmt: skip
+    declared: bool = True, confirm: str | None = None, reset_as: str | None = None,
+) -> tuple[Suite, list[Case], list[Arm]]:  # fmt: skip
     case = eval_case({"targets": [{"name": "records", "personas": {"u1": {"profile": profile}}}]})
-    suite = Suite(id="s", version=1, name="S", cases=[],
-                  targets=[SuiteTarget(name="records")] if declared else None)  # fmt: skip
+    reset = TargetReset.model_validate({"tool": "reset", "as": reset_as}) if reset_as else None
+    target = SuiteTarget(name="records", url=_URL, confirm=confirm, reset=reset)
+    suite = Suite(id="s", version=1, name="S", cases=[], targets=[target] if declared else None)
     arm = Arm(id="a", label="A", kind="live",
               live=LiveArm(backend=backend, model="m", context_profile=context))  # fmt: skip
-    config = EvalTarget(url="http://target.example/mcp", profiles={"alex": {}}, confirm=confirm,
-                        workspaces=[workspace])  # fmt: skip
-    return suite, [case], [arm], {"records": config}
+    return suite, [case], [arm]
 
 
 @pytest.mark.parametrize(("kwargs", "safety", "refused"), [
@@ -314,59 +314,105 @@ def _target_run(
     ({"confirm": "x"}, "draft_then_cancel", None),
     ({}, "draft_then_cancel", "can't tell a confirm"),
     ({"backend": "anthropic"}, "read_only", "only on CLI or probe arms"),
-    ({"profile": "sam"}, "read_only", "isn't available here"),
-    ({"workspace": uuid.UUID(int=2)}, "read_only", "isn't available here"),
+    ({"profile": "sam"}, "read_only", "no login for sam"),
+    ({"reset_as": "admin"}, "read_only", "no login for admin"),
     ({"context": "bare"}, "read_only", "context profile this suite lacks"),
     ({"declared": False}, "read_only", "not declared in the suite"),
 ])  # fmt: skip
 def test_target_refusal_when_run_cannot_reach_its_target_then_says_why(
     kwargs: dict[str, Any], safety: Safety, refused: str | None
 ) -> None:
-    suite, cases, arms, targets = _target_run(**kwargs)
-    reason = target_refusal(suite, cases, arms, safety, targets, _WORKSPACE)
+    suite, cases, arms = _target_run(**kwargs)
+    reason = target_refusal(suite, cases, arms, safety, {(_URL, "alex")})
     assert (reason is None) if refused is None else (reason and refused in reason), reason
-    unknown = target_refusal(suite, cases, arms, safety, {}, _WORKSPACE)
-    assert unknown and (refused is not None or "isn't available here" in unknown), (
-        "an unknown target refuses like a forbidden one"
+
+
+async def test_suite_targets_when_saved_then_admins_name_connected_servers_and_set_logins(
+    db_committing_engine: AsyncEngine, db_clean: None
+) -> None:
+    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="web", workspace_id="team-a")
+
+    async def servers(tenant_id: uuid.UUID) -> list[str]:
+        return [_URL + "/"]
+
+    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
+    evals = EvalService(db_session_factory, settings, servers=servers)
+    admin = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
+    member = Subject(tenant_id=tenant.id, platform="web", key="sam", role="member")
+    case = eval_case({"targets": [{"name": "records", "personas": {"u1": {"profile": "alex"}}}]})
+    await evals.save_suite(member, SuiteDraft(id="live", name="Live"), new=True)
+    ref = await evals.put_case(member, "live", to_document(case))
+    pick = [SuiteCasePick(id=ref.id)]
+
+    def draft(url: str = _URL) -> SuiteDraft:
+        return SuiteDraft(id="live", name="Live", cases=pick,
+                          targets=[SuiteTarget(name="records", url=url)])  # fmt: skip
+
+    with pytest.raises(EvalForbidden, match="admin or an owner"):
+        await evals.save_suite(member, draft())
+    with pytest.raises(EvalRefused) as stray:
+        await evals.save_suite(admin, draft("https://elsewhere.example/mcp"))
+    assert stray.value.problems == ("records",), "a server no agent connects is refused"
+    await evals.save_suite(admin, draft())
+    await evals.save_suite(member, draft())  # unchanged targets: an owner may save
+    with pytest.raises(EvalForbidden):
+        await evals.set_target_login(member, "live", "records", "alex", b"x")
+    await evals.set_target_login(admin, "live", "records", "alex", b"cipher")
+    logins = await evals.target_logins(member, "live")
+    assert [x.model_dump() for x in logins] == [
+        {"target": "records", "profile": "alex", "set": True}
+    ], "only whether a login is set comes back"  # fmt: skip
+    await evals.set_target_login(admin, "live", "records", "alex", None)
+    assert not (await evals.target_logins(admin, "live"))[0].set, "a deleted login is unset"
+    await evals.set_target_login(admin, "live", "records", "alex", b"cipher")
+    await evals.save_suite(admin, draft(_URL + "/"))
+    assert not (await evals.target_logins(admin, "live"))[0].set, (
+        "a changed URL drops the old server's logins"
     )
 
 
-async def test_run_start_when_cases_call_a_target_then_admins_start_and_writes_await_operator(
+async def test_run_start_when_cases_call_a_target_then_owners_read_and_admins_write(
     db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
     # Committing sessions: a refused start rolls back only its own transaction.
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="web", workspace_id="team-a")
-    config = EvalTarget(url="http://target.example/mcp", profiles={"alex": {}}, confirm="confirm",
-                        workspaces=[tenant.id])  # fmt: skip
-    settings = bare_settings().model_copy(update={
-        "features": {"evals": "on"},
-        "evals": bare_settings().evals.model_copy(update={"targets": {"records": config}}),
-    })  # fmt: skip
+
+    async def servers(tenant_id: uuid.UUID) -> list[str]:
+        return [_URL]
+
+    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
     admin = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
     member = Subject(tenant_id=tenant.id, platform="web", key="sam", role="member")
-    evals = EvalService(db_session_factory, settings)
-    case = eval_case({"targets": [{"name": "records", "personas": {"u1": {"profile": "alex"}}}]})
+    other = Subject(tenant_id=tenant.id, platform="web", key="kim", role="member")
+    evals = EvalService(db_session_factory, settings, servers=servers)
+    scrubbed = {"kind": "authored", "scrub": {"status": "scrubbed", "policy": "default"}}
+    personas = {"u1": {"profile": "alex"}}
+    case = eval_case({"targets": [{"name": "records", "personas": personas}]}, provenance=scrubbed)
     await evals.save_suite(member, SuiteDraft(id="live", name="Live"), new=True)
     ref = await evals.put_case(member, "live", to_document(case))
-    suite = await evals.save_suite(member, SuiteDraft(
+    suite = await evals.save_suite(admin, SuiteDraft(
         id="live", name="Live", cases=[SuiteCasePick(id=ref.id)],
-        targets=[SuiteTarget(name="records")],
+        targets=[SuiteTarget(name="records", url=_URL, confirm="confirm")],
     ))  # fmt: skip
+    await evals.share(member, "live", [Share(kind="person", id="kim", role="editor")])
     await evals.save_arm(member, Arm(id="probe", label="Probe", kind="live",
                                      live=LiveArm(backend="probe", model="none")))  # fmt: skip
     runs = RunService(db_session_factory, settings, evals)
-    draft = RunDraft(suite=SuitePin(id="live", version=suite.version), arm_ids=["probe"],
-                     safety="draft_then_cancel")  # fmt: skip
-    with pytest.raises(EvalForbidden, match="admin or an owner"):
-        await runs.start(member, draft, cap_usd=1)
-    run = await runs.start(admin, draft, cap_usd=1)
-    assert run.status == "estimated", "writes to a live target wait for the operator"
-    with pytest.raises(EvalForbidden):
-        await runs.approve(admin, run.id, cap_usd=1)
-    operator = Subject(tenant_id=tenant.id, platform="cli", key="op", role="admin", operator=True)
-    assert (await runs.approve(operator, run.id, cap_usd=1)).status == "approved"
+    read = RunDraft(suite=SuitePin(id="live", version=suite.version), arm_ids=["probe"])
+    write = read.model_copy(update={"safety": "draft_then_cancel"})
+    with pytest.raises(EvalRefused, match="no login for alex"):
+        await runs.start(member, read, cap_usd=1)
+    await evals.set_target_login(admin, "live", "records", "alex", b"cipher")
+    with pytest.raises(EvalForbidden, match="suite's owner"):
+        await runs.start(other, read, cap_usd=1)
+    with pytest.raises(EvalForbidden, match="writes against a live target"):
+        await runs.start(member, write, cap_usd=1)
+    assert (await runs.start(member, read, cap_usd=1)).safety == "read_only"
+    assert (await runs.start(admin, write, cap_usd=1)).safety == "draft_then_cancel"
 
 
 def test_case_problems_when_target_personas_or_probe_are_unmapped_then_listed() -> None:

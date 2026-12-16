@@ -21,7 +21,6 @@ from anthropic import AsyncAnthropic
 from anthropic.types import MessageParam, ToolResultBlockParam
 from daimon.core._models import EvalRun
 from daimon.core.config import (
-    EvalTarget,
     McpSettings,
     SelfhostedBillingSettings,
     SelfhostedModelPrice,
@@ -71,6 +70,7 @@ from daimon.core.evals.service import (
 )
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.evals.world.relay import TargetRelay
+from daimon.core.github_credentials import encrypt_token
 from daimon.core.host_calls import WAKE_SEED
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.stores import eval_world, host_call_cards, identity, usage_events
@@ -78,6 +78,7 @@ from daimon.core.stores import evals as store
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
 from daimon.testing import eval_target
 from daimon.testing.builders import plain_turn_deps
+from daimon.testing.crypto import make_fernet
 from daimon.testing.eval_world import eval_case
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -1004,13 +1005,13 @@ async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_rea
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:
     tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
-    config = EvalTarget(url=eval_target.URL, profiles={"alex": {"headers": {"X-User": "alex"}}},
-                        workspaces=[tenant.id])  # fmt: skip
-    evals_settings = bare_settings().evals.model_copy(update={"targets": {"records": config}})
-    settings = bare_settings().model_copy(update={"features": {"evals": "on"},
-                                                   "evals": evals_settings})  # fmt: skip
+    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
     alex = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
-    evals = EvalService(db_session_factory, settings)
+
+    async def servers(tenant_id: uuid.UUID) -> list[str]:
+        return [eval_target.URL]
+
+    evals = EvalService(db_session_factory, settings, servers=servers)
     probe = [{"target": "records", "tool": "list_records", "as": "u1"},
              {"target": "records", "tool": "update_record", "args": {"id": "r1", "value": "x"},
               "as": "u1"}]  # fmt: skip
@@ -1020,8 +1021,11 @@ async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_rea
     ref = await evals.put_case(alex, "live", to_document(case))
     suite = await evals.save_suite(alex, SuiteDraft(
         id="live", name="Live", cases=[SuiteCasePick(id=ref.id)],
-        targets=[SuiteTarget(name="records")],
+        targets=[SuiteTarget(name="records", url=eval_target.URL)],
     ))  # fmt: skip
+    fernet = make_fernet()
+    login = encrypt_token(fernet, "alex-login")
+    await evals.set_target_login(alex, "live", "records", "alex", login)
     arm = await evals.save_arm(alex, Arm(id="probe", label="Probe", kind="live",
                                          live=LiveArm(backend="probe", model="none")))  # fmt: skip
     runs = RunService(db_session_factory, settings, evals)
@@ -1031,7 +1035,8 @@ async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_rea
     assert run.safety == "read_only", "runs default to read-only"
     world = FakeWorld(db_session_factory, None, tmp_path)
     async with eval_target.serve_http() as transport:
-        relay = TargetRelay(db_session_factory, settings.evals.targets, transport=transport)
+        relay = TargetRelay(db_session_factory, fernet, transport=transport,
+                            resolve=eval_target.resolve)  # fmt: skip
         turns = ProbeTurns(relay)
         item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, probe=turns), world,
                                        targets=relay, sandbox_rate_usd_per_hour=3600.0))  # fmt: skip

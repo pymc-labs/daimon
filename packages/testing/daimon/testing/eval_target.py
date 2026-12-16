@@ -1,12 +1,10 @@
-"""A small MCP server eval runs can target: one annotated read tool, one non-destructive
-write tool with a draft/confirm step (confirm argument `confirm`) and one read tool missing
-its annotation. `python -m daimon.testing.eval_target` serves stdio; `http_app()` serves
-streamable HTTP. Each reply names its caller (`X-User` header or `EVAL_TARGET_USER`) and
-eval item (`X-Eval-Item` header or `DAIMON_EVAL_ITEM`) so tests see what reached it."""
+"""A small MCP server eval runs can target, over streamable HTTP in process: one annotated read
+tool, one non-destructive write tool with a draft/confirm step (confirm argument `confirm`),
+one read tool missing its annotation, and a `reset` tool. Each reply names its caller (the
+bearer token) and eval item (`X-Eval-Item`); `list_records` also lists the resets so far."""
 
 from __future__ import annotations
 
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -15,27 +13,34 @@ from daimon.testing.asgi import asgi_lifespan
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
 from mcp.types import ToolAnnotations
-from starlette.applications import Starlette
 
 CONFIRM_ARG = "confirm"
-URL = "http://target.example/mcp"
+URL = "https://target.example/mcp"
+ADDRESS = "93.184.216.34"
+"""The public address `resolve` gives every name, so the pinned client lets the call out."""
+
+
+async def resolve(host: str, port: int) -> str:
+    return ADDRESS
 
 
 def build_server() -> FastMCP:
     records = {"r1": "open", "r2": "closed"}
+    resets: list[dict[str, object]] = []
     server = FastMCP("eval-target")
 
     def caller() -> dict[str, str | None]:
-        headers = get_http_headers(include={"x-user"})
+        headers = get_http_headers(include={"authorization"})
+        auth = headers.get("authorization")
         return {
-            "caller": headers.get("x-user") or os.environ.get("EVAL_TARGET_USER"),
-            "item": headers.get("x-eval-item") or os.environ.get("DAIMON_EVAL_ITEM"),
+            "caller": auth.removeprefix("Bearer ") if auth else None,
+            "item": headers.get("x-eval-item"),
         }
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True))
     def list_records() -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]
         """Every record and its value."""
-        return {"records": dict(records), **caller()}
+        return {"records": dict(records), "resets": list(resets), **caller()}
 
     @server.tool
     def find_record(id: str) -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]
@@ -50,20 +55,19 @@ def build_server() -> FastMCP:
         records[id] = value
         return {"updated": {"id": id, "value": value}, **caller()}
 
+    @server.tool
+    def reset(item: str, removed: list[str]) -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]
+        """Restore the records before an eval item, and revoke the removed profiles."""
+        records.update({"r1": "open", "r2": "closed"})
+        resets.append({"item": item, "removed": removed, "by": caller()["caller"]})
+        return {"reset": item}
+
     return server
-
-
-def http_app() -> Starlette:
-    return build_server().http_app(path="/mcp")
 
 
 @asynccontextmanager
 async def serve_http() -> AsyncIterator[httpx.AsyncBaseTransport]:
     """A transport that reaches a fresh server at `URL`, in process."""
-    app = http_app()
+    app = build_server().http_app(path="/mcp")
     async with asgi_lifespan(app):
         yield httpx.ASGITransport(app)
-
-
-if __name__ == "__main__":
-    build_server().run(show_banner=False)

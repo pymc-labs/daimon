@@ -137,6 +137,16 @@ def suite_problems(suite: Suite, cases: Iterable[Case], where: str = "suite") ->
                        for n in sorted(used - set(declared))]  # fmt: skip
 
 
+def target_profiles(suite: Suite, cases: Iterable[Case]) -> dict[str, list[str]]:
+    """The login profiles each suite target needs: its cases' personas and its reset's."""
+    needed: dict[str, set[str]] = {
+        t.name: {t.reset.as_} if t.reset else set() for t in suite.targets or ()
+    }
+    for mapped in (t for c in cases for t in c.world.targets or ()):
+        needed.setdefault(mapped.name, set()).update(p.profile for p in mapped.personas.values())
+    return {name: sorted(profiles) for name, profiles in needed.items()}
+
+
 def case_warnings(case: Case, where: str) -> list[str]:
     verbs = [e.verb for x in case.world.exchanges or [] for e in x.effects or []]
     verbs += [e.verb for e in case.expect.effects.items] if case.expect.effects else []

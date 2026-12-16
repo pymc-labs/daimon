@@ -66,6 +66,7 @@ from daimon.core.evals.world.http_app import create_world_app
 from daimon.core.evals.world.relay import TargetRelay
 from daimon.core.evals.world.simulator import ModelSimulator
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.deps import build_turn_deps
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -729,14 +730,16 @@ async def _work(reap_every_s: float) -> None:
                                deployment_default=rt.deployment_default,
                                resolver_cache=rt.resolver_cache)  # fmt: skip
         turns = EvalTurns(deps, world, pods)
-        relay = TargetRelay(rt.sessionmaker, evals.targets)
+        keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
+        # Logins are encrypted: without keys there are none, so no target can run.
+        relay = TargetRelay(rt.sessionmaker, build_multifernet(keys)) if keys else None
         rate = float(evals.sandbox_rate_usd_per_hour)
         presses = CredentialPresses(rt.sessionmaker)
         cli = CliTurns(
             rt.sessionmaker, world, replace(pods, image=evals.cli_image),
             {k: v.get_secret_value() for k, v in evals.cli_config.items()},
         ) if evals.cli_image else None  # fmt: skip
-        arms = ArmTurns(turns, probe=ProbeTurns(relay), cli=cli)
+        arms = ArmTurns(turns, probe=relay and ProbeTurns(relay), cli=cli)
         items = ItemDeps(rt.sessionmaker, arms, world,
                          sandbox_rate_usd_per_hour=rate, presses=presses, requester=simulator,
                          targets=relay)  # fmt: skip

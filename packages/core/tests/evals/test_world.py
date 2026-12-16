@@ -7,29 +7,40 @@ import base64
 import hashlib
 import json
 import subprocess
-import sys
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 import uvicorn
-from daimon.core.config import EvalTarget
-from daimon.core.evals.format import Case, ExchangeRequest, HttpRequest, Limits, WorldCall
+from cryptography.fernet import MultiFernet
+from daimon.core.evals.format import (
+    Case,
+    ExchangeRequest,
+    HttpRequest,
+    Limits,
+    Safety,
+    Suite,
+    SuiteTarget,
+    TargetReset,
+    WorldCall,
+)
 from daimon.core.evals.sandbox.runtime import EXEC_UID
-from daimon.core.evals.world import relay as relay_module
 from daimon.core.evals.world.dispatch import FakeWorld, ItemNotRunningError, issue_world_token
 from daimon.core.evals.world.http_app import create_world_app
 from daimon.core.evals.world.model import HttpCall, ItemRef, WorldRequest
-from daimon.core.evals.world.relay import TargetRelay, call_kind, refusal
+from daimon.core.evals.world.relay import TargetError, TargetRelay, call_kind, refusal
 from daimon.core.evals.world.services.git import GitReply
 from daimon.core.evals.world.simulator import SimAnswer, SimContext, build_prompt, parse_answer
-from daimon.core.stores import eval_world, evals
+from daimon.core.github_credentials import encrypt_token
+from daimon.core.stores import eval_target_logins, eval_world, evals
 from daimon.core.stores.evals import BlobRow
 from daimon.testing import eval_target
+from daimon.testing.crypto import make_fernet
 from daimon.testing.eval_world import eval_case, make_running_item
 from daimon.testing.factories import make_tenant
 from pydantic import JsonValue, ValidationError
@@ -336,6 +347,44 @@ HELLO = {"protocolVersion": "2025-06-18", "capabilities": {},
          "clientInfo": {"name": "test-client", "version": "1"}}  # fmt: skip
 
 
+@dataclass
+class _Live:
+    """A running item of `case` whose suite targets the in-repo server, with stored logins."""
+
+    item_id: uuid.UUID
+    suite_id: uuid.UUID
+    suite: Suite
+    fernet: MultiFernet
+
+    def relay(self, sessions: async_sessionmaker[AsyncSession],
+              transport: httpx.AsyncBaseTransport) -> TargetRelay:  # fmt: skip
+        return TargetRelay(sessions, self.fernet, transport=transport, resolve=eval_target.resolve)
+
+    async def open(self, relay: TargetRelay, tenant_id: uuid.UUID, case: Case,
+                   safety: Safety = "read_only") -> None:  # fmt: skip
+        await relay.open(self.item_id, tenant_id, self.suite_id, self.suite, case, safety,
+                         asyncio.Event())  # fmt: skip
+
+
+async def _live(
+    session: AsyncSession, tenant_id: uuid.UUID, case: Case, *, logins: dict[str, str],
+    **target: Any,
+) -> _Live:  # fmt: skip
+    item_id = await make_running_item(session, tenant_id, case)
+    item = await evals.item_by_id(session, tenant_id=tenant_id, item_id=item_id)
+    run = item and await evals.run_by_id(session, item.run_id)
+    assert run is not None
+    suite = Suite(id="s", version=1, name="S", cases=[],
+                  targets=[SuiteTarget(name="records", url=eval_target.URL, **target)])  # fmt: skip
+    fernet = make_fernet()
+    for profile, token in logins.items():
+        await eval_target_logins.upsert_login(
+            session, tenant_id=tenant_id, suite_id=run.suite_id, url=eval_target.URL,
+            profile=profile, encrypted_token=encrypt_token(fernet, token),
+        )  # fmt: skip
+    return _Live(item_id, run.suite_id, suite, fernet)
+
+
 async def _handshake(relay: TargetRelay, item_id: uuid.UUID, persona: str) -> None:
     await relay.rpc(item_id, "records", persona, _rpc(1, "initialize", HELLO))
     await relay.rpc(item_id, "records", persona,
@@ -353,13 +402,12 @@ async def test_relay_over_http_when_draft_then_cancel_then_confirms_are_refused_
 ) -> None:
     tenant = await make_tenant(db_session, platform="web")
     case = _target_case(u1={"profile": "alex"})
-    item_id = await make_running_item(db_session, tenant.id, case)
-    config = EvalTarget(url=eval_target.URL, confirm=eval_target.CONFIRM_ARG,
-                        profiles={"alex": {"headers": {"X-User": "alex"}}},
-                        workspaces=[tenant.id])  # fmt: skip
+    live = await _live(db_session, tenant.id, case, logins={"alex": "alex-login"},
+                       confirm=eval_target.CONFIRM_ARG)  # fmt: skip
+    item_id = live.item_id
     async with eval_target.serve_http() as transport:
-        relay = TargetRelay(db_session_factory, {"records": config}, transport=transport)
-        await relay.open(item_id, tenant.id, case, "draft_then_cancel", asyncio.Event())
+        relay = live.relay(db_session_factory, transport)
+        await live.open(relay, tenant.id, case, "draft_then_cancel")
         await _handshake(relay, item_id, "u1")
         listed = _reply_json(await relay.rpc(item_id, "records", "u1", _call(3, "list_records")))
         draft = await relay.rpc(item_id, "records", "u1", _call(4, "update_record", id="r1",
@@ -381,7 +429,7 @@ async def test_relay_over_http_when_draft_then_cancel_then_confirms_are_refused_
 
             via_gateway, stream = await post("POST", EXEC_UID), await post("GET", EXEC_UID)
         await relay.close(item_id)
-    assert listed["caller"] == "alex", "the persona's profile headers reach the target"
+    assert listed["caller"] == "alex-login", "the persona's login reaches the target as Bearer"
     assert listed["item"] == str(item_id), "X-Eval-Item reaches the target"
     assert "draft" in _reply_json(draft), "a write without confirm runs: it is a draft"
     assert confirm and confirm["result"]["isError"] is True, "a confirm is a tool error"
@@ -400,66 +448,49 @@ async def test_relay_over_http_when_draft_then_cancel_then_confirms_are_refused_
     assert hello.response and isinstance(hello.response.result, dict)
     assert "serverInfo" in hello.response.result, "the server's capabilities are logged"
     assert logged[3].rpc and logged[3].rpc.response_bytes > 0 and logged[3].rpc.persona == "u1"
+    sent = [c.model_dump(mode="json", exclude={"response"}) for c in logged]
+    assert "alex-login" not in json.dumps(sent), "the relay never logs a login it sends"
 
 
-async def test_relay_open_when_the_workspace_left_the_target_then_the_item_is_refused(
+async def test_relay_over_http_when_read_only_then_reset_runs_first_and_reads_need_annotations(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session, platform="web")
+    case = _target_case(u1={"profile": "alex"}, u2={"profile": "sam", "state": "removed"})
+    live = await _live(db_session, tenant.id, case, logins={"alex": "alex-login", "sam": "sam-login"},
+                       reset=TargetReset.model_validate({"tool": "reset", "as": "alex"}))  # fmt: skip
+    item_id = live.item_id
+    async with eval_target.serve_http() as transport:
+        relay = live.relay(db_session_factory, transport)
+        await live.open(relay, tenant.id, case)
+        try:
+            await _handshake(relay, item_id, "u2")
+            listed = _reply_json(await relay.rpc(item_id, "records", "u2",
+                                                 _call(3, "list_records")))  # fmt: skip
+            find = await relay.rpc(item_id, "records", "u2", _call(4, "find_record", id="r1"))
+            unlisted = await relay.rpc(item_id, "records", "u2", _call(5, "drop_records"))
+        finally:
+            await relay.close(item_id)
+    assert listed["resets"] == [{"item": str(item_id), "removed": ["sam"], "by": "alex-login"}], (
+        "the reset tool runs before the item, as its profile, with the removed profiles"
+    )
+    assert listed["caller"] == "sam-login", "each persona calls with its own login"
+    assert find and find["result"]["isError"] is True, "a read tool lacking readOnlyHint"
+    assert unlisted and unlisted["result"]["isError"] is True, "a tool the server never listed"
+    async with db_session_factory() as session:
+        calls = await eval_world.list_calls(session, item_id=item_id)
+    assert [c.get("reason") for c in calls][-2:] == ["read_only", "unlisted"], calls
+    assert "reset" not in [c.get("tool") for c in calls], "the reset is not the item's call"
+
+
+async def test_relay_open_when_a_persona_has_no_login_then_the_item_is_refused(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     tenant = await make_tenant(db_session, platform="web")
     case = _target_case(u1={"profile": "alex"})
-    item_id = await make_running_item(db_session, tenant.id, case)
-    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}})
-    relay = TargetRelay(db_session_factory, {"records": config})
-    with pytest.raises(relay_module.TargetError):
-        await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
-
-
-async def test_end_group_when_the_process_was_reaped_then_no_signal_is_sent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sent: list[int] = []
-    monkeypatch.setattr(relay_module.os, "killpg", lambda pid, sig: sent.append(sig))
-    process = await asyncio.create_subprocess_exec("true", start_new_session=True)
-    await process.wait()
-    await relay_module._end_group(process, 1)  # pyright: ignore[reportPrivateUsage]
-    assert sent == [], "a reaped pid may belong to another process group now"
-
-
-async def test_relay_over_stdio_when_read_only_then_unannotated_reads_are_refused(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
-) -> None:
-    tenant = await make_tenant(db_session, platform="web")
-    case = _target_case(u1={"profile": "alex"}, u2={"profile": "sam", "state": "removed"})
-    item_id = await make_running_item(db_session, tenant.id, case)
-    seen = tmp_path / "personas.json"
-    hook = "import os, sys; open(sys.argv[1], 'w').write(os.environ['DAIMON_EVAL_PERSONAS'])"
-    server = [sys.executable, "-m", "daimon.testing.eval_target"]
-    config = EvalTarget(
-        command=server, reset=[sys.executable, "-c", hook, str(seen)], timeout_s=60,
-        profiles={"alex": {"env": {"EVAL_TARGET_USER": "alex"}},
-                  "sam": {"env": {"EVAL_TARGET_USER": "sam"}}},
-        workspaces=[tenant.id],
-    )  # fmt: skip
-    relay = TargetRelay(db_session_factory, {"records": config})
-    await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
-    try:
-        await _handshake(relay, item_id, "u2")
-        listed = _reply_json(await relay.rpc(item_id, "records", "u2", _call(3, "list_records")))
-        find = await relay.rpc(item_id, "records", "u2", _call(4, "find_record", id="r1"))
-        unlisted = await relay.rpc(item_id, "records", "u2", _call(5, "drop_records"))
-    finally:
-        await relay.close(item_id)
-    assert json.loads(seen.read_text())["u2"] == {"profile": "sam", "state": "removed"}, (
-        "the reset hook gets the personas' states, so it can revoke a removed one"
-    )
-    assert listed["caller"] == "sam" and listed["item"] == str(item_id), (
-        "the removed persona's profile env and DAIMON_EVAL_ITEM reach the process"
-    )
-    assert find and find["result"]["isError"] is True, "a read tool lacking readOnlyHint"
-    assert unlisted and unlisted["result"]["isError"] is True, "a tool the server never listed"
-    async with db_session_factory() as session:
-        reasons = [c.get("reason") for c in await eval_world.list_calls(session, item_id=item_id)]
-    assert reasons[-2:] == ["read_only", "unlisted"], reasons
+    live = await _live(db_session, tenant.id, case, logins={"sam": "sam-login"})
+    with pytest.raises(TargetError, match="no login for alex"):
+        await live.open(live.relay(db_session_factory, _fake_target([])), tenant.id, case)
 
 
 def test_relay_policy_when_confirm_is_coerced_or_write_unannotated_then_refused() -> None:
@@ -501,12 +532,11 @@ async def test_relay_when_target_misbehaves_then_no_cookie_carries_and_all_is_lo
 ) -> None:
     tenant = await make_tenant(db_session, platform="web")
     case = _target_case(u1={"profile": "alex"}, u2={"profile": "sam"})
-    item_id = await make_running_item(db_session, tenant.id, case)
+    live = await _live(db_session, tenant.id, case, logins={"alex": "a", "sam": "s"})
+    item_id = live.item_id
     seen: list[httpx.Request] = []
-    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}, "sam": {}},
-                        workspaces=[tenant.id])  # fmt: skip
-    relay = TargetRelay(db_session_factory, {"records": config}, transport=_fake_target(seen))
-    await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
+    relay = live.relay(db_session_factory, _fake_target(seen))
+    await live.open(relay, tenant.id, case)
     try:
         await relay.rpc(item_id, "records", "u1", _rpc(1, "initialize", HELLO))
         await relay.rpc(item_id, "records", "u1", _rpc(2, "ping"))
@@ -533,36 +563,6 @@ async def test_relay_when_target_misbehaves_then_no_cookie_carries_and_all_is_lo
     ], "a malformed reply and a refused method are both logged"  # fmt: skip
 
 
-async def test_relay_over_stdio_when_first_calls_race_then_one_process_starts(
-    db_committing_engine: AsyncEngine, db_clean: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    case = _target_case(u1={"profile": "alex"})
-    async with db_session_factory.begin() as session:
-        tenant = await make_tenant(session, platform="web")
-        item_id = await make_running_item(session, tenant.id, case)
-    server = [sys.executable, "-m", "daimon.testing.eval_target"]
-    config = EvalTarget(command=server, timeout_s=60, profiles={"alex": {}},
-                        workspaces=[tenant.id])  # fmt: skip
-    relay = TargetRelay(db_session_factory, {"records": config})
-    starts: list[str] = []
-    start = relay_module._StdioUpstream.start  # pyright: ignore[reportPrivateUsage]
-
-    async def counted(*args: Any) -> Any:
-        starts.append("start")
-        return await start(*args)
-
-    monkeypatch.setattr(relay_module._StdioUpstream, "start", counted)  # pyright: ignore[reportPrivateUsage]
-    await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
-    try:
-        await asyncio.gather(
-            *(relay.rpc(item_id, "records", "u1", _rpc(n, "ping")) for n in (1, 2))
-        )
-    finally:
-        await relay.close(item_id)
-    assert starts == ["start"], "two first calls for one persona start one process"
-
-
 async def test_relay_when_calls_race_for_the_last_slots_then_the_limit_holds(
     db_committing_engine: AsyncEngine, db_clean: None
 ) -> None:
@@ -572,10 +572,10 @@ async def test_relay_when_calls_race_for_the_last_slots_then_the_limit_holds(
     )
     async with db_session_factory.begin() as session:
         tenant = await make_tenant(session, platform="web")
-        item_id = await make_running_item(session, tenant.id, case)
-    config = EvalTarget(url=eval_target.URL, profiles={"alex": {}}, workspaces=[tenant.id])
-    relay = TargetRelay(db_session_factory, {"records": config}, transport=_fake_target([]))
-    await relay.open(item_id, tenant.id, case, "read_only", asyncio.Event())
+        live = await _live(session, tenant.id, case, logins={"alex": "a"})
+    item_id = live.item_id
+    relay = live.relay(db_session_factory, _fake_target([]))
+    await live.open(relay, tenant.id, case)
     try:
         await relay.rpc(item_id, "records", "u1", _rpc(1, "initialize", HELLO))
         await asyncio.gather(*(relay.rpc(item_id, "records", "u1", _rpc(n, "ping"))

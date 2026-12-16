@@ -4,14 +4,13 @@
 from __future__ import annotations
 
 import hashlib
-import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from typing import Final
 
-from daimon.core.config import EvalTarget, Settings
+from daimon.core.config import Settings
 from daimon.core.evals.access import Subject
 from daimon.core.evals.blind import new_run_id
 from daimon.core.evals.cost import estimate_run, priced
@@ -42,7 +41,7 @@ from daimon.core.evals.service import (
     EvalService,
 )
 from daimon.core.evals.validate import suite_problems
-from daimon.core.stores import eval_runs
+from daimon.core.stores import eval_runs, eval_target_logins
 from daimon.core.stores import evals as store
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -87,11 +86,10 @@ class _Plan:
 
 def target_refusal(
     suite: Suite, cases: Sequence[Case], arms: Sequence[Arm], safety: Safety,
-    targets: Mapping[str, EvalTarget], workspace: uuid.UUID,
+    logins: Collection[tuple[str, str]],
 ) -> str | None:  # fmt: skip
-    """Why a run of `cases` on `arms` in `workspace` cannot reach its live targets, or None.
-    An unknown target, one the workspace may not use and a missing profile get one answer,
-    so the operator's target and profile names cannot be probed."""
+    """Why a run of `cases` on `arms` cannot reach its live targets, or None. `logins` holds
+    the (url, profile) pairs the suite has a login for."""
     if problems := suite_problems(suite, cases):
         return problems[0]
     profiles = {p.id for p in suite.context_profiles or ()}
@@ -99,16 +97,15 @@ def target_refusal(
         wanted = arm.live.context_profile if arm.live else None
         if wanted is not None and wanted not in profiles:
             return f"Arm {arm.id} names a context profile this suite lacks: {wanted}."
-    for target in (t for c in cases for t in c.world.targets or ()):
-        config = targets.get(target.name)
-        if (
-            config is None
-            or workspace not in config.workspaces
-            or any(p.profile not in config.profiles for p in target.personas.values())
-        ):
-            return (f"Target {target.name} or one of its profiles isn't available here. Ask the "
-                    "person who runs Daimon.")  # fmt: skip
-        if safety == "draft_then_cancel" and config.confirm is None:
+    declared = {t.name: t for t in suite.targets or ()}
+    for mapped in (t for c in cases for t in c.world.targets or ()):
+        target = declared[mapped.name]
+        needed = {p.profile for p in mapped.personas.values()}
+        needed |= {target.reset.as_} if target.reset else set()
+        if missing := sorted(p for p in needed if (target.url, p) not in logins):
+            return (f"Target {target.name} has no login for {missing[0]}. Ask an admin or an "
+                    "owner to add it on the suite's page.")  # fmt: skip
+        if safety == "draft_then_cancel" and target.confirm is None:
             return f"Target {target.name} can't tell a confirm from a draft. Run it read-only."
         if any(a.live is None or a.live.backend not in TARGET_BACKENDS for a in arms):
             return "Cases with a live target run only on CLI or probe arms. Pick those arms."
@@ -147,7 +144,7 @@ class RunService:
         self._clock = clock
 
     async def _plan(self, session: AsyncSession, actor: Subject, draft: RunDraft) -> _Plan:
-        suite, _, number = await self._evals.version_access(
+        suite, role, number = await self._evals.version_access(
             session, actor, draft.suite.id, draft.suite.version, "edit"
         )
         document = await store.suite_document(session, suite_id=suite.id, version=number)
@@ -177,12 +174,16 @@ class RunService:
             raise EvalNotFound(f"This suite has no judge {missing[0]}.")
         cases = [(r, Case.model_validate(r.document)) for r in rows]
         live_targets = any(c.world.targets for _, c in cases)
-        if live_targets and not actor.is_admin:
-            raise EvalForbidden("Ask an admin or an owner to run cases with a live target.")
-        refused = target_refusal(pinned, [c for _, c in cases], arms, draft.safety,
-                                 self._settings.evals.targets, actor.tenant_id)  # fmt: skip
-        if refused is not None:
-            raise EvalRefused(refused)
+        if live_targets and role != "owner":
+            raise EvalForbidden("Ask an admin or the suite's owner to run cases with a live "
+                                "target.")  # fmt: skip
+        if live_targets and draft.safety == "draft_then_cancel" and not actor.is_admin:
+            raise EvalForbidden("Ask an admin or an owner to run writes against a live target.")
+        if live_targets:
+            logins = await eval_target_logins.list_set(session, suite_id=suite.id)
+            refused = target_refusal(pinned, [c for _, c in cases], arms, draft.safety, logins)
+            if refused is not None:
+                raise EvalRefused(refused)
         if len(cases) * len(arms) * draft.repeats > MAX_ITEMS:
             raise EvalRefused(f"Runs hold at most {MAX_ITEMS} items. Pick fewer cases.")
         prior: dict[str, list[float]] = {}
@@ -225,17 +226,13 @@ class RunService:
 
     async def start(self, actor: Subject, draft: RunDraft, *, cap_usd: float) -> Run:
         """Queue a run with a spending cap. The operator pays, so a cap past their limits
-        (`_past_limits`) from anyone else leaves the run `estimated`, waiting (`approve`). So
-        does a `draft_then_cancel` run: writes to a live target are the operator's call."""
+        (`_past_limits`) from anyone else leaves the run `estimated`, waiting (`approve`)."""
         await self._evals.check_on(actor)
         if not cap_usd > 0:
             raise EvalRefused("Set a spend cap first.")
         now = self._clock()
         async with self._sessions() as session, session.begin():
-            waiting = not actor.operator and (
-                draft.safety == "draft_then_cancel"
-                or await self._past_limits(session, actor, cap_usd)
-            )
+            waiting = not actor.operator and await self._past_limits(session, actor, cap_usd)
             plan = await self._plan(session, actor, draft)
             run_id = new_run_id()
             run = Run(
@@ -284,11 +281,8 @@ class RunService:
             row, _ = await self._evals.run_access(session, actor, run_id, "edit")
             if row.status != "estimated" or row.origin != "local":
                 raise EvalRefused("This run isn't waiting for approval.")
-            if not actor.operator:
-                if Run.model_validate(row.document).safety == "draft_then_cancel":
-                    raise EvalForbidden("Ask the person who runs Daimon to approve this run.")
-                if await self._past_limits(session, actor, cap_usd):
-                    raise EvalForbidden("Ask the person who runs Daimon to approve this cap.")
+            if not actor.operator and await self._past_limits(session, actor, cap_usd):
+                raise EvalForbidden("Ask the person who runs Daimon to approve this cap.")
 
             def approved(document: JsonObject) -> JsonObject:
                 ext = {k: v for k, v in (document.get("ext") or {}).items() if k != REQUESTED_CAP}  # pyright: ignore[reportAttributeAccessIssue,reportUnknownVariableType,reportUnknownMemberType]

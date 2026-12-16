@@ -175,8 +175,12 @@
         "cases": {"type": "array", "items": {"$ref": "#/$defs/SuiteCaseRef"}},
         "tool_aliases": {"type": "array", "items": {"$ref": "#/$defs/ToolAlias"}},
         "defaults": {"$ref": "#/$defs/SuiteDefaults"},
-        "targets": {"type": "array", "description": "Live MCP servers the suite's cases use, by the name the operator registered, with the saved contract.", "items": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
+        "targets": {"type": "array", "description": "Live MCP servers the suite's cases use: servers the workspace's agents connect, with the saved contract.", "items": {"type": "object", "required": ["name", "url"], "additionalProperties": false, "properties": {
           "name": {"type": "string", "minLength": 1},
+          "url": {"type": "string", "minLength": 1, "description": "The server's https URL."},
+          "confirm": {"type": "string", "minLength": 1, "description": "The argument that confirms a change. Unset: draft_then_cancel runs cannot use the target."},
+          "reset": {"type": "object", "required": ["tool", "as"], "additionalProperties": false, "description": "A tool on the server called before each item with the item id and the removed profiles.", "properties": {
+            "tool": {"type": "string", "minLength": 1}, "as": {"type": "string", "minLength": 1, "description": "The profile whose login calls it."}}},
           "tools": {"type": "array", "items": {"$ref": "#/$defs/McpTool"}}}}},
         "context_profiles": {"type": "array", "description": "Files placed under /workspace for CLI arms.", "items": {"type": "object", "required": ["id", "files"], "additionalProperties": false, "properties": {
           "id": {"$ref": "#/$defs/Id"},

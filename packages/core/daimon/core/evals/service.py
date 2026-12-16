@@ -44,7 +44,7 @@ from daimon.core.evals.access import (
     held_groups,
     suite_role,
 )
-from daimon.core.evals.agents import AgentLookup, agent_lookup
+from daimon.core.evals.agents import AgentLookup, ServerLookup, agent_lookup, server_lookup
 from daimon.core.evals.blind import (
     ID_SEP,
     arm_labels,
@@ -112,10 +112,12 @@ from daimon.core.evals.validate import (
     case_warnings,
     schema_problems,
     suite_problems,
+    target_profiles,
     validate_bundle,
 )
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
-from daimon.core.stores import eval_scrub
+from daimon.core.mcp_server_url import same_mcp_url
+from daimon.core.stores import eval_scrub, eval_target_logins
 from daimon.core.stores import evals as store
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from sqlalchemy.exc import IntegrityError
@@ -214,6 +216,14 @@ class SuiteDraft(_Out):
     targets: list[SuiteTarget] | None = None
     context_profiles: list[ContextProfile] | None = None
     cases: list[SuiteCasePick] | None = None
+
+
+class TargetLogin(_Out):
+    """Whether a target's profile has a login; the login itself is never returned."""
+
+    target: str
+    profile: str
+    set: bool
 
 
 class Page(_Out):
@@ -387,7 +397,8 @@ class BundleFile:
 
 class EvalService:
     """`objects` keeps blob bytes (the artifact store); without one they stay in Postgres.
-    `agents` checks the agents live arms name; without it such arms are refused."""
+    `agents` checks the agents live arms name; without it such arms are refused. `servers`
+    lists the MCP servers a suite's targets may name; without it no target can be set."""
 
     def __init__(
         self,
@@ -396,11 +407,13 @@ class EvalService:
         *,
         objects: ObjectStore | None = None,
         agents: AgentLookup | None = None,
+        servers: ServerLookup | None = None,
     ) -> None:
         self._sessions = sessions
         self._settings = settings
         self._objects = objects
         self._agents = agents
+        self._servers = servers
 
     # ---------- checks ----------
 
@@ -662,6 +675,7 @@ class EvalService:
         from the bundle it came in, when it did."""
         if problems := schema_problems("Suite", document, "suite"):
             raise EvalRefused("This suite is not valid.", problems)
+        await self._check_targets(session, suite, document, actor)
         ids = await store.case_ids(session, suite_id=suite.id)
         refs = _pins_of(document)
         if missing := sorted({str(r["id"]) for r in refs} - ids.keys()):
@@ -679,6 +693,71 @@ class EvalService:
             scrub_status=_worst([*scrubs, bundle_scrub]) if bundle_scrub else _worst(scrubs),
             created_by=actor.key, signature=signature,
         )  # fmt: skip
+
+    async def _check_targets(
+        self, session: AsyncSession, suite: store.SuiteRow, document: JsonObject, actor: Subject
+    ) -> None:
+        """Only admins change a suite's targets, each a server the workspace's agents connect.
+        Logins for a URL no target names any more go."""
+        before = await store.suite_document(
+            session, suite_id=suite.id, version=suite.current_version
+        )
+        if ((before or {}).get("targets") or None) == (document.get("targets") or None):
+            return
+        if not actor.is_admin:
+            raise EvalForbidden("Ask an admin or an owner to change this suite's live servers.")
+        targets = Suite.model_validate(document).targets or []
+        connected = await self._servers(actor.tenant_id) if self._servers and targets else []
+        if stray := [t.name for t in targets if not any(same_mcp_url(t.url, u) for u in connected)]:
+            raise EvalRefused("A live server must be one this workspace's agents connect.", stray)
+        await eval_target_logins.delete_other_urls(
+            session, suite_id=suite.id, keep=[t.url for t in targets]
+        )
+
+    async def target_logins(self, actor: Subject, suite_id: str) -> list[TargetLogin]:
+        """Each profile the suite's targets need, with whether it has a login."""
+        await self._check_on(actor)
+        async with self._sessions() as session:
+            suite, _ = await self._suite(session, actor, suite_id, "edit")
+            number = suite.current_version
+            document = await store.suite_document(session, suite_id=suite.id, version=number)
+            rows = await store.version_cases(session, suite_id=suite.id, version=number)
+            have = await eval_target_logins.list_set(session, suite_id=suite.id)
+        if document is None:
+            return []
+        pinned = Suite.model_validate(document)
+        profiles = target_profiles(pinned, [Case.model_validate(r.document) for r in rows])
+        return [
+            TargetLogin(target=t.name, profile=p, set=(t.url, p) in have)
+            for t in pinned.targets or ()
+            for p in profiles[t.name]
+        ]
+
+    async def set_target_login(
+        self, actor: Subject, suite_id: str, target: str, profile: str, encrypted: bytes | None
+    ) -> None:
+        """Store a profile's encrypted login for one of the suite's targets; None removes it."""
+        await self._check_on(actor)
+        if not actor.is_admin:
+            raise EvalForbidden("Ask an admin or an owner to set a login.")
+        async with self._sessions() as session, session.begin():
+            suite, _ = await self._suite(session, actor, suite_id, "edit")
+            document = await store.suite_document(
+                session, suite_id=suite.id, version=suite.current_version
+            )
+            targets = Suite.model_validate(document).targets or [] if document else []
+            found = next((t for t in targets if t.name == target), None)
+            if found is None:
+                raise EvalNotFound(f"This suite has no live server {target}.")
+            if encrypted is None:
+                await eval_target_logins.delete_login(
+                    session, suite_id=suite.id, url=found.url, profile=profile
+                )
+            else:
+                await eval_target_logins.upsert_login(
+                    session, tenant_id=actor.tenant_id, suite_id=suite.id, url=found.url,
+                    profile=profile, encrypted_token=encrypted,
+                )  # fmt: skip
 
     async def put_case(
         self,
@@ -1537,6 +1616,7 @@ def eval_service(
         settings,
         objects=build_artifact_store(settings.artifacts) if settings.artifacts else None,
         agents=agent_lookup(sessions, anthropic) if anthropic else None,
+        servers=server_lookup(sessions, anthropic) if anthropic else None,
     )
 
 

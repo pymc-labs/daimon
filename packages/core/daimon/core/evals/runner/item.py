@@ -490,14 +490,15 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
     error: ItemError | None = None
     files: tuple[PodFile, ...] = ()
     try:
-        files = _context_files(Suite.model_validate(loaded.suite_doc), arm)
+        pinned = Suite.model_validate(loaded.suite_doc)
+        files = _context_files(pinned, arm)
         if case.world.targets:
             if deps.targets is None:
                 raise TargetError("this worker relays to no live targets")
             # Waiting for another item's turn at a target's reset is not this item's time.
             running.meter.started_at = None
-            await deps.targets.open(item.id, item.tenant_id, case, run.safety or "read_only",
-                                    cancel)  # fmt: skip
+            await deps.targets.open(item.id, item.tenant_id, loaded.run_row.suite_id, pinned,
+                                    case, run.safety or "read_only", cancel)  # fmt: skip
             running.meter.started_at = deps.clock()
         for message in case.turn.messages:
             chat.add("message", message.author, message_id=message.id, text=message.text,

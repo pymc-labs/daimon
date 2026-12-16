@@ -252,8 +252,21 @@ class SuiteCaseRef(FormatModel):
     split: Literal["dev", "test", "holdout"] = "test"
 
 
+class TargetReset(FormatModel):
+    """The target's own tool the relay calls before each item, as profile `as`."""
+
+    tool: str
+    as_: str = Field(alias="as")
+
+
 class SuiteTarget(FormatModel):
+    """An MCP server the workspace's agents connect; cases map participants to its profiles."""
+
     name: str
+    url: str
+    confirm: str | None = None
+    """The argument that confirms a change; unset: `draft_then_cancel` runs can't use it."""
+    reset: TargetReset | None = None
     tools: list[McpTool] | None = None
     """The saved contract: the tools the target listed when the suite was written."""
 
@@ -691,7 +704,7 @@ class TargetPersona(FormatModel):
 
 
 class WorldTarget(FormatModel):
-    """A live MCP server the operator registered; participants map to its auth profiles."""
+    """A suite's live MCP server; participants map to its login profiles."""
 
     name: str
     personas: dict[str, TargetPersona]

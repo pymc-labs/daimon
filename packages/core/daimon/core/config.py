@@ -3151,46 +3151,6 @@ class JudgeModelSetting(BaseModel):
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
 
 
-class EvalTargetProfile(BaseModel):
-    headers: dict[str, SecretStr] = Field(
-        default_factory=dict[str, SecretStr], description="HTTP headers this profile sends."
-    )
-    env: dict[str, SecretStr] = Field(
-        default_factory=dict[str, SecretStr], description="Environment of a stdio server."
-    )
-
-
-class EvalTarget(BaseModel):
-    url: str | None = Field(default=None, description="Streamable HTTP endpoint.")
-    command: list[str] | None = Field(default=None, description="stdio server command.")
-    profiles: dict[str, EvalTargetProfile] = Field(
-        default_factory=dict[str, EvalTargetProfile],
-        description="Auth profiles cases map their participants to.",
-    )
-    confirm: str | None = Field(
-        default=None,
-        description=(
-            "The argument that confirms a change: a call carrying it set to anything but "
-            'false, null, 0, "", "false", "0" or "no" is a confirm. Unset: draft_then_cancel '
-            "runs cannot use the target."
-        ),
-    )
-    reset: list[str] | None = Field(
-        default=None, description="Command run before each item; items then run one at a time."
-    )
-    timeout_s: float = Field(default=30.0, gt=0, description="Timeout of one relayed call.")
-    workspaces: list[uuid.UUID] = Field(
-        default_factory=list[uuid.UUID],
-        description="Workspaces (tenant UUIDs) whose runs may use the target. Empty: none.",
-    )
-
-    @model_validator(mode="after")
-    def _one_transport(self) -> EvalTarget:
-        if (self.url is None) == (self.command is None):
-            raise ValueError("an eval target needs exactly one of url and command")
-        return self
-
-
 class EvalsSettings(BaseModel):
     signing_key: SecretStr | None = Field(
         default=None,
@@ -3390,13 +3350,6 @@ class EvalsSettings(BaseModel):
     )
     worker_concurrency: int = Field(
         default=2, ge=1, le=32, description="Eval items one eval worker runs at once."
-    )
-    targets: dict[str, EvalTarget] = Field(
-        default_factory=dict[str, EvalTarget],
-        description=(
-            "Live MCP servers eval suites may name, as a JSON object of name to {url or "
-            "command, profiles, confirm, reset, timeout_s, workspaces}. Default: {} (none)."
-        ),
     )
     cli_config: dict[str, SecretStr] = Field(
         default_factory=dict[str, SecretStr],

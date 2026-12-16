@@ -1,12 +1,11 @@
-"""`TargetRelay`: a transparent JSON-RPC relay from an eval item's MCP client to a live MCP
-server the operator registered (`EvalsSettings.targets`).
+"""`TargetRelay`: a transparent JSON-RPC relay from an eval item's MCP client to a suite's live
+MCP server (`SuiteTarget`), a server the workspace's agents already connect.
 
 It speaks the wire itself rather than through an SDK session, so the target sees the real
-client's `initialize`. Each item and persona gets its own upstream: an HTTP session with the
-persona's headers and `X-Eval-Item`, or a stdio process with the persona's env and
-`DAIMON_EVAL_ITEM`. Every message is logged as a `WorldCall` (origin `live`, or `denied` by
-the run's safety policy). A refusal is a tool error, not a protocol error, so clients keep
-going.
+client's `initialize`. Each item and persona gets its own HTTP session through the pinned
+client (public https only, no redirects), with the persona's login as a bearer token and
+`X-Eval-Item`. Every message is logged as a `WorldCall` (origin `live`, or `denied` by the
+run's safety policy). A refusal is a tool error, not a protocol error, so clients keep going.
 """
 
 from __future__ import annotations
@@ -14,18 +13,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
-import signal
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar, DefaultCookiePolicy
-from typing import Final, Literal, Protocol, cast
+from typing import Final, Literal, cast
 
 import httpx
 import structlog
-from daimon.core.config import EvalTarget
+from cryptography.fernet import MultiFernet
 from daimon.core.evals.format import (
     Case,
     ExchangeRequest,
@@ -34,12 +31,16 @@ from daimon.core.evals.format import (
     Limits,
     RpcLog,
     Safety,
+    Suite,
+    SuiteTarget,
     WorldCall,
     to_document,
 )
 from daimon.core.evals.runner.locks import environment_lock, release_environment
 from daimon.core.evals.world.dispatch import ItemNotRunningError
-from daimon.core.stores import eval_world
+from daimon.core.github_credentials import decrypt_token
+from daimon.core.mcp_tool_call import Resolver, pinned_http_client, resolve_public_address
+from daimon.core.stores import eval_target_logins, eval_world
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -47,10 +48,14 @@ log = structlog.get_logger()
 
 CallKind = Literal["read", "write", "confirm"]
 ITEM_HEADER: Final = "X-Eval-Item"
-_MAX_LINE: Final = 64 << 20
+TIMEOUT_S: Final = 30.0
+"""Timeout of one relayed call, and of each step of a reset."""
 _MESSAGE: Final = TypeAdapter(JsonObject)
-#: What a stdio server inherits from the worker; nothing else, so no worker secret leaks.
-_INHERITED_ENV: Final = ("HOME", "LANG", "LOGNAME", "PATH", "SHELL", "TERM", "USER")
+#: What the relay says in its own `initialize`, for a reset call.
+_HELLO: Final[JsonObject] = {
+    "protocolVersion": "2025-06-18", "capabilities": {},
+    "clientInfo": {"name": "daimon-evals", "version": "1"},
+}  # fmt: skip
 #: What the relay forwards; anything else (resources, prompts, completions) is refused.
 METHODS: Final = frozenset({
     "initialize", "ping", "tools/list", "tools/call", "notifications/initialized",
@@ -70,7 +75,7 @@ _REFUSED: Final[Mapping[str, str]] = {
 
 
 class TargetError(Exception):
-    """A target is not configured, not mapped for the case, or its reset hook failed."""
+    """A target is not in the suite, a persona has no login, or the target's reset failed."""
 
 
 class _UpstreamError(Exception):
@@ -136,19 +141,12 @@ def _size(message: JsonObject | None) -> int:
 # ---------- upstreams ----------
 
 
-class _Upstream(Protocol):
-    async def send(self, message: JsonObject) -> JsonObject | None:
-        """The reply to a request; None for a notification or a response."""
-        ...
-
-    async def close(self) -> None: ...
-
-
-def _client(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+def _client(transport: httpx.AsyncBaseTransport | None, resolve: Resolver) -> httpx.AsyncClient:
     # Its own client and a jar that keeps nothing: a target's cookies must not carry one
     # persona's or item's session into another's.
-    jar = CookieJar(DefaultCookiePolicy(allowed_domains=[]))
-    return httpx.AsyncClient(transport=transport, cookies=jar, trust_env=False)
+    client = pinned_http_client(resolve=resolve, transport=transport, timeout=TIMEOUT_S)
+    client.cookies = httpx.Cookies(CookieJar(DefaultCookiePolicy(allowed_domains=[])))
+    return client
 
 
 @dataclass
@@ -156,7 +154,6 @@ class _HttpUpstream:
     client: httpx.AsyncClient
     url: str
     headers: dict[str, str]
-    timeout_s: float
     session_id: str | None = None
     protocol: str | None = None
 
@@ -177,8 +174,8 @@ class _HttpUpstream:
             raise _UpstreamError(type(exc).__name__) from exc
 
     async def _send(self, message: JsonObject) -> JsonObject | None:
-        async with self.client.stream("POST", self.url, json=message, headers=self._headers(),
-                                      timeout=self.timeout_s) as response:  # fmt: skip
+        async with self.client.stream("POST", self.url, json=message,
+                                      headers=self._headers()) as response:  # fmt: skip
             if session_id := response.headers.get("mcp-session-id"):
                 self.session_id = session_id
             if response.status_code >= 400:
@@ -213,8 +210,7 @@ class _HttpUpstream:
         try:
             if self.session_id is not None:
                 with contextlib.suppress(httpx.HTTPError):
-                    await self.client.delete(self.url, headers=self._headers(),
-                                             timeout=self.timeout_s)  # fmt: skip
+                    await self.client.delete(self.url, headers=self._headers())
         finally:
             await self.client.aclose()
 
@@ -229,98 +225,6 @@ async def _sse_messages(response: httpx.Response) -> AsyncIterator[JsonObject]:
             yield _MESSAGE.validate_json(text)
 
 
-@dataclass
-class _StdioUpstream:
-    process: asyncio.subprocess.Process
-    timeout_s: float
-    pending: dict[str, asyncio.Future[JsonObject]] = field(
-        default_factory=dict[str, "asyncio.Future[JsonObject]"]
-    )
-    reader: asyncio.Task[None] | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-    @classmethod
-    async def start(
-        cls, command: list[str], env: dict[str, str], timeout_s: float
-    ) -> _StdioUpstream:
-        try:
-            # Its own process group, so closing it ends whatever the server started.
-            process = await asyncio.create_subprocess_exec(
-                *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, env=env, limit=_MAX_LINE,
-                start_new_session=True,
-            )  # fmt: skip
-        except OSError as exc:
-            raise _UpstreamError(type(exc).__name__) from exc
-        upstream = cls(process, timeout_s)
-        upstream.reader = asyncio.create_task(upstream._read())
-        return upstream
-
-    async def _read(self) -> None:
-        assert self.process.stdout is not None
-        try:
-            while line := await self.process.stdout.readline():
-                try:
-                    event = _MESSAGE.validate_json(line)
-                except ValueError:
-                    continue  # a server's stray log line is not a message
-                if _is_request(event):
-                    await self._write(_error_reply(event["id"], "Method not found", -32601))
-                elif "method" not in event and (found := self.pending.pop(
-                        json.dumps(event.get("id")), None)) and not found.done():  # fmt: skip
-                    found.set_result(event)
-        finally:
-            for waiting in self.pending.values():
-                if not waiting.done():
-                    waiting.set_exception(_UpstreamError("the target process ended"))
-            self.pending.clear()
-
-    async def _write(self, message: JsonObject) -> None:
-        assert self.process.stdin is not None
-        async with self.lock:
-            try:
-                self.process.stdin.write(json.dumps(message).encode() + b"\n")
-                await self.process.stdin.drain()
-            except OSError as exc:
-                raise _UpstreamError("the target process ended") from exc
-
-    async def send(self, message: JsonObject) -> JsonObject | None:
-        waiting: asyncio.Future[JsonObject] | None = None
-        if _is_request(message):
-            waiting = asyncio.get_running_loop().create_future()
-            self.pending[json.dumps(message["id"])] = waiting
-        await self._write(message)
-        if waiting is None:
-            return None
-        try:
-            return await asyncio.wait_for(waiting, self.timeout_s)
-        except TimeoutError as exc:
-            self.pending.pop(json.dumps(message["id"]), None)
-            raise _UpstreamError("timeout") from exc
-
-    async def close(self) -> None:
-        await _end_group(self.process, 5)
-        if self.reader is not None:
-            await asyncio.gather(self.reader, return_exceptions=True)
-
-
-async def _end_group(process: asyncio.subprocess.Process, grace_s: float) -> None:
-    """Stop a process started in its own session, and anything left in its group. One that
-    exited and was reaped is left alone: its pid may belong to someone else now."""
-
-    def signal_group(sig: signal.Signals) -> None:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, sig)
-
-    if process.returncode is not None:
-        return
-    signal_group(signal.SIGTERM)
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(process.wait(), grace_s)
-    signal_group(signal.SIGKILL)
-    await process.wait()
-
-
 # ---------- the relay ----------
 
 
@@ -329,13 +233,16 @@ class _Open:
     tenant_id: uuid.UUID
     case: Case
     safety: Safety
-    upstreams: dict[tuple[str, str], _Upstream] = field(
-        default_factory=dict[tuple[str, str], _Upstream]
+    targets: dict[str, SuiteTarget]
+    logins: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
+    """Token by target and profile, decrypted for this item only."""
+    upstreams: dict[tuple[str, str], _HttpUpstream] = field(
+        default_factory=dict[tuple[str, str], _HttpUpstream]
     )
     starts: dict[tuple[str, str], asyncio.Lock] = field(
         default_factory=dict[tuple[str, str], asyncio.Lock]
     )
-    """One lock per upstream, so two first calls start one process."""
+    """One lock per upstream, so two first calls start one session."""
     tools: dict[str, dict[str, JsonObject | None]] = field(
         default_factory=dict[str, dict[str, JsonObject | None]]
     )
@@ -348,23 +255,21 @@ class _Open:
     """Calls that took a slot and are not recorded yet."""
 
 
-def _base_env() -> dict[str, str]:
-    return {k: v for k in _INHERITED_ENV if (v := os.environ.get(k)) is not None}
-
-
 class TargetRelay:
-    """Relays an open item's MCP messages to the live targets its case maps."""
+    """Relays an open item's MCP messages to the live targets its case maps. `transport` and
+    `resolve` are the wire and the name lookup under the pinned client, for tests."""
 
     def __init__(
         self,
         sessions: async_sessionmaker[AsyncSession],
-        targets: Mapping[str, EvalTarget],
+        fernet: MultiFernet,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        resolve: Resolver = resolve_public_address,
         lock_poll_s: float = 5.0,
     ) -> None:
-        self._sessions, self._targets = sessions, targets
-        self._transport = transport
+        self._sessions, self._fernet = sessions, fernet
+        self._transport, self._resolve = transport, resolve
         self._lock_poll_s = lock_poll_s
         self._items: dict[uuid.UUID, _Open] = {}
 
@@ -372,52 +277,75 @@ class TargetRelay:
         bind = self._sessions.kw["bind"]
         return bind.engine if isinstance(bind, AsyncConnection) else bind
 
-    def _target(self, name: str) -> EvalTarget:
-        if (config := self._targets.get(name)) is None:
-            raise TargetError(f"no eval target {name} is configured")
-        return config
+    def _http(self, url: str, token: str, item_id: uuid.UUID) -> _HttpUpstream:
+        headers = {"Authorization": f"Bearer {token}", ITEM_HEADER: str(item_id)}
+        return _HttpUpstream(_client(self._transport, self._resolve), url, headers)
 
     async def open(
-        self, item_id: uuid.UUID, tenant_id: uuid.UUID, case: Case, safety: Safety,
-        cancel: asyncio.Event,
+        self, item_id: uuid.UUID, tenant_id: uuid.UUID, suite_id: uuid.UUID, suite: Suite,
+        case: Case, safety: Safety, cancel: asyncio.Event,
     ) -> None:  # fmt: skip
-        """Start relaying for an item: run each target's reset hook, one item at a time per
-        target across workers. The hook gets the item, the case and the personas' states
-        (`DAIMON_EVAL_PERSONAS`), so it can revoke a `removed` persona's profile."""
-        state = self._items[item_id] = _Open(tenant_id, case, safety)
+        """Start relaying for an item: load its personas' logins, then call each target's
+        reset tool, one item at a time per target across workers."""
+        targets = {t.name: t for t in suite.targets or ()}
+        state = self._items[item_id] = _Open(tenant_id, case, safety, targets)
+        locked: set[str] = set()
         try:
-            for world_target in case.world.targets or ():
-                config = self._target(world_target.name)
-                if tenant_id not in config.workspaces:
-                    raise TargetError(f"target {world_target.name} is not available here")
-                if not config.reset:
+            for mapped in case.world.targets or ():
+                if (target := targets.get(mapped.name)) is None:
+                    raise TargetError(f"the suite has no target {mapped.name}")
+                async with self._sessions() as session:
+                    tokens = await eval_target_logins.list_tokens(
+                        session, suite_id=suite_id, url=target.url
+                    )
+                wanted = {p.profile for p in mapped.personas.values()}
+                wanted |= {target.reset.as_} if target.reset else set()
+                for profile in sorted(wanted):
+                    if profile not in tokens:
+                        raise TargetError(f"target {target.name} has no login for {profile}")
+                    state.logins[(target.name, profile)] = decrypt_token(
+                        self._fernet, tokens[profile]
+                    )
+                if target.reset is None:
                     continue
-                key = f"target:{world_target.name}"
-                lock = await environment_lock(self._engine(), key, cancel, self._lock_poll_s)
-                state.locks.append(lock)
-                personas = {k: to_document(v) for k, v in world_target.personas.items()}
-                env = {
-                    **_base_env(), "DAIMON_EVAL_ITEM": str(item_id), "DAIMON_EVAL_CASE": case.id,
-                    "DAIMON_EVAL_PERSONAS": json.dumps(personas),
-                }  # fmt: skip
-                process = await asyncio.create_subprocess_exec(
-                    *config.reset, env=env, stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-                    start_new_session=True,
-                )  # fmt: skip
-                try:
-                    code = await asyncio.wait_for(process.wait(), config.timeout_s)
-                except TimeoutError:
-                    await _end_group(process, 0)
-                    code = None
-                if code != 0:
-                    raise TargetError(f"the reset hook of {world_target.name} failed")
+                key = f"target:{tenant_id}:{target.url}"
+                if key not in locked:
+                    locked.add(key)
+                    state.locks.append(
+                        await environment_lock(self._engine(), key, cancel, self._lock_poll_s)
+                    )
+                removed = sorted({p.profile for p in mapped.personas.values()
+                                  if p.state == "removed"})  # fmt: skip
+                await self._reset(item_id, target, state.logins[(target.name, target.reset.as_)],
+                                  removed)  # fmt: skip
         except BaseException:
             await self.close(item_id)
             raise
 
+    async def _reset(
+        self, item_id: uuid.UUID, target: SuiteTarget, token: str, removed: list[str]
+    ) -> None:
+        """Call the target's reset tool in a session of its own; any failure is TargetError."""
+        assert target.reset is not None
+        upstream = self._http(target.url, token, item_id)
+        arguments: JsonObject = {"item": str(item_id), "removed": list(removed)}
+        call: JsonObject = {"name": target.reset.tool, "arguments": arguments}
+        try:
+            await upstream.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                 "params": _HELLO})  # fmt: skip
+            await upstream.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            reply = await upstream.send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                         "params": call})  # fmt: skip
+        except _UpstreamError as exc:
+            raise TargetError(f"the reset of target {target.name} failed ({exc})") from exc
+        finally:
+            await upstream.close()
+        result = reply.get("result") if reply else None
+        if not isinstance(result, dict) or result.get("isError") is True:
+            raise TargetError(f"the reset of target {target.name} failed")
+
     async def close(self, item_id: uuid.UUID) -> None:
-        """End the item's sessions and processes, and free its targets for the next item."""
+        """End the item's sessions, and free its targets for the next item."""
         state = self._items.pop(item_id, None)
         if state is None:
             return
@@ -430,38 +358,21 @@ class TargetRelay:
                 await release_environment(conn)
 
     async def _upstream(self, item_id: uuid.UUID, state: _Open, target: str,
-                        persona: str) -> _Upstream:  # fmt: skip
+                        persona: str) -> _HttpUpstream:  # fmt: skip
         async with state.starts.setdefault((target, persona), asyncio.Lock()):
             if (found := state.upstreams.get((target, persona))) is not None:
                 return found
-            return await self._start_upstream(item_id, state, target, persona)
-
-    async def _start_upstream(self, item_id: uuid.UUID, state: _Open, target: str,
-                              persona: str) -> _Upstream:  # fmt: skip
-        config = self._target(target)
-        mapped = next((t for t in state.case.world.targets or () if t.name == target), None)
-        if mapped is None or persona not in mapped.personas:
-            raise TargetError(f"{persona} has no profile on target {target} in this case")
-        profile = config.profiles.get(mapped.personas[persona].profile)
-        if profile is None:
-            raise TargetError(f"target {target} has no profile {mapped.personas[persona].profile}")
-        upstream: _Upstream
-        if config.url is not None:
-            headers = {k: v.get_secret_value() for k, v in profile.headers.items()}
-            headers[ITEM_HEADER] = str(item_id)
-            upstream = _HttpUpstream(_client(self._transport), config.url, headers,
-                                     config.timeout_s)  # fmt: skip
-        else:
-            assert config.command is not None
-            env = {**_base_env(), **{k: v.get_secret_value() for k, v in profile.env.items()},
-                   "DAIMON_EVAL_ITEM": str(item_id)}  # fmt: skip
-            upstream = await _StdioUpstream.start(config.command, env, config.timeout_s)
-        if state.closed:
-            # The item closed while this one started: nothing would close it later.
-            await upstream.close()
-            raise ItemNotRunningError(str(item_id))
-        state.upstreams[(target, persona)] = upstream
-        return upstream
+            mapped = next((t for t in state.case.world.targets or () if t.name == target), None)
+            if mapped is None or persona not in mapped.personas or target not in state.targets:
+                raise TargetError(f"{persona} has no profile on target {target} in this case")
+            token = state.logins[(target, mapped.personas[persona].profile)]
+            upstream = self._http(state.targets[target].url, token, item_id)
+            if state.closed:
+                # The item closed while this one started: nothing would close it later.
+                await upstream.close()
+                raise ItemNotRunningError(str(item_id))
+            state.upstreams[(target, persona)] = upstream
+            return upstream
 
     async def rpc(
         self, item_id: uuid.UUID, target: str, persona: str, message: JsonObject
@@ -488,7 +399,7 @@ class TargetRelay:
             listed = state.tools.get(target, {})
             annotations = listed.get(tool)
             if tool in listed:
-                kind = call_kind(args, annotations, self._target(target).confirm)
+                kind = call_kind(args, annotations, state.targets[target].confirm)
             reason = refusal(state.safety, kind, annotations)
         reserved = reason is None and await self._reserve(item_id, state)
         if reason is None and not reserved:
