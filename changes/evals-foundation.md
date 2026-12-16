@@ -1,3 +1,4 @@
-- **Eval suites and bundles.** With the Evals feature on, people build suites of
-  cases, share them, and move them between deployments as signed or encrypted
-  bundles. `daimon evals bundle validate` checks a bundle offline.
+- **Eval suites and bundles.** People build suites of cases in the web app's
+  evals section, share them, and move them between deployments as signed or
+  encrypted bundles. The section is on by default and a workspace admin can hide
+  it. `daimon evals bundle validate` checks a bundle offline.
