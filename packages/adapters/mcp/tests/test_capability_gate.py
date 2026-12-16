@@ -20,6 +20,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware, caller_places
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.core.agent_chat_requester import UNREAD, record_driver
 from daimon.core.capability_tools import CAPABILITY_TOOLS
@@ -381,6 +382,21 @@ async def test_page_tools_outside_the_listed_workspaces_leave_every_list_and_are
     assert "publish_report" in listed, "other tools stay listed"
     assert message == "artifact_list isn't available here, so nothing was done."
     _assert_pageless(listed_tools)
+
+
+async def test_without_pages_the_watch_tools_stay_discords_alone(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no workspace listed, a Slack caller sees no watch tool and is refused one."""
+    settings = _set_up().model_copy(update={"artifact_pages": ArtifactPagesSettings()})
+    mcp = await _app(sessionmaker, settings)
+    tenant_id = await _tenant(sessionmaker)
+    _as(monkeypatch, tenant_id, platform="slack")
+    async with Client(mcp) as client:
+        listed = {t.name for t in await client.list_tools()}
+        message = await _error(client, "list_watches", {})
+    assert not listed & WATCH_TOOLS, f"watch tools listed: {listed & WATCH_TOOLS}"
+    assert message == "list_watches isn't available here, so nothing was done."
 
 
 def _assert_pageless(tools: list[mt.Tool]) -> None:

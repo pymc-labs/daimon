@@ -62,17 +62,10 @@ class DiscordSignIn:
     label = "Discord"
     connectable = True
 
-    def __init__(
-        self,
-        http: httpx.AsyncClient,
-        client_id: str,
-        client_secret: str,
-        org_domains: tuple[str, ...] = (),
-    ) -> None:
+    def __init__(self, http: httpx.AsyncClient, client_id: str, client_secret: str) -> None:
         self._http = http
         self._client_id = client_id
         self._client_secret = client_secret
-        self._org_domains = org_domains
 
     async def authorize_url(
         self,
@@ -117,17 +110,10 @@ class SlackSignIn:
     label = "Slack"
     connectable = True
 
-    def __init__(
-        self,
-        http: httpx.AsyncClient,
-        client_id: str,
-        client_secret: str,
-        org_domains: tuple[str, ...] = (),
-    ) -> None:
+    def __init__(self, http: httpx.AsyncClient, client_id: str, client_secret: str) -> None:
         self._http = http
         self._client_id = client_id
         self._client_secret = client_secret
-        self._org_domains = org_domains
 
     async def authorize_url(
         self,

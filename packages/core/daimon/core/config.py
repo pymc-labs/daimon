@@ -1298,12 +1298,12 @@ class WebSettings(BaseModel):
         ge=4,
         description="Database connections kept for artifact page calls, apart from chat's.",
     )
-    forwarded_allow_ips: str = Field(
-        default="127.0.0.1",
+    forwarded_allow_ips: str | None = Field(
+        default=None,
         description=(
             "Proxy addresses whose X-Forwarded-For and X-Forwarded-Proto are trusted, "
             "comma-separated, or `*`. Set it to your reverse proxy so per-address limits "
-            "see the client's address."
+            "see the client's address. Unset, uvicorn's own `FORWARDED_ALLOW_IPS` applies."
         ),
     )
 

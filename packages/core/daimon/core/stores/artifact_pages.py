@@ -21,6 +21,7 @@ from daimon.core._models import (
     TaskContinuation,
     Watch,
     WatchFiring,
+    WebIdentity,
     WebMessage,
     WebPerson,
     WebThread,
@@ -164,19 +165,30 @@ async def _require_inviter_or_admin(
 ) -> None:
     """A visitor made by a member's page share is held by whoever got their sign-in link, so
     only that inviter or an admin adds them to more pages; one an admin invited, or whose
-    inviter is still an admin, is open to every sharer."""
+    inviter is still an admin, is open to every sharer. So is one who signs in with Google
+    alone (an org or imported guest): nobody holds a link to them."""
     if actor_is_admin or not added:
         return
-    visitors = await session.scalars(
-        select(WebPerson).where(
-            WebPerson.tenant_id == tenant_id,
-            WebPerson.kind == "visitor",
-            WebPerson.account_id.in_(list(added)),
+    visitors = list(
+        await session.scalars(
+            select(WebPerson).where(
+                WebPerson.tenant_id == tenant_id,
+                WebPerson.kind == "visitor",
+                WebPerson.account_id.in_(list(added)),
+            )
+        )
+    )
+    google_only = set(
+        await session.scalars(
+            select(WebIdentity.person_id)
+            .where(WebIdentity.person_id.in_([v.id for v in visitors]))
+            .group_by(WebIdentity.person_id)
+            .having(func.bool_and(WebIdentity.provider == "google"))
         )
     )
     for visitor in visitors:
         inviter = visitor.invited_by_account_id
-        if inviter == actor:
+        if inviter == actor or visitor.id in google_only:
             continue
         standing = (
             None

@@ -32,6 +32,8 @@ class Ticket(BaseModel):
     link_digest: str | None = None
     # Minted by a shell on the page site, which then frames the content.
     site: bool = False
+    # The shell's viewer had org reach (`Viewer.org`), from a Google sign-in.
+    org: bool = False
 
 
 def fernet_of(crypto_keys: Sequence[str]) -> MultiFernet:

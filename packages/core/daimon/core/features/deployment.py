@@ -19,7 +19,13 @@ from daimon.core.config import (
     FeatureEnvSettings,
     Settings,
 )
-from daimon.core.features.registry import FeatureSpec, Requirement, parse_deployment
+from daimon.core.features.registry import (
+    FEATURES,
+    WORKSPACE_SKILLS,
+    FeatureSpec,
+    Requirement,
+    parse_deployment,
+)
 from daimon.core.features.resolver import TierValue
 from daimon.core.scope_cascade import CascadeMode
 
@@ -105,6 +111,16 @@ def in_workspace(spec: FeatureSpec, settings: Settings | None, tenant_id: uuid.U
     return all(
         _IN_WORKSPACE[need](settings, tenant_id) for need in spec.requires if need in _IN_WORKSPACE
     )
+
+
+def absent_skills(tenant_id: uuid.UUID) -> set[str]:
+    """Default skills whose feature does not exist in the workspace (`WORKSPACE_SKILLS`):
+    never seeded there, on any backend. The process env answers."""
+    return {
+        name
+        for name, key in WORKSPACE_SKILLS.items()
+        if not in_workspace(FEATURES[key], None, tenant_id)
+    }
 
 
 def deployment_value(settings: Settings | None, spec: FeatureSpec) -> TierValue | None:

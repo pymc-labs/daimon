@@ -121,7 +121,7 @@ def create_app(runtime: WebRuntime) -> FastAPI:
         PageHostsMiddleware,
         settings=runtime.settings,
         web=runtime.web,
-        sessionmaker=runtime.sessionmaker,
+        sessionmaker=runtime.pages_db,
     )
     app.include_router(_health_router(runtime))
     app.include_router(auth_router(runtime))

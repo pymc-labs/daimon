@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from daimon.core.artifact_pages.model import page_url
 from daimon.core.config import Settings
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_people as people_store
@@ -14,6 +15,7 @@ from daimon.core.stores.domain import WebPersonRow
 from daimon.testing.outsiders import hold_audience, link_discord_member
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .artifact_support import KEYS, page_client, publish
 from .chat_support import funded_workspace, visitor_of
 from .conftest import (
     PUBLIC_URL,
@@ -243,15 +245,18 @@ async def test_an_org_account_signs_in_on_the_site_as_a_guest_of_every_listed_wo
 ) -> None:
     a, b = await funded_workspace(db_session_factory), await funded_workspace(db_session_factory)
     guest = await visitor_of(db_session_factory, b, email="ada@example.com")
+    page = await publish(db_session_factory, b.person)
+    shell = page_url("", page.public_id, page.slug)
     site = "https://site.example.org"
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
         web={"public_url": PUBLIC_URL, "artifact_site_url": site},  # pyright: ignore[reportArgumentType]
         artifact_pages={"workspaces": f"{a.tenant_id},{b.tenant_id}", "org_domains": "example.com"},  # pyright: ignore[reportArgumentType]
+        crypto={"keys": list(KEYS)},  # pyright: ignore[reportArgumentType]
     )
 
-    async def sign_in(hd: str | None) -> httpx.Response:
+    async def sign_in(hd: str | None) -> tuple[httpx.Response, int]:
         upstream = fake_google(sub="g-1", email="ada@example.com", hd=hd)
         on_site = {"Host": "site.example.org"}
         async with web_client(
@@ -262,12 +267,15 @@ async def test_an_org_account_signs_in_on_the_site_as_a_guest_of_every_listed_wo
         ) as client:
             start = await client.get("/a/_auth/start?next=/a/x", headers=on_site)
             state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
-            return await client.get(
+            back = await client.get(
                 "/a/_auth/callback", params={"code": "c", "state": state}, headers=on_site
             )
+            return back, (await client.get(shell, headers=on_site)).status_code
 
-    personal = await sign_in(None)
-    first, again = await sign_in("example.com"), await sign_in("example.com")
+    (personal, _), (first, _) = await sign_in(None), await sign_in("example.com")
+    again, opened = await sign_in("example.com")
+    async with page_client(db_session_factory, guest, settings=settings) as client:
+        by_link = (await client.get(shell)).status_code
 
     assert "Sign in with your example.com Google Workspace account." in personal.text
     assert (first.status_code, again.status_code) == (303, 303), first.text
@@ -277,3 +285,5 @@ async def test_an_org_account_signs_in_on_the_site_as_a_guest_of_every_listed_wo
     made = next(p for p in people if p.id != guest.id)
     assert len(pins) == 2 and guest.id in pins, "the guest is reused, once"
     assert (made.tenant_id, made.kind, made.invited_by_account_id) == (a.tenant_id, "visitor", None)
+    assert opened == 200, "a Google session opens the workspace's pages as a member"
+    assert by_link != 200, "the guest's invite-link session gets no org reach"

@@ -333,7 +333,9 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                 and hmac.compare_digest(link_digest(current), ticket.link_digest)
                 else None
             )
-            visitor = await person_viewer(db, limits, artifact, ticket.person_id, link=link)
+            visitor = await person_viewer(
+                db, limits, artifact, ticket.person_id, link=link, google=ticket.org
+            )
             viewer = visitor.viewer
             version = await artifact_store.get_version(db, artifact.id, ticket.version)
             role = admit(artifact, viewer, now)
@@ -703,6 +705,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             person_id=visitor.viewer.person_id,
             link_digest=None if link is None else link_digest(link),
             site=here,
+            org=visitor.viewer.org,
         )
         shell_origin = site if here and site is not None else origin
         content_origin = shell_origin if content_host is None else content_host.origin(public_id)

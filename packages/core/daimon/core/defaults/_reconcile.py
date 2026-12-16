@@ -48,8 +48,7 @@ from daimon.core.defaults.sweep import (
     sweep_removed_skills,
 )
 from daimon.core.errors import DaimonError, DefaultsError
-from daimon.core.features.deployment import in_workspace
-from daimon.core.features.registry import FEATURES, WORKSPACE_SKILLS
+from daimon.core.features.deployment import absent_skills
 from daimon.core.model_presets import model_choice_id
 from daimon.core.specs import AgentSpec, EnvironmentSpec
 from daimon.core.stores.agent_rename import list_tenants_with_selfhosted_agent
@@ -129,11 +128,7 @@ def _workspace_skills(
 ) -> tuple[list[Path], list[AgentSpec]]:
     """The tree less the skills whose feature does not exist in the workspace
     (`WORKSPACE_SKILLS`): never seeded there, nor on its agents."""
-    absent = {
-        name
-        for name, key in WORKSPACE_SKILLS.items()
-        if not in_workspace(FEATURES[key], None, tenant_id)
-    }
+    absent = absent_skills(tenant_id)
     if not absent:
         return skill_dirs, agent_specs
     return [d for d in skill_dirs if d.name not in absent], [

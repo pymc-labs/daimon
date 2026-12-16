@@ -132,19 +132,26 @@ def _skill_bundle(skill_dir: Path) -> SkillUpload:
 
 
 async def _seed_default_skills(
-    skills: OpenAISkills, scope: Scope, defaults_root: Path, *, key_prefix: str
+    skills: OpenAISkills,
+    scope: Scope,
+    defaults_root: Path,
+    *,
+    key_prefix: str,
+    tenant_id: uuid.UUID,
 ) -> tuple[SkillRef, ...]:
     """Upload every `defaults/skills/*` directory as a native OpenAI skill,
     matching what `daimon defaults apply` seeds on the Anthropic path.
 
     A skill a default agent limits to some platforms (`microsoft-365`) is left
-    out: only the Anthropic backend adds those, per session on their platforms.
+    out: only the Anthropic backend adds those, per session on their platforms. So is one
+    whose feature the workspace lacks (`absent_skills`).
     """
     from daimon.core.defaults.loader import load_platform_skills, load_skill_paths
+    from daimon.core.features.deployment import absent_skills
 
     limited = {
         ref.skill_id for refs in load_platform_skills(defaults_root).values() for ref in refs
-    }
+    } | absent_skills(tenant_id)
     refs: list[SkillRef] = []
     for skill_dir in load_skill_paths(defaults_root / "skills"):
         if skill_dir.name in limited:
@@ -267,6 +274,7 @@ def openai_init_command(
                 scope,
                 defaults_root,
                 key_prefix=f"daimon-openai-init-skill:{tenant_id}",
+                tenant_id=tenant_id,
             )
 
         agents = OpenAIAgents(context)

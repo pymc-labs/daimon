@@ -151,12 +151,20 @@ def refusals() -> Iterator[None]:
         raise ToolError(str(exc)) from exc
 
 
+def _refuse_client(auth: AuthIdentity) -> None:
+    """A held or foreign caller (`auth.client`) never reaches pages; the hold allowlist
+    already keeps them out, this keeps it so if that list changes."""
+    if auth.client:
+        raise ToolError("Only members can use pages. Ask an admin.")
+
+
 async def _admit(
     runtime: McpRuntime, auth: AuthIdentity, scope: OperatorScope | None = None
 ) -> Caller:
     """The caller, or a refusal: no page host set up, or no standing in the workspace. An
     outsider has none: they open pages as a visitor does. An operator token passes only
     where `scope` names its own; the page tools that change a page name none."""
+    _refuse_client(auth)
     if auth.is_operator:
         if scope is None:
             raise ToolError("An operator token can only list pages and read and write their data.")
@@ -218,6 +226,7 @@ async def hub_call(runtime: McpRuntime, auth: AuthIdentity, agent_id: str, tool:
     """A hub client is its person, signed in with their own platform login: a routine
     never calls through the hub. Pages are on only where the agent has them on, and exist
     only in the workspaces the deployment lists."""
+    _refuse_client(auth)
     if not in_workspace(FEATURES["artifacts"], runtime.settings, auth.tenant_id):
         raise ToolError(absent_refusal(tool))
     place = FeaturePlace(tenant_id=auth.tenant_id, platform="web", agent_id=agent_id)

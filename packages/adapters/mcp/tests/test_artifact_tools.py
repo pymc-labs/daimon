@@ -39,7 +39,7 @@ from daimon.core.config import ArtifactPagesSettings, Settings
 from daimon.core.continuity.page_events import sign_page_event
 from daimon.core.membership import Membership
 from daimon.core.stores import artifact_pages as store
-from daimon.core.stores import watches, web_people
+from daimon.core.stores import watches, web_identities, web_people
 from daimon.core.stores.domain import AccountRow, Role, TenantRow
 from daimon.core.stores.file_uploads import store_upload_content
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -568,11 +568,12 @@ async def test_an_agent_shares_a_visitor_only_the_person_who_invited_them_may_ad
     world: World,
 ) -> None:
     """A page's settings change through the agent holds the rule the app holds: a visitor
-    another member invited is added by that member or an admin, not by anyone else."""
+    another member invited is added by that member or an admin, not by anyone else. One who
+    signs in with Google alone holds no link, so any sharer adds them."""
     await put_page(world, access="people")
     async with world.factory.begin() as db:
         stranger = await make_account(db, tenant=world.tenant)
-        theirs, mine = [
+        theirs, mine, google = [
             await web_people.create_invited(
                 db,
                 person_id=uuid.uuid4(),
@@ -585,8 +586,22 @@ async def test_an_agent_shares_a_visitor_only_the_person_who_invited_them_may_ad
                 invite_id=uuid.uuid4(),
                 invited_by_account_id=inviter.id,
             )
-            for name, inviter in (("theirs", stranger), ("mine", world.account))
+            for name, inviter in (
+                ("theirs", stranger),
+                ("mine", world.account),
+                ("google", stranger),
+            )
         ]
+        await web_identities.link_identity(
+            db,
+            tenant_id=world.tenant.id,
+            person_id=google.id,
+            provider="google",
+            issuer="",
+            subject="sub-1",
+            label="google@example.com",
+            groups=(),
+        )
     async with turn(world) as origin_id:
         by = await person_call(world.runtime, world.auth, origin_id)
         with pytest.raises(ToolError, match="An admin needs to share with theirs@example.com"):
@@ -594,9 +609,9 @@ async def test_an_agent_shares_a_visitor_only_the_person_who_invited_them_may_ad
                 world.runtime, world.auth, by=by, slug="votes", people=[str(theirs.id)]
             )
         page = await publish_impl(
-            world.runtime, world.auth, by=by, slug="votes", people=[str(mine.id)]
+            world.runtime, world.auth, by=by, slug="votes", people=[str(mine.id), str(google.id)]
         )
-    assert [p.id for p in page.people] == [mine.id], "only the member's own visitor is added"
+    assert {p.id for p in page.people} == {mine.id, google.id}, "theirs alone stays bound"
 
 
 async def test_a_chat_member_who_never_opened_the_app_may_be_an_editor(world: World) -> None:

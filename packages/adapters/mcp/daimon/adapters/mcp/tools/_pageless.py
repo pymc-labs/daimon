@@ -25,6 +25,10 @@ _TEXT: Final[dict[str, tuple[tuple[str, str], ...]]] = {
     ),
 }
 _PAGE_FIELDS: Final = ("page", "select", "where")
+#: The watch tools, Discord's alone where pages are absent or not set up.
+WATCH_TOOLS: Final = frozenset(
+    {"create_watch", "list_watches", "show_watch", "pause_watch", "resume_watch", "delete_watch"}
+)
 
 
 def without_pages(tool: Tool) -> Tool:
