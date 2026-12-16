@@ -14,11 +14,12 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Final, Literal
 
 from daimon.core._models import Artifact, ArtifactDocument, ArtifactVersion
 from daimon.core.artifact_pages import documents
+from daimon.core.artifact_pages.access import MAX_EXPIRY_DAYS
 from daimon.core.artifact_pages.events import MAX_WATCHES_PER_PAGE
 from daimon.core.artifact_pages.importing import (
     PageIn,
@@ -78,9 +79,11 @@ class _People:
     dropped: int = 0
 
 
-def _problems(page: PageIn, limits: ArtifactPagesSettings) -> list[str]:
+def _problems(page: PageIn, limits: ArtifactPagesSettings, now: datetime) -> list[str]:
     """Everything that makes the page unimportable, found before any write."""
     found: list[str] = []
+    if page.lock is not None and page.lock.until > now + timedelta(days=MAX_EXPIRY_DAYS):
+        found.append(f"the lock ends within {MAX_EXPIRY_DAYS} days (an earlier date expires it)")
     try:
         check_title(page.title)
     except ArtifactError as exc:
@@ -301,7 +304,7 @@ async def import_page(
     session: AsyncSession, page: PageIn, target: ImportTarget, *, now: datetime
 ) -> PageReport:
     """Create the page, or replace the one imported from the same address."""
-    problems = _problems(page, target.limits)
+    problems = _problems(page, target.limits, now)
     same, collisions = await _existing(session, target, page)
     problems += collisions
     if problems:

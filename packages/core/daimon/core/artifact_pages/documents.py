@@ -2,8 +2,8 @@
 
 Collections starting with `_` are Daimon's own and a page cannot reach them. Tools read
 and delete `_events` but never write it; `_notes/<account id>` holds review links the shell
-shows that one account, which tools write but never read; the rest (`_feed`) are private
-collections, read and written by those who manage the page.
+shows that one account, which that account's own tools write but never read; the rest
+(`_feed`) are private collections, read and written by those who manage the page.
 """
 
 from __future__ import annotations
@@ -87,8 +87,11 @@ class Note(BaseModel):
     items: list[NoteItem] = Field(max_length=MAX_NOTE_ITEMS)
 
 
-def check_note(doc_id: str, data: Mapping[str, JsonValue]) -> Note:
-    """A note's id is its reader's account id; its links are https."""
+def check_note(doc_id: str, data: Mapping[str, JsonValue], *, writer: uuid.UUID | None) -> Note:
+    """A note's id is its reader's account id, and only that account writes it; its links
+    are https."""
+    if doc_id != str(writer):
+        raise ArtifactError("forbidden", "A note is written for your own account only.")
     try:
         uuid.UUID(doc_id)
         note = Note.model_validate(data)

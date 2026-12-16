@@ -797,7 +797,7 @@ async def write_doc(
         )
     data = documents.apply_write(write, None if existing is None else existing.data)
     if collection == documents.NOTES_COLLECTION:
-        documents.check_note(doc_id, data)
+        documents.check_note(doc_id, data, writer=account_id)
     size = documents.measure(data, limits.document_bytes)
     documents.check_capacity(
         await usage(session, artifact.id),
@@ -847,7 +847,9 @@ async def write_docs(
     async with session.begin_nested():
         for item in writes:
             collection, doc_id = item.collection, item.doc_id
-            documents.check_writable_collection(collection, private=access.can_edit(role))
+            if item.data is not None or collection != documents.EVENTS_COLLECTION:
+                # Handled events may be deleted, as a single delete does.
+                documents.check_writable_collection(collection, private=access.can_edit(role))
             documents.check_doc_id(doc_id)
             existing = await _get_doc_orm(session, artifact.id, collection, doc_id)
             rule = bound_rule(artifact, collection, role)
@@ -866,7 +868,7 @@ async def write_docs(
             write = documents.DocumentWrite(data=item.data, mode=item.mode)
             data = documents.apply_write(write, None if existing is None else existing.data)
             if collection == documents.NOTES_COLLECTION:
-                documents.check_note(doc_id, data)
+                documents.check_note(doc_id, data, writer=account_id)
             size = documents.measure(data, limits.document_bytes)
             await _save_doc(
                 session,
@@ -1045,10 +1047,18 @@ async def delete_owned(session: AsyncSession, *, account_id: uuid.UUID) -> int:
     return await _delete_rows(session, ids, now=datetime.now(UTC))
 
 
+def _note_of(account_id: uuid.UUID) -> ColumnElement[bool]:
+    return (ArtifactDocument.collection == documents.NOTES_COLLECTION) & (
+        ArtifactDocument.doc_id == str(account_id)
+    )
+
+
 def _mentions(account_id: uuid.UUID) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
     listed = Artifact.people.contains([account_id]) | Artifact.editors.contains([account_id])
-    return listed, (ArtifactDocument.updated_by_account_id == account_id) | (
-        ArtifactDocument.created_by_account_id == account_id
+    return listed, (
+        (ArtifactDocument.updated_by_account_id == account_id)
+        | (ArtifactDocument.created_by_account_id == account_id)
+        | _note_of(account_id)
     )
 
 
@@ -1060,8 +1070,10 @@ async def count_mentions(session: AsyncSession, *, account_id: uuid.UUID) -> int
 
 
 async def scrub_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
-    """Erasure: the account leaves other people's pages (people, editors, lock readers) and
-    its name and email leave the documents and events it wrote, which stay with the page."""
+    """Erasure: the account leaves other people's pages (people, editors, lock readers), its
+    notes go, and its name and email leave the documents and events it wrote, which stay with
+    the page."""
+    notes = await session.execute(delete(ArtifactDocument).where(_note_of(account_id)))
     for orm in await session.scalars(select(Artifact).where(Artifact.lock.is_not(None))):
         lock = PageLock.model_validate(orm.lock)
         kept = tuple(r for r in lock.readers if r.account_id != account_id)
@@ -1098,7 +1110,7 @@ async def scrub_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
             ),
         )
     )
-    return _count(pages) + _count(docs)
+    return _count(notes) + _count(pages) + _count(docs)
 
 
 async def woken_by_outside_page(

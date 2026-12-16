@@ -498,7 +498,7 @@ def test_only_a_sealed_private_version_may_write_a_locked_page(
 
 def test_a_note_is_for_one_account_and_links_only_to_https() -> None:
     note = {"title": "Review", "items": [{"text": "Card", "url": "https://example.com/c"}]}
-    documents.check_note(str(OWNER), note)
+    documents.check_note(str(OWNER), note, writer=OWNER)
     for doc_id, data in [
         ("ada", note),
         (str(OWNER), {**note, "items": [{"text": "x", "url": "http://example.com"}]}),
@@ -506,4 +506,11 @@ def test_a_note_is_for_one_account_and_links_only_to_https() -> None:
         (str(OWNER), {**note, "extra": 1}),
     ]:
         with pytest.raises(ArtifactError):
-            documents.check_note(doc_id, data)
+            documents.check_note(doc_id, data, writer=OWNER)
+
+
+def test_only_the_account_a_note_is_for_writes_it() -> None:
+    note = {"title": "Review", "items": []}
+    for writer in (uuid.uuid4(), None):
+        with pytest.raises(ArtifactError, match="your own account"):
+            documents.check_note(str(OWNER), note, writer=writer)

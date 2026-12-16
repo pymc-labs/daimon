@@ -282,6 +282,36 @@ async def test_a_batch_saves_all_or_nothing_under_one_revision(
     assert usage.documents == 1, "private collections count toward the caps"
 
 
+async def test_a_batch_deletes_a_handled_event_as_a_single_delete_does(
+    db_session: AsyncSession, tenant: TenantRow
+) -> None:
+    """Agents may delete `_events` documents but never write them, in a batch too."""
+    owner = await make_account(db_session, tenant=tenant)
+    page = await _publish(db_session, tenant.id, owner.id, change=PageChange(events=True))
+    ids = [uuid.uuid4() for _ in range(2)]
+    for event_id in ids:
+        event = events.build_event(
+            slug=page.slug, name="vote", data=1, sender="member", by="Ines",
+            visible_outside_workspace=False, event_id=event_id, now=NOW,
+            max_bytes=LIMITS.event_bytes,
+        )  # fmt: skip
+        await store.add_event(db_session, page, event, account_id=owner.id, now=NOW, limits=LIMITS)
+
+    async def batch(*writes: BatchWrite) -> int:
+        return await store.write_docs(
+            db_session, page, writes, if_revision=None, role="owner", by="agent",
+            account_id=owner.id, now=NOW, limits=LIMITS,
+        )  # fmt: skip
+
+    await batch(BatchWrite(collection="_events", doc_id=str(ids[0]), data=None))
+    with pytest.raises(ArtifactError, match="written by Daimon"):
+        await batch(BatchWrite(collection="_events", doc_id=str(ids[1]), data={}))
+    left = await db_session.scalars(
+        select(ArtifactDocument.doc_id).where(ArtifactDocument.collection == "_events")
+    )
+    assert list(left) == [str(ids[1])], "the deleted event is gone, the written one refused"
+
+
 async def test_a_locked_page_only_shrinks_and_tools_lose_it(
     db_session: AsyncSession, tenant: TenantRow
 ) -> None:
@@ -385,10 +415,15 @@ async def test_erasure_deletes_owned_pages_and_scrubs_the_rest(
         email="gone@example.com",
     )
     await store.add_event(db_session, page, event, account_id=gone.id, now=NOW, limits=LIMITS)
+    note = DocumentWrite(data={"title": "Files", "items": []})
+    await store.write_doc(
+        db_session, page, "_notes", str(gone.id), note, by="Gone", account_id=gone.id,
+        rule=None, now=NOW, limits=LIMITS, private=True,
+    )  # fmt: skip
     assert await store.count_owned(db_session, account_id=gone.id) == 1
-    assert await store.count_mentions(db_session, account_id=gone.id) == 3
+    assert await store.count_mentions(db_session, account_id=gone.id) == 4
     assert await store.delete_owned(db_session, account_id=gone.id) == 1
-    assert await store.scrub_account(db_session, account_id=gone.id) == 3
+    assert await store.scrub_account(db_session, account_id=gone.id) == 4
     assert await store.get(db_session, theirs.id) is None
     db_session.expire_all()
     kept = await store.get(db_session, page.id)
@@ -399,6 +434,7 @@ async def test_erasure_deletes_owned_pages_and_scrubs_the_rest(
             select(ArtifactDocument).where(ArtifactDocument.artifact_id == page.id)
         )
     }
+    assert "_notes" not in docs, "the account's note goes with it"
     assert docs["notes"].data == {"by": "Gone"}, "the page's own data stays as written"
     assert (docs["notes"].updated_by, docs["_events"].updated_by) == (None, None)
     assert docs["notes"].created_by_account_id is None, "nor who created it"

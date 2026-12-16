@@ -574,6 +574,27 @@ async def test_a_locked_page_comes_in_locked_with_its_notes_and_private_data(
     assert (await import_page(db, refused, _target(tenant, db), now=NOW)).action == "refused"
 
 
+async def test_a_lock_ending_past_ten_years_refuses_the_page_as_a_tool_lock_does(
+    db_session: AsyncSession, tenant: TenantRow
+) -> None:
+    """The store's lock ends within 3650 days; a bundle cannot set a page that never expires.
+    A lock already past is allowed: that page comes in expired."""
+    readers = [_reader(OWNER, "ada"), _reader(EDITOR, "bo"), _reader(MEMBER, "cy")]
+
+    def locked(until: datetime) -> PageIn:
+        lock = {"readers": readers, "until": until.isoformat(), "version": 2}
+        return _locked(lock=lock, notes=[])
+
+    far = await import_page(
+        db_session, locked(NOW + timedelta(days=3651)), _target(tenant, db_session), now=NOW
+    )
+    assert far.action == "refused" and "3650 days" in far.problems[0], far
+    past = await import_page(
+        db_session, locked(NOW - timedelta(days=1)), _target(tenant, db_session), now=NOW
+    )
+    assert past.action == "create", past
+
+
 async def test_an_outsider_editor_refuses_the_page_as_the_store_rule_does(
     db_session: AsyncSession, tenant: TenantRow
 ) -> None:
