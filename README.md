@@ -13,7 +13,7 @@
 
 Define which tools agents can use, require independent approval for changes and verify the record of each workflow run.
 
-[Test a two-person approval](docs/how-daimon-works.md#test-a-two-person-approval) &nbsp;&nbsp; [Run Daimon locally](docs/quickstart.md)
+[Test a two-person approval](docs/how-daimon-works.md#test-a-two-person-approval) &nbsp;&nbsp; [Local setup](docs/quickstart.md)
 
 </div>
 
