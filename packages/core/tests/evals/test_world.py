@@ -261,8 +261,7 @@ async def test_push_when_made_by_one_item_then_lands_in_its_copy_only(
     world = FakeWorld(db_session_factory, None, tmp_path / "world")
     tenant = await make_tenant(db_session, platform="web")
     sha = hashlib.sha256(content).hexdigest()
-    blob = BlobRow(sha256=sha, size=len(content), media_type="application/x-git-bundle",
-                   scrub="clean", needs_human_check=False)  # fmt: skip
+    blob = BlobRow(sha256=sha, size=len(content), media_type="application/x-git-bundle")
     await evals.put_blob(db_session, tenant_id=tenant.id, blob=blob, content=content)
     repo = {"url": "https://github.com/acme/app", "default_branch": "main",
             "bundle": {"sha256": sha, "size": len(content), "media_type": blob.media_type}}  # fmt: skip

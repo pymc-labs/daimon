@@ -404,8 +404,7 @@ class FakeWorld:
                 resource_key=key, data=data,
             )  # fmt: skip
         for ref, content in overlay.blobs.values() if overlay else ():
-            row = BlobRow(sha256=ref.sha256, size=ref.size, media_type=ref.media_type,
-                          scrub="generated", needs_human_check=False)  # fmt: skip
+            row = BlobRow(sha256=ref.sha256, size=ref.size, media_type=ref.media_type)
             kept = None if self.objects is not None else content
             await evals.put_blob(session, tenant_id=item.tenant_id, blob=row, content=kept)
         record = WorldCall(
