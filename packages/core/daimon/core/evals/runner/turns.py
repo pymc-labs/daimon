@@ -91,7 +91,6 @@ from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores import (
     access_policy,
     context_providers,
-    eval_runs,
     identity,
     scoped_config_write,
 )
@@ -677,10 +676,6 @@ class EvalTurns:
                 external_user_id=requester, thread_id=item.name,
                 session_account_id=admission.account_id, reuse_existing=True,
             )  # fmt: skip
-            async with deps.sessionmaker.begin() as session:
-                # Its usage is billed to the run's workspace by session (`billing.bill_item`).
-                await eval_runs.add_item_session(session, item_id=request.item_id,
-                                                 session_id=prepared.ma_session_id)  # fmt: skip
             async with turn_origin(
                 deps.sessionmaker, tenant_id=item.tenant_id, account_id=admission.account_id,
                 platform=platform, parent_channel_id=item.name, thread_id=item.name,

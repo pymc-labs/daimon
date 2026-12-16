@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Final
 
 import structlog
@@ -18,6 +18,8 @@ log = structlog.get_logger()
 
 STALE_AFTER: Final = timedelta(minutes=5)
 """A running item whose worker has not checked in for this long is taken as lost."""
+SWEEP_EVERY: Final = timedelta(minutes=1)
+"""How often a worker bills spend recorded after its item settled, or by a lost worker."""
 
 
 async def run_next(deps: ItemDeps) -> RunItem | None | bool:
@@ -26,8 +28,6 @@ async def run_next(deps: ItemDeps) -> RunItem | None | bool:
     async with deps.sessions.begin() as session:
         lost = await eval_runs.fail_lost_items(session, stale_before=now - STALE_AFTER)
     await close_lost(deps.sessions, lost, deps.clock)
-    # Spend recorded after its item settled, or by a lost worker, still reaches its workspace.
-    await bill_unsettled(deps.sessions)
     async with deps.sessions.begin() as session:
         item = await eval_runs.claim_item(session, now=now, stale_before=now - STALE_AFTER)
     if item is None:
@@ -40,7 +40,14 @@ async def work(
 ) -> None:
     """Run items until `stop`; running items finish first."""
     running: set[asyncio.Task[RunItem | None | bool]] = set()
+    swept: datetime | None = None
     while not stop.is_set():
+        if swept is None or deps.clock() - swept >= SWEEP_EVERY:
+            swept = deps.clock()
+            try:
+                await bill_unsettled(deps.sessions)
+            except Exception as exc:  # the next sweep tries again; claims go on
+                log.error("eval_worker.sweep_failed", error=type(exc).__name__)
         if len(running) >= concurrency:
             _, running = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
             continue

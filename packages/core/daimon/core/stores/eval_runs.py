@@ -18,8 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 OPEN_RUNS = ("approved", "running")
 MAX_ATTEMPTS = 2
 """An item is tried at most twice: once more after its worker was lost."""
-ITEM_SESSIONS = "daimon.sessions"
-"""The sessions an item's turns ran in (`ext`), whose usage its workspace is billed for."""
 
 
 def _merged(fields: Document) -> ColumnElement[Document]:
@@ -138,13 +136,6 @@ async def save_item(
 ) -> bool:
     """An item's result; its status column follows the document. With `attempt`, only while
     that try still holds the item: False when another worker has taken it over."""
-    kept = await session.scalar(
-        select(EvalRunItem.document["ext"][ITEM_SESSIONS]).where(EvalRunItem.id == item_id)
-    )
-    ext: Document = document.get("ext") or {}  # pyright: ignore[reportAssignmentType]
-    if kept is not None and ITEM_SESSIONS not in ext:
-        # Results are built from the claimed document: sessions added since are kept.
-        document = {**document, "ext": {**ext, ITEM_SESSIONS: kept}}
     query = update(EvalRunItem).where(EvalRunItem.id == item_id)
     if attempt is not None:
         query = query.where(EvalRunItem.attempts == attempt, EvalRunItem.status == "running")
@@ -153,23 +144,6 @@ async def save_item(
                      blob_shas=sorted(set(blob_shas)))
     )  # fmt: skip
     return cast(CursorResult[Any], done).rowcount > 0
-
-
-async def add_item_session(session: AsyncSession, *, item_id: uuid.UUID, session_id: str) -> None:
-    """Keep a session the item's turns run in (`ITEM_SESSIONS`)."""
-    document = await session.scalar(
-        select(EvalRunItem.document).where(EvalRunItem.id == item_id).with_for_update()
-    )
-    if document is None:
-        return
-    ext: Document = document.get("ext") or {}
-    held: list[str] = ext.get(ITEM_SESSIONS) or []  # pyright: ignore[reportAssignmentType]
-    if session_id not in held:
-        ext = {**ext, ITEM_SESSIONS: [*held, session_id]}
-        await session.execute(
-            update(EvalRunItem).where(EvalRunItem.id == item_id).values(
-                document={**document, "ext": ext})
-        )  # fmt: skip
 
 
 async def lock_item(session: AsyncSession, *, item_id: uuid.UUID) -> None:
