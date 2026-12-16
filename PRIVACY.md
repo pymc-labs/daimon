@@ -67,6 +67,10 @@ context and monitored conversations above.
 
 ## What the agent's tools receive
 
+A connected service can keep its own copies of requests and results.
+Check its access and retention rules before connecting it. A signed connection
+can share caller and conversation details with the receiving server.
+
 With per-turn context on, each chat message addressed to the agent is also
 sent to the agent's MCP servers. That covers servers connected with a shared
 token that offer a context tool. The message goes without mentions and with an

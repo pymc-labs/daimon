@@ -339,6 +339,22 @@ def test_an_agent_reading_what_earlier_runs_saved_is_exposed(root: str) -> None:
     assert tainted_steps(spec, untrusted_inputs=False) == {"a"}, f"only the reader of {root}"
 
 
+@pytest.mark.parametrize(
+    ("approvers", "tainted"), [(["${{ item }}"], {"use"}), (["editors"], set[str]())]
+)
+def test_an_item_approval_answered_by_others_taints_its_readers(
+    approvers: list[str], tainted: set[str]
+) -> None:
+    """Text from people other than the owner and editors is outside input, item by item too."""
+    ask = {"kind": "approval", "approvers": approvers, "answer": "text"}
+    nodes: dict[str, Any] = {
+        "ask": {"kind": "for_each", "items": "${{ [] }}", "do": ask, "next": "use"},
+        "use": {"kind": "agent", "instructions": "x", "inputs": {"a": "${{ steps.ask.output }}"}},
+    }
+    spec = parse_spec({"schema": "daimon.workflow/v1", "name": "T", "start": "ask", "nodes": nodes})
+    assert tainted_steps(spec, untrusted_inputs=False) == tainted, "the answers' readers"
+
+
 def test_skills_past_the_sessions_room_are_a_warning() -> None:
     """A lane's session holds every lane step's skills; past the cap the rest would drop."""
 
@@ -493,6 +509,26 @@ def test_an_approval_that_times_out_back_into_the_loop_is_no_person_gate(
     }
     codes = [p.code for p in validate_document(spec, None).errors]
     assert ("loop_limit" in codes) is limited, f"{timeout}: {codes}"
+
+
+def test_a_for_each_that_asks_each_item_gates_its_loop_as_an_approval_does() -> None:
+    """A lap waits for each item's people, so the loop needs no max visits."""
+    ask = {"kind": "approval", "approvers": ["${{ item }}"]}
+    each = {"kind": "for_each", "items": "${{ ['person:a'] }}", "do": ask, "next": "more"}
+    more = {"kind": "branch", "cases": [{"when": "${{ true }}", "to": "work"}], "else": "done"}
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "loop",
+        "start": "work",
+        "nodes": {
+            "work": {"kind": "agent", "agent": "a", "instructions": "Go", "next": "ask"},
+            "ask": each,
+            "more": more,
+            "done": {"kind": "finish"},
+        },
+    }
+    codes = [p.code for p in validate_document(spec, None).errors]
+    assert "loop_limit" not in codes, codes
 
 
 def _codes(run: dict[str, Any], after: dict[str, Any], home: bool = True) -> list[str]:

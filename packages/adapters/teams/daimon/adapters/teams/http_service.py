@@ -457,8 +457,12 @@ def create_teams_http_service(
         ),
         run_cards=chat_cards.follower(
             runtime.sessionmaker,
+            runtime.settings,
             platform="teams",
             links=workflow_cards.web_at(runtime),
+            send=workflow_cards.card_sender(
+                runtime.sessionmaker, direct, tenant_id=installs.tenant_id
+            ),
             edit=workflow_cards.card_editor(TimedSender(teams_app)),
         ),
         owner_dm=make_teams_owner_dm(

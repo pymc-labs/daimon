@@ -33,7 +33,7 @@ from daimon.core.stores.workflow_runs import GrantRow, RunRow
 from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow
 from daimon.core.tool_safety import ResolvedAgentToolRule, ToolCall
 from daimon.core.turn.approvals import RuleLookup, agent_rule_lookup
-from daimon.core.workflows import board, exchange, gate, run_views, runs, views
+from daimon.core.workflows import board, exchange, gate, people, run_views, runs, views
 from daimon.core.workflows import catalog as tool_catalogs
 from daimon.core.workflows import context as turn_context
 from daimon.core.workflows.access import Rights, Who, holders, may_run, rights_of, who_of
@@ -68,14 +68,20 @@ from daimon.core.workflows.spec import (
     WebhookTrigger,
     WorkflowNode,
     dump_spec,
-    node_hash,
     parse_spec,
     slug,
     spec_hash,
 )
 from daimon.core.workflows.taint import Catalog
 from daimon.core.workflows.templates import load_template
-from daimon.core.workflows.validate import Caps, Grant, Problem, Validation, validate_document
+from daimon.core.workflows.validate import (
+    Caps,
+    Grant,
+    Problem,
+    Validation,
+    grant_pins,
+    validate_document,
+)
 from daimon.core.workflows.views import obj
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.profiles import PROVIDER_LABELS
@@ -209,6 +215,7 @@ async def _view(
         now=env.now,
         default_budget_usd=budget,
         policy=env.settings.tool_safety,
+        dm_policies=env.settings.direct_message_policies,
         access=access,
     )
 
@@ -632,10 +639,12 @@ async def _approver_refusals(session: AsyncSession, tenant: TenantRow, spec: Spe
     stand for can answer (`waits` drops them)."""
     found: list[Refusal] = []
     for node_id, node in spec.nodes.items():
-        if not isinstance(node, ApprovalNode):
+        inner = node.do if isinstance(node, ForEachNode) else node
+        if not isinstance(inner, ApprovalNode):
             continue
-        for approver in node.approvers or []:
-            if not approver.startswith("person:"):
+        for approver in inner.approvers or []:
+            # One templated from item data is known only when the item runs.
+            if not approver.startswith("person:") or "${{" in approver:
                 continue
             if not await _reachable(session, tenant.id, tenant.platform, approver[7:]):
                 found.append(
@@ -651,9 +660,8 @@ async def _approver_refusals(session: AsyncSession, tenant: TenantRow, spec: Spe
 async def _reachable(
     session: AsyncSession, tenant_id: uuid.UUID, platform: str, account: str
 ) -> bool:
-    try:
-        account_id = uuid.UUID(account)
-    except ValueError:
+    account_id = (await people.resolve(session, tenant_id, [account])).get(account)
+    if account_id is None:
         return False
     row = await accounts.get_account(session, account_id)
     if row is None or row.tenant_id != tenant_id:
@@ -1263,12 +1271,7 @@ def grant_rows(
         {
             "kind": g["kind"],
             "node_id": g.get("node"),
-            "pins": {"published_by": str(by)}
-            | (
-                {"node_hash": node_hash(spec.nodes[g["node"]])}
-                if g.get("node") in spec.nodes
-                else {}
-            ),
+            "pins": {"published_by": str(by)} | grant_pins(spec, g.get("node"), g.get("pin")),
         }
         for g in grants
     ]
@@ -1299,14 +1302,16 @@ async def _held_grants(
     carried: list[GrantRow] = []
     new: list[Grant] = []
     for grant in needed:
-        pinned = node_hash(spec.nodes[grant.node]) if grant.node in spec.nodes else None
+        # A row without the pin a workflow-wide waiver now has covers something else.
+        key = "waiver_hash" if grant.pin else "node_hash"
+        pinned = grant_pins(spec, grant.node, grant.pin).get(key)
         match = next(
             (
                 g
                 for g in held
                 if g.kind == grant.kind
                 and g.node_id == grant.node
-                and (g.pins or {}).get("node_hash") == pinned
+                and (g.pins or {}).get(key) == pinned
             ),
             None,
         )
@@ -1345,24 +1350,29 @@ async def request_publish(env: Env, workflow_id: uuid.UUID, note: str) -> views.
 
 
 def _check_requested(validation: Validation, requested: Sequence[Mapping[str, Any]]) -> None:
-    """The spec still validates with today's tools and needs no grant beyond those requested."""
+    """The spec still validates with today's tools and needs exactly the grants requested,
+    a workflow waiver over the same writers (its pin) included."""
     if validation.errors:
         raise Invalid(f"This version no longer validates: {validation.errors[0].message}")
-    asked = {(g.get("kind"), g.get("node")) for g in requested}
-    if any((g.kind, g.node) not in asked for g in validation.grants):
-        raise Refused("This version now needs more than was requested. Ask for a new request.")
+    asked = {(g.get("kind"), g.get("node"), g.get("pin")) for g in requested}
+    if any((g.kind, g.node, g.pin) not in asked for g in validation.grants):
+        raise Refused(
+            "What this version needs changed since it was asked. "
+            "Ask the requester to send it again."
+        )
+
+
+ADMINS_DECIDE = "Only an admin can approve this. Ask an admin."
 
 
 async def decide_publish_request(
     env: Env, request_id: uuid.UUID, *, approve: bool, comment: str | None
 ) -> publish_requests.PublishRequestRow:
     """A current human admin approves (publishing the requested spec with its grants, as
-    its requester) or rejects with a comment."""
+    its requester) or rejects, with or without a comment."""
     if not env.who.admin or env.who.external:
-        raise Forbidden("Only an admin can approve this. Ask an admin.")
+        raise Forbidden(ADMINS_DECIDE)
     note = (comment or "").strip()[:500] or None
-    if not approve and note is None:
-        raise Invalid("Add a comment.")
     catalog = None
     env = listed_once(env)
     if approve:
@@ -1391,6 +1401,8 @@ async def decide_publish_request(
         )
         if request is None:
             raise NotFound("This request is gone.")
+        if request.status == "replaced":
+            raise Refused("A newer request replaced this one.")
         if request.status != "pending":
             raise Refused("This request was already decided.")
         version = None
