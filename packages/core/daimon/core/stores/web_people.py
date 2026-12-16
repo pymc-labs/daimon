@@ -21,6 +21,7 @@ from daimon.core._models import (
 )
 from daimon.core.cursor import Cursor
 from daimon.core.stores.domain import WebPersonKind, WebPersonRow, WebPersonStatus
+from daimon.core.stores.identity import get_or_create_platform_principal
 from sqlalchemy import CursorResult, delete, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -180,6 +181,29 @@ async def create_invited(
     await session.flush()
     await session.refresh(orm)
     return WebPersonRow.model_validate(orm)
+
+
+async def create_guest(
+    session: AsyncSession, *, tenant_id: uuid.UUID, email: str, invited_by: uuid.UUID | None
+) -> WebPersonRow:
+    """A new visitor with this email, on an account of its own, named after the address."""
+    person_id = uuid.uuid4()
+    principal = await get_or_create_platform_principal(
+        session, tenant_id=tenant_id, platform="web", external_id=str(person_id)
+    )
+    others = await list_people(session, tenant_id=tenant_id, limit=50)
+    return await create_invited(
+        session,
+        person_id=person_id,
+        tenant_id=tenant_id,
+        account_id=principal.account_id,
+        kind="visitor",
+        display_name=email.split("@")[0] or "Guest",
+        workspace_name=next((p.workspace_name for p in others if p.workspace_name), ""),
+        email=email,
+        invite_id=None,
+        invited_by_account_id=invited_by,
+    )
 
 
 async def list_people(

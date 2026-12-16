@@ -28,7 +28,7 @@ const MARCO = ref("p_marco")!, SOFIA = ref("p_sofia")!, TOM = ref("p_tom")!
 const PEOPLE_ALL = [MAYA, JONAS, PRIYA, MARCO, SOFIA, TOM, JORDAN]
 
 type Docs = Record<string, DataDocument[]>
-type Stored = Omit<ArtifactDetail, "mine" | "role" | "people_count" | "can" | "usage" | "url" | "watches"> & { docs: Docs; events_log: ArtifactEvent[]; versions: ArtifactVersion[]; watches: Omit<ArtifactWatch, "mine">[] }
+type Stored = Omit<ArtifactDetail, "mine" | "role" | "people_count" | "can" | "usage" | "url" | "address" | "watches"> & { docs: Docs; events_log: ArtifactEvent[]; versions: ArtifactVersion[]; watches: Omit<ArtifactWatch, "mine">[] }
 
 const doc = (id: string, data: unknown, h: number, by: string): DataDocument => ({ id, data, updated_at: ago(h), updated_by: by, size_bytes: JSON.stringify(data).length })
 const ev = (event: string, data: unknown, by: PersonRef | null, sender: ArtifactEvent["sender"], h: number, delivered = 1): ArtifactEvent =>
@@ -186,7 +186,7 @@ const visible = (a: Stored) => {
 const docsOf = (a: Stored) => Object.values(a.docs).flat()
 function summary(a: Stored): ArtifactSummary {
   return {
-    id: a.id, slug: a.slug, title: a.title, url: `/a/${a.id}/${a.slug}`, agent: a.agent, owner: a.owner, mine: a.owner.id === me()!.id, role: roleOf(a),
+    id: a.id, slug: a.slug, title: a.title, url: `/a/${a.id}/${a.slug}`, address: `${location.origin}/a/${a.id}/${a.slug}`, agent: a.agent, owner: a.owner, mine: a.owner.id === me()!.id, role: roleOf(a),
     access: a.access, people_count: a.people.length, data: a.data, events: a.events, ask: a.ask,
     version: a.version, size_bytes: a.size_bytes, updated_at: a.updated_at, created_at: a.created_at, expires_at: a.expires_at,
   }

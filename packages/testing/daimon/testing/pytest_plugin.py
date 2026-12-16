@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -36,6 +37,8 @@ def use_plain_console_tracebacks() -> None:
 
 def pytest_configure() -> None:
     use_plain_console_tracebacks()
+    # Tests run with artifacts in every workspace; a test of the list sets its own.
+    os.environ.setdefault("DAIMON_ARTIFACT_PAGES__WORKSPACES", "*")
 
 
 @contextmanager

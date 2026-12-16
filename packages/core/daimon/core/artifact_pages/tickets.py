@@ -30,6 +30,8 @@ class Ticket(BaseModel):
     person_id: uuid.UUID | None = None
     # A public page's link as admitted: replacing the link retires its tickets.
     link_digest: str | None = None
+    # Minted by a shell on the page site, which then frames the content.
+    site: bool = False
 
 
 def fernet_of(crypto_keys: Sequence[str]) -> MultiFernet:

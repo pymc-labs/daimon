@@ -137,7 +137,7 @@ class PersonCall:
 class Caller:
     """What every tool needs of the caller and the deployment."""
 
-    public_url: str
+    public_url: str  # where page links point (`WebSettings.pages_url`)
     crypto_keys: tuple[str, ...]
     is_admin: bool
 
@@ -174,7 +174,7 @@ async def _admit(
     if role is None or role == "visitor" or outsider:
         raise ToolError("Only members can use pages. Ask an admin.")
     return Caller(
-        public_url=str(web.public_url).rstrip("/"),
+        public_url=web.pages_url,
         crypto_keys=tuple(k.get_secret_value() for k in runtime.settings.crypto.keys),
         is_admin=is_admin(role),
     )

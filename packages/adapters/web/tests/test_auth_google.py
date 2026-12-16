@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from daimon.core.config import Settings
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores.domain import WebPersonRow
@@ -235,3 +236,44 @@ async def test_a_later_invitation_reaches_an_account_pinned_elsewhere(
 
     assert invited.id in await _pins(db_session_factory, "g-6"), "the new workspace is pinned too"
     assert me is not None and len(me["workspaces"]) == 2, me
+
+
+async def test_an_org_account_signs_in_on_the_site_as_a_guest_of_every_listed_workspace(
+    web_client: WebClientFactory, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    a, b = await funded_workspace(db_session_factory), await funded_workspace(db_session_factory)
+    guest = await visitor_of(db_session_factory, b, email="ada@example.com")
+    site = "https://site.example.org"
+    settings = Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
+        web={"public_url": PUBLIC_URL, "artifact_site_url": site},  # pyright: ignore[reportArgumentType]
+        artifact_pages={"workspaces": f"{a.tenant_id},{b.tenant_id}", "org_domains": "example.com"},  # pyright: ignore[reportArgumentType]
+    )
+
+    async def sign_in(hd: str | None) -> httpx.Response:
+        upstream = fake_google(sub="g-1", email="ada@example.com", hd=hd)
+        on_site = {"Host": "site.example.org"}
+        async with web_client(
+            _google_web(artifact_site_url=site),
+            sessionmaker=db_session_factory,
+            provider=upstream,
+            settings=settings,
+        ) as client:
+            start = await client.get("/a/_auth/start?next=/a/x", headers=on_site)
+            state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+            return await client.get(
+                "/a/_auth/callback", params={"code": "c", "state": state}, headers=on_site
+            )
+
+    personal = await sign_in(None)
+    first, again = await sign_in("example.com"), await sign_in("example.com")
+
+    assert "Sign in with your example.com Google Workspace account." in personal.text
+    assert (first.status_code, again.status_code) == (303, 303), first.text
+    pins = await _pins(db_session_factory, "g-1")
+    async with db_session_factory() as db:
+        people = await people_store.get_people(db, person_ids=pins)
+    made = next(p for p in people if p.id != guest.id)
+    assert len(pins) == 2 and guest.id in pins, "the guest is reused, once"
+    assert (made.tenant_id, made.kind, made.invited_by_account_id) == (a.tenant_id, "visitor", None)

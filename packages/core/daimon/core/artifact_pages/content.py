@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -42,8 +42,10 @@ PLAYER_FRAMES: Final = (
 SANDBOX: Final = "allow-scripts allow-forms allow-modals allow-downloads"
 _CONTENT_PATH: Final = re.compile(r"/a/([a-z2-7]{10})/_content")
 _DEFAULT_PORTS: Final = {"http": 80, "https": 443}
-HostRoute = Literal["serve", "redirect", "not_found", "legacy"]
+HostRoute = Literal["serve", "redirect", "not_found", "imported"]
 _LEGACY_PATH: Final = re.compile(r"/a/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)")
+# What the page site answers besides its pages: the logo its notices show.
+_SITE_ASSETS: Final = frozenset({"/daimon.png"})
 
 
 @dataclass(frozen=True)
@@ -82,7 +84,7 @@ class ContentHost:
 
 
 def legacy_slug(path: str) -> str | None:
-    """The page name in `/a/<name>`, the only path a legacy host answers."""
+    """The page name in `/a/<name>`, an address pages were imported from."""
     found = _LEGACY_PATH.fullmatch(path)
     return found[1] if found else None
 
@@ -100,24 +102,29 @@ def route_host(
     *,
     public_netloc: str,
     content: ContentHost | None,
-    legacy_hosts: Collection[str] = (),
+    site_netloc: str | None = None,
+    pages: bool = True,
 ) -> HostRoute:
     """Which host answers which path. The content host serves page HTML and nothing else:
-    any other route there would share the page's origin. Pages linked on another of the
-    app's hosts move to the public one. A legacy host answers `/a/<name>` (`legacy`) and
-    nothing else. Hosts are lowercase host[:port]."""
+    any other route there would share the page's origin. The page site serves pages only,
+    and its `/a/<name>` may be a page imported from that address (`imported`). Pages linked
+    on another of the app's hosts move to the public one. Without `pages` (no workspace has
+    artifacts) no host serves one. Hosts are lowercase host[:port]."""
     netloc = netloc.lower()
-    if netloc in legacy_hosts:
-        return "legacy" if legacy_slug(path) else "not_found"
     page = None if content is None else content.page_of(netloc)
     if page is not None:
         found = _CONTENT_PATH.fullmatch(path)
-        return "serve" if found and page in ("", found[1]) else "not_found"
+        return "serve" if pages and found and page in ("", found[1]) else "not_found"
+    site = netloc == site_netloc
     if not path.startswith("/a/"):
-        return "serve"
-    if netloc != public_netloc:
+        return "not_found" if site and (not pages or path not in _SITE_ASSETS) else "serve"
+    if not pages:
+        return "not_found"
+    if site and legacy_slug(path):
+        return "imported"
+    if not site and netloc != public_netloc:
         return "redirect"
-    # With a content host, page code must never run on the app's own origin.
+    # With a content host, page code must never run on the app's own origins.
     return "not_found" if content is not None and _CONTENT_PATH.fullmatch(path) else "serve"
 
 

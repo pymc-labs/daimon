@@ -58,22 +58,37 @@ def test_a_shared_content_host_serves_only_page_content(netloc: str, path: str, 
     assert route_host(netloc, path, public_netloc=APP, content=host) == route
 
 
+SITE = "pages.example.org"
+
+
 @pytest.mark.parametrize(
     ("netloc", "path", "route"),
     [
-        ("old.example.org", "/a/q3-plan", "legacy"),
-        ("old.example.org", "/a/q3-plan/", "not_found"),
-        ("old.example.org", "/a/q3-plan/_content", "not_found"),
-        ("old.example.org", "/api/me", "not_found"),
-        ("old.example.org", "/", "not_found"),
+        (SITE, "/a/q3-plan", "imported"),
+        (SITE, "/a/abcdefgh23/q3-plan", "serve"),
+        (SITE, "/a/_auth/callback", "serve"),
+        (SITE, "/daimon.png", "serve"),
+        (SITE, "/api/me", "not_found"),
+        (SITE, "/signin", "not_found"),
+        (SITE, "/", "not_found"),
         (APP, "/a/q3-plan", "serve"),
     ],
 )
-def test_a_legacy_host_answers_only_a_page_name(netloc: str, path: str, route: str) -> None:
-    assert (
-        route_host(netloc, path, public_netloc=APP, content=None, legacy_hosts={"old.example.org"})
-        == route
-    )
+def test_the_page_site_answers_only_pages(netloc: str, path: str, route: str) -> None:
+    """The site serves pages, their sign-in and the logo; its `/a/<name>` may be an old
+    address a page was imported from."""
+    got = route_host(netloc, path, public_netloc=APP, content=None, site_netloc=SITE)
+    assert got == route, f"{netloc}{path} should be {route}"
+
+
+@pytest.mark.parametrize("netloc", [APP, SITE, "abcdefgh23.pages.example.net"])
+def test_no_host_serves_a_page_while_no_workspace_has_artifacts(netloc: str) -> None:
+    content = ContentHost.parse("https://{id}.pages.example.net")
+    for path in (PAGE, "/a/abcdefgh23/q3-plan", "/a/q3-plan"):
+        got = route_host(
+            netloc, path, public_netloc=APP, content=content, site_netloc=SITE, pages=False
+        )
+        assert got == "not_found", f"{netloc}{path} must not be served"
 
 
 @pytest.mark.parametrize(

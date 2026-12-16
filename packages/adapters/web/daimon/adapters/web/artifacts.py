@@ -146,6 +146,8 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
             "slug": artifact.slug,
             "title": artifact.title,
             "url": page_url("", artifact.public_id, artifact.slug),
+            # Where links to the page point: the page site when there is one.
+            "address": page_url(runtime.web.pages_url, artifact.public_id, artifact.slug),
             "agent": agents.get(artifact.agent_id, removed),
             "owner": _person(artifact.owner_account_id, people),
             "mine": artifact.owner_account_id == caller.person.account_id,
@@ -200,7 +202,7 @@ def artifacts_router(runtime: WebRuntime) -> APIRouter:
         link = None
         if artifact.access == "public" and artifact.link_secret and can_edit(role):
             link = page_url(
-                str(runtime.web.public_url), artifact.public_id, artifact.slug, artifact.link_secret
+                runtime.web.pages_url, artifact.public_id, artifact.slug, artifact.link_secret
             )
         return {
             **summary(artifact, role, caller, await agents_of(tenant_id), people),

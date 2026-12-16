@@ -16,7 +16,7 @@ import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
 import { NotFound } from "@/pages/Status"
 import { Activity } from "./Activity"
-import { expiry, fullUrl, KEY, useArtifact } from "./bits"
+import { expiry, KEY, useArtifact } from "./bits"
 import { Data } from "./Data"
 import { Details } from "./Details"
 import { Preview } from "./Preview"
@@ -94,7 +94,7 @@ export function ArtifactPage() {
   const viewing = v && Number(v) !== a.version ? Number(v) : null
   const setVersion = (n: number | null) => setV(n === null || n === a.version ? null : String(n))
   const left = expiry(a.expires_at)
-  const link = a.link ?? fullUrl(a.url)
+  const link = a.link ?? a.address
   const menu = [
     { label: "Open in new tab", icon: <ExternalLink />, onSelect: () => window.open(a.url, "_blank") },
     { label: "Download HTML", icon: <Download />, onSelect: () => window.open(`${a.url}?download=1`, "_blank") },

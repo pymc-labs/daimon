@@ -14,7 +14,7 @@ import { api } from "@/lib/api"
 import { rowProps, useListParam, useParam } from "@/lib/filters"
 import { plural } from "@/lib/format"
 import { Pill } from "../agents/bits"
-import { AccessLabel, ACCESS, expiry, fullUrl, KEY, UseTags } from "./bits"
+import { AccessLabel, ACCESS, expiry, KEY, UseTags } from "./bits"
 import type { ArtifactSummary } from "./types"
 import { Thumb } from "./Viewing"
 
@@ -34,7 +34,7 @@ function RowActions({ a }: { a: ArtifactSummary }) {
   )
   return (
     <span className="flex justify-end gap-0.5 opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100">
-      {tip("Copy link", <Button variant="ghost" size="icon-sm" aria-label="Copy link" onClick={(e) => { e.stopPropagation(); void navigator.clipboard?.writeText(fullUrl(a.url)); toast("Link copied") }}><Link2 /></Button>)}
+      {tip("Copy link", <Button variant="ghost" size="icon-sm" aria-label="Copy link" onClick={(e) => { e.stopPropagation(); void navigator.clipboard?.writeText(a.address); toast("Link copied") }}><Link2 /></Button>)}
       {tip("Open in new tab", <Button variant="ghost" size="icon-sm" aria-label="Open in new tab" asChild><a href={a.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}><ExternalLink /></a></Button>)}
     </span>
   )

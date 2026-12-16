@@ -12,7 +12,7 @@ from daimon.core.artifact_pages.content import (
     legacy_slug,
     route_host,
 )
-from daimon.core.config import WebSettings, origin_of
+from daimon.core.config import Settings, WebSettings, origin_of
 from daimon.core.stores.artifact_pages import find_imported
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.datastructures import Headers, MutableHeaders
@@ -60,11 +60,13 @@ def _headers(web: WebSettings) -> dict[str, str]:
 
 
 class SecurityMiddleware:
-    """Adds the security headers and refuses cross-site writes to `/api`, `/auth` and `/a`."""
+    """Adds the security headers and refuses cross-site writes to `/api`, `/auth` and `/a`.
+    A write on the page site must come from the site itself."""
 
     def __init__(self, app: ASGIApp, *, web: WebSettings) -> None:
         self._app = app
         self._origin = origin_of(str(web.public_url))
+        self._site = site_origin(web)
         self._headers = _headers(web)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -109,7 +111,10 @@ class SecurityMiddleware:
         sent = {k.decode("latin-1"): v.decode("latin-1") for k, v in scope["headers"]}
         if sent.get(CSRF_HEADER) != "1":
             return "Missing request header."
-        if sent.get("origin") != self._origin:
+        expected = self._origin
+        if self._site is not None and sent.get("host", "").lower() == netloc_of(self._site):
+            expected = self._site
+        if sent.get("origin") != expected:
             return "Cross-site request refused."
         return None
 
@@ -125,25 +130,41 @@ def content_host_of(web: WebSettings) -> ContentHost | None:
     return None if url is None else ContentHost.parse(url)
 
 
+def site_origin(web: WebSettings) -> str | None:
+    """`DAIMON_WEB__ARTIFACT_SITE_URL` as an origin, or None."""
+    url = web.artifact_site_url
+    return None if url is None else origin_of(str(url))
+
+
+# Google sign-in on the page site; the callback is the address its OAuth client lists.
+SITE_SIGN_IN = "/a/_auth/start"
+SITE_CALLBACK = "/a/_auth/callback"
+
+
+def netloc_of(origin: str) -> str:
+    return origin.split("://", 1)[1]
+
+
 class PageHostsMiddleware:
     """Holds artifact paths to their hosts (`route_host`): the content host serves page
-    content only, pages opened on another host move to the public one, and a legacy host
-    sends `/a/<name>` to the page imported from that address."""
+    content only, the page site pages only, pages opened on another host move to the public
+    one, and the site's `/a/<name>` moves to the page imported from that address."""
 
     def __init__(
         self,
         app: ASGIApp,
         *,
+        settings: Settings,
         web: WebSettings,
         sessionmaker: async_sessionmaker[AsyncSession],
     ) -> None:
         self._app = app
         self._sessions = sessionmaker
-        self._legacy = frozenset(web.artifact_legacy_hosts)
-        self._public_url = str(web.public_url)
         self._public = origin_of(str(web.public_url))
-        self._netloc = self._public.split("://", 1)[1]
+        self._netloc = netloc_of(self._public)
+        self._site = site_origin(web)
         self._content = content_host_of(web)
+        self._pages = settings.artifact_pages.workspaces != ()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -155,12 +176,17 @@ class PageHostsMiddleware:
             scope["path"],
             public_netloc=self._netloc,
             content=self._content,
-            legacy_hosts=self._legacy,
+            site_netloc=None if self._site is None else netloc_of(self._site),
+            pages=self._pages,
         )
         response: Response
         match route:
-            case "legacy":
-                response = await self._moved(host.lower(), scope)
+            case "imported":
+                moved = await self._moved(scope)
+                if moved is None:
+                    await self._app(scope, receive, send)
+                    return
+                response = moved
             case "serve":
                 await self._app(scope, receive, send)
                 return
@@ -174,18 +200,19 @@ class PageHostsMiddleware:
                 response = _not_found()
         await response(scope, receive, send)
 
-    async def _moved(self, host: str, scope: Scope) -> Response:
-        """The 308 to the page imported from `https://<host>/a/<name>`, else not found."""
+    async def _moved(self, scope: Scope) -> Response | None:
+        """The 308 to the page imported from `<site>/a/<name>`, else None: a page's own
+        `/a/<public id>`, which an old name can look like."""
+        assert self._site is not None, "route_host sends only the site's paths here"
         slug = legacy_slug(scope["path"])
-        assert slug is not None, "route_host sends only /a/<name> here"
         async with self._sessions() as db:
-            found = await find_imported(db, address=f"https://{host}/a/{slug}")
+            found = await find_imported(db, address=f"{self._site}/a/{slug}")
         if found is None:
-            return _not_found()
+            return None
         public_id, name = found
         query = scope["query_string"].decode("latin-1")
         return RedirectResponse(
-            legacy_location(self._public_url, public_id, name, query), status_code=308
+            legacy_location(self._site, public_id, name, query), status_code=308
         )
 
 

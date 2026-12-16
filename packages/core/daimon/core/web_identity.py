@@ -130,16 +130,22 @@ async def resolve_web_people(
 
 
 async def resolve_google_visitors(
-    session_factory: async_sessionmaker[AsyncSession], *, identity: VerifiedIdentity
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    identity: VerifiedIdentity,
+    org_workspaces: Collection[uuid.UUID] = (),
 ) -> list[WebPersonRow]:
     """The active guests a confirmed Google account signs in as, one per workspace.
 
     Where the account is already pinned (`web_identities`) that guest signs in. In every
     other workspace, the oldest active guest with the account's email and no Google
     sign-in yet is pinned to it, so a later sign-in never depends on the email again.
-    Members never match, by email or otherwise: they sign in with their chat account.
+    In each of `org_workspaces` (an org domain's account) still without one, a new guest
+    is made and pinned. Members never match, by email or otherwise: they sign in with
+    their chat account.
     """
-    assert identity.email is not None, "a Google identity carries its confirmed email"
+    email = identity.email
+    assert email is not None, "a Google identity carries its confirmed email"
     async with session_factory() as session, session.begin():
         pins = await identities_store.find_identity(
             session, provider="google", issuer="", subject=identity.subject
@@ -147,9 +153,19 @@ async def resolve_google_visitors(
         pinned = await people_store.get_people(session, person_ids=[p.person_id for p in pins])
         reached = [p for p in pinned if p.kind == "visitor" and p.status == "active"]
         held = {p.tenant_id for p in pins}
-        for person in await people_store.list_visitors_without_sign_in(
-            session, email=identity.email, provider="google"
-        ):
+        found = await people_store.list_visitors_without_sign_in(
+            session, email=email, provider="google"
+        )
+        covered = held | {p.tenant_id for p in found}
+        for tenant_id in org_workspaces:
+            if tenant_id in covered or await tenants_store.get_tenant(session, tenant_id) is None:
+                continue
+            found.append(
+                await people_store.create_guest(
+                    session, tenant_id=tenant_id, email=email, invited_by=None
+                )
+            )
+        for person in found:
             if person.tenant_id in held:
                 continue
             held.add(person.tenant_id)

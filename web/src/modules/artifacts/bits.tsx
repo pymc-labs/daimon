@@ -48,4 +48,3 @@ export function expiry(iso: string | null, now = Date.now()) {
   return d <= 0 ? "Expired" : d === 1 ? "1 day left" : `${d} days left`
 }
 
-export const fullUrl = (url: string) => `${location.origin}${url}`

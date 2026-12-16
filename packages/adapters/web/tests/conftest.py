@@ -101,9 +101,10 @@ def fake_discord(
 
 
 def fake_google(
-    *, sub: str, email: str | None, verified: bool = True, name: str = "Gus"
+    *, sub: str, email: str | None, verified: bool = True, name: str = "Gus", hd: str | None = None
 ) -> FakeUpstream:
-    """Google's token and userinfo endpoints, answering as the account `sub`."""
+    """Google's token and userinfo endpoints, answering as the account `sub` (of the Google
+    Workspace `hd`)."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/token":
@@ -112,6 +113,8 @@ def fake_google(
             body: dict[str, object] = {"sub": sub, "name": name, "email_verified": verified}
             if email is not None:
                 body["email"] = email
+            if hd is not None:
+                body["hd"] = hd
             return httpx.Response(200, json=body)
         return httpx.Response(404)
 

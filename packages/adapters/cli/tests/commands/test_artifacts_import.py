@@ -55,7 +55,7 @@ async def operator(db_nullpool_engine, db_clean, monkeypatch):
     async with factory.begin() as db:
         tenant = await make_tenant(db, platform="discord", workspace_id=GUILD)
     settings = SimpleNamespace(
-        artifact_pages=ArtifactPagesSettings(),
+        artifact_pages=ArtifactPagesSettings(workspaces="*"),
         crypto=SimpleNamespace(keys=[SecretStr(Fernet.generate_key().decode())]),
         web=SimpleNamespace(artifact_asset_hosts=(), artifact_content_url=None),
     )

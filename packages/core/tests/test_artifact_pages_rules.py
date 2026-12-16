@@ -74,12 +74,20 @@ _PUBLIC = {"access": "public", "link_secret": "s3cret", "expires_at": NOW + time
         ({"access": "people"}, Viewer(account_id=EDITOR, kind="visitor"), "viewer"),
         (_PUBLIC, Viewer(account_id=EDITOR, kind="visitor"), "none"),
         ({"expires_at": NOW}, Viewer(account_id=OWNER, kind="member"), "none"),
+        # An org visitor opens workspace pages as a member does, and still manages nothing.
+        ({}, Viewer(account_id=MEMBER, kind="visitor", org=True), "viewer"),
+        ({}, Viewer(account_id=EDITOR, kind="visitor", org=True), "viewer"),
     ],
 )
 def test_admit_gives_each_viewer_their_role(
     page: dict[str, object], viewer: Viewer, role: access.Role
 ) -> None:
     assert access.admit(_page(**page), viewer, NOW) == role, f"{page} {viewer}"
+
+
+def test_an_org_visitors_events_record_a_member() -> None:
+    assert access.sender_of(Viewer(account_id=MEMBER, kind="visitor", org=True)) == "member"
+    assert access.sender_of(Viewer(account_id=MEMBER, kind="visitor")) == "visitor"
 
 
 @pytest.mark.parametrize(

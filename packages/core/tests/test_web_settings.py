@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 
 import pytest
 from daimon.core.config import load_settings
@@ -164,17 +165,17 @@ _TWO = "0b0c3f5e-2f4b-4c8e-9a51-6f1a1b2c3d4e"
     ("workspaces", "url", "boots"),
     [
         (_ONE, "https://pages.example.com", True),
-        (_ONE, "https://pages.example.net", True),
+        (f"{_ONE},{_TWO}", "https://pages.example.net", True),
         (_ONE, "https://app.example.com", False),
         ("", "https://pages.example.com", False),
-        (f"{_ONE},{_TWO}", "https://pages.example.com", False),
+        ("*", "https://pages.example.com", False),
     ],
 )
-def test_a_shared_content_host_needs_its_switch_and_one_workspace(
+def test_a_shared_content_host_needs_its_switch_and_listed_workspaces(
     monkeypatch: pytest.MonkeyPatch, workspaces: str, url: str, boots: bool
 ) -> None:
     """With the switch, one plain host may serve every page, even on the app's own site, but
-    only while the deployment lists exactly one workspace with artifacts."""
+    only while the deployment names its workspaces one by one."""
     monkeypatch.setenv("DAIMON_WEB__PUBLIC_URL", "https://app.example.com")
     monkeypatch.setenv("DAIMON_WEB__ARTIFACT_CONTENT_URL", url)
     monkeypatch.setenv("DAIMON_WEB__ARTIFACT_CONTENT_SHARED_HOST", "true")
@@ -185,7 +186,58 @@ def test_a_shared_content_host_needs_its_switch_and_one_workspace(
         return
     settings = load_settings(_env_file=None)
     assert settings.web is not None and settings.web.artifact_content_url == url
-    assert [str(w) for w in settings.artifact_pages.workspaces] == [_ONE], "the list parses"
+    assert str(settings.artifact_pages.listed[0]) == _ONE, "the list parses"
+
+
+@pytest.mark.parametrize(
+    ("workspaces", "listed", "unlisted"),
+    [("", False, False), ("*", True, True), (_ONE, True, False)],
+)
+def test_the_workspace_list_is_empty_for_none_and_star_for_all(
+    monkeypatch: pytest.MonkeyPatch, workspaces: str, listed: bool, unlisted: bool
+) -> None:
+    monkeypatch.setenv("DAIMON_ARTIFACT_PAGES__WORKSPACES", workspaces)
+    pages = load_settings(_env_file=None).artifact_pages
+    assert pages.has_workspace(uuid.UUID(_ONE)) is listed, f"{workspaces!r}: the listed one"
+    assert pages.has_workspace(uuid.UUID(_TWO)) is unlisted, f"{workspaces!r}: another"
+
+
+_SITE_ENV = {
+    "DAIMON_WEB__PUBLIC_URL": "https://app.example.com",
+    "DAIMON_WEB__ARTIFACT_CONTENT_URL": "https://{id}.pages.example.net",
+    "DAIMON_WEB__GOOGLE_CLIENT_ID": "gid",
+    "DAIMON_WEB__GOOGLE_CLIENT_SECRET": "gsecret",
+    "DAIMON_WEB__ARTIFACT_SITE_URL": "https://site.example.com",
+    "DAIMON_ARTIFACT_PAGES__WORKSPACES": _ONE,
+    "DAIMON_ARTIFACT_PAGES__ORG_DOMAINS": "example.com",
+}
+
+
+@pytest.mark.parametrize(
+    ("changed", "error"),
+    [
+        ({}, None),
+        # Every process links pages; only the web app needs the Google client.
+        ({"DAIMON_WEB__GOOGLE_CLIENT_ID": "", "DAIMON_WEB__GOOGLE_CLIENT_SECRET": ""}, None),
+        ({"DAIMON_WEB__ARTIFACT_SITE_URL": "https://app.example.com"}, "SITE"),
+        ({"DAIMON_WEB__ARTIFACT_SITE_URL": "https://x.pages.example.net"}, "SITE"),
+        ({"DAIMON_WEB__ARTIFACT_SITE_URL": ""}, "ORG_DOMAINS"),
+        ({"DAIMON_ARTIFACT_PAGES__WORKSPACES": "*"}, "ORG_DOMAINS"),
+    ],
+)
+def test_the_page_site_and_org_domains_check_what_they_need(
+    monkeypatch: pytest.MonkeyPatch, changed: dict[str, str], error: str | None
+) -> None:
+    """The site needs a host of its own; org domains need the site and workspaces named one
+    by one."""
+    for name, value in {**_SITE_ENV, **changed}.items():
+        monkeypatch.setenv(name, value)
+    if error is not None:
+        with pytest.raises(ValidationError, match=error):
+            load_settings(_env_file=None)
+        return
+    web = load_settings(_env_file=None).web
+    assert web is not None and web.pages_url == "https://site.example.com", "links name the site"
 
 
 def test_a_content_host_and_asset_hosts_parse(monkeypatch: pytest.MonkeyPatch) -> None:

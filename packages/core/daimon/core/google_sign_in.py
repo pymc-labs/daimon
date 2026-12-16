@@ -5,6 +5,7 @@ Only an address Google confirms counts, since a guest is matched to their invita
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -71,6 +72,8 @@ class GoogleProfile:
     email: str | None
     email_verified: bool
     name: str | None
+    # Google's `hd`: the Google Workspace domain of the account, None for any other.
+    hosted_domain: str | None = None
 
 
 async def fetch_google_profile(http: httpx.AsyncClient, *, access_token: str) -> GoogleProfile:
@@ -80,7 +83,7 @@ async def fetch_google_profile(http: httpx.AsyncClient, *, access_token: str) ->
     )
     response.raise_for_status()
     body: dict[str, Any] = response.json()
-    subject, email, name = body.get("sub"), body.get("email"), body.get("name")
+    subject, email, name, hd = body.get("sub"), body.get("email"), body.get("name"), body.get("hd")
     if not isinstance(subject, str) or not subject:
         raise PlatformSignInError("google profile named no account")
     return GoogleProfile(
@@ -88,17 +91,23 @@ async def fetch_google_profile(http: httpx.AsyncClient, *, access_token: str) ->
         email=email if isinstance(email, str) else None,
         email_verified=body.get("email_verified") is True,
         name=name if isinstance(name, str) else None,
+        hosted_domain=hd.lower() if isinstance(hd, str) else None,
     )
 
 
-def google_identity(profile: GoogleProfile) -> VerifiedIdentity:
+def google_identity(profile: GoogleProfile, org_domains: Collection[str] = ()) -> VerifiedIdentity:
     """The identity a profile proves; refused unless Google confirmed its address, and
-    for a non-ASCII one, which sharing by email cannot match."""
+    for a non-ASCII one, which sharing by email cannot match. An address in an org domain
+    counts only from that domain's Google Workspace (`hd`): a personal Google account can
+    carry any address."""
     if not profile.email or not profile.email_verified:
         raise WebSignInRefused("Google hasn't confirmed your email address.")
     email = profile.email.strip().lower()
     if not email.isascii():
         raise WebSignInRefused("Sign in with an email address in plain letters.")
+    domain = email.rpartition("@")[2]
+    if domain in org_domains and profile.hosted_domain != domain:
+        raise WebSignInRefused(f"Sign in with your {domain} Google Workspace account.")
     return VerifiedIdentity(
         provider="google",
         subject=profile.subject,

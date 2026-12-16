@@ -117,7 +117,7 @@ async def test_a_content_host_gives_each_page_its_own_origin_and_serves_nothing_
     assert elsewhere.headers["location"] == f"https://web.example.com{_path(page)}?v=1"
 
 
-async def test_a_legacy_host_moves_an_old_page_address_to_the_page(
+async def test_the_page_site_moves_imported_addresses_and_signs_in_with_google_alone(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     t = await team(db_session_factory)
@@ -126,22 +126,34 @@ async def test_a_legacy_host_moves_an_old_page_address_to_the_page(
         await db.execute(
             update(Artifact)
             .where(Artifact.id == page.id)
-            .values(imported_from="https://old.example.org/a/q3-plan")
+            .values(imported_from="https://site.example.org/a/q3-plan")
         )
-    web = web_settings(artifact_legacy_hosts="old.example.org")
-    old = {"Host": "old.example.org"}
+    web = web_settings(
+        artifact_site_url="https://site.example.org", google_client_id="g", google_client_secret="s"
+    )
+    site = {"Host": "site.example.org"}
 
     async with page_client(db_session_factory, None, web=web) as client:
-        moved = await client.get("/a/q3-plan?key=abc&x=1", headers=old)
-        unknown = await client.get("/a/nope", headers=old)
-        other = await client.get("/api/me", headers=old)
-        deeper = await client.get("/a/q3-plan/_content", headers=old)
-        app = await client.get("/a/q3-plan")
+        moved = await client.get("/a/q3-plan?key=abc&x=1", headers=site)
+        other = await client.get("/api/me", headers=site)
+        shell = await client.get(_path(page), headers=site)
+        start = await client.get("/a/_auth/start?next=/a/x", headers=site)
+        app_start = await client.get("/a/_auth/start?next=/a/x")
+        providers = (await client.get("/auth/providers")).json()
+        cross = await client.post(f"/a/{page.public_id}/_api/event", headers={**OWN, **site})
 
     assert moved.status_code == 308
-    assert moved.headers["location"] == f"https://web.example.com{_path(page)}?k=abc&x=1"
-    assert (unknown.status_code, other.status_code, deeper.status_code) == (404, 404, 404)
-    assert app.status_code != 308, "the app host does not move legacy names"
+    assert moved.headers["location"] == f"https://site.example.org{_path(page)}?k=abc&x=1"
+    assert other.status_code == 404, "the site answers only pages"
+    assert "/a/_auth/start?next=" in shell.text, "the site's own sign-in"
+    assert f"https://web.example.com{_path(page)}" in shell.text, "members open it in the app"
+    assert (
+        "redirect_uri=https%3A%2F%2Fsite.example.org%2Fa%2F_auth%2Fcallback"
+        in (start.headers["location"])
+    )
+    assert app_start.status_code == 404, "Google sign-in is the site's alone"
+    assert all(p["id"] != "google" for p in providers)
+    assert cross.status_code == 403, "a write on the site comes from the site"
 
 
 async def test_the_opaque_sandbox_opens_no_popups_and_adds_the_operators_hosts(

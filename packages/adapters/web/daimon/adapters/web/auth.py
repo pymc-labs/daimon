@@ -22,20 +22,27 @@ from daimon.adapters.web.cookies import (
     set_cookie,
     token_sha256,
 )
-from daimon.adapters.web.providers import SignInProvider, build_providers
+from daimon.adapters.web.pages import notice
+from daimon.adapters.web.providers import SignInProvider, build_providers, google_sign_in
 from daimon.adapters.web.redirects import (
     safe_next,
     signin_error_url,
     workspaces_url,
 )
 from daimon.adapters.web.runtime import WebRuntime
+from daimon.adapters.web.security import SITE_CALLBACK, SITE_SIGN_IN, netloc_of, site_origin
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.platform_sign_in import code_challenge_s256
 from daimon.core.privacy import legal_links
 from daimon.core.stores import web_sessions as sessions_store
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.stores.tenants import list_tenants_by_platform
-from daimon.core.web_identity import VerifiedIdentity, WebSignInRefused, resolve_web_people
+from daimon.core.web_identity import (
+    VerifiedIdentity,
+    WebSignInRefused,
+    resolve_google_visitors,
+    resolve_web_people,
+)
 from daimon.core.web_login import connect_account, sign_in_login
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
@@ -301,6 +308,88 @@ def auth_router(runtime: WebRuntime) -> APIRouter:
         give_session(response, token)
         clear_cookie(response, web, name=flow_cookie_name(web))
         return response
+
+    def site_router(router: APIRouter, site: str, google: SignInProvider) -> None:
+        """Google sign-in on the page site, the only one there; its session cookie is the
+        site's own (host-only). An org domain's account gets a guest in every listed
+        workspace (`resolve_google_visitors`)."""
+        callback_url = f"{site}{SITE_CALLBACK}"
+        pages = runtime.settings.artifact_pages
+
+        def require_site(request: Request) -> None:
+            if request.headers.get("host", "").lower() != netloc_of(site):
+                raise HTTPException(status_code=404, detail="Not Found")
+
+        def site_fail(message: str) -> Response:
+            response = notice("Couldn't sign you in", message, 400)
+            clear_cookie(response, web, name=flow_cookie_name(web))
+            return response
+
+        @router.get(SITE_SIGN_IN)
+        async def site_start(request: Request, next: str | None = None) -> Response:  # pyright: ignore[reportUnusedFunction]
+            require_site(request)
+            flow = new_flow(google, next)
+            try:
+                url = await google.authorize_url(
+                    state=flow.state,
+                    code_challenge=code_challenge_s256(flow.verifier),
+                    redirect_uri=callback_url,
+                )
+            except (DaimonError, httpx.HTTPError) as exc:
+                log.warning("web.signin.start_failed", provider="google", error=type(exc).__name__)
+                return site_fail(_FAILED)
+            response = _redirect(url)
+            hold_flow(response, flow)
+            return response
+
+        @router.get(SITE_CALLBACK)
+        async def site_callback(  # pyright: ignore[reportUnusedFunction]
+            request: Request,
+            code: str | None = None,
+            state: str | None = None,
+            error: str | None = None,
+        ) -> Response:
+            require_site(request)
+            flow = open_flow(runtime.fernet, request.cookies.get(flow_cookie_name(web)))
+            if error is not None:
+                log.warning("web.signin.provider_error", provider="google", error=error)
+                return site_fail(_CANCELLED if error == "access_denied" else _FAILED)
+            if (
+                flow is None
+                or not code
+                or not state
+                or not hmac.compare_digest(state.encode(), flow.state.encode())
+                or flow.provider != google.id
+            ):
+                return site_fail(_EXPIRED)
+            try:
+                identity = await google.complete(
+                    code=code, code_verifier=flow.verifier, redirect_uri=callback_url
+                )
+                org = pages.listed if pages.in_org_domain(identity.email) else ()
+                people = await resolve_google_visitors(
+                    runtime.sessionmaker, identity=identity, org_workspaces=org
+                )
+            except UserFacingError as refused:
+                log.warning("web.signin.refused", provider="google", reason=str(refused))
+                return site_fail(str(refused))
+            except (DaimonError, httpx.HTTPError) as exc:
+                log.warning("web.signin.rejected", provider="google", error=type(exc).__name__)
+                return site_fail(_FAILED)
+            token, _ = await open_session(identity, people)
+            response = _redirect(flow.next)
+            give_session(response, token)
+            clear_cookie(response, web, name=flow_cookie_name(web))
+            return response
+
+    site, google = site_origin(web), google_sign_in(runtime)
+    if site is not None:
+        if google is None:
+            raise RuntimeError(
+                "DAIMON_WEB__ARTIFACT_SITE_URL needs DAIMON_WEB__GOOGLE_CLIENT_ID and "
+                "DAIMON_WEB__GOOGLE_CLIENT_SECRET in the web app"
+            )
+        site_router(router, site, google)
 
     if web.dev:
 

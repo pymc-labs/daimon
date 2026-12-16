@@ -5,7 +5,8 @@ export type PersonRef = { id: string; name: string; kind: "member" | "visitor" }
 /** Which documents a page's viewers may read and change in one collection. */
 export type CollectionRule = { read: "all" | "own"; write: "all" | "own" | "none" }
 export type ArtifactSummary = {
-  id: string; slug: string; title: string; url: string   // url: /a/<id>/<slug>
+  id: string; slug: string; title: string; url: string   // url: /a/<id>/<slug>, on this host
+  address: string   // the link to share: on the page site when there is one
   agent: { id: string; name: string; avatar?: string | null }
   owner: PersonRef; mine: boolean; role: ArtifactRole
   access: ArtifactAccess; people_count: number

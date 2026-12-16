@@ -131,8 +131,8 @@ skipped with a warning, as is a daily limit above the workspace's. `where` is an
 
 The dry run also warns about what the page loads from hosts [this deployment blocks](artifacts.md#where-a-page-runs),
 frames that need a content domain, browser storage without one, and links to
-pages outside the import. To send old links to the new pages, list the old host in
-[`DAIMON_WEB__ARTIFACT_LEGACY_HOSTS`](configuration.md#daimon_web__artifact_legacy_hosts).
+pages outside the import. To send old links to the new pages, make the old host the
+[page site](artifacts.md#a-page-site).
 
 <!-- /knowledge -->
 

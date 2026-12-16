@@ -1113,7 +1113,7 @@ def _split_csv(value: object) -> object:
 
 # `https://{id}.pages.example.com`: a host per page; `https://pages.example.com` a shared one.
 _CONTENT_URL = re.compile(r"(https?)://(\{id\}\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)*)(:\d{1,5})?/?")
-_LEGACY_HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+(:\d{1,5})?")
+_DOMAIN = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
 # A CSP source an operator adds: scheme, host (a leading `*.` allowed), optional port; or,
 # on an exact host, a path prefix ending in `/` (`https://img.example.com/acct/upload/`).
 _ASSET_HOST = re.compile(
@@ -1267,7 +1267,7 @@ class WebSettings(BaseModel):
         description=(
             "Let `DAIMON_WEB__ARTIFACT_CONTENT_URL` be one host every page shares "
             "(`https://pages.example.com`), on the public URL's site or another. Needs "
-            "`DAIMON_ARTIFACT_PAGES__WORKSPACES` to list exactly one workspace, whose pages "
+            "`DAIMON_ARTIFACT_PAGES__WORKSPACES` to list workspaces, not `*`: their pages "
             "then share browser storage and can set cookies for the parent domain."
         ),
     )
@@ -1282,15 +1282,15 @@ class WebSettings(BaseModel):
             "strict transformations and turn off fetched URLs."
         ),
     )
-    artifact_legacy_hosts: Annotated[tuple[str, ...], NoDecode] = Field(
-        default=(),
+    artifact_site_url: HttpUrl | None = Field(
+        default=None,
         description=(
-            "Hosts that used to serve imported pages, comma-separated "
-            "(`pages.old.example.com`). A request for `/a/<name>` on one redirects to the "
-            "page imported from that address, keeping its query and renaming `key` to `k`; "
-            "anything else there is not found. The lookup spans every workspace, and an "
-            "address two workspaces imported is not found. Point the host's DNS and "
-            "certificate here."
+            "Where artifact pages live and are linked (`https://pages.example.com`), a host "
+            "that serves pages and nothing else. People without a chat sign-in sign in there "
+            "with Google, at `<site>/a/_auth/callback`. A request for `/a/<name>` there "
+            "redirects to the page imported from that address, renaming its `key` to `k`. "
+            "Members still open pages on the public URL. The web app needs the Google "
+            "client with it."
         ),
     )
     artifact_db_pool_size: int = Field(
@@ -1307,12 +1307,14 @@ class WebSettings(BaseModel):
         ),
     )
 
-    _split_lists = field_validator(
-        "modules", "artifact_asset_hosts", "artifact_legacy_hosts", mode="before"
-    )(_split_csv)
+    _split_lists = field_validator("modules", "artifact_asset_hosts", mode="before")(_split_csv)
 
     @field_validator(
-        "artifact_content_url", "google_client_id", "google_client_secret", mode="before"
+        "artifact_content_url",
+        "artifact_site_url",
+        "google_client_id",
+        "google_client_secret",
+        mode="before",
     )
     @classmethod
     def _blank_is_unset(cls, value: object) -> object:
@@ -1337,17 +1339,6 @@ class WebSettings(BaseModel):
                 )
         return value
 
-    @field_validator("artifact_legacy_hosts")
-    @classmethod
-    def _check_legacy_hosts(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        for host in value:
-            if not _LEGACY_HOST.fullmatch(host):
-                raise ValueError(
-                    f"DAIMON_WEB__ARTIFACT_LEGACY_HOSTS: {host!r} is not a lowercase host "
-                    "such as pages.old.example.com"
-                )
-        return value
-
     @model_validator(mode="after")
     def _check_deployment(self) -> WebSettings:
         if not self.dev and self.public_url.scheme != "https":
@@ -1363,9 +1354,32 @@ class WebSettings(BaseModel):
             )
         if self.artifact_content_url is not None:
             self._check_content_url(self.artifact_content_url)
-        if origin_of(str(self.public_url)).split("://", 1)[1] in self.artifact_legacy_hosts:
-            raise ValueError("DAIMON_WEB__ARTIFACT_LEGACY_HOSTS cannot list the public URL's host")
+        if self.artifact_site_url is not None:
+            self._check_site_url(self.artifact_site_url)
         return self
+
+    @property
+    def pages_url(self) -> str:
+        """The origin page links name: the page site, else the public URL."""
+        return str(self.artifact_site_url or self.public_url).rstrip("/")
+
+    def _check_site_url(self, url: HttpUrl) -> None:
+        """The page site holds its own sign-in and cookie, so it is a host of its own. Its
+        Google client is checked where the web app serves it: every process links pages."""
+        if url.scheme != "https" and not self.dev:
+            raise ValueError("DAIMON_WEB__ARTIFACT_SITE_URL must be https")
+        if url.path not in (None, "", "/") or url.query or url.fragment:
+            raise ValueError("DAIMON_WEB__ARTIFACT_SITE_URL is an origin, with no path")
+        site = (url.host or "").lower()
+        found = _CONTENT_URL.fullmatch(self.artifact_content_url or "")
+        content = None if found is None else found[3]
+        if site == (self.public_url.host or "").lower() or (
+            content is not None and (site == content or site.endswith(f".{content}"))
+        ):
+            raise ValueError(
+                "DAIMON_WEB__ARTIFACT_SITE_URL must be another host than the public URL "
+                "and the content host"
+            )
 
     def _check_content_url(self, url: str) -> None:
         """Page code on the content host must never share the app's site: same-site
@@ -2498,19 +2512,57 @@ class ArtifactPagesSettings(BaseModel):
     shares_per_day: int = Field(
         default=20, ge=1, description="New visitors each person may invite by sharing a page."
     )
-    workspaces: Annotated[tuple[uuid.UUID, ...], NoDecode] = Field(
+    workspaces: Annotated[tuple[uuid.UUID, ...] | Literal["*"], NoDecode] = Field(
         default=(),
         description=(
-            "The workspaces that have artifacts, by tenant UUID, comma-separated. Elsewhere "
-            "the feature, its pages, tools and skill do not exist. Empty: every workspace."
+            "The workspaces that have artifacts: tenant UUIDs, comma-separated, or `*` for "
+            "every workspace. Elsewhere the feature, its pages, tools and skill do not exist. "
+            "Empty: no workspace."
+        ),
+    )
+    org_domains: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=(),
+        description=(
+            "Google Workspace domains of the organization that owns the listed workspaces, "
+            "comma-separated (`example.com`). A Google account of one, signing in on the page "
+            "site, opens the workspaces' pages as a member does, managing none. Needs "
+            "`DAIMON_WEB__ARTIFACT_SITE_URL` and a list of workspaces, not `*`."
         ),
     )
 
-    _split_workspaces = field_validator("workspaces", mode="before")(_split_csv)
+    _split_lists = field_validator("org_domains", mode="before")(_split_csv)
+
+    @field_validator("workspaces", mode="before")
+    @classmethod
+    def _split_workspaces(cls, value: object) -> object:
+        return "*" if isinstance(value, str) and value.strip() == "*" else _split_csv(value)
+
+    @field_validator("org_domains")
+    @classmethod
+    def _check_org_domains(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        for domain in value:
+            if not _DOMAIN.fullmatch(domain):
+                raise ValueError(
+                    f"DAIMON_ARTIFACT_PAGES__ORG_DOMAINS: {domain!r} is not a lowercase domain "
+                    "such as example.com"
+                )
+        return value
+
+    @property
+    def listed(self) -> tuple[uuid.UUID, ...]:
+        """The workspaces named one by one; none for `*`."""
+        return () if self.workspaces == "*" else self.workspaces
 
     def has_workspace(self, tenant_id: uuid.UUID) -> bool:
         """Whether artifacts exist in the workspace (`DAIMON_ARTIFACT_PAGES__WORKSPACES`)."""
-        return not self.workspaces or tenant_id in self.workspaces
+        return self.workspaces == "*" or tenant_id in self.workspaces
+
+    def in_org_domain(self, email: str | None) -> bool:
+        return (email or "").rpartition("@")[2].lower() in self.org_domains
+
+    def is_org_address(self, tenant_id: uuid.UUID, email: str | None) -> bool:
+        """Whether `email` is in an org domain and the workspace is listed by name."""
+        return self.in_org_domain(email) and tenant_id in self.listed
 
 
 class DirectMessagePolicy(BaseModel):
@@ -3914,17 +3966,21 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
-    def _shared_content_host_has_one_workspace(self) -> Settings:
-        """A shared content host shares storage and cookies across pages, so only one
-        workspace's pages may run on it."""
-        if (
-            self.web is not None
-            and self.web.artifact_content_shared_host
-            and len(set(self.artifact_pages.workspaces)) != 1
-        ):
+    def _artifact_pages_listed(self) -> Settings:
+        """A shared content host shares storage and cookies across pages, and an org domain
+        makes people members of workspaces: both only for workspaces named one by one."""
+        pages = self.artifact_pages
+        if self.web is not None and self.web.artifact_content_shared_host and not pages.listed:
             raise ValueError(
                 "DAIMON_WEB__ARTIFACT_CONTENT_SHARED_HOST needs "
-                "DAIMON_ARTIFACT_PAGES__WORKSPACES to list exactly one workspace"
+                "DAIMON_ARTIFACT_PAGES__WORKSPACES to list workspaces, not `*`"
+            )
+        if pages.org_domains and (
+            not pages.listed or self.web is None or self.web.artifact_site_url is None
+        ):
+            raise ValueError(
+                "DAIMON_ARTIFACT_PAGES__ORG_DOMAINS needs DAIMON_WEB__ARTIFACT_SITE_URL and "
+                "DAIMON_ARTIFACT_PAGES__WORKSPACES to list workspaces, not `*`"
             )
         return self
 

@@ -9,7 +9,7 @@ An artifact is an HTML page an agent publishes and Daimon hosts: a dashboard, a 
 
 Artifacts need the [web app](web.md): a public address in [`DAIMON_WEB__PUBLIC_URL`](configuration.md#daimon_web__public_url) and encryption keys in [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys). Without both, the `artifacts` [feature](features.md) is unavailable and the tools are hidden.
 
-[`DAIMON_ARTIFACT_PAGES__WORKSPACES`](configuration.md#daimon_artifact_pages__workspaces) limits artifacts to the workspaces it lists. Elsewhere they do not exist, and agents are seeded without the skill. The seeded `default` agent carries the `artifacts` skill, which teaches it the page API and the limits below.
+[`DAIMON_ARTIFACT_PAGES__WORKSPACES`](configuration.md#daimon_artifact_pages__workspaces) turns artifacts on in the workspaces it lists, or in all with `*`. Elsewhere they do not exist, and agents are seeded without the skill. The seeded `default` agent carries the `artifacts` skill, which teaches it the page API and the limits below.
 
 People sign in to the web app to open a page. A public page needs only its link.
 
@@ -78,13 +78,11 @@ List only a source that never fetches other URLs, or pages could send data out t
 
 The frame cannot read the web session or another page, so a page's code cannot act as its viewer. Everything it does goes through `window.daimon`, which the server checks on every call.
 
-### Old page addresses
+### A page site
 
-Pages moved in from another system keep working at their old addresses. List the old host in
-[`DAIMON_WEB__ARTIFACT_LEGACY_HOSTS`](configuration.md#daimon_web__artifact_legacy_hosts) and point
-its DNS here. A request for `/a/<name>` there moves to the page's address with the query kept and
-`key` renamed to `k`; anything else on that host is not found. The old address is looked up
-across every workspace here, and one that two workspaces imported is not found. See [Import pages](imports.md#import-pages).
+[`DAIMON_WEB__ARTIFACT_SITE_URL`](configuration.md#daimon_web__artifact_site_url) gives pages an address of their own, for links, that serves only pages. Guests sign in there with [Google](web.md#google-sign-in-for-guests); members use the app. A page imported from `<site>/a/<name>` moves to its address there, `key` renamed to `k`.
+
+With [`DAIMON_ARTIFACT_PAGES__ORG_DOMAINS`](configuration.md#daimon_artifact_pages__org_domains), an account of these Google Workspace domains, signed in on the site, opens and writes to the listed workspaces' pages as a member but manages none.
 
 ### Video and storage on a content host
 
@@ -96,7 +94,7 @@ Use a registrable domain of its own, kept for pages. Pages on subdomains of one 
 
 ### One shared content host
 
-One host shares storage across pages, so Daimon refuses it unless [`DAIMON_WEB__ARTIFACT_CONTENT_SHARED_HOST`](configuration.md#daimon_web__artifact_content_shared_host) is on. Then `DAIMON_ARTIFACT_PAGES__WORKSPACES` must list exactly one workspace. The host, such as `https://pages.daimon.example.com`, needs no wildcard and may share the app's domain, not its host.
+One host shares storage across pages, so Daimon refuses it unless [`DAIMON_WEB__ARTIFACT_CONTENT_SHARED_HOST`](configuration.md#daimon_web__artifact_content_shared_host) is on. Then `DAIMON_ARTIFACT_PAGES__WORKSPACES` must list workspaces, not `*`. The host, such as `https://pages.daimon.example.com`, needs no wildcard and may share the app's domain, not its host.
 
 The trade-offs:
 

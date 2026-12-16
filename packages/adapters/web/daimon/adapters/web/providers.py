@@ -62,10 +62,17 @@ class DiscordSignIn:
     label = "Discord"
     connectable = True
 
-    def __init__(self, http: httpx.AsyncClient, client_id: str, client_secret: str) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        client_id: str,
+        client_secret: str,
+        org_domains: tuple[str, ...] = (),
+    ) -> None:
         self._http = http
         self._client_id = client_id
         self._client_secret = client_secret
+        self._org_domains = org_domains
 
     async def authorize_url(
         self,
@@ -110,10 +117,17 @@ class SlackSignIn:
     label = "Slack"
     connectable = True
 
-    def __init__(self, http: httpx.AsyncClient, client_id: str, client_secret: str) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        client_id: str,
+        client_secret: str,
+        org_domains: tuple[str, ...] = (),
+    ) -> None:
         self._http = http
         self._client_id = client_id
         self._client_secret = client_secret
+        self._org_domains = org_domains
 
     async def authorize_url(
         self,
@@ -216,10 +230,17 @@ class GoogleSignIn:
     label = "Google"
     connectable = False
 
-    def __init__(self, http: httpx.AsyncClient, client_id: str, client_secret: str) -> None:
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        client_id: str,
+        client_secret: str,
+        org_domains: tuple[str, ...] = (),
+    ) -> None:
         self._http = http
         self._client_id = client_id
         self._client_secret = client_secret
+        self._org_domains = org_domains
 
     async def authorize_url(
         self,
@@ -247,7 +268,8 @@ class GoogleSignIn:
             code_verifier=code_verifier,
             redirect_uri=redirect_uri,
         )
-        return google_identity(await fetch_google_profile(self._http, access_token=token))
+        profile = await fetch_google_profile(self._http, access_token=token)
+        return google_identity(profile, self._org_domains)
 
 
 def build_providers(runtime: WebRuntime) -> dict[str, SignInProvider]:
@@ -267,10 +289,21 @@ def build_providers(runtime: WebRuntime) -> dict[str, SignInProvider]:
     microsoft = runtime.settings.microsoft_accounts
     if microsoft.configured:
         providers["microsoft"] = MicrosoftSignIn(http, microsoft)
-    web = runtime.web
-    if web.google_configured:
-        assert web.google_client_id is not None and web.google_client_secret is not None
-        providers["google"] = GoogleSignIn(
-            http, web.google_client_id, web.google_client_secret.get_secret_value()
-        )
+    google = google_sign_in(runtime)
+    if google is not None and runtime.web.artifact_site_url is None:
+        providers["google"] = google
     return providers
+
+
+def google_sign_in(runtime: WebRuntime) -> GoogleSignIn | None:
+    """Google sign-in, where its client is set: on the page site when there is one
+    (`DAIMON_WEB__ARTIFACT_SITE_URL`), else among the app's methods."""
+    web = runtime.web
+    if web.google_client_id is None or web.google_client_secret is None:
+        return None
+    return GoogleSignIn(
+        runtime.http_client,
+        web.google_client_id,
+        web.google_client_secret.get_secret_value(),
+        runtime.settings.artifact_pages.org_domains,
+    )

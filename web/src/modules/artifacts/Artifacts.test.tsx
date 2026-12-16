@@ -15,7 +15,7 @@ import { ShareDialog } from "./Share"
 import type { ArtifactDetail, ArtifactSummary } from "./types"
 
 const row = (over: Partial<ArtifactSummary>): ArtifactSummary => ({
-  id: "a1", slug: "a1", title: "Run sheet", url: "/a/a1/a1", agent: { id: "ag1", name: "Daimon" }, owner: { id: "p1", name: "Maya", kind: "member" }, mine: true, role: "owner",
+  id: "a1", slug: "a1", title: "Run sheet", url: "/a/a1/a1", address: "https://pages.example.com/a/a1/a1", agent: { id: "ag1", name: "Daimon" }, owner: { id: "p1", name: "Maya", kind: "member" }, mine: true, role: "owner",
   access: "workspace", people_count: 0, data: "off", events: false, ask: false, version: 1, size_bytes: 1, updated_at: "2026-11-01T00:00:00Z", created_at: "2026-11-01T00:00:00Z", expires_at: null, ...over,
 })
 const none: Parameters<typeof filterArtifacts>[1] = { q: "", agents: [], owners: [], access: [] }

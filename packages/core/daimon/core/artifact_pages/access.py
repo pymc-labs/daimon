@@ -42,7 +42,9 @@ ASK_OWNER: Final = "Ask the owner or an admin."
 class Viewer:
     """Who opened a page: a person of the page's own workspace, or anonymous
     (`account_id` None). `link` is the secret they gave, if any. `kind` is "visitor" for an
-    outsider too (`standing`), who is no admin."""
+    outsider too (`standing`), who is no admin. `org`: a visitor of the organization's
+    Google Workspace (`DAIMON_ARTIFACT_PAGES__ORG_DOMAINS`), who opens and writes as a
+    member does but, a visitor still, manages nothing."""
 
     account_id: uuid.UUID | None = None
     person_id: uuid.UUID | None = None
@@ -50,10 +52,15 @@ class Viewer:
     kind: WebPersonKind | None = None
     is_admin: bool = False
     link: str | None = None
+    org: bool = False
 
     @property
     def is_visitor(self) -> bool:
         return self.kind == "visitor"
+
+    @property
+    def is_member(self) -> bool:
+        return self.kind == "member" or self.org
 
 
 class PageSettings(BaseModel):
@@ -209,7 +216,7 @@ def admit(artifact: ArtifactRow, viewer: Viewer, now: datetime) -> Role:
         return role
     if artifact.access == "public":
         return "viewer" if is_link(artifact, viewer.link) else "none"
-    if artifact.access == "workspace" and viewer.kind == "member":
+    if artifact.access == "workspace" and viewer.is_member:
         return "viewer"
     return role
 
@@ -249,7 +256,7 @@ def shown_as(artifact: ArtifactRow, viewer: Viewer, role: Role) -> Viewer:
 def sender_of(viewer: Viewer) -> Sender:
     if viewer.account_id is None:
         return "anonymous"
-    return "visitor" if viewer.kind == "visitor" else "member"
+    return "member" if viewer.is_member else "visitor"
 
 
 def readers(artifact: ArtifactRow) -> tuple[uuid.UUID, ...]:

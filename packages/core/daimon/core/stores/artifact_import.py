@@ -136,29 +136,16 @@ async def _account(
 async def _visitor_for(
     session: AsyncSession, *, tenant_id: uuid.UUID, email: str, invited_by: uuid.UUID
 ) -> tuple[WebPersonRow, bool]:
-    """The workspace's person with this email, else a new visitor the owner invited."""
+    """The workspace's guest with this email, else a new one the owner invited. Never a
+    member: a guest is who a Google sign-in with that address reaches."""
     address = email.strip().lower()
     for person in await web_people.list_people(session, tenant_id=tenant_id, search=address):
-        if (person.email or "").lower() == address:
+        if person.kind == "visitor" and (person.email or "").lower() == address:
             return person, False
-    person_id = uuid.uuid4()
-    principal = await get_or_create_platform_principal(
-        session, tenant_id=tenant_id, platform="web", external_id=str(person_id)
+    guest = await web_people.create_guest(
+        session, tenant_id=tenant_id, email=address, invited_by=invited_by
     )
-    others = await web_people.list_people(session, tenant_id=tenant_id, limit=50)
-    person = await web_people.create_invited(
-        session,
-        person_id=person_id,
-        tenant_id=tenant_id,
-        account_id=principal.account_id,
-        kind="visitor",
-        display_name=address.split("@")[0] or "Guest",
-        workspace_name=next((p.workspace_name for p in others if p.workspace_name), ""),
-        email=address,
-        invite_id=None,
-        invited_by_account_id=invited_by,
-    )
-    return person, True
+    return guest, True
 
 
 async def _resolve_people(

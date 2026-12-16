@@ -34,7 +34,7 @@ export function Details({ a }: { a: ArtifactDetail }) {
         <Facts rows={[
           ["Agent", <AgentLink key="agent" id={a.agent.id} name={a.agent.name} avatar={a.agent.avatar} />],
           ["Owner", a.owner.name],
-          ["Address", <span key="addr" className="flex min-w-0 items-center gap-1"><Mono className="min-w-0 truncate">{a.url}</Mono><CopyButton text={`${location.origin}${a.url}`} label="Copy address" className="size-6" /></span>],
+          ["Address", <span key="addr" className="flex min-w-0 items-center gap-1"><Mono className="min-w-0 truncate">{a.address}</Mono><CopyButton text={a.address} label="Copy address" className="size-6" /></span>],
           ["Created", absolute(a.created_at)],
           ["Updated", absolute(a.updated_at)],
           ["Size", bytes(a.size_bytes)],

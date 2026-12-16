@@ -20,7 +20,7 @@ from daimon.core.artifact_pages.importing import Bundle, PageIn, compat_warnings
 from daimon.core.artifact_pages.model import page_url
 from daimon.core.config import ArtifactPagesSettings
 from daimon.core.continuity.watch_imports import ImportedCallbackWatch
-from daimon.core.stores import artifact_pages, watches
+from daimon.core.stores import artifact_pages, watches, web_people
 from daimon.core.stores.artifact_import import ImportTarget, import_page
 from daimon.core.stores.domain import ArtifactRow, TenantRow
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -170,6 +170,28 @@ def test_the_compat_scan_names_hosts_and_pages_never_keys() -> None:
         known_slugs={"q3-plan"},
     )
     assert clean == []
+
+
+async def test_an_imported_email_reaches_a_guest_never_a_member(
+    db_session: AsyncSession, tenant: TenantRow
+) -> None:
+    principal = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform="web", external_id="ada"
+    )
+    await web_people.upsert_member(
+        db_session,
+        tenant_id=tenant.id,
+        account_id=principal.account_id,
+        display_name="Ada",
+        workspace_name="Acme",
+        email="ada@example.com",
+        new_person_id=uuid.uuid4(),
+    )
+    page = _page(people=[{"email": "Ada@Example.com"}])
+
+    report = await import_page(db_session, page, _target(tenant, db_session), now=NOW)
+
+    assert (report.members, report.visitors) == (0, 1), report
 
 
 async def test_an_import_keeps_the_id_and_link_and_resolves_people(

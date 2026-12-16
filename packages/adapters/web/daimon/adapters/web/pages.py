@@ -25,7 +25,7 @@ from urllib.parse import quote
 import structlog
 from daimon.adapters.web.chat import chattable_agents, open_thread, post_message
 from daimon.adapters.web.runtime import WebRuntime
-from daimon.adapters.web.security import content_host_of
+from daimon.adapters.web.security import SITE_SIGN_IN, content_host_of, netloc_of, site_origin
 from daimon.adapters.web.viewer import PageVisitor, page_on, person_viewer, resolve_viewer
 from daimon.core.artifact_pages.access import (
     Role,
@@ -165,14 +165,30 @@ class RateLimiter:
         return True
 
 
-def _page(
-    title: str, text: str, status: int, *, next: str | None = None, switch: bool = False
+def notice(
+    title: str,
+    text: str,
+    status: int,
+    *,
+    next: str | None = None,
+    switch: bool = False,
+    app: str | None = None,
 ) -> HTMLResponse:
     """A card in the sign-in page's look. With `next`, it signs the reader in to land on
-    `next` and the address bar's #section: at once, or after `switch` signs them out."""
+    `next` and the address bar's #section: at once, or after `switch` signs them out. On
+    the page site (`app`: the page's address on the public URL) nothing moves by itself:
+    the card offers Google sign-in, and to members, who sign in with chat, the app."""
     nonce = secrets.token_urlsafe(16)
     action = ""
-    if switch:
+    if app is not None and next is not None:
+        start = html.escape(f"{SITE_SIGN_IN}?next={quote(next, safe='')}")
+        label = "Use another account" if switch else "Sign in with Google"
+        action = (
+            f'<a class="action" href="{start}">{label}</a>'
+            f'<a class="action" href="{html.escape(app)}">Open in the Daimon app</a>'
+        )
+        next = None
+    elif switch:
         action = '<button class="action" id="switch" type="button">Use another account</button>'
     elif next is not None:
         href = html.escape(f"/signin?next={quote(next, safe='')}")
@@ -251,12 +267,13 @@ async def _read_capped(request: Request) -> bytes:
 def pages_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter()
     origin = origin_of(str(runtime.web.public_url))
+    site = site_origin(runtime.web)
     content_host = content_host_of(runtime.web)
     asset_hosts = runtime.web.artifact_asset_hosts
     limiter = RateLimiter()
     limits = runtime.settings.artifact_pages
 
-    async def open_page(
+    async def opennotice(
         db: AsyncSession, request: Request, public_id: str, link: str | None
     ) -> tuple[ArtifactRow | None, PageVisitor, Role]:
         """The page, its viewer and their role: `none` when the page is missing, expired,
@@ -271,7 +288,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         db: AsyncSession, request: Request, public_id: str
     ) -> tuple[ArtifactRow, PageVisitor]:
         """For `_api`: the page and viewer, else the refusal everyone not let in gets."""
-        artifact, visitor, role = await open_page(
+        artifact, visitor, role = await opennotice(
             db, request, public_id, request.headers.get(LINK_HEADER)
         )
         if artifact is None or role == "none":
@@ -279,6 +296,10 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                 raise ArtifactError("unauthenticated", "Sign in to use this page.")
             raise ArtifactError("not_found", _NO_PAGE)
         return artifact, visitor
+
+    def on_site(request: Request) -> bool:
+        """Whether the request came to the page site (`PageHostsMiddleware` routes it)."""
+        return site is not None and request.headers.get("host", "").lower() == netloc_of(site)
 
     def throttle(
         request: Request, artifact: ArtifactRow, visitor: PageVisitor, *, ask: bool
@@ -302,7 +323,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
         async with runtime.pages_db() as db:
             artifact = await artifact_store.get_by_public_id(db, public_id)
             if ticket is None or artifact is None or ticket.artifact_id != artifact.id:
-                return _page("Page not found", _NO_PAGE, 404)
+                return notice("Page not found", _NO_PAGE, 404)
             # The link as it is now: replacing it retires the tickets minted on the old one.
             current = artifact.link_secret
             link = (
@@ -312,14 +333,15 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                 and hmac.compare_digest(link_digest(current), ticket.link_digest)
                 else None
             )
-            visitor = await person_viewer(db, artifact, ticket.person_id, link=link)
+            visitor = await person_viewer(db, limits, artifact, ticket.person_id, link=link)
             viewer = visitor.viewer
             version = await artifact_store.get_version(db, artifact.id, ticket.version)
             role = admit(artifact, viewer, now)
             # An older version only for those who manage the page, as the shell mints it.
             old = ticket.version != artifact.current_version and not can_edit(role)
             if version is None or role == "none" or old or not await page_on(runtime, db, artifact):
-                return _page("Page not found", _NO_PAGE, 404)
+                return notice("Page not found", _NO_PAGE, 404)
+        shell_origin = site if ticket.site and site is not None else origin
         capabilities = _capabilities(artifact)
         shown = artifact.access != "public" and capabilities and viewer.account_id is not None
         boot: dict[str, JsonValue] = {
@@ -333,13 +355,13 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                 "ask": artifact.ask,
             },
             "capabilities": list(capabilities),
-            "viewer": {"name": viewer.name, "email": visitor.email, "kind": viewer.kind}
+            "viewer": {"name": viewer.name, "email": visitor.email, "kind": sender_of(viewer)}
             if shown
             else None,
-            "shellOrigin": origin,
+            "shellOrigin": shell_origin,
         }
         policy = content_policy(
-            ancestor=origin, asset_hosts=asset_hosts, content_host=content_host is not None
+            ancestor=shell_origin, asset_hosts=asset_hosts, content_host=content_host is not None
         )
         return HTMLResponse(
             inject_runtime(version.html, _RUNTIME_JS, boot),
@@ -612,16 +634,19 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             {"role": m.role, "text": m.content, "at": m.created_at.isoformat()} for m in messages
         ]
 
-    def refused(public_id: str, slug: str | None, k: str | None, visitor: PageVisitor) -> Response:
+    def refused(
+        public_id: str, slug: str | None, k: str | None, visitor: PageVisitor, *, here: bool
+    ) -> Response:
         """Missing, expired and no access answer alike, so no page shows it exists: a link
-        that does not work, else a sign-in, else who is signed in."""
+        that does not work, else a sign-in, else who is signed in. `here`: on the site."""
         if k is not None:
-            return _page(_NO_LINK, "Ask the owner for a new link.", 404)
+            return notice(_NO_LINK, "Ask the owner for a new link.", 404)
         path = f"/a/{public_id}" + (f"/{slug}" if slug else "")
+        app = origin + path if here else None
         if not visitor.signed_in:
-            return _page("Sign in to open this page", "", 401, next=path)
+            return notice("Sign in to open this page", "", 401, next=path, app=app)
         who = f"{visitor.email} can't" if visitor.email else "You can't"
-        return _page("No access", f"{who} open this page.", 404, next=path, switch=True)
+        return notice("No access", f"{who} open this page.", 404, next=path, switch=True, app=app)
 
     @router.get("/a/{public_id}", response_model=None)
     @router.get("/a/{public_id}/{slug}", response_model=None)
@@ -635,9 +660,10 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
     ) -> Response:
         now = runtime.now()
         async with runtime.pages_db() as db:
-            artifact, visitor, role = await open_page(db, request, public_id, k)
+            artifact, visitor, role = await opennotice(db, request, public_id, k)
+            here = on_site(request)
             if artifact is None or role == "none":
-                return refused(public_id, slug, k, visitor)
+                return refused(public_id, slug, k, visitor, here=here)
             if slug != artifact.slug:
                 query = f"?{request.url.query}" if request.url.query else ""
                 return RedirectResponse(
@@ -658,7 +684,7 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
                 and not await thumbnails_store.has_thumbnail(db, artifact.id, version.version)
             )
         if version is None:
-            return _page("Page not found", "There is no such version.", 404)
+            return notice("Page not found", "There is no such version.", 404)
         if download is not None:
             return Response(
                 version.html,
@@ -676,14 +702,16 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             version=version.version,
             person_id=visitor.viewer.person_id,
             link_digest=None if link is None else link_digest(link),
+            site=here,
         )
-        content_origin = origin if content_host is None else content_host.origin(public_id)
+        shell_origin = site if here and site is not None else origin
+        content_origin = shell_origin if content_host is None else content_host.origin(public_id)
         content_path = f"/a/{public_id}/_content"
         nonce = secrets.token_urlsafe(16)
         bridge = {
             "api": f"/a/{public_id}/_api/",
             "link": link,
-            "share": page_url(origin, public_id, artifact.slug, link),
+            "share": page_url(runtime.web.pages_url, public_id, artifact.slug, link),
             # postMessage's target: an opaque frame has no origin to name.
             "content": "*" if content_host is None else content_origin,
             "title": artifact.title,
@@ -699,7 +727,8 @@ def pages_router(runtime: WebRuntime) -> APIRouter:
             ),
             sandbox=SANDBOX if content_host is None else f"{SANDBOX} allow-same-origin",
             signin=html.escape(
-                f"/signin?next={quote(page_url('', public_id, artifact.slug), safe='')}"
+                f"{SITE_SIGN_IN if here else '/signin'}"
+                f"?next={quote(page_url('', public_id, artifact.slug), safe='')}"
             ),
             bridge=json.dumps(bridge).replace("<", "\\u003c"),
         )

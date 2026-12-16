@@ -2,12 +2,14 @@
 
 A sign-in can reach people in several workspaces; a page is opened as the one in its
 workspace, with no switch of the workspace the app is on. Anyone else is anonymous, and
-only a public page's link lets them in.
+only a public page's link lets them in. A visitor whose Google sign-in is pinned and whose
+address is in an org domain of a listed workspace opens pages as a member (`Viewer.org`).
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from daimon.adapters.web.caller import WebCaller, build_caller, signin_allowed_in, ttl_of
@@ -15,10 +17,12 @@ from daimon.adapters.web.cookies import session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.artifact_pages.access import Viewer
 from daimon.core.artifact_pages.standing import outsider_accounts
+from daimon.core.config import ArtifactPagesSettings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
+from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_people as people_store
 from daimon.core.stores import web_sessions as sessions_store
-from daimon.core.stores.domain import ArtifactRow, WebPersonRow, WebSessionRow
+from daimon.core.stores.domain import ArtifactRow, WebIdentityRow, WebPersonRow, WebSessionRow
 from daimon.core.web_roles_rules import chat_standings, has_left, is_admin, roles_of
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,7 +41,7 @@ class PageVisitor:
 
 
 async def _viewer(
-    db: AsyncSession, person: WebPersonRow, *, admin: bool, link: str | None
+    db: AsyncSession, person: WebPersonRow, *, admin: bool, link: str | None, org: bool = False
 ) -> Viewer:
     """Admins manage every page of their workspace; an outsider counts as a visitor, and
     so as no admin."""
@@ -51,7 +55,23 @@ async def _viewer(
         kind="visitor" if outsider else person.kind,
         is_admin=admin and not outsider,
         link=link,
+        org=org,
     )
+
+
+async def _is_org(
+    db: AsyncSession,
+    pages: ArtifactPagesSettings,
+    person: WebPersonRow,
+    identities: Sequence[WebIdentityRow] | None = None,
+) -> bool:
+    """A visitor with an org domain's address, signed in with Google: the sign-in checked
+    that the account is that domain's (`google_identity`), so the address is theirs."""
+    if person.kind != "visitor" or not pages.is_org_address(person.tenant_id, person.email):
+        return False
+    if identities is None:
+        identities = await identities_store.list_for_person(db, person_id=person.id)
+    return any(i.provider == "google" for i in identities)
 
 
 async def viewer_of(db: AsyncSession, caller: WebCaller, link: str | None = None) -> Viewer:
@@ -59,7 +79,12 @@ async def viewer_of(db: AsyncSession, caller: WebCaller, link: str | None = None
 
 
 async def person_viewer(
-    db: AsyncSession, artifact: ArtifactRow, person_id: uuid.UUID | None, *, link: str | None
+    db: AsyncSession,
+    pages: ArtifactPagesSettings,
+    artifact: ArtifactRow,
+    person_id: uuid.UUID | None,
+    *,
+    link: str | None,
 ) -> PageVisitor:
     """A content ticket's viewer as they stand now: anonymous once the person is gone,
     suspended or out of the workspace."""
@@ -79,7 +104,9 @@ async def person_viewer(
         return PageVisitor(Viewer(link=link))
     role = (await roles_of(db, [person], standings))[person.id]
     return PageVisitor(
-        await _viewer(db, person, admin=is_admin(role), link=link),
+        await _viewer(
+            db, person, admin=is_admin(role), link=link, org=await _is_org(db, pages, person)
+        ),
         signed_in=True,
         email=person.email,
     )
@@ -128,9 +155,9 @@ async def resolve_viewer(
     if caller is None:
         email = next((p.email for p in people if p.email), None)
         return PageVisitor(Viewer(link=link), signed_in=True, email=email)
-    return PageVisitor(
-        await viewer_of(db, caller, link), caller, signed_in=True, email=caller.person.email
-    )
+    org = await _is_org(db, runtime.settings.artifact_pages, caller.person, caller.identities)
+    viewer = await _viewer(db, caller.person, admin=is_admin(caller.role), link=link, org=org)
+    return PageVisitor(viewer, caller, signed_in=True, email=caller.person.email)
 
 
 async def page_on(runtime: WebRuntime, db: AsyncSession, artifact: ArtifactRow) -> bool:

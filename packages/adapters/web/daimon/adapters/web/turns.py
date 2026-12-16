@@ -654,7 +654,7 @@ class WebTurns:
             if artifact is None:
                 return None
             outside = await artifact_store.visible_outside_workspace(session, artifact)
-        url = page_url(str(self.web.public_url), artifact.public_id, artifact.slug)
+        url = page_url(self.web.pages_url, artifact.public_id, artifact.slug)
         return PageOrigin(
             slug=artifact.slug, title=artifact.title, url=url, visible_outside_workspace=outside
         )

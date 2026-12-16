@@ -63,7 +63,7 @@ pytestmark = pytest.mark.fresh_schema
 
 PUBLIC_URL = "https://daimon.example.com"
 CRYPTO_KEY = Fernet.generate_key().decode()
-LIMITS = ArtifactPagesSettings()
+LIMITS = ArtifactPagesSettings(workspaces="*")
 HTML = "<!doctype html><html><head></head><body>Votes</body></html>"
 
 

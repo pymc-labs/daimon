@@ -74,7 +74,8 @@ workspace. To offer it:
    application** (Google Auth Platform, Clients). The default scopes `openid`,
    `email` and `profile` are all it asks for.
 2. Add the redirect URI `https://daimon.example.com/auth/google/callback`,
-   with your own address.
+   with your own address. With a [page site](artifacts.md#a-page-site), Google
+   sign-in is offered only there, at `https://<page site>/a/_auth/callback`.
 3. Set [`DAIMON_WEB__GOOGLE_CLIENT_ID`](configuration.md#daimon_web__google_client_id)
    and [`DAIMON_WEB__GOOGLE_CLIENT_SECRET`](configuration.md#daimon_web__google_client_secret),
    then restart the web process. **Continue with Google** appears on the sign-in page.

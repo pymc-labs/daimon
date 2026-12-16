@@ -121,7 +121,9 @@ async def test_sharing_by_email_makes_a_visitor_who_reaches_only_the_page(
     page = await publish(db_session_factory, t.owner, access="people")
     board = await publish(db_session_factory, t.owner, slug="board")
     capped = page_settings().model_copy(
-        update={"artifact_pages": ArtifactPagesSettings(shares_per_day=2)}  # team() invited one
+        update={
+            "artifact_pages": ArtifactPagesSettings(workspaces="*", shares_per_day=2)
+        }  # team() invited one
     )
     url = f"/api/artifacts/{page.id}/people"
     async with page_client(db_session_factory, t.owner, settings=capped) as client:
