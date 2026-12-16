@@ -665,20 +665,24 @@ async def test_a_session_does_not_keep_identity_servers_for_a_turn_in_a_containe
     transport = _Transport()
     payload = _agent_with_servers().model_dump(mode="json")
     payload["mcp_servers"].append(
-        {"type": "url", "name": "grove", "url": "https://daimon.example/mcp-identity/grove"}
+        {
+            "type": "url",
+            "name": "old-records",
+            "url": "https://daimon.example/mcp-identity/old-records",
+        }
     )
-    payload["tools"].append(_toolset("grove"))
+    payload["tools"].append(_toolset("old-records"))
     agent = BetaManagedAgentsAgent.model_validate(payload)
     _register(transport.state, agent)
     deps = _gated_deps(db_session_factory, transport)
     stripped, names = without_identity_relays(agent, public_url=_PUBLIC_URL)
-    assert names == {"grove"}
+    assert names == {"old-records"}
 
     first = await _prepare(
         deps, _admission(account=account, agent=agent), tenant=tenant, account=account
     )
     assert isinstance(first, PreparedTurn)
-    assert "grove" in {
+    assert "old-records" in {
         s.name for s in transport.state.sessions[first.ma_session_id].agent.mcp_servers
     }
 
@@ -696,10 +700,10 @@ async def test_a_session_does_not_keep_identity_servers_for_a_turn_in_a_containe
         # Reused: the provider session is updated in place, without the identity server.
         [update] = transport.updates
         assert {s["name"] for s in update["agent"]["mcp_servers"]} == {"daimon-mcp", "linear"}
-        assert "grove" not in {t.get("mcp_server_name") for t in update["agent"]["tools"]}
+        assert "old-records" not in {t.get("mcp_server_name") for t in update["agent"]["tools"]}
     else:
         live = transport.state.sessions[second.ma_session_id].agent.mcp_servers
-        assert "grove" not in {s.name for s in live}
+        assert "old-records" not in {s.name for s in live}
 
 
 @pytest.mark.parametrize("first_held", [False, True])
@@ -5360,9 +5364,13 @@ async def test_a_reused_session_is_refused_when_the_room_turned_contained_after_
     transport = _Transport()
     payload = _agent_with_servers().model_dump(mode="json")
     payload["mcp_servers"].append(
-        {"type": "url", "name": "grove", "url": "https://daimon.example/mcp-identity/grove"}
+        {
+            "type": "url",
+            "name": "old-records",
+            "url": "https://daimon.example/mcp-identity/old-records",
+        }
     )
-    payload["tools"].append(_toolset("grove"))
+    payload["tools"].append(_toolset("old-records"))
     agent = BetaManagedAgentsAgent.model_validate(payload)
     _register(transport.state, agent)
     deps = _gated_deps(db_session_factory, transport)

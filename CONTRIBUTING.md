@@ -205,9 +205,10 @@ never add one for a rule you have not written down in prose.
 
 `scripts/lint_designators.sh` (pre-commit and CI) guards the other
 direction: this repository is public, so it must not name the maintainers'
-private planning repository, production hostnames or cloud project ids, or a
-person's home directory. Describe the behaviour instead, and use neutral
-example names such as "Acme" or `example-client` in skills and tests.
+private planning repository or a person's home directory. Describe the
+behaviour instead, and use neutral example names such as "Acme" or
+`example-client` in skills and tests. The maintainers also check code for
+production hostnames and cloud project ids, outside the repository.
 
 The lint also reads a private list of names that must never appear, one
 regular expression per line, matched case-insensitively between
