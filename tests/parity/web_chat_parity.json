@@ -43,6 +43,9 @@
   "DELETE /api/credits/allowances/{allowance_id}": {
    "tool": "delete_allowance"
   },
+  "DELETE /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": {
+   "exempt": "evals are web-only for now"
+  },
   "DELETE /api/integrations/tokens/{jti}": {
    "panel": {
     "discord": "daimon.adapters.discord.agent_setup.operator_tokens_view",
@@ -500,6 +503,9 @@
    "exempt": "evals are web-only for now"
   },
   "PUT /api/evals/suites/{suite_id}/shares": {
+   "exempt": "evals are web-only for now"
+  },
+  "PUT /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": {
    "exempt": "evals are web-only for now"
   },
   "PUT /api/features": {

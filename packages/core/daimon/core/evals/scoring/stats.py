@@ -36,6 +36,11 @@ def _quantile(sorted_values: Sequence[float], q: float) -> float:
     return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * (position - lower)
 
 
+def percentile(values: Sequence[float], q: float) -> float | None:
+    """The `q` quantile (0 to 1) of `values` by linear interpolation; None when empty."""
+    return _quantile(sorted(values), q) if values else None
+
+
 def cluster_bootstrap(
     clusters: Sequence[Sequence[float]],
     *,

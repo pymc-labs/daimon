@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from datetime import datetime, timedelta
 from typing import Final
 
 import structlog
 from daimon.core.evals.billing import bill_unsettled
 from daimon.core.evals.format import RunItem
-from daimon.core.evals.runner.item import ItemDeps, close_lost, run_item
+from daimon.core.evals.runner.item import ItemDeps, TurnPort, TurnRequest, close_lost, run_item
 from daimon.core.stores import eval_runs
 
 log = structlog.get_logger()
@@ -62,3 +63,30 @@ async def work(
                 log.error("eval_worker.claim_failed", error=type(t.exception()).__name__)
     if running:
         await asyncio.wait(running)
+
+
+CLI_BACKENDS: Final = frozenset({"claude_code", "codex_cli"})
+
+
+class ArmTurns:
+    """Routes each item's turns by its arm's backend: the probe, a CLI, else Daimon's own
+    agent; `close` goes to the port that ran the item."""
+
+    def __init__(
+        self, default: TurnPort, *, probe: TurnPort | None = None, cli: TurnPort | None = None
+    ) -> None:
+        self._default, self._probe, self._cli = default, probe, cli
+        self._ran: dict[uuid.UUID, TurnPort] = {}
+
+    async def turn(self, request: TurnRequest) -> None:
+        backend = request.arm.live.backend if request.arm.live else None
+        port = (self._probe if backend == "probe" else self._cli if backend in CLI_BACKENDS
+                else self._default)  # fmt: skip
+        if port is None:
+            raise LookupError(f"this worker runs no {backend} arms")
+        self._ran[request.item_id] = port
+        await port.turn(request)
+
+    async def close(self, item_id: uuid.UUID) -> None:
+        if (port := self._ran.pop(item_id, None)) is not None:
+            await port.close(item_id)

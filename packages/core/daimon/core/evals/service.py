@@ -41,7 +41,7 @@ from daimon.core.evals.access import (
     held_groups,
     suite_role,
 )
-from daimon.core.evals.agents import AgentLookup, agent_lookup
+from daimon.core.evals.agents import AgentLookup, ServerLookup, agent_lookup, server_lookup
 from daimon.core.evals.blind import (
     ID_SEP,
     arm_labels,
@@ -61,6 +61,7 @@ from daimon.core.evals.format import (
     Arm,
     BlobEntry,
     Case,
+    ContextProfile,
     EventStream,
     ItemCaseRef,
     JsonObject,
@@ -72,6 +73,7 @@ from daimon.core.evals.format import (
     Suite,
     SuiteDefaults,
     SuitePin,
+    SuiteTarget,
     ToolAlias,
     TranscriptEvent,
     canonical_json,
@@ -88,8 +90,12 @@ from daimon.core.evals.validate import (
     case_problems,
     case_warnings,
     schema_problems,
+    suite_problems,
+    target_profiles,
     validate_bundle,
 )
+from daimon.core.mcp_server_url import same_mcp_url
+from daimon.core.stores import eval_target_logins
 from daimon.core.stores import evals as store
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from sqlalchemy.exc import IntegrityError
@@ -121,6 +127,33 @@ class EvalForbidden(EvalRefused):
 
 class _Out(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class BlindKeyItem(_Out):
+    item: str
+    arm_id: str
+    case_id: str
+    repeat: int
+
+
+class BlindKey(_Out):
+    """What a blind export withholds: which arm each label is, and which item each opaque id."""
+
+    run: str
+    arms: dict[str, str]
+    """Neutral label to arm id."""
+    items: dict[str, BlindKeyItem]
+
+
+@dataclass(frozen=True)
+class _BlindSet:
+    run: store.RunRow
+    document: Run
+    secret: str
+    pool: list[store.ItemIndexRow]
+    """The items of the export, in the order the exported file lists them."""
+    ids: dict[str, str]
+    """Opaque id by item key."""
 
 
 class SuiteSummary(_Out):
@@ -155,7 +188,17 @@ class SuiteDraft(_Out):
     tags: list[str] | None = None
     tool_aliases: list[ToolAlias] | None = None
     defaults: SuiteDefaults | None = None
+    targets: list[SuiteTarget] | None = None
+    context_profiles: list[ContextProfile] | None = None
     cases: list[SuiteCasePick] | None = None
+
+
+class TargetLogin(_Out):
+    """Whether a target's profile has a login; the login itself is never returned."""
+
+    target: str
+    profile: str
+    set: bool
 
 
 class Page(_Out):
@@ -312,7 +355,8 @@ class BundleFile:
 
 class EvalService:
     """`objects` keeps blob bytes (the artifact store); without one they stay in Postgres.
-    `agents` checks the agents live arms name; without it such arms are refused."""
+    `agents` checks the agents live arms name; without it such arms are refused. `servers`
+    lists the MCP servers a suite's targets may name; without it no target can be set."""
 
     def __init__(
         self,
@@ -321,11 +365,13 @@ class EvalService:
         *,
         objects: ObjectStore | None = None,
         agents: AgentLookup | None = None,
+        servers: ServerLookup | None = None,
     ) -> None:
         self._sessions = sessions
         self._settings = settings
         self._objects = objects
         self._agents = agents
+        self._servers = servers
 
     # ---------- checks ----------
 
@@ -534,13 +580,15 @@ class EvalService:
             refs = _pins_of(previous)
             if draft.cases is not None:
                 refs = await self._picked(session, suite, draft.cases)
-            document = to_document(
-                Suite(
-                    id=draft.id, version=suite.current_version + 1, name=draft.name,
-                    description=draft.description, tags=draft.tags, created_at=datetime.now(UTC),
-                    cases=refs, tool_aliases=draft.tool_aliases, defaults=draft.defaults,  # pyright: ignore[reportArgumentType]
-                )
+            pinned = Suite(
+                id=draft.id, version=suite.current_version + 1, name=draft.name,
+                description=draft.description, tags=draft.tags, created_at=datetime.now(UTC),
+                cases=refs, tool_aliases=draft.tool_aliases, defaults=draft.defaults,  # pyright: ignore[reportArgumentType]
+                targets=draft.targets, context_profiles=draft.context_profiles,
             )  # fmt: skip
+            if problems := suite_problems(pinned, ()):
+                raise EvalRefused("This suite is not valid.", problems)
+            document = to_document(pinned)
             await self._store_version(session, suite, document, actor)
         return Suite.model_validate(document)
 
@@ -574,6 +622,7 @@ class EvalService:
         """Store a version of the suite."""
         if problems := schema_problems("Suite", document, "suite"):
             raise EvalRefused("This suite is not valid.", problems)
+        await self._check_targets(session, suite, document, actor)
         ids = await store.case_ids(session, suite_id=suite.id)
         refs = _pins_of(document)
         if missing := sorted({str(r["id"]) for r in refs} - ids.keys()):
@@ -589,6 +638,71 @@ class EvalService:
             session, suite, version=int(str(document["version"])), document=document, pins=pins,
             created_by=actor.key, signature=signature,
         )  # fmt: skip
+
+    async def _check_targets(
+        self, session: AsyncSession, suite: store.SuiteRow, document: JsonObject, actor: Subject
+    ) -> None:
+        """Only admins change a suite's targets, each a server the workspace's agents connect.
+        Logins for a URL no target names any more go."""
+        before = await store.suite_document(
+            session, suite_id=suite.id, version=suite.current_version
+        )
+        if ((before or {}).get("targets") or None) == (document.get("targets") or None):
+            return
+        if not actor.is_admin:
+            raise EvalForbidden("Ask an admin or an owner to change this suite's live servers.")
+        targets = Suite.model_validate(document).targets or []
+        connected = await self._servers(actor.tenant_id) if self._servers and targets else []
+        if stray := [t.name for t in targets if not any(same_mcp_url(t.url, u) for u in connected)]:
+            raise EvalRefused("A live server must be one this workspace's agents connect.", stray)
+        await eval_target_logins.delete_other_urls(
+            session, suite_id=suite.id, keep=[t.url for t in targets]
+        )
+
+    async def target_logins(self, actor: Subject, suite_id: str) -> list[TargetLogin]:
+        """Each profile the suite's targets need, with whether it has a login."""
+        await self._check_on(actor)
+        async with self._sessions() as session:
+            suite, _ = await self._suite(session, actor, suite_id, "edit")
+            number = suite.current_version
+            document = await store.suite_document(session, suite_id=suite.id, version=number)
+            rows = await store.version_cases(session, suite_id=suite.id, version=number)
+            have = await eval_target_logins.list_set(session, suite_id=suite.id)
+        if document is None:
+            return []
+        pinned = Suite.model_validate(document)
+        profiles = target_profiles(pinned, [Case.model_validate(r.document) for r in rows])
+        return [
+            TargetLogin(target=t.name, profile=p, set=(t.url, p) in have)
+            for t in pinned.targets or ()
+            for p in profiles[t.name]
+        ]
+
+    async def set_target_login(
+        self, actor: Subject, suite_id: str, target: str, profile: str, encrypted: bytes | None
+    ) -> None:
+        """Store a profile's encrypted login for one of the suite's targets; None removes it."""
+        await self._check_on(actor)
+        if not actor.is_admin:
+            raise EvalForbidden("Ask an admin or an owner to set a login.")
+        async with self._sessions() as session, session.begin():
+            suite, _ = await self._suite(session, actor, suite_id, "edit")
+            document = await store.suite_document(
+                session, suite_id=suite.id, version=suite.current_version
+            )
+            targets = Suite.model_validate(document).targets or [] if document else []
+            found = next((t for t in targets if t.name == target), None)
+            if found is None:
+                raise EvalNotFound(f"This suite has no live server {target}.")
+            if encrypted is None:
+                await eval_target_logins.delete_login(
+                    session, suite_id=suite.id, url=found.url, profile=profile
+                )
+            else:
+                await eval_target_logins.upsert_login(
+                    session, tenant_id=actor.tenant_id, suite_id=suite.id, url=found.url,
+                    profile=profile, encrypted_token=encrypted,
+                )  # fmt: skip
 
     async def put_case(
         self,
@@ -825,6 +939,92 @@ class EvalService:
         if content is None:
             raise EvalNotFound("No such file here.")
         return rows[blob.sha256], content
+
+    # ---------- blind export ----------
+
+    async def _blind_set(self, actor: Subject, run_id: str) -> _BlindSet:
+        """A run's blind pool: owners and admins only, since the key un-blinds every arm."""
+        await self._check_on(actor)
+        async with self._sessions() as session, session.begin():
+            row, role = await self.run_access(session, actor, run_id, "export")
+            if role != "owner":
+                raise EvalForbidden("Only the owner or an admin can export a run blind.")
+            secret = await store.instance_secret(session, tenant_id=actor.tenant_id)
+            run = Run.model_validate(row.document)
+            index = await store.item_index(session, run_id=row.id)
+        pool = blind_pool(index, {a.id for a in run.arms})
+        ids = {i.key: opaque_id(secret, row.key, "export", i.key) for i in pool}
+        return _BlindSet(row, run, secret, sorted(pool, key=lambda i: ids[i.key]), ids)
+
+    async def blind_key(self, actor: Subject, run_id: str) -> BlindKey:
+        """The key to `blind_export`, recomputed from the workspace secret: nothing is stored."""
+        found = await self._blind_set(actor, run_id)
+        labels = arm_labels(found.document, found.secret)
+        return BlindKey(
+            run=run_handle(found.secret, found.run.key),
+            arms={label: arm for arm, label in labels.items()},
+            items={
+                found.ids[i.key]: BlindKeyItem(
+                    item=i.key, arm_id=i.arm_key, case_id=i.case_key, repeat=i.repeat
+                )
+                for i in found.pool
+            },
+        )  # fmt: skip
+
+    async def blind_export(self, actor: Subject, run_id: str) -> BundleFile:
+        """A run's finished items stripped as a blind reader sees them (`blind_item_view`) under
+        opaque ids and neutral arm labels, with the cases' reader views and the files the
+        items hold: `items.jsonl`, `cases.jsonl` and `files/<id>~<name>`. The key is
+        `blind_key`, kept apart."""
+        found = await self._blind_set(actor, run_id)
+        labels = arm_labels(found.document, found.secret)
+        names = arm_names(found.document)
+        run = found.run
+        wanted = {i.case_key for i in found.pool}
+        spool = tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES)  # noqa: SIM115
+        try:
+            async with self._sessions() as session:
+                cases = await store.version_cases(
+                    session, suite_id=run.suite_id, version=run.suite_version
+                )
+                rows = await store.items_by_key(
+                    session, run_id=run.id, keys=[i.key for i in found.pool]
+                )
+                with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED) as archive:
+                    lines: list[str] = []
+                    for entry in found.pool:
+                        item = RunItem.model_validate(rows[entry.key].document)
+                        item = await with_transcript(
+                            item, lambda sha: self.blob_bytes(actor.tenant_id, sha)
+                        )
+                        item_id = found.ids[entry.key]
+                        view = blind_item_view(
+                            item, item_id=item_id, label=labels[entry.arm_key], names=names
+                        )
+                        lines.append(json.dumps(view, separators=(",", ":")))
+                        for name, blob in blind_blobs(item).items():
+                            data = await self._read_blob(session, actor.tenant_id, blob.sha256)
+                            if data is None:
+                                raise EvalRefused("Some files of this run are missing.", [name])
+                            path = f"files/{item_id}{ID_SEP}{name}"
+                            await asyncio.to_thread(bundles.zip_add, archive, path, data)
+                    views = [
+                        to_document(case_view(c, names))
+                        for c in (Case.model_validate(r.document) for r in cases)
+                        if c.id in wanted
+                    ]
+                    cases_text = [json.dumps(v, separators=(",", ":")) for v in views]
+                    for path, text in (("items.jsonl", lines), ("cases.jsonl", cases_text)):
+                        body = "".join(f"{line}\n" for line in text).encode()
+                        await asyncio.to_thread(bundles.zip_add, archive, path, body)
+        except BaseException:
+            spool.close()
+            raise
+        size, sha = await asyncio.to_thread(_measure, spool)
+        name = f"blind-{run_handle(found.secret, run.key)}.zip"
+        return BundleFile(
+            name=name, media_type="application/zip", size=size, sha256=sha, file=spool
+        )
 
     # ---------- bundles ----------
 
@@ -1168,6 +1368,7 @@ def eval_service(
         settings,
         objects=build_artifact_store(settings.artifacts) if settings.artifacts else None,
         agents=agent_lookup(sessions, anthropic) if anthropic else None,
+        servers=server_lookup(sessions, anthropic) if anthropic else None,
     )
 
 

@@ -20,6 +20,7 @@ from daimon.core.evals.format import (
     Estimate,
     JsonObject,
     JudgeConfig,
+    LabelSettings,
     ModelChoice,
     PrincipalRef,
     Run,
@@ -41,10 +42,16 @@ from daimon.core.evals.scoring.judges import (
     judge,
     plan_calls,
 )
-from daimon.core.evals.scoring.summary import RunSummary, summarize
+from daimon.core.evals.scoring.summary import (
+    RunSummary,
+    contract_report,
+    listed_tools,
+    summarize,
+)
 from daimon.core.evals.service import EvalForbidden, EvalRefused, EvalService, with_transcript
 from daimon.core.evals.spend import add_judge_approval, add_spend
 from daimon.core.spend_gate import AFTER_QUEUE_CHECKS, SpendRequest, spend_gate_in_new_session
+from daimon.core.stores import eval_world
 from daimon.core.stores import evals as store
 from mux.contracts.config import DEFAULT_BACKEND
 from pydantic import BaseModel, ConfigDict, Field
@@ -110,18 +117,21 @@ def _clashes(models: Sequence[ModelChoice], run: Run) -> list[str]:
     ]  # fmt: skip
 
 
-def _code_scores(case: Case, item: RunItem, aliases: Sequence[ToolAlias]) -> list[Score]:
+def _code_scores(
+    case: Case, item: RunItem, aliases: Sequence[ToolAlias], labels: LabelSettings | None
+) -> list[Score]:
     """The item's code checks; none while its transcript blob could not be read."""
     stream = item.transcript
     if stream is not None and stream.events is None and stream.blob is not None:
         return []
-    return check_item(case, item, aliases, at=item.finished_at)
+    return check_item(case, item, aliases, at=item.finished_at, labels=labels)
 
 
 def _new_scores(
     items: Sequence[RunItem],
     cases: Mapping[str, Case],
     aliases: Sequence[ToolAlias],
+    labels: LabelSettings | None,
     known: set[str],
 ) -> list[Score]:
     """Code scores not stored yet. Run in a thread: a pattern may take its whole time limit."""
@@ -129,7 +139,7 @@ def _new_scores(
         score
         for item in items
         if (case := cases.get(item.case.id)) is not None
-        for score in _code_scores(case, item, aliases)
+        for score in _code_scores(case, item, aliases, labels)
         if score.id not in known
     ]  # fmt: skip
 
@@ -178,7 +188,8 @@ class ScoringService:
         ]
         by_case = {c.id: c for c in cases}
         known = {s.id for s in stored}
-        computed = await asyncio.to_thread(_new_scores, items, by_case, aliases, known)
+        labels = suite.defaults.labels if suite and suite.defaults else None
+        computed = await asyncio.to_thread(_new_scores, items, by_case, aliases, labels, known)
         return _Loaded(
             run_row=row, role=role, run=Run.model_validate(row.document), suite=suite,
             items=items, secret=secret, cases=cases,
@@ -192,9 +203,22 @@ class ScoringService:
         if is_blind(found.role):
             raise EvalForbidden("Results stay hidden while you review this run blind.")
         rule = found.suite.defaults.stats if found.suite and found.suite.defaults else None
+        removed = {
+            (c.id, participant) for c in found.cases for t in c.world.targets or ()
+            for participant, persona in t.personas.items() if persona.state == "removed"
+        }  # fmt: skip
+        async with self._sessions() as session:
+            listings = await eval_world.first_listings(
+                session, run_id=found.run_row.id, removed=removed
+            )
+        saved = {t.name: t.tools for t in (found.suite.targets if found.suite else None) or ()}
+        contracts = [
+            contract_report(name, saved.get(name), listed_tools(listing))
+            for name, listing in sorted(listings.items())
+        ]
         return summarize(
             found.run, found.items, found.scores, found.cases, rule=rule,
-            kappa_warn=self._settings.evals.kappa_warn,
+            kappa_warn=self._settings.evals.kappa_warn, contracts=contracts,
         )  # fmt: skip
 
     async def compare(

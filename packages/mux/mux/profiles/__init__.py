@@ -217,6 +217,7 @@ def meters_cache_writes_for(provider: Provider) -> bool:
 
 
 __all__ = [
+    "CLI_PROVIDERS",
     "CONTROL_PLANE_HOSTS",
     "DAIMON_RECORD_PROVIDERS",
     "CONVERSATION_ONLY",
@@ -255,6 +256,8 @@ CONTROL_PLANE_HOSTS: Mapping[Provider, frozenset[str]] = {
     "gemini": frozenset({"generativelanguage.googleapis.com"}),
     "selfhosted": frozenset(),
 }
+#: The provider each model CLI (a CLI eval arm's backend) calls.
+CLI_PROVIDERS: Mapping[str, Provider] = {"claude_code": "anthropic", "codex_cli": "openai"}
 #: Everyday names for a provider beyond its id, display name and model family.
 PROVIDER_ALIASES: Mapping[str, Provider] = {"chatgpt": "openai", "google": "gemini"}
 

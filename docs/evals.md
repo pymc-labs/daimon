@@ -34,6 +34,15 @@ Every call is logged with the effects it would have had, such as a created issue
 Pushes go to a private copy of the repository for that item only. Set the
 simulator with [`DAIMON_EVALS__SIMULATOR_MODEL`](configuration.md#daimon_evals__simulator_model).
 
+## Live targets
+
+A suite can name a live MCP server instead of the fake world: one the workspace's agents already
+connect, with an optional `confirm` argument and `reset` tool. Admins add a login per profile.
+A case maps each participant to a profile, or marks it `removed` to assert that access is
+refused. Calls reach the server as the client made them, logged with their
+JSON-RPC messages, sizes and latency. The server gets an `X-Eval-Item` header to match its own
+traces. See [live targets](eval-runs.md#live-targets).
+
 ## Sandboxes
 
 Each item runs its tools in an enclosed sandbox pod. A gateway in the pod sends

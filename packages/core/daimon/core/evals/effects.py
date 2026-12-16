@@ -174,7 +174,8 @@ def canonical_calls(item: RunItem, aliases: Iterable[ToolAlias] = ()) -> list[Ca
             )
         )
     for seq, call in sorted(world.items()):
-        if seq in claimed:
+        # A live target's handshake and listings are wire traffic, not calls.
+        if seq in claimed or (call.rpc is not None and call.rpc.method != "tools/call"):
             continue
         args = call.request.args if call.request else None
         calls.append(

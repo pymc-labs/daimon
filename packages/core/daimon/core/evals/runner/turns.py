@@ -18,7 +18,6 @@ serves (`runner.openai`), so those run side by side."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import secrets
 import shlex
@@ -51,6 +50,7 @@ from daimon.core.evals.format import Case, Usage
 from daimon.core.evals.runner.gemini import GeminiArms
 from daimon.core.evals.runner.harness import HarnessArms
 from daimon.core.evals.runner.item import TurnRequest
+from daimon.core.evals.runner.locks import environment_lock, release_environment
 from daimon.core.evals.runner.openai import OpenAIArms
 from daimon.core.evals.runner.tools import (
     Caller,
@@ -62,6 +62,7 @@ from daimon.core.evals.runner.tools import (
 )
 from daimon.core.evals.sandbox.ca import EvalCA
 from daimon.core.evals.sandbox.runtime import (
+    Executor,
     PodFile,
     PodHandle,
     PodLimits,
@@ -222,41 +223,6 @@ class CaseContext:
 def principal_id(item_id: uuid.UUID, person: str) -> str:
     """A case person's platform id in one item: no approval, role or state carries over."""
     return f"{item_id.hex[:20]}:{person}"
-
-
-async def environment_lock(
-    engine: AsyncEngine, environment_id: str, cancel: asyncio.Event, poll_s: float = 5.0
-) -> AsyncConnection:
-    """A connection holding the Postgres lock on a shared environment, once no other worker
-    holds it; SandboxError when `cancel` is set first. `release_environment` frees it."""
-    key = f"eval-environment:{environment_id}"
-    while True:
-        conn = await engine.connect()
-        try:
-            held = await conn.scalar(text("select pg_try_advisory_lock(hashtextextended(:k, 0))"),
-                                     {"k": key})  # fmt: skip
-            await conn.commit()
-        except BaseException:
-            await conn.close()
-            raise
-        if held:
-            return conn
-        await conn.close()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(cancel.wait(), poll_s)
-        if cancel.is_set():
-            raise SandboxError("the shared eval environment stayed busy")
-
-
-async def release_environment(conn: AsyncConnection) -> None:
-    try:
-        await conn.execute(text("select pg_advisory_unlock_all()"))
-        await conn.commit()
-    except Exception:
-        # A dropped connection frees its locks.
-        await conn.invalidate()
-    finally:
-        await conn.close()
 
 
 def _engine(deps: TurnDeps) -> AsyncEngine:
@@ -616,26 +582,8 @@ class EvalTurns:
 
     async def _pod(self, request: TurnRequest, executor: Provider,
                    config: Mapping[str, str]) -> PodHandle:  # fmt: skip
-        pods, case = self.pods, request.case
-        world_item = await self.world.item(request.item_id)
-        assert world_item is not None, "the item is running"
-        files = [
-            PodFile(f.path, await self.world.blob(world_item, f.blob.sha256),
-                    int(f.mode, 8) if f.mode else 0o644)
-            for f in case.world.files or [] if f.path.startswith("/workspace/")
-        ]  # fmt: skip
-        spec = PodSpec(
-            item=world_item, image=pods.image, executor=executor, world_url=pods.world_url,
-            world_token=request.world_token, ca=pods.ca, executor_config=config, files=files,
-            env=(case.world.env and case.world.env.vars) or {},
-            control_plane=CONTROL_PLANE_HOSTS[executor], passthrough=pods.passthrough,
-            registries=pods.registries,
-            clock=case.clock.now, limits=pods.limits,
-            shared_environment=pods.environment_id if executor == _SHARED else None,
-        )  # fmt: skip
-        pod = await pods.runtime.start(spec)
-        await wait_ready(pods.runtime, pod)
-        return pod
+        return await start_pod(self.pods, self.world, request, executor, config,
+                               control_plane=CONTROL_PLANE_HOSTS[executor])  # fmt: skip
 
     async def _seed_memory(self, item: _Item) -> None:
         memory = (item.case.agent_context and item.case.agent_context.memory) or []
@@ -717,6 +665,36 @@ class EvalTurns:
         sha = hashlib.sha256(file.content).hexdigest()
         await self.world.keep_blob(item.run_tenant_id, sha, file.mime_type, file.content)
         item.surface.file(file.filename, file.mime_type, sha, len(file.content), OUTPUTS_DIR)
+
+
+async def start_pod(
+    pods: PodSettings, world: FakeWorld, request: TurnRequest, executor: Executor,
+    config: Mapping[str, str], *, control_plane: frozenset[str],
+    targets: frozenset[str] = frozenset(), exec_headers: Mapping[str, str] | None = None,
+    exec_header_hosts: frozenset[str] = frozenset(),
+) -> PodHandle:  # fmt: skip
+    """The item's pod, ready: the case's workspace files and the arm's context profile, the
+    case's environment and clock, and the executor with `config`."""
+    case = request.case
+    world_item = await world.item(request.item_id)
+    assert world_item is not None, "the item is running"
+    files = [
+        PodFile(f.path, await world.blob(world_item, f.blob.sha256),
+                int(f.mode, 8) if f.mode else 0o644)
+        for f in case.world.files or [] if f.path.startswith("/workspace/")
+    ]  # fmt: skip
+    spec = PodSpec(
+        item=world_item, image=pods.image, executor=executor, world_url=pods.world_url,
+        world_token=request.world_token, ca=pods.ca, executor_config=config,
+        files=[*files, *request.files], env=(case.world.env and case.world.env.vars) or {},
+        control_plane=control_plane, passthrough=pods.passthrough, registries=pods.registries,
+        clock=case.clock.now, limits=pods.limits,
+        shared_environment=pods.environment_id if executor == _SHARED else None, targets=targets,
+        exec_headers=exec_headers or {}, exec_header_hosts=exec_header_hosts,
+    )  # fmt: skip
+    pod = await pods.runtime.start(spec)
+    await wait_ready(pods.runtime, pod)
+    return pod
 
 
 def _usage(request: TurnRequest, billed: Callable[[Decimal], Decimal | None]) -> Usage:

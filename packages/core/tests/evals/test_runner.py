@@ -20,7 +20,11 @@ import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types import MessageParam, ToolResultBlockParam
 from daimon.core._models import EvalRun
-from daimon.core.config import McpSettings, SelfhostedBillingSettings, SelfhostedModelPrice
+from daimon.core.config import (
+    McpSettings,
+    SelfhostedBillingSettings,
+    SelfhostedModelPrice,
+)
 from daimon.core.confirmation import ConfirmationPrompt
 from daimon.core.evals import spend
 from daimon.core.evals.access import Subject, WorkspaceRole
@@ -35,22 +39,26 @@ from daimon.core.evals.format import (
     LiveArm,
     Run,
     SuitePin,
+    SuiteTarget,
     TranscriptEvent,
     Usage,
     to_document,
 )
+from daimon.core.evals.runner.cli import (
+    PLACEHOLDER_KEY,
+    CliTurns,
+    parse_claude_code,
+    parse_codex,
+)
 from daimon.core.evals.runner.gemini import GeminiArms
 from daimon.core.evals.runner.harness import HarnessArms
 from daimon.core.evals.runner.item import ItemDeps, TurnRequest, link_world_calls
+from daimon.core.evals.runner.locks import environment_lock, release_environment
 from daimon.core.evals.runner.openai import OpenAIArms
+from daimon.core.evals.runner.probe import ProbeTurns
 from daimon.core.evals.runner.tools import McpService
-from daimon.core.evals.runner.turns import (
-    EvalTurns,
-    PodSettings,
-    environment_lock,
-    release_environment,
-)
-from daimon.core.evals.runner.worker import run_next
+from daimon.core.evals.runner.turns import EvalTurns, PodSettings
+from daimon.core.evals.runner.worker import ArmTurns, run_next
 from daimon.core.evals.runs import RunDraft, RunService
 from daimon.core.evals.sandbox.runtime import CommandResult, PodHandle, PodSpec, SandboxError
 from daimon.core.evals.service import (
@@ -60,12 +68,16 @@ from daimon.core.evals.service import (
     SuiteDraft,
 )
 from daimon.core.evals.world.dispatch import FakeWorld
+from daimon.core.evals.world.relay import TargetRelay
+from daimon.core.github_credentials import encrypt_token
 from daimon.core.host_calls import WAKE_SEED
 from daimon.core.output_delivery import DeliverableFile
+from daimon.core.stores import eval_world, host_call_cards, identity, usage_events
 from daimon.core.stores import evals as store
-from daimon.core.stores import host_call_cards, identity
 from daimon.core.turn.state import ContentBlock, TextBlock, ToolUseBlock, TurnState
+from daimon.testing import eval_target
 from daimon.testing.builders import plain_turn_deps
+from daimon.testing.crypto import make_fernet
 from daimon.testing.eval_world import eval_case
 from daimon.testing.factories import make_ledger_entry, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -965,3 +977,211 @@ async def test_production_port_when_openai_item_runs_then_its_pod_starts_on_conn
     )
     run = await runs.status(alex, run_id)
     assert isinstance(run, Run) and run.status == "done", run.status
+
+
+async def test_probe_arm_when_run_then_calls_reach_the_target_for_free_under_read_only(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("100"))
+    settings = bare_settings()
+    alex = Subject(tenant_id=tenant.id, platform="web", key="alex", role="admin")
+
+    async def servers(tenant_id: uuid.UUID) -> list[str]:
+        return [eval_target.URL]
+
+    evals = EvalService(db_session_factory, settings, servers=servers)
+    probe = [{"target": "records", "tool": "list_records", "as": "u1"},
+             {"target": "records", "tool": "update_record", "args": {"id": "r1", "value": "x"},
+              "as": "u1"}]  # fmt: skip
+    case = eval_case({"targets": [{"name": "records", "personas": {"u1": {"profile": "alex"}}}]},
+                     probe=probe)  # fmt: skip
+    await evals.save_suite(alex, SuiteDraft(id="live", name="Live"), new=True)
+    ref = await evals.put_case(alex, "live", to_document(case))
+    suite = await evals.save_suite(alex, SuiteDraft(
+        id="live", name="Live", cases=[SuiteCasePick(id=ref.id)],
+        targets=[SuiteTarget(name="records", url=eval_target.URL)],
+    ))  # fmt: skip
+    fernet = make_fernet()
+    login = encrypt_token(fernet, "alex-login")
+    await evals.set_target_login(alex, "live", "records", "alex", login)
+    arm = await evals.save_arm(alex, Arm(id="probe", label="Probe", kind="live",
+                                         live=LiveArm(backend="probe", model="none")))  # fmt: skip
+    runs = RunService(db_session_factory, settings, evals)
+    draft = RunDraft(suite=SuitePin(id="live", version=suite.version), arm_ids=[arm.id])
+    assert (await runs.estimate(alex, draft)).expected_usd == 0, "a probe run costs nothing"
+    run = await runs.start(alex, draft, cap_usd=0.01)
+    assert run.safety == "read_only", "runs default to read-only"
+    world = FakeWorld(db_session_factory, None, tmp_path)
+    async with eval_target.serve_http() as transport:
+        relay = TargetRelay(db_session_factory, fernet, transport=transport,
+                            resolve=eval_target.resolve)  # fmt: skip
+        turns = ProbeTurns(relay)
+        item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, probe=turns), world,
+                                       targets=relay, sandbox_rate_usd_per_hour=3600.0))  # fmt: skip
+    assert item and not isinstance(item, bool) and item.status == "done", item
+    ended = await runs.status(alex, run.id)
+    assert isinstance(ended, Run) and ended.spend is None, "a probe has no pod to pay for"
+    calls = [(c.tool, c.origin, c.reason) for c in item.world_calls or []]
+    assert calls == [
+        ("initialize", "live", None),
+        ("notifications/initialized", "live", None),
+        ("tools/list", "live", None),
+        ("list_records", "live", None),
+        ("update_record", "denied", "read_only"),
+    ], calls
+    results = [e.result for e in (item.transcript and item.transcript.events) or []
+               if e.kind == "tool_result"]  # fmt: skip
+    assert [r and r.world_call for r in results] == [4, 5], "tool calls link to the wire log"
+    async with db_session_factory() as session:
+        row = await store.run_by_key(session, tenant_id=alex.tenant_id, key=run.id)
+        assert row is not None
+        listings = await eval_world.first_listings(session, run_id=row.id)
+    assert list(listings) == ["records"], "the run's first listing per target is found"
+
+
+#: Recorded shapes of `claude -p --output-format stream-json --verbose` (pinned version).
+CLAUDE_JSONL = "\n".join(json.dumps(e) for e in [
+    {"type": "system", "subtype": "init", "session_id": "sess-1", "model": DEFAULT_MODEL_ID,
+     "mcp_servers": [{"name": "records", "status": "connected"}]},
+    {"type": "assistant", "session_id": "sess-1", "message": {"id": "msg_1", "content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "mcp__records__list_records", "input": {}}]}},
+    {"type": "user", "session_id": "sess-1", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1",
+         "content": [{"type": "text", "text": "r1: draft"}]}]}},
+    {"type": "assistant", "session_id": "sess-1", "message": {"id": "msg_2", "content": [
+        {"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "ls x"}}]}},
+    {"type": "user", "session_id": "sess-1", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "toolu_2", "content": "ls: x: no such file",
+         "is_error": True}]}},
+    {"type": "assistant", "session_id": "sess-1", "message": {"id": "msg_3", "content": [
+        {"type": "text", "text": "Record r1 is a draft."}]}},
+    {"type": "result", "subtype": "success", "is_error": False, "result": "Record r1 is a draft.",
+     "session_id": "sess-1", "usage": {"input_tokens": 30, "output_tokens": 60},
+     "modelUsage": {DEFAULT_MODEL_ID: {"inputTokens": 30, "outputTokens": 60,
+                                       "cacheReadInputTokens": 4000,
+                                       "cacheCreationInputTokens": 2000, "costUSD": 0.01}}},
+])  # fmt: skip
+#: Recorded shapes of `codex exec --json` (the image's codex).
+CODEX_JSONL = "\n".join(json.dumps(e) for e in [
+    {"type": "thread.started", "thread_id": "thread-1"},
+    {"type": "turn.started"},
+    {"type": "item.completed", "item": {"id": "item_0", "type": "reasoning", "text": "Listing"}},
+    {"type": "item.started", "item": {"id": "item_1", "type": "mcp_tool_call", "server": "records",
+                                      "tool": "list_records", "arguments": {},
+                                      "status": "in_progress"}},
+    {"type": "item.completed", "item": {
+        "id": "item_1", "type": "mcp_tool_call", "server": "records", "tool": "list_records",
+        "arguments": {}, "result": {"content": [{"type": "text", "text": "r1: draft"}],
+                                    "structured_content": None},
+        "error": None, "status": "completed"}},
+    {"type": "item.completed", "item": {
+        "id": "item_2", "type": "command_execution", "command": "bash -lc 'cat notes.txt'",
+        "aggregated_output": "", "exit_code": 1, "status": "failed"}},
+    {"type": "item.completed", "item": {"id": "item_3", "type": "agent_message",
+                                        "text": "Record r1 is a draft."}},
+    {"type": "turn.completed", "usage": {"input_tokens": 5000, "cached_input_tokens": 4000,
+                                         "output_tokens": 70}},
+])  # fmt: skip
+
+
+def _calls(state: TurnState) -> list[tuple[str, str | None, str, bool]]:
+    return [(b.name, b.mcp_server_name, b.status, b.is_error) for b in state.content
+            if isinstance(b, ToolUseBlock)]  # fmt: skip
+
+
+def test_cli_claude_code_jsonl_when_parsed_then_tools_session_and_usage_by_model() -> None:
+    turn = parse_claude_code(CLAUDE_JSONL, "unused")
+    assert turn.error is None and turn.session == "sess-1", "a finished turn and its session"
+    assert _calls(turn.state) == [
+        ("list_records", "records", "complete", False),
+        ("Bash", None, "failed", True),
+    ], "mcp and builtin tools"
+    assert turn.state.content[-1] == TextBlock("text", "Record r1 is a draft."), "the reply"
+    (use,) = turn.usage
+    assert (use.model, use.input_tokens, use.cache_read_tokens, use.cache_write_tokens) == (
+        DEFAULT_MODEL_ID, 30, 4000, 2000), "usage by the model that used it"  # fmt: skip
+    assert parse_claude_code(CLAUDE_JSONL.rsplit("\n", 1)[0], "m").error, "no result: failed"
+
+
+def test_cli_codex_jsonl_when_parsed_then_tools_thread_and_uncached_usage() -> None:
+    turn = parse_codex(CODEX_JSONL, "codex-model")
+    assert turn.error is None and turn.session == "thread-1", "a finished turn and its thread"
+    assert _calls(turn.state) == [
+        ("list_records", "records", "complete", False),
+        ("shell", None, "failed", True),
+    ], "mcp and shell calls"
+    (use,) = turn.usage
+    assert (use.model, use.input_tokens, use.cache_read_tokens) == ("codex-model", 1000, 4000)
+    failed = parse_codex('{"type":"turn.failed","error":{"message":"quota"}}', "m")
+    assert failed.error == "quota", "a failed turn names its error"
+
+
+async def test_cli_arm_when_item_runs_then_pod_turn_transcript_and_metered_usage(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    live = LiveArm(backend="claude_code", model=DEFAULT_MODEL_ID)
+    await _start(db_session, db_session_factory, repeats=1, live=live)
+    posted: list[JsonObject] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"].startswith("Bearer "), "the item's token"
+        posted.append(json.loads(request.content))
+        return httpx.Response(200, json={"exit_code": 0, "stdout": CLAUDE_JSONL})
+
+    world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods(address="10.0.0.5")
+    settings = PodSettings(runtime=pods, image="cli@sha256:0", ca=fixture_ca(),
+                           world_url="http://world", environment_id="unused")  # fmt: skip
+    turns = CliTurns(db_session_factory, world, settings, {"ANTHROPIC_API_KEY": "sk", "CODEX_API_KEY": "other"},
+                     client=lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)))  # fmt: skip
+    item = await run_next(ItemDeps(db_session_factory, ArmTurns(turns, cli=turns), world))
+    assert item and not isinstance(item, bool) and item.status == "done", item
+    (spec,) = pods.started
+    assert (spec.executor, spec.control_plane) == ("cli", frozenset({"api.anthropic.com"}))
+    assert spec.executor_config["ANTHROPIC_API_KEY"] == PLACEHOLDER_KEY, "no key in the CLI's env"
+    assert "CODEX_API_KEY" not in spec.executor_config, "only the arm's own provider"
+    assert spec.exec_headers == {"x-api-key": "sk"}, "the gateway sets the arm's own key"
+    assert spec.exec_header_hosts == frozenset({"api.anthropic.com"}), "only on its own hosts"
+    assert pods.stopped == ["pod-1"] and posted[0]["session"] is None, "one fresh session"
+    tools = [(e.tool.name, e.tool.server) for e in (item.transcript and item.transcript.events)
+             or [] if e.tool]  # fmt: skip
+    assert tools == [("list_records", "records"), ("Bash", None)], tools
+    async with db_session_factory() as session:
+        billed = await usage_events.cost_for_session(
+            session, tenant_id=await eval_tenant(db_session_factory),
+            session_id=f"eval-cli:{spec.item.id}",
+        )  # fmt: skip
+    assert item.usage and item.usage.cache_write_tokens == 2000, "the CLI's tokens are the item's"
+    assert billed > 0 and item.usage.cost_usd == pytest.approx(billed), "metered once, same cost"
+
+
+async def test_cli_arm_when_stopped_mid_turn_then_its_output_so_far_is_metered(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    live = LiveArm(backend="claude_code", model=DEFAULT_MODEL_ID)
+    await _start(db_session, db_session_factory, repeats=1, live=live)
+    so_far = json.dumps({"type": "assistant", "message": {
+        "id": "msg_1", "model": DEFAULT_MODEL_ID, "content": [{"type": "text", "text": "x"}],
+        "usage": {"input_tokens": 1000, "output_tokens": 50}}})  # fmt: skip
+    paths: list[str] = []
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/turn":
+            await asyncio.Event().wait()  # the CLI runs on until it is stopped
+        return httpx.Response(200, json={"stdout": so_far})
+
+    world, pods = FakeWorld(db_session_factory, None, tmp_path), FakePods(address="10.0.0.5")
+    settings = PodSettings(runtime=pods, image="cli@sha256:0", ca=fixture_ca(),
+                           world_url="http://world", environment_id="unused")  # fmt: skip
+    turns = CliTurns(db_session_factory, world, settings, {"ANTHROPIC_API_KEY": "sk"},
+                     client=lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+                     poll_s=0.01)  # fmt: skip
+    deps = ItemDeps(db_session_factory, ArmTurns(turns, cli=turns), world, poll_s=0.2,
+                    time_limit=timedelta(0))  # fmt: skip
+    item = await run_next(deps)
+    assert item and not isinstance(item, bool) and item.error, item
+    assert item.error.kind == "timeout" and paths[-1] == "/stop", "the time limit stops the CLI"
+    assert "/partial" in paths, "the cap watcher sees the running turn's spend"
+    assert item.usage and item.usage.input_tokens == 1000, "what it used so far is the item's"
+    assert item.usage.cost_usd and item.usage.cost_usd > 0, "and metered"

@@ -30,7 +30,7 @@ from daimon.core.evals.format import (
     case_hash,
     sha256_hex,
 )
-from daimon.core.evals.scoring.checks import regex_problems
+from daimon.core.evals.scoring.checks import pattern_problem, regex_problems
 from jsonschema import Draft202012Validator, FormatChecker
 from pydantic import JsonValue
 
@@ -100,7 +100,51 @@ def case_problems(
         for m in messages
         if m.author not in authors
     ]
+    return problems + _target_problems(case, where)
+
+
+def _target_problems(case: Case, where: str) -> list[str]:
+    """A case's live targets map only its participants and always its requester; its probe
+    calls name a mapped target and persona."""
+    targets = {t.name: t for t in case.world.targets or ()}
+    people = {p.id for p in case.surface.participants}
+    requester = next((p.id for p in case.surface.participants if p.is_requester), None)
+    problems = _duplicates(where, "target", [t.name for t in case.world.targets or ()])
+    for target in targets.values():
+        problems += [f"{where}: target {target.name} maps {p}, who is not a participant"
+                     for p in target.personas if p not in people]  # fmt: skip
+        if requester is not None and requester not in target.personas:
+            problems.append(f"{where}: target {target.name} does not map the requester")
+    for call in case.probe or ():
+        if call.as_ not in (targets[call.target].personas if call.target in targets else {}):
+            problems.append(f"{where}: probe call {call.tool} as {call.as_} on {call.target} "
+                            "is not mapped by the case's targets")  # fmt: skip
     return problems
+
+
+def suite_problems(suite: Suite, cases: Iterable[Case], where: str = "suite") -> list[str]:
+    """Targets and context profiles are declared once; the cases' targets are declared."""
+    declared = [t.name for t in suite.targets or ()]
+    problems = _duplicates(where, "target", declared)
+    problems += _duplicates(where, "context profile", [p.id for p in suite.context_profiles or ()])
+    rules = suite.defaults.labels if suite.defaults else None
+    patterns = [*(rules.commands_deny or ()), *(rules.commands_allow or ()),
+                *(r.text for r in rules.custom or () if r.text)] if rules else []  # fmt: skip
+    problems += [f"{where}: label pattern {p!r} {why}" for p in patterns
+                 if (why := pattern_problem(p))]  # fmt: skip
+    used = {t.name for c in cases for t in c.world.targets or ()}
+    return problems + [f"{where}: target {n} is not declared in the suite"
+                       for n in sorted(used - set(declared))]  # fmt: skip
+
+
+def target_profiles(suite: Suite, cases: Iterable[Case]) -> dict[str, list[str]]:
+    """The login profiles each suite target needs: its cases' personas and its reset's."""
+    needed: dict[str, set[str]] = {
+        t.name: {t.reset.as_} if t.reset else set() for t in suite.targets or ()
+    }
+    for mapped in (t for c in cases for t in c.world.targets or ()):
+        needed.setdefault(mapped.name, set()).update(p.profile for p in mapped.personas.values())
+    return {name: sorted(profiles) for name, profiles in needed.items()}
 
 
 def case_warnings(case: Case, where: str) -> list[str]:
@@ -329,6 +373,7 @@ def _check_suite(
     report.problems += [
         f"{cases_path}: case {i} is not pinned by the suite" for i, _, _ in sorted(have - pins)
     ]
+    report.problems += suite_problems(suite, by_id.values(), path)
     return LoadedSuite(document, cases)
 
 

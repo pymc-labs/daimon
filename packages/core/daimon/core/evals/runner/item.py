@@ -39,8 +39,10 @@ from daimon.core.evals.format import (
     to_document,
 )
 from daimon.core.evals.history import turn_text
+from daimon.core.evals.sandbox.runtime import PodFile
 from daimon.core.evals.scoring.checks import check_item
 from daimon.core.evals.world.dispatch import FakeWorld, issue_world_token
+from daimon.core.evals.world.relay import TargetError, TargetRelay
 from daimon.core.evals.world.simulator import ModelSimulator
 from daimon.core.host_calls import WAKE_SEED
 from daimon.core.stores import eval_runs, eval_world, usage_events
@@ -70,7 +72,9 @@ class ItemMeter:
     started_at: datetime | None = None
     """When the item's clock started (its time limit and sandbox cost run from here); the
     port clears it while the item waits for the shared environment and sets it when the pod
-    starts."""
+    starts, and so does the runner while the item waits for a target's reset."""
+    sandboxed: bool = True
+    """The item runs in a pod, which costs sandbox time; a probe arm's runs in none."""
 
     def add(self, usage: Usage) -> None:
         self.unpriced |= _unpriced(usage)
@@ -109,6 +113,10 @@ class TurnRequest:
     surface: EvalSurfaceLifecycle
     cancel: asyncio.Event
     meter: ItemMeter
+    files: tuple[PodFile, ...] = ()
+    """The arm's context profile, placed under `/workspace` (CLI arms)."""
+    time_left: timedelta | None = None
+    """The item's time left when the turn starts; its watcher stops it there."""
 
 
 class TurnPort(Protocol):
@@ -134,6 +142,8 @@ class ItemDeps:
     """Turns an item may take: its first, the script's follow-ups and approved calls' wakes."""
     time_limit: timedelta = timedelta(minutes=30)
     markup: Decimal = Decimal("1")
+    targets: TargetRelay | None = None
+    """Relays target cases' MCP calls to live servers; none: such cases fail."""
 
 
 @dataclass
@@ -341,7 +351,7 @@ def to_document_value(value: dict[str, object]) -> JsonObject:
 
 def _sandbox_usd(deps: ItemDeps, running: _Running, now: datetime) -> float:
     started = running.meter.started_at
-    if started is None:
+    if started is None or not running.meter.sandboxed:
         return 0.0
     hours = (now - started).total_seconds() / 3600
     return hours * deps.sandbox_rate_usd_per_hour
@@ -461,6 +471,15 @@ async def _load(deps: ItemDeps, item: store.ItemRow, run: Run) -> _Loaded:
     return _Loaded(run_row, suite_doc, Case.model_validate(revision.document), arm, token)
 
 
+def _context_files(suite: Suite, arm: Arm) -> tuple[PodFile, ...]:
+    wanted = arm.live.context_profile if arm.live else None
+    profile = next((p for p in suite.context_profiles or () if p.id == wanted), None)
+    return tuple(
+        PodFile(f"/workspace/{f.path.lstrip('/')}", f.content.encode(), f.mode)
+        for f in (profile.files if profile else ())
+    )
+
+
 async def run_item(deps: ItemDeps, item: store.ItemRow) -> RunItem | None:
     """Run one claimed item; its stored result, or None when the cap or the run stopped it
     (or its result could not be stored, and it ended in error)."""
@@ -491,6 +510,7 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
         await _fail(deps, running, ItemError(kind="other", message=type(exc).__name__))
         return None
     case, arm, cancel = loaded.case, loaded.arm, running.cancel
+    running.meter.sandboxed = arm.live is None or arm.live.backend != "probe"
     chat = ChatLog()
     reply = deps.requester
     script = ScriptPlayer(
@@ -500,7 +520,18 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
     surface = EvalSurfaceLifecycle(chat, script)
     transcript: list[TranscriptEvent] = []
     error: ItemError | None = None
+    files: tuple[PodFile, ...] = ()
     try:
+        pinned = Suite.model_validate(loaded.suite_doc)
+        files = _context_files(pinned, arm)
+        if case.world.targets:
+            if deps.targets is None:
+                raise TargetError("this worker relays to no live targets")
+            # Waiting for another item's turn at a target's reset is not this item's time.
+            running.meter.started_at = None
+            await deps.targets.open(item.id, item.tenant_id, loaded.run_row.suite_id, pinned,
+                                    case, run.safety or "read_only", cancel)  # fmt: skip
+            running.meter.started_at = deps.clock()
         for message in case.turn.messages:
             chat.add("message", message.author, message_id=message.id, text=message.text,
                      format=message.format)  # fmt: skip
@@ -513,7 +544,9 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
             await deps.turns.turn(TurnRequest(
                 item_id=item.id, tenant_id=item.tenant_id, case=case, arm=arm, text=text,
                 follow_up=follow_up, world_token=loaded.token, surface=surface, cancel=cancel,
-                meter=running.meter,
+                meter=running.meter, files=files,
+                time_left=deps.time_limit - (deps.clock() - (running.meter.started_at
+                                                             or deps.clock())),
             ))  # fmt: skip
             _transcript(transcript, turn, text, surface)
             await surface.end_turn()
@@ -544,12 +577,15 @@ async def _run(deps: ItemDeps, item: store.ItemRow, run: Run, running: _Running)
     finally:
         cancel.set()
         running.meter.settle()
-    try:
-        await deps.turns.close(item.id)
-    # The pod may still run: the item fails, and the port keeps what it shares closed.
-    except Exception as exc:
-        log.warning("eval_item.close_failed", item_id=str(item.id), exc_info=True)
-        error = error or ItemError(kind="sandbox", message=type(exc).__name__)
+        try:
+            await deps.turns.close(item.id)
+        # The pod may still run: the item fails, and the port keeps what it shares closed.
+        except Exception as exc:
+            log.warning("eval_item.close_failed", item_id=str(item.id), exc_info=True)
+            error = error or ItemError(kind="sandbox", message=type(exc).__name__)
+        finally:
+            if deps.targets is not None:
+                await deps.targets.close(item.id)
     error = running.error or error
     try:
         suite = Suite.model_validate(loaded.suite_doc)
@@ -618,7 +654,10 @@ async def _finish(
                                denied_calls=sum(c.origin == "denied" for c in world_calls)),
     })  # fmt: skip
     world = {(o.service, o.resource_key): o.data for o in overlay}
-    scores = check_item(case, result, suite.tool_aliases or [], world=world, at=finished_at)
+    labels = suite.defaults.labels if suite.defaults else None
+    scores = check_item(
+        case, result, suite.tool_aliases or [], world=world, at=finished_at, labels=labels
+    )
     async with deps.sessions.begin() as session:
         saved = await eval_runs.save_item(session, item_id=item.id, document=to_document(result),
                                           attempt=item.attempts)  # fmt: skip

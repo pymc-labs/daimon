@@ -249,10 +249,18 @@ def test_blind_item_view_when_world_calls_and_content_carry_arm_signals_then_the
         "response": {"latency_ms": 731, "content": [block],
                      "http": {"status": 200, "headers": {"server": "arm-edge-9"}}},
     }  # fmt: skip
-    item = _item("cand-live", transcript={"events": events}, world_calls=[call])
+    hello = {"seq": 2, "surface": "mcp", "server": "records", "tool": "initialize",
+             "origin": "live", "request": {"args": {"clientInfo": {"name": "arm-cli"}}},
+             "rpc": {"method": "initialize"}}  # fmt: skip
+    used = {"seq": 3, "surface": "mcp", "server": "records", "tool": "list_records",
+            "origin": "live", "request": {"args": {}}, "rpc": {"method": "tools/call"}}  # fmt: skip
+    item = _item("cand-live", transcript={"events": events}, world_calls=[call, hello, used])
     view = blind_item_view(item, item_id="r~items~x", label="Arm 1", names=set())
     text = json.dumps(view)
+    assert "list_records" in text, "a live target's tool calls stay"
     for word in (
+        "arm-cli",
+        "initialize",
         "731",
         "latency",
         "req-live-1",
@@ -292,12 +300,12 @@ def test_judge_panel_when_unset_or_sharing_an_arm_provider_then_it_is_refused() 
 
 
 def test_code_scores_when_item_is_recorded_then_checks_are_computed() -> None:
-    scores = _code_scores(_CASE, _item("baseline-a"), [])
+    scores = _code_scores(_CASE, _item("baseline-a"), [], None)
     assert scores and all(s.grader.kind == "code" for s in scores)
     assert any(s.value.pass_ is True for s in scores), "the reply check passes"
     blob = BlobRef(sha256="0" * 64, size=1, media_type="application/x-ndjson")
     unread = _item("baseline-a", transcript={"blob": blob.model_dump()})
-    assert _code_scores(_CASE, unread, []) == [], "no verdict on a transcript not read"
+    assert _code_scores(_CASE, unread, [], None) == [], "no verdict on a transcript not read"
 
 
 class _Client:

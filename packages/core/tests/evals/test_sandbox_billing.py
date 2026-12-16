@@ -33,7 +33,7 @@ def test_estimate_when_markup_is_two_then_sandbox_is_unchanged_and_agent_doubles
 
 
 def test_sandbox_usd_when_markup_is_two_then_the_hours_cost_the_rate() -> None:
-    running = SimpleNamespace(meter=SimpleNamespace(started_at=_AT))
+    running = SimpleNamespace(meter=SimpleNamespace(started_at=_AT, sandboxed=True))
     deps = ItemDeps(
         cast(Any, None), cast(Any, None), cast(Any, None),
         sandbox_rate_usd_per_hour=3.0, markup=Decimal("2"),

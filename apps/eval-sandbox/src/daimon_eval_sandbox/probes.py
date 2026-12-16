@@ -40,6 +40,7 @@ NETWORK: Final[dict[str, list[str]]] = {
 }
 EXECUTORS: Final[dict[str, list[str]]] = {
     "codex": ["codex", "--version"],
+    "claude": ["claude", "--version"],
     "gemini-api": ["gemini-api", "version"],
     "anthropic": ["/opt/venv/bin/python", "-c", "import mux.drivers.anthropic.environment_worker"],
     "harness": ["/opt/venv/bin/python", "-c", "import daimon_harness"],
@@ -118,6 +119,9 @@ def isolation() -> dict[str, Verdict]:
         verdicts[f"{binary} unreadable"] = _verdict(
             not os.access(str(shutil.which(binary)), os.R_OK)
         )
+    # Claude Code reads its own binary, so only the executor's group may (the `cli` image).
+    if claude := shutil.which("claude"):
+        verdicts["claude closed to the agent"] = _verdict(os.stat(claude).st_mode & 0o007 == 0)
     return verdicts
 
 

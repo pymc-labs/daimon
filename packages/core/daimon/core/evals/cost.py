@@ -25,6 +25,8 @@ SIMULATED_CALLS: Final[Mapping[str, float]] = {
 }  # fmt: skip
 """Simulated world calls per item by case fidelity: more for less recorded."""
 CAP_MARGIN: Final = 1.2
+PROBE: Final = "probe"
+"""The arm backend that makes scripted calls: no model, no pod, no cost."""
 RUNNER_CATEGORIES: Final = ("agent", "simulator", "sandbox")
 """What a run's own cap covers; judging is approved on its own."""
 
@@ -41,6 +43,8 @@ def call_usd(model: str | None, tokens: tuple[int, int]) -> float:
 
 def priced(live: LiveArm) -> bool:
     """Whether Daimon knows the arm's model's price, so a cap can hold its spend."""
+    if live.backend == PROBE:
+        return True
     if live.backend == "harness":
         return ("selfhosted", live.model) in selfhosted_prices(load_billing_settings().selfhosted)
     try:
@@ -76,6 +80,7 @@ def estimate_run(
     arm id, what earlier items of the same arm config cost on these cases, before markup.
     Sandbox time is billed at `sandbox_rate_usd_per_hour`, without markup."""
     live = [a for a in arms if a.kind == "live" and a.live is not None]
+    costly = [a for a in live if a.live and a.live.backend != PROBE]
     per_arm = len(cases) * repeats
     lines: list[tuple[EstimateLine, float, float]] = []
 
@@ -88,7 +93,8 @@ def estimate_run(
         assert arm.live is not None
         known = prior.get(arm.id) or []
         basis = "prior_runs" if known else "default"
-        low, mid, high = _bounds(known or [call_usd(arm.live.model, AGENT_TOKENS)], per_arm)
+        guess = 0.0 if arm.live.backend == PROBE else call_usd(arm.live.model, AGENT_TOKENS)
+        low, mid, high = _bounds(known or [guess], per_arm)
         add(EstimateLine(category="agent", arm_id=arm.id, model=arm.live.model, items=per_arm,
                          expected_usd=mid, basis=basis), low, high)  # fmt: skip
     sim_calls = sum(
@@ -96,10 +102,10 @@ def estimate_run(
         for c in cases
         if c.world.simulator is None or c.world.simulator.enabled
     )
-    if live and sim_calls:
+    if costly and sim_calls:
         each = call_usd(simulator_model, SIMULATOR_TOKENS)
-        mid = sim_calls * repeats * len(live) * each
-        add(EstimateLine(category="simulator", model=simulator_model, items=per_arm * len(live),
+        mid = sim_calls * repeats * len(costly) * each
+        add(EstimateLine(category="simulator", model=simulator_model, items=per_arm * len(costly),
                          expected_usd=mid, basis="default"), mid / 2, mid * 2)  # fmt: skip
     pairs = len(live) * (len(live) - 1) // 2
     for judge in judges:
@@ -109,9 +115,9 @@ def estimate_run(
             mid = calls * call_usd(model.model, JUDGE_TOKENS)
             add(EstimateLine(category="judge", model=model.model, items=calls, expected_usd=mid,
                              basis="default"), mid / 2, mid * 2)  # fmt: skip
-    if live and sandbox_rate_usd_per_hour:
-        mid = per_arm * len(live) * ITEM_MINUTES / 60 * sandbox_rate_usd_per_hour
-        add(EstimateLine(category="sandbox", items=per_arm * len(live), expected_usd=mid,
+    if costly and sandbox_rate_usd_per_hour:
+        mid = per_arm * len(costly) * ITEM_MINUTES / 60 * sandbox_rate_usd_per_hour
+        add(EstimateLine(category="sandbox", items=per_arm * len(costly), expected_usd=mid,
                          basis="default"), mid / 2, mid * 2, 1.0)  # fmt: skip
     return Estimate(
         low_usd=round(sum(low for _, low, _ in lines), 6),
@@ -123,8 +129,9 @@ def estimate_run(
 
 
 def default_cap(estimate: Estimate) -> float:
-    """The cap an approver is offered: the high estimate plus 20%."""
-    return round(estimate.high_usd * CAP_MARGIN, 2)
+    """The cap an approver is offered: the high estimate plus 20% (a cent for a free run,
+    since a run needs a cap)."""
+    return max(round(estimate.high_usd * CAP_MARGIN, 2), 0.01)
 
 
 def item_usd(estimate: Estimate, arm_id: str) -> float:

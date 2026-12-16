@@ -228,11 +228,17 @@ def real_ref(item: RunItem, anchor: Anchor) -> Anchor:
     )
 
 
+def _shown_calls(item: RunItem) -> list[WorldCall]:
+    """The world calls a blind reader sees: not a live target's protocol messages, whose
+    client info and capabilities name the arm."""
+    return [w for w in item.world_calls or [] if w.rpc is None or w.rpc.method == "tools/call"]
+
+
 def _content_blocks(item: RunItem) -> Iterator[ContentBlock]:
     """Every content block of an item, in the order a blind view numbers them."""
     for e in item.transcript.events or [] if item.transcript else []:
         yield from (e.result.content or []) if e.result else []
-    for w in item.world_calls or []:
+    for w in _shown_calls(item):
         yield from (w.response.content or []) if w.response else []
 
 
@@ -350,13 +356,13 @@ def blind_item_view(item: RunItem, *, item_id: str, label: str, names: Iterable[
     """An item as a blind reader sees it, rebuilt from an allowlist: what the agent said and
     did under `label` and an opaque id. No usage, model, error, enclosure, case revision,
     stored transcript blob, content hash or uri, path, platform payload, absolute time, latency,
-    http header, repeat index or world origin; message, call and output ids by place; no
-    model names or reactions."""
+    http header, repeat index, world origin or target protocol message; message, call and
+    output ids by place; no model names or reactions."""
     refs = blind_refs(item)
     numbers = count(1)
     events = item.transcript.events if item.transcript else None
     shown_events = [_event(e, refs["tool_call"], numbers, item_id) for e in events or []]
-    shown_calls = [_world_call(w, numbers, item_id) for w in item.world_calls or []]
+    shown_calls = [_world_call(w, numbers, item_id) for w in _shown_calls(item)]
     blind = RunItem(
         id=item_id, run_id="run", case=ItemCaseRef(id=item.case.id, revision=0, hash=""),
         arm_id=label, repeat=0, status="done",

@@ -13,6 +13,7 @@ import signal
 import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated
 
@@ -31,11 +32,13 @@ from daimon.core.evals.chat.cards import listen_cards
 from daimon.core.evals.chat.forms import CredentialPresses
 from daimon.core.evals.cost import default_cap
 from daimon.core.evals.eval_tenant import eval_tenant
-from daimon.core.evals.format import Arm, JsonObject, to_document
+from daimon.core.evals.format import Arm, JsonObject, Safety, to_document
 from daimon.core.evals.review import ReviewService, ScoreDraft
+from daimon.core.evals.runner.cli import CliTurns
 from daimon.core.evals.runner.item import ItemDeps
+from daimon.core.evals.runner.probe import ProbeTurns
 from daimon.core.evals.runner.turns import EvalTurns, PodSettings
-from daimon.core.evals.runner.worker import work
+from daimon.core.evals.runner.worker import ArmTurns, work
 from daimon.core.evals.runs import RunDraft, RunService
 from daimon.core.evals.sandbox import configured_ca, sandbox_runtime
 from daimon.core.evals.sandbox.runtime import registries
@@ -52,8 +55,10 @@ from daimon.core.evals.service import (
 from daimon.core.evals.validate import InvalidDocument, validate_bundle
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.evals.world.http_app import create_world_app
+from daimon.core.evals.world.relay import TargetRelay
 from daimon.core.evals.world.simulator import ModelSimulator
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.github_credentials import build_multifernet
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.deps import build_turn_deps
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -276,12 +281,18 @@ def runs_start(
     draft: Path,
     cap: Annotated[float | None, _CAP] = None,
     yes: Annotated[bool, typer.Option("--yes", help="Start without asking; needs --cap.")] = False,
+    safety: Annotated[
+        Safety | None,
+        typer.Option("--safety", help="read_only (default) or draft_then_cancel for live targets."),
+    ] = None,
 ) -> None:
     """Estimate a run, then start it with a spending cap: --cap, or the estimate's high end
     with a margin."""
     if yes and cap is None:
         raise typer.BadParameter("--yes needs --cap.")
     body = _draft(draft)
+    if safety is not None:
+        body = body.model_copy(update={"safety": safety})
 
     async def work(runs: RunService, actor: Subject) -> object:
         limit = cap
@@ -306,6 +317,32 @@ def runs_show(ctx: typer.Context, run_id: str) -> None:
 def runs_cancel(ctx: typer.Context, run_id: str) -> None:
     """Stop a run: no more items start, and running ones are interrupted."""
     _serve(ctx, _runs, lambda s, a: s.cancel(a, run_id))
+
+
+@runs_app.command("summary")
+def runs_summary(ctx: typer.Context, run_id: str) -> None:
+    """Show a run's results per arm: pass rates, latency, failure labels and the contract check."""
+    _serve(ctx, _scoring, lambda s, a: s.summary(a, run_id))
+
+
+@runs_app.command("blind-export")
+def runs_blind_export(
+    ctx: typer.Context,
+    run_id: str,
+    out: Annotated[Path, typer.Option("--out", help="Where to write the blind items.")],
+    key: Annotated[Path, typer.Option("--key", help="Where to write the key, kept apart.")],
+) -> None:
+    """Export a run's items without arm or model names, and the key that names them."""
+
+    async def work(s: EvalService, a: Subject) -> JsonObject:
+        bundle = await s.blind_export(a, run_id)
+        with out.open("wb") as target:
+            async for chunk in bundle.chunks():
+                target.write(chunk)
+        key.write_text(json.dumps(to_document(await s.blind_key(a, run_id)), indent=2))
+        return {"name": bundle.name, "size": bundle.size, "sha256": bundle.sha256}
+
+    _run(ctx, work)
 
 
 @runs_app.command("compare")
@@ -477,11 +514,20 @@ async def _work(reap_every_s: float) -> None:
                                deployment_default=rt.deployment_default,
                                resolver_cache=rt.resolver_cache)  # fmt: skip
         turns = EvalTurns(deps, world, pods)
+        keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
+        # Logins are encrypted: without keys there are none, so no target can run.
+        relay = TargetRelay(rt.sessionmaker, build_multifernet(keys)) if keys else None
         rate = float(evals.sandbox_rate_usd_per_hour)
         presses = CredentialPresses(rt.sessionmaker)
-        items = ItemDeps(rt.sessionmaker, turns, world, sandbox_rate_usd_per_hour=rate,
-                         presses=presses, requester=simulator, markup=markup)  # fmt: skip
-        app, port = create_world_app(world), evals.world_port
+        cli = CliTurns(
+            rt.sessionmaker, world, replace(pods, image=evals.cli_image),
+            {k: v.get_secret_value() for k, v in evals.cli_config.items()}, markup,
+        ) if evals.cli_image else None  # fmt: skip
+        arms = ArmTurns(turns, probe=relay and ProbeTurns(relay), cli=cli)
+        items = ItemDeps(rt.sessionmaker, arms, world,
+                         sandbox_rate_usd_per_hour=rate, presses=presses, requester=simulator,
+                         markup=markup, targets=relay)  # fmt: skip
+        app, port = create_world_app(world, relay), evals.world_port
         server = uvicorn.Server(uvicorn.Config(app, host=evals.world_host, port=port,
                                                log_level="warning"))  # fmt: skip
         stop = asyncio.Event()

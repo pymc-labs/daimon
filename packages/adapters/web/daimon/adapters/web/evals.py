@@ -28,6 +28,7 @@ from daimon.core.evals.scoring.client import MuxJudgeClient
 from daimon.core.evals.scoring.service import JudgeOutcome, JudgeRequest, ScoringService
 from daimon.core.evals.scoring.summary import RunSummary
 from daimon.core.evals.service import (
+    BlindKey,
     CaseCheck,
     CaseRef,
     CaseSummary,
@@ -40,13 +41,22 @@ from daimon.core.evals.service import (
     RunItemSummary,
     SuiteDraft,
     SuiteSummary,
+    TargetLogin,
     eval_service,
 )
+from daimon.core.github_credentials import encrypt_token
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.web_identity import WebPrincipal
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
+
+
+class LoginBody(BaseModel):
+    """A target login; one of only spaces is refused, not stored empty."""
+
+    token: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
+
 
 Caller = Annotated[WebCaller, Depends(requires("evals.use"))]
 
@@ -135,6 +145,25 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
     ) -> None:
         await _call(service.share(await subject(caller), suite_id, shares))
 
+    @router.get("/suites/{suite_id}/logins")
+    async def target_logins(caller: Caller, suite_id: str) -> list[TargetLogin]:  # pyright: ignore[reportUnusedFunction]
+        return await _call(service.target_logins(await subject(caller), suite_id))
+
+    @router.put("/suites/{suite_id}/targets/{target}/logins/{profile}", status_code=204)
+    async def set_target_login(  # pyright: ignore[reportUnusedFunction]
+        caller: Caller, suite_id: str, target: str, profile: str, body: LoginBody
+    ) -> None:
+        encrypted = encrypt_token(runtime.fernet, body.token)
+        actor = await subject(caller)
+        await _call(service.set_target_login(actor, suite_id, target, profile, encrypted))
+
+    @router.delete("/suites/{suite_id}/targets/{target}/logins/{profile}", status_code=204)
+    async def remove_target_login(  # pyright: ignore[reportUnusedFunction]
+        caller: Caller, suite_id: str, target: str, profile: str
+    ) -> None:
+        actor = await subject(caller)
+        await _call(service.set_target_login(actor, suite_id, target, profile, None))
+
     @router.get("/suites/{suite_id}/cases")
     async def list_cases(  # pyright: ignore[reportUnusedFunction]
         caller: Caller, suite_id: str, version: int | None = None
@@ -202,6 +231,20 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
     @router.get("/runs/{run_id}/summary")
     async def run_summary(caller: Caller, run_id: str) -> RunSummary:  # pyright: ignore[reportUnusedFunction]
         return await _call(scoring.summary(await subject(caller), run_id))
+
+    @router.get("/runs/{run_id}/blind-export")
+    async def run_blind_export(caller: Caller, run_id: str) -> StreamingResponse:  # pyright: ignore[reportUnusedFunction]
+        bundle = await _call(service.blind_export(await subject(caller), run_id))
+        headers = {
+            "Content-Disposition": f'attachment; filename="{bundle.name}"',
+            "Content-Length": str(bundle.size),
+            "X-Content-Type-Options": "nosniff",
+        }
+        return StreamingResponse(bundle.chunks(), media_type=bundle.media_type, headers=headers)
+
+    @router.get("/runs/{run_id}/blind-key")
+    async def run_blind_key(caller: Caller, run_id: str) -> BlindKey:  # pyright: ignore[reportUnusedFunction]
+        return await _call(service.blind_key(await subject(caller), run_id))
 
     @router.get("/runs/{run_id}/compare")
     async def run_compare(  # pyright: ignore[reportUnusedFunction]
