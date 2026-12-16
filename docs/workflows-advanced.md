@@ -183,7 +183,7 @@ call it. Its `retention_days` keeps finished runs for fewer days than the deploy
 least 1. A seal needs an admin's approval.
 
 `daimon workflows show-run <run> --tenant <id> --outputs` prints each step's input and output
-as JSON, as the web view shows them to the reader.
+as JSON.
 
 ## Board and calendar
 
