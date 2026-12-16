@@ -282,6 +282,12 @@ EXEMPT: dict[str, str] = {
     "POST /api/evals/suites": ("eval data of the workspace: no channel and no agent"),
     "PATCH /api/evals/suites/{suite_id}": ("as POST /api/evals/suites"),
     "PUT /api/evals/suites/{suite_id}/shares": ("as POST /api/evals/suites"),
+    "PUT /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": (
+        "as POST /api/evals/suites"
+    ),
+    "DELETE /api/evals/suites/{suite_id}/targets/{target}/logins/{profile}": (
+        "as POST /api/evals/suites"
+    ),
     "PUT /api/evals/suites/{suite_id}/cases/{case_id}": ("as POST /api/evals/suites"),
     "POST /api/evals/suites/{suite_id}/cases/from-thread": ("as POST /api/evals/suites"),
     "POST /api/evals/suites/{suite_id}/cases/draft": ("as POST /api/evals/suites"),
