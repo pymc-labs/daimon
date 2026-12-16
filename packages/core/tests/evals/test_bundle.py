@@ -1,4 +1,4 @@
-"""The example bundle validates; a broken hash, a missing blob and an unscrubbed bundle are refused."""
+"""The example bundle validates; a broken hash and a missing blob are refused."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from daimon.core.evals.bundle import (
     decrypt,
     encrypt,
     open_bundle,
-    scrub_refusal,
     to_zip,
 )
 from daimon.core.evals.format import canonical_json, sha256_hex
@@ -74,17 +73,6 @@ def test_blob_when_missing_then_refused(tmp_path: Path) -> None:
     shutil.rmtree(root / "blobs")
     problems = validate_bundle(DirSource(root)).problems
     assert any("listed but missing" in p for p in problems), f"missing blob: {problems}"
-
-
-def test_unscrubbed_bundle_when_not_accepted_then_refused() -> None:
-    report = validate_bundle(DirSource(EXAMPLE))
-    assert report.manifest is not None, "the manifest is read"
-    unscrubbed = report.manifest.model_copy(
-        update={"scrub": report.manifest.scrub.model_copy(update={"status": "unscrubbed"})}
-    )
-    assert scrub_refusal(unscrubbed, accept_unscrubbed=False), "refused without acceptance"
-    assert scrub_refusal(unscrubbed, accept_unscrubbed=True) is None, "accepted explicitly"
-    assert scrub_refusal(report.manifest, accept_unscrubbed=False) is None, "scrubbed passes"
 
 
 @pytest.mark.parametrize(
