@@ -29,6 +29,8 @@ MAX_NODES: Final = 50
 MAX_VISITS: Final = 20
 MAX_STEPS: Final = 500
 MAX_ITEMS_CONCURRENCY: Final = 10
+#: Most items one For each takes, and how many approval items may run at once.
+MAX_ITEMS: Final = 200
 MAX_DEADLINE: Final = timedelta(days=90)
 MAX_AGENT_TIMEOUT: Final = timedelta(minutes=45)
 MAX_CODE_TIMEOUT: Final = timedelta(minutes=60)
@@ -42,12 +44,15 @@ Id = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 Duration = Annotated[str, StringConstraints(pattern=r"^((\d+[smhd])+|\d+bd)$")]
 Template = JsonValue
 ToolName = Annotated[str, StringConstraints(pattern=r"^[^/\s]+/[^/\s]+$")]
+#: A choice's answer as chat buttons carry it.
+OptionName = Annotated[str, StringConstraints(pattern=r"^[\w-]{1,64}$")]
 #: One write tool's rule in an agent step; `ask` waits for an approver's answer mid-step.
 WriteRule = Literal["allow", "ask", "refuse"]
 _DURATION_PART = re.compile(r"(\d+)([smhd])")
 _BUSINESS_DAYS = re.compile(r"(\d+)bd")
 _UNITS: Final = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 #: owner, editors, admins, triggered_by, thread, person:<id>, role:<web role>, or `${{ }}`.
+#: A person's id is their account id or `<discord|slack|teams>:<chat user id>`.
 _APPROVER = re.compile(
     r"^(owner|editors|admins|triggered_by|thread|person:\S+|role:\S+|\$\{\{.+\}\})$"
 )
@@ -261,6 +266,8 @@ class ApprovalNode(_Flow):
     remind_every: Duration | None = None
     #: Where a reply that starts with no option word goes, with its text.
     otherwise: str | None = None
+    #: A choice's answers when it is run for each item, which has no steps to route to.
+    options: list[OptionName] | None = None
 
 
 class WaitEvent(_Model):
@@ -307,7 +314,8 @@ class Deliver(_Model):
     to: str
     #: Under a channel, the thread with exactly this title, made on first use.
     thread: str | None = Field(default=None, max_length=MAX_TITLE)
-    #: Direct messages besides `to`: owner, run_as, `person:<id>` or a template.
+    #: Direct messages besides `to`: owner, run_as, `person:<id>` or a template; an id is an
+    #: account id or `<platform>:<chat user id>`, as for approvers.
     also: list[str] | None = Field(default=None, max_length=MAX_ALSO)
     #: `person:<id>`, `role:<id>` or a template.
     mention: list[str] | None = Field(default=None, max_length=MAX_MENTIONS)
@@ -334,7 +342,8 @@ class FinishNode(_Base):
 
 
 ItemNode = Annotated[
-    AgentNode | CodeNode | ActionNode | WorkflowNode | PostNode, Field(discriminator="kind")
+    AgentNode | CodeNode | ActionNode | ApprovalNode | WorkflowNode | PostNode,
+    Field(discriminator="kind"),
 ]
 
 
@@ -343,8 +352,19 @@ class ForEachNode(_Flow):
     items: str
     as_: Id | None = Field(default=None, alias="as")
     do: ItemNode
-    concurrency: int | None = Field(default=None, ge=1, le=MAX_ITEMS_CONCURRENCY)
+    #: Approval items only wait, so they may run up to `MAX_ITEMS` at once; a Workflow item
+    #: queues a run, and the run queue takes about 100.
+    concurrency: int | None = Field(default=None, ge=1, le=MAX_ITEMS)
     tolerate_failures: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _concurrency(self) -> ForEachNode:
+        if self.do.kind != "approval" and (self.concurrency or 1) > MAX_ITEMS_CONCURRENCY:
+            raise ValueError(
+                f"Agent, code, action, workflow and post items run at most "
+                f"{MAX_ITEMS_CONCURRENCY} at once; approval items up to {MAX_ITEMS}"
+            )
+        return self
 
 
 Node = Annotated[
@@ -505,6 +525,9 @@ class Spec(_Model):
     home: Home | None = None
     #: Channel ids and `person:<id>` that templated delivery targets may resolve to.
     destinations: list[str] | None = None
+    #: An admin's reason untrusted data may reach every step's writes with no person
+    #: approving each; writes still need their own grant (`writes: allow`, an Action's).
+    untrusted_waiver: str | None = None
     #: For `run.date`, business days and schedules without their own; UTC when unset.
     timezone: str | None = None
     card: Card | None = None

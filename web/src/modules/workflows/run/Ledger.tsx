@@ -8,7 +8,7 @@ import { useVerify } from "../api"
 import { cn } from "@/lib/utils"
 import { groupByStep } from "../runs"
 import type { RunDetail, RunEvent } from "../types"
-import { clock, nodeOf, stepTitle } from "./lib"
+import { clock, nodeOf, rowDetail, stepTitle } from "./lib"
 import { StepIcon } from "./parts"
 
 const FAMILIES = ["run", "step", "wait", "proposal", "budget", "delivery"] as const
@@ -108,8 +108,8 @@ function Compact({ run, events, fresh, select }: { run: RunDetail; events: RunEv
           <button key={g.events[0]!.seq} onClick={() => s && select(s.key)} disabled={!s}
             className={cn("grid h-8 w-full grid-cols-[72px_minmax(0,200px)_1fr_auto] items-center gap-3 px-4 text-left hover:bg-accent disabled:hover:bg-transparent max-sm:grid-cols-[minmax(0,140px)_1fr_auto]", last.seq > fresh && NEW)}>
             <span className="text-muted-foreground tabular max-sm:hidden">{clock(g.events[0]!.at)}</span>
-            <span className="flex min-w-0 items-center gap-2 text-sm">{s ? <StepIcon status={s.status} /> : <Play className="size-3.5 shrink-0 text-muted-foreground" />}<span className="truncate">{title}</span></span>
-            <span className="truncate text-muted-foreground">{last.detail}</span>
+            <span className="flex min-w-0 items-center gap-2 text-sm">{s ? <StepIcon status={s.status} answer={s.answer} /> : <Play className="size-3.5 shrink-0 text-muted-foreground" />}<span className="truncate">{title}</span></span>
+            <span className="truncate text-muted-foreground">{rowDetail(s, last)}</span>
             <span className="text-faint tabular">{g.events.length} {g.events.length === 1 ? "event" : "events"}</span>
           </button>
         )
