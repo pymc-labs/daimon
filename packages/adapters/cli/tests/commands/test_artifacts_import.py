@@ -1,9 +1,10 @@
-"""`daimon artifacts import`: a dry run writes nothing, --apply keeps each page."""
+"""`daimon artifacts import` and `lock`: a dry run writes nothing, --apply keeps each page."""
 
 import asyncio
 import json
 import uuid
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,8 +12,12 @@ import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.cli.commands import artifacts as commands
 from daimon.adapters.cli.main import app
+from daimon.core.artifact_pages.access import PageChange
 from daimon.core.config import ArtifactPagesSettings
+from daimon.core.stores import artifact_pages, workflows
 from daimon.core.stores.artifact_pages import get_by_public_id
+from daimon.core.stores.domain import LockWriter
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.factories import make_tenant
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -150,3 +155,49 @@ async def test_each_file_is_read_once_so_what_was_checked_is_imported(
 
     assert done.exit_code == 0, done.output
     assert reads == ["q3-plan.json"], "a file changed after the checks is never imported"
+
+
+async def test_a_lock_pins_only_a_sealed_private_workflow_version(operator, tmp_path):
+    """`--writer` names a published version; one not sealed and private is refused."""
+    tenant = operator.tenant.id
+    async with operator.factory.begin() as db:
+        owner = await get_or_create_platform_principal(
+            db, tenant_id=tenant, platform="discord", external_id="1001"
+        )
+        await artifact_pages.publish(
+            db, tenant_id=tenant, agent_id="agent-1", account_id=owner.account_id,
+            is_admin=False, slug="feed", title="Feed", html="<p>f</p>",
+            change=PageChange(access="people"), origin=None, new_link=False,
+            now=datetime.now(UTC), limits=ArtifactPagesSettings(),
+        )  # fmt: skip
+        pins = {}
+        for name, sealed in (("sealed", True), ("open", False)):
+            spec = {"name": name, "visibility": "private", "sealed": sealed}
+            flow = await workflows.create_workflow(
+                db, tenant_id=tenant, owner_account_id=owner.account_id, name=name, spec=spec
+            )
+            await workflows.publish_version(
+                db, tenant_id=tenant, workflow_id=flow.id, spec=spec, spec_hash="h",
+                source="web", published_by=owner.account_id,
+            )  # fmt: skip
+            pins[name] = f"{flow.id}@1"
+    readers = tmp_path / "readers.json"
+    readers.write_text(
+        json.dumps([{"email": "a@example.com", "google_sub": "a", "discord_id": "1001"}])
+    )
+    until = (datetime.now(UTC) + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
+
+    async def lock(writer: str):
+        args = ["artifacts", "lock", "feed", "--tenant", str(tenant), "--readers", str(readers),
+                "--until", until, "--writer", writer]  # fmt: skip
+        return await asyncio.to_thread(CliRunner().invoke, app, args)
+
+    refused = await lock(pins["open"])
+    assert refused.exit_code != 0 and "sealed and private" in refused.output, refused.output
+    done = await lock(pins["sealed"])
+    assert done.exit_code == 0, done.output
+    async with operator.factory() as db:
+        page = await artifact_pages.get_by_slug(db, tenant_id=tenant, slug="feed")
+    flow_id, _, _ = pins["sealed"].partition("@")
+    assert page is not None and page.lock is not None, page
+    assert page.lock.writer == LockWriter(workflow_id=uuid.UUID(flow_id), version=1)
