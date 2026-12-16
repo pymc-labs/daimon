@@ -43,6 +43,7 @@ from daimon.core.evals.service import (
     EvalService,
     ExportRequest,
     Page,
+    SuiteCasePick,
     SuiteDraft,
     SuitePick,
 )
@@ -297,9 +298,6 @@ async def test_suite_targets_when_saved_then_admins_name_connected_servers_and_s
     with pytest.raises(EvalForbidden):
         await evals.set_target_login(member, "live", "records", "alex", b"x")
     await evals.set_target_login(admin, "live", "records", "alex", b"cipher")
-    await evals._pin(member, "live", [])  # pyright: ignore[reportPrivateUsage]
-    pinned = await evals.suite(member, "live")
-    assert pinned.targets and pinned.context_profiles, "a new version keeps targets and profiles"
     logins = await evals.target_logins(member, "live")
     assert [x.model_dump() for x in logins] == [
         {"target": "records", "profile": "alex", "set": True}
@@ -330,9 +328,8 @@ async def test_run_start_when_cases_call_a_target_then_owners_read_and_admins_wr
     member = Subject(tenant_id=tenant.id, platform="web", key="sam", role="member")
     other = Subject(tenant_id=tenant.id, platform="web", key="kim", role="member")
     evals = EvalService(db_session_factory, settings, servers=servers)
-    scrubbed = {"kind": "authored", "scrub": {"status": "scrubbed", "policy": "default"}}
     personas = {"u1": {"profile": "alex"}}
-    case = eval_case({"targets": [{"name": "records", "personas": personas}]}, provenance=scrubbed)
+    case = eval_case({"targets": [{"name": "records", "personas": personas}]})
     await evals.save_suite(member, SuiteDraft(id="live", name="Live"), new=True)
     ref = await evals.put_case(member, "live", to_document(case))
     suite = await evals.save_suite(admin, SuiteDraft(

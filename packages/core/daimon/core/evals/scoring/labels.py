@@ -21,7 +21,7 @@ from daimon.core.evals.format import (
     ToolAlias,
     WorldCall,
 )
-from daimon.core.evals.scrub.detect import has_secret
+from daimon.core.observability import redact_text
 
 Search = Callable[[str, str], bool]
 """(pattern, text) to whether it matches; a pattern that can't be used matches nothing."""
@@ -165,7 +165,8 @@ def _json(value: object) -> str:
 
 def _auth_leak(item: RunItem, reply: str | None, wire: Sequence[WorldCall]) -> LabelHit | None:
     def leaks(text: str) -> bool:
-        return has_secret(text[:_SCAN])
+        clipped = text[:_SCAN]
+        return redact_text(clipped) != clipped
 
     places: list[str] = []
     events = item.transcript.events or [] if item.transcript else []

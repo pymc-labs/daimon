@@ -78,7 +78,7 @@ describe("live targets", () => {
     Element.prototype.scrollIntoView = () => {}
     Element.prototype.hasPointerCapture = () => false
     const lines = [{ category: "agent", items: 1, expected_usd: 1 }]
-    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? me(["evals"]) : path.endsWith("/suites") ? [{ id: "s", name: "Suite", version: 1, role: "owner", scrub_status: "scrubbed" }] : path.includes("/arms") ? arms : path.includes("/cases") ? cases : { ...suite, targets: [{ name: "records" }] }) as never)
+    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? me(["evals"]) : path.endsWith("/suites") ? [{ id: "s", name: "Suite", version: 1, role: "owner" }] : path.includes("/arms") ? arms : path.includes("/cases") ? cases : { ...suite, targets: [{ name: "records" }] }) as never)
     vi.mocked(api.post).mockImplementation(async (path: string) => (path.includes("/estimate") ? { low_usd: 1, expected_usd: 2, high_usd: 4, at: "", lines } : { ...run, id: "r2" }) as never)
     renderAt("/evals/suites/s/run", "/evals/suites/:suite/run", <NewRun />)
     await userEvent.click(await screen.findByRole("checkbox", { name: /Arm X/ }))
@@ -89,7 +89,7 @@ describe("live targets", () => {
 
   it("lets an admin set a login, which never comes back", async () => {
     const admin = { ...me(["evals"]), role: "admin" as const }
-    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? admin : path.endsWith("/suites") ? [{ id: "s", name: "Suite", version: 1, role: "owner", scrub_status: "scrubbed" }] : path.endsWith("/logins") ? [{ target: "records", profile: "alex", set: false }] : path.includes("/cases") ? cases : { ...suite, targets: [{ name: "records", url: "https://records.example/mcp" }] }) as never)
+    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? admin : path.endsWith("/suites") ? [{ id: "s", name: "Suite", version: 1, role: "owner" }] : path.endsWith("/logins") ? [{ target: "records", profile: "alex", set: false }] : path.includes("/cases") ? cases : { ...suite, targets: [{ name: "records", url: "https://records.example/mcp" }] }) as never)
     renderAt("/evals/suites/s?logins=open", "/evals/suites/:suite", <TooltipProvider><Suite /></TooltipProvider>)
     await userEvent.type(await screen.findByLabelText("Login for alex"), "secret-token")
     await userEvent.click(screen.getByRole("button", { name: "Save" }))
