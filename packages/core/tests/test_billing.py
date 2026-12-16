@@ -187,3 +187,22 @@ async def test_funding_policy_is_per_tenant_and_alerts_without_refusing(
     assert await tenant_balance.is_over_balance(
         sessionmaker=db_session_factory, tenant_id=funded.id
     )
+
+
+async def test_eval_tenant_when_its_balance_dips_then_no_alert_is_logged(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from daimon.core.evals.eval_tenant import EVAL_TENANT_ID
+    from daimon.core.stores.tenants import set_funding_mode
+    from structlog.testing import capture_logs
+
+    await make_tenant(db_session, platform="cli", id=EVAL_TENANT_ID)
+    await set_funding_mode(db_session, tenant_id=EVAL_TENANT_ID, funding_mode="operator_funded")
+    with capture_logs() as logs:
+        assert not await tenant_balance.is_over_balance(
+            sessionmaker=db_session_factory, tenant_id=EVAL_TENANT_ID
+        )
+    assert not [e for e in logs if e["event"] == "billing.operator_funded_balance_alert"], (
+        "eval spend is billed to workspaces as it lands"
+    )

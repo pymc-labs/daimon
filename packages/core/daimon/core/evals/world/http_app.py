@@ -5,6 +5,9 @@
   the world denied the call: the gateway closes the connection instead of answering.
 - `/world/{item}/git/{host}/{path}`: raw git smart HTTP for the repo at `https://{host}/{path}`.
 
+Exec-uid requests to `<target>.target.invalid` (a CLI arm's MCP traffic) go to the live
+target through `TargetRelay`, as the case's requester; GET streams get 405.
+
 Both take the item's world token as a bearer token; a body over `MAX_BODY` is refused (413).
 """
 
@@ -13,14 +16,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import json
 import random
 import uuid
 from typing import Final
 
+from daimon.core.evals.format import JsonObject
+from daimon.core.evals.sandbox.runtime import EXEC_UID
 from daimon.core.evals.world.dispatch import FakeWorld, ItemNotRunningError
 from daimon.core.evals.world.model import HttpCall, ItemRef
+from daimon.core.evals.world.relay import TargetError, TargetRelay
 from daimon.core.evals.world.services.git import find_repo
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -30,6 +37,8 @@ from starlette.routing import Route
 _FRAMING: Final = frozenset({"content-length", "transfer-encoding", "content-encoding"})
 _MAX_LATENCY_MS: Final = 30_000
 MAX_BODY: Final = 64 << 20
+TARGET_SUFFIX: Final = ".target.invalid"
+_MESSAGE: Final = TypeAdapter(JsonObject)
 
 
 async def capped_body(request: Request) -> bytes | None:
@@ -70,7 +79,31 @@ def _replay_latency(latency_ms: int | None) -> float:
     return min(latency_ms, _MAX_LATENCY_MS) * random.uniform(0.8, 1.2) / 1000
 
 
-def create_world_app(world: FakeWorld) -> Starlette:
+def _answer(status: int, body: bytes = b"") -> JSONResponse:
+    headers = {"content-type": "application/json"} if body else {}
+    return JSONResponse({"status": status, "headers": headers, "body_b64": base64.b64encode(
+        body).decode(), "latency_ms": 0, "refused": False})  # fmt: skip
+
+
+async def _relayed(relay: TargetRelay, item: ItemRef, target: str, asked: GatewayRequest,
+                   body: bytes) -> Response:  # fmt: skip
+    if asked.method.upper() != "POST":
+        return _answer(405)
+    try:
+        message = _MESSAGE.validate_json(body)
+    except ValidationError:
+        return _answer(400)
+    requester = next(p.id for p in item.case.surface.participants if p.is_requester)
+    try:
+        reply = await relay.rpc(item.id, target, requester, message)
+    except TargetError:
+        return _answer(404)
+    if reply is None:
+        return _answer(202)
+    return _answer(200, json.dumps(reply).encode())
+
+
+def create_world_app(world: FakeWorld, relay: TargetRelay | None = None) -> Starlette:
     async def http(request: Request) -> Response:
         item = await _item(world, request)
         if isinstance(item, Response):
@@ -83,6 +116,13 @@ def create_world_app(world: FakeWorld) -> Starlette:
         except (ValidationError, binascii.Error):
             return Response(status_code=400)
         call = HttpCall(asked.method.upper(), asked.url, asked.headers, body)
+        if relay is not None and asked.client_uid == EXEC_UID and call.host.endswith(TARGET_SUFFIX):
+            try:
+                return await _relayed(
+                    relay, item, call.host.removesuffix(TARGET_SUFFIX), asked, body
+                )
+            except ItemNotRunningError:
+                return Response(status_code=410)
         try:
             answer = await world.http(item, call)
         except ItemNotRunningError:

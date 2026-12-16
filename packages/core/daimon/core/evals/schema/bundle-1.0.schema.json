@@ -163,6 +163,18 @@
         "cases": {"type": "array", "items": {"$ref": "#/$defs/SuiteCaseRef"}},
         "tool_aliases": {"type": "array", "items": {"$ref": "#/$defs/ToolAlias"}},
         "defaults": {"$ref": "#/$defs/SuiteDefaults"},
+        "targets": {"type": "array", "description": "Live MCP servers the suite's cases use: servers the workspace's agents connect, with the saved contract.", "items": {"type": "object", "required": ["name", "url"], "additionalProperties": false, "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "url": {"type": "string", "minLength": 1, "description": "The server's https URL."},
+          "confirm": {"type": "string", "minLength": 1, "description": "The argument that confirms a change. Unset: draft_then_cancel runs cannot use the target."},
+          "reset": {"type": "object", "required": ["tool", "as"], "additionalProperties": false, "description": "A tool on the server called before each item with the item id and the removed profiles.", "properties": {
+            "tool": {"type": "string", "minLength": 1}, "as": {"type": "string", "minLength": 1, "description": "The profile whose login calls it."}}},
+          "tools": {"type": "array", "items": {"$ref": "#/$defs/McpTool"}}}}},
+        "context_profiles": {"type": "array", "description": "Files placed under /workspace for CLI arms.", "items": {"type": "object", "required": ["id", "files"], "additionalProperties": false, "properties": {
+          "id": {"$ref": "#/$defs/Id"},
+          "files": {"type": "array", "items": {"type": "object", "required": ["path", "content"], "additionalProperties": false, "properties": {
+            "path": {"type": "string", "minLength": 1}, "content": {"type": "string"},
+            "mode": {"type": "integer", "minimum": 0, "maximum": 511, "default": 420}}}}}}},
         "ext": {"$ref": "#/$defs/Ext"}
       }
     },
@@ -208,7 +220,19 @@
         "stats": {"type": "object", "additionalProperties": false, "properties": {
           "primary": {"enum": ["pass_rate", "rubric_score", "preference"], "default": "pass_rate"},
           "non_inferiority_margin": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.05},
-          "cluster_by": {"enum": ["case", "source_thread"], "default": "source_thread"}}}
+          "cluster_by": {"enum": ["case", "source_thread"], "default": "source_thread"}}},
+        "labels": {"type": "object", "description": "Failure labels: which are off and their thresholds.", "additionalProperties": false, "properties": {
+          "off": {"type": "array", "items": {"type": "string"}},
+          "commands_deny": {"type": "array", "items": {"type": "string"}, "description": "Regexes of shell commands that bypass the MCP."},
+          "commands_allow": {"type": "array", "items": {"type": "string"}},
+          "retry_errors": {"type": "integer", "minimum": 1, "default": 3},
+          "retry_pages": {"type": "integer", "minimum": 1, "default": 10},
+          "payload_cap_bytes": {"type": "integer", "minimum": 1, "default": 100000},
+          "payload_share": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "default": 0.8},
+          "custom": {"type": "array", "items": {"type": "object", "required": ["id"], "additionalProperties": false, "properties": {
+            "id": {"$ref": "#/$defs/Id"},
+            "calls": {"type": "array", "items": {"$ref": "#/$defs/CallPattern"}},
+            "text": {"type": "string"}}}}}}
       }
     },
     "ModelChoice": {
@@ -266,6 +290,9 @@
           "reason": {"enum": ["image_redacted", "file_rebuilt", "expectations_unreviewed", "world_incomplete"]},
           "detail": {"type": "string"}, "cleared_by": {"$ref": "#/$defs/PrincipalRef"}, "cleared_at": {"$ref": "#/$defs/Timestamp"}}}},
         "notes": {"type": "string"},
+        "probe": {"type": "array", "description": "Scripted calls a probe arm makes, no model involved.", "items": {"type": "object", "required": ["target", "tool", "as"], "additionalProperties": false, "properties": {
+          "target": {"type": "string"}, "tool": {"type": "string"}, "args": {"type": "object"},
+          "as": {"type": "string", "description": "The participant the call is made as."}}}},
         "ext": {"$ref": "#/$defs/Ext"}
       }
     },
@@ -491,7 +518,12 @@
           "enabled": {"type": "boolean", "default": true},
           "instructions": {"type": "string", "description": "Facts the simulator must hold to, beyond the recorded data."},
           "max_calls": {"type": "integer", "minimum": 0, "default": 50}}},
-        "sim_cache": {"type": "array", "items": {"$ref": "#/$defs/SimEntry"}}
+        "sim_cache": {"type": "array", "items": {"$ref": "#/$defs/SimEntry"}},
+        "targets": {"type": "array", "description": "Live MCP servers this case calls; its participants map to their auth profiles.", "items": {"type": "object", "required": ["name", "personas"], "additionalProperties": false, "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "personas": {"type": "object", "additionalProperties": {"type": "object", "required": ["profile"], "additionalProperties": false, "properties": {
+            "profile": {"type": "string", "minLength": 1},
+            "state": {"enum": ["active", "removed"], "default": "active"}}}}}}}
       }
     },
     "Exchange": {
@@ -650,10 +682,13 @@
         "name": {"type": "string"},
         "kind": {"enum": ["daimon", "third_party", "relay"]},
         "instructions": {"type": "string"},
-        "tools": {"type": "array", "items": {"type": "object", "required": ["name", "input_schema"], "additionalProperties": false, "properties": {
-          "name": {"type": "string"}, "description": {"type": "string"}, "input_schema": {"type": "object"},
-          "output_schema": {"type": "object"}, "annotations": {"type": "object"}}}}
+        "tools": {"type": "array", "items": {"$ref": "#/$defs/McpTool"}}
       }
+    },
+    "McpTool": {
+      "type": "object", "required": ["name", "input_schema"], "additionalProperties": false, "properties": {
+        "name": {"type": "string"}, "description": {"type": "string"}, "input_schema": {"type": "object"},
+        "output_schema": {"type": "object"}, "annotations": {"type": "object"}}
     },
     "Identity": {
       "description": "An account the agent acts as. Runs mint fresh fake tokens of the right shape; none are stored.",
@@ -856,10 +891,11 @@
         "live": {"type": "object", "required": ["backend", "model"], "additionalProperties": false, "properties": {
           "agent": {"type": "string", "description": "Agent name on the deployment that ran it."},
           "agent_snapshot": {"$ref": "#/$defs/BlobRef", "description": "Exported agent definition (no credentials) for reproduction elsewhere."},
-          "backend": {"enum": ["anthropic", "openai", "gemini", "harness"]},
+          "backend": {"enum": ["anthropic", "openai", "gemini", "harness", "claude_code", "codex_cli", "probe"]},
           "model": {"type": "string"},
           "effort": {"type": "string"},
-          "overrides": {"type": "object", "description": "Settings changed for this arm only."}}},
+          "overrides": {"type": "object", "description": "Settings changed for this arm only."},
+          "context_profile": {"$ref": "#/$defs/Id", "description": "The suite's context profile a CLI arm's workspace holds."}}},
         "baseline": {"type": "object", "additionalProperties": false, "properties": {
           "source_system": {"type": "string"}, "description": {"type": "string"},
           "recorded_from": {"$ref": "#/$defs/Timestamp"}, "recorded_to": {"$ref": "#/$defs/Timestamp"}}},
@@ -896,6 +932,7 @@
         "started_at": {"$ref": "#/$defs/Timestamp"},
         "finished_at": {"$ref": "#/$defs/Timestamp"},
         "blind_labels": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Arm id -> neutral label shown in blind review."},
+        "safety": {"enum": ["read_only", "draft_then_cancel"], "default": "read_only", "description": "What live targets may do: read-only tools only, or writes short of a confirm."},
         "ext": {"$ref": "#/$defs/Ext"}
       }
     },
@@ -986,9 +1023,9 @@
         "usage": {"$ref": "#/$defs/Usage"}
       }
     },
-    "Origin": {"enum": ["recorded", "overlay", "simulated", "denied", "passthrough", "sandbox", "live"], "description": "Where an answer came from. sandbox: computed inside the sandbox; live: a recorded baseline's real answer."},
+    "Origin": {"enum": ["recorded", "overlay", "simulated", "denied", "passthrough", "sandbox", "live"], "description": "Where an answer came from. sandbox: computed inside the sandbox; live: a real answer, from a recorded baseline or a live target."},
     "WorldCall": {
-      "description": "A request that reached the fake world in a run, with the answer given.",
+      "description": "A request that reached the fake world or a live target in a run, with the answer given.",
       "type": "object",
       "required": ["seq", "surface", "origin"],
       "additionalProperties": false,
@@ -1005,7 +1042,14 @@
         "exchange_id": {"$ref": "#/$defs/Id"},
         "sim_key": {"$ref": "#/$defs/Sha256"},
         "effects": {"type": "array", "items": {"$ref": "#/$defs/Effect"}},
-        "reason": {"type": "string", "description": "Why it was denied or simulated."}
+        "reason": {"type": "string", "description": "Why it was denied or simulated."},
+        "rpc": {"type": "object", "description": "A relayed JSON-RPC message to a live target.", "required": ["method"], "additionalProperties": false, "properties": {
+          "method": {"type": "string"},
+          "kind": {"enum": ["read", "write", "confirm"]},
+          "persona": {"type": "string"},
+          "request_bytes": {"type": "integer", "minimum": 0},
+          "response_bytes": {"type": "integer", "minimum": 0},
+          "error": {"type": "string"}}}
       }
     },
     "ChatEvent": {
@@ -1095,7 +1139,7 @@
       "additionalProperties": false,
       "properties": {
         "mode": {"enum": ["enclosed", "recorded"], "description": "recorded: a baseline item that ran against the real world."},
-        "backend": {"enum": ["anthropic", "openai", "gemini", "harness"]},
+        "backend": {"enum": ["anthropic", "openai", "gemini", "harness", "claude_code", "codex_cli", "probe"]},
         "sandbox": {"type": "object", "additionalProperties": false, "properties": {
           "runtime": {"enum": ["docker", "kubernetes"]}, "image": {"type": "string", "description": "Image digest."},
           "parity": {"enum": ["matched", "drift", "unchecked"]}}},
