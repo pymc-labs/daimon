@@ -153,6 +153,26 @@ input, with nobody approving each write. Each write still needs its own grant, a
 run records each write sent under the waiver. The waiver needs an admin's approval, and
 again whenever its reason or a step it lets write changes.
 
+## Code step data
+
+A code step's inputs and result hold up to 4 MiB each, set by
+`DAIMON_WORKFLOWS__CODE_IO_MAX_BYTES`.
+
+## Read a chat window
+
+An Action with `tool: daimon-mcp/read_window` reads Discord as the person the run is for.
+It returns every message in up to 20 `channels`, and their threads unless `threads: false`,
+from `since` up to but not including `until`, oldest first. `exclude` leaves out channels or
+threads. Over 5,000 messages or 4 MiB, or without the bot's message content access, it fails
+and returns nothing. Its result is outside input.
+
+## Sealed workflows
+
+A private workflow with `sealed: true` shows its runs' inputs, outputs and messages only to
+its owner. Others see each step's status, timings and error class. A sealed workflow has no
+`label` or `card`, and no workflow can call it. Its `retention_days` keeps finished runs for
+fewer days than the deployment does, at least 1. A seal needs an admin's approval.
+
 ## Board and calendar
 
 Give steps a `stage` and the spec a `card` of `fields`, with `date` naming one of them.
