@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, date, datetime, time, timedelta
+from typing import Any, Final
 from zoneinfo import ZoneInfo
 
 from daimon.core.cron import next_slot_at_or_after, validated_next_slot
@@ -27,6 +29,16 @@ def add_duration(start: datetime, duration: str, timezone: str | None = None) ->
     return datetime.combine(day, local.timetz()).astimezone(start.tzinfo)
 
 
+#: The zone a schedule's slots are read in when neither it nor its workflow sets one.
+DEFAULT_ZONE: Final = "UTC"
+
+
+def schedule_zone(trigger: Mapping[str, Any], spec: Mapping[str, Any]) -> str:
+    """The zone a schedule's slots are read in: its own, else the workflow's, else UTC
+    (publish gives a zoneless schedule the workflow's, `stores.workflows._with_zone`)."""
+    return str(trigger.get("timezone") or spec.get("timezone") or DEFAULT_ZONE)
+
+
 #: Cron slots tried before a multi-week schedule gives up (a monthly cron in a 1-in-8 week).
 _MAX_SLOT_TRIES = 500
 
@@ -42,7 +54,7 @@ def next_slot(trigger: ScheduleTrigger, after: datetime) -> datetime | None:
     `InvalidScheduleError` for a bad zone or cron."""
     if trigger.at is not None:
         return trigger.at.astimezone(UTC) if trigger.at > after else None
-    zone = trigger.timezone or "UTC"
+    zone = trigger.timezone or DEFAULT_ZONE
     slot = validated_next_slot(trigger.cron or "", zone, after)
     if trigger.every_weeks is None or trigger.anchor is None:
         return slot

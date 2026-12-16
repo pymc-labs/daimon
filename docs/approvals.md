@@ -1,22 +1,18 @@
 # Approvals
 
-An approval is a card that asks the requester to say yes before an agent does
-something that changes the outside world. This page covers when Daimon asks, who can
+A confirmation card lets the requester review a tool call before it runs. This page covers when Daimon asks, who can
 answer and where an admin sets it. [Permissions](permissions.md) covers the rules
 for who may read and write where.
 
 ## When Daimon asks
 
-In an attended chat turn, an agent that calls a write tool on a connected service
-posts an **Approve** card first. The card names the action and who may answer, with
+When a connected tool requires approval in chat, the agent posts an **Approve** card first. The card names the action and who may answer, with
 the details behind a button. Only the requester can press Approve or Deny, and the
 card expires after ten minutes. Stopping the turn cancels it, so a late Approve runs
 nothing.
 
-Some actions always ask, whatever the setting: Daimon's own confirmed actions,
-publishing, and permission changes. Writes are asked about only while
-[`DAIMON_TOOL_SAFETY__ENABLED`](configuration.md#daimon_tool_safety__enabled) is on. A
-read never asks.
+Daimon always asks for its own confirmed actions and permission changes.
+[Publishing](permissions.md#publishing) requires confirmation in restricted sessions. For ordinary third-party writes, enable [Tool safety](https://pymc-labs.github.io/daimon/features/) at the deployment level. Reads usually run without a card. An [explicit ask rule](permissions.md#agent-tool-rules) can require a card even for a read.
 
 ## Ask or allow writes
 

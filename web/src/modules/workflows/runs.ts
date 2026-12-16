@@ -1,14 +1,14 @@
 // Run state from the ledger: the projection the run page renders, edge states for the graph and the timeline bars.
 import { allEdges, edgeKey } from "./spec"
-import type { Answer, AttemptStatus, ErrorClass, FileRef, Person, RunEvent, RunState, RunStatus, Spec, StepRun, StepStatus, Sent, WaitingReason, WaitKind } from "./types"
+import type { Answer, AskProgress, AttemptStatus, ErrorClass, FileRef, Person, RunEvent, RunState, RunStatus, RunWait, Spec, StepAnswer, StepRun, StepStatus, Sent, WaitAnswer, WaitingReason, WaitKind } from "./types"
 
 const ms = (iso: string) => new Date(iso).getTime()
 export const ENDED_STEP: StepStatus[] = ["succeeded", "failed", "skipped", "cancelled"]
 export const ACTIVE_RUN: RunStatus[] = ["queued", "running", "waiting"]
 const str = (v: unknown) => (typeof v === "string" ? v : null)
 
-/** Folds ledger rows, oldest first, into the run's state. Replaying a prefix gives the state at that row. */
-export function project(events: RunEvent[]): RunState {
+/** Folds ledger rows, oldest first, into the run's state. Replaying a prefix gives the state at that row. The run's `spec` says which items are approvals, whose answers read as their output. */
+export function project(events: RunEvent[], spec?: Spec): RunState {
   const s: RunState = { status: "queued", waiting_reason: null, failure: null, outcome: null, ended_at: null, cost_usd: 0, steps: [], lanes: [], current_step: null }
   const by = new Map<string, StepRun>()
   const end = (status: RunStatus, at: string) => Object.assign(s, { status, waiting_reason: null, ended_at: at })
@@ -52,7 +52,7 @@ export function project(events: RunEvent[]): RunState {
         const n: StepRun = {
           key: e.step!, node: str(d.node) ?? e.step!, visit: typeof d.visit === "number" ? d.visit : 1, item: item ?? null, status: "ready",
           started_at: null, ended_at: null, cost_usd: 0, route: null, attempts: [], wait: null, lane: null, progress: null, reason: null,
-          via: Array.isArray(d.via) ? (d.via as string[]) : [], reused: null,
+          via: Array.isArray(d.via) ? (d.via as string[]) : [], reused: null, answer: null,
         }
         by.set(n.key, n)
         s.steps.push(n)
@@ -105,14 +105,18 @@ export function project(events: RunEvent[]): RunState {
         st.wait = {
           id: str(d.id) ?? "", kind: (str(d.kind) ?? "approval") as WaitKind, status: "waiting", addressees: (d.addressees as Person[] | undefined) ?? [],
           opened_at: e.at, expires_at: str(d.expires_at), closed_at: null, decision: null, decider: null,
-          sent: [], attachments: (d.attachments as FileRef[] | undefined) ?? [], answer: null,
+          sent: [], attachments: (d.attachments as FileRef[] | undefined) ?? [], answer: null, answers: [],
         }
         break
       case "wait.posted":
         if (st?.wait) st.wait.sent = [...st.wait.sent, d.sent as Sent]
         break
+      case "wait.answered":
+        if (st?.wait) st.wait.answers = [...st.wait.answers, answerOf(e)]
+        break
       case "wait.decided":
         if (st?.wait) Object.assign(st.wait, { status: "completed", closed_at: e.at, decision: str(d.decision), decider: (d.by as Person | undefined) ?? null, answer: (d.answer as Answer | undefined) ?? null })
+        if (st?.wait?.decider) st.wait.answers = [...st.wait.answers, answerOf(e)]
         break
       case "wait.timed_out":
         if (st?.wait) Object.assign(st.wait, { status: "timed_out", closed_at: e.at, decision: str(d.route) })
@@ -120,15 +124,59 @@ export function project(events: RunEvent[]): RunState {
       default:
     }
   }
+  for (const p of s.steps) p.answer = itemAnswer(p, spec)
   for (const p of s.steps) {
     if (!p.progress) continue
     const items = s.steps.filter((x) => x.item && x.key.startsWith(`${p.key}[`))
-    p.progress = { total: p.progress.total, done: items.filter((x) => ENDED_STEP.includes(x.status)).length }
+    p.progress = { total: p.progress.total, done: items.filter((x) => ENDED_STEP.includes(x.status)).length, ...askProgress(items.flatMap((x) => x.wait ?? [])) }
+    const statuses = new Set(items.map((x) => x.status))
+    // As the server reads the run: a For each whose items only wait, waits.
+    if (p.status === "running" && statuses.has("waiting") && !statuses.has("ready") && !statuses.has("running")) p.status = "waiting"
   }
   const live = s.steps.filter((x) => !x.item && (x.status === "running" || x.status === "waiting" || x.status === "unknown"))
   s.current_step = (live.find((x) => x.status === "unknown") ?? live.at(-1))?.key ?? null
   s.cost_usd = Math.round(s.cost_usd * 100) / 100
   return s
+}
+
+/** The word a button, and a recap of its answer, uses for a route (`asks.route_label`). */
+export const routeLabel = (route: string) => {
+  const words = route.replaceAll("_", " ")
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+/** What an item's ask came to, once the item succeeded (`run_views.item_answer`); null for any other step. Only an approval item has one: an agent's question or review is part of its work. */
+export function itemAnswer(s: StepRun, spec?: Spec): StepAnswer | null {
+  const w = s.wait
+  if (!s.item || s.status !== "succeeded" || !w || (w.kind !== "approval" && w.kind !== "question")) return null
+  const each = spec?.nodes[s.node]
+  if (each?.kind !== "for_each" || each.do?.kind !== "approval") return null
+  if (w.status === "timed_out") return { kind: "timed_out", label: "Timed out" }
+  if (w.status !== "completed") return null
+  if (w.decision === "approve") return { kind: "approved", label: "Approved" }
+  if (w.decision === "reject") return { kind: "declined", label: "Declined" }
+  if (w.decision === "otherwise") return { kind: "answered", label: "Replied" }
+  if (!w.decision || w.decision === "answer") return { kind: "answered", label: "Answered" }
+  return { kind: "chose", label: routeLabel(w.decision) }
+}
+
+const answerOf = (e: RunEvent): WaitAnswer => ({ by: (e.data.by as Person | undefined) ?? null, decision: str(e.data.decision), at: e.at })
+
+/** A For each's count: "8 of 12 done" where items ask people (answers and timeouts both finish one; the banner breaks them down), else "5 of 12". */
+export const progressWords = (p: NonNullable<StepRun["progress"]>) => `${p.done} of ${p.total}${p.answered != null ? " done" : ""}`
+
+/** For each items' asks: answered, waiting and timed out, and the people still to answer one (`run_views.ask_progress`). */
+export function askProgress(waits: RunWait[]): Partial<AskProgress> {
+  const asks = waits.filter((w) => w.kind === "approval" || w.kind === "question")
+  if (!asks.length) return {}
+  const pending = new Set<string>()
+  for (const w of asks) {
+    if (w.status !== "waiting") continue
+    const done = new Set(w.answers.map((a) => a.by?.id))
+    for (const p of w.addressees) if (!done.has(p.id)) pending.add(p.id)
+  }
+  const count = (status: RunWait["status"]) => asks.filter((w) => w.status === status).length
+  return { answered: count("completed"), waiting: count("waiting"), timed_out: count("timed_out"), people: pending.size }
 }
 
 export type NodeRun = { status: StepStatus; visits: number; key: string; progress: StepRun["progress"]; reused: StepRun["reused"]; ms: number | null }

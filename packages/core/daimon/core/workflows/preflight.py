@@ -83,6 +83,7 @@ DM_TARGETS: Final = ("owner", "run_as")
 _GRANT_LABELS: Final = {
     "budget_over_default": "A run budget of {detail}",
     "unverified_webhook": "The {detail} webhook without a signature check",
+    "untrusted_waiver": "Trusting outside input in every step ({detail})",
 }
 _GATE_MESSAGES: Final = {
     "balance_depleted": "The team's balance is used up. Ask an admin to add funds.",
@@ -721,7 +722,8 @@ async def missing_grant(
     needed = [
         g
         for g in validate_spec(spec, catalog, run_budget_usd=budget).grants
-        if node_id is None or g.node == node_id
+        # The workflow's waiver covers every step, so each step needs it held.
+        if node_id is None or g.node == node_id or (g.node is None and g.kind == "untrusted_waiver")
     ]
     if not needed:
         return None
@@ -731,7 +733,12 @@ async def missing_grant(
         if not any(
             g.kind == grant.kind
             and g.node_id == grant.node
-            and (not g.pins or g.pins.get("node_hash") in (None, pinned))
+            and (
+                # A workflow-wide waiver holds only for what it was approved to cover.
+                (g.pins or {}).get("waiver_hash") == grant.pin
+                if grant.pin
+                else (not g.pins or g.pins.get("node_hash") in (None, pinned))
+            )
             for g in held
         ):
             if await _grandfathered(session, workflow, version, spec, grant):
