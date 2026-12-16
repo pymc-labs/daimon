@@ -15,6 +15,7 @@ from daimon.core.config import load_settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
+from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.stores.artifact_import import ImportTarget, PageReport, import_page
 from daimon.core.stores.tenants import get_tenant
 from pydantic import ValidationError
@@ -137,6 +138,16 @@ async def _target(
     )
     if agent is None:
         raise typer.BadParameter(f"No agent {agent_name!r} in this workspace")
+    # Off, the agent's pages would be offline and its page watches never fire.
+    place = FeaturePlace(tenant_id, "web", agent_id=agent.id)
+    found = await resolve_features(
+        runtime.sessionmaker, runtime.settings, place, keys=("artifacts",), server_setup=False
+    )
+    if not found.get("artifacts").on:
+        raise typer.BadParameter(
+            f"Artifacts are off for {agent_name!r}. Turn them on first: daimon features set "
+            f"artifacts on --agent {agent_name} --tenant {tenant_id}"
+        )
     settings = runtime.settings
     web = settings.web
     return ImportTarget(

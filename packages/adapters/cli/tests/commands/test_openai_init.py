@@ -13,8 +13,6 @@ from pathlib import Path
 import httpx
 import pytest
 from daimon.adapters.cli.commands.openai import _skill_bundle, openai_init_command
-from daimon.core.config import ArtifactPagesSettings
-from daimon.core.features import deployment as features_deployment
 from daimon.core.turn.openai_deployment import OpenAIDeployment
 from mux.drivers.openai.transport import SDKTransport
 from mux.testing.isolated_sdk import build_async_openai
@@ -187,11 +185,10 @@ def test_init_leaves_out_a_skill_a_default_agent_limits_to_platforms(
     monkeypatch: pytest.MonkeyPatch, manifest_path: Path, tmp_path: Path
 ) -> None:
     """A Teams-only default skill is added per session on Anthropic, never to an OpenAI agent;
-    nor is the pages skill in a workspace without pages."""
+    nor is the pages skill, which a session gets where its capability is on."""
     defaults_root = tmp_path / "defaults"
     write_skill(defaults_root, "alpha")
     write_skill(defaults_root, "artifacts")
-    monkeypatch.setattr(features_deployment, "_env_artifact_pages", ArtifactPagesSettings)
     beta = write_skill(defaults_root, "beta")
     (defaults_root / "agents").mkdir()
     (defaults_root / "agents" / "daimon.yaml").write_text(
