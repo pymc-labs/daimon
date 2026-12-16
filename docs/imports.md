@@ -86,8 +86,7 @@ daimon artifacts import DIR --tenant TENANT_UUID --agent NAME --apply
 `DIR` holds one `.json` file per page, each at most 64 MiB, and `NAME` is the agent
 the pages belong to. Artifacts must be [on for that agent](artifacts.md#before-you-start)
 first, or the command refuses. Without `--apply` the whole run happens in a transaction that is
-rolled back. It prints, per page, whether it would be created, replaced, refused or
-skipped as expired, how many members and visitors it would hold, and what would not
+rolled back. It prints, per page, whether it would be created, replaced or refused, how many members and visitors it would hold, and what would not
 work here. It never prints HTML, data or links. With `--apply` each page commits on
 its own, and the command exits 1 if any page was refused.
 
@@ -102,7 +101,13 @@ In `page`:
 - Optional: `editors`, `editors_can_share`, `people`, `link_secret`, `expires_at`, `data`
   (`off`, `read` or `write`), `events`, `data_scale`, `data_revision`.
 - `documents`: `collection`, `doc_id`, `data`, `updated_by`, `updated_by_ref`, `created_at`,
-  `updated_at`. The `_events` collection holds sent events.
+  `updated_at`. The `_events` collection holds sent events; other `_` names are private
+  collections such as `_feed`.
+- `lock`: `readers` (`email`, `google_sub`, `discord_id`), `until` and `version`, as
+  [Lock a page](#lock-a-page) sets them. `version` is `current_version`, `expires_at` is absent
+  or `until`, and the owner, editors and people are readers.
+- `notes`: `for` (`{"platform": "discord", "id"}`), `title` and `items` (`text`, an `https`
+  `url`), at most one per person.
 - `watches`: `legacy_id`, `instructions`, `owner`, `channel_id`, `thread_id`, `place_type`,
   `delivery`, `select`, `where`, `max_turns_per_day`, `expires_at`, `paused`.
 
@@ -130,10 +135,27 @@ skipped with a warning, as is a daily limit above the workspace's. `where` is an
 [event filter](watches.md#page-watches). A `select` that is not a projection path such as
 `.data.item` imports the watch paused and without it.
 
+An expired page stays expired.
+
 The dry run also warns about what the page loads from hosts [this deployment blocks](artifacts.md#where-a-page-runs),
 frames that need a content domain, browser storage without one, and links to
 pages outside the import. To send old links to the new pages, make the old host the
 [page site](artifacts.md#a-page-site).
+
+### Lock a page
+
+```bash
+daimon artifacts lock SLUG --tenant TENANT_UUID --readers READERS.json --until 2027-03-01T00:00:00Z \
+  [--writer WORKFLOW_UUID@VERSION|none]
+daimon artifacts unlock SLUG --tenant TENANT_UUID
+```
+
+`READERS.json` is `[{"email", "google_sub", "discord_id"}]`. A locked people page opens only for
+its readers, each signed in with that Google account, not admins, and expires at `--until`. Until
+then nobody publishes, restores or transfers it; settings can only remove people or shorten the
+expiry. Agent tools reach it only in a reader's own DM, or from a reader's live run of the pinned
+workflow version, which must be `sealed` and `private`. Without
+`--writer` a new lock keeps the writer it had.
 
 <!-- /knowledge -->
 

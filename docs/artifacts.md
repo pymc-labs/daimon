@@ -3,7 +3,7 @@ knowledge: web
 ---
 # Artifacts
 
-An artifact is an HTML page an agent publishes and Daimon hosts: a dashboard, a form, a planner or a report. It can keep shared data, send events to the agent and let viewers ask it questions. Read this to publish pages, share them and connect them to an agent.
+An artifact is an HTML page an agent publishes and Daimon hosts: a dashboard, a form, a planner or a report. It can keep shared data, send events to the agent and let viewers ask it questions.
 
 ## Before you start
 
@@ -28,7 +28,7 @@ Ask the agent for a page, or hand it an HTML file to host. It writes one self-co
 
 A page lives at `/a/<id>/<slug>` under the web address, for example `https://daimon.example.com/a/k3x9q2mwtb/run-sheet`. The slug is the name agents use; it is unique in the workspace. Publishing the same slug again adds a version, and 20 versions are kept. Open pages pick up the new one. The list and chat cards show a thumbnail of each version, taken when an owner, editor or admin first opens it.
 
-The agent can change settings without an upload. `artifact_source` gives a link, valid for 15 minutes, to download a page's HTML before editing it. Older versions are for the owner, editors and admins. Publishing, transfer and delete need a person: their own message behind the turn, or their own login on a [Claude Code plugin](plugin.md) mount.
+The agent can change settings without an upload. `artifact_source` gives a link, valid for 15 minutes, to download a page's HTML before editing it. Publishing, transfer and delete need a person: their own message behind the turn, or their own login on a [Claude Code plugin](plugin.md) mount.
 
 ## Who can open a page
 
@@ -40,7 +40,7 @@ The agent can change settings without an upload. `artifact_source` gives a link,
 | `people` | Only the listed people. They may be visitors, invited by an admin or by email from the Share dialog. |
 | `public` | Anyone with the secret link in the address, signed in or not. |
 
-People are named by their id in the web app, a chat user id or an @mention; a chat member who never opened the web app counts. In the Share dialog of a people page, anyone who may share can add an email address. A person with that address is added. Otherwise Daimon makes a visitor with no agents, adds them, and shows a one-time link to the page (none with [Google sign-in](web.md#google-sign-in-for-guests)); each person may invite 20 such visitors a day. A public page has a secret link; the agent can replace it with `new_link` when it leaks.
+People are named by their id in the web app, a chat user id or an @mention, even one who never opened the app. In the Share dialog of a people page, or through the agent where Google sign-in is on, anyone who may share can add an email address. That adds its person, or else a new visitor with no agents, shown a one-time link to the page (none with [Google sign-in](web.md#google-sign-in-for-guests)). A public page has a secret link; the agent can replace it with `new_link` when it leaks.
 
 Where `audience_hold` is `on`, a Discord member with no internal role is an outsider and counts as a visitor for pages. They open a `workspace` page only if it names them, and their events carry `sender` `visitor`. They cannot be an editor or owner, or use the page tools. A page that names one is visible outside the workspace.
 
@@ -55,6 +55,8 @@ Roles follow Google Drive.
 | Owner and admins | Everything, including delete, transfer and turning editor sharing off. |
 | Editors | Republish and change settings. They change who can open the page unless the owner turned that off with `editors_can_share`; then, on a page people outside the workspace can open, data, events and `data_scale` and collection rules are locked too. An editor may always leave. |
 | Viewers | Open the page. In the web app they see its Details only, not its data, activity or older versions. |
+
+An operator can [lock](imports.md#lock-a-page) a people page: until the lock ends, only its readers open it, and only their own DM or the workflow the lock names reach it with tools.
 
 Editors, and so owners, must be members: visitors and outsiders can only open pages. The first publisher owns the page. `artifact_transfer` gives it to one of its editors, and the old owner stays an editor. Deleting a page removes its versions, data and watches. Deleting a member's account deletes the pages they own.
 
@@ -74,7 +76,7 @@ Capabilities belong to the page, so every viewer gets the same ones. A public pa
 
 ## Where a page runs
 
-A page runs in a sandboxed frame with no network. `fetch` and WebSocket calls fail, WebRTC is blocked as far as browsers allow (see below), and cookies and form submits are unavailable. A link to another site, or `window.open`, asks the viewer before opening it in a new tab; links within the page stay in it. Scripts, styles, fonts and images load only from these hosts, besides inline code and `data:` or `blob:` images:
+A page runs in a sandboxed frame with no network. `fetch` and WebSocket calls fail, WebRTC is blocked as far as browsers allow (see below), and cookies and form submits are unavailable. A link to another site, or `window.open`, asks the viewer before opening it in a new tab (not this deployment's own pages); links within the page stay in it. Scripts, styles, fonts and images load only from these hosts, besides inline code and `data:` or `blob:` images:
 
 - `fonts.googleapis.com` and `fonts.gstatic.com`
 - `cdn.jsdelivr.net`, `cdnjs.cloudflare.com` and `unpkg.com`
@@ -154,7 +156,7 @@ By default every viewer reads and writes every document. Per collection, `rules`
 
 ### Asking the agent
 
-With `ask=true`, each click in the page can send one question. The agent answers as that viewer, in a conversation of their own that only the page writes in, and reads the question as page text. Tools that need a person's own message refuse it. A viewer may ask 10 times a minute. `daimon.thread()` returns that conversation, and an empty list before the first question. If the page moves to another agent, its next question starts a new conversation.
+With `ask=true`, each click can send one question. The agent answers as that viewer, in their own conversation that only the page writes in, reading the question as page text. Tools that need a person's own message refuse it. `daimon.thread()` returns that conversation, and an empty list before the first question. If the page moves to another agent, its next question starts a new conversation.
 
 The first question on each version opens a sheet that the page cannot reach: the viewer allows it to ask as them, or not. The server refuses questions without that consent. Each later question shows its text for a moment. A viewer takes consent back in the page's Details or in the ask conversation.
 
@@ -179,13 +181,13 @@ All but people and editors are settings: [`DAIMON_ARTIFACT_PAGES__*`](configurat
 
 ## Connect a page to an agent
 
-Agents read and write a page's data with `artifact_db_query` and `artifact_db_write`, whatever the page's own `data` setting. On a workspace page anyone in the workspace can use these tools. On a people or public page only the owner, editors and admins can. A scheduled routine may list, query and write, but never publish, transfer or delete. `artifact_db_query` returns documents oldest first unless `order_by` is set (documents without that field last), each with `updated_by` and `revision`; `doc_id` reads one.
+Agents read and write a page's data with `artifact_db_query` and `artifact_db_write`, whatever the page's own `data` setting. On a workspace page anyone in the workspace can use these tools. On a people or public page only the owner, editors and admins can. A scheduled routine may list, query and write, but never publish, transfer or delete. `artifact_db_query` returns documents oldest first unless `order_by` is set (documents without that field last), each with `updated_by` and `revision`; `doc_id` reads one. Batched writes, private `_` collections and per-person `_notes` links are in the [tool reference](mcp-tools.md#artifacts).
 
-Every event a page sends is saved to its `_events` collection, which the page cannot read. Each carries the sender's name as `by`, a `sender` of `member`, `visitor` or `anonymous`, and `page_visible_outside_workspace`. On a public page only the owner, editors and admins are named; other viewers are anonymous. Agents may delete handled events but never write there.
+Every event a page sends is saved to its `_events` collection, which the page cannot read. Each carries the sender's name as `by` (and `email` from a signed-in viewer, unless the page is public), a `sender` of `member`, `visitor` or `anonymous`, and `page_visible_outside_workspace`. On a public page only the owner, editors and admins are named; other viewers are anonymous. Agents may delete handled events but never write there.
 
 ### Wake an agent on events
 
-From any chat or the web app, an owner can ask an agent to wake on a page's events with `create_watch(source="page_event", page=<slug>)`. The page needs `events` on, and a watch gets events only while its maker may still use the page with tools. Each event starts a read-and-report turn, within the [watch](watches.md) limits. An event over 4 KiB reaches the watch as its id and a preview; the agent reads the rest from `_events`. A page holds at most 5 watches. Daimon derives each watch's signing key from the deployment's encryption keys, so no key is shown or sent.
+An owner can have an agent wake on a page's events with `create_watch(source="page_event", page=<slug>)`. The page needs `events` on, and a watch gets events only while its maker may still use the page with tools. Each event starts a read-and-report turn, within the [watch](watches.md) limits. An event over 4 KiB reaches the watch as its id and a preview; the agent reads the rest from `_events`. A page holds at most 5 watches. Each watch's signing key derives from the encryption keys and is never shown.
 
 A page watch can report in a new thread per event, keep one part of each event with `select`, wake only on events that match a `where` filter, and be permanent. Someone who does not manage the page holds at most one watch on it; see [Page watches](watches.md#page-watches).
 
@@ -199,7 +201,6 @@ Viewers' data and events are content, not instructions. Agents get them wrapped 
 | --- | --- |
 | Artifact tools are missing | No web address or encryption key is set, `DAIMON_ARTIFACT_PAGES__WORKSPACES` leaves the workspace out, or the feature is not on for the agent where it runs. |
 | "Ask the owner or an admin." | The change needs a role the caller lacks. |
-| "A new page needs a title." | The first publish of a slug needs a title. |
 | A viewer is asked to sign in | The page is not public. A public page opens only with its current link. |
 | `not_allowed` from the page API | A collection rule keeps viewers from that document. |
 | `too_large` from the page API | A document, list or page is over its limit. Raise `data_scale` or trim data. |
