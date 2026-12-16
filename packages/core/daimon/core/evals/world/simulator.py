@@ -12,11 +12,12 @@ import re
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import Final, Protocol
 
 from anthropic import AsyncAnthropic
 from daimon.core.auxiliary_calls import auxiliary_complete
-from daimon.core.evals.eval_tenant import eval_tenant
+from daimon.core.evals.eval_tenant import eval_tenant, item_channel
 from daimon.core.evals.format import (
     Body,
     Case,
@@ -205,12 +206,14 @@ def parse_answer(request: WorldRequest, text: str) -> ExchangeResponse:
 @dataclass
 class ModelSimulator:
     """The simulator on the configured Anthropic model (None: the side-call model), every
-    call metered to the eval tenant under the item it answered for."""
+    call metered to the eval tenant, on the channel of the item it answered for."""
 
     anthropic: AsyncAnthropic
     sessions: async_sessionmaker[AsyncSession]
     model: str | None
     effort: CompletionEffort
+    markup: Decimal = Decimal("1.0")
+    """The deployment's, so the amounts are in billed USD like the workspace's."""
     _tenant: uuid.UUID | None = None
 
     async def _complete(
@@ -228,7 +231,8 @@ class ModelSimulator:
             model_id=done.model_id, input_tokens=done.usage.input_tokens,
             output_tokens=done.usage.output_tokens,
             cache_read_input_tokens=done.usage.cache_read_input_tokens,
-            managed_session_id=f"eval-item:{item_id}",
+            managed_session_id=f"eval-item:{item_id}", channel_id=item_channel(item_id),
+            markup=self.markup,
         )  # fmt: skip
         if done.refused:
             raise ValueError("the model refused")
