@@ -7,6 +7,7 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import anthropic
@@ -20,20 +21,25 @@ from daimon.core.continuity.poll_tools import (
     require_schema_arguments,
 )
 from daimon.core.github_credentials import build_multifernet, decrypt_token
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import internal_token_label, mint_agent_mcp_token
 from daimon.core.mcp_server_url import ascii_mcp_url, same_ascii_mcp_url
 from daimon.core.mcp_tool_annotations import annotations_from_mcp
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
     WATCH_LIMITS,
+    Limits,
     McpCallError,
     McpToolSession,
     mcp_tool_session,
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
+from daimon.core.own_tools import ACTION_STEP_TOOLS
 from daimon.core.stores import agent_mcp_credentials as credential_store
 from daimon.core.stores.domain import AgentMcpCredentialRow
+from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.core.turn.approvals import agent_rule_lookup, rule_for
 from daimon.core.workflows.action_step import Claim, NotClaimed, ToolFailed
@@ -43,6 +49,10 @@ from daimon.core.workflows.runs import Sessions, StepWork
 from daimon.core.workflows.unattended import Call, decide_unattended_call
 from pydantic import JsonValue
 
+#: How long the credential for one own-tool call lives.
+_OWN_CALL_TTL_S: Final = 900
+#: A whole chat window, sent as text and as structured content.
+_OWN_LIMITS: Final = Limits(16 << 20, 300.0)
 _TRANSIENT: Final = frozenset(("timeout", "transport", "unavailable"))
 # What happened, then the step a person can take. A kind is a `CallFailure` or "unavailable"
 # (a 429 or 5xx answer, which a retry may get past).
@@ -118,9 +128,14 @@ class McpToolClient:
         scope = resource_scope(tenant_id=str(work.run.tenant_id))
         return agent_id, await retrieve_agent(self.client, agent_id, scope=scope, records=self.sm)
 
+    def _own_url(self) -> str | None:
+        """Daimon's own server, when this deployment serves it."""
+        mcp = self.settings.mcp
+        return str(mcp.public_url) if mcp.public_url and mcp.jwt_secret else None
+
     async def server_url(self, work: StepWork, server: str) -> str | None:
         if server == DAIMON_SERVER_NAME:
-            return None  # Daimon's own tools are not called from here
+            return self._own_url()
         _, agent = await self._agent(work)
         urls = [str(s.url) for s in agent.mcp_servers if s.name == server]
         return urls[0] if len(urls) == 1 else None
@@ -137,44 +152,60 @@ class McpToolClient:
         channel: str | None = None,
         claim: Claim | None = None,
     ) -> JsonValue:
-        try:
-            agent_id, agent = await self._agent(work)
-        except anthropic.APIError:
-            raise ToolFailed(
-                "Daimon couldn't load the step's agent.", sent=False, transient=True
-            ) from None
-        names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
-        if len(names) != 1 or names[0] == DAIMON_SERVER_NAME or not _enabled(agent, names[0], tool):
-            raise ToolFailed(
-                "The agent no longer allows this tool.",
-                sent=False,
-                step="Ask an admin to allow it for the agent.",
-            )
-        await self._check_rule(work, agent_id, names[0], tool, url, channel=channel, asked=asked)
-        token = await self._token(work, agent_id, url)
+        own = url == self._own_url()
+        jti: uuid.UUID | None = None
+        if own:
+            server, limits = DAIMON_SERVER_NAME, _OWN_LIMITS
+            agent_id, token, jti = await self._own_token(work, tool)
+        else:
+            try:
+                agent_id, agent = await self._agent(work)
+            except anthropic.APIError:
+                raise ToolFailed(
+                    "Daimon couldn't load the step's agent.", sent=False, transient=True
+                ) from None
+            names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
+            if (
+                len(names) != 1
+                or names[0] == DAIMON_SERVER_NAME
+                or not _enabled(agent, names[0], tool)
+            ):
+                raise ToolFailed(
+                    "The agent no longer allows this tool.",
+                    sent=False,
+                    step="Ask an admin to allow it for the agent.",
+                )
+            server, limits = names[0], INTERACTIVE_LIMITS
+            await self._check_rule(work, agent_id, server, tool, url, channel=channel, asked=asked)
+            token = await self._token(work, agent_id, url)
         sent = False  # set once the session is up, so a failure at `initialize` never counts
         try:
             async with (
                 asyncio.timeout(timeout_s),
-                mcp_tool_session(ascii_mcp_url(url), token, limits=INTERACTIVE_LIMITS) as s,
+                mcp_tool_session(ascii_mcp_url(url), token, limits=limits) as s,
             ):
                 if claim is not None and not await claim():
                     raise NotClaimed
                 sent = True
                 return await s.call_tool(tool, args)
         except TimeoutError:
-            text, step = failure_text("timeout", names[0])
+            text, step = failure_text("timeout", server)
             raise ToolFailed(text, sent=sent, transient=True, step=step) from None
         except McpCallError as err:
             kind = failure_kind(err)
             turned_away = (
-                token is None
+                not own
+                and token is None
                 and not sent
                 and err.status in _SIGN_IN_REFUSED
                 and not await self._stored(work, agent_id, url)
             )
-            text, step = failure_text(kind, names[0], no_sign_in=turned_away)
+            text, step = failure_text(kind, server, no_sign_in=turned_away)
             raise ToolFailed(text, sent=sent, transient=kind in _TRANSIENT, step=step) from err
+        finally:
+            if jti is not None:
+                async with self.sm.begin() as s:
+                    await revoke_mcp_token(s, jti=jti, now=datetime.now(UTC))
 
     async def _check_rule(
         self,
@@ -214,6 +245,34 @@ class McpToolClient:
             if deny
             else "Bind this Action to an Approval, or ask an admin to allow the tool.",
         )
+
+    async def _own_token(self, work: StepWork, tool: str) -> tuple[str, str, uuid.UUID]:
+        """A one-call credential for one of Daimon's own `ACTION_STEP_TOOLS`: the run-as
+        person with no admin standing, signed with the run and the step, which the server
+        checks is this running Action's own tool. `call` revokes it."""
+        if tool not in ACTION_STEP_TOOLS or work.run.run_as_account_id is None:
+            raise ToolFailed("An Action cannot call this Daimon tool.", sent=False)
+        agent_id, _ = await self.targets(work)
+        secret = self.settings.mcp.jwt_secret
+        assert secret is not None, "`_own_url` holds a secret"
+        jti = uuid.uuid4()
+        async with self.sm.begin() as s:
+            token = await mint_agent_mcp_token(
+                s,
+                account_id=work.run.run_as_account_id,
+                tenant_id=work.run.tenant_id,
+                agent_id=derive_agent_uuid(tenant_id=work.run.tenant_id, ma_agent_id=agent_id),
+                label=internal_token_label(jti),
+                secret=secret.get_secret_value().encode(),
+                now=datetime.now(UTC),
+                ttl_days=_OWN_CALL_TTL_S / 86400,  # pyright: ignore[reportArgumentType]
+                chat_execution=True,
+                surface="provider_turn",
+                jti=jti,
+                workflow_execution=WorkflowExecution(work.run.id, work.step.id),
+                action_step=True,
+            )
+        return agent_id, token, jti
 
     async def _token(self, work: StepWork, agent_id: str, url: str) -> str | None:
         return await agent_token(self.sm, self.settings, work.run.tenant_id, agent_id, url)

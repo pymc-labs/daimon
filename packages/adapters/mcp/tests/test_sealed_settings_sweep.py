@@ -446,6 +446,7 @@ EXEMPT: dict[str, str] = {
     "read_daimon_docs": _READS,
     "read_daimon_source": _READS,
     "read_thread": _READS,
+    "read_window": _READS,
     "redeem_promo_code": _TENANT,
     "remove_my_data": _OWN,
     "rename_thread": _LIVE,

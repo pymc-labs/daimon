@@ -19,6 +19,9 @@ from typing import Final
 
 import anthropic
 from anthropic.types.beta import FileMetadata
+from anthropic.types.beta.beta_managed_agents_file_resource_params import (
+    BetaManagedAgentsFileResourceParams,
+)
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_WORKFLOW_RUN,
@@ -27,16 +30,17 @@ from daimon.core.defaults.metadata import (
 from daimon.core.long_job_models import LongJob
 from daimon.core.long_jobs import WorkerBudgetReached, WorkerVanished
 from daimon.core.long_jobs_ma import ManagedLongJobPort
-from daimon.core.mux_compat import retrieve_agent, retrieve_environment
+from daimon.core.mux_compat import retrieve_agent, retrieve_environment, upload_credential_file
 from daimon.core.output_delivery import poll_output_files
 from daimon.core.output_ports_compat import read_output_record
 from daimon.core.stores import workflow_runs
+from daimon.core.stores.pending_file_deletes import enqueue_pending_file_delete
 from daimon.core.workflows.agent_step import StepFiles, file_refs
 from daimon.core.workflows.code_step import (
-    RESULT_LIMIT,
     CodeJob,
     CodeResult,
     CodeWorkerFailed,
+    input_name,
     result_name,
 )
 from daimon.core.workflows.runs import Sessions, StepWork, step_budget
@@ -59,7 +63,8 @@ class ManagedCodeWorker:
         port = self.port()
         long_job = await self.long_job(work, job)
         try:
-            session_id = await port.create_or_find(long_job)
+            mounts = [await self._mount(port, long_job, job)] if job.input_file else []
+            session_id = await port.create_or_find(long_job, mounts)
             async with self.sm.begin() as s:
                 await workflow_runs.set_attempt_session(
                     s, attempt_id=job.attempt_id, session_id=session_id, now=self.clock()
@@ -132,6 +137,28 @@ class ManagedCodeWorker:
             }
         )
 
+    async def _mount(
+        self, port: ManagedLongJobPort, long_job: LongJob, job: CodeJob
+    ) -> BetaManagedAgentsFileResourceParams:
+        """Upload the large inputs, deleted once the worker's deadline passes, as a mount."""
+        assert job.input_file is not None
+        name = input_name(job.nonce)
+        uploaded = await upload_credential_file(
+            self.client,
+            job.input_file,
+            filename=name,
+            media_type="application/json",
+            secret_values=[],
+            scope=port.scope(long_job),
+        )
+        async with self.sm.begin() as s:
+            await enqueue_pending_file_delete(
+                s,
+                file_id=uploaded.id,
+                delete_after=self.clock() + timedelta(seconds=job.timeout_s) + 2 * _SLACK,
+            )
+        return {"type": "file", "file_id": uploaded.id, "mount_path": name}
+
     async def _result(
         self, port: ManagedLongJobPort, long_job: LongJob, job: CodeJob
     ) -> CodeResult:
@@ -142,7 +169,7 @@ class ManagedCodeWorker:
         )
         record, made = split_outputs(list(files.values()), job.nonce)
         refs, dropped = tuple(made.refs), made.dropped
-        if record is None or record.size_bytes > RESULT_LIMIT:
+        if record is None or record.size_bytes > self.settings.workflows.code_io_max_bytes:
             # An oversized record is never downloaded; the step says why it failed.
             return CodeResult(None, refs, too_large=record is not None, dropped=dropped)
         raw = await read_output_record(self.client, record.id, scope=scope)

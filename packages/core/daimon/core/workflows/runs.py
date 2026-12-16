@@ -441,6 +441,19 @@ async def running_agent_node(
     return node
 
 
+async def running_action_tool(
+    session: AsyncSession, *, tenant_id: uuid.UUID, run_id: uuid.UUID, step_id: uuid.UUID
+) -> str | None:
+    """The tool of Action step `step_id` while it runs in run `run_id`: an own-tool call
+    signed for that step (`mcp_auth.ACTION_STEP_CLAIM`) may call it and nothing else."""
+    run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
+    step = await workflow_runs.get_step(session, step_id)
+    if run is None or step is None or step.run_id != run.id or step.status != "running":
+        return None
+    node = node_of(await spec_of(session, run), step)
+    return node.tool if isinstance(node, ActionNode) else None
+
+
 async def running_agent_work(
     session: AsyncSession,
     settings: Settings,
@@ -1009,7 +1022,7 @@ async def _offer_finished(
     listeners = await workflow_triggers.event_triggers_for(
         session, tenant_id=run.tenant_id, source=source
     )
-    output = _finish_output(loaded.spec, rows)
+    output = None if loaded.spec.sealed else _finish_output(loaded.spec, rows)
     event: dict[str, Any] = {
         "workflow": {"id": str(run.workflow_id), "name": loaded.workflow.name},
         "run": {
@@ -2244,8 +2257,8 @@ async def sweep(
     retention_days: Callable[[uuid.UUID], Awaitable[int]],
 ) -> None:
     """Delete trigger events past the payload retention (dedupe stubs `REPLAY_WINDOW`
-    later) and finished runs past their workspace's retention, in batches until none are
-    left.
+    later) and finished runs past their workspace's retention, or a sealed version's own
+    shorter one, in batches until none are left.
 
     `retention_days(tenant_id)` awaits to the workspace's retention in days.
     """
@@ -2262,7 +2275,8 @@ async def sweep(
                 old = await workflow_runs.finished_runs_before(
                     session,
                     tenant_id=tenant_id,
-                    before=now - timedelta(days=days),
+                    now=now,
+                    days=days,
                     limit=_SWEEP_BATCH,
                 )
                 await workflow_runs.delete_runs(session, old)

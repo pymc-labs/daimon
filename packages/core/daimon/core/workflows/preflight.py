@@ -84,6 +84,7 @@ _GRANT_LABELS: Final = {
     "budget_over_default": "A run budget of {detail}",
     "unverified_webhook": "The {detail} webhook without a signature check",
     "untrusted_waiver": "Trusting outside input in every step ({detail})",
+    "sealed": "Sealed runs",
 }
 _GATE_MESSAGES: Final = {
     "balance_depleted": "The team's balance is used up. Ask an admin to add funds.",

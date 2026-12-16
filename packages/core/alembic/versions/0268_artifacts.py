@@ -18,8 +18,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0267_artifacts"
-down_revision: str | None = "0266_drop_history_store"
+revision: str = "0268_artifacts"
+down_revision: str | None = "0267_sealed_workflow_grant"
 branch_labels: str | None = None
 depends_on: str | None = None
 

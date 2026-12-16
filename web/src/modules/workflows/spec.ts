@@ -386,6 +386,7 @@ export function safety(spec: Spec) {
   for (const t of spec.triggers ?? []) if (t.kind === "webhook" && !t.verify) grants.push({ kind: "unverified_webhook", detail: t.id })
   const budget = Math.max(spec.defaults?.budget_usd ?? 0, spec.limits?.budget_usd ?? 0)
   if (budget > 5) grants.push({ kind: "budget_over_default", detail: `${usd(budget)} a run` })
+  if (spec.sealed) grants.push({ kind: "sealed", detail: "Only the owner sees what its runs read and made" })
   return { classes, grants }
 }
 

@@ -393,6 +393,8 @@ async def event_views(
     holds only the answer's hash); `private` hides a secret step's failures (`hides_output`)."""
     events = await list_events(session, run.id, after_seq=after_seq)
     secret = await _secrets(session, run) if private else frozenset[str]()
+    if private and await _sealed(session, run):
+        events = [sealed_event(e) for e in events]
     names = await people_of(session, run.tenant_id, _wanted_accounts(events))
     answered = [
         uuid.UUID(str(e.data["id"]))
@@ -425,8 +427,11 @@ def _names_files(e: EventRow) -> bool:
 
 
 def secret_steps(spec: Spec) -> frozenset[str]:
-    """The steps whose result, input and files `hides_output` hides: the private steps and the
-    posts to the run-as person that read them (`reads_private`)."""
+    """The steps whose result, input and files `hides_output` hides: every step of a sealed
+    workflow, else the private steps and the posts to the run-as person that read them
+    (`reads_private`)."""
+    if spec.sealed:
+        return frozenset(spec.nodes)
     readers = {
         n
         for n, node in spec.nodes.items()
@@ -439,6 +444,22 @@ async def _secrets(session: AsyncSession, run: RunRow) -> frozenset[str]:
     return secret_steps(parse_spec(await _spec_of(session, run, {})))
 
 
+async def _sealed(session: AsyncSession, run: RunRow) -> bool:
+    return bool((await _spec_of(session, run, {})).get("sealed"))
+
+
+#: What a sealed run's ledger row keeps for a reader who is not its owner: how the run went,
+#: never what it read, sent or made.
+SEALED_KEYS: Final = frozenset(
+    {"attempt", "visit", "reason", "error_class", "cost", "reused", "after_s", "kind", "trigger"}
+)
+
+
+def sealed_event(e: EventRow) -> EventRow:
+    """`e` with only `SEALED_KEYS` of its data; its hash still names the full row."""
+    return e.model_copy(update={"data": {k: v for k, v in e.data.items() if k in SEALED_KEYS}})
+
+
 async def failure_hidden(session: AsyncSession, run: RunRow, reader: uuid.UUID | None) -> bool:
     """Whether `reader` misses why the run failed: a secret step's failure, to anyone but the
     person it runs as. Any other failure is Daimon's or a shared step's, so it shows."""
@@ -449,12 +470,17 @@ async def failure_hidden(session: AsyncSession, run: RunRow, reader: uuid.UUID |
 
 
 async def hides_output(session: AsyncSession, run: RunRow, reader: uuid.UUID | None) -> bool:
-    """Whether `reader` misses the run's private output (`memory: personal` steps): anyone but
-    the person it runs as."""
+    """Whether `reader` misses the run's private output: a sealed workflow's, anyone but its
+    owner; `memory: personal` steps', anyone but the person it runs as."""
+    spec = parse_spec(await _spec_of(session, run, {}))
+    if spec.sealed:
+        workflow = await workflows_store.get_workflow(
+            session, tenant_id=run.tenant_id, workflow_id=run.workflow_id
+        )
+        return reader is None or workflow is None or reader != workflow.owner_account_id
     if reader is not None and reader == run.run_as_account_id:
         return False
-    spec = await _spec_of(session, run, {})
-    return bool(private_steps(parse_spec(spec)))
+    return bool(private_steps(spec))
 
 
 #: Rows that end an attempt carry its cost, as `runs.ts` `project` reads it.
@@ -996,6 +1022,7 @@ async def detail(
     secret = await _secrets(session, run) if private else frozenset[str]()
     spec = await _spec_of(session, run, {})
     state = _overlay(project(events, spec), run, secret=secret)
+    sealed = private and bool(spec.get("sealed"))
     (summary,) = await summaries(session, [run], {run.workflow_id: workflow_name})
     parent_id = run.forked_from_run_id or run.parent_run_id
     parent = (
@@ -1010,7 +1037,7 @@ async def detail(
         steps=state.steps,
         lanes=state.lanes,
         spec=spec,
-        inputs=run.inputs,
+        inputs={} if sealed else run.inputs,
         untrusted_inputs=run.untrusted_inputs,
         parent={"id": str(parent.id), "number": parent.number} if parent else None,
         delivery=_delivery_line(events),

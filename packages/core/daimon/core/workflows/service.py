@@ -392,7 +392,9 @@ async def publish_checks(
         workflows=ids,
         children=children,
         workflow_id=str(workflow.id),
-        caps=_caps(env.settings),
+        caps=_caps(env.settings).model_copy(
+            update={"retention_days": features.retention_days if features else None}
+        ),
     )
     if spec is None or tenant is None or features is None:
         return validation
@@ -1698,8 +1700,9 @@ async def run_file(env: Env, run_id: uuid.UUID, file_id: str) -> RoutineFile:
         )
         refs: list[Any] = []
         for step_row in await runs_store.list_steps(session, run.id):
-            if step_row.node_id not in hidden:
-                refs += step_row.files or []
+            if step_row.node_id in hidden:
+                continue
+            refs += step_row.files or []
             for wait in await workflow_waits.waits_of_step(session, step_row.id):
                 refs += wait.answer_files or []
     for ref in refs:

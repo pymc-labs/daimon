@@ -47,7 +47,7 @@ from daimon.core.features.tool_gate import (
 )
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.mux_backend import resource_scope
-from daimon.core.own_tools import candidate_old_names
+from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
 from daimon.core.stores.domain import TurnOriginRow
@@ -59,6 +59,7 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS, To
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.workflows.agent_step import running_step_decider
 from daimon.core.workflows.place import bound_step
+from daimon.core.workflows.runs import running_action_tool
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
@@ -278,7 +279,22 @@ async def step_refusal(
     (`agent_step.work_decider`) as its Managed Agents session refuses it: another step's id,
     editing automations, a tool its list leaves out, a write it may not make. None: allowed.
     Managed Agents decides in the session, so only a provider turn's credential (its registry
-    row's surface) or a self-hosted harness's is decided here."""
+    row's surface) or a self-hosted harness's is decided here. An Action step's own-tool
+    credential (`auth.action_step`) calls only its running step's listed tool."""
+    if auth.action_step:
+        if auth.workflow_run_id is None or auth.execution_id is None:
+            return _NO_STEP
+        async with runtime.session_factory() as session:
+            allowed = await running_action_tool(
+                session,
+                tenant_id=auth.tenant_id,
+                run_id=auth.workflow_run_id,
+                step_id=auth.execution_id,
+            )
+        if allowed is None:
+            return _NO_STEP
+        own = tool in ACTION_STEP_TOOLS and allowed == f"{DAIMON_SERVER_NAME}/{tool}"
+        return None if own else "This workflow step calls only its own tool."
     if auth.workflow_run_id is None or not auth.server_decides_step:
         return None
     step = await running_step_decider(

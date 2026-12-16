@@ -447,6 +447,7 @@ async def mint_agent_mcp_token(
     seal_ids: Collection[str] = (),
     host_builtins: bool = False,
     workflow_execution: WorkflowExecution | None = None,
+    action_step: bool = False,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -493,8 +494,9 @@ async def mint_agent_mcp_token(
     sealed sessions inside those ids only. ``host_builtins`` signs
     `HOST_BUILTINS_CLAIM`: an unattended turn may use host built-ins only with it.
     ``workflow_execution`` signs an agent step's run and lane grant as MA's chat
-    credential does, so the server and relay apply that step's decider and claims.
-    Nothing else may carry any of them.
+    credential does, so the server and relay apply that step's decider and claims;
+    ``action_step`` marks its execution as an Action step's own-tool call
+    (`ACTION_STEP_CLAIM`). Nothing else may carry any of them.
     """
     # Registered chat execution retains the ordinary chat surface. External
     # agent keys keep their existing restricted agent-chat surface. The signed
@@ -561,6 +563,8 @@ async def mint_agent_mcp_token(
     if workflow_execution is not None:
         claims["workflow_run_id"] = str(workflow_execution.run_id)
         claims["execution_id"] = str(workflow_execution.execution_id)
+        if action_step:
+            claims[ACTION_STEP_CLAIM] = True
     return pyjwt.encode(claims, secret, algorithm="HS256")
 
 
@@ -595,6 +599,9 @@ def provider_hold_refusal(row: McpTokenRow, claim: object) -> str | None:
 #: A provider turn's signed leave to run host built-ins (web_fetch, memory) unattended:
 #: only where `ENTRY_POINT_POLICY` allows built-ins (`turn.run`).
 HOST_BUILTINS_CLAIM = "host_builtins"
+#: An Action step's own-tool call (`workflows.tool_client`): its `execution_id` is the step,
+#: it may call only that step's tool, and it has no admin standing.
+ACTION_STEP_CLAIM = "workflow_action_step"
 
 #: Mirrors `host_calls.CONFIRMED_CALL_TTL_S`; the verifier's own bound.
 CONFIRMED_CALL_MAX_TTL_S = 120
@@ -631,6 +638,8 @@ def registered_agent_claims_match(
         # An agent step's run and lane grant: both or neither.
         if isinstance(claims.get("workflow_run_id"), str):
             expected |= {"workflow_run_id", "execution_id"}
+            if claims.get(ACTION_STEP_CLAIM) is True:
+                expected.add(ACTION_STEP_CLAIM)
     if allow_session_grant and chat_execution and isinstance(claims.get("chat_session_id"), str):
         expected.add("chat_session_id")
         if isinstance(claims.get("requester_account_id"), str):
