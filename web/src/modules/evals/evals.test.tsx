@@ -14,8 +14,9 @@ import { Compare } from "./Compare"
 import { NewRun } from "./NewRun"
 import { Review } from "./Review"
 import { Run } from "./Run"
+import { Suite } from "./Suite"
 
-vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), post: vi.fn() } }))
+vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() } }))
 
 const me = (modules: Me["modules"]): Me => ({
   id: "p1", name: "Ada", email: "ada@example.com", role: "member", workspace: { id: "w1", name: "QA", platform: "discord", role: "member", members: 3 }, workspaces: [],
@@ -84,6 +85,16 @@ describe("live targets", () => {
     await userEvent.click(await screen.findByRole("combobox", { name: "Safety" }))
     await userEvent.click(await screen.findByRole("option", { name: "Draft, then cancel" }))
     await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/evals/runs/estimate", expect.objectContaining({ safety: "draft_then_cancel" })))
+  })
+
+  it("lets an admin set a login, which never comes back", async () => {
+    const admin = { ...me(["evals"]), role: "admin" as const }
+    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? admin : path.endsWith("/suites") ? [{ id: "s", name: "Suite", version: 1, role: "owner", scrub_status: "scrubbed" }] : path.endsWith("/logins") ? [{ target: "records", profile: "alex", set: false }] : path.includes("/cases") ? cases : { ...suite, targets: [{ name: "records", url: "https://records.example/mcp" }] }) as never)
+    renderAt("/evals/suites/s?logins=open", "/evals/suites/:suite", <TooltipProvider><Suite /></TooltipProvider>)
+    await userEvent.type(await screen.findByLabelText("Login for alex"), "secret-token")
+    await userEvent.click(screen.getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/api/evals/suites/s/targets/records/logins/alex", { token: "secret-token" }))
+    expect(screen.queryByDisplayValue("secret-token")).not.toBeInTheDocument()
   })
 
   it("shows labels, safety counts and the contract in the summary", async () => {

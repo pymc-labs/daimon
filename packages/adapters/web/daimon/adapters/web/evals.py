@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from typing import Annotated
 
+from daimon.adapters.web.agents import TokenBody
 from daimon.adapters.web.caller import WebCaller, groups_of, requires
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core.dm_access import member_roles
@@ -44,9 +45,11 @@ from daimon.core.evals.service import (
     RunItemSummary,
     SuiteDraft,
     SuiteSummary,
+    TargetLogin,
     eval_service,
 )
 from daimon.core.evals.web_thread import WebChatSource
+from daimon.core.github_credentials import encrypt_token
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.web_identity import WebPrincipal
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, Response
@@ -158,6 +161,25 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
         caller: Caller, suite_id: str, shares: list[Share]
     ) -> None:
         await _call(service.share(await subject(caller), suite_id, shares))
+
+    @router.get("/suites/{suite_id}/logins")
+    async def target_logins(caller: Caller, suite_id: str) -> list[TargetLogin]:  # pyright: ignore[reportUnusedFunction]
+        return await _call(service.target_logins(await subject(caller), suite_id))
+
+    @router.put("/suites/{suite_id}/targets/{target}/logins/{profile}", status_code=204)
+    async def set_target_login(  # pyright: ignore[reportUnusedFunction]
+        caller: Caller, suite_id: str, target: str, profile: str, body: TokenBody
+    ) -> None:
+        encrypted = encrypt_token(runtime.fernet, body.token.strip())
+        actor = await subject(caller)
+        await _call(service.set_target_login(actor, suite_id, target, profile, encrypted))
+
+    @router.delete("/suites/{suite_id}/targets/{target}/logins/{profile}", status_code=204)
+    async def remove_target_login(  # pyright: ignore[reportUnusedFunction]
+        caller: Caller, suite_id: str, target: str, profile: str
+    ) -> None:
+        actor = await subject(caller)
+        await _call(service.set_target_login(actor, suite_id, target, profile, None))
 
     @router.get("/suites/{suite_id}/cases")
     async def list_cases(  # pyright: ignore[reportUnusedFunction]

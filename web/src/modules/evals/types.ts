@@ -17,8 +17,8 @@ export type Suite = {
   id: string; version: number; name: string; description?: string; tags?: string[]
   owner?: { kind: string; id: string; display_name?: string }
   cases: { id: string; revision: number; hash: string; weight: number; split: "dev" | "test" | "holdout" }[]
-  /** Live targets the suite names. */
-  targets?: { name: string }[]
+  /** Live MCP servers the suite names. */
+  targets?: SuiteTarget[]
   /** Who the suite is shared with; the server adds it for people who may share. */
   shares?: Share[]
   defaults?: { repeats?: number; judges?: Judge[]; review?: { layout: "single" | "side_by_side"; blind: boolean } }
@@ -29,6 +29,9 @@ export type CaseSummary = {
   platform?: Platform; tags?: string[]; flags?: string[]; last_result?: "pass" | "fail" | "error" | null
 }
 export type Share = { kind: "person" | "group"; id: string; role: ShareRole }
+export type SuiteTarget = { name: string; url: string; confirm?: string; reset?: { tool: string; as: string } }
+/** Whether a target's profile has a login; the login itself never comes back. */
+export type TargetLogin = { target: string; profile: string; set: boolean }
 export type CaseCheck = { problems: string[]; warnings: string[] }
 export type ImportReport = { bundle_id: string; suites: { bundle_id: string; id: string; version: number; created: boolean }[]; runs: string[]; skipped_runs: string[]; blobs: number; signature: string; warnings: string[] }
 

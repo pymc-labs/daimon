@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 
 import { ApiError, api, qs } from "@/lib/api"
 import { useMe } from "@/lib/hooks"
-import type { Arm, BlindRun, Case, CaseSummary, CaseView, Compare, QueueView, Run, RunItem, RunItemSummary, RunSummary, Suite, SuiteRole, SuiteSummary } from "./types"
+import type { Arm, BlindRun, Case, CaseSummary, CaseView, Compare, QueueView, Run, RunItem, RunItemSummary, RunSummary, Suite, SuiteRole, SuiteSummary, TargetLogin } from "./types"
 
 const E = "/api/evals"
 const LIVE: Run["status"][] = ["approved", "running"]
@@ -18,6 +18,8 @@ export const useRole = (suite: string): SuiteRole => useSuites().data?.find((s) 
 export const useIsAdmin = () => { const role = useMe().data?.role; return role === "owner" || role === "admin" }
 export const useSuite = (id: string, version?: number) =>
   useQuery({ queryKey: ["evals", "suite", id, version ?? "current"], queryFn: () => api.get<Suite>(`${E}/suites/${id}${qs({ version })}`) })
+export const useLogins = (id: string) =>
+  useQuery({ queryKey: ["evals", "logins", id], queryFn: () => api.get<TargetLogin[]>(`${E}/suites/${id}/logins`) })
 export const useCases = (id: string, version?: number) =>
   useQuery({ queryKey: ["evals", "cases", id, version ?? "current"], queryFn: () => api.get<CaseSummary[]>(`${E}/suites/${id}/cases${qs({ version })}`) })
 /** The case, or for reviewers only the part of it they may see (`CaseView`). */

@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Download, Flag, Play, Plus, Share2, Trash2 } from "lucide-react"
+import { Download, Flag, KeyRound, Play, Plus, Share2, Trash2 } from "lucide-react"
 import { useState } from "react"
 import { useNavigate, useParams } from "react-router"
 
@@ -16,11 +16,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { api } from "@/lib/api"
 import { rowProps, useListParam, useParam } from "@/lib/filters"
 import { plural } from "@/lib/format"
-import { E, useCases, useSuite, useSuites } from "./api"
+import { E, useCases, useIsAdmin, useLogins, useSuite, useSuites } from "./api"
 import { canEdit, canShare, ScrubPill } from "./bits"
 import { ExportBundle, ImportBundle } from "./Bundles"
 import { PLATFORMS } from "./previews"
-import type { Platform, Share, ShareRole } from "./types"
+import type { Platform, Share, ShareRole, TargetLogin } from "./types"
 
 const ROLES: ShareRole[] = ["viewer", "reviewer", "editor"]
 const FIDELITY = { full: "Full", tools: "Tools", text: "Text", authored: "Authored" } as const
@@ -78,11 +78,48 @@ function SharePanel({ suite, scrub, flags }: { suite: string; scrub: "scrubbed" 
   )
 }
 
+function LoginRow({ suite, login }: { suite: string; login: TargetLogin }) {
+  const qc = useQueryClient()
+  const [token, setToken] = useState("")
+  const path = `${E}/suites/${suite}/targets/${encodeURIComponent(login.target)}/logins/${encodeURIComponent(login.profile)}`
+  const save = useMutation({
+    mutationFn: (remove: boolean) => (remove ? api.del(path) : api.put(path, { token })),
+    onSuccess: () => { setToken(""); void qc.invalidateQueries({ queryKey: ["evals", "logins", suite] }) },
+  })
+  return (
+    <li>
+      <form className="flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); if (token.trim()) save.mutate(false) }}>
+        <span className="min-w-0 flex-1 truncate text-sm">{login.profile}</span><Tag>{login.target}</Tag>
+        <Input type="password" autoComplete="off" aria-label={`Login for ${login.profile}`} value={token} placeholder={login.set ? "*****" : "Not set"} onChange={(e) => setToken(e.target.value)} className="h-8 w-40 font-mono text-[12.5px]" />
+        <Button type="submit" variant="outline" size="sm" disabled={!token.trim() || save.isPending}>Save</Button>
+        {login.set && <Button type="button" variant="ghost" size="icon-sm" aria-label="Remove" disabled={save.isPending} onClick={() => save.mutate(true)}><Trash2 /></Button>}
+      </form>
+      {save.error && <p role="alert" className="mt-1 text-sm text-destructive">{save.error.message}</p>}
+    </li>
+  )
+}
+
+function LoginsPanel({ suite }: { suite: string }) {
+  const logins = useLogins(suite)
+  return (
+    <div className="flex flex-1 flex-col">
+      <PanelHead icon={<KeyRound className="size-5" />} title="Logins" subtitle={useSuite(suite).data?.name} />
+      <PanelSection title="Profiles">
+        <QueryState query={logins} empty="No profiles">
+          {(rows) => <ul className="space-y-2">{rows.map((l) => <LoginRow key={`${l.target}:${l.profile}`} suite={suite} login={l} />)}</ul>}
+        </QueryState>
+      </PanelSection>
+    </div>
+  )
+}
+
 export function Suite() {
   const { suite = "" } = useParams()
   const go = useNavigate()
   const [version, setVersion] = useParam("version")
   const [, setShare] = useParam("share")
+  const [, setLogins] = useParam("logins")
+  const admin = useIsAdmin()
   const [exporting, setExporting] = useState(false)
   const [importing, setImporting] = useState(false)
   const [q, setQ] = useParam("q")
@@ -115,6 +152,7 @@ export function Suite() {
             <SelectContent>{Array.from({ length: current }, (_, i) => current - i).map((v) => <SelectItem key={v} value={String(v)}>v{v}</SelectItem>)}</SelectContent>
           </Select>
           {canShare(role) && <Button variant="outline" size="sm" onClick={() => setShare("open")}><Share2 />Share</Button>}
+          {admin && !!info.data?.targets?.length && <Button variant="outline" size="sm" onClick={() => setLogins("open")}><KeyRound />Logins</Button>}
           {canEdit(role) && <Button variant="outline" size="sm" onClick={() => setExporting(true)}><Download />Export</Button>}
           {canEdit(role) && (
             <DropdownMenu>
@@ -169,6 +207,7 @@ export function Suite() {
         )}
       </QueryState>
       <Drawer param="share" title="Share">{() => <SharePanel suite={suite} scrub={summary?.scrub_status ?? "unscrubbed"} flags={flaggedCount} />}</Drawer>
+      <Drawer param="logins" title="Logins">{() => <LoginsPanel suite={suite} />}</Drawer>
       <ExportBundle open={exporting} onOpenChange={setExporting} suite={suite} version={shown} />
       <ImportBundle open={importing} onOpenChange={setImporting} />
     </Page>

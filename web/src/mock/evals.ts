@@ -95,9 +95,11 @@ const suites: (SuiteSummary & { description?: string; shares: Share[] })[] = [
   { id: "support-triage", name: "Support triage", version: 1, role: "reviewer", scrub_status: "partial", shares: [] },
   { id: "pricing-questions", name: "Pricing questions", version: 2, role: "owner", scrub_status: "unscrubbed", shares: [] },
 ]
+const TARGETS: Record<string, Suite["targets"]> = { "weekly-reports": [{ name: "records", url: "https://records.example/mcp", confirm: "confirm" }] }
+const logins = new Map<string, boolean>([["weekly-reports/records/requester", true], ["weekly-reports/records/manager", false]])
 const suiteDoc = (id: string): Suite | undefined => {
   const s = suites.find((x) => x.id === id)
-  return s && { id, version: s.version, name: s.name, description: s.description, owner: { kind: "person", id: "sam", display_name: "Sam Reed" }, shares: s.role === "owner" ? s.shares : undefined,
+  return s && { id, version: s.version, name: s.name, description: s.description, owner: { kind: "person", id: "sam", display_name: "Sam Reed" }, shares: s.role === "owner" ? s.shares : undefined, targets: TARGETS[id],
     cases: (SUITE_CASES[id] ?? []).map((c, i) => ({ id: c.id, revision: 2, hash: `h-${c.id}`, weight: 1, split: i % 4 === 3 ? "dev" : "test" })), defaults: { repeats: 1, judges: JUDGES, review: { layout: "side_by_side", blind: true } } }
 }
 
@@ -412,6 +414,11 @@ export const evalsHandlers: HttpHandler[] = [
     return guard() ?? (d ? json(v ? { ...d, version: Number(v) } : d) : notFound())
   }),
   http.put("/api/evals/suites/:id/shares", async ({ params, request }) => { await wait(); const s = suites.find((x) => x.id === params.id); if (!s) return notFound(); s.shares = (await request.json()) as Share[]; return new HttpResponse(null, { status: 204 }) }),
+  http.get("/api/evals/suites/:id/logins", async ({ params }) => {
+    await wait(); return guard() ?? json([...logins].filter(([k]) => k.startsWith(`${params.id}/`)).map(([k, set]) => { const [, target, profile] = k.split("/"); return { target, profile, set } }))
+  }),
+  http.put("/api/evals/suites/:id/targets/:target/logins/:profile", async ({ params }) => { await wait(); if (!isAdmin()) return forbidden("Ask an admin or an owner."); logins.set(`${params.id}/${params.target}/${params.profile}`, true); return new HttpResponse(null, { status: 204 }) }),
+  http.delete("/api/evals/suites/:id/targets/:target/logins/:profile", async ({ params }) => { await wait(); if (!isAdmin()) return forbidden("Ask an admin or an owner."); logins.set(`${params.id}/${params.target}/${params.profile}`, false); return new HttpResponse(null, { status: 204 }) }),
   http.get("/api/evals/suites/:id/cases", async ({ params }) => { await wait(); return guard() ?? json((SUITE_CASES[String(params.id)] ?? []).map(summaryOf)) }),
   http.get("/api/evals/suites/:id/cases/:case", async ({ params }) => { await wait(120); const s = specOf(String(params.case)); return guard() ?? (!s ? notFound() : callerRole(String(params.id)) === "reviewer" ? json(caseView(buildCase(s))) : json(buildCase(s))) }),
   http.put("/api/evals/suites/:id/cases/:case", async ({ params, request }) => {
