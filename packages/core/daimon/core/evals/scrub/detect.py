@@ -130,6 +130,7 @@ def fold(text: str) -> View:
 _TOKEN: Final = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^\W\d_]+")
 _JOINERS: Final = frozenset(" \t\r\n_-.+")
 _MIN_JOINED: Final = 6
+_ACRONYM_KINDS: Final = frozenset({"company", "project", "channel"})
 
 
 def _joins(gap: str) -> bool:
@@ -219,7 +220,9 @@ class _Entry:
     alone: bool = False
     """A one-word term: matched as a whole word only."""
     exact: str | None = None
-    """A common word that is a name, or a short acronym ("AC"): matched only written this way."""
+    """A common word that is a name: matched only written this way."""
+    acronym: bool = False
+    """A short acronym ("AC"): matched as written, or in any case in a slug or handle."""
 
 
 def _whole(view: str, start: int, end: int) -> bool:
@@ -227,6 +230,20 @@ def _whole(view: str, start: int, end: int) -> bool:
     before = view[start - 1] if start else ""
     after = view[end] if end < len(view) else ""
     return not before.isalpha() and not after.isalpha()
+
+
+def _acronym_match(view: str, start: int, end: int, exact: str) -> bool:
+    """Whether the short acronym at `view[start:end]` is a word (digits count as letters) written
+    as `exact`, or in any case a slug part (`ac-prod`, `prod_ac`) or a handle (`@ac`)."""
+    n = len(view)
+    before, after = view[start - 1] if start else "", view[end] if end < n else ""
+    if before.isalnum() or after.isalnum():
+        return False
+    if view[start:end] == exact or before == "@":
+        return True
+    return (before in "-_" and before != "" and start > 1 and view[start - 2].isalnum()) or (
+        after != "" and after in "-_" and end + 1 < n and view[end + 1].isalnum()
+    )
 
 
 @dataclass
@@ -241,8 +258,8 @@ class _Bucket:
 
 class TermIndex:
     """Terms matched by word. `strict` guards one-word terms: whole words only, and a common word
-    or short acronym only when capitalized and written as in the dictionary. A match costs one
-    lookup per term length, however many terms there are."""
+    only when capitalized and written as in the dictionary, and a short acronym only as written or
+    in a slug or handle. A match costs one lookup per term length, however many terms there are."""
 
     def __init__(self, *, strict: bool = False) -> None:
         self._first: dict[str, _Bucket] = {}
@@ -257,12 +274,17 @@ class TermIndex:
         gaps = tuple(view[a[1] : b[0]] for a, b in zip(found, found[1:], strict=False))
         alone = len(words) == 1
         exact, text = None, view.strip()
-        acronym = len(text) < MIN_PART and text.isupper()
-        if self._strict and alone and (acronym or words[0] in common_words()):
+        acronym = (
+            self._strict and alone and term.kind in _ACRONYM_KINDS
+            and len(text) < MIN_PART and text.isupper()
+        )  # fmt: skip
+        if acronym:
+            exact = text
+        elif self._strict and alone and words[0] in common_words():
             if not text[:1].isupper():
                 return  # "test", "status": a lowercase common word is never matched alone
             exact = text
-        entries = [_Entry(words, gaps, term, alone and self._strict, exact)]
+        entries = [_Entry(words, gaps, term, alone and self._strict, exact, acronym)]
         joined = "".join(words)
         if len(words) > 1 and all(_joins(g) for g in gaps) and len(joined) >= _MIN_JOINED:
             entries.append(_Entry((joined,), (), term))  # ALICESMITH, alicesmith
@@ -289,8 +311,12 @@ class TermIndex:
                         e for e in entries
                         if all(map(_same_gap, gaps, e.gaps))
                         and not (e.alone and not alone)
-                        and (e.exact is None or view[start:end] == e.exact)
-                        and not (e.alone and not _whole(view, start, end))
+                        and (
+                            _acronym_match(view, start, end, e.exact or "")
+                            if e.acronym
+                            else (e.exact is None or view[start:end] == e.exact)
+                            and not (e.alone and not _whole(view, start, end))
+                        )
                     ),
                     None,
                 )  # fmt: skip
