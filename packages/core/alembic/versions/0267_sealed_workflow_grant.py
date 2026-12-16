@@ -3,7 +3,7 @@
 Downgrading deletes `sealed` grants.
 
 downgrade: destructive
-schema: expand
+schema: contract
 """
 
 from alembic import op
