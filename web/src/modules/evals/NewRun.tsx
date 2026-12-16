@@ -15,7 +15,7 @@ import { cn } from "@/lib/utils"
 import { E, useArms, useCases, useSuite, useSuites } from "./api"
 import { ApproveBar, EstimateView } from "./Approve"
 import { canEdit } from "./bits"
-import type { Run, RunDraft, RunEstimate, Safety } from "./types"
+import type { Estimate, Run, RunDraft, Safety } from "./types"
 
 const SAFETY: Record<Safety, string> = { read_only: "Read only", draft_then_cancel: "Draft, then cancel" }
 
@@ -53,7 +53,7 @@ export function NewRun() {
   const draft: RunDraft | null = s && chosen.length && picked.length
     ? { suite: { id: s.id, version: s.version }, case_ids: picked.length === cases.data?.length ? undefined : picked.map((c) => c.id), arm_ids: chosen, repeats: Math.max(1, Math.min(20, Math.floor(Number(repeats)) || 1)), judge_ids: judgeIds, ...(s.targets?.length ? { safety } : {}) }
     : null
-  const estimate = useQuery({ queryKey: ["evals", "estimate", draft], queryFn: () => api.post<RunEstimate>(`${E}/runs/estimate`, draft), enabled: !!draft, retry: false })
+  const estimate = useQuery({ queryKey: ["evals", "estimate", draft], queryFn: () => api.post<Estimate>(`${E}/runs/estimate`, draft), enabled: !!draft, retry: false })
   const start = useMutation({ mutationFn: (cap: number) => api.post<Run>(`${E}/runs`, { ...draft, cap_usd: cap }), onSuccess: (r) => go(`/evals/runs/${r.id}`) })
   const toggle = (list: string[], id: string, on: boolean) => (on ? [...list, id] : list.filter((x) => x !== id))
   const tagOptions = [...new Set((cases.data ?? []).flatMap((c) => c.tags ?? []))].map((t) => ({ value: t, label: t }))
@@ -104,7 +104,7 @@ export function NewRun() {
           )}
         </Section>
         {start.error && <p role="alert" className="text-sm text-destructive">{start.error.message}</p>}
-        {estimate.data && draft && <div className="border-t pt-4"><ApproveBar estimate={estimate.data} limit={estimate.data.admin_approval_usd} admin={false} pending={start.isPending} onApprove={(cap) => start.mutate(cap)} /></div>}
+        {estimate.data && draft && <div className="border-t pt-4"><ApproveBar estimate={estimate.data} pending={start.isPending} onApprove={(cap) => start.mutate(cap)} /></div>}
       </div>
     </Page>
   )

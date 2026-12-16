@@ -3,7 +3,7 @@ import { http, HttpResponse, type HttpHandler } from "msw"
 
 import type {
   Arm, ArmSummary, BlindRun, BlobRef, Case, CaseSummary, CaseView, ChatEvent, ChatMessage, Comment, Compare, CompareColumn, Criterion, Estimate, ItemStatus, JudgeOutcome, JudgeRequest, Output, Platform,
-  QueueDraft, QueueView, ReviewTask, Run, RunEstimate, RunItem, RunItemSummary, RunSummary, ScoreLine, Share, Suite, SuiteSummary, TaskColumn,
+  QueueDraft, QueueView, ReviewTask, Run, RunItem, RunItemSummary, RunSummary, ScoreLine, Share, Suite, SuiteSummary, TaskColumn,
 } from "@/modules/evals/types"
 import { forbidden, notFound, unauthorized, wait } from "./util"
 import { me } from "./world"
@@ -167,14 +167,12 @@ function blob(name: string) {
 const ref = (kind: string, variant: string, c: string, name: string, media: string) => ({ sha256: `b:${kind}:${variant}:${c}`, size: 2048, media_type: media, name })
 
 // ---------- runs and items ----------
-// The run routes (listing, estimating, creating, cancelling and approving) are the contract for the run service; the rest of this file follows the services that exist.
+// The run routes (listing, estimating, creating and cancelling) are the contract for the run service; the rest of this file follows the services that exist.
 //   GET  /runs?suite=       -> Run[]  newest first; reviewer-only suites are left out (reviewers reach runs through their queues).
 //   GET  /runs/{id}         -> Run, or BlindRun for reviewers (arms by neutral label, no name, spend or approver).
-//   POST /runs/estimate     {suite, case_ids?, arm_ids, repeats, judge_ids} -> Estimate + admin_approval_usd (editors; the per-run limit above which only the operator approves).
-//   POST /runs              the draft + cap_usd -> Run. Refused when an arm's model has no known price. A cap within the per-run limit and the workspace's open-runs total: approved and running, `approval` set.
-//                           Past either: status "estimated" (awaiting operator approval), `ext["daimon.requested_cap_usd"]` holds the cap asked for.
+//   POST /runs/estimate     {suite, case_ids?, arm_ids, repeats, judge_ids} -> Estimate (editors).
+//   POST /runs              the draft + cap_usd -> Run. Refused when an arm's model has no known price. Approved and running, `approval` set; the cap bounds the run's spend.
 //   POST /runs/{id}/cancel  -> Run (editors).
-//   POST /approvals/{id}    {cap_usd} -> Run, running (admins, within the same limits; 403 "Ask the person who runs Daimon to approve this cap." past them).
 // Spend is reserved against the approved cap (`ext.reserved`, item id to USD). A cap refusal lets running items finish, skips the pending ones (error kind `cap`), and the run ends `partial`.
 const MS_PER_ITEM = 1800
 type Sim = { id: string; created: number; cancelled?: boolean; fixed?: Run["status"]; cap?: number; capAt?: number }
@@ -190,7 +188,6 @@ const est = (arms: number, cases: number, repeats: number): Estimate => {
 runs.push(
   mkRun("run-1", "Replica against baseline", "weekly-reports", ["baseline-a", "replica"], { started_at: iso(-300), finished_at: iso(-270), spend: { total_usd: 2.31, by_category: { agent: 1.4, judge: 0.7, simulator: 0.21 } }, approval: { by: { display_name: "Sam Reed" }, at: iso(-305), cap_usd: 5 }, estimate: est(2, 8, 1), sim: { id: "run-1", created: NOW - 300 * 60_000, fixed: "done" } }),
   mkRun("run-2", "Fast variant check", "weekly-reports", ["replica", "replica-fast"], { started_at: iso(-1), spend: { total_usd: 0.44 }, approval: { by: { display_name: "Sam Reed" }, at: iso(-2), cap_usd: 3 }, estimate: est(2, 8, 1), status: "running", sim: { id: "run-2", created: NOW - 40_000, cap: 3 } }),
-  mkRun("run-3", "Pricing replay", "pricing-questions", ["baseline-a", "replica"], { status: "estimated", estimate: est(2, 3, 1), ext: { "daimon.requested_cap_usd": 40 }, sim: { id: "run-3", created: NOW, fixed: "estimated" } }),
   mkRun("run-5", "Cap check", "weekly-reports", ["replica", "replica-fast"], { started_at: iso(-90), finished_at: iso(-85), spend: { total_usd: 4.92 }, approval: { by: { display_name: "Sam Reed" }, at: iso(-95), cap_usd: 5 }, estimate: est(2, 8, 1), status: "partial", sim: { id: "run-5", created: NOW - 90 * 60_000, fixed: "partial", capAt: 5 } }),
   mkRun("run-4", "Triage replay", "support-triage", ["baseline-a", "replica"], { started_at: iso(-600), finished_at: iso(-580), spend: { total_usd: 0.9 }, approval: { by: { display_name: "Sam Reed" }, at: iso(-605), cap_usd: 2 }, estimate: est(2, 3, 1), sim: { id: "run-4", created: NOW - 600 * 60_000, fixed: "done" } }),
 )
@@ -202,7 +199,7 @@ const itemList = (r: Run & { sim: Sim }): RunItemSummary[] => {
   const list: RunItemSummary[] = []
   ids.forEach((c) => r.arms.forEach((a) => { for (let k = 0; k < r.repeats; k++) list.push({ id: `${r.id}:${c}:${a.id}:${k}`, key: `${c}:${a.id}:${k}`, case_id: c, case_revision: 2, arm_id: a.id, repeat: k, status: "pending" }) }))
   return list.map((it, i): RunItemSummary => {
-    const status: ItemStatus = r.sim.capAt != null && i >= r.sim.capAt ? "skipped" : r.status === "estimated" ? "pending" : r.sim.cancelled && i >= done ? "cancelled" : i < done ? (it.case_id === "c-chart" && it.arm_id === "replica-fast" ? "error" : "done") : i === done ? "running" : "pending"
+    const status: ItemStatus = r.sim.capAt != null && i >= r.sim.capAt ? "skipped" : r.sim.cancelled && i >= done ? "cancelled" : i < done ? (it.case_id === "c-chart" && it.arm_id === "replica-fast" ? "error" : "done") : i === done ? "running" : "pending"
     return { ...it, status }
   })
 }
@@ -392,13 +389,7 @@ const shown = ({ run: _r, queue: _q, ...c }: Stored, blind = false): Comment => 
 const bundles: string[] = []
 
 const json = (b: unknown, status = 200) => HttpResponse.json(b as never, { status })
-const LIMIT = 25
-const WORKSPACE_CAP = 100
 const needsAdmin = () => forbidden("Ask an admin or an owner.")
-const needsOperator = () => forbidden("Ask the person who runs Daimon to approve this cap.")
-/** The caps of the runs still spending. */
-const openCaps = () => runs.filter((r) => ["approved", "running"].includes(statusOf(r))).reduce((n, r) => n + (r.approval?.cap_usd ?? 0), 0)
-const pastLimits = (cap: number) => cap > LIMIT || openCaps() + cap > WORKSPACE_CAP
 const canEditSuite = (suite: string) => ["owner", "editor"].includes(callerRole(suite) ?? "")
 const draftCases = (d: { suite: { id: string }; case_ids?: string[] }) => d.case_ids?.length ?? SUITE_CASES[d.suite.id]?.length ?? 0
 export const evalsHandlers: HttpHandler[] = [
@@ -443,8 +434,7 @@ export const evalsHandlers: HttpHandler[] = [
   http.post("/api/evals/runs/estimate", async ({ request }) => {
     await wait(350); const d = (await request.json()) as { suite: { id: string }; case_ids?: string[]; arm_ids: string[]; repeats: number }
     if (!canEditSuite(d.suite.id)) return forbidden("Only editors and owners can start runs. Ask an owner.")
-    const e: RunEstimate = { ...est(d.arm_ids.length, draftCases(d), d.repeats), admin_approval_usd: LIMIT }
-    return guard() ?? json(e)
+    return guard() ?? json(est(d.arm_ids.length, draftCases(d), d.repeats))
   }),
   http.post("/api/evals/runs", async ({ request }) => {
     await wait(300); const d = (await request.json()) as { suite: { id: string; version: number }; case_ids?: string[]; arm_ids: string[]; repeats: number; cap_usd: number }
@@ -452,11 +442,7 @@ export const evalsHandlers: HttpHandler[] = [
     if (!(d.cap_usd > 0)) return json({ detail: "Set a spend cap first." }, 400)
     const id = `run-${runs.length + 1}`
     const base = { suite: d.suite, case_ids: d.case_ids, repeats: d.repeats, estimate: est(d.arm_ids.length, draftCases(d), d.repeats) }
-    // Past the operator's limits the run waits for the operator, with the cap its creator asked for.
-    const waiting = pastLimits(d.cap_usd)
-    const r = waiting
-      ? mkRun(id, `Run ${runs.length + 1}`, d.suite.id, d.arm_ids, { ...base, status: "estimated", ext: { "daimon.requested_cap_usd": d.cap_usd }, sim: { id, created: Date.now(), fixed: "estimated" } })
-      : mkRun(id, `Run ${runs.length + 1}`, d.suite.id, d.arm_ids, { ...base, status: "running", started_at: iso(0), approval: { by: { display_name: me()?.name ?? "You" }, at: iso(0), cap_usd: d.cap_usd }, sim: { id, created: Date.now(), cap: d.cap_usd } })
+    const r = mkRun(id, `Run ${runs.length + 1}`, d.suite.id, d.arm_ids, { ...base, status: "running", started_at: iso(0), approval: { by: { display_name: me()?.name ?? "You" }, at: iso(0), cap_usd: d.cap_usd }, sim: { id, created: Date.now(), cap: d.cap_usd } })
     runs.unshift(r); return json(view(r))
   }),
   http.get("/api/evals/runs/:id", async ({ params }) => {
@@ -467,14 +453,6 @@ export const evalsHandlers: HttpHandler[] = [
     const r = runOf(String(params.id)); if (!r) return notFound()
     if (!canEditSuite(r.suite.id)) return forbidden("Only editors and owners can cancel runs. Ask an owner.")
     r.sim.cancelled = true; r.sim.fixed = undefined; return json(view(r))
-  }),
-  http.post("/api/evals/approvals/:id", async ({ params, request }) => {
-    const r = runOf(String(params.id)); const b = (await request.json()) as { cap_usd: number }
-    if (!r || !(b.cap_usd > 0)) return notFound()
-    if (!isAdmin()) return needsAdmin()
-    if (pastLimits(b.cap_usd)) return needsOperator()
-    r.sim = { id: r.id, created: Date.now(), cap: b.cap_usd }; r.status = "running"; r.started_at = iso(0); r.approval = { by: { display_name: me()?.name ?? "You" }, at: iso(0), cap_usd: b.cap_usd }
-    return json(view(r))
   }),
 
   http.get("/api/evals/runs/:id/items", async ({ params, request }) => {
@@ -503,9 +481,8 @@ export const evalsHandlers: HttpHandler[] = [
     if (!r) return notFound()
     if (!canEditSuite(r.suite.id)) return forbidden("Only editors and owners can run judges. Ask an owner.")
     const full = est(r.arms.length, caseIds(r).length, 1)
-    const estimate: JudgeOutcome["estimate"] = { ...full, lines: full.lines.filter((l) => l.category === "judge"), admin_approval_usd: LIMIT }
+    const estimate: JudgeOutcome["estimate"] = { ...full, lines: full.lines.filter((l) => l.category === "judge") }
     if (b.approve_cap_usd == null) return json({ estimate, ran: false, scores: 0, spent_usd: 0, skipped: 0, failed: 0 } satisfies JudgeOutcome)
-    if (b.approve_cap_usd > LIMIT && !isAdmin()) return forbidden(`Ceilings above $${LIMIT} need an admin. Ask an admin or an owner.`)
     return json({ estimate, ran: true, scores: caseIds(r).length * r.arms.length, spent_usd: estimate.expected_usd, skipped: 0, failed: 0 } satisfies JudgeOutcome)
   }),
   http.get("/api/evals/items/:id", async ({ params, request }) => {
