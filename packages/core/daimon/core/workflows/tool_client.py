@@ -123,7 +123,7 @@ def own_server_url(settings: Settings) -> str | None:
     if not (mcp.public_url and mcp.jwt_secret):
         return None
     try:
-        return assert_public_https_url(str(mcp.public_url), what="MCP public URL")
+        return assert_public_https_url(str(mcp.public_url))
     except McpUrlError:
         return None
 
