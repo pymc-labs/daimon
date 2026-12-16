@@ -380,7 +380,7 @@ async def test_page_tools_outside_the_listed_workspaces_leave_every_list_and_are
     listed = {t.name for t in listed_tools}
     assert not listed & pages, f"page tools listed: {listed & pages}"
     assert "publish_report" in listed, "other tools stay listed"
-    assert message == "artifact_list isn't available here, so nothing was done."
+    assert message == "artifact_list isn't available here. Nothing was done."
     _assert_pageless(listed_tools)
 
 
@@ -400,7 +400,7 @@ async def test_without_pages_the_watch_tools_stay_discords_alone(
         listed = {t.name for t in await client.list_tools()}
         message = await _error(client, "list_watches", {})
     assert not listed & WATCH_TOOLS, f"watch tools listed: {listed & WATCH_TOOLS}"
-    assert message == "list_watches isn't available here, so nothing was done."
+    assert message == "list_watches isn't available here. Nothing was done."
 
 
 def _assert_pageless(tools: list[mt.Tool]) -> None:

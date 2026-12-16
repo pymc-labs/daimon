@@ -101,7 +101,7 @@ def _watchless(settings: Settings, auth: AuthIdentity) -> bool:
 
 def absent_refusal(tool: str) -> str:
     """A tool whose feature does not exist in the caller's workspace (`in_workspace`)."""
-    return f"{tool} isn't available here, so nothing was done."
+    return f"{tool} isn't available here. Nothing was done."
 
 
 _UNREADABLE: Final = (

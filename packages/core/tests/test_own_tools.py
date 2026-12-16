@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from daimon.core.own_tools import (
-    ACTION_STEP_TOOLS,
+    ACTION_STEP_ONLY_TOOLS,
     LEAD_INTAKE_STEP_TOOLS,
     NEW_OWN_TOOLS,
     REPLACED_BY,
@@ -55,7 +55,7 @@ def test_only_a_default_off_toolset_naming_a_new_tool_has_the_new_set() -> None:
 def test_hidden_tools_are_the_other_set_and_for_the_new_set_run_only_tools_outside_a_run() -> None:
     new = frozenset({"post"})
     step = {"in_workflow_step": True}
-    action = ACTION_STEP_TOOLS.keys()
+    action = ACTION_STEP_ONLY_TOOLS
     assert hidden_own_tools(new, in_routine_run=True, **step) == REPLACED_OWN_TOOLS | action
     assert "report_routine_problem" in hidden_own_tools(new, in_routine_run=False)
     for in_run in (True, False):

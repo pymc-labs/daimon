@@ -138,7 +138,7 @@ async def test_the_new_set_neither_lists_nor_finds_a_replaced_tool() -> None:
 async def test_the_old_set_neither_lists_nor_finds_a_new_tool_and_pins_none() -> None:
     listed, found = await _seen(_agent(None))
     assert listed == {"search_tools", "call_tool"}, "a waiting new tool is not pinned either"
-    assert found == {*_OLD, _NEITHER, "report_routine_problem"}
+    assert found == {*_OLD, _NEITHER, "report_routine_problem", "artifact_db_query"}
 
 
 async def test_a_list_naming_both_sets_gets_the_new_one() -> None:

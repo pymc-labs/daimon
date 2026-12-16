@@ -841,7 +841,7 @@ async def test_a_hub_client_publishes_as_its_person_where_pages_are_on(
     )
     with pytest.raises(ToolError) as absent:
         await hub_call(world.runtime, world.auth, "agent-bound", "artifact_list")
-    assert str(absent.value) == "artifact_list isn't available here, so nothing was done."
+    assert str(absent.value) == "artifact_list isn't available here. Nothing was done."
 
 
 async def _hold_with_outsider(world: World) -> uuid.UUID:
