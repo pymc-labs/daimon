@@ -78,6 +78,11 @@ so fakes stay the same. Scrub each raw bundle once: a second scrub fakes its nam
 Add `--jobs 2` or more to run the names model in that many processes; each loads it.
 The map holds only hashes and fakes, but keep it private.
 
+A company, project or channel may be `{name, aliases}`; list its acronyms as aliases.
+Each name and alias also matches its possessive (`Acme's`, `Acme'`) and slug forms
+(`acme-corp`, `acme_corp`), with the same fake. An acronym of 2 letters matches only in
+capitals, as a whole word, so `AC` leaves `ac` alone.
+
 To scrub many bundles one after another, pass the same `--learned names-found.json` to each
 `scrub` (and to `leftovers`). It is read first, as extra dictionary entries, and the names the
 model finds in a run are added to it at the end, so a name found in one bundle is replaced in
