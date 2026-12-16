@@ -7,17 +7,17 @@ An artifact is an HTML page an agent publishes and Daimon hosts: a dashboard, a 
 
 ## Before you start
 
-Artifacts need the [web app](web.md): a public address in [`DAIMON_WEB__PUBLIC_URL`](configuration.md#daimon_web__public_url) and encryption keys in [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys). Without both, the `artifacts` [feature](features.md) is unavailable and the tools are hidden.
+Artifacts need the [web app](web.md): a public address in [`DAIMON_WEB__PUBLIC_URL`](configuration.md#daimon_web__public_url) and encryption keys in [`DAIMON_CRYPTO__KEYS`](configuration.md#daimon_crypto__keys). Without both, the `artifacts` [feature](features.md) is unavailable.
 
-[`DAIMON_ARTIFACT_PAGES__WORKSPACES`](configuration.md#daimon_artifact_pages__workspaces) lists the workspaces that have artifacts, or all with `*`. Elsewhere they do not exist. Inside, the feature is off for every agent until an admin turns it on for that agent in its settings, or an operator runs:
+[`DAIMON_ARTIFACT_PAGES__WORKSPACES`](configuration.md#daimon_artifact_pages__workspaces) lists the workspaces with artifacts (`*`: all). There they are off per agent until turned on in its settings or with:
 
 ```bash
 daimon features set artifacts on --agent NAME --tenant TENANT_UUID
 ```
 
-An agent with it off has no page tools or skill, and its pages are offline. Where it is on, each conversation gets the `artifacts` skill, which teaches the page API and the limits below. Channels and threads can still turn it off.
+Off, an agent has no page tools, skill or live pages. On, its conversations get the `artifacts` skill; channels and threads can turn it off.
 
-People sign in to the web app to open a page. A public page needs only its link.
+People sign in to the web app to open a page; a public one needs only its link.
 
 ## Publish a page
 
