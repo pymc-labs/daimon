@@ -13,7 +13,7 @@ from typing import Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.own_tools import (
-    ACTION_STEP_TOOLS,
+    ACTION_STEP_ONLY_TOOLS,
     LEAD_INTAKE_STEP_TOOLS,
     NEW_OWN_TOOLS,
     ROUTINE_RUN_TOOLS,
@@ -67,7 +67,7 @@ def own_tool_set_refusal(
         return None if proxied else (f"Unknown tool: {tool_name!r}", False)
     if tool_name in ROUTINE_RUN_TOOLS:
         return ("Only a running routine can report a routine problem. Nothing was done.", True)
-    if tool_name in ACTION_STEP_TOOLS:
+    if tool_name in ACTION_STEP_ONLY_TOOLS:
         return ("Only a workflow's Action step can use this tool. Nothing was done.", True)
     if tool_name in LEAD_INTAKE_STEP_TOOLS:
         return ("Only a lead intake workflow's step can use this tool. Nothing was done.", True)
