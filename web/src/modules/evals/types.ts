@@ -100,7 +100,6 @@ export type Run = {
 /** What a reviewer gets for a run: arms only by neutral label, no name, cost or approver. */
 export type BlindRun = { id: string; suite: { id: string; version: number }; arms: string[]; case_ids: string[] | null; repeats: number; status: RunStatus; origin: string; started_at?: string; finished_at?: string }
 export type RunDraft = { suite: { id: string; version: number }; case_ids?: string[]; arm_ids: string[]; repeats: number; judge_ids: string[] }
-/** The estimate of a draft run, with the spend above which only the operator approves (an admin can approve up to it). */
 export type JudgeRequest = { id: string; kind: Judge["kind"]; models?: ModelChoice[]; aggregate: "majority" | "mean" | "all"; batch: boolean; approve_cap_usd?: number }
 export type JudgeOutcome = { estimate: Estimate; ran: boolean; scores: number; spent_usd: number; skipped: number; failed: number }
 export type ItemStatus = "pending" | "running" | "done" | "error" | "skipped" | "cancelled"
