@@ -31,3 +31,17 @@ def agent_lookup(
         return None
 
     return lookup
+
+
+ServerLookup = Callable[[uuid.UUID], Awaitable[list[str]]]
+"""The URLs of the MCP servers a workspace's agents connect."""
+
+
+def server_lookup(
+    sessions: async_sessionmaker[AsyncSession], anthropic: AsyncAnthropic
+) -> ServerLookup:
+    async def lookup(tenant_id: uuid.UUID) -> list[str]:
+        agents = await list_agents_by_tenant(anthropic, tenant_id=tenant_id, records=sessions)
+        return [server.url for agent in agents for server in agent.mcp_servers]
+
+    return lookup

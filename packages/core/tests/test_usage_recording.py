@@ -707,3 +707,30 @@ async def test_record_auxiliary_usage_meters_an_openai_side_call_at_its_price(
             output_tokens=1,
             cache_read_input_tokens=0,
         )
+
+
+async def test_record_auxiliary_usage_prices_summed_usage_at_the_base_tier(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant = await make_tenant(db_session)
+    model, rates = next((m, r) for m, r in MODEL_PRICING.items() if r.long_context)
+    assert rates.long_context is not None, "the table has a model with a long-context tier"
+    costs = [
+        await usage_recording.record_auxiliary_usage(
+            purpose="eval_cli",
+            provider="anthropic",
+            sessionmaker=db_session_factory,
+            tenant_id=tenant.id,
+            platform_user_id=None,
+            model_id=model,
+            input_tokens=1_000_000,
+            output_tokens=0,
+            cache_read_input_tokens=0,
+            summed=summed,
+        )
+        for summed in (True, False)
+    ]
+    assert costs == [pytest.approx(rates.input), pytest.approx(rates.long_context.input)], (
+        "summed turns never reach the long-context tier; one long prompt does"
+    )
