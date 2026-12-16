@@ -168,13 +168,14 @@ The web app can do both too.
 
 ## Where to use it
 
-Evals live in the evals section of the [web app](web.md) and in the operator
-`daimon evals` commands. Chat does not offer them. The same rules apply on both:
+Evals live in the operator `daimon evals` commands. Chat does not offer them.
 
 <!-- knowledge: web -->
-- The web app, under `/api/evals`. The section is on by default. A workspace
-  admin can hide it under **Admin** > **Settings**, and a deployment that sets
-  [`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules) has to list
-  `evals` to keep it.
+They also live in the evals section of the [web app](web.md), under `/api/evals`.
+The section is on by default. A workspace admin can hide it under **Admin** >
+**Settings**, and a deployment that sets
+[`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules) has to list `evals`
+to keep it.
 <!-- /knowledge -->
-- The `daimon evals` commands.
+
+The same rules apply on both.
