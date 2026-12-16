@@ -3181,11 +3181,6 @@ class EvalsSettings(BaseModel):
             "provider with an arm it judges. Empty: judging names its models."
         ),
     )
-    admin_approval_usd: float = Field(
-        default=25.0,
-        gt=0,
-        description="Eval spending ceilings above this, in USD, need an admin to approve them.",
-    )
     kappa_warn: float = Field(
         default=0.4,
         ge=-1,

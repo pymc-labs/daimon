@@ -279,7 +279,7 @@
    "exempt": "evals are web-only for now"
   },
   "POST /api/evals/queues": {
-   "exempt": "evals are web-only for now"
+   "exempt": "review queue setup is done by a person in the web app or the CLI"
   },
   "POST /api/evals/runs/{run_id}/judge": {
    "exempt": "evals are web-only for now"

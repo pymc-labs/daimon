@@ -85,6 +85,8 @@ class JudgeDeps:
     """Text of a blob (file text, reference files); None when it is not there."""
     tenant_id: str
     """The workspace the calls are made and paid for."""
+    markup: float = 1.0
+    """What the workspace pays per raw USD: every cost, bound and estimate is in billed USD."""
     batch: JudgeBatch | None = None
     interactive: bool = False
     """False and `batch` set: calls go through the batch API."""
@@ -411,7 +413,9 @@ def rates_for(model: ModelChoice, prompt_tokens: int = 0) -> ModelRates:
         raise JudgeUnpriced(model.model) from None
 
 
-def cost_usd(model: ModelChoice, completion: Completion, *, batch: bool = False) -> float:
+def cost_usd(
+    model: ModelChoice, completion: Completion, *, batch: bool = False, markup: float = 1.0
+) -> float:
     prompt = completion.input_tokens + completion.cache_read_tokens
     rates = rates_for(model, prompt)
     cost = (
@@ -419,30 +423,34 @@ def cost_usd(model: ModelChoice, completion: Completion, *, batch: bool = False)
         + completion.cache_read_tokens * rates.cache_read
         + completion.output_tokens * rates.output
     ) / 1_000_000
-    return cost * BATCH_DISCOUNT if batch else cost
+    return (cost * BATCH_DISCOUNT if batch else cost) * markup
 
 
-def _planned_cost(call: PlannedCall, *, batch: bool) -> float:
+def _planned_cost(call: PlannedCall, *, batch: bool, markup: float) -> float:
     guess = Completion("", (len(call.system) + len(call.prompt)) // 4, EXPECTED_OUTPUT_TOKENS)
-    return cost_usd(call.model, guess, batch=batch)
+    return cost_usd(call.model, guess, batch=batch, markup=markup)
 
 
-def bound_usd(call: PlannedCall, *, batch: bool) -> float:
+def bound_usd(call: PlannedCall, *, batch: bool, markup: float = 1.0) -> float:
     """The most a call can cost: a token is at least one byte, and the answer stops at
     `MAX_TOKENS`."""
     size = len(call.system.encode()) + len(call.prompt.encode())
-    return cost_usd(call.model, Completion("", size, MAX_TOKENS), batch=batch)
+    return cost_usd(call.model, Completion("", size, MAX_TOKENS), batch=batch, markup=markup)
 
 
 def estimate(
-    calls: Sequence[PlannedCall], *, batch: bool = False, at: datetime | None = None
+    calls: Sequence[PlannedCall],
+    *,
+    batch: bool = False,
+    at: datetime | None = None,
+    markup: float = 1.0,
 ) -> Estimate:
     """What these calls should cost: low is half, high double, the way defaults are bounded."""
     totals: dict[tuple[str, str], list[float]] = {}
     for call in calls:
         entry = totals.setdefault((call.judge_id, call.model.model), [0, 0.0])
         entry[0] += 1
-        entry[1] += _planned_cost(call, batch=batch)
+        entry[1] += _planned_cost(call, batch=batch, markup=markup)
     expected = sum(v[1] for v in totals.values())
     lines = [
         EstimateLine(
@@ -539,7 +547,7 @@ async def judge(
     room = asyncio.Condition()
 
     async def one(call: PlannedCall) -> Score | None:
-        bound = bound_usd(call, batch=False)
+        bound = bound_usd(call, batch=False, markup=deps.markup)
         async with gate:
             async with room:
                 await room.wait_for(lambda: meter.fits(bound) or not meter.holds)
@@ -552,7 +560,7 @@ async def judge(
                 done = await deps.client.complete(
                     call.model, call.system, call.prompt, MAX_TOKENS, tenant_id=deps.tenant_id
                 )
-                cost = cost_usd(call.model, done)
+                cost = cost_usd(call.model, done, markup=deps.markup)
                 return _score(deps, call, done, cost)
             finally:
                 async with room:
@@ -573,7 +581,7 @@ async def _run_batched(
     """One batch per model, holding only as many calls as the cap pays for at worst case."""
     chosen: list[tuple[PlannedCall, float]] = []
     for call in calls:
-        bound = bound_usd(call, batch=True)
+        bound = bound_usd(call, batch=True, markup=deps.markup)
         if meter.fits(bound):
             meter.hold(bound)
             chosen.append((call, bound))
@@ -594,7 +602,7 @@ async def _run_batched(
                 meter.settle(call, bound, None)
             continue
         for (call, bound), done in zip(group, answers, strict=True):
-            cost = cost_usd(model, done, batch=True)
+            cost = cost_usd(model, done, batch=True, markup=deps.markup)
             meter.settle(call, bound, cost)
             scores.append(_score(deps, call, done, cost))
     if errors and not scores:

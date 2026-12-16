@@ -97,11 +97,11 @@ daimon evals runs judge RUN_ID --approve 5    # run, spending at most 5 USD
 daimon evals runs compare RUN_ID --blind
 ```
 
-Judging is paid. It never runs without an approved spending ceiling and never spends
-past it. A ceiling above
-[`DAIMON_EVALS__ADMIN_APPROVAL_USD`](configuration.md#daimon_evals__admin_approval_usd)
-needs an admin. Agents over MCP can only ask for the estimate. The run keeps the spend
-and who approved it. Running again replaces the same scores.
+Judging is paid from the workspace's credits, under the person who starts it, and
+it counts against their allowance. It never runs without a spending ceiling and never
+spends past it. Amounts are what the workspace is billed, markup included. Judging
+does not start once the credits or the allowance are used up. The run keeps the spend
+and the ceiling. Running again replaces the same scores.
 
 Name the judge models, or set a default panel in
 [`DAIMON_EVALS__JUDGE_MODELS`](configuration.md#daimon_evals__judge_models). A judge
