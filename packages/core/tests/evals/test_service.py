@@ -114,13 +114,14 @@ async def test_share_when_viewer_added_then_suite_case_and_run_are_visible(
 ) -> None:
     service, alex, _ = await _setup(db_session, db_session_factory, "member")
     sam = Subject(tenant_id=alex.tenant_id, platform="web", key="sam", role="member")
-    await service.import_bundle(alex, _chunks(to_zip(_files())))
+    report = await service.import_bundle(alex, _chunks(to_zip(_files())))
+    [run_id] = report.runs
     assert await service.suites(sam) == [], "unshared suites stay hidden"
     await service.share(alex, SUITE, [Share(kind="person", id="sam", role="viewer")])
     assert [s.id for s in await service.suites(sam)] == [SUITE], "a shared suite is visible"
     case = json.loads(EXAMPLE.read(CASES))
     assert (await service.case(sam, SUITE, case["id"]))["id"] == case["id"], "its cases too"
-    assert (await service.run(sam, RUN)).id == RUN, "and its runs"
+    assert (await service.run(sam, run_id)).id == run_id, "and its runs"
 
 
 async def test_imported_run_when_unfinished_then_stored_as_cancelled_record(
