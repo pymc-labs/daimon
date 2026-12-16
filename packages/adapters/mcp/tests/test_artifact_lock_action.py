@@ -31,7 +31,7 @@ WRITE = {"kind": "action", "tool": "daimon-mcp/artifact_db_write", "args": {"slu
 
 
 def _runtime(world: World) -> SimpleNamespace:
-    resolver = SimpleNamespace(resolve=lambda *_a, **_k: Membership(is_member=True))
+    resolver = SimpleNamespace(resolve=lambda *_a, **_k: Membership(is_member=True))  # pyright: ignore[reportUnknownLambdaType]
     settings = Settings(
         _env_file=None,  # pyright: ignore[reportCallIssue]
         database={"url": "postgresql+asyncpg://u:p@h/db"},  # pyright: ignore[reportArgumentType]
@@ -114,7 +114,7 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
         assert await capability_gate.step_refusal(runtime, auth, "artifact_db_write", {}) is None  # type: ignore[arg-type]
         rows = [BatchWrite(collection="_feed", doc_id=n, data={"n": n}) for n in "ab"]
         written = await write_impl(
-            runtime,
+            runtime,  # type: ignore[arg-type]
             auth,
             slug="feed",
             writes=rows,
