@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from daimon.core._models import (
     WorkflowEventBuffer,
@@ -139,6 +139,47 @@ async def count_answers(session: AsyncSession, wait_id: uuid.UUID, route: str) -
         )
     )
     return found or 0
+
+
+async def pending_people(
+    session: AsyncSession, run_ids: Collection[uuid.UUID]
+) -> dict[uuid.UUID, set[str]]:
+    """Per run, the account ids asked by an open approval or question who have not
+    answered it yet."""
+    if not run_ids:
+        return {}
+    waits = (
+        await session.execute(
+            select(WorkflowWait.id, WorkflowWait.run_id, WorkflowWait.addressees).where(
+                WorkflowWait.run_id.in_(run_ids),
+                WorkflowWait.status == "waiting",
+                WorkflowWait.kind.in_(("approval", "question")),
+            )
+        )
+    ).all()
+    answered = (
+        await session.execute(
+            select(WorkflowWaitAnswer.wait_id, WorkflowWaitAnswer.account_id).where(
+                WorkflowWaitAnswer.wait_id.in_([w.id for w in waits])
+            )
+        )
+    ).all()
+    done = {(a.wait_id, str(a.account_id)) for a in answered}
+    out: dict[uuid.UUID, set[str]] = {}
+    for w in waits:
+        asked = {str(a) for a in cast("list[object]", w.addressees or [])}
+        out.setdefault(w.run_id, set()).update(a for a in asked if (w.id, a) not in done)
+    return out
+
+
+async def dm_addressee_ids(session: AsyncSession, run_id: uuid.UUID) -> set[str]:
+    """The account ids a run's asks reached by DM, open or closed."""
+    rows = await session.scalars(
+        select(WorkflowWait.addressees).where(
+            WorkflowWait.run_id == run_id, WorkflowWait.deliver == "dm"
+        )
+    )
+    return {str(a) for addressees in rows for a in cast("list[object]", addressees or [])}
 
 
 async def decide(
@@ -430,22 +471,23 @@ async def posts_by_message(
     return [(WaitPost.model_validate(post), Wait.model_validate(wait)) for post, wait in rows]
 
 
-async def open_post_for(
+async def list_open_posts_for(
     session: AsyncSession,
     *,
     tenant_ids: Sequence[uuid.UUID],
     platform: str,
     thread_id: str | None,
     reply_to: str | None,
-) -> tuple[WaitPost, Wait] | None:
-    """The open ask a message answers: posted into its thread, or the message it replies to."""
+) -> list[tuple[WaitPost, Wait]]:
+    """The open asks a message may answer, one post each, newest first: the one it replies
+    to, else those posted into its thread."""
     for column, value in (
-        (WorkflowWaitPost.thread_id, thread_id),
         (WorkflowWaitPost.message_id, reply_to),
+        (WorkflowWaitPost.thread_id, thread_id),
     ):
         if value is None:
             continue
-        row = (
+        rows = (
             await session.execute(
                 select(WorkflowWaitPost, WorkflowWait)
                 .join(WorkflowWait, WorkflowWait.id == WorkflowWaitPost.wait_id)
@@ -456,9 +498,11 @@ async def open_post_for(
                     WorkflowWait.status == "waiting",
                 )
                 .order_by(WorkflowWaitPost.created_at.desc())
-                .limit(1)
             )
-        ).first()
-        if row is not None:
-            return WaitPost.model_validate(row[0]), Wait.model_validate(row[1])
-    return None
+        ).all()
+        found: dict[uuid.UUID, tuple[WaitPost, Wait]] = {}
+        for post, wait in rows:
+            found.setdefault(wait.id, (WaitPost.model_validate(post), Wait.model_validate(wait)))
+        if found:
+            return list(found.values())
+    return []

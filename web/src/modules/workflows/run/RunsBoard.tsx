@@ -6,7 +6,7 @@ import { QueryState } from "@/components/QueryState"
 import { useBoard, useCalendar } from "../api"
 import type { Board, Calendar, RunCard, WaitingReason } from "../types"
 import { RunBadge } from "../ui"
-import { monthOf, monthWeeks, shiftMonth } from "./lib"
+import { monthOf, monthWeeks, shiftMonth, waitingOn } from "./lib"
 
 const ATTENTION: Partial<Record<WaitingReason, { icon: LucideIcon; label: string }>> = {
   approval: { icon: Hourglass, label: "Approval" },
@@ -32,7 +32,7 @@ function Card({ c }: { c: RunCard }) {
       {rest.map(([k, v]) => <span key={k} className="mt-1 flex gap-1.5 text-xs text-muted-foreground"><span className="text-faint">{k}</span><span className="truncate">{String(v)}</span></span>)}
       {(a || ended) && (
         <span className="mt-2 flex items-center gap-2 text-xs">
-          {a && <span className="inline-flex h-5 items-center gap-1 rounded border bg-background px-1.5 text-[11px] font-medium text-warning"><a.icon className="size-3" />{a.label}</span>}
+          {a && <span className="inline-flex h-5 items-center gap-1 rounded border bg-background px-1.5 text-[11px] font-medium text-warning"><a.icon className="size-3" />{c.run.waiting_on ? waitingOn(c.run.waiting_on) : a.label}</span>}
           {ended && <RunBadge status={c.run.status} />}
         </span>
       )}

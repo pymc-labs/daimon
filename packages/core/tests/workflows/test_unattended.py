@@ -16,6 +16,7 @@ from daimon.core.workflows.unattended import (
     decide_unattended_call,
     exposed_at_run,
     scope_allows,
+    waiver_at_run,
     write_rule,
 )
 from daimon.core.workflows.validate import validate_spec
@@ -161,6 +162,50 @@ def test_a_manual_run_and_a_for_each_waiver_read_alike_in_the_validator_and_at_r
         assert exposed_at_run(spec, "each", untrusted_inputs=untrusted("manual")) is exposed, (
             f"the run, waiver {waiver}"
         )
+
+
+def _waived_spec(waiver: str | None) -> Spec:
+    """A manual run whose inputs reach an agent step that writes and then an Action."""
+    q = "${{ inputs.q }}"
+    agent: dict[str, JsonValue] = {"kind": "agent", "agent": "w", "instructions": "x"}
+    agent |= {"inputs": {"q": q}, "writes": "allow", "next": "b"}
+    action: dict[str, JsonValue] = {"kind": "action", "tool": "calendar/create_event"}
+    action |= {"args": {"t": q}, "next": "f"}
+    document: dict[str, JsonValue] = {
+        "schema": "daimon.workflow/v1",
+        "name": "T",
+        "start": "a",
+        "inputs": {"type": "object", "properties": {"q": {"type": "string"}}},
+        "nodes": {"a": agent, "b": action, "f": {"kind": "finish"}},
+    }
+    return parse_spec(document | ({"untrusted_waiver": waiver} if waiver else {}))
+
+
+def test_a_workflow_waiver_lifts_the_rule_of_two_for_every_step_but_not_its_write_grants() -> None:
+    """The validator and the run agree; the waiver is one grant with no step, every write
+    still needs its own grant, and a write it lets through says so (`waived`)."""
+    bare = _waived_spec(None)
+    assert {p.node for p in validate_spec(bare).errors if p.code == "rule_of_two"} == {"a", "b"}
+    spec = _waived_spec("Calendar invites only; reviewed weekly.")
+    checked = validate_spec(spec)
+    assert not [p for p in checked.errors if p.code == "rule_of_two"], checked.errors
+    grants = {(g.kind, g.node) for g in checked.grants}
+    assert ("untrusted_waiver", None) in grants, grants
+    assert {("unattended_write", "a"), ("unattended_write", "b")} <= grants, "writes need grants"
+    run = untrusted("manual")
+    for node in ("a", "b"):
+        assert not exposed_at_run(spec, node, untrusted_inputs=run), node
+        assert waiver_at_run(spec, node, untrusted_inputs=run) == spec.untrusted_waiver, node
+        assert waiver_at_run(bare, node, untrusted_inputs=run) is None, node
+    policy = ToolSafetyPolicy()
+    waived = decide_unattended_call(policy, Call("calendar", "create_event", "allow", waived=True))
+    assert (waived.verdict, waived.reason) == ("allow", "waived"), waived
+    for call, verdict in (
+        (Call("calendar", "create_event", "propose", waived=True), "propose"),
+        (Call("calendar", "create_event", "ask", waived=True), "propose"),
+        (Call("calendar", "create_event", "refuse", waived=True), "refuse"),
+    ):
+        assert decide_unattended_call(policy, call).verdict == verdict, f"{call.writes} stays"
 
 
 def test_every_start_path_counts_inputs_as_untrusted_as_the_taint_rule_does() -> None:

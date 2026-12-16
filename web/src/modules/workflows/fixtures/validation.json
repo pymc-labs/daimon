@@ -14,7 +14,10 @@
   "cost",
   "bad_place",
   "private_place",
-  "private_output"
+  "private_output",
+  "waiver_too_long",
+  "approval_options",
+  "schema"
  ],
  "cases": [
   {
@@ -7426,6 +7429,294 @@
     "private_ask:c",
     "private_ask:e",
     "review_auto:a"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "a workflow waiver over 300 characters",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "approval",
+      "approvers": [
+       "editors"
+      ],
+      "routes": {
+       "approve": "f",
+       "reject": "f"
+      }
+     },
+     "f": {
+      "kind": "finish"
+     }
+    },
+    "untrusted_waiver": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+   },
+   "errors": [
+    "waiver_too_long:"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "a step waiver over 300 characters",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "for_each",
+      "items": "${{ inputs.releases }}",
+      "do": {
+       "kind": "agent",
+       "instructions": "Look.",
+       "output": {
+        "x": {
+         "type": "string"
+        }
+       },
+       "untrusted_waiver": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+      },
+      "next": "f"
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "no_agent:ask",
+    "waiver_too_long:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "an item choice with an option named like an answer",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "for_each",
+      "items": "${{ inputs.releases }}",
+      "do": {
+       "kind": "approval",
+       "approvers": [
+        "editors"
+       ],
+       "answer": "choice",
+       "options": [
+        "approve",
+        "later"
+       ]
+      },
+      "next": "f",
+      "concurrency": 50
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "approval_options:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "options on an item that is not a choice",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "for_each",
+      "items": "${{ inputs.releases }}",
+      "do": {
+       "kind": "approval",
+       "approvers": [
+        "editors"
+       ],
+       "options": [
+        "yes",
+        "no"
+       ]
+      },
+      "next": "f"
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "approval_options:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "options on an approval step",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "approval",
+      "approvers": [
+       "editors"
+      ],
+      "answer": "choice",
+      "options": [
+       "yes",
+       "no"
+      ],
+      "routes": {
+       "yes": "f",
+       "no": "f"
+      }
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "approval_options:ask"
+   ],
+   "warnings": []
+  },
+  {
+   "name": "workflow items over 10 at once",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Sign-offs",
+    "triggers": [
+     {
+      "id": "manual",
+      "kind": "manual"
+     }
+    ],
+    "inputs": {
+     "type": "object",
+     "required": [
+      "releases"
+     ],
+     "properties": {
+      "releases": {
+       "type": "array"
+      }
+     }
+    },
+    "start": "ask",
+    "nodes": {
+     "ask": {
+      "kind": "for_each",
+      "items": "${{ inputs.releases }}",
+      "do": {
+       "kind": "workflow",
+       "workflow": "child"
+      },
+      "next": "f",
+      "concurrency": 11
+     },
+     "f": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "schema:ask"
    ],
    "warnings": []
   }
