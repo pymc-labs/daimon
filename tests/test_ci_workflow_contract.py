@@ -101,7 +101,7 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
     for suite in {leg["suite"] for leg in legs + discord_legs}:
         assert len({leg["paths"] for leg in legs + discord_legs if leg["suite"] == suite}) == 1
     assert {leg["suite"] for leg in legs} == {
-        "core", "mcp", "slack", "teams", "web", "parity", "simulated",
+        "core", "mcp", "slack", "teams", "web", "parity", "simulated", "recorded",
     }  # fmt: skip
     assert {leg["suite"] for leg in discord_legs} == {"discord"}
     for name in ("pytest-db", "pytest-discord"):
@@ -139,6 +139,8 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
         # Core's compute caller and task scripts against the session server. The image
         # build itself is a docker-build step, which a deploy does not wait for.
         "compute-session",
+        # The door package and its frozen contract: a deploy waits for them like any leg.
+        "door",
     }
     # No status override: GitHub's default needs gate skips after failure/skip.
     assert not any(status in deploy["if"] for status in ("always()", "failure()", "cancelled()"))

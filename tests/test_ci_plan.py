@@ -47,6 +47,10 @@ def _ci() -> dict[str, Any]:
         ("tests/simulated/test_x.py", "simulated"),
         ("tests/golden/turn.json", "golden"),
         ("packages/testing/daimon/testing/asgi.py", "testing"),
+        ("packages/testing/daimon/testing/door_fixtures/CONTRACT.md", "door"),
+        ("packages/door/daimon_door/_door.py", "door"),
+        ("docs/examples/signed_server.py", "door"),
+        ("docs/door-package.md", "docs"),
         ("packages/core/daimon/core/x.py", "core"),
         ("packages/core/alembic/versions/0100_x.py", "migrations"),
         ("packages/core/daimon/core/_models.py", "migrations"),
@@ -89,33 +93,39 @@ def test_unknown_base_or_root_file_runs_everything() -> None:
     assert _tests(["docs/x.md", "pyproject.toml"]) == every
 
 
-def test_prose_runs_nothing() -> None:
-    assert _tests(["README.md", "CHANGELOG.md"]) == (set(), set())
+def test_prose_runs_only_the_door() -> None:
+    assert _tests(["README.md", "CHANGELOG.md"]) == ({"door"}, {"pytest-light"})
 
 
 def test_a_docs_page_runs_the_tests_that_read_the_docs() -> None:
     suites, jobs = _tests(["docs/self-hosting.md"])
-    assert suites == {"core", "parity"} and jobs == {"pytest-db"}, (
-        "the docs knowledge and parity tests"
-    )
+    assert suites == {"core", "parity", "door"}, "the docs knowledge and parity tests"
+    assert jobs == {"pytest-db", "pytest-light"}
 
 
 def test_web_adapter_change_runs_only_its_suites() -> None:
     paths = ["packages/adapters/web/daimon/adapters/web/app.py"]
     suites, jobs = _tests(paths)
-    assert suites == {"web", "parity", "lint", "shard-check", "image-daimon"}
-    assert jobs == {"lint", "pytest-db", "shard-check", "docker-build", "image-smoke"}
-    # Only the selected legs start.
+    assert suites == {"web", "parity", "lint", "shard-check", "image-daimon", "door"}
+    assert jobs == {
+        "lint",
+        "pytest-db",
+        "pytest-light",
+        "shard-check",
+        "docker-build",
+        "image-smoke",
+    }
+    # Only the selected legs start, and the door's whatever the change.
     result = plan.plan_tests(paths)
     legs = {job: json.loads(result[job])["include"] for job in plan.MATRICES}
     assert [leg["suite"] for leg in legs["pytest-db"]] == ["web", "parity"]
-    assert legs["pytest-light"] == []
+    assert legs["pytest-light"] == [{"suite": "door", "paths": "packages/door"}]
 
 
-def test_a_workflow_change_runs_only_the_repo_tests() -> None:
+def test_a_workflow_change_runs_the_repo_tests_and_the_door() -> None:
     suites, jobs = _tests([".github/workflows/deploy.yml", "tests/test_ci_plan.py"])
-    assert suites == {"core", "lint", "shard-check"}
-    assert jobs == {"lint", "pytest-db", "shard-check"}
+    assert suites == {"core", "lint", "shard-check", "door"}
+    assert jobs == {"lint", "pytest-db", "pytest-light", "shard-check"}
     legs = json.loads(plan.plan_tests([".github/workflows/deploy.yml"])["pytest-db"])["include"]
     assert {leg["suite"] for leg in legs} == {"core"}
 
@@ -146,11 +156,23 @@ def test_a_migration_runs_the_upgrade_check_and_nothing_else_does() -> None:
     _, jobs = _tests(["packages/adapters/slack/daimon/adapters/slack/app.py"])
     assert "migration-upgrade" not in jobs
     _, jobs = _tests(["scripts/ci/migration_upgrade.py"])
-    assert jobs == {"lint", "migration-upgrade"}
+    assert jobs == {"lint", "migration-upgrade", "pytest-light"}
     _, jobs = _tests(["tests/simulated/test_discord.py"])
     assert "image-smoke" in jobs
     _, jobs = _tests(["scripts/ci/image_tls_check.py"])
-    assert jobs == {"lint", "docker-build", "image-smoke", "pytest-db"}, "the check's own test"
+    assert jobs == {"lint", "docker-build", "image-smoke", "pytest-db", "pytest-light"}, (
+        "the check's own test"
+    )
+
+
+def test_a_door_change_runs_the_door_and_the_examples_replay() -> None:
+    for path in (
+        "packages/door/daimon_door/_door.py",
+        "packages/testing/daimon/testing/door_fixtures/CONTRACT.md",
+        "docs/examples/fastmcp_server.py",
+    ):
+        suites, _ = _tests([path])
+        assert suites == {"door", "mcp", "lint"}, path
 
 
 def test_a_journey_file_runs_the_journeys() -> None:
@@ -198,6 +220,7 @@ _LEAVES = {
     "notebook-host": "notebook_host",
     "report-host": "report_host",
     "compute-session": "compute_session",
+    "door": "daimon_door",
 }
 
 
@@ -541,20 +564,7 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
 #: Test folders no CI job runs, and why. Each folder that holds a test module is found from
 #: the tree: every top `tests` folder under `packages/`, `apps/` and `qa/`, and each folder
 #: of the top `tests`, whose own `test_*.py` files count one by one.
-_NOT_IN_CI: dict[str, str] = {
-    "tests/baselines": (
-        "never given a job; its tests run offline except the SQL check, which needs an owned "
-        "`daimon_test_nc_*` database and refuses CI's shared `daimon_test`"
-    ),
-    "tests/golden": (
-        "never given a job; the recorded goldens are replayed by `tests/parity`, but this "
-        "folder's own offline tests run nowhere, and some fail on main today"
-    ),
-    "tests/judge": (
-        "never given a job; only `test_manual.py` needs the `judge` marker and a login, the "
-        "rest are offline tests, and some fail on main today"
-    ),
-}
+_NOT_IN_CI: dict[str, str] = {}
 
 
 def _test_units() -> set[str]:
