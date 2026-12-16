@@ -229,14 +229,15 @@ def human_answer(node: ApprovalNode) -> bool:
 
 def untrusted_output(node: AnyNode) -> bool:
     """Steps whose output is outside data whatever they read; a Daimon action's is not when
-    it says so (`trusted_output`)."""
-    if isinstance(node, ApprovalNode):
-        return human_answer(node)
-    if isinstance(node, ActionNode):
-        server, _, name = node.tool.rpartition("/")
+    it says so (`trusted_output`). A For each's output is its items' outputs."""
+    inner = node.do if isinstance(node, ForEachNode) else node
+    if isinstance(inner, ApprovalNode):
+        return human_answer(inner)
+    if isinstance(inner, ActionNode):
+        server, _, name = inner.tool.rpartition("/")
         action = daimon_action(server, name)
         return action is None or not action.trusted_output
-    return isinstance(node, WaitNode)
+    return isinstance(inner, WaitNode)
 
 
 def _agent_tools(node: AgentNode, spec: Spec, catalog: Catalog) -> frozenset[str]:
