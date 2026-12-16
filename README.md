@@ -13,19 +13,28 @@
 
 Define which tools agents can use, require independent approval for changes and verify the record of each workflow run.
 
-[Run Daimon locally](docs/quickstart.md)
+[Test a two-person approval](docs/how-daimon-works.md#test-a-two-person-approval) &nbsp;&nbsp; [Run Daimon locally](docs/quickstart.md)
 
 </div>
 
 ## One workflow across teams
 
-Two teams can ask the same question in different channels. Both can run the same reviewed calculation, even when they have access to different records.
+Two teams run the same workflow. Each sees only the records its data service permits. In this example, two reviewers must approve the result before it can be published.
+
+```mermaid
+flowchart TD
+    A["Run the reviewed calculation<br/>on permitted records"] --> B{"Two reviewers<br/>approve?"}
+    B -->|Yes| C["Publish the result"]
+    B -->|Rejection or timeout| D["Stop without<br/>publishing"]
+    C -.-> E["Verify the run record<br/>with the CLI"]
+    D -.-> E
+```
 
 **Access.** Daimon checks [workspace and channel permissions](docs/permissions.md). Your data service checks which records it can return to that audience.
 
-**Execution.** Put the calculation behind a [tool](docs/mcp-servers.md) and call it from a fixed [workflow step](docs/workflows.md). That step runs the code your team selected. In a free-form conversation, the agent can choose whether to call the tool.
+**Execution.** Put the calculation behind a [tool](docs/mcp-servers.md) and call it from a fixed [workflow step](docs/workflows.md). That step runs the code your team selected.
 
-**Approval.** Put an [approval step](docs/workflows.md#asks-in-chat) before publication. With self-approval disabled, the person who starts a live run cannot approve it, even if they’re a listed reviewer. Each reviewer counts once.
+**Approval.** Set the [approval step](docs/workflows.md#asks-in-chat) to require two approvals and disable self-approval. The person who starts a live run cannot approve it, even if they’re a listed reviewer. Each reviewer counts once.
 
 A workflow Action uses the agent’s credentials. Limit those credentials to the records its audience may see. For interactive calls, a [signed request](docs/mcp-servers.md#let-a-server-verify-who-is-calling) lets a compatible server verify who asked.
 
@@ -40,15 +49,6 @@ Use [`daimon workflows verify`](docs/workflows.md#cli) to check the integrity of
 ## What runs where
 
 You operate Daimon and Postgres. Requests can enter through [Microsoft Teams](docs/teams.md), [Slack](docs/slack.md), Discord or a schedule. Developers can [call a Daimon agent](docs/web.md#agent-setup-beyond-the-config) from Claude Code, Codex or another compatible MCP client. Daimon applies its rules to calls routed through it.
-
-```mermaid
-flowchart TD
-    A["Chat or schedule"] --> B["Daimon workers"]
-    B <--> C[("Postgres<br/>Session data")]
-    B <--> D["Model<br/>provider"]
-    B --> E["Tool rules<br/>and approval"]
-    E -->|Allowed| F["Your server<br/>checks access"]
-```
 
 The [provider comparison](docs/providers.md#compare-backends) covers Anthropic Managed Agents, the OpenAI Agents API and Gemini managed agents. Review [which messages, files and tool results can reach your provider](PRIVACY.md).
 
