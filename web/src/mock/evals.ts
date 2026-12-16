@@ -21,13 +21,13 @@ const ARMS: Arm[] = [
 ]
 
 // ---------- cases ----------
-type Spec = { id: string; title: string; platform: Platform; fidelity: Case["fidelity"]["level"]; tags: string[]; flags?: string[]; ask: string; kind: "md" | "pdf" | "img" | "csv" | "slides" | "json" | "text" }
+type Spec = { id: string; title: string; platform: Platform; fidelity: Case["fidelity"]["level"]; tags: string[]; ask: string; kind: "md" | "pdf" | "img" | "csv" | "slides" | "json" | "text" }
 const SPECS: Spec[] = [
   { id: "c-spend", title: "Summarize last week's channel spend", platform: "discord", fidelity: "full", tags: ["reporting"], ask: "Can you summarize last week's channel spend?", kind: "md" },
   { id: "c-launch", title: "Draft a launch announcement", platform: "slack", fidelity: "tools", tags: ["writing"], ask: "Draft a short launch announcement for the new dashboard.", kind: "md" },
-  { id: "c-issue", title: "Open an issue for the failing build", platform: "discord", fidelity: "full", tags: ["engineering"], flags: ["expectations_unreviewed"], ask: "The nightly build fails again. Open an issue for it.", kind: "text" },
+  { id: "c-issue", title: "Open an issue for the failing build", platform: "discord", fidelity: "full", tags: ["engineering"], ask: "The nightly build fails again. Open an issue for it.", kind: "text" },
   { id: "c-pricing", title: "Compare two pricing options", platform: "teams", fidelity: "text", tags: ["analysis"], ask: "Compare the two pricing options and send me the table.", kind: "csv" },
-  { id: "c-deck", title: "Prepare the quarterly review deck", platform: "teams", fidelity: "tools", tags: ["writing", "slides"], flags: ["file_rebuilt"], ask: "Prepare the quarterly review deck.", kind: "slides" },
+  { id: "c-deck", title: "Prepare the quarterly review deck", platform: "teams", fidelity: "tools", tags: ["writing", "slides"], ask: "Prepare the quarterly review deck.", kind: "slides" },
   { id: "c-actions", title: "Extract action items from the thread", platform: "slack", fidelity: "full", tags: ["writing"], ask: "Pull the action items out of this thread.", kind: "json" },
   { id: "c-report", title: "Create the monthly report", platform: "web", fidelity: "authored", tags: ["reporting"], ask: "Create the monthly report as a PDF.", kind: "pdf" },
   { id: "c-chart", title: "Chart the signup trend", platform: "web", fidelity: "tools", tags: ["analysis"], ask: "Chart the signup trend for the last quarter.", kind: "img" },
@@ -68,7 +68,7 @@ function buildCase(s: Spec): Case {
         { id: "x2", surface: "mcp", service: "files", tool: "read_file", kind: "read", origin: "recorded", request: { args: { path: "numbers.csv" } }, response: { result: { rows: 120 } } },
         ...(write ? [{ id: "x3", surface: "http", service: "tracker", tool: "issues.create", kind: "write" as const, origin: "recorded" as const, request: { http: { method: "POST", url: "https://tracker.example/api/issues" } }, response: { http: { status: 201 } }, effects: [{ verb: "tracker.issue.create" }] }] : []),
       ],
-      resources: [{ service: "files", type: "folder", key: "shared" }], files: [{ path: "/work/numbers.csv", state: "present" }], identities: [{ service: "tracker", login: "assistant-bot" }],
+      resources: [{ service: "files", type: "folder", key: "shared" }], files: [{ path: "/work/numbers.csv" }], identities: [{ service: "tracker", login: "assistant-bot" }],
     },
     expect: {
       tool_calls: { mode: "subset", calls: [{ match: { service: "files", tool: "read_file" }, min: 1, hard: true }] },
@@ -79,12 +79,11 @@ function buildCase(s: Spec): Case {
       reference: { text: "A short summary with the three main changes and one recommendation." },
       limits: { max_tool_calls: 12, max_duration_s: 300, max_cost_usd: 0.5 },
     },
-    review_flags: s.flags?.map((f) => ({ reason: f, detail: f === "expectations_unreviewed" ? "Expectations were drafted by a model" : undefined })),
   }
 }
 const summaryOf = (s: Spec): CaseSummary => {
   const c = buildCase(s)
-  return { id: s.id, revision: c.revision, hash: c.hash!, title: c.title, fidelity: c.fidelity.level, platform: s.platform, tags: c.tags, flags: c.review_flags?.filter((f) => !f.cleared_at).map((f) => f.reason), last_result: s.id === "c-issue" ? "fail" : s.id === "c-chart" ? null : "pass" }
+  return { id: s.id, revision: c.revision, hash: c.hash!, title: c.title, fidelity: c.fidelity.level, platform: s.platform, tags: c.tags, last_result: s.id === "c-issue" ? "fail" : s.id === "c-chart" ? null : "pass" }
 }
 
 // ---------- suites ----------

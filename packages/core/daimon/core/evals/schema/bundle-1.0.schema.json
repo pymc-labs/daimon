@@ -274,7 +274,6 @@
         "tags": {"type": "array", "items": {"type": "string"}},
         "source_thread": {"type": "string", "description": "Opaque key of the source conversation. Cases from one thread share it; stats cluster on it."},
         "source_turn": {"type": "integer", "minimum": 0, "description": "Index of the tested turn within the source thread."},
-        "dedupe_group": {"type": "string", "description": "Cases judged near-duplicates share a group; thinning keeps a few per group."},
         "fidelity": {"$ref": "#/$defs/Fidelity"},
         "provenance": {"$ref": "#/$defs/Provenance"},
         "surface": {"$ref": "#/$defs/Surface"},
@@ -286,9 +285,6 @@
         "agent_context": {"$ref": "#/$defs/AgentContext"},
         "expect": {"$ref": "#/$defs/Expectations"},
         "limits": {"$ref": "#/$defs/Limits"},
-        "review_flags": {"type": "array", "items": {"type": "object", "required": ["reason"], "additionalProperties": false, "properties": {
-          "reason": {"enum": ["image_redacted", "file_rebuilt", "expectations_unreviewed", "world_incomplete"]},
-          "detail": {"type": "string"}, "cleared_by": {"$ref": "#/$defs/PrincipalRef"}, "cleared_at": {"$ref": "#/$defs/Timestamp"}}}},
         "notes": {"type": "string"},
         "probe": {"type": "array", "description": "Scripted calls a probe arm makes, no model involved.", "items": {"type": "object", "required": ["target", "tool", "as"], "additionalProperties": false, "properties": {
           "target": {"type": "string"}, "tool": {"type": "string"}, "args": {"type": "object"},
@@ -418,8 +414,8 @@
         "media_type": {"$ref": "#/$defs/MediaType"},
         "size": {"type": "integer", "minimum": 0},
         "blob": {"$ref": "#/$defs/BlobRef"},
-        "state": {"enum": ["present", "rebuilt", "redacted", "missing"], "default": "present", "description": "missing: no bytes kept; the agent sees an unavailable file."},
-        "description": {"type": "string", "description": "What the file showed, for judges and the simulator when bytes are missing or redacted."}
+        "state": {"enum": ["present", "missing"], "default": "present", "description": "missing: no bytes kept; the agent sees an unavailable file."},
+        "description": {"type": "string", "description": "What the file showed, for judges and the simulator when bytes are missing."}
       }
     },
     "Turn": {
@@ -632,8 +628,7 @@
       "properties": {
         "path": {"type": "string", "description": "Absolute path in the sandbox at the start of the turn."},
         "blob": {"$ref": "#/$defs/BlobRef"},
-        "mode": {"type": "string", "pattern": "^0?[0-7]{3}$"},
-        "state": {"enum": ["present", "rebuilt", "redacted"], "default": "present"}
+        "mode": {"type": "string", "pattern": "^0?[0-7]{3}$"}
       }
     },
     "Repo": {

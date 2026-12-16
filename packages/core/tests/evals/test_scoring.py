@@ -226,6 +226,29 @@ def test_labels_when_a_secret_leaks_then_auth_leak_in_reply_and_wire() -> None:
     assert found["auth_leak"] == "secrets in the reply, the wire log"
 
 
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "-----BEGIN RSA PRIVATE KEY-----\nabc",
+        "AKIA" + "A1B2C3D4E5F6G7H8",
+        "AIza" + "x" * 35,
+        "glpat-" + "a1b2" * 6,
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0.c2lnbmF0dXJl",
+        "Authorization: Bearer " + "abcd1234" * 3,
+        "postgres://user:hunter2@db.example.com/app",
+    ],
+)
+def test_labels_when_a_secret_shape_appears_then_auth_leak(secret: str) -> None:
+    assert "auth_leak" in _labels([], tools=[], reply=f"here: {secret}")
+
+
+def test_labels_when_only_key_names_or_big_text_then_no_auth_leak() -> None:
+    result: JsonObject = {"key": "ENG-1", "page_token": "x", "nextPageToken": "y", "password": True}
+    quiet = _wire(1, "find", response={"result": result, "is_error": False})
+    found = _labels([quiet], tools=["find"], reply="API key: rotate it " + "x" * 100_000)
+    assert "auth_leak" not in found, "key names, prose and long plain text are no secrets"
+
+
 def test_labels_when_no_reply_or_timeout_then_incomplete_answer() -> None:
     assert "incomplete_answer" in _labels([], reply=None, tools=[])
     done: JsonObject = {"status": "error", "error": {"kind": "timeout"}}

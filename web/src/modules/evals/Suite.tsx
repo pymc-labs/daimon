@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Download, Flag, KeyRound, Play, Plus, Share2, Trash2 } from "lucide-react"
+import { Download, KeyRound, Play, Plus, Share2, Trash2 } from "lucide-react"
 import { useState } from "react"
 import { useNavigate, useParams } from "react-router"
 
@@ -27,7 +27,7 @@ const FIDELITY = { full: "Full", tools: "Tools", text: "Text", authored: "Author
 const RESULT = { pass: "text-success", fail: "text-destructive", error: "text-warning" } as const
 const cap = (s: string) => s[0]!.toUpperCase() + s.slice(1)
 
-function SharePanel({ suite, flags }: { suite: string; flags: number }) {
+function SharePanel({ suite }: { suite: string }) {
   const qc = useQueryClient()
   const data = useSuite(suite).data
   const [rows, setRows] = useState<Share[] | null>(null)
@@ -42,11 +42,6 @@ function SharePanel({ suite, flags }: { suite: string; flags: number }) {
   return (
     <div className="flex flex-1 flex-col">
       <PanelHead icon={<Share2 className="size-5" />} title="Share" subtitle={data?.name} />
-      {flags > 0 && (
-        <PanelSection>
-          <p className="text-sm text-warning">{`${plural(flags, "case")} with open checks`}</p>
-        </PanelSection>
-      )}
       <PanelSection title="People and groups">
         <ul className="space-y-1.5">
           {list.map((s, i) => (
@@ -122,7 +117,6 @@ export function Suite() {
   const [q, setQ] = useParam("q")
   const [platforms, setPlatforms] = useListParam("platform")
   const [fidelity, setFidelity] = useListParam("fidelity")
-  const [flagged, setFlagged] = useListParam("flags")
   const [tags, setTags] = useListParam("tag")
   const info = useSuite(suite, version ? Number(version) : undefined)
   const summary = useSuites().data?.find((s) => s.id === suite)
@@ -135,10 +129,8 @@ export function Suite() {
     (!q || c.title.toLowerCase().includes(q.toLowerCase()))
     && (!platforms.length || (c.platform && platforms.includes(c.platform)))
     && (!fidelity.length || fidelity.includes(c.fidelity))
-    && (!flagged.length || (flagged.includes("flagged") ? !!c.flags?.length : !c.flags?.length))
     && (!tags.length || tags.some((t) => c.tags?.includes(t))))
   const tagOptions = [...new Set(all.flatMap((c) => c.tags ?? []))].map((t) => ({ value: t, label: t }))
-  const flaggedCount = all.filter((c) => c.flags?.length).length
   return (
     <Page
       crumbs={[{ label: "Evals", to: "/evals" }, { label: info.data?.name ?? summary?.name ?? suite }]}
@@ -172,7 +164,6 @@ export function Suite() {
               <SearchInput value={q} onChange={(v) => setQ(v || null)} className="w-56" />
               <Facet label="Platform" value={platforms} onChange={setPlatforms} options={(Object.keys(PLATFORMS) as Platform[]).map((value) => ({ value, label: PLATFORMS[value] }))} />
               <Facet label="Fidelity" value={fidelity} onChange={setFidelity} options={Object.entries(FIDELITY).map(([value, label]) => ({ value, label }))} />
-              <Facet label="Checks" value={flagged} onChange={setFlagged} options={[{ value: "flagged", label: "Open flags" }, { value: "clear", label: "No flags" }]} />
               {tagOptions.length > 0 && <Facet label="Tag" value={tags} onChange={setTags} options={tagOptions} />}
               <span className="ml-auto text-xs text-muted-foreground tabular">{plural(rows.length, "case")}</span>
             </FilterBar>
@@ -182,7 +173,7 @@ export function Suite() {
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">
                       <TableHead>Case</TableHead><TableHead className="max-sm:hidden">Platform</TableHead><TableHead className="max-md:hidden">Fidelity</TableHead>
-                      <TableHead>Flags</TableHead><TableHead className="max-lg:hidden">Tags</TableHead><TableHead>Last result</TableHead>
+                      <TableHead className="max-lg:hidden">Tags</TableHead><TableHead>Last result</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -191,7 +182,6 @@ export function Suite() {
                         <TableCell className="max-w-72 truncate font-medium">{c.title}</TableCell>
                         <TableCell className="text-muted-foreground max-sm:hidden">{c.platform ? PLATFORMS[c.platform] : ""}</TableCell>
                         <TableCell className="text-muted-foreground max-md:hidden">{FIDELITY[c.fidelity as keyof typeof FIDELITY] ?? c.fidelity}</TableCell>
-                        <TableCell>{c.flags?.length ? <span className="inline-flex items-center gap-1 text-warning"><Flag className="size-3.5" />{c.flags.length}</span> : null}</TableCell>
                         <TableCell className="max-lg:hidden"><span className="flex gap-1">{c.tags?.map((t) => <Tag key={t}>{t}</Tag>)}</span></TableCell>
                         <TableCell>{c.last_result ? <span className={RESULT[c.last_result]}>{cap(c.last_result)}</span> : <span className="text-faint">None</span>}</TableCell>
                       </TableRow>
@@ -203,7 +193,7 @@ export function Suite() {
           </>
         )}
       </QueryState>
-      <Drawer param="share" title="Share">{() => <SharePanel suite={suite} flags={flaggedCount} />}</Drawer>
+      <Drawer param="share" title="Share">{() => <SharePanel suite={suite} />}</Drawer>
       <Drawer param="logins" title="Logins">{() => <LoginsPanel suite={suite} />}</Drawer>
       <ExportBundle open={exporting} onOpenChange={setExporting} suite={suite} version={shown} />
       <ImportBundle open={importing} onOpenChange={setImporting} />

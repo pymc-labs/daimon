@@ -287,7 +287,6 @@ async def add_case_revision(
     document: Document,
     sha256: str,
     fidelity: str,
-    flags: Sequence[str],
     blob_shas: Iterable[str],
     created_by: str | None,
 ) -> uuid.UUID:
@@ -305,7 +304,7 @@ async def add_case_revision(
     session.add(
         EvalCaseRevision(
             case_id=case_id, revision=revision, tenant_id=suite.tenant_id, document=document,
-            sha256=sha256, fidelity=fidelity, flags=list(flags), blob_shas=sorted(blob_shas),
+            sha256=sha256, fidelity=fidelity, blob_shas=sorted(blob_shas),
             created_by=created_by,
         )
     )  # fmt: skip

@@ -364,7 +364,7 @@ class Attachment(FormatModel):
     media_type: str
     size: int | None = None
     blob: BlobRef | None = None
-    state: Literal["present", "rebuilt", "redacted", "missing"] = "present"
+    state: Literal["present", "missing"] = "present"
 
 
 class Reaction(FormatModel):
@@ -588,7 +588,6 @@ class WorldFile(FormatModel):
     path: str
     blob: BlobRef
     mode: str | None = None
-    state: Literal["present", "rebuilt", "redacted"] = "present"
 
 
 #: https, a plain host and plain path segments: a repo's id names its folder and its route.
@@ -851,18 +850,6 @@ class Limits(FormatModel):
     max_cost_usd: float | None = None
 
 
-ReviewFlagReason = Literal[
-    "image_redacted", "file_rebuilt", "expectations_unreviewed", "world_incomplete",
-]  # fmt: skip
-
-
-class ReviewFlag(FormatModel):
-    reason: ReviewFlagReason
-    detail: str | None = None
-    cleared_by: PrincipalRef | None = None
-    cleared_at: datetime | None = None
-
-
 class ProbeCall(FormatModel):
     """One scripted call of a probe arm, made as participant `as`."""
 
@@ -881,7 +868,6 @@ class Case(FormatModel):
     tags: list[str] | None = None
     source_thread: str | None = None
     source_turn: int | None = None
-    dedupe_group: str | None = None
     fidelity: Fidelity
     provenance: Provenance
     surface: Surface
@@ -893,7 +879,6 @@ class Case(FormatModel):
     agent_context: AgentContext | None = None
     expect: Expectations
     limits: Limits | None = None
-    review_flags: list[ReviewFlag] | None = None
     notes: str | None = None
     probe: list[ProbeCall] | None = None
     ext: JsonObject | None = None

@@ -25,7 +25,7 @@ export type Suite = {
 /** The server lists id, revision, hash, title and fidelity; the rest fills in when it ships them. */
 export type CaseSummary = {
   id: string; revision: number; hash: string; title: string; fidelity: string
-  platform?: Platform; tags?: string[]; flags?: string[]; last_result?: "pass" | "fail" | "error" | null
+  platform?: Platform; tags?: string[]; last_result?: "pass" | "fail" | "error" | null
 }
 export type Share = { kind: "person" | "group"; id: string; role: ShareRole }
 export type SuiteTarget = { name: string; url: string; confirm?: string; reset?: { tool: string; as: string } }
@@ -47,7 +47,6 @@ export type ChatMessage = {
   id: string; author: string; at: string; text?: string; format?: "markdown" | "plain"; reply_to?: string
   attachments?: Attachment[]; reactions?: { emoji: string; by: string[] }[]; cards?: NeutralCard[]; deleted?: boolean; edited_at?: string; kind?: "message" | "system" | "notice"
 }
-export type ReviewFlag = { reason: string; detail?: string; cleared_at?: string }
 export type Check = { op: string; value?: unknown; values?: unknown[]; pattern?: string; min?: number; max?: number; criterion?: string }
 export type CallPattern = { effect?: string; tool?: string; server?: string; service?: string; surface?: string }
 export type Exchange = {
@@ -67,7 +66,7 @@ export type Case = {
   turn: { messages: ChatMessage[]; trigger: string }
   script?: { steps?: { id: string; on: { event: string; card_kind?: CardKind; button_action?: ButtonAction; text_contains?: string }; do: { action: string; text?: string; emoji?: string; button?: { action?: ButtonAction } }[]; once: boolean; delay_ms: number }[]; defaults?: Record<string, string> }
   world: {
-    exchanges?: Exchange[]; resources?: { service: string; type: string; key: string }[]; files?: { path: string; state: string }[]
+    exchanges?: Exchange[]; resources?: { service: string; type: string; key: string }[]; files?: { path: string }[]
     repos?: { url: string; default_branch: string }[]; web?: { url: string; status: number; title?: string }[]; identities?: { service: string; login: string }[]
   }
   expect: {
@@ -80,7 +79,6 @@ export type Case = {
     reference?: { text?: string; note?: string }
     limits?: { max_tool_calls?: number; max_duration_s?: number; max_cost_usd?: number; max_messages?: number }
   }
-  review_flags?: ReviewFlag[]
   notes?: string
 }
 

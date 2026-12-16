@@ -389,8 +389,7 @@ class EvalService:
             return None
         shares = _shares((await store.shares_of(session, [suite.id])).get(suite.id, []))
         groups = await held_groups(actor, shares)
-        role = suite_role(actor, owner_key=suite.owner_key, shares=shares, groups=groups)
-        return role
+        return suite_role(actor, owner_key=suite.owner_key, shares=shares, groups=groups)
 
     async def check_on(self, actor: Subject) -> None:
         """Refuse unless `actor` may use evals here at all."""
@@ -738,7 +737,7 @@ class EvalService:
             await store.add_case_revision(
                 session, suite=suite, key=key, revision=model.revision, document=document,
                 sha256=str(document["hash"]), fidelity=model.fidelity.level,
-                flags=[f.reason for f in model.review_flags or []], blob_shas=shas,
+                blob_shas=shas,
                 created_by=actor.key,
             )  # fmt: skip
         return CaseRef(id=key, revision=model.revision, hash=str(document["hash"]))
@@ -1298,7 +1297,7 @@ class EvalService:
             await store.add_case_revision(
                 session, suite=suite, key=model.id, revision=model.revision, document=case,
                 sha256=str(case["hash"]), fidelity=model.fidelity.level,
-                flags=[f.reason for f in model.review_flags or []], blob_shas=blob_refs(case),
+                blob_shas=blob_refs(case),
                 created_by=actor.key,
             )  # fmt: skip
 

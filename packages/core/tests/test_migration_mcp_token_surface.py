@@ -43,7 +43,7 @@ async def test_mcp_token_surface_migration_down_up_matches_the_model(
             module.upgrade()
             columns = [c["name"] for c in inspect(sync).get_columns(table, schema=here)]
             # Later columns (`purpose`, 0143; `client`, 0184; `renewal_root`, 0249;
-            # `eval_item_id`, 0267) were added after `surface` was dropped and re-added here,
+            # `eval_item_id`, 0268) were added after `surface` was dropped and re-added here,
             # so the order is checked without them.
             later = {"purpose", "client", "renewal_root", "eval_item_id"}
             assert [c for c in columns if c not in later] == [
