@@ -25,7 +25,7 @@ from typing import Final, get_args
 
 from daimon.core.evals.effects import KNOWN_VERBS
 from daimon.core.evals.format import Platform
-from daimon.core.evals.scrub.entities import Term, fold_char, normalize
+from daimon.core.evals.scrub.entities import MIN_PART, Term, fold_char, normalize
 
 SECRET: Final = "secret"
 _P_SECRET, _P_EMAIL, _P_KNOWN, _P_ID, _P_HOST, _P_NER = 6, 5, 4, 4, 3, 1
@@ -219,7 +219,7 @@ class _Entry:
     alone: bool = False
     """A one-word term: matched as a whole word only."""
     exact: str | None = None
-    """A common word that is a name: matched only written this way."""
+    """A common word that is a name, or a short acronym ("AC"): matched only written this way."""
 
 
 def _whole(view: str, start: int, end: int) -> bool:
@@ -241,8 +241,8 @@ class _Bucket:
 
 class TermIndex:
     """Terms matched by word. `strict` guards one-word terms: whole words only, and a common word
-    only when capitalized and written as in the dictionary. A match costs one lookup per term
-    length, however many terms there are."""
+    or short acronym only when capitalized and written as in the dictionary. A match costs one
+    lookup per term length, however many terms there are."""
 
     def __init__(self, *, strict: bool = False) -> None:
         self._first: dict[str, _Bucket] = {}
@@ -256,11 +256,12 @@ class TermIndex:
         words = tuple(w for _, _, w in found)
         gaps = tuple(view[a[1] : b[0]] for a, b in zip(found, found[1:], strict=False))
         alone = len(words) == 1
-        exact = None
-        if self._strict and alone and words[0] in common_words():
-            if not view.strip()[:1].isupper():
+        exact, text = None, view.strip()
+        acronym = len(text) < MIN_PART and text.isupper()
+        if self._strict and alone and (acronym or words[0] in common_words()):
+            if not text[:1].isupper():
                 return  # "test", "status": a lowercase common word is never matched alone
-            exact = view.strip()
+            exact = text
         entries = [_Entry(words, gaps, term, alone and self._strict, exact)]
         joined = "".join(words)
         if len(words) > 1 and all(_joins(g) for g in gaps) and len(joined) >= _MIN_JOINED:
