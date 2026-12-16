@@ -569,8 +569,8 @@ async def test_an_agent_shares_a_visitor_only_the_person_who_invited_them_may_ad
 ) -> None:
     """A page's settings change through the agent holds the rule the app holds: a visitor
     another member invited is added by that member or an admin, not by anyone else, even once
-    they sign in with Google alone. A guest with no invite holds no link, so any sharer adds
-    them."""
+    they sign in with Google alone. A guest with no invite, pinned or not, holds no link, so
+    any sharer adds them."""
     await put_page(world, access="people")
     async with world.factory.begin() as db:
         stranger = await make_account(db, tenant=world.tenant)
@@ -589,9 +589,12 @@ async def test_an_agent_shares_a_visitor_only_the_person_who_invited_them_may_ad
             )
             for name, inviter in (("theirs", stranger), ("mine", world.account))
         ]
-        google = await web_people.create_guest(
-            db, tenant_id=world.tenant.id, email="google@example.com", invited_by=stranger.id
-        )
+        google, imported = [
+            await web_people.create_guest(
+                db, tenant_id=world.tenant.id, email=f"{name}@example.com", invited_by=stranger.id
+            )
+            for name in ("google", "imported")
+        ]
         for person in (theirs, google):
             await web_identities.link_identity(
                 db,
@@ -610,9 +613,15 @@ async def test_an_agent_shares_a_visitor_only_the_person_who_invited_them_may_ad
                 world.runtime, world.auth, by=by, slug="votes", people=[str(theirs.id)]
             )
         page = await publish_impl(
-            world.runtime, world.auth, by=by, slug="votes", people=[str(mine.id), str(google.id)]
+            world.runtime,
+            world.auth,
+            by=by,
+            slug="votes",
+            people=[str(mine.id), str(google.id), str(imported.id)],
         )
-    assert {p.id for p in page.people} == {mine.id, google.id}, "theirs alone stays bound"
+    assert {p.id for p in page.people} == {mine.id, google.id, imported.id}, (
+        "theirs alone stays bound"
+    )
 
 
 async def test_a_chat_member_who_never_opened_the_app_may_be_an_editor(world: World) -> None:

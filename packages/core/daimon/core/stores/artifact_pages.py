@@ -165,8 +165,8 @@ async def _require_inviter_or_admin(
 ) -> None:
     """A visitor made by a member's page share is held by whoever got their sign-in link, so
     only that inviter or an admin adds them to more pages; one an admin invited, or whose
-    inviter is still an admin, is open to every sharer. So is one with no invite who signs in
-    with Google alone (an org or imported guest): nobody holds a link to them."""
+    inviter is still an admin, is open to every sharer. So is one with no invite and no sign-in
+    but Google (an org or imported guest): nobody holds a link to them."""
     if actor_is_admin or not added:
         return
     visitors = list(
@@ -178,17 +178,17 @@ async def _require_inviter_or_admin(
             )
         )
     )
-    google_only = set(
+    linked = set(
         await session.scalars(
-            select(WebIdentity.person_id)
-            .where(WebIdentity.person_id.in_([v.id for v in visitors]))
-            .group_by(WebIdentity.person_id)
-            .having(func.bool_and(WebIdentity.provider == "google"))
+            select(WebIdentity.person_id).where(
+                WebIdentity.person_id.in_([v.id for v in visitors]),
+                WebIdentity.provider != "google",
+            )
         )
     )
     for visitor in visitors:
         inviter = visitor.invited_by_account_id
-        if inviter == actor or (visitor.invite_id is None and visitor.id in google_only):
+        if inviter == actor or (visitor.invite_id is None and visitor.id not in linked):
             continue
         standing = (
             None
