@@ -1,9 +1,10 @@
 """The Code step executor: the author's script runs in an isolated worker, JSON in and out.
 
 The worker (the long-job worker pattern) runs one fixed command: a wrapper that writes the
-script and `input.json`, runs the script under its timeout, and writes the script's
-`output.json` with the attempt's nonce into a result file. The engine trusts only that
-file, checks the nonce and validates the output against the node's contract.
+script and `input.json` (from the command, or from a mounted file when large), runs the
+script under its timeout, and writes the script's `output.json` with the attempt's nonce
+into a result file. The engine trusts only that file, checks the nonce and validates the
+output against the node's contract.
 """
 
 from __future__ import annotations
@@ -29,15 +30,25 @@ from pydantic import JsonValue
 log = structlog.get_logger(__name__)
 DEFAULT_TIMEOUT_S: Final = 600
 MAX_TIMEOUT_S: Final = 3600
-RESULT_LIMIT: Final = 64 * 1024
-#: The inputs travel in the command line, so they stay well under one argument's limit.
-INPUT_LIMIT: Final = 64 * 1024
+#: The default cap on a code step's inputs and result (`workflows.code_io_max_bytes`).
+IO_LIMIT: Final = 4 << 20
+#: Inputs up to this travel in the command line, well under one argument's limit; larger
+#: ones are mounted into the worker as a file.
+INLINE_LIMIT: Final = 64 * 1024
 _TAIL: Final = 4000
-TOO_LARGE: Final = (
-    "The script's result is over 64KB, the most a code step returns. "
-    "Write less to output.json, or save the rest as a file."
-)
 NOT_NUMBERS: Final = "The script's output has NaN or Infinity, which isn't JSON. Write numbers."
+
+
+def too_large(limit: int) -> str:
+    return (
+        f"The script's result is over {limit // 1024}KB, the most a code step returns. "
+        "Write less to output.json, or save the rest as a file."
+    )
+
+
+def input_name(nonce: str) -> str:
+    """The inputs file mounted into the worker when they are over `INLINE_LIMIT`."""
+    return f"workflow-code-{nonce}-input.json"
 
 
 def result_name(nonce: str) -> str:
@@ -45,18 +56,24 @@ def result_name(nonce: str) -> str:
     return f"workflow-code-{nonce}.json"
 
 
-def code_command(source: str, inputs: JsonValue, nonce: str, timeout_s: int) -> str:
-    """The fixed shell command: script and inputs travel as base64 data, never as shell."""
+def code_command(source: str, given: bytes, nonce: str, timeout_s: int) -> str:
+    """The fixed shell command: the script and the `given` JSON inputs travel as base64 data,
+    never as shell; inputs over `INLINE_LIMIT` are read from the mounted `input_name`."""
 
     def b64(data: bytes) -> str:
         return base64.b64encode(data).decode()
 
-    script, given = b64(source.encode()), b64(json.dumps(inputs).encode())
+    script = b64(source.encode())
+    data = (
+        f'base64.b64decode("{b64(given)}")'
+        if len(given) <= INLINE_LIMIT
+        else f'pathlib.Path("/mnt/session/uploads/{input_name(nonce)}").read_bytes()'
+    )
     program = f"""import base64, json, pathlib, subprocess, sys
 d = pathlib.Path("/tmp/workflow-code-{nonce}")
 d.mkdir(parents=True, exist_ok=True)
 (d / "main.py").write_bytes(base64.b64decode("{script}"))
-(d / "input.json").write_bytes(base64.b64decode("{given}"))
+(d / "input.json").write_bytes({data})
 try:
     r = subprocess.run([sys.executable, "main.py"], cwd=d, capture_output=True, timeout={timeout_s})
     code, out = r.returncode, r.stdout + r.stderr
@@ -82,12 +99,14 @@ def _no_constant(name: str) -> None:
     raise _NotANumber(name)
 
 
-def read_result(raw: bytes | None, nonce: str, node: CodeNode) -> engine.Outcome:
+def read_result(
+    raw: bytes | None, nonce: str, node: CodeNode, limit: int = IO_LIMIT
+) -> engine.Outcome:
     """The step's outcome from the result file; anything off is never trusted as output."""
     if raw is None:
         return engine.Failed("retryable", "The code step left no result")
-    if len(raw) > RESULT_LIMIT:
-        return engine.Failed("fatal", TOO_LARGE, "result_too_large")
+    if len(raw) > limit:
+        return engine.Failed("fatal", too_large(limit), "result_too_large")
     try:
         parsed: JsonValue = json.loads(raw, parse_constant=_no_constant)
     except _NotANumber:
@@ -123,6 +142,8 @@ class CodeJob:
     nonce: str
     timeout_s: int
     network: bool
+    #: The inputs to mount as `input_name(nonce)`; None when they travel in the command.
+    input_file: bytes | None = None
 
 
 class CodeWorkerFailed(Exception):
@@ -132,7 +153,7 @@ class CodeWorkerFailed(Exception):
 @dataclass(frozen=True)
 class CodeResult:
     """The raw result file (None: none), and the script's other outputs as file refs.
-    `too_large`: the result file is over `RESULT_LIMIT`, so it was never read."""
+    `too_large`: the result file is over the cap, so it was never read."""
 
     raw: bytes | None
     files: tuple[dict[str, JsonValue], ...] = ()
@@ -152,6 +173,8 @@ class CodeStepExecutor:
     sm: Sessions
     worker: CodeWorker
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    #: The most its inputs or result may be (`workflows.code_io_max_bytes`).
+    limit: int = IO_LIMIT
 
     async def __call__(self, work: StepWork) -> engine.Outcome:
         node = work.node
@@ -160,9 +183,10 @@ class CodeStepExecutor:
             inputs = render(dict(node.inputs or {}), work.context, now=self.clock())
         except ExpressionError as err:
             return engine.Failed("fatal", str(err))
-        if (size := len(json.dumps(inputs).encode())) > INPUT_LIMIT:
+        given = json.dumps(inputs).encode()
+        if (size := len(given)) > self.limit:
             message = (
-                f"This step's inputs are {size // 1024}KB, over the {INPUT_LIMIT // 1024}KB"
+                f"This step's inputs are {size // 1024}KB, over the {self.limit // 1024}KB"
                 " a code step takes. Pass less, or pass the data as files."
             )
             return engine.Failed("fatal", message, "inputs_too_large")
@@ -181,18 +205,19 @@ class CodeStepExecutor:
             work.run.id,
             work.step.id,
             attempt.id,
-            code_command(node.source, inputs, nonce, timeout_s),
+            code_command(node.source, given, nonce, timeout_s),
             nonce,
             timeout_s,
             network,
+            given if size > INLINE_LIMIT else None,
         )
         try:
             result = await self.worker(work, job)
         except CodeWorkerFailed as err:
             return engine.Failed("fatal", str(err))
         if result.too_large:
-            return engine.Failed("fatal", TOO_LARGE, "result_too_large")
-        outcome = read_result(result.raw, nonce, node)
+            return engine.Failed("fatal", too_large(self.limit), "result_too_large")
+        outcome = read_result(result.raw, nonce, node, self.limit)
         if isinstance(outcome, engine.Succeeded):
             if result.dropped:
                 log.warning(
