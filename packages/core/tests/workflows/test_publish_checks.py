@@ -829,6 +829,9 @@ async def test_a_sealed_or_own_tool_spec_publishes_only_where_it_can_run(
     )
     served = replace(owner, settings=world.settings.model_copy(update={"mcp": mcp}))
     assert not {"own_tools_unserved", "sealed"} & set(await codes(served))
+    private = mcp.model_copy(update={"public_url": "https://10.0.0.5/mcp"})
+    unserved = replace(owner, settings=world.settings.model_copy(update={"mcp": private}))
+    assert "own_tools_unserved" in await codes(unserved), "a private address is not served"
     admin = replace(served, who=Who(world.tenant_id, uuid.uuid4(), admin=True))
     assert "sealed" in await codes(admin), "a sealed workflow runs as its owner, so they publish"
 

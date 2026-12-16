@@ -1624,11 +1624,6 @@ async def settle(
             if await workflow_runs.output_bytes(session, run.id) + size > cap:
                 # A result past the run's cap fails the step rather than fill the database.
                 outcome = engine.Failed("fatal", f"The run's step results passed {cap} bytes.")
-        cap = settings.workflows.run_output_max_bytes
-        if isinstance(outcome, engine.Succeeded) and outcome.output is not None:
-            size = len(json.dumps(outcome.output, default=str).encode())
-            if await workflow_runs.output_bytes(session, run.id) + size > cap:
-                outcome = engine.Failed("fatal", f"The run's step results passed {cap} bytes.")
         attempts = await workflow_runs.list_attempts(session, step_id)
         number = attempts[-1].number if attempts else 1
         failed = isinstance(outcome, engine.Failed)

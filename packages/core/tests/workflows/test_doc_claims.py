@@ -705,6 +705,11 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _SEALED,
         _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems",
     ),
+    "It may call an unsealed workflow": _W
+    + "test_validate_rules.py::test_a_call_is_checked_against_the_called_workflows_spec",
+    "An operator acting `--as` the person a sealed run ran as": "packages/adapters/cli/tests/"
+    "commands/test_workflows_ops.py::"
+    "test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as",
     "prints each step's input and output as JSON": "packages/adapters/cli/tests/commands/"
     "test_workflows_ops.py::test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as",
     "A seal needs an admin's approval": _W

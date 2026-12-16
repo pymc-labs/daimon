@@ -123,7 +123,7 @@ def hidden_for_set(
         hidden = REPLACED_OWN_TOOLS | ROUTINE_RUN_TOOLS
     if not in_workflow_step:
         hidden |= LEAD_INTAKE_STEP_TOOLS
-    return hidden if action_step else hidden | ACTION_STEP_TOOLS.keys()
+    return hidden if action_step else frozenset(hidden | ACTION_STEP_TOOLS.keys())
 
 
 def replacement_of(tool_name: str) -> str | None:
