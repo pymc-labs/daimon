@@ -86,7 +86,7 @@ async def _world(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> tuple[EvalService, ReviewService, Subject, Subject]:
     """The example run with two arms, shared with one reviewer; the owner is an admin."""
-    settings = bare_settings().model_copy(update={"features": {"evals": "on"}})
+    settings = bare_settings()
     tenant = await make_tenant(db_session, platform="web", workspace_id="team-a")
     owner = Subject(tenant_id=tenant.id, platform="web", key="web:alex", role="admin")
     reader = Subject(tenant_id=tenant.id, platform="web", key="web:rae", role="member")

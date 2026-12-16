@@ -108,7 +108,7 @@
    "tool": "set_allowance_amount"
   },
   "PATCH /api/evals/suites/{suite_id}": {
-   "tool": "eval_suite_update"
+   "exempt": "evals are web-only for now"
   },
   "PATCH /api/routines/{routine_id}": {
    "tool": "update_routine"
@@ -264,31 +264,31 @@
    }
   },
   "POST /api/evals/arms": {
-   "tool": "eval_arm_create"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/bundles/export": {
-   "tool": "eval_bundle_export"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/bundles/import": {
-   "tool": "eval_bundle_import"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/cases/validate": {
-   "tool": "eval_case_validate"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/comments": {
-   "tool": "eval_comment_add"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/queues": {
    "exempt": "review queue setup is done by a person in the web app or the CLI"
   },
   "POST /api/evals/runs/{run_id}/judge": {
-   "tool": "eval_judge_run"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/scores": {
-   "tool": "eval_review_submit"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/evals/suites": {
-   "tool": "eval_suite_create"
+   "exempt": "evals are web-only for now"
   },
   "POST /api/github/connect/{step}": {
    "exempt": "the GitHub connect pages every platform's link opens; the invitation is the authority"
@@ -487,10 +487,10 @@
    "tool": "set_thread_model"
   },
   "PUT /api/evals/suites/{suite_id}/cases/{case_id}": {
-   "tool": "eval_case_put"
+   "exempt": "evals are web-only for now"
   },
   "PUT /api/evals/suites/{suite_id}/shares": {
-   "tool": "eval_suite_share"
+   "exempt": "evals are web-only for now"
   },
   "PUT /api/features": {
    "tool": "change_setting",

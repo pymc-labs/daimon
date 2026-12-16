@@ -75,8 +75,7 @@ async def _setup(
     role: WorkspaceRole,
     evals: EvalsSettings | None = None,
 ) -> tuple[EvalService, Subject, Subject]:
-    update: dict[str, object] = {"features": {"evals": "on"}}
-    settings = bare_settings().model_copy(update=update | ({"evals": evals} if evals else {}))
+    settings = bare_settings().model_copy(update={"evals": evals} if evals else {})
     a = await make_tenant(db_session, platform="web", workspace_id="team-a")
     b = await make_tenant(db_session, platform="web", workspace_id="team-b")
     return (
@@ -232,3 +231,14 @@ async def test_run_when_a_reviewer_reads_it_then_arms_and_item_ids_are_neutral(
     owner = await service.run(alex, RUN)
     assert isinstance(owner, Run) and [a.id for a in owner.arms] == ["baseline-a"], "owner: real"
     assert (await service.run(alex, RUN, blind=True)).model_dump()["arms"] == ["Arm 1"]
+
+
+async def test_visitor_when_listing_suites_then_refused_and_a_member_is_not(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """Evals have no switch: a member lists suites by default, a visitor never does."""
+    service, member, _ = await _setup(db_session, db_session_factory, "member")
+    assert await service.suites(member) == [], "a member reaches evals with nothing set"
+    visitor = Subject(tenant_id=member.tenant_id, platform="web", key="vic", role="visitor")
+    with pytest.raises(EvalForbidden, match="for members"):
+        await service.suites(visitor)

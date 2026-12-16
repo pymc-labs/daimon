@@ -91,18 +91,6 @@ async def test_a_feature_that_is_not_set_up_and_not_set_is_not_listed(
     assert not hidden & shown, f"hidden features must not be offered: {hidden & shown}"
 
 
-async def test_the_evals_pages_row_waits_for_evals(
-    db_session: AsyncSession, db_session_factory: Sessions
-) -> None:
-    """With Evals off, its default, no listing offers the evals web pages switch."""
-    actor = _actor(await _tenant(db_session), True)
-    place = _place(actor)
-    views = await read_features(db_session_factory, _settings(), place)
-    assert "web.evals" in {v.spec.key for v in views}, "the switch is registered"
-    shown = {v.spec.key for v in listed(views, _settings(), place)}
-    assert "web.evals" not in shown, "evals off hides its pages switch"
-
-
 async def test_every_feature_opens_with_a_control_for_an_admin(
     db_session: AsyncSession, db_session_factory: Sessions
 ) -> None:

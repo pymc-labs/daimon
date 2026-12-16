@@ -1097,6 +1097,7 @@ _WEB_MODULES: tuple[WebModuleKey, ...] = (
     "credits",
     "integrations",
     "admin",
+    "evals",
 )
 
 
@@ -1191,8 +1192,7 @@ class WebSettings(BaseModel):
         default=_WEB_MODULES,
         description=(
             "Sections of the web app that are on, comma-separated: "
-            "chat, agents, channels, routines, workflows, credits, integrations, admin. "
-            "Add evals to offer the evals pages."
+            "chat, agents, channels, routines, workflows, credits, integrations, admin, evals."
         ),
     )
     nodes: WebNodesSettings = Field(
@@ -3180,11 +3180,6 @@ class EvalsSettings(BaseModel):
             "panel votes. Every model needs a known price, and none may share a model or a "
             "provider with an arm it judges. Empty: judging names its models."
         ),
-    )
-    admin_approval_usd: float = Field(
-        default=25.0,
-        gt=0,
-        description="Eval spending ceilings above this, in USD, need an admin to approve them.",
     )
     kappa_warn: float = Field(
         default=0.4,

@@ -4,17 +4,6 @@ Evals check how well an agent handles real work. A suite holds cases: a
 conversation, the world the agent can reach, and what a good answer does.
 Suites and their results travel between deployments as bundles.
 
-## Turn it on
-
-Evals are off by default. Turn on the `evals` feature for the deployment or a
-workspace, as in [Features](features.md). Off hides the eval tools and refuses
-every eval request.
-
-<!-- knowledge: web -->
-To offer the evals section of the [web app](web.md), add `evals` to
-[`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules).
-<!-- /knowledge -->
-
 ## Suites and cases
 
 A suite has an id, a name and the cases it pins. Each change to a suite saves
@@ -88,8 +77,8 @@ import takes only bundles signed by those keys or this deployment's key. A bad
 signature from a trusted key is always refused.
 
 A passphrase encrypts the bundle with AES-256-GCM and a scrypt key. Share the
-passphrase another way than the file. MCP tools never take a passphrase: export
-and import encrypted bundles from the command line.
+passphrase another way than the file. Export and import encrypted bundles from the
+command line.
 <!-- knowledge: web -->
 The web app can do both too.
 <!-- /knowledge -->
@@ -108,11 +97,11 @@ daimon evals runs judge RUN_ID --approve 5    # run, spending at most 5 USD
 daimon evals runs compare RUN_ID --blind
 ```
 
-Judging is paid. It never runs without an approved spending ceiling and never spends
-past it. A ceiling above
-[`DAIMON_EVALS__ADMIN_APPROVAL_USD`](configuration.md#daimon_evals__admin_approval_usd)
-needs an admin. Agents over MCP can only ask for the estimate. The run keeps the spend
-and who approved it. Running again replaces the same scores.
+Judging is paid from the workspace's credits, under the person who starts it, and
+it counts against their allowance. It never runs without a spending ceiling and never
+spends past it. Amounts are what the workspace is billed, markup included. Judging
+does not start once the credits or the allowance are used up. The run keeps the spend
+and the ceiling. Running again replaces the same scores.
 
 Name the judge models, or set a default panel in
 [`DAIMON_EVALS__JUDGE_MODELS`](configuration.md#daimon_evals__judge_models). A judge
@@ -148,10 +137,14 @@ daimon evals review submit TASK_ID scores.json
 
 ## Where to use it
 
-The same rules apply on every surface:
+Evals live in the operator `daimon evals` commands. Chat does not offer them.
 
 <!-- knowledge: web -->
-- The web app, under `/api/evals`.
+They also live in the evals section of the [web app](web.md), under `/api/evals`.
+The section is on by default. A workspace admin can hide it under **Admin** >
+**Settings**, and a deployment that sets
+[`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules) has to list `evals`
+to keep it.
 <!-- /knowledge -->
-- MCP tools whose names start with `eval_`, listed in [MCP tools](mcp-tools.md).
-- The `daimon evals` commands.
+
+The same rules apply on both.
