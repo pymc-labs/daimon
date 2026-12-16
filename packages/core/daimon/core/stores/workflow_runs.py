@@ -23,6 +23,7 @@ from daimon.core._models import (
     WorkflowRun,
     WorkflowStep,
     WorkflowStepActivity,
+    WorkflowVersion,
     WorkflowWait,
 )
 from daimon.core.stores.file_uploads import delete_run_uploads
@@ -1170,14 +1171,26 @@ async def over_budget_runs(session: AsyncSession, *, limit: int) -> list[uuid.UU
 
 
 async def finished_runs_before(
-    session: AsyncSession, *, tenant_id: uuid.UUID, before: datetime, limit: int
+    session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime, days: int, limit: int
 ) -> list[uuid.UUID]:
+    """Finished runs older than `days`, or than their version's own shorter `retention_days`."""
+    # LEAST skips a NULL: a version without its own keeps the workspace's.
+    kept = func.make_interval(
+        0, 0, 0, func.least(WorkflowVersion.spec["retention_days"].as_integer(), days)
+    )
     rows = await session.scalars(
         select(WorkflowRun.id)
+        .outerjoin(
+            WorkflowVersion,
+            and_(
+                WorkflowVersion.workflow_id == WorkflowRun.workflow_id,
+                WorkflowVersion.number == WorkflowRun.version,
+            ),
+        )
         .where(
             WorkflowRun.tenant_id == tenant_id,
             WorkflowRun.status.not_in(ACTIVE_RUN_STATES),
-            WorkflowRun.ended_at < before,
+            WorkflowRun.ended_at < literal(now) - kept,
         )
         .limit(limit)
     )

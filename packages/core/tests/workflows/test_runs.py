@@ -912,6 +912,48 @@ async def test_the_sweep_deletes_every_expired_run_in_batches(
     assert left == 0, f"every run past retention goes: {left} left"
 
 
+async def test_a_sealed_run_shows_others_how_it_went_and_only_its_owner_what_it_made(
+    db_session: AsyncSession,
+) -> None:
+    sealed = {"sealed": True, "visibility": "private"}
+    world = await make_world(db_session, INLINE, "b", spec_fields=sealed)
+    with pytest.raises(AssertionError, match="grant_needs_review"):
+        await world.run(inputs={"n": 3})
+    assert await world.grant_all() == ["sealed"], "an unapproved seal never runs"
+    run = await world.run(inputs={"n": 3})
+    owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    other = Account(tenant_id=world.tenant_id)
+    db_session.add(other)
+    await db_session.commit()
+    admin = Env(world.sm, world.settings, Who(world.tenant_id, other.id, admin=True), NOW)
+    mine = await service.get_run(owner, run.id)
+    assert mine.inputs == {"n": 3}, "the owner sees everything"
+    assert (await service.step(owner, run.id, "f", None)).output == {"double": 6}
+    seen = await service.get_run(admin, run.id)
+    assert (seen.status, seen.inputs) == ("succeeded", {}), seen
+    assert [s.status for s in seen.steps] == [s.status for s in mine.steps], "steps still show"
+    assert (await service.step(admin, run.id, "f", None)).output is None
+    events, _ = await service.run_events(admin, run.id)
+    assert "6" not in str([e.data for e in events]), "no ledger row carries what it made"
+
+
+async def test_a_sealed_version_keeps_finished_runs_for_its_own_days(
+    db_session: AsyncSession,
+) -> None:
+    fields = {"sealed": True, "visibility": "private", "retention_days": 1}
+    world = await make_world(db_session, INLINE, "b", spec_fields=fields)
+    await world.grant_all()
+    await world.run(inputs={"n": 3})
+
+    async def days(_: uuid.UUID) -> int:
+        return 30
+
+    await runs.sweep(world.sm, world.settings, now=NOW + timedelta(hours=12), retention_days=days)
+    assert await db_session.scalar(select(func.count()).select_from(WorkflowRun)) == 1
+    await runs.sweep(world.sm, world.settings, now=NOW + timedelta(days=2), retention_days=days)
+    assert await db_session.scalar(select(func.count()).select_from(WorkflowRun)) == 0
+
+
 async def test_a_private_runs_failure_reads_as_a_workflow_not_a_routine() -> None:
     from daimon.core.stores.workflow_run_events import EventRow
 

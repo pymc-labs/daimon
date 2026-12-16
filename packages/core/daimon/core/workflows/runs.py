@@ -1009,7 +1009,7 @@ async def _offer_finished(
     listeners = await workflow_triggers.event_triggers_for(
         session, tenant_id=run.tenant_id, source=source
     )
-    output = _finish_output(loaded.spec, rows)
+    output = None if loaded.spec.sealed else _finish_output(loaded.spec, rows)
     event: dict[str, Any] = {
         "workflow": {"id": str(run.workflow_id), "name": loaded.workflow.name},
         "run": {
@@ -2244,8 +2244,8 @@ async def sweep(
     retention_days: Callable[[uuid.UUID], Awaitable[int]],
 ) -> None:
     """Delete trigger events past the payload retention (dedupe stubs `REPLAY_WINDOW`
-    later) and finished runs past their workspace's retention, in batches until none are
-    left.
+    later) and finished runs past their workspace's retention, or a sealed version's own
+    shorter one, in batches until none are left.
 
     `retention_days(tenant_id)` awaits to the workspace's retention in days.
     """
@@ -2262,7 +2262,8 @@ async def sweep(
                 old = await workflow_runs.finished_runs_before(
                     session,
                     tenant_id=tenant_id,
-                    before=now - timedelta(days=days),
+                    now=now,
+                    days=days,
                     limit=_SWEEP_BATCH,
                 )
                 await workflow_runs.delete_runs(session, old)

@@ -94,7 +94,7 @@ export type Trigger = {
 }
 
 export type Spec = {
-  schema: "daimon.workflow/v1"; name: string; goal?: string; home?: { channel: string }; visibility?: "private" | "shared"; label?: string
+  schema: "daimon.workflow/v1"; name: string; goal?: string; home?: { channel: string }; visibility?: "private" | "shared"; sealed?: boolean; retention_days?: number; label?: string
   inputs?: ObjectSchema; triggers?: Trigger[]
   concurrency?: { key?: string; limit?: number; on_conflict?: "queue" | "skip" | "replace" | "debounce"; debounce?: string }
   defaults?: { agent?: string; budget_usd?: number }; limits?: { deadline?: string; max_steps?: number; budget_usd?: number }
@@ -141,7 +141,7 @@ export type WorkflowPatch = Partial<Pick<Workflow, "name" | "visibility" | "mont
 
 export type Severity = "error" | "warning"
 export type Problem = { severity: Severity; code: string; message: string; node?: string }
-export type GrantKind = "unattended_write" | "builtins" | "code_network" | "unverified_webhook" | "budget_over_default" | "untrusted_waiver" | "scoped_write"
+export type GrantKind = "unattended_write" | "builtins" | "code_network" | "unverified_webhook" | "budget_over_default" | "untrusted_waiver" | "scoped_write" | "sealed"
 export type Grant = { kind: GrantKind; node?: string; detail: string }
 /** Rule of Two: Untrusted input, Sensitive data, Writes. */
 export type RuleClass = "U" | "S" | "W"

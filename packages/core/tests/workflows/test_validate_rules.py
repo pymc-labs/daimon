@@ -678,6 +678,24 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         {"nodes": _FEED_EACH, "start": "a"},
         set(),
     ),
+    ("a sealed workflow is private", {"sealed": True, "visibility": "private"}, set()),
+    ("a sealed workflow is never shared", {"sealed": True}, {"error:sealed_shared"}),
+    (
+        "a sealed workflow has no label",
+        {"sealed": True, "visibility": "private", "label": "${{ inputs.q }}"},
+        {"error:sealed_label"},
+    ),
+    (
+        "a sealed workflow is never called",
+        {"sealed": True, "visibility": "private", "triggers": [{"id": "c", "kind": "call"}]},
+        {"error:sealed_call"},
+    ),
+    (
+        "a sealed workflow keeps runs its own time",
+        {"sealed": True, "visibility": "private", "retention_days": 7},
+        set(),
+    ),
+    ("only a sealed one does", {"retention_days": 7}, {"error:retention_unsealed"}),
 ]
 
 
@@ -986,3 +1004,8 @@ def test_l8_platform_limits_and_templated_targets(
 ) -> None:
     result = validate_document(_with(changes), None, platform=platform)
     assert {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]} == expected
+
+
+def test_a_seal_needs_an_admins_grant() -> None:
+    spec = _with({"sealed": True, "visibility": "private"})
+    assert [g.kind for g in validate_document(spec, None).grants] == ["sealed"]

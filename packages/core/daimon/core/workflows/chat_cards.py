@@ -119,6 +119,7 @@ _GRANT_WORDS: Final[dict[str, str]] = {
     "untrusted_waiver": "a step that trusts outside input",
     "workflow_waiver": "every step trusting outside input",
     "scoped_write": "writes only to set places",
+    "sealed": "runs only its owner can read",
 }
 
 
