@@ -25,7 +25,7 @@ type Spec = { id: string; title: string; platform: Platform; fidelity: Case["fid
 const SPECS: Spec[] = [
   { id: "c-spend", title: "Summarize last week's channel spend", platform: "discord", fidelity: "full", tags: ["reporting"], ask: "Can you summarize last week's channel spend?", kind: "md" },
   { id: "c-launch", title: "Draft a launch announcement", platform: "slack", fidelity: "tools", tags: ["writing"], ask: "Draft a short launch announcement for the new dashboard.", kind: "md" },
-  { id: "c-issue", title: "Open an issue for the failing build", platform: "discord", fidelity: "full", tags: ["engineering"], flags: ["needs_human_check"], ask: "The nightly build fails again. Open an issue for it.", kind: "text" },
+  { id: "c-issue", title: "Open an issue for the failing build", platform: "discord", fidelity: "full", tags: ["engineering"], flags: ["expectations_unreviewed"], ask: "The nightly build fails again. Open an issue for it.", kind: "text" },
   { id: "c-pricing", title: "Compare two pricing options", platform: "teams", fidelity: "text", tags: ["analysis"], ask: "Compare the two pricing options and send me the table.", kind: "csv" },
   { id: "c-deck", title: "Prepare the quarterly review deck", platform: "teams", fidelity: "tools", tags: ["writing", "slides"], flags: ["file_rebuilt"], ask: "Prepare the quarterly review deck.", kind: "slides" },
   { id: "c-actions", title: "Extract action items from the thread", platform: "slack", fidelity: "full", tags: ["writing"], ask: "Pull the action items out of this thread.", kind: "json" },
@@ -52,7 +52,6 @@ function buildCase(s: Spec): Case {
     fidelity: { level: s.fidelity, missing: s.fidelity === "full" ? undefined : ["card history"], note: s.fidelity === "authored" ? "Written by hand" : undefined },
     provenance: {
       kind: s.fidelity === "authored" ? "authored" : "recorded", source_system: s.fidelity === "authored" ? undefined : "baseline-a", recorded_at: iso(-60 * 24 * 30),
-      scrub: { status: s.flags?.length ? "partial" : "scrubbed", policy: "default", entities: 14, human_checked: !s.flags?.length },
       expectations_by: [{ kind: "model", model: "model-large", at: iso(-60 * 24 * 20), action: "drafted" }, { kind: "person", at: iso(-60 * 24 * 18), action: "checked" }],
     },
     surface: { platform: s.platform, conversation: s.platform === "web" ? "dm" : "channel", channel: { name: s.platform === "web" ? "Chat" : "team-updates" }, participants: [person("u1", "Sam Reed", { is_requester: true }), person("u2", "Riley Chen")], bot: person("bot", "Assistant", { is_bot: true }) },
@@ -80,7 +79,7 @@ function buildCase(s: Spec): Case {
       reference: { text: "A short summary with the three main changes and one recommendation." },
       limits: { max_tool_calls: 12, max_duration_s: 300, max_cost_usd: 0.5 },
     },
-    review_flags: s.flags?.map((f) => ({ reason: f, detail: f === "needs_human_check" ? "One screenshot may show a person" : undefined })),
+    review_flags: s.flags?.map((f) => ({ reason: f, detail: f === "expectations_unreviewed" ? "Expectations were drafted by a model" : undefined })),
   }
 }
 const summaryOf = (s: Spec): CaseSummary => {
@@ -91,9 +90,9 @@ const summaryOf = (s: Spec): CaseSummary => {
 // ---------- suites ----------
 const JUDGES = [{ id: "rubric-1", kind: "rubric" as const, models: [{ model: "judge-a" }, { model: "judge-b" }] }, { id: "pairwise-1", kind: "pairwise" as const, models: [{ model: "judge-a" }] }]
 const suites: (SuiteSummary & { description?: string; shares: Share[] })[] = [
-  { id: "weekly-reports", name: "Weekly reporting", version: 3, role: "owner", scrub_status: "scrubbed", description: "Everyday reporting and writing requests", shares: [{ kind: "person", id: "riley", role: "reviewer" }, { kind: "group", id: "analysts", role: "viewer" }] },
-  { id: "support-triage", name: "Support triage", version: 1, role: "reviewer", scrub_status: "partial", shares: [] },
-  { id: "pricing-questions", name: "Pricing questions", version: 2, role: "owner", scrub_status: "unscrubbed", shares: [] },
+  { id: "weekly-reports", name: "Weekly reporting", version: 3, role: "owner", description: "Everyday reporting and writing requests", shares: [{ kind: "person", id: "riley", role: "reviewer" }, { kind: "group", id: "analysts", role: "viewer" }] },
+  { id: "support-triage", name: "Support triage", version: 1, role: "reviewer", shares: [] },
+  { id: "pricing-questions", name: "Pricing questions", version: 2, role: "owner", shares: [] },
 ]
 const suiteDoc = (id: string): Suite | undefined => {
   const s = suites.find((x) => x.id === id)
@@ -391,7 +390,7 @@ export const evalsHandlers: HttpHandler[] = [
   http.post("/api/evals/suites", async ({ request }) => {
     await wait(); const b = (await request.json()) as { id: string; name: string }
     if (suites.some((s) => s.id === b.id)) return json({ detail: "A suite with this id exists." }, 400)
-    suites.push({ id: b.id, name: b.name, version: 1, role: "owner", scrub_status: "scrubbed", shares: [] }); SUITE_CASES[b.id] = []
+    suites.push({ id: b.id, name: b.name, version: 1, role: "owner", shares: [] }); SUITE_CASES[b.id] = []
     return guard() ?? json(suiteDoc(b.id))
   }),
   http.get("/api/evals/suites/:id", async ({ params, request }) => {
@@ -526,9 +525,8 @@ export const evalsHandlers: HttpHandler[] = [
     bundles.push("x")
     return new HttpResponse("PK mock bundle", { headers: { "Content-Type": "application/zip", "Content-Disposition": `attachment; filename="${b.suites[0]?.id ?? "bundle"}.zip"`, "X-Content-Type-Options": "nosniff" } })
   }),
-  http.post("/api/evals/bundles/import", async ({ request }) => {
+  http.post("/api/evals/bundles/import", async () => {
     await wait(500)
-    if (new URL(request.url).searchParams.get("accept_unscrubbed") === "true" && !isAdmin()) return needsAdmin()
     return json({ bundle_id: "bundle-1", suites: [{ bundle_id: "bundle-1", id: "imported-suite", version: 1, created: true }], runs: ["run-9"], skipped_runs: [], blobs: 34, signature: "unsigned", warnings: ["The bundle is not signed."] })
   }),
   // The server has no table route yet; the viewer reads sheets from here.

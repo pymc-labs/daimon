@@ -3,14 +3,13 @@
 export type Platform = "discord" | "slack" | "teams" | "web"
 export type ShareRole = "viewer" | "reviewer" | "editor"
 export type SuiteRole = "owner" | ShareRole | "admin"
-export type ScrubStatus = "scrubbed" | "partial" | "unscrubbed"
 export type Origin = "recorded" | "overlay" | "simulated" | "denied" | "passthrough" | "sandbox" | "live"
 export type CardKind = "confirmation" | "posted" | "credential_request" | "host_call" | "provider_action" | "refusal" | "status" | "panel" | "form" | "question"
 export type ButtonAction = "approve" | "deny" | "always" | "details" | "save" | "skip" | "submit" | "stop" | "open_url" | "custom"
 
 export type BlobRef = { sha256: string; size: number; media_type: string; name?: string }
 
-export type SuiteSummary = { id: string; name: string; version: number; role: SuiteRole; scrub_status: ScrubStatus }
+export type SuiteSummary = { id: string; name: string; version: number; role: SuiteRole }
 export type ModelChoice = { backend?: string; model: string; effort?: string }
 export type Judge = { id: string; kind: "rubric" | "pairwise" | "reference"; models: ModelChoice[]; aggregate?: "majority" | "mean" | "all" }
 export type Suite = {
@@ -55,7 +54,6 @@ export type Case = {
   fidelity: { level: "full" | "tools" | "text" | "authored"; missing?: string[]; note?: string }
   provenance: {
     kind: "recorded" | "authored" | "derived" | "imported"; source_system?: string; recorded_at?: string
-    scrub?: { status: ScrubStatus; policy?: string; entities?: number; human_checked?: boolean }
     expectations_by?: { kind: string; model?: string; at: string; action?: string }[]
   }
   surface: { platform: Platform; conversation: string; participants: Participant[]; bot: Participant; channel?: { name: string } }

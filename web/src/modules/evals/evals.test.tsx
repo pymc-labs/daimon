@@ -42,7 +42,7 @@ describe("evals module", () => {
       if (path.includes("/compare")) return { run_id: "run", blind: true, rows: [{ case_id: "c", title: "Summarize spend", repeat: 0, columns: [col("Arm 1", "i1"), col("Arm 2", "i2")] }] } as never
       if (path.includes("/cases/")) return { id: "c", surface: { platform: "web", participants: [], bot: { id: "bot", display_name: "Assistant" } } } as never
       if (path.includes("/items/")) return item(path.includes("i1") ? "i1" : "i2") as never
-      if (path.endsWith("/suites")) return [{ id: "s", name: "Suite", version: 1, role: "viewer", scrub_status: "scrubbed" }] as never
+      if (path.endsWith("/suites")) return [{ id: "s", name: "Suite", version: 1, role: "viewer" }] as never
       return run as never
     })
     renderAt("/evals/runs/r/compare?blind=1", "/evals/runs/:run/compare", <TooltipProvider><Compare /></TooltipProvider>)
@@ -57,7 +57,7 @@ describe("evals module", () => {
 
   it("starts a run only after a cap is set, and sends the cap", async () => {
     const lines = [{ category: "agent", items: 1, expected_usd: 1 }]
-    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? me(["evals"]) : path.endsWith("/suites") ? [{ id: "s", name: "Suite", version: 1, role: "owner", scrub_status: "scrubbed" }] : path.includes("/arms") ? arms : path.includes("/cases") ? cases : suite) as never)
+    vi.mocked(api.get).mockImplementation(async (path: string) => (path === "/api/me" ? me(["evals"]) : path.endsWith("/suites") ? [{ id: "s", name: "Suite", version: 1, role: "owner" }] : path.includes("/arms") ? arms : path.includes("/cases") ? cases : suite) as never)
     vi.mocked(api.post).mockImplementation(async (path: string) => (path.includes("/estimate") ? { low_usd: 1, expected_usd: 2, high_usd: 4, at: "", lines } : { ...run, id: "r2" }) as never)
     renderAt("/evals/suites/s/run", "/evals/suites/:suite/run", <NewRun />)
     await userEvent.click(await screen.findByRole("checkbox", { name: /Arm X/ }))

@@ -28,14 +28,12 @@ export function ImportBundle({ open, onOpenChange }: { open: boolean; onOpenChan
   const file = useRef<HTMLInputElement>(null)
   const [name, setName] = useState("")
   const [passphrase, setPassphrase] = useState("")
-  const [unscrubbed, setUnscrubbed] = useState(false)
-  const admin = useIsAdmin()
   const send = useMutation({
     mutationFn: async () => {
       const f = file.current?.files?.[0]
       if (!f) throw new ApiError(400, "Choose a bundle")
       if (f.size > MAX_MB * 1024 * 1024) throw new ApiError(413, `Bundles are limited to ${MAX_MB} MB`)
-      const res = await fetch(`${E}/bundles/import${unscrubbed ? "?accept_unscrubbed=true" : ""}`, {
+      const res = await fetch(`${E}/bundles/import`, {
         method: "POST", credentials: "include", body: f,
         headers: { "X-Daimon-Web": "1", ...(passphrase ? { "X-Bundle-Passphrase": passphrase } : {}) },
       })
@@ -59,7 +57,6 @@ export function ImportBundle({ open, onOpenChange }: { open: boolean; onOpenChan
           <div className="space-y-3">
             <Row label="Bundle"><Input ref={file} type="file" accept=".zip,.dmeval,application/zip" onChange={(e) => setName(e.target.files?.[0]?.name ?? "")} aria-label="Bundle" /></Row>
             <Row label="Passphrase"><Input type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} className="h-8" /></Row>
-            {admin && <div className="flex items-center justify-between text-sm"><span>Accept unscrubbed content</span><Switch checked={unscrubbed} onCheckedChange={setUnscrubbed} aria-label="Accept unscrubbed content" /></div>}
             {send.error && <p role="alert" className="text-sm text-destructive">{send.error.message}</p>}
             <DialogFooter>
               <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
