@@ -955,7 +955,6 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         doc="Block answers installs from the fake world.",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
-        depends_on=("evals",),
         page="evals.md#sandboxes",
     ),
     FeatureSpec(
